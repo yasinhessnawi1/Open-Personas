@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import datetime as dt
 import io
+import posixpath
 import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
@@ -39,9 +40,13 @@ from persona.files.engines._ooxml import (
     CONTENT_TYPES,
     MAX_COLUMNS,
     MAX_ROWS,
+    Element,
     Package,
+    Tag,
     a1,
     attributes,
+    children,
+    close_start,
     local,
     parse_part,
     parse_range,
@@ -51,6 +56,9 @@ from persona.files.engines._ooxml import (
     require_spliceable,
     splice,
     top_level,
+    with_attributes,
+    xml_escape,
+    xml_unescape,
     xstring_unescape,
 )
 from persona.files.engines._sheetxml import NewValue, RawCell, SheetXml, slow_window
@@ -315,6 +323,288 @@ class Workbook:
             if index >= last:
                 break
         return found
+
+
+class _Sheets:
+    """Adding and renaming sheets: workbook.xml, its relationships and the content types,
+    each changed by splices."""
+
+    def __init__(self, workbook: Workbook) -> None:
+        self.workbook = workbook
+
+    def _parts(self) -> tuple[bytes, list[Element], Element, list[Element]]:
+        workbook = self.workbook
+        data = workbook.package.read(workbook.part)
+        require_spliceable(workbook.part, data)
+        _, top, _ = top_level(data)
+        sheets = next((e for e in top if e.open.local == b"sheets"), None)
+        if sheets is None:
+            raise _unsupported("unsupported_layout", "workbook", 0, "no sheets element")
+        found = [e for e in children(data, sheets) if e.open.local == b"sheet"]
+        return data, top, sheets, found
+
+    def _refuse_if_locked(self, op: str, number: int) -> None:
+        if self.workbook.structure_locked:
+            raise _unsupported("workbook_protected", op, number)
+
+    def add(self, name: str, position: int | None, *, number: int) -> None:
+        workbook, package = self.workbook, self.workbook.package
+        self._refuse_if_locked("add_sheet", number)
+        if any(s.name.casefold() == name.casefold() for s in workbook.sheets):
+            raise _unsupported("sheet_exists", "add_sheet", number, name)
+        index = len(workbook.sheets) if position is None else position - 1
+        if index > len(workbook.sheets):
+            raise _unsupported(
+                "out_of_range",
+                "add_sheet",
+                number,
+                f"the workbook has {len(workbook.sheets)} sheets",
+            )
+        folder = posixpath.join(posixpath.dirname(workbook.part), "worksheets")
+        count = 1
+        while package.find(posixpath.join(folder, f"sheet{count}.xml")) is not None:
+            count += 1
+        part = posixpath.join(folder, f"sheet{count}.xml")
+        ids = {r.id for r in package.relationships(workbook.part)}
+        serial = 1
+        while f"rId{serial}" in ids:
+            serial += 1
+        rel_id = f"rId{serial}"
+        data, top, sheets, elements = self._parts()
+        model = elements[0].open
+        rel_attribute = next(
+            (k for k in attributes(model.attrs) if k.endswith(":id")), "r:id"
+        ).encode("utf-8")
+        # The prefix may be declared on each sheet element instead of the root (openpyxl
+        # does that): the new element declares it itself, with the namespace it maps to.
+        rel_namespace = next(
+            (k[1:].split("}", 1)[0] for k in _sheet_attributes(data, model) if k.endswith("}id")),
+            _RELATIONSHIPS_NAMESPACE,
+        )
+        declaration = (
+            b" xmlns:"
+            + rel_attribute.split(b":", 1)[0]
+            + b'="'
+            + xml_escape(rel_namespace, attribute=True).encode("utf-8")
+            + b'"'
+        )
+        taken = [attributes(e.open.attrs).get("sheetId", "") for e in elements]
+        sheet_id = max((int(t) for t in taken if t.isascii() and t.isdigit()), default=0) + 1
+        prefix = model.qname[: len(model.qname) - len(b"sheet")]
+        new_sheet = (
+            b"<"
+            + prefix
+            + b"sheet"
+            + declaration
+            + b' name="'
+            + xml_escape(name, attribute=True).encode("utf-8")
+            + b'" sheetId="'
+            + str(sheet_id).encode()
+            + b'" '
+            + rel_attribute
+            + b'="'
+            + rel_id.encode()
+            + b'"/>'
+        )
+        at = elements[index].open.start if index < len(elements) else close_start(data, sheets)
+        changes = [(at, at, new_sheet)]
+        for element in top:
+            if element.open.local == b"definedNames":
+                for defined in children(data, element):
+                    value = attributes(defined.open.attrs).get("localSheetId", "")
+                    if value.isascii() and value.isdigit() and int(value) >= index:
+                        changes.append(
+                            (
+                                defined.open.start,
+                                defined.open.end,
+                                with_attributes(
+                                    defined.open, {b"localSheetId": str(int(value) + 1)}
+                                ),
+                            )
+                        )
+            if element.open.local == b"bookViews":
+                for view in children(data, element):
+                    attrs = attributes(view.open.attrs)
+                    # The active tab stays the same sheet; the tab bar's first shown tab
+                    # moves only when the new sheet goes before it.
+                    shifted = {
+                        key.encode(): str(int(attrs[key]) + 1)
+                        for key, at_or_after in (("activeTab", True), ("firstSheet", False))
+                        if attrs.get(key, "").isascii()
+                        and attrs.get(key, "").isdigit()
+                        and (int(attrs[key]) >= index if at_or_after else int(attrs[key]) > index)
+                        and index < len(workbook.sheets)
+                    }
+                    if shifted:
+                        changes.append(
+                            (view.open.start, view.open.end, with_attributes(view.open, shifted))
+                        )
+        package.write(workbook.part, splice(data, changes))
+        existing = next((s for s in workbook.sheets if s.kind == "worksheet" and s.part), None)
+        rel_type = next(
+            (r.type for r in package.relationships(workbook.part) if r.type_name == "worksheet"),
+            _WORKSHEET_REL,
+        )
+        content_type = package.content_type(existing.part) if existing and existing.part else ""
+        rels = rels_name(workbook.part)
+        target = posixpath.relpath(part, posixpath.dirname(workbook.part))
+        package.write(
+            rels,
+            _appended(
+                package.read(rels),
+                rels,
+                b"Relationship",
+                (
+                    f'Id="{rel_id}" Type="{xml_escape(rel_type, attribute=True)}" '
+                    f'Target="{xml_escape(target, attribute=True)}"'
+                ),
+            ),
+        )
+        package.write(
+            CONTENT_TYPES,
+            _appended(
+                package.read(CONTENT_TYPES),
+                CONTENT_TYPES,
+                b"Override",
+                (
+                    f'PartName="/{xml_escape(part, attribute=True)}" '
+                    f'ContentType="{xml_escape(content_type or _WORKSHEET_TYPE, attribute=True)}"'
+                ),
+            ),
+        )
+        package.write(part, _NEW_SHEET)
+        workbook.relationships = {r.id: r for r in package.relationships(workbook.part)}
+        workbook.sheets.insert(index, SheetEntry(name, 0, "worksheet", part, hidden=False))
+        for n, entry in enumerate(workbook.sheets, start=1):
+            entry.number = n
+
+    def rename(self, sheet: str, new_name: str, *, number: int) -> None:
+        workbook = self.workbook
+        entry = workbook.sheet(sheet)
+        if entry is None:
+            raise _unsupported("no_such_sheet", "rename_sheet", number, sheet)
+        self._refuse_if_locked("rename_sheet", number)
+        if new_name == entry.name:
+            return
+        if any(
+            s is not entry and s.name.casefold() == new_name.casefold() for s in workbook.sheets
+        ):
+            raise _unsupported("sheet_exists", "rename_sheet", number, new_name)
+        # A change of case keeps every reference working (names compare ignoring case).
+        if entry.name.casefold() != new_name.casefold() and self.referenced(entry.name):
+            raise _unsupported("sheet_referenced", "rename_sheet", number, entry.name)
+        data, _, _, elements = self._parts()
+        element = next(
+            (e for e in elements if attributes(e.open.attrs).get("name") == entry.name), None
+        )
+        if element is None:
+            raise _unsupported("unsupported_layout", "rename_sheet", number, entry.name)
+        renamed = with_attributes(element.open, {b"name": new_name})
+        workbook.package.write(
+            workbook.part, splice(data, [(element.open.start, element.open.end, renamed)])
+        )
+        entry.name = new_name
+
+    def referenced(self, name: str) -> bool:
+        """Whether anything may name the sheet: may refuse too much, never too little.
+
+        Formulas in every sheet, defined names, data validation and conditional formatting
+        formulas, hyperlink locations, table formulas and pivot cache sources: the name,
+        quoted or not and compared ignoring case, before a ``!`` (or a 3D range's ``:``).
+        """
+        package = self.workbook.package
+        for part in package.names():
+            kind = package.content_type(part).casefold()
+            folded = part.casefold()
+            pivot_cache = "pivotcachedefinition" in kind or folded.startswith("xl/pivotcache/")
+            if not (
+                part == self.workbook.part
+                or pivot_cache
+                or kind.endswith(("worksheet+xml", "table+xml"))
+                or folded.startswith(("xl/worksheets/", "xl/tables/"))
+            ):
+                continue
+            data = package.read(part)
+            if names_sheet(xml_unescape(data.decode("utf-8", "replace")), name):
+                return True
+            if pivot_cache and not folded.endswith(".rels"):
+                for element in parse_part(part, data).iter():
+                    source = element.get("sheet", "")
+                    if local(element.tag) == "worksheetSource" and (
+                        source.casefold() == name.casefold()
+                    ):
+                        return True
+        return False
+
+
+_NAME_CHARACTER = re.compile(r"[\w.]")
+_SHEET_SPAN = re.compile(r"'?[^\s!()+\-*/^&=<>,;\"{}]*'?")
+
+
+def names_sheet(text: str, name: str) -> bool:
+    """Whether ``text`` names the sheet ``name`` before a ``!``: ``Name!A1``, ``'Name'!A1``,
+    ``'O''Brien'!A1``, ``[1]Name!A1``, or either end of ``Jan:Mar!A1``. Ignores case."""
+    folded = text.casefold()
+    for candidate in {name.casefold(), name.replace("'", "''").casefold()}:
+        position = folded.find(candidate)
+        while position >= 0:
+            before = folded[position - 1] if position else ""
+            after = position + len(candidate)
+            if not (before and _NAME_CHARACTER.match(before) and before != "'"):
+                if folded.startswith("'", after):
+                    after += 1
+                if folded.startswith("!", after):
+                    return True
+                if folded.startswith(":", after):
+                    bang = folded.find("!", after)
+                    if bang > 0 and _SHEET_SPAN.fullmatch(folded[after + 1 : bang]):
+                        return True
+            position = folded.find(candidate, position + 1)
+    return False
+
+
+def _appended(data: bytes, name: str, element: bytes, attrs: str) -> bytes:
+    """``data`` with ``<element attrs/>`` added as the root's last child."""
+    require_spliceable(name, data)
+    root, _, close = top_level(data)
+    if root.empty:
+        raise _unsupported("unsupported_layout", "add_sheet", 0, f"{name} is empty")
+    new = b"<" + root.prefix + element + b" " + attrs.encode("utf-8") + b"/>"
+    return splice(data, [(close, close, new)])
+
+
+def _unsupported(
+    reason: UnsupportedReason, op: str, number: int, detail: str = ""
+) -> UnsupportedFileOperationError:
+    return UnsupportedFileOperationError(
+        kind="xlsx", reason=reason, op=op, operation_number=number or None, detail=detail
+    )
+
+
+_RELATIONSHIPS_NAMESPACE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+
+def _sheet_attributes(data: bytes, tag: Tag) -> dict[str, str]:
+    """A sheet element's attributes with their namespaces, as the parser binds them."""
+    name = attributes(tag.attrs).get("name")
+    for element in parse_part("xl/workbook.xml", data).iter():
+        if local(element.tag) == "sheet" and element.get("name") == name:
+            return dict(element.attrib)
+    return {}
+
+
+_WORKSHEET_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet"
+_WORKSHEET_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"
+#: A new sheet: what Excel needs to open it, and nothing else.
+_NEW_SHEET = (
+    b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+    b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+    b'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+    b'<dimension ref="A1"/><sheetViews><sheetView workbookViewId="0"/></sheetViews>'
+    b'<sheetFormatPr defaultRowHeight="15"/><sheetData/>'
+    b'<pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/>'
+    b"</worksheet>"
+)
 
 
 def _locked(xf: ElementTree.Element) -> bool | None:
@@ -635,14 +925,10 @@ class XlsxEngine:
                         )
                     targets.pop(position, None)  # a later write wins, in its own order
                     targets[position] = (NewValue(cell.value, cell.formula), number)
-            elif isinstance(op, (AddSheet, RenameSheet)):
-                raise UnsupportedFileOperationError(
-                    kind="xlsx",
-                    reason="unknown_operation",
-                    op=op.op,
-                    operation_number=number,
-                    detail="adding and renaming sheets lands in T4b",
-                )
+            elif isinstance(op, AddSheet):
+                _Sheets(workbook).add(op.name, op.position, number=number)
+            elif isinstance(op, RenameSheet):
+                _Sheets(workbook).rename(op.sheet, op.new_name, number=number)
             else:  # pragma: no cover - the edit's union admits nothing else
                 msg = "not an xlsx operation"
                 raise TypeError(msg)

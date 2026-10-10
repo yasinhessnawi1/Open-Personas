@@ -245,18 +245,43 @@ def test_a_genuine_large_workbook_still_reads_and_edits_in_time() -> None:
     assert outcome.data == engine_for("xlsx").apply(data, edit).data
 
 
-# ----- T4b: protected sheets and encrypted files ----------------------
+# ----- T4b: protection, encrypted files, adding and renaming sheets ----------------------
 
 
-def test_a_locked_cell_of_a_protected_sheet_is_refused_through_the_pool() -> None:
-    data = (FIXTURES / "xlsxwriter_protected.xlsx").read_bytes()
+def test_adding_a_sheet_and_writing_it_through_the_real_pool() -> None:
+    data = (FIXTURES / "xlsxwriter_comments.xlsx").read_bytes()
+    edit = _edit(
+        {"op": "add_sheet", "name": "Notes", "position": 1}, _set("Notes", "A1", value="n")
+    )
+    outcome = _run(lambda pool: pool.edit_file(data, edit=edit, owner_id="u1"))
+    assert outcome.data == engine_for("xlsx").apply(data, edit).data
+    read = engine_for("xlsx").inspect(outcome.data, None)
+    assert isinstance(read, XlsxRead)
+    assert [s.name for s in read.sheets] == ["Notes", "Data"]
+
+
+@pytest.mark.parametrize(
+    ("fixture", "op", "reason"),
+    [
+        ("xlsxwriter_protected.xlsx", _set("Form", "A1", value=1), "sheet_protected"),
+        (
+            "xlsxwriter_locked_structure.xlsx",
+            {"op": "add_sheet", "name": "New"},
+            "workbook_protected",
+        ),
+        (
+            "xlsxwriter_sparkline.xlsx",
+            {"op": "rename_sheet", "sheet": "Data", "new_name": "Renamed"},
+            "sheet_referenced",
+        ),
+        ("xlsxwriter_table.xlsx", {"op": "add_sheet", "name": "data"}, "sheet_exists"),
+    ],
+)
+def test_each_sheet_refusal_crosses_the_pipe(fixture: str, op: dict[str, Any], reason: str) -> None:
+    data = (FIXTURES / fixture).read_bytes()
     with pytest.raises(UnsupportedFileOperationError) as caught:
-        _run(
-            lambda pool: pool.edit_file(
-                data, edit=_edit(_set("Form", "A1", value=1)), owner_id="u1"
-            )
-        )
-    assert caught.value.reason == "sheet_protected"
+        _run(lambda pool: pool.edit_file(data, edit=_edit(op), owner_id="u1"))
+    assert caught.value.reason == reason
 
 
 def test_a_password_protected_workbook_is_encrypted_through_the_pool() -> None:

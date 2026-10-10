@@ -398,12 +398,6 @@ def test_no_such_sheet() -> None:
     assert caught.value.reason == "no_such_sheet"
 
 
-def test_adding_or_renaming_a_sheet_waits_for_t4b() -> None:
-    with pytest.raises(UnsupportedFileOperationError) as caught:
-        XLSX.apply(_book(), edit("xlsx", {"op": "add_sheet", "name": "New"}))
-    assert caught.value.reason == "unknown_operation"
-
-
 @pytest.mark.parametrize(
     "rows",
     [
