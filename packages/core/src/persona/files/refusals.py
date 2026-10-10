@@ -1,0 +1,99 @@
+"""Why an edit is refused (Spec FV0, D-FV0-13 and D-FV0-15).
+
+An operation an engine cannot apply without damage is refused with a sentence, never
+degraded silently. Two families:
+
+- **Damage** (:data:`DamageReason`): the file holds something the library would lose or
+  falsify if it saved it, so no operation may change this file. The read says so too
+  (``editable`` false with this reason).
+- **Unsupported** (:data:`UnsupportedReason`): this operation cannot be applied to this
+  file as asked, but others can.
+
+Every reason has one sentence, written for the person and the persona alike.
+"""
+
+from __future__ import annotations
+
+from typing import Literal, get_args
+
+__all__ = [
+    "DAMAGE_REASONS",
+    "REFUSAL_SENTENCES",
+    "UNSUPPORTED_REASONS",
+    "DamageReason",
+    "NotEditableReason",
+    "UnsupportedReason",
+]
+
+DamageReason = Literal[
+    "not_utf8",
+    "duplicate_keys",
+    "workbook_has_drawings",
+    "workbook_has_macros",
+    "tracked_changes",
+    "encrypted",
+    "signed",
+]
+
+UnsupportedReason = Literal[
+    "formula_injection",
+    "match_spans_runs",
+    "deck_has_sections",
+    "radio_field",
+    "out_of_range",
+    "sheet_exists",
+    "no_such_sheet",
+    "no_such_field",
+    "not_editable_kind",
+    "unknown_operation",
+]
+
+#: Why a read says a file is not editable: damage, or a kind with no engine.
+NotEditableReason = Literal[DamageReason, "not_editable_kind"]
+
+DAMAGE_REASONS: frozenset[str] = frozenset(get_args(DamageReason))
+UNSUPPORTED_REASONS: frozenset[str] = frozenset(get_args(UnsupportedReason))
+
+REFUSAL_SENTENCES: dict[str, str] = {
+    "not_utf8": (
+        "This file is not UTF-8 text, so it cannot be edited without changing characters "
+        "in it; it can still be read and downloaded."
+    ),
+    "duplicate_keys": (
+        "This JSON file repeats a key in one object, so saving it would drop one of the "
+        "values; it can still be read and downloaded."
+    ),
+    "workbook_has_drawings": (
+        "This workbook has charts, images or shapes, which editing would remove; it can "
+        "still be read and downloaded."
+    ),
+    "workbook_has_macros": (
+        "This workbook has macros, which editing would remove; it can still be read and downloaded."
+    ),
+    "tracked_changes": (
+        "This document has tracked changes, and an edit here would not be tracked; accept "
+        "or reject them first, or download it."
+    ),
+    "encrypted": "This PDF is encrypted, so it cannot be edited; it can still be downloaded.",
+    "signed": (
+        "This PDF is signed, and an edit would break the signature; it can still be read "
+        "and downloaded."
+    ),
+    "formula_injection": (
+        "A value starting with =, +, -, @, a tab or a carriage return would run as a formula "
+        "when the file is opened in a spreadsheet, so it is not written; a plain number is "
+        "fine."
+    ),
+    "match_spans_runs": (
+        "That text crosses formatting boundaries in the paragraph, so it cannot be replaced "
+        "without losing formatting; replace each run on its own."
+    ),
+    "deck_has_sections": "This deck is divided into sections, so its slides cannot be moved.",
+    "radio_field": "Radio button fields cannot be filled yet; text fields and checkboxes can.",
+    "out_of_range": "That position is not in the file.",
+    "sheet_exists": "A sheet with that name already exists.",
+    "no_such_sheet": "There is no sheet with that name.",
+    "no_such_field": "There is no form field with that name.",
+    "not_editable_kind": "Files of this type can be downloaded but not edited.",
+    "unknown_operation": "That operation does not exist for this kind of file.",
+}

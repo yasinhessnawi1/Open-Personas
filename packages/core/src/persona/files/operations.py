@@ -1,0 +1,512 @@
+"""The operations that change a file, per kind: closed unions (Spec FV0, D-FV0-13 to 15).
+
+An edit is one :data:`FileEdit`: the file's kind, the version it was based on, and at most
+``MAX_OPERATIONS`` operations of that kind, applied in order, all or none. Each kind's
+operations are a closed union discriminated by ``op``; anything else is refused before an
+engine sees it. There is no annotation operation for any kind (D-FV0-15).
+
+What an operation cannot do is refused by the engine with a reason
+(:mod:`persona.files.refusals`), never done halfway: for example a docx ``replace_text``
+whose match crosses runs, a csv value that would run as a formula, or a slide move in a
+deck with sections. :func:`is_formula_injection` is the csv rule, here so every reader of
+the contract applies the same one.
+
+Numbering follows the read windows: lines, csv rows and csv columns from 1; paragraphs,
+runs, tables, table rows and columns, slides and shapes by the indexes the read returned.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Annotated, Literal
+
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictFloat,
+    StrictInt,
+    StrictStr,
+    field_validator,
+    model_validator,
+)
+
+from persona.files.limits import MAX_CELL_WRITES, MAX_OPERATIONS, MAX_WRITE_CHARS
+from persona.files.windows import JsonPointer  # noqa: TC001 - pydantic reads it at runtime
+
+__all__ = [
+    "AddSheet",
+    "AddSlide",
+    "AddTableRow",
+    "AppendRow",
+    "AppendText",
+    "CellWrite",
+    "CsvEdit",
+    "DeleteRow",
+    "DocxEdit",
+    "DocxReplaceRunText",
+    "FieldFill",
+    "FileEdit",
+    "FillFields",
+    "InsertLines",
+    "InsertParagraphAfter",
+    "InsertRow",
+    "JsonDelete",
+    "JsonEdit",
+    "JsonInsert",
+    "JsonSet",
+    "MarkdownEdit",
+    "MoveSlide",
+    "PdfEdit",
+    "PptxEdit",
+    "PptxReplaceRunText",
+    "RenameSheet",
+    "ReplaceLines",
+    "ReplaceText",
+    "Rollback",
+    "SetCell",
+    "SetCells",
+    "SetTableCell",
+    "TextEdit",
+    "XlsxEdit",
+    "cell_writes",
+    "is_formula_injection",
+]
+
+#: A sheet name as Excel allows it: 1 to 31 characters, none of ``[ ] : * ? / \``.
+_SHEET_NAME = re.compile(r"^[^\[\]:*?/\\]{1,31}$")
+_A1_CELL = r"^[A-Z]{1,3}[1-9][0-9]{0,6}$"
+_PLAIN_NUMBER = re.compile(r"^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$")
+
+#: Text one operation writes: at most ``MAX_WRITE_CHARS`` characters.
+_Write = Annotated[str, Field(max_length=MAX_WRITE_CHARS)]
+
+
+def is_formula_injection(value: str) -> bool:
+    """Whether a csv value would run as a formula when opened (research 4.6).
+
+    A value starting with ``=``, ``+``, ``-``, ``@``, a tab or a carriage return does,
+    unless it is a plain number (``-12.5`` is fine).
+    """
+    if not value or value[0] not in "=+-@\t\r":
+        return False
+    return not _PLAIN_NUMBER.match(value)
+
+
+def _one_line(value: str) -> str:
+    if "\n" in value or "\r" in value:
+        msg = "a line holds no line break; send several lines instead"
+        raise ValueError(msg)
+    return value
+
+
+def _json_text(value: str) -> str:
+    try:
+        json.loads(value)
+    except ValueError as exc:
+        msg = "a JSON value is sent as JSON text, for example '\"text\"', '12.50' or '{}'"
+        raise ValueError(msg) from exc
+    return value
+
+
+def _in_paragraph(value: str) -> str:
+    if any(c in value for c in "\n\r\v\f"):
+        msg = "text inside a paragraph holds no line break; insert a paragraph instead"
+        raise ValueError(msg)
+    return value
+
+
+def _sheet_name(name: str) -> str:
+    if not _SHEET_NAME.match(name):
+        msg = "a sheet name is 1 to 31 characters, with none of [ ] : * ? / \\"
+        raise ValueError(msg)
+    return name
+
+
+#: One line of a text file (no line break in it).
+_Line = Annotated[str, Field(max_length=MAX_WRITE_CHARS), AfterValidator(_one_line)]
+
+#: A JSON value, as JSON text.
+_JsonText = Annotated[str, Field(max_length=MAX_WRITE_CHARS), AfterValidator(_json_text)]
+
+#: Text inside one paragraph, run or table cell (no line break in it).
+_InParagraph = Annotated[str, Field(max_length=MAX_WRITE_CHARS), AfterValidator(_in_paragraph)]
+
+#: A sheet name as Excel allows it.
+_SheetName = Annotated[str, AfterValidator(_sheet_name)]
+
+#: A value written into a cell: text, a number, true or false, or None to empty it.
+_CellValue = (
+    Annotated[StrictStr, Field(max_length=MAX_WRITE_CHARS)]
+    | StrictBool
+    | StrictInt
+    | StrictFloat
+    | None
+)
+
+
+class _Op(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+# ----- txt and md: lines ----------------------------------------------------------------
+
+
+class ReplaceLines(_Op):
+    """Replace lines ``start_line`` to ``end_line`` (inclusive) with ``lines`` (none deletes)."""
+
+    op: Literal["replace_lines"] = "replace_lines"
+    start_line: int = Field(ge=1)
+    end_line: int = Field(ge=1)
+    lines: tuple[_Line, ...] = ()
+
+    @model_validator(mode="after")
+    def _in_order(self) -> ReplaceLines:
+        if self.end_line < self.start_line:
+            msg = "end_line is at or after start_line"
+            raise ValueError(msg)
+        return self
+
+
+class InsertLines(_Op):
+    """Insert ``lines`` after line ``after_line`` (0 inserts at the top)."""
+
+    op: Literal["insert_lines"] = "insert_lines"
+    after_line: int = Field(ge=0)
+    lines: tuple[_Line, ...] = Field(min_length=1)
+
+
+class AppendText(_Op):
+    """Append ``text`` at the end, as written (it may hold line breaks; the file's ending is used)."""  # noqa: E501
+
+    op: Literal["append_text"] = "append_text"
+    text: _Write = Field(min_length=1)
+
+
+TextOperation = Annotated[ReplaceLines | InsertLines | AppendText, Field(discriminator="op")]
+
+
+# ----- csv ----------------------------------------------------------------------------
+
+
+class SetCell(_Op):
+    """Set the cell at ``row`` and ``column`` (both from 1). Other cells keep their bytes."""
+
+    op: Literal["set_cell"] = "set_cell"
+    row: int = Field(ge=1)
+    column: int = Field(ge=1)
+    value: _Write
+
+
+class InsertRow(_Op):
+    """Insert a row before row ``before_row``."""
+
+    op: Literal["insert_row"] = "insert_row"
+    before_row: int = Field(ge=1)
+    cells: tuple[_Write, ...] = Field(min_length=1)
+
+
+class AppendRow(_Op):
+    op: Literal["append_row"] = "append_row"
+    cells: tuple[_Write, ...] = Field(min_length=1)
+
+
+class DeleteRow(_Op):
+    op: Literal["delete_row"] = "delete_row"
+    row: int = Field(ge=1)
+
+
+CsvOperation = Annotated[SetCell | InsertRow | AppendRow | DeleteRow, Field(discriminator="op")]
+
+
+# ----- json ---------------------------------------------------------------------------
+
+
+class JsonSet(_Op):
+    """Set the value at ``pointer`` (an existing member, or a new key of an object).
+
+    ``value`` is JSON text, so a number keeps exactly the digits it is sent with.
+    """
+
+    op: Literal["set"] = "set"
+    pointer: JsonPointer
+    value: _JsonText
+
+
+class JsonDelete(_Op):
+    op: Literal["delete"] = "delete"
+    pointer: Annotated[JsonPointer, Field(min_length=1)]
+
+
+class JsonInsert(_Op):
+    """Insert into an array at ``pointer``: its last token is an index, or ``-`` for the end."""
+
+    op: Literal["insert"] = "insert"
+    pointer: Annotated[JsonPointer, Field(min_length=2)]
+    value: _JsonText
+
+    @field_validator("pointer")
+    @classmethod
+    def _ends_in_an_index(cls, pointer: str) -> str:
+        last = pointer.rsplit("/", 1)[-1]
+        if last != "-" and not re.fullmatch(r"0|[1-9][0-9]*", last):
+            msg = "an insert's pointer ends in an array index or '-'"
+            raise ValueError(msg)
+        return pointer
+
+
+JsonOperation = Annotated[JsonSet | JsonDelete | JsonInsert, Field(discriminator="op")]
+
+
+# ----- xlsx ---------------------------------------------------------------------------
+
+
+class CellWrite(_Op):
+    """One cell: a value (text, a number, true or false; None empties it) or a formula.
+
+    A formula starts with ``=`` and is stored as text; nothing evaluates it (D-FV0-12).
+    """
+
+    ref: str = Field(pattern=_A1_CELL)
+    value: _CellValue = None
+    formula: _Write | None = None
+
+    @model_validator(mode="after")
+    def _a_value_or_a_formula(self) -> CellWrite:
+        if self.formula is not None:
+            if self.value is not None:
+                msg = "a cell gets a value or a formula, not both"
+                raise ValueError(msg)
+            if not self.formula.startswith("="):
+                msg = "a formula starts with '='"
+                raise ValueError(msg)
+        return self
+
+
+class SetCells(_Op):
+    op: Literal["set_cells"] = "set_cells"
+    sheet: str = Field(min_length=1, max_length=31)
+    cells: tuple[CellWrite, ...] = Field(min_length=1)
+
+
+class AddSheet(_Op):
+    """Add a sheet called ``name``, at ``index`` (the end if unset)."""
+
+    op: Literal["add_sheet"] = "add_sheet"
+    name: _SheetName
+    index: int | None = Field(default=None, ge=0)
+
+
+class RenameSheet(_Op):
+    op: Literal["rename_sheet"] = "rename_sheet"
+    sheet: str = Field(min_length=1, max_length=31)
+    new_name: _SheetName
+
+
+XlsxOperation = Annotated[SetCells | AddSheet | RenameSheet, Field(discriminator="op")]
+
+
+# ----- docx ---------------------------------------------------------------------------
+
+
+class DocxReplaceRunText(_Op):
+    """Replace one run's text; the run keeps its formatting."""
+
+    op: Literal["replace_run_text"] = "replace_run_text"
+    paragraph: int = Field(ge=0)
+    run: int = Field(ge=0)
+    text: _InParagraph
+
+
+class ReplaceText(_Op):
+    """Replace ``find`` with ``replace`` in a paragraph, only if the match lies in one run."""
+
+    op: Literal["replace_text"] = "replace_text"
+    paragraph: int = Field(ge=0)
+    find: Annotated[_InParagraph, Field(min_length=1)]
+    replace: _InParagraph
+
+
+class InsertParagraphAfter(_Op):
+    """Insert a paragraph after ``paragraph``, in that paragraph's style."""
+
+    op: Literal["insert_paragraph_after"] = "insert_paragraph_after"
+    paragraph: int = Field(ge=0)
+    text: _InParagraph
+
+
+class SetTableCell(_Op):
+    op: Literal["set_table_cell"] = "set_table_cell"
+    table: int = Field(ge=0)
+    row: int = Field(ge=0)
+    column: int = Field(ge=0)
+    text: _InParagraph
+
+
+class AddTableRow(_Op):
+    """Add a row at the end of a table, shaped like its last row. Rows are never removed."""
+
+    op: Literal["add_table_row"] = "add_table_row"
+    table: int = Field(ge=0)
+    cells: tuple[_InParagraph, ...] = Field(min_length=1)
+
+
+DocxOperation = Annotated[
+    DocxReplaceRunText | ReplaceText | InsertParagraphAfter | SetTableCell | AddTableRow,
+    Field(discriminator="op"),
+]
+
+
+# ----- pptx ---------------------------------------------------------------------------
+
+
+class PptxReplaceRunText(_Op):
+    op: Literal["replace_run_text"] = "replace_run_text"
+    slide: int = Field(ge=0)
+    shape_id: int = Field(ge=0)
+    paragraph: int = Field(ge=0)
+    run: int = Field(ge=0)
+    text: _InParagraph
+
+
+class AddSlide(_Op):
+    """Add a slide at the end, from layout ``layout`` (an index), with an optional title."""
+
+    op: Literal["add_slide"] = "add_slide"
+    layout: int = Field(ge=0)
+    title: _InParagraph | None = None
+
+
+class MoveSlide(_Op):
+    """Move slide ``slide`` to position ``to_index``. Slides are never deleted."""
+
+    op: Literal["move_slide"] = "move_slide"
+    slide: int = Field(ge=0)
+    to_index: int = Field(ge=0)
+
+
+PptxOperation = Annotated[PptxReplaceRunText | AddSlide | MoveSlide, Field(discriminator="op")]
+
+
+# ----- pdf ----------------------------------------------------------------------------
+
+
+class FieldFill(_Op):
+    """One field: text for a text field, true or false for a checkbox."""
+
+    name: str = Field(min_length=1)
+    value: Annotated[StrictStr, Field(max_length=MAX_WRITE_CHARS)] | StrictBool
+
+
+class FillFields(_Op):
+    """Fill form fields, saved incrementally so the original bytes are kept (D-FV0-14)."""
+
+    op: Literal["fill_fields"] = "fill_fields"
+    fields: tuple[FieldFill, ...] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _each_field_once(self) -> FillFields:
+        names = [f.name for f in self.fields]
+        if len(names) != len(set(names)):
+            msg = "each field is filled once per operation"
+            raise ValueError(msg)
+        return self
+
+
+PdfOperation = Annotated[FillFields, Field(discriminator="op")]
+
+
+# ----- the edit -----------------------------------------------------------------------
+
+
+def cell_writes(operations: tuple[object, ...]) -> int:
+    """How many cells ``operations`` write (csv and xlsx), for :data:`MAX_CELL_WRITES`."""
+    total = 0
+    for op in operations:
+        if isinstance(op, SetCell):
+            total += 1
+        elif isinstance(op, InsertRow | AppendRow | SetCells):
+            total += len(op.cells)
+    return total
+
+
+class _Edit(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    base_version: int = Field(ge=1)
+
+    @model_validator(mode="after")
+    def _within_the_cell_bound(self) -> _Edit:
+        if cell_writes(getattr(self, "operations", ())) > MAX_CELL_WRITES:
+            msg = f"one edit writes at most {MAX_CELL_WRITES} cells"
+            raise ValueError(msg)
+        return self
+
+
+_Ops = Field(min_length=1, max_length=MAX_OPERATIONS)
+
+
+class TextEdit(_Edit):
+    kind: Literal["txt"] = "txt"
+    operations: tuple[TextOperation, ...] = _Ops
+
+
+class MarkdownEdit(_Edit):
+    kind: Literal["md"] = "md"
+    operations: tuple[TextOperation, ...] = _Ops
+
+
+class CsvEdit(_Edit):
+    kind: Literal["csv"] = "csv"
+    operations: tuple[CsvOperation, ...] = _Ops
+
+
+class JsonEdit(_Edit):
+    kind: Literal["json"] = "json"
+    operations: tuple[JsonOperation, ...] = _Ops
+
+
+class XlsxEdit(_Edit):
+    kind: Literal["xlsx"] = "xlsx"
+    operations: tuple[XlsxOperation, ...] = _Ops
+
+
+class DocxEdit(_Edit):
+    kind: Literal["docx"] = "docx"
+    operations: tuple[DocxOperation, ...] = _Ops
+
+
+class PptxEdit(_Edit):
+    kind: Literal["pptx"] = "pptx"
+    operations: tuple[PptxOperation, ...] = _Ops
+
+
+class PdfEdit(_Edit):
+    kind: Literal["pdf"] = "pdf"
+    operations: tuple[PdfOperation, ...] = _Ops
+
+
+#: An edit of any editable kind, discriminated by ``kind``.
+FileEdit = Annotated[
+    TextEdit | MarkdownEdit | CsvEdit | JsonEdit | XlsxEdit | DocxEdit | PptxEdit | PdfEdit,
+    Field(discriminator="kind"),
+]
+
+
+class Rollback(BaseModel):
+    """Make a new head whose bytes are version ``to_version``'s (D-FV0-19)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    base_version: int = Field(ge=1)
+    to_version: int = Field(ge=1)
+
+    @model_validator(mode="after")
+    def _to_an_earlier_version(self) -> Rollback:
+        if self.to_version >= self.base_version:
+            msg = "a rollback goes back to an earlier version"
+            raise ValueError(msg)
+        return self
