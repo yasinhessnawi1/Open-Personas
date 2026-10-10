@@ -375,6 +375,17 @@ def test_a_cell_that_cannot_be_written_safely_is_refused(ref: str, reason: str) 
     assert (caught.value.reason, caught.value.operation_number) == (reason, 2)
 
 
+def test_a_write_inside_a_data_table_is_refused_too() -> None:
+    rows = (
+        '<row r="1"><c r="A1"><v>1</v></c><c r="G1"><f t="dataTable" ref="G1:G2" dt2D="0" '
+        'dtr="0" r1="A1"/><v>9</v></c></row><row r="2"><c r="G2"><v>8</v></c></row>'
+    )
+    data = Book([("S", sheet(rows))]).build()
+    with pytest.raises(UnsupportedFileOperationError) as caught:
+        XLSX.apply(data, edit("xlsx", _set("S", {"ref": "G2", "value": 1})))
+    assert caught.value.reason == "in_array_formula"
+
+
 @pytest.mark.parametrize("ref", ["B2", "A6", "C8", "G5", "J9", "H2", "XFD1048576"])
 def test_the_cells_next_to_them_can_be_written(ref: str) -> None:
     out = _apply(_refusing_book(), _set("S", {"ref": ref, "value": 1}))
@@ -513,6 +524,21 @@ def test_a_read_shows_each_kind_of_value() -> None:
         "J1": (0.25, None, None),
         "K1": (None, '=A1&"!"', "x!"),
         "L1": (None, "=1", None),  # an empty cached value is no value
+    }
+
+
+def test_early_1900_serials_follow_excels_calendar() -> None:
+    """Excel counts a 29 February 1900 that never was (serial 60): days before it are
+    one off from a plain count, and serial 60 itself is shown as the number."""
+    rows = "".join(
+        f'<c r="{c}1" s="1"><v>{v}</v></c>' for c, v in zip("ABCD", (1, 59, 60, 61), strict=True)
+    )
+    data = Book([("S", sheet(f'<row r="1">{rows}</row>'))]).build()
+    assert _cells(data) == {
+        "A1": ("1900-01-01", None, None),
+        "B1": ("1900-02-28", None, None),
+        "C1": (60, None, None),
+        "D1": ("1900-03-01", None, None),
     }
 
 
