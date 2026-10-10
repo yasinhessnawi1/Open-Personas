@@ -52,6 +52,9 @@ UnsupportedReason = Literal[
     "table_header",
     "in_pivot_table",
     "unsupported_layout",
+    "sheet_protected",
+    "workbook_protected",
+    "sheet_referenced",
 ]
 
 #: Why a read says a file is not editable: damage, or a kind with no engine.
@@ -84,7 +87,10 @@ REFUSAL_SENTENCES: dict[str, str] = {
         "This workbook is saved as Strict Open XML, which cannot be edited here yet; it can "
         "still be read and downloaded."
     ),
-    "encrypted": "This PDF is encrypted, so it cannot be edited; it can still be downloaded.",
+    "encrypted": (
+        "This file is protected with a password, so it cannot be read or edited here; it can "
+        "still be downloaded."
+    ),
     "signed": (
         "This PDF is signed, and an edit would break the signature; it can still be read "
         "and downloaded."
@@ -120,6 +126,17 @@ REFUSAL_SENTENCES: dict[str, str] = {
     "in_pivot_table": (
         "That cell is inside a pivot table, which the spreadsheet rebuilds from its source, "
         "so it is not written."
+    ),
+    "sheet_protected": (
+        "That cell is locked on a protected sheet; its author opened only some cells for "
+        "changes, so it is not written."
+    ),
+    "workbook_protected": (
+        "This workbook's structure is protected, so sheets cannot be added or renamed."
+    ),
+    "sheet_referenced": (
+        "Formulas, names or other parts of this workbook refer to that sheet by name, and "
+        "renaming it would break them, so it is not renamed."
     ),
     "unsupported_layout": (
         "This sheet is written in a way the editor does not change safely, so it is not "

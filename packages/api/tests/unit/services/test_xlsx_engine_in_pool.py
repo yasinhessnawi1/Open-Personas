@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from persona.documents.errors import CorruptDocumentError
 from persona.files.engines import engine_for
 from persona.files.errors import FileEditWouldDamageError, UnsupportedFileOperationError
 from persona.files.operations import FileEdit
@@ -242,3 +243,38 @@ def test_a_genuine_large_workbook_still_reads_and_edits_in_time() -> None:
     assert read.sheets[0].used_range == "A1:L40001"
     assert outcome.changed
     assert outcome.data == engine_for("xlsx").apply(data, edit).data
+
+
+# ----- T4b: protected sheets and encrypted files ----------------------
+
+
+def test_a_locked_cell_of_a_protected_sheet_is_refused_through_the_pool() -> None:
+    data = (FIXTURES / "xlsxwriter_protected.xlsx").read_bytes()
+    with pytest.raises(UnsupportedFileOperationError) as caught:
+        _run(
+            lambda pool: pool.edit_file(
+                data, edit=_edit(_set("Form", "A1", value=1)), owner_id="u1"
+            )
+        )
+    assert caught.value.reason == "sheet_protected"
+
+
+def test_a_password_protected_workbook_is_encrypted_through_the_pool() -> None:
+    data = (FIXTURES / "libreoffice_password.xlsx").read_bytes()
+    with pytest.raises(FileEditWouldDamageError) as caught:
+        _run(lambda pool: pool.inspect_file(data, kind="xlsx", window=None, owner_id="u1"))
+    assert caught.value.reason == "encrypted"
+    with pytest.raises(FileEditWouldDamageError) as caught:
+        _run(
+            lambda pool: pool.edit_file(
+                data, edit=_edit(_set("Sheet1", "A1", value=1)), owner_id="u1"
+            )
+        )
+    assert caught.value.reason == "encrypted"
+
+
+def test_a_legacy_binary_workbook_is_still_corrupt_through_the_pool() -> None:
+    data = (FIXTURES / "libreoffice_legacy.xls").read_bytes()
+    with pytest.raises(CorruptDocumentError) as caught:
+        _run(lambda pool: pool.inspect_file(data, kind="xlsx", window=None, owner_id="u1"))
+    assert caught.value.context["reason"] == "not_a_zip"

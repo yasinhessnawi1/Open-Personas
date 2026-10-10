@@ -120,6 +120,9 @@ _MACRO_FOLDERS = ("xl/macrosheets/", "xl/dialogsheets/")
 _VML_OBJECT = re.compile(rb"""ObjectType\s*=\s*["']?([A-Za-z]+)""")
 _FORMULA_TAG = re.compile(rb"<(?:[A-Za-z_][\w.\-]*:)?f[\s/>]")
 _INTEGER = re.compile(r"-?[0-9]+")
+_SHEET_PROTECTION = re.compile(
+    rb"<(?:[A-Za-z_][\w.\-]*:)?sheetProtection\b[^>]*\ssheet\s*=\s*[\"'](?:1|true)[\"']"
+)
 #: Quoted text and bracketed sections of a number format: not date or time tokens.
 _QUOTED = re.compile(r'"[^"]*"|\[[^\]]*\]|\\.')
 #: workbook.xml children that come after ``calcPr``, in the schema's order.
@@ -149,6 +152,11 @@ class SheetEntry:
 class _Styles:
     formats: list[int] = field(default_factory=list)  # numFmtId per cellXfs index
     codes: dict[int, str] = field(default_factory=dict)
+    locked: list[bool] = field(default_factory=list)  # per cellXfs index
+
+    def is_locked(self, index: int) -> bool:
+        """A cell format is locked unless it says otherwise, as Excel has it."""
+        return self.locked[index] if 0 <= index < len(self.locked) else True
 
 
 class Workbook:
@@ -169,11 +177,16 @@ class Workbook:
         root = parse_part(self.part, self.package.read(self.part))
         self.strict = root.tag.startswith("{" + _STRICT_MAIN + "}")
         self.date1904 = False
+        #: ``workbookProtection lockStructure``: no sheet may be added or renamed.
+        self.structure_locked = False
         self.relationships = {r.id: r for r in self.package.relationships(self.part)}
         self.sheets: list[SheetEntry] = []
         for child in root:
             if local(child.tag) == "workbookPr":
                 self.date1904 = child.get("date1904", "").lower() in ("1", "true")
+            if local(child.tag) == "workbookProtection":
+                lock = child.get("lockStructure", "").lower()
+                self.structure_locked = lock in ("1", "true")
             if local(child.tag) != "sheets":
                 continue
             for number, sheet in enumerate(child, start=1):
@@ -260,7 +273,12 @@ class Workbook:
         part = self.workbook_part("styles")
         if part is None:
             return styles
-        for child in parse_part(part, self.package.read(part)):
+        root = parse_part(part, self.package.read(part))
+        base: list[bool] = []  # cellStyleXfs: the named styles a cell format can inherit from
+        for child in root:
+            if local(child.tag) == "cellStyleXfs":
+                base = [_locked(item) is not False for item in child]
+        for child in root:
             name = local(child.tag)
             if name == "numFmts":
                 for item in child:
@@ -271,6 +289,11 @@ class Workbook:
                 for item in child:
                     number = item.get("numFmtId", "0")
                     styles.formats.append(int(number) if number.isdigit() else 0)
+                    own = _locked(item)
+                    parent = item.get("xfId", "0")
+                    index = int(parent) if parent.isdigit() else 0
+                    inherited = base[index] if index < len(base) else True
+                    styles.locked.append(own if own is not None else inherited)
         return styles
 
     def shared_strings(self, needed: set[int]) -> dict[int, str]:
@@ -292,6 +315,14 @@ class Workbook:
             if index >= last:
                 break
         return found
+
+
+def _locked(xf: ElementTree.Element) -> bool | None:
+    """An xf's own ``<protection locked>``: True or False, or None when it says nothing."""
+    protection = next((c for c in xf if local(c.tag) == "protection"), None)
+    if protection is None:
+        return None
+    return protection.get("locked", "1").lower() not in ("0", "false")
 
 
 def _string_item(element: ElementTree.Element) -> str:
@@ -474,14 +505,21 @@ def _sheet_infos(workbook: Workbook) -> tuple[SheetInfo, ...]:
     infos = []
     for entry in workbook.sheets:
         used = None
+        protected = False
         if entry.kind == "worksheet" and entry.part is not None:
-            used = _used_range(workbook.sheet_xml(entry.part))
+            xml = workbook.sheet_xml(entry.part)
+            used = _used_range(xml)
+            if xml is not None:
+                protected = xml.sheet_protected()
+            else:  # the slow path's sheet: a plain search, for the read only
+                protected = bool(_SHEET_PROTECTION.search(workbook.package.read(entry.part)))
         infos.append(
             SheetInfo(
                 name=entry.name[:31] or "?",
                 number=entry.number,
                 used_range=used,
                 hidden=entry.hidden,
+                protected=protected,
             )
         )
     return tuple(infos)
@@ -618,6 +656,7 @@ class XlsxEngine:
             _recalculate(workbook)
         if not workbook.package.changed:
             return EngineOutput(data=data, changed=False)
+        workbook.package.check_changed_parts()  # never a malformed part: refuse instead
         out = workbook.package.to_bytes()
         return EngineOutput(data=out, changed=out != data)
 
@@ -646,9 +685,18 @@ def _check_cells(
         pages = location.get("rowPageCount", "0") if location is not None else "0"
         top = box[0] - (int(pages) + 1 if pages.isdigit() and int(pages) > 0 else 0)
         pivots.append((max(top, 1), box[1], box[2], box[3]))
+    styles = workbook.styles() if sheet.sheet_protected() else None
     for (row, column), (_, number) in sorted(targets.items(), key=lambda t: t[1][1]):
         reason: UnsupportedReason | None = None
-        if any(_inside(row, column, box) for box in arrays):
+        if styles is not None:
+            # A protected sheet: only the cells its author unlocked may change. A new cell
+            # has no style, so it is locked, as in Excel.
+            style = sheet.style_of(row, column)
+            if style is None or styles.is_locked(style):
+                reason = "sheet_protected"
+        if reason is not None:
+            pass
+        elif any(_inside(row, column, box) for box in arrays):
             reason = "in_array_formula"
         elif (row, column) in masters:
             reason = "shared_formula_master"

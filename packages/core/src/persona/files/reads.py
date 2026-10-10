@@ -226,6 +226,8 @@ class SheetInfo(_Part):
     number: int = Field(ge=1)
     used_range: str | None = None
     hidden: bool = False
+    #: The sheet is protected: only the cells its author unlocked may be written.
+    protected: bool = False
 
 
 class CellRead(_Part):

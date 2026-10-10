@@ -187,10 +187,12 @@ class SheetXml:
                 self.prefix = tag.prefix
                 self.sheet_data = tag
                 if tag.empty:
-                    self.rows_start = self.rows_end = tag.end
+                    self.rows_start = self.rows_end = self.after_sheet_data = tag.end
                 else:
                     self.rows_start = tag.end
-                    self.rows_end, _ = _close(self.data, tag.qname, tag.end, len(self.data))
+                    self.rows_end, self.after_sheet_data = _close(
+                        self.data, tag.qname, tag.end, len(self.data)
+                    )
                 return
             if not tag.empty:
                 depth += 1
@@ -309,6 +311,34 @@ class SheetXml:
                 return None
         top, bottom = rows[0].number, rows[-1].number
         return f"{a1(top, left)}:{a1(bottom, right)}"
+
+    def style_of(self, row: int, column: int) -> int | None:
+        """The style index of the cell, 0 when it names none, or None when it is not there."""
+        index = self.find_row(row)
+        rows = self.rows
+        if index >= len(rows) or rows[index].number != row or rows[index].empty:
+            return None
+        for cell in self.cells(rows[index]):
+            if cell.column == column:
+                style = attributes(cell.attrs).get("s", "0")
+                return int(style) if style.isascii() and style.isdigit() else 0
+        return None
+
+    def sheet_protected(self) -> bool:
+        """Whether ``<sheetProtection sheet="1">`` (a child of the worksheet, after
+        ``sheetData`` as the schema places it) protects this sheet."""
+        depth = 1  # inside the worksheet, after sheetData
+        for tag in tags(self.data, self.after_sheet_data):
+            if tag.closing:
+                depth -= 1
+                if depth <= 0:
+                    return False
+                continue
+            if depth == 1 and tag.local == b"sheetProtection":
+                return attributes(tag.attrs).get("sheet", "").lower() in ("1", "true")
+            if not tag.empty:
+                depth += 1
+        return False
 
     # ----- reading ----------------------------------------------------------------------
 

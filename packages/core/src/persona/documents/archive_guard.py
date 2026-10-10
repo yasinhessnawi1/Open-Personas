@@ -72,6 +72,7 @@ __all__ = [
     "MAX_XML_ELEMENTS",
     "MAX_XML_PART_BYTES",
     "check_ooxml_archive",
+    "is_encrypted_office_file",
 ]
 
 #: The most entries one archive may hold. A large real workbook or document has a few
@@ -198,6 +199,22 @@ class _ElementBudget:
 
     def __init__(self) -> None:
         self.used = 0
+
+
+#: An OLE compound file starts with these bytes. Office saves a password-protected
+#: document as one, holding the encrypted package in a stream named ``EncryptedPackage``.
+OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+_ENCRYPTED_PACKAGE = "EncryptedPackage".encode("utf-16-le")
+
+
+def is_encrypted_office_file(data: bytes) -> bool:
+    """Whether ``data`` is a password-protected Office document (xlsx, docx, pptx).
+
+    Such a file is an OLE compound file, not a zip, with an ``EncryptedPackage`` stream
+    (its name stored in UTF-16 in the directory). A legacy binary ``.xls`` or ``.doc`` is
+    an OLE file too, but without that stream: it is not called encrypted.
+    """
+    return data.startswith(OLE_MAGIC) and _ENCRYPTED_PACKAGE in data
 
 
 def check_ooxml_archive(path: Path, *, document_format: str) -> None:

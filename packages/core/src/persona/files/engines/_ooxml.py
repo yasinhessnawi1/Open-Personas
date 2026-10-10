@@ -22,8 +22,9 @@ from typing import TYPE_CHECKING
 from urllib.parse import unquote
 from xml.etree import ElementTree
 
+from persona.documents.archive_guard import is_encrypted_office_file
 from persona.documents.errors import CorruptDocumentError
-from persona.files.errors import UnsupportedFileOperationError
+from persona.files.errors import FileEditWouldDamageError, UnsupportedFileOperationError
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -34,6 +35,8 @@ __all__ = [
     "Tag",
     "a1",
     "attributes",
+    "children",
+    "close_start",
     "column_letters",
     "column_number",
     "local",
@@ -45,6 +48,7 @@ __all__ = [
     "splice",
     "tags",
     "top_level",
+    "with_attributes",
     "xml_escape",
     "xml_unescape",
     "xstring_escape",
@@ -243,6 +247,59 @@ def top_level(data: bytes) -> tuple[Tag, list[Element], int]:
     )
 
 
+def children(data: bytes, element: Element) -> list[Element]:
+    """The direct children of a top-level element (or of any element found the same way)."""
+    if element.open.empty:
+        return []
+    found: list[Element] = []
+    stack: list[Tag] = []
+    close = close_start(data, element)
+    for tag in tags(data, element.open.end, close):
+        if tag.closing:
+            if not stack:
+                raise UnsupportedFileOperationError(
+                    kind="xlsx", reason="unsupported_layout", detail="unbalanced tags"
+                )
+            opened = stack.pop()
+            if not stack:
+                found.append(Element(open=opened, end=tag.end))
+        elif tag.empty:
+            if not stack:
+                found.append(Element(open=tag, end=tag.end))
+        else:
+            stack.append(tag)
+    return found
+
+
+def close_start(data: bytes, element: Element) -> int:
+    """Where the element's closing tag starts (its end, for an empty element)."""
+    if element.open.empty:
+        return element.end
+    return data.rfind(b"<", element.open.end, element.end)
+
+
+def with_attributes(tag: Tag, values: dict[bytes, str]) -> bytes:
+    """``tag`` written again with each attribute in ``values`` set (added at the end when it
+    was not there); every other attribute keeps its bytes."""
+    attrs = tag.attrs
+    for name, value in values.items():
+        escaped = xml_escape(value, attribute=True).encode("utf-8")
+        pattern = re.compile(rb"(\s+" + re.escape(name) + rb"\s*=\s*)(?:\"[^\"]*\"|'[^']*')")
+        match = pattern.search(attrs)
+        if match is None:
+            attrs = attrs + b" " + name + b'="' + escaped + b'"'
+        else:
+            attrs = (
+                attrs[: match.start()]
+                + match.group(1)
+                + b'"'
+                + escaped
+                + b'"'
+                + attrs[match.end() :]
+            )
+    return b"<" + tag.qname + attrs + (b"/>" if tag.empty else b">")
+
+
 def splice(data: bytes, changes: list[tuple[int, int, bytes]]) -> bytes:
     """``data`` with each ``(start, end, replacement)`` applied; spans may not overlap."""
     if not changes:
@@ -348,6 +405,8 @@ class Package:
     """A zip package: its parts in order, what an edit changed, and the bytes to write."""
 
     def __init__(self, data: bytes) -> None:
+        if is_encrypted_office_file(data):
+            raise FileEditWouldDamageError(kind="xlsx", reason="encrypted")
         try:
             self._zip = zipfile.ZipFile(io.BytesIO(data))
             self._infos = self._zip.infolist()
@@ -424,6 +483,15 @@ class Package:
         else:
             self._removed.add(stored)
             self._changed.pop(stored, None)
+
+    def check_changed_parts(self) -> None:
+        """Parse every XML part an edit changed or added, except sheets over 8 MiB (their
+        splices are checked by the scanner): a malformed result is corrupt, never written."""
+        for name in [*self._changed, *self._added]:
+            data = self.read(name)
+            is_xml = name.endswith((".xml", ".rels")) or self.content_type(name).endswith("xml")
+            if is_xml and len(data) <= 8 * 1024 * 1024:
+                parse_part(name, data)
 
     @property
     def changed(self) -> bool:

@@ -25,7 +25,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from persona.documents.archive_guard import check_ooxml_archive
+from persona.documents.archive_guard import check_ooxml_archive, is_encrypted_office_file
 from persona.documents.errors import (
     CorruptDocumentError,
     MissingDependencyError,
@@ -102,10 +102,14 @@ def _run(job: InspectJob | RenderJob | EditJob) -> dict[str, Any]:
     size = path.stat().st_size
     if size > edit_byte_cap(job.kind):
         raise FileTooLargeError(kind=job.kind, size_bytes=size)
+    data = path.read_bytes()
     if job.kind in _OOXML_KINDS:
+        if is_encrypted_office_file(data):
+            # A password-protected Office file is an OLE container, not a zip: say so,
+            # instead of letting the archive guard call it corrupt.
+            raise FileEditWouldDamageError(kind=job.kind, reason="encrypted")
         check_ooxml_archive(path, document_format=job.kind)
     engine = engine_for(job.kind)
-    data = path.read_bytes()
     if isinstance(job, InspectJob):
         return InspectReply(job_id=job.job_id, read=engine.inspect(data, job.window)).model_dump(
             mode="json"

@@ -13,7 +13,8 @@ PKG_REL = "http://schemas.openxmlformats.org/package/2006/relationships"
 SHEET_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"
 MAIN_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"
 
-#: cellXfs: 0 General, 1 a date (numFmtId 14), 2 a custom date-time, 3 a time, 4 a percentage.
+#: cellXfs: 0 General, 1 a date (numFmtId 14), 2 a custom date-time, 3 a time, 4 a percentage,
+#: 5 unlocked by its own protection, 6 unlocked by the named style it inherits from.
 STYLES = (
     f'<styleSheet xmlns="{MAIN}"><numFmts count="2">'
     '<numFmt numFmtId="164" formatCode="yyyy-mm-dd hh:mm"/>'
@@ -21,10 +22,15 @@ STYLES = (
     '<fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>'
     '<fills count="1"><fill><patternFill patternType="none"/></fill></fills>'
     '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
-    '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
-    '<cellXfs count="5"><xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="164"/>'
-    '<xf numFmtId="165"/><xf numFmtId="10"/></cellXfs>'
-    '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>'
+    '<cellStyleXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>'
+    '<xf numFmtId="0" fontId="0" fillId="0" borderId="0"><protection locked="0"/></xf>'
+    "</cellStyleXfs>"
+    '<cellXfs count="7"><xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="164"/>'
+    '<xf numFmtId="165"/><xf numFmtId="10"/>'
+    '<xf numFmtId="0" applyProtection="1"><protection locked="0"/></xf>'
+    '<xf numFmtId="0" xfId="1"/></cellXfs>'
+    '<cellStyles count="2"><cellStyle name="Normal" xfId="0" builtinId="0"/>'
+    '<cellStyle name="Input" xfId="1"/></cellStyles>'
     "</styleSheet>"
 )
 
