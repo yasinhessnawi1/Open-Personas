@@ -129,7 +129,29 @@ def _error(kind: str, exc: BaseException) -> dict[str, Any]:
 
 
 def _run_job(job: dict[str, Any]) -> tuple[dict[str, Any], bool]:
-    """Parse one job. Returns the reply and whether this process should exit after it."""
+    """Run one job. Returns the reply and whether this process should exit after it.
+
+    ``type`` picks the job: ``parse`` (T0's), or ``inspect``, ``render`` and ``edit``
+    (FV0's file jobs, :mod:`persona_api.document_worker.file_jobs`).
+    """
+    job_type = job.get("type")
+    if job_type == "parse":
+        return _run_parse(job)
+    if job_type in ("inspect", "render", "edit"):
+        from persona_api.document_worker.file_jobs import run_file_job  # noqa: PLC0415
+
+        return run_file_job(job)
+    return {
+        "kind": "error",
+        "error": "internal",
+        "message": "the worker does not know this job type",
+        "context": {"type": str(job_type)[:40]},
+        "exception": "",
+    }, False
+
+
+def _run_parse(job: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    """Parse one file."""
     from persona.documents.errors import (  # noqa: PLC0415
         CorruptDocumentError,
         MissingDependencyError,
@@ -160,6 +182,7 @@ def _run_job(job: dict[str, Any]) -> tuple[dict[str, Any], bool]:
     return (
         {
             "kind": "ok",
+            "type": "parse",
             "parse_result": parsed.parse_result.model_dump(mode="json"),
             "page_images": [str(p) for p in parsed.page_images],
         },
@@ -168,7 +191,7 @@ def _run_job(job: dict[str, Any]) -> tuple[dict[str, Any], bool]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Serve parse jobs until stdin closes."""
+    """Serve jobs until stdin closes."""
     parser = argparse.ArgumentParser(prog="persona-document-worker")
     parser.add_argument("--memory-bytes", type=int, default=0)
     parser.add_argument("--cpu-seconds", type=int, default=0)
@@ -179,7 +202,9 @@ def main(argv: list[str] | None = None) -> int:
     applied = _apply_limits(args.memory_bytes, args.cpu_seconds)
     applied["oom_first"] = sys.platform.startswith("linux") and _volunteer_for_the_oom_killer()
     _quiet()
-    # Import the parsers now, under the limits, so the first job does not pay for it.
+    # Import the parsers and the file contract now, under the limits, so the first job
+    # does not pay for it. The engines' libraries load with the first job of their kind.
+    import persona_api.document_worker.file_jobs  # noqa: F401, PLC0415
     import persona_api.document_worker.untrusted  # noqa: F401, PLC0415
 
     write_frame(frames, {"kind": "ready", "pid": os.getpid(), "limits": applied})

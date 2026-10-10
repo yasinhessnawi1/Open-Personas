@@ -23,6 +23,7 @@ _PNG = b"\x89PNG\r\n\x1a\n"
 def _ok(job: dict[str, object], text: str = "plain", pages: list[str] | None = None) -> dict:
     return {
         "kind": "ok",
+        "type": "parse",
         "leaving": False,
         "job_id": job.get("job_id"),
         "parse_result": {
@@ -34,6 +35,116 @@ def _ok(job: dict[str, object], text: str = "plain", pages: list[str] | None = N
         },
         "page_images": pages or [],
     }
+
+
+def _hash(data: bytes) -> str:
+    import hashlib
+
+    return hashlib.blake2b(data, digest_size=16).hexdigest()
+
+
+def _text_read(kind: str = "txt") -> dict:
+    return {
+        "kind": kind,
+        "encoding": "utf-8",
+        "line_ending": "lf",
+        "total_lines": 1,
+        "window": {"type": "lines", "start_line": 1, "line_count": 200},
+        "lines": [{"number": 1, "text": "from the fake worker"}],
+    }
+
+
+def _file_job(job: dict[str, object], frames: object, mode: str) -> None:
+    """FV0 T2: the file jobs, answered well or badly on request (the input holds the mode)."""
+    job_id = job.get("job_id")
+    out_dir = Path(str(job.get("output_dir") or "/nonexistent"))
+    if mode == "file:inspect_ok":
+        reply = {"kind": "ok", "type": "inspect", "job_id": job_id, "read": _text_read()}
+    elif mode == "file:render_ok":
+        reply = {
+            "kind": "ok",
+            "type": "render",
+            "job_id": job_id,
+            "rendered": {"kind": "txt", "text": "rendered by the fake"},
+        }
+    elif mode.startswith("file:edit_ok"):
+        data = b"edited by the fake worker\n"
+        target = out_dir / "out.txt"
+        target.write_bytes(data)
+        reply = {
+            "kind": "ok",
+            "type": "edit",
+            "job_id": job_id,
+            "changed": True,
+            "output_path": str(target),
+            "size_bytes": len(data),
+            "content_hash": _hash(data),
+            "parse_result": {"sections": [{"text": "edited"}]},
+        }
+        if mode == "file:edit_ok_outside":
+            outside = out_dir.parent / "elsewhere.txt"
+            outside.write_bytes(data)
+            reply["output_path"] = str(outside)
+        elif mode == "file:edit_ok_wrong_hash":
+            reply["content_hash"] = "0" * 32
+        elif mode == "file:edit_ok_symlink":
+            target.unlink()
+            secret = out_dir.parent / "secret.txt"
+            secret.write_bytes(data)
+            target.symlink_to(secret)
+        elif mode == "file:edit_ok_sections":
+            reply["parse_result"] = {"sections": [{"text": "w"}] * 200_001}
+    elif mode == "file:unchanged":
+        data = Path(str(job["path"])).read_bytes()
+        reply = {
+            "kind": "ok",
+            "type": "edit",
+            "job_id": job_id,
+            "changed": False,
+            "size_bytes": len(data),
+            "content_hash": _hash(data),
+        }
+    elif mode == "file:wrong_type":
+        reply = {
+            "kind": "ok",
+            "type": "render",
+            "job_id": job_id,
+            "rendered": {"kind": "txt", "text": "a render for an inspect"},
+        }
+    elif mode == "file:wrong_kind":
+        reply = {"kind": "ok", "type": "inspect", "job_id": job_id, "read": _text_read("md")}
+    elif mode == "file:refusal":
+        reply = {
+            "kind": "error",
+            "job_id": job_id,
+            "error": "unsupported_operation",
+            "message": "x",
+            "context": {"reason": "out_of_range", "op": "replace_lines", "operation_number": "2"},
+        }
+    elif mode == "file:bogus_refusal":
+        reply = {
+            "kind": "error",
+            "job_id": job_id,
+            "error": "would_damage",
+            "message": "x",
+            "context": {"reason": "made_up"},
+        }
+    elif mode == "file:scratch":
+        listing = sorted(p.name for p in Path(str(job["path"])).parent.iterdir())
+        reply = {
+            "kind": "ok",
+            "type": "render",
+            "job_id": job_id,
+            "rendered": {"kind": "txt", "text": json.dumps(listing)},
+        }
+    else:
+        reply = {
+            "kind": "error",
+            "job_id": job_id,
+            "error": "internal",
+            "message": f"unknown file mode {mode}",
+        }
+    write_frame(frames, reply)  # type: ignore[arg-type]
 
 
 def _recon() -> str:
@@ -64,6 +175,9 @@ def main() -> None:
         if job is None:
             return
         mode = Path(str(job["path"])).read_text().strip()
+        if mode.startswith("file:"):
+            _file_job(job, frames, mode)
+            continue
         render = Path(str(job["render_dir"])) if job.get("render_dir") else None
         if mode == "echo":
             write_frame(frames, _ok(job))

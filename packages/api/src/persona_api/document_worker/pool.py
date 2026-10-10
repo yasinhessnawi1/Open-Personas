@@ -1,7 +1,9 @@
 """The api side of untrusted document parsing: a small pool of worker processes (D-FV0-31).
 
 Every untrusted parse (an upload, and the re-parse of an older whole-inject document
-that has no stored text) runs in a worker process started by this pool:
+that has no stored text), and every FV0 file job (inspect, render and edit: the file
+engines open the same untrusted bytes with the same libraries, re-plan 2(b)), runs in a
+worker process started by this pool:
 
 - **A fresh interpreter.** ``python -P -m persona_api.document_worker.worker``, never a
   fork of the api. Its environment is an allowlist (:data:`WORKER_ENV_ALLOWLIST`), so it
@@ -50,6 +52,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -75,7 +78,16 @@ from persona.documents.parsers import (
 from persona.documents.parsers.csv import ROW_CAP_ENV_VAR
 from persona.documents.parsers.pdf import NO_TEXT_LAYER_THRESHOLD_ENV_VAR
 from persona.errors import PersonaError
+from persona.files.errors import (
+    FileEditWouldDamageError,
+    FileTooLargeError,
+    UnsupportedFileOperationError,
+)
+from persona.files.jobs import EditReply, InspectReply, RenderReply, WorkerError, WorkerReply
+from persona.files.limits import edit_byte_cap
+from persona.files.refusals import DAMAGE_REASONS, UNSUPPORTED_REASONS
 from persona.logging import get_logger
+from pydantic import TypeAdapter
 
 from persona_api.document_worker.admission import (
     DocumentAdmission,
@@ -84,12 +96,18 @@ from persona_api.document_worker.admission import (
     DocumentUploadInProgressError,
     UploadLease,
 )
+from persona_api.document_worker.file_jobs import OUTPUT_SUFFIX_BY_KIND, content_hash
 from persona_api.document_worker.protocol import read_frame, write_frame
 from persona_api.document_worker.untrusted import ParsedDocument, resolve_raster_dpi
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
     from concurrent.futures import Future
+
+    from persona.files.kinds import EditableKind
+    from persona.files.operations import FileEdit
+    from persona.files.reads import FileRead, RenderedText
+    from persona.files.windows import ReadWindow
 
 __all__ = [
     "CPU_SECONDS",
@@ -110,6 +128,8 @@ __all__ = [
     "DocumentParserBusyError",
     "DocumentParserUnavailableError",
     "DocumentUploadInProgressError",
+    "FILE_JOB_WAIT_SECONDS",
+    "FileEditOutcome",
     "ParsePurpose",
     "ProcessDocumentParser",
     "upload_wait_from_env",
@@ -122,6 +142,28 @@ _log = get_logger("api.document_worker")
 #: Why a parse is run: an upload (one per user at a time) or the re-parse of a stored
 #: document that has no extracted-text sidecar (exempt from the per-user limit).
 ParsePurpose = Literal["upload", "reparse"]
+
+#: The longest an inspect, render or edit waits for a worker (as an upload does).
+FILE_JOB_WAIT_SECONDS: float = 15.0
+
+_REPLY: TypeAdapter[Any] = TypeAdapter(WorkerReply)
+
+
+@dataclass(frozen=True)
+class FileEditOutcome:
+    """An edit run in a worker.
+
+    ``data`` is the new bytes when ``changed``, else None. ``content_hash`` and
+    ``size_bytes`` describe the bytes the file now has; the api computed the hash itself
+    from the output it read back. ``parse_result`` is the new text, when asked for.
+    """
+
+    changed: bool
+    data: bytes | None
+    content_hash: str
+    size_bytes: int
+    parse_result: ParseResult | None
+
 
 #: The worker's module, run with ``python -P -m``.
 WORKER_MODULE: str = "persona_api.document_worker.worker"
@@ -211,6 +253,46 @@ class DocumentParserBusyError(PersonaError):
 
 class DocumentParserUnavailableError(PersonaError):
     """A worker could not be started, or the pool is closed."""
+
+
+def _window_json(window: ReadWindow | None) -> dict[str, Any] | None:
+    return window.model_dump(mode="json") if window is not None else None
+
+
+def _file_limit_refusal(failure: str, kind: str) -> CorruptDocumentError:
+    return CorruptDocumentError(
+        "this file could not be processed within the limits for documents",
+        context={"format": kind, "reason": "file_limit", "limit": failure},
+    )
+
+
+def _refusal(error: WorkerError, kind: str) -> PersonaError | None:
+    """The typed refusal a worker's error stands for, or None for a failure or a limit.
+
+    A refusal whose fields are not the contract's (a compromised worker) is a failure.
+    """
+    context = error.context
+    reason = context.get("reason", "")
+    if error.error == "unsupported":
+        return UnsupportedFormatError(error.message, context=context)
+    if error.error == "corrupt":
+        return CorruptDocumentError(error.message, context=context)
+    if error.error == "missing_dependency":
+        return MissingDependencyError(error.message, context=context)
+    if error.error == "would_damage" and reason in DAMAGE_REASONS:
+        return FileEditWouldDamageError(kind=kind, reason=reason)  # type: ignore[arg-type]
+    if error.error == "unsupported_operation" and reason in UNSUPPORTED_REASONS:
+        number = context.get("operation_number", "")
+        return UnsupportedFileOperationError(
+            kind=kind,
+            reason=reason,  # type: ignore[arg-type]
+            op=context.get("op", "")[:40],
+            operation_number=int(number) if number.isdigit() and int(number) >= 1 else None,
+        )
+    if error.error == "too_large":
+        size = context.get("size_bytes", "")
+        return FileTooLargeError(kind=kind, size_bytes=int(size) if size.isdigit() else 0)
+    return None
 
 
 def worker_environment(environ: Mapping[str, str]) -> dict[str, str]:
@@ -374,6 +456,7 @@ class ProcessDocumentParser:
         queue_depth: int = QUEUE_DEPTH,
         upload_wait_seconds: float | None = None,
         reparse_wait_seconds: float = REPARSE_WAIT_SECONDS,
+        file_job_wait_seconds: float = FILE_JOB_WAIT_SECONDS,
         retry_after_seconds: int = RETRY_AFTER_SECONDS,
         start_timeout_seconds: float = START_TIMEOUT_SECONDS,
         admission: DocumentAdmission | None = None,
@@ -391,6 +474,7 @@ class ProcessDocumentParser:
             upload_wait_seconds if upload_wait_seconds is not None else upload_wait_from_env()
         )
         self._reparse_wait_seconds = reparse_wait_seconds
+        self._file_job_wait_seconds = file_job_wait_seconds
         self._retry_after_seconds = retry_after_seconds
         self._start_timeout_seconds = start_timeout_seconds
         self._slots: tuple[_Slot, ...] = tuple(_Slot() for _ in range(count))
@@ -475,6 +559,7 @@ class ProcessDocumentParser:
             wait = self._upload_wait_seconds if purpose == "upload" else self._reparse_wait_seconds
             slot = await self._acquire(loop, wait, owner_id)
             job = {
+                "type": "parse",
                 "job_id": uuid.uuid4().hex,
                 "path": str(path),
                 "render_dir": str(render_dir) if render_dir is not None else None,
@@ -498,6 +583,211 @@ class ProcessDocumentParser:
             if own_lease is not None:
                 own_lease.release()
         return self._parsed(outcome, path=path)
+
+    # ----- the file jobs: inspect, render and edit (FV0 T2) ---------------------------
+
+    async def inspect_file(
+        self,
+        data: bytes,
+        *,
+        kind: EditableKind,
+        window: ReadWindow | None,
+        owner_id: str,
+    ) -> FileRead:
+        """Read ``data`` as a ``kind`` file through ``window``, in a worker process.
+
+        Raises:
+            FileTooLargeError: Larger than an edit opens for this kind.
+            UnsupportedFormatError: No engine for this kind (``reason`` ``no_engine``).
+            CorruptDocumentError: Not a file of this kind, or the archive guard refused
+                it, or the job hit a worker limit (``reason`` ``file_limit``).
+            FileEditWouldDamageError, UnsupportedFileOperationError: As the engine refuses.
+            MissingDependencyError, DocumentParseBudgetError, DocumentParseCooldownError,
+            DocumentParserBusyError, DocumentParserUnavailableError: As for a parse.
+        """
+        job = {"type": "inspect", "kind": kind, "window": _window_json(window)}
+        reply, _ = await self._file_job(job, data, kind=kind, owner_id=owner_id)
+        assert isinstance(reply, InspectReply)  # noqa: S101 (checked in the waiter thread)
+        return reply.read
+
+    async def render_file(
+        self,
+        data: bytes,
+        *,
+        kind: EditableKind,
+        window: ReadWindow | None,
+        owner_id: str,
+    ) -> RenderedText:
+        """Render ``data`` as a ``kind`` file through ``window``, in a worker process.
+
+        Raises:
+            As :meth:`inspect_file`.
+        """
+        job = {"type": "render", "kind": kind, "window": _window_json(window)}
+        reply, _ = await self._file_job(job, data, kind=kind, owner_id=owner_id)
+        assert isinstance(reply, RenderReply)  # noqa: S101 (checked in the waiter thread)
+        return reply.rendered
+
+    async def edit_file(
+        self,
+        data: bytes,
+        *,
+        edit: FileEdit,
+        owner_id: str,
+        extract_text: bool = False,
+    ) -> FileEditOutcome:
+        """Apply ``edit`` to ``data`` in a worker process; the new bytes come back.
+
+        With ``extract_text`` the worker also re-extracts the new text, as a parse would
+        (an edited document's text, for its index).
+
+        Raises:
+            As :meth:`inspect_file`.
+        """
+        job = {
+            "type": "edit",
+            "kind": edit.kind,
+            "edit": edit.model_dump(mode="json"),
+            "extract_text": extract_text,
+        }
+        reply, output = await self._file_job(job, data, kind=edit.kind, owner_id=owner_id)
+        assert isinstance(reply, EditReply)  # noqa: S101 (checked in the waiter thread)
+        return FileEditOutcome(
+            changed=reply.changed,
+            data=output,
+            content_hash=reply.content_hash,
+            size_bytes=reply.size_bytes,
+            parse_result=(
+                self._checked_result(reply.parse_result.model_dump(mode="json"))
+                if reply.parse_result is not None
+                else None
+            ),
+        )
+
+    async def _file_job(
+        self, job: dict[str, Any], data: bytes, *, kind: str, owner_id: str
+    ) -> tuple[InspectReply | RenderReply | EditReply, bytes | None]:
+        """Run one file job: admission, a worker, its scratch directory, the reply's checks."""
+        if len(data) > edit_byte_cap(kind):
+            raise FileTooLargeError(kind=kind, size_bytes=len(data))
+        if self._closed:
+            msg = "the document parser is shut down"
+            raise DocumentParserUnavailableError(msg, context={"reason": "closed"})
+        self.admission.check(owner_id)
+        loop = asyncio.get_running_loop()
+        slot = await self._acquire(loop, self._file_job_wait_seconds, owner_id)
+        # The worker reads the input and writes the output in a directory of the job's
+        # own, removed when the worker is done with the job (even if this call is
+        # cancelled meanwhile).
+        scratch = Path(tempfile.mkdtemp(prefix="persona-filejob-"))
+        job = {
+            **job,
+            "job_id": uuid.uuid4().hex,
+            "path": str(scratch / f"in{OUTPUT_SUFFIX_BY_KIND[kind]}"),
+        }
+        if job["type"] == "edit":
+            job["output_dir"] = str(scratch / "out")
+        try:
+            done = self._threads().submit(self._run_file_job, slot, job, owner_id, data, scratch)
+        except BaseException:
+            shutil.rmtree(scratch, ignore_errors=True)
+            self._release(slot)
+            raise
+        done.add_done_callback(functools.partial(self._job_done, loop, slot, owner_id, None))
+        outcome = await asyncio.wrap_future(done)
+        return self._file_result(outcome, kind=kind)
+
+    def _run_file_job(
+        self,
+        slot: _Slot,
+        job: dict[str, Any],
+        owner_id: str,
+        data: bytes,
+        scratch: Path,
+    ) -> dict[str, Any]:
+        """Write the input, run the job, read the output back; always remove the scratch."""
+        try:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(job["path"], flags, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+            if job["type"] == "edit":
+                Path(job["output_dir"]).mkdir(mode=0o700)
+            return self._run_job(slot, job, owner_id)
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+
+    @staticmethod
+    def _checked_file_reply(reply: dict[str, Any], job: dict[str, Any]) -> dict[str, Any]:
+        """A file job's reply, validated against the job it answers; raises if it is not.
+
+        An ok reply must be the contract's reply for this job's type and kind; an edit's
+        output must be one regular file directly in the job's output directory, no larger
+        than the kind's edit size, whose hash and size the api computes itself and
+        compares with the reply's. The output's bytes are read here, before the scratch
+        directory goes.
+        """
+        raw_result = reply.get("parse_result")
+        if isinstance(raw_result, dict):
+            for field in ("sections", "sheet_names"):
+                items = raw_result.get(field)
+                if isinstance(items, list) and len(items) > MAX_DOCUMENT_SECTIONS:
+                    msg = f"the edit's text has too many {field}"
+                    raise ValueError(msg)
+        model = _REPLY.validate_python(reply)
+        if isinstance(model, WorkerError):
+            return {"kind": "error", "model": model, "leaving": model.leaving}
+        if model.type != job["type"]:
+            msg = "the reply answers another job type"
+            raise ValueError(msg)
+        kind = job["kind"]
+        if isinstance(model, InspectReply) and model.read.kind != kind:
+            msg = "the read is of another kind"
+            raise ValueError(msg)
+        if isinstance(model, RenderReply) and model.rendered.kind != kind:
+            msg = "the render is of another kind"
+            raise ValueError(msg)
+        if isinstance(model, EditReply) and model.changed:
+            output_dir = Path(job["output_dir"])
+            output = Path(str(model.output_path))
+            if output.parent != output_dir:
+                msg = "the edit's output is outside its output directory"
+                raise ValueError(msg)
+            status = output.lstat()
+            if not stat.S_ISREG(status.st_mode):
+                msg = "the edit's output is not a regular file"
+                raise ValueError(msg)
+            if status.st_size > edit_byte_cap(kind) or status.st_size != model.size_bytes:
+                msg = "the edit's output is not the size the reply says"
+                raise ValueError(msg)
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(output, flags)
+            with os.fdopen(fd, "rb") as handle:
+                data = handle.read(edit_byte_cap(kind) + 1)
+            if len(data) != model.size_bytes or content_hash(data) != model.content_hash:
+                msg = "the edit's output is not the bytes the reply describes"
+                raise ValueError(msg)
+            return {"kind": "ok", "model": model, "output": data, "leaving": model.leaving}
+        return {"kind": "ok", "model": model, "output": None, "leaving": model.leaving}
+
+    def _file_result(
+        self, outcome: dict[str, Any], *, kind: str
+    ) -> tuple[InspectReply | RenderReply | EditReply, bytes | None]:
+        """A file job's reply and an edit's output bytes, or raise what the worker refused."""
+        if outcome.get("kind") == "ok":
+            model: InspectReply | RenderReply | EditReply = outcome["model"]
+            output: bytes | None = outcome.get("output")
+            return model, output
+        if outcome.get("kind") == "error":
+            error: WorkerError = outcome["model"]
+            refusal = _refusal(error, kind)
+            if refusal is not None:
+                raise refusal
+            _log.warning("file job failed in the worker: {} ({})", error.error, error.exception)
+            raise _file_limit_refusal(error.error, kind)
+        failure = str(outcome.get("failure") or "crashed")
+        _log.warning("file job worker ended: {} pid={}", failure, outcome.get("pid"))
+        raise _file_limit_refusal(failure, kind)
 
     async def aclose(self) -> None:
         """Kill every worker and stop the waiter threads."""
@@ -680,11 +970,28 @@ class ProcessDocumentParser:
         if reply is not None and reply.get("kind") != "ok":
             _clear_render_dir(job.get("render_dir"))
         assert reply is not None  # noqa: S101 (_exchange returns one or the other)
-        if reply.get("kind") == "ok":
+        if job.get("type") != "parse":
+            # An inspect, render or edit job: its reply is checked against the job it
+            # answers, here in the waiter thread, so a bad one kills the worker (F8).
+            try:
+                reply = self._checked_file_reply(reply, job)
+            except Exception:  # noqa: BLE001 (any malformed reply)
+                slot.worker = None
+                _kill(worker)
+                return {
+                    "kind": "failed",
+                    "failure": "reply",
+                    "pid": worker.process.pid,
+                    "cpu_seconds": cpu,
+                }
+        elif reply.get("kind") == "ok":
             # Built here, in the waiter thread, so a reply that is not a valid result kills
             # the worker that sent it (F8) instead of failing later with the worker kept.
             render_dir = job.get("render_dir")
             try:
+                if reply.get("type") != "parse":
+                    msg = "the reply is not a parse reply"
+                    raise ValueError(msg)  # noqa: TRY301 (handled below like any bad reply)
                 reply["parsed"] = ParsedDocument(
                     parse_result=self._checked_result(reply["parse_result"]),
                     page_images=self._page_images(

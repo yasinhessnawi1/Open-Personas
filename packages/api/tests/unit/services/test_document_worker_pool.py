@@ -977,7 +977,9 @@ class TestRepliesBecomeDomainErrors:
 
         monkeypatch.setitem(sys.modules, "docx", None)
         source = genuine(tmp_path / "sample.docx", "sample.docx")
-        reply, leave = worker._run_job({"path": str(source), "render_dir": None, "dpi": 150})
+        reply, leave = worker._run_job(
+            {"type": "parse", "path": str(source), "render_dir": None, "dpi": 150}
+        )
         assert reply["error"] == "missing_dependency"
         assert reply["context"]["install_hint"] == "pip install persona-core[documents]"
         assert leave is False
