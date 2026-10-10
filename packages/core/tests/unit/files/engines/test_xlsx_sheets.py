@@ -69,7 +69,7 @@ def _changed(before: bytes, after: bytes) -> set[str]:
 PROTECTION = '<sheetProtection sheet="1" objects="1" scenarios="1"/>'
 FORM = (
     '<row r="1"><c r="A1"><v>1</v></c><c r="B1" s="5"><v>2</v></c><c r="C1" s="6"/>'
-    '<c r="D1" s="4"><v>3</v></c></row>'
+    '<c r="D1" s="4"><v>3</v></c><c r="E1" s="7"><v>4</v></c></row>'
 )
 
 
@@ -84,6 +84,7 @@ def _form(protection: str = PROTECTION) -> bytes:
         ("D1", False),  # a percentage style, locked by default
         ("B1", True),  # its format says locked="0"
         ("C1", True),  # its format inherits locked="0" from the named style it uses
+        ("E1", False),  # a protection that only hides: locked is its default
         ("E9", False),  # a new cell has no style: locked, as in Excel
     ],
 )
@@ -125,6 +126,21 @@ def test_a_real_protected_sheet_keeps_its_author_s_rule() -> None:
     assert _read(out, CellWindow(sheet="Form", cell_range="B1")).cells[0].value == "Ada"
     for ref in ("A1", "B2", "C3"):
         assert _refused(data, _set("Form", {"ref": ref, "value": 1})).reason == "sheet_protected"
+
+
+# ----- a character reference that is not a character ----------------------------------
+
+
+@pytest.mark.parametrize("reference", ["&#99999999999;", "&#x110000;"])
+def test_a_reference_past_unicode_is_corrupt_on_every_path(reference: str) -> None:
+    other = f'<row r="1"><c r="A1"><f>Data!A1&amp;"{reference}"</f></c></row>'
+    data = Book([("Data", sheet("")), ("Other", sheet(other))]).build()
+    with pytest.raises(CorruptDocumentError):
+        XLSX.apply(data, edit("xlsx", _rename("Data", "Renamed")))
+    with pytest.raises(CorruptDocumentError):
+        XLSX.inspect(data, CellWindow(sheet="Other", cell_range="A1"))
+    with pytest.raises(CorruptDocumentError):
+        XLSX.apply(data, edit("xlsx", _set("Other", {"ref": "B1", "value": 1})))
 
 
 # ----- encrypted files ------------------------------------------------------------------

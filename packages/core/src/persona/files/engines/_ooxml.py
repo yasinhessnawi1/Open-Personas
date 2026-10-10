@@ -130,12 +130,25 @@ def parse_range(ref: str) -> tuple[int, int, int, int] | None:
 
 
 def xml_unescape(text: str) -> str:
+    """``text`` with its entity and character references resolved.
+
+    A character reference past Unicode's range (``&#99999999999;``) is not XML: it is
+    refused as corrupt here, so no caller ever sees a raw ``OverflowError`` or
+    ``ValueError``.
+    """
+
     def _one(match: re.Match[str]) -> str:
         name = match.group(1)
-        if name.startswith("#x"):
-            return chr(int(name[2:], 16))
-        if name.startswith("#"):
-            return chr(int(name[1:]))
+        try:
+            if name.startswith("#x"):
+                return chr(int(name[2:], 16))
+            if name.startswith("#"):
+                return chr(int(name[1:]))
+        except (OverflowError, ValueError) as exc:
+            raise CorruptDocumentError(
+                "this workbook has a character reference that is not a character",
+                context={"format": "xlsx", "reason": "malformed_xml"},
+            ) from exc
         return _NAMED[name]
 
     return _ENTITY.sub(_one, text)

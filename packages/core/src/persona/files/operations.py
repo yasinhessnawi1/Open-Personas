@@ -161,8 +161,15 @@ def _in_paragraph(value: str) -> str:
 
 
 def _sheet_name(name: str) -> str:
-    """Excel's rules: 1 to 31 characters, none of ``[ ] : * ? / \\``, not blank, and not
-    starting or ending with an apostrophe."""
+    """Excel's rules: 1 to 31 characters, none of ``[ ] : * ? / \\``, not blank, not
+    starting or ending with an apostrophe, and not ``History`` in any case.
+
+    ``History`` is Excel's own rule (it reserves the name for its change history);
+    XlsxWriter and LibreOffice accept it, but a workbook with it may not open in Excel.
+    """
+    if name.casefold() == "history":
+        msg = "a sheet cannot be called History: Excel reserves that name"
+        raise ValueError(msg)
     if not _SHEET_NAME.fullmatch(name) or not name.strip() or name[0] == "'" or name[-1] == "'":
         msg = (
             "a sheet name is 1 to 31 characters, not blank, with none of [ ] : * ? / \\ "

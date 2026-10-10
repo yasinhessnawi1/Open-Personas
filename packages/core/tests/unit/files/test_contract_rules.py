@@ -354,6 +354,15 @@ def test_a_sheet_name_excel_takes_is_taken(name: str) -> None:
     assert operations.AddSheet(name=name).name == name
 
 
+@pytest.mark.parametrize("name", ["History", "history", "HISTORY"])
+def test_history_is_excels_reserved_sheet_name(name: str) -> None:
+    with pytest.raises(ValidationError, match="History"):
+        operations.AddSheet(name=name)
+    with pytest.raises(ValidationError, match="History"):
+        operations.RenameSheet(sheet="Q3", new_name=name)
+    assert operations.AddSheet(name="History 2026").name == "History 2026"
+
+
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
 def test_a_cell_value_is_a_finite_number(value: float) -> None:
     with pytest.raises(ValidationError):
