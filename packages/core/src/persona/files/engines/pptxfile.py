@@ -340,33 +340,55 @@ def _window(window: ReadWindow | None) -> SlideWindow:
 _SHARE = 0.8  # of the read's JSON bound, for slides; the rest is layouts and framing
 
 
-def _shape_read(deck: _Deck, shape: Any) -> tuple[ShapeRead | None, str, bool]:  # noqa: ANN401
-    """The shape as read (None without a numeric id), its text for the budget, and
+class _Budget:
+    """The read's running JSON size: once full, the read stops where it is."""
+
+    def __init__(self) -> None:
+        self.spent = 0
+        self.full = False
+
+    def take(self, value: str) -> bool:
+        self.spent, fits = within_read_budget(self.spent, value, _SHARE)
+        self.full = self.full or not fits
+        return fits
+
+
+def _shape_read(deck: _Deck, shape: Any, budget: _Budget) -> tuple[ShapeRead | None, bool]:  # noqa: ANN401
+    """The shape as read (None without a numeric id), up to where the budget ran out, and
     whether a value was cut."""
     identity = deck.shape_id(shape)
     if identity is None:
-        return None, "", False
+        return None, False
     shape_id, name = identity
     name = cut(name)[0]
+    if not budget.take(name):
+        return None, False
     if shape.tag == deck.qp("graphicFrame"):
-        rows = deck.table_rows(shape)
+        rows = []
+        for row in deck.table_rows(shape):
+            if not budget.take(repr(row)):
+                break
+            rows.append(row)
         read = ShapeRead(
             shape_id=shape_id, name=name, paragraphs=(), table=tuple(rows), editable=False
         )
-        return read, repr(rows) + name, False
+        return read, False
     paragraphs = []
     was_cut = False
-    texts = [name]
     for number, paragraph in enumerate(deck.paragraphs(shape), start=1):
+        if not budget.take(""):
+            break
         runs = []
         for run_number, run in enumerate(deck.runs(paragraph), start=1):
             text, cut_here = cut(deck.run_text(run))
-            texts.append(text)
+            if not budget.take(text):
+                break
             was_cut = was_cut or cut_here
             runs.append(RunRead(number=run_number, text=text, truncated=cut_here))
         paragraphs.append(ShapeParagraph(number=number, runs=tuple(runs)))
-    read = ShapeRead(shape_id=shape_id, name=name, paragraphs=tuple(paragraphs))
-    return read, "".join(texts) + " " * (8 * len(texts)), was_cut
+        if budget.full:
+            break
+    return ShapeRead(shape_id=shape_id, name=name, paragraphs=tuple(paragraphs)), was_cut
 
 
 class PptxEngine:
@@ -379,29 +401,26 @@ class PptxEngine:
         first = chosen.start - 1
         picked = slides[first : first + chosen.count]
         truncated = first + len(picked) < len(slides)
-        spent = 0
+        budget = _Budget()
         shown: list[SlideRead] = []
         for offset, (_entry, part) in enumerate(picked):
             tree = deck.tree(part)
             shapes: list[ShapeRead] = []
-            fits = True
             for shape in deck.shapes(tree):
-                read, text, was_cut = _shape_read(deck, shape)
-                spent, fits = within_read_budget(spent, text, _SHARE)
-                if not fits:
-                    break
+                read, was_cut = _shape_read(deck, shape, budget)
                 truncated = truncated or was_cut
                 if read is not None:
                     shapes.append(read)
+                if budget.full:
+                    break
             notes = deck.notes(part)
             notes_text, notes_cut = cut(notes) if notes is not None else (None, False)
-            if fits:
-                spent, fits = within_read_budget(spent, notes_text or "", _SHARE)
-            if not fits:
+            if notes_text is not None and not budget.take(notes_text):
+                notes_text = None
+            if budget.full:
                 truncated = True
                 if shown:
                     break  # the window ends before this slide
-                notes_text = None  # the first slide is shown in part rather than not at all
             layout = deck.related(part, "slideLayout")
             shown.append(
                 SlideRead(
@@ -413,8 +432,8 @@ class PptxEngine:
                 )
             )
             truncated = truncated or notes_cut
-            if not fits:
-                break
+            if budget.full:
+                break  # the first slide, shown in part rather than not at all
         layout_parts = deck.layouts()[:MAX_WINDOW_ITEMS]
         layouts = tuple(
             LayoutRead(number=n, name=cut(deck.name(part))[0], has_title=deck.has_title(part))

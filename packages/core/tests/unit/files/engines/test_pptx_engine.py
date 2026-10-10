@@ -433,6 +433,22 @@ def test_a_long_run_is_cut_and_a_large_window_stays_bounded() -> None:
     assert len(read.model_dump_json().encode()) <= MAX_READ_JSON_BYTES
 
 
+@pytest.mark.parametrize(
+    "shapes",
+    [
+        sp(2, "Many runs", "<a:p>" + "".join(run(f"w{n} ") for n in range(30_000)) + "</a:p>"),
+        sp(2, "Many paragraphs", *(para(f"p{n}") for n in range(30_000))),
+        table(9, *((f"r{n}", "cell") for n in range(20_000))),
+    ],
+)
+def test_one_shape_too_large_for_a_read_is_shown_in_part(shapes: str) -> None:
+    """Small values, very many of them: the structure around each one is counted too."""
+    read = _read(Deck([shapes, sp(2, "T", para("next"))]).build())
+    assert read.truncated
+    assert [s.number for s in read.slides] == [1]
+    assert len(read.model_dump_json().encode()) <= MAX_READ_JSON_BYTES
+
+
 def test_a_render_is_bounded_and_says_where_to_go_on() -> None:
     data = Deck([sp(2, "T", para("w" * 300)) for _ in range(600)]).build()
     rendered = PPTX.render(data, SlideWindow(count=2000))
