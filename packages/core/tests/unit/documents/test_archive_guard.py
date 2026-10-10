@@ -24,6 +24,7 @@ from persona.documents.archive_guard import (
     MAX_ENTRY_UNCOMPRESSED_BYTES,
     MAX_TOTAL_UNCOMPRESSED_BYTES,
     check_ooxml_archive,
+    is_encrypted_office_file,
 )
 from persona.documents.errors import CorruptDocumentError
 from persona.documents.parsers import (
@@ -245,7 +246,9 @@ def test_a_part_whose_stream_ends_with_output_still_buffered_passes(
 def test_every_real_office_file_in_the_repo_passes_the_guard() -> None:
     """Corpus: every well-formed docx and xlsx the repository carries passes.
 
-    The two ``corrupt.*`` fixtures exist to be unreadable and are excluded by name.
+    The two ``corrupt.*`` fixtures exist to be unreadable and are excluded by name. A
+    password-protected file is not a zip at all: the worker refuses it as encrypted before
+    the guard runs (FV0 T4b), so the corpus checks that instead.
     """
     root = Path(__file__).resolve().parents[5]
     files = sorted(
@@ -255,8 +258,11 @@ def test_every_real_office_file_in_the_repo_passes_the_guard() -> None:
         if "node_modules" not in path.parts and not path.name.startswith("corrupt.")
     )
     assert len(files) >= 3, f"corpus too small to mean anything: {files}"
+    encrypted = [p for p in files if is_encrypted_office_file(p.read_bytes())]
+    assert [p.name for p in encrypted] == ["libreoffice_password.xlsx"]
     for path in files:
-        check_ooxml_archive(path, document_format=path.suffix.lstrip("."))
+        if path not in encrypted:
+            check_ooxml_archive(path, document_format=path.suffix.lstrip("."))
 
 
 def test_a_deflate_stream_without_its_final_block_is_refused(tmp_path: Path) -> None:
