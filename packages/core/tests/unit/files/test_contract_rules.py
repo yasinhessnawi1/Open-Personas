@@ -302,6 +302,23 @@ def test_a_json_value_is_json_text() -> None:
     assert operations.JsonSet(pointer="/a", value="12.50").value == "12.50"
 
 
+@pytest.mark.parametrize("value", ["NaN", "-Infinity", "[Infinity]", '{"a": NaN}'])
+def test_nan_and_infinity_are_not_json_text(value: str) -> None:
+    with pytest.raises(ValidationError, match="JSON text"):
+        operations.JsonSet(pointer="/a", value=value)
+
+
+def test_a_json_value_with_a_repeated_key_is_refused() -> None:
+    """Writing it would put a repeated key in the file: one of its values would be lost."""
+    with pytest.raises(ValidationError, match="repeats a key"):
+        operations.JsonInsert(pointer="/a/-", value='[{"k": 1, "k": 2}]')
+
+
+def test_a_json_integer_of_any_length_is_json_text() -> None:
+    long = "9" * 5_000  # past Python's 4,300 digit limit for int(): never converted
+    assert operations.JsonSet(pointer="/a", value=long).value == long
+
+
 def test_the_root_cannot_be_deleted_and_an_insert_ends_in_an_index() -> None:
     with pytest.raises(ValidationError):
         operations.JsonDelete(pointer="")

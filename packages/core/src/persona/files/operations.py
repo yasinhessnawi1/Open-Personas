@@ -78,6 +78,7 @@ __all__ = [
     "XlsxEdit",
     "cell_writes",
     "is_formula_injection",
+    "json_problem",
 ]
 
 #: A sheet name as Excel allows it: 1 to 31 characters, none of ``[ ] : * ? / \``.
@@ -108,12 +109,46 @@ def _one_line(value: str) -> str:
     return value
 
 
-def _json_text(value: str) -> str:
+def _not_json(name: str) -> object:
+    msg = f"{name} is not JSON"
+    raise ValueError(msg)
+
+
+def json_problem(text: str) -> Literal["invalid_json", "duplicate_keys"] | None:
+    """What stops ``text`` being JSON that can be written as is, or None.
+
+    Stricter than :func:`json.loads`: ``NaN`` and ``Infinity`` are not JSON, and a key
+    repeated in one object is a problem (one of its values would be lost). Numbers are
+    never converted, so an integer of any length is fine.
+    """
+    duplicates = False
+
+    def _pairs(pairs: list[tuple[str, object]]) -> None:
+        nonlocal duplicates
+        if len({key for key, _ in pairs}) != len(pairs):
+            duplicates = True
+
     try:
-        json.loads(value)
-    except ValueError as exc:
+        json.loads(
+            text,
+            object_pairs_hook=_pairs,
+            parse_int=str,
+            parse_float=str,
+            parse_constant=_not_json,
+        )
+    except (ValueError, RecursionError):
+        return "invalid_json"
+    return "duplicate_keys" if duplicates else None
+
+
+def _json_text(value: str) -> str:
+    problem = json_problem(value)
+    if problem == "duplicate_keys":
+        msg = "a JSON value sent repeats a key in one object"
+        raise ValueError(msg)
+    if problem is not None:
         msg = "a JSON value is sent as JSON text, for example '\"text\"', '12.50' or '{}'"
-        raise ValueError(msg) from exc
+        raise ValueError(msg)
     return value
 
 
