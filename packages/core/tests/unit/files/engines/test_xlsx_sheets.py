@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 from persona.documents.errors import CorruptDocumentError
 from persona.files.engines import engine_for
-from persona.files.engines.xlsxfile import names_sheet
+from persona.files.engines.xlsxfile import APP_PROPERTIES_LIMIT, names_sheet
 from persona.files.errors import FileEditWouldDamageError, UnsupportedFileOperationError
 from persona.files.reads import XlsxRead
 from persona.files.windows import CellWindow
@@ -213,6 +213,15 @@ def test_a_new_sheet_can_be_written_in_the_same_edit() -> None:
     out = _apply(_two(), _add("New"), _set("New", {"ref": "B2", "value": "hi"}))
     read = _read(out, CellWindow(sheet="New"))
     assert [(c.ref, c.value) for c in read.cells] == [("B2", "hi")]
+
+
+def test_the_read_states_that_app_properties_are_not_updated() -> None:
+    assert APP_PROPERTIES_LIMIT in _read(_two()).limits
+    out = _apply((FIXTURES / "xlsxwriter_comments.xlsx").read_bytes(), _add("New"))
+    assert (
+        parts(out)["docProps/app.xml"]
+        == parts((FIXTURES / "xlsxwriter_comments.xlsx").read_bytes())["docProps/app.xml"]
+    )
 
 
 def test_adding_a_sheet_clears_no_cached_value() -> None:

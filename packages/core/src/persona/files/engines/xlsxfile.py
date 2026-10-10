@@ -85,6 +85,12 @@ RECALCULATION_LIMIT = (
     "Formulas show no value in viewers that do not calculate, until the file is opened in a "
     "spreadsheet application."
 )
+#: Adding or renaming a sheet leaves docProps/app.xml as it was (T4b ruling).
+APP_PROPERTIES_LIMIT = (
+    "Adding or renaming a sheet does not update the file's summary properties (the sheet "
+    "list in docProps/app.xml); Excel rewrites them when it saves, and nothing reads sheet "
+    "names from them."
+)
 LIMITS: tuple[str, ...] = (
     RECALCULATION_LIMIT,
     "After an edit that writes cells, no formula in the workbook keeps its cached value; a "
@@ -95,6 +101,7 @@ LIMITS: tuple[str, ...] = (
     "formats, comments and objects are not shown.",
     "A written cell keeps its style and a new cell has none; text that starts with = is "
     "written as text, and only the formula field writes a formula.",
+    APP_PROPERTIES_LIMIT,
 )
 
 _STRICT_MAIN = "http://purl.oclc.org/ooxml/spreadsheetml/main"
