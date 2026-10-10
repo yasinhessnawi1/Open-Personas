@@ -222,6 +222,15 @@ def test_a_render_is_bounded_and_says_where_to_go_on() -> None:
     assert rendered.next_window.start_line > 1
 
 
+def test_a_render_goes_on_from_the_line_after_the_last_it_showed() -> None:
+    data = ("z" * 300 + "\n").encode() * 1_000
+    rendered = TXT.render(data, LineWindow(start_line=3, line_count=1_000))
+    shown = rendered.text.splitlines()[1:]  # after the header line
+    assert shown[0].startswith("     3| ")
+    assert rendered.next_window is not None
+    assert rendered.next_window.start_line == 3 + len(shown)
+
+
 def test_markdown_outlines_headings_outside_code() -> None:
     data = b"# Title\n\ntext\n```\n# not a heading\n```\n## Part two ##\n    # indented code\n"
     read = MD.inspect(data, None)

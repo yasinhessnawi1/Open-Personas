@@ -131,6 +131,19 @@ def test_pointer_escapes_name_keys_with_a_slash_or_a_tilde() -> None:
     assert out == b'{"a/b": 10, "m~n": 20, "": 30}'
 
 
+def test_a_pointer_decodes_tilde_one_before_tilde_zero() -> None:
+    """RFC 6901: ``~01`` is the key ``~1``, not ``/``."""
+    out = _apply(b'{"~1": 1, "/": 2}', _set("/~01", "10"))
+    assert out == b'{"~1": 10, "/": 2}'
+
+
+def test_an_integer_past_4300_digits_is_kept_and_can_be_sent() -> None:
+    """Numbers are never converted, so Python's int digit limit never applies."""
+    huge = "7" * 5_000
+    out = _apply(b'{"a": ' + huge.encode() + b', "b": 1}', _set("/b", huge))
+    assert out == b'{"a": ' + huge.encode() + b', "b": ' + huge.encode() + b"}"
+
+
 def test_setting_the_whole_document() -> None:
     assert _apply(b'  {"a": 1}\n', _set("", "[1, 2]")) == b"  [1, 2]\n"
 
