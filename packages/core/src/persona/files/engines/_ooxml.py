@@ -1,0 +1,482 @@
+"""Office Open XML packages, read and changed without re-serialising a part (FV0 T4).
+
+An edit changes only the parts it names, and only the bytes it means to: a part is never
+parsed and written out again. Small parts (the workbook, relationships, content types,
+tables, pivot tables, styles, shared strings) are *read* with the standard library's
+expat-based parser, after a check that refuses a DOCTYPE, so no entity is ever declared
+or expanded. Changes are byte splices, located with a tag scanner that knows attributes
+and nesting. Sheet parts are never parsed into a tree (``_sheetxml``).
+
+Writing keeps every zip entry in its order with its compression method; an entry no
+operation names keeps its uncompressed bytes exactly.
+"""
+
+from __future__ import annotations
+
+import io
+import posixpath
+import re
+import zipfile
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+from urllib.parse import unquote
+from xml.etree import ElementTree
+
+from persona.documents.errors import CorruptDocumentError
+from persona.files.errors import UnsupportedFileOperationError
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+__all__ = [
+    "Package",
+    "Relationship",
+    "Tag",
+    "a1",
+    "attributes",
+    "column_letters",
+    "column_number",
+    "local",
+    "parse_part",
+    "parse_range",
+    "parse_ref",
+    "refuse_doctype",
+    "require_spliceable",
+    "splice",
+    "tags",
+    "top_level",
+    "xml_escape",
+    "xml_unescape",
+    "xstring_escape",
+    "xstring_unescape",
+]
+
+CONTENT_TYPES = "[Content_Types].xml"
+
+#: An optional namespace prefix: any prefix, not only the default one.
+QNAME_PREFIX = rb"(?:[A-Za-z_][\w.\-]*:)?"
+_ATTRIBUTE = rb"""[^\s=/<>"']+\s*=\s*(?:"[^"]*"|'[^']*')"""
+_TAG = re.compile(
+    rb"<(/?)(" + QNAME_PREFIX + rb"[A-Za-z_][\w.\-]*)((?:\s+" + _ATTRIBUTE + rb")*)\s*(/?)>"
+)
+_ATTRIBUTE_PARTS = re.compile(rb"""([^\s=/<>"']+)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
+_ENTITY = re.compile(r"&(#x[0-9A-Fa-f]+|#[0-9]+|amp|lt|gt|quot|apos);")
+_NAMED = {"amp": "&", "lt": "<", "gt": ">", "quot": '"', "apos": "'"}
+_XSTRING_ESCAPED = re.compile(r"_x([0-9A-Fa-f]{4})_")
+_NOT_XML_CHAR = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff￾￿]")
+_DECLARATION = re.compile(rb"""^(?:\xef\xbb\xbf)?<\?xml[^>]*?encoding\s*=\s*["']([^"']+)["']""")
+_REF = re.compile(r"^\$?([A-Z]{1,3})\$?([0-9]{1,7})$")
+
+#: Excel's grid: 1,048,576 rows and 16,384 columns (A to XFD).
+MAX_ROWS = 1_048_576
+MAX_COLUMNS = 16_384
+
+
+# ----- names and references -----------------------------------------------------------
+
+
+def local(tag: str) -> str:
+    """An ElementTree tag's local name (``{namespace}name`` or ``name``)."""
+    return tag.rsplit("}", 1)[-1]
+
+
+def column_number(letters: str) -> int:
+    number = 0
+    for letter in letters:
+        number = number * 26 + (ord(letter) - 64)
+    return number
+
+
+def column_letters(number: int) -> str:
+    letters = ""
+    while number:
+        number, rest = divmod(number - 1, 26)
+        letters = chr(65 + rest) + letters
+    return letters
+
+
+def a1(row: int, column: int) -> str:
+    return f"{column_letters(column)}{row}"
+
+
+def parse_ref(ref: str) -> tuple[int, int] | None:
+    """``(row, column)`` of an A1 reference (``$`` allowed), or None if it is not one."""
+    match = _REF.match(ref)
+    if match is None:
+        return None
+    return int(match.group(2)), column_number(match.group(1))
+
+
+def parse_range(ref: str) -> tuple[int, int, int, int] | None:
+    """``(top, left, bottom, right)`` of ``A1`` or ``A1:C3``, or None."""
+    first, _, last = ref.partition(":")
+    start = parse_ref(first)
+    end = parse_ref(last) if last else start
+    if start is None or end is None:
+        return None
+    return (
+        min(start[0], end[0]),
+        min(start[1], end[1]),
+        max(start[0], end[0]),
+        max(start[1], end[1]),
+    )
+
+
+# ----- text ---------------------------------------------------------------------------
+
+
+def xml_unescape(text: str) -> str:
+    def _one(match: re.Match[str]) -> str:
+        name = match.group(1)
+        if name.startswith("#x"):
+            return chr(int(name[2:], 16))
+        if name.startswith("#"):
+            return chr(int(name[1:]))
+        return _NAMED[name]
+
+    return _ENTITY.sub(_one, text)
+
+
+def xml_escape(text: str, *, attribute: bool = False) -> str:
+    text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return text.replace('"', "&quot;") if attribute else text
+
+
+def xstring_escape(text: str) -> str:
+    """Text as an OOXML string holds it: ``_xHHHH_`` for a character XML cannot carry, and
+    a literal ``_xHHHH_`` kept literal (``_x005F_`` escapes its underscore)."""
+    text = _XSTRING_ESCAPED.sub(lambda m: "_x005F" + m.group(0), text)
+    return _NOT_XML_CHAR.sub(lambda m: f"_x{ord(m.group(0)):04X}_", text)
+
+
+def xstring_unescape(text: str) -> str:
+    return _XSTRING_ESCAPED.sub(lambda m: chr(int(m.group(1), 16)), text)
+
+
+# ----- scanning and splicing ----------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class Tag:
+    """One tag in a part: ``<name ...>``, ``<name .../>`` or ``</name>``."""
+
+    start: int
+    end: int
+    qname: bytes
+    attrs: bytes
+    closing: bool
+    empty: bool
+
+    @property
+    def local(self) -> bytes:
+        return self.qname.rsplit(b":", 1)[-1]
+
+    @property
+    def prefix(self) -> bytes:
+        return self.qname[: len(self.qname) - len(self.local)]
+
+
+def tags(data: bytes, start: int = 0, end: int | None = None) -> Iterator[Tag]:
+    for match in _TAG.finditer(data, start, len(data) if end is None else end):
+        yield Tag(
+            start=match.start(),
+            end=match.end(),
+            qname=match.group(2),
+            attrs=match.group(3),
+            closing=bool(match.group(1)),
+            empty=bool(match.group(4)),
+        )
+
+
+def attributes(raw: bytes) -> dict[str, str]:
+    """A tag's attributes by name as written (``r:id`` keeps its prefix), values unescaped."""
+    found: dict[str, str] = {}
+    for match in _ATTRIBUTE_PARTS.finditer(raw):
+        value = match.group(2) if match.group(2) is not None else match.group(3)
+        found[match.group(1).decode("utf-8")] = xml_unescape(value.decode("utf-8"))
+    return found
+
+
+@dataclass(frozen=True, slots=True)
+class Element:
+    """A top-level child of a part's root: its open tag and where the element ends."""
+
+    open: Tag
+    end: int
+
+
+def top_level(data: bytes) -> tuple[Tag, list[Element], int]:
+    """The root's open tag, its children, and where the root's closing tag starts.
+
+    The part must be spliceable (:func:`require_spliceable`); nesting is tracked by tag so
+    an element nested deeper is never taken for a child.
+    """
+    root: Tag | None = None
+    children: list[Element] = []
+    stack: list[Tag] = []
+    for tag in tags(data):
+        if tag.closing:
+            if not stack or stack[-1].qname != tag.qname:
+                raise UnsupportedFileOperationError(
+                    kind="xlsx", reason="unsupported_layout", detail="unbalanced tags"
+                )
+            opened = stack.pop()
+            if len(stack) == 1:
+                children.append(Element(open=opened, end=tag.end))
+            elif not stack:
+                assert root is not None
+                return root, children, tag.start
+            continue
+        if root is None:
+            root = tag
+            if tag.empty:
+                return root, children, tag.end
+            stack.append(tag)
+            continue
+        if tag.empty:
+            if len(stack) == 1:
+                children.append(Element(open=tag, end=tag.end))
+            continue
+        stack.append(tag)
+    raise UnsupportedFileOperationError(
+        kind="xlsx", reason="unsupported_layout", detail="the root element is not closed"
+    )
+
+
+def splice(data: bytes, changes: list[tuple[int, int, bytes]]) -> bytes:
+    """``data`` with each ``(start, end, replacement)`` applied; spans may not overlap."""
+    if not changes:
+        return data
+    pieces: list[bytes] = []
+    position = 0
+    for start, end, replacement in sorted(changes, key=lambda c: (c[0], c[1])):
+        if start < position:
+            msg = "overlapping splices"
+            raise ValueError(msg)
+        pieces.append(data[position:start])
+        pieces.append(replacement)
+        position = end
+    pieces.append(data[position:])
+    return b"".join(pieces)
+
+
+def require_spliceable(name: str, data: bytes) -> None:
+    """Refuse to change a part a byte scanner could misread.
+
+    A DOCTYPE is refused as the archive guard refuses it. A part that is not UTF-8, or that
+    holds a comment, a CDATA section or a processing instruction after its declaration
+    (which no spreadsheet application writes, and which could hide a tag from the
+    scanner), is ``unsupported_layout``.
+    """
+    if b"<!DOCTYPE" in data or b"<!ENTITY" in data:
+        raise CorruptDocumentError(
+            "this workbook has an XML part with a DOCTYPE",
+            context={"format": "xlsx", "reason": "xml_doctype", "part": name},
+        )
+    declared = _DECLARATION.match(data)
+    encoding = declared.group(1).decode("ascii", "replace").lower() if declared else "utf-8"
+    unmarked = data.removeprefix(b"\xef\xbb\xbf")
+    body = unmarked[unmarked.find(b"?>") + 2 :] if unmarked.startswith(b"<?xml") else unmarked
+    if (
+        encoding not in ("utf-8", "utf8")
+        or data.startswith((b"\xff\xfe", b"\xfe\xff"))
+        or b"<!--" in body
+        or b"<![CDATA[" in body
+        or b"<?" in body
+    ):
+        raise UnsupportedFileOperationError(
+            kind="xlsx", reason="unsupported_layout", detail=f"part {name}"
+        )
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise UnsupportedFileOperationError(
+            kind="xlsx", reason="unsupported_layout", detail=f"part {name} is not UTF-8"
+        ) from exc
+
+
+def refuse_doctype(name: str, data: bytes) -> None:
+    """Refuse a part with a DOCTYPE or an entity declaration, in UTF-8 or UTF-16."""
+    utf16 = data.startswith((b"\xff\xfe", b"\xfe\xff"))
+    text = data.decode("utf-16" if utf16 else "utf-8", "replace")
+    if "<!DOCTYPE" in text or "<!ENTITY" in text or b"<!DOCTYPE" in data or b"<!ENTITY" in data:
+        raise CorruptDocumentError(
+            "this workbook has an XML part with a DOCTYPE",
+            context={"format": "xlsx", "reason": "xml_doctype", "part": name},
+        )
+
+
+def parse_part(name: str, data: bytes) -> ElementTree.Element:
+    """A small part as a tree, for reading only (never written back).
+
+    The standard library's parser (expat) never fetches an external entity; a part with a
+    DOCTYPE or an entity declaration is refused before it is parsed, so no entity is ever
+    declared or expanded either (defusedxml is not a dependency, and this is its guard).
+    """
+    refuse_doctype(name, data)
+    try:
+        return ElementTree.fromstring(data)
+    except ElementTree.ParseError as exc:
+        raise CorruptDocumentError(
+            "this workbook has a malformed XML part",
+            context={"format": "xlsx", "reason": "malformed_xml", "part": name},
+        ) from exc
+
+
+# ----- the package --------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class Relationship:
+    id: str
+    type: str
+    target: str  # a part name for an internal target; the raw target for an external one
+    external: bool
+
+    @property
+    def type_name(self) -> str:
+        """The relationship type's last segment (``worksheet``, ``calcChain``)."""
+        return self.type.rsplit("/", 1)[-1]
+
+
+def rels_name(part: str) -> str:
+    directory, base = posixpath.split(part)
+    return posixpath.join(directory, "_rels", base + ".rels")
+
+
+class Package:
+    """A zip package: its parts in order, what an edit changed, and the bytes to write."""
+
+    def __init__(self, data: bytes) -> None:
+        try:
+            self._zip = zipfile.ZipFile(io.BytesIO(data))
+            self._infos = self._zip.infolist()
+        except (zipfile.BadZipFile, zipfile.LargeZipFile, ValueError) as exc:
+            raise CorruptDocumentError(
+                "this workbook is not a valid zip package",
+                context={"format": "xlsx", "reason": "not_a_zip"},
+            ) from exc
+        self._by_folded = {info.filename.casefold(): info.filename for info in self._infos}
+        self._changed: dict[str, bytes] = {}
+        self._removed: set[str] = set()
+        self._added: dict[str, bytes] = {}
+        self._cache: dict[str, bytes] = {}  # parts already decompressed, read only once
+        self._defaults: dict[str, str] = {}
+        self._overrides: dict[str, str] = {}
+        if self.find(CONTENT_TYPES) is None:
+            raise CorruptDocumentError(
+                "this workbook has no content types part",
+                context={"format": "xlsx", "reason": "missing_part"},
+            )
+        for child in parse_part(CONTENT_TYPES, self.read(CONTENT_TYPES)):
+            attrs = child.attrib
+            if local(child.tag) == "Default" and "Extension" in attrs:
+                self._defaults[attrs["Extension"].casefold()] = attrs.get("ContentType", "")
+            elif local(child.tag) == "Override" and "PartName" in attrs:
+                name = unquote(attrs["PartName"]).lstrip("/").casefold()
+                self._overrides[name] = attrs.get("ContentType", "")
+
+    # parts
+
+    def names(self) -> list[str]:
+        kept = [i.filename for i in self._infos if i.filename not in self._removed]
+        return kept + list(self._added)
+
+    def find(self, name: str) -> str | None:
+        """The part's name as stored (part names compare ignoring case), or None."""
+        if name in self._added:
+            return name
+        stored = self._by_folded.get(name.casefold())
+        return None if stored is None or stored in self._removed else stored
+
+    def read(self, name: str) -> bytes:
+        stored = self.find(name)
+        if stored is None:
+            raise KeyError(name)
+        if stored in self._added:
+            return self._added[stored]
+        if stored in self._changed:
+            return self._changed[stored]
+        return self._original(stored)
+
+    def write(self, name: str, data: bytes) -> None:
+        stored = self.find(name)
+        if stored is None:
+            self._added[name] = data
+        elif stored in self._added:
+            self._added[stored] = data
+        elif self._original(stored) != data:
+            self._changed[stored] = data
+        else:
+            self._changed.pop(stored, None)
+
+    def _original(self, stored: str) -> bytes:
+        if stored not in self._cache:
+            self._cache[stored] = self._zip.read(stored)
+        return self._cache[stored]
+
+    def remove(self, name: str) -> None:
+        stored = self.find(name)
+        if stored is None:
+            return
+        if stored in self._added:
+            del self._added[stored]
+        else:
+            self._removed.add(stored)
+            self._changed.pop(stored, None)
+
+    @property
+    def changed(self) -> bool:
+        return bool(self._changed or self._removed or self._added)
+
+    def content_type(self, name: str) -> str:
+        override = self._overrides.get(name.casefold())
+        if override is not None:
+            return override
+        extension = posixpath.splitext(name)[1].lstrip(".").casefold()
+        return self._defaults.get(extension, "")
+
+    def relationships(self, source: str) -> list[Relationship]:
+        """The relationships of ``source`` (``""`` for the package's own)."""
+        name = "_rels/.rels" if not source else rels_name(source)
+        if self.find(name) is None:
+            return []
+        found: list[Relationship] = []
+        base = posixpath.dirname(source)
+        for child in parse_part(name, self.read(name)):
+            if local(child.tag) != "Relationship":
+                continue
+            attrs = child.attrib
+            target = attrs.get("Target", "")
+            external = attrs.get("TargetMode", "") == "External"
+            if not external:
+                path = unquote(target.split("#", 1)[0])
+                path = path.lstrip("/") if path.startswith("/") else posixpath.join(base, path)
+                target = posixpath.normpath(path)
+            found.append(
+                Relationship(
+                    id=attrs.get("Id", ""),
+                    type=attrs.get("Type", ""),
+                    target=target,
+                    external=external,
+                )
+            )
+        return found
+
+    def to_bytes(self) -> bytes:
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w") as writer:
+            for info in self._infos:
+                if info.filename in self._removed:
+                    continue
+                copy = zipfile.ZipInfo(info.filename, date_time=info.date_time)
+                copy.compress_type = info.compress_type
+                copy.external_attr = info.external_attr
+                copy.create_system = info.create_system
+                copy.comment = info.comment
+                writer.writestr(copy, self.read(info.filename))
+            for name, data in self._added.items():
+                info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+                info.compress_type = zipfile.ZIP_DEFLATED
+                writer.writestr(info, data)
+        return out.getvalue()

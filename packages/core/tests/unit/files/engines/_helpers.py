@@ -26,4 +26,5 @@ _ONE: dict[str, tuple[dict[str, Any], ...]] = {
     "md": ({"op": "append_text", "text": "x"},),
     "csv": ({"op": "append_row", "cells": ["x"]},),
     "json": ({"op": "delete", "pointer": "/x"},),
+    "xlsx": ({"op": "set_cells", "sheet": "S", "cells": [{"ref": "A1", "value": 1}]},),
 }
