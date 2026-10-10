@@ -58,6 +58,7 @@ UnsupportedReason = Literal[
     "workbook_protected",
     "sheet_referenced",
     "in_field",
+    "layout_has_no_title",
 ]
 
 #: Why a read says a file is not editable: damage, or a kind with no engine.
@@ -151,6 +152,10 @@ REFUSAL_SENTENCES: dict[str, str] = {
     "unsupported_layout": (
         "This part of the file is written in a way the editor does not change safely, so it "
         "is not changed; it can still be read and downloaded."
+    ),
+    "layout_has_no_title": (
+        "That layout has no title placeholder, so a slide made from it cannot take a title; "
+        "choose a layout with one, or add the slide without a title."
     ),
     "in_field": (
         "That text is part of a field (a page number, a date, a table of contents), which "

@@ -223,7 +223,7 @@ class Element:
     end: int
 
 
-def top_level(data: bytes) -> tuple[Tag, list[Element], int]:
+def top_level(data: bytes, *, kind: str = "xlsx") -> tuple[Tag, list[Element], int]:
     """The root's open tag, its children, and where the root's closing tag starts.
 
     The part must be spliceable (:func:`require_spliceable`); nesting is tracked by tag so
@@ -236,7 +236,7 @@ def top_level(data: bytes) -> tuple[Tag, list[Element], int]:
         if tag.closing:
             if not stack or stack[-1].qname != tag.qname:
                 raise UnsupportedFileOperationError(
-                    kind="xlsx", reason="unsupported_layout", detail="unbalanced tags"
+                    kind=kind, reason="unsupported_layout", detail="unbalanced tags"
                 )
             opened = stack.pop()
             if len(stack) == 1:
@@ -257,11 +257,11 @@ def top_level(data: bytes) -> tuple[Tag, list[Element], int]:
             continue
         stack.append(tag)
     raise UnsupportedFileOperationError(
-        kind="xlsx", reason="unsupported_layout", detail="the root element is not closed"
+        kind=kind, reason="unsupported_layout", detail="the root element is not closed"
     )
 
 
-def children(data: bytes, element: Element) -> list[Element]:
+def children(data: bytes, element: Element, *, kind: str = "xlsx") -> list[Element]:
     """The direct children of a top-level element (or of any element found the same way)."""
     if element.open.empty:
         return []
@@ -272,7 +272,7 @@ def children(data: bytes, element: Element) -> list[Element]:
         if tag.closing:
             if not stack:
                 raise UnsupportedFileOperationError(
-                    kind="xlsx", reason="unsupported_layout", detail="unbalanced tags"
+                    kind=kind, reason="unsupported_layout", detail="unbalanced tags"
                 )
             opened = stack.pop()
             if not stack:
@@ -331,7 +331,7 @@ def splice(data: bytes, changes: list[tuple[int, int, bytes]]) -> bytes:
     return b"".join(pieces)
 
 
-def require_spliceable(name: str, data: bytes) -> None:
+def require_spliceable(name: str, data: bytes, *, kind: str = "xlsx") -> None:
     """Refuse to change a part a byte scanner could misread.
 
     A DOCTYPE is refused as the archive guard refuses it. A part that is not UTF-8, or that
@@ -341,8 +341,8 @@ def require_spliceable(name: str, data: bytes) -> None:
     """
     if b"<!DOCTYPE" in data or b"<!ENTITY" in data:
         raise CorruptDocumentError(
-            "this workbook has an XML part with a DOCTYPE",
-            context={"format": "xlsx", "reason": "xml_doctype", "part": name},
+            f"this {kind} file has an XML part with a DOCTYPE",
+            context={"format": kind, "reason": "xml_doctype", "part": name},
         )
     declared = _DECLARATION.match(data)
     encoding = declared.group(1).decode("ascii", "replace").lower() if declared else "utf-8"
@@ -356,13 +356,13 @@ def require_spliceable(name: str, data: bytes) -> None:
         or b"<?" in body
     ):
         raise UnsupportedFileOperationError(
-            kind="xlsx", reason="unsupported_layout", detail=f"part {name}"
+            kind=kind, reason="unsupported_layout", detail=f"part {name}"
         )
     try:
         data.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise UnsupportedFileOperationError(
-            kind="xlsx", reason="unsupported_layout", detail=f"part {name} is not UTF-8"
+            kind=kind, reason="unsupported_layout", detail=f"part {name} is not UTF-8"
         ) from exc
 
 

@@ -23,8 +23,19 @@ its original XML declaration kept byte for byte (as for docx).
   makes a notes slide (python-pptx's ``notes_slide`` would).
 - **Layouts** count from 1 across the deck's masters, in ``p:sldMasterIdLst`` and then
   ``p:sldLayoutIdLst`` order.
-- **Edits** (T6a): ``replace_run_text``. The text is set by python-pptx's run setter; the
-  run keeps its ``a:rPr``. A field (a slide number, a date) is refused as ``in_field``.
+- **Edits.** ``replace_run_text`` sets the text with python-pptx's run setter; the run
+  keeps its ``a:rPr``. A field (a slide number, a date) is refused as ``in_field``.
+  Operations apply in order, and each one's numbers see what the earlier ones did.
+- **add_slide** (T6b) adds one slide part, its relationship to the layout, a relationship
+  from the presentation with a fresh id, a ``p:sldId`` with a fresh id (at least 256), a
+  content-type override, and, on a deck with sections, the slide's id in the last section.
+  Its shapes are the layout's placeholders cloned as python-pptx clones them (``p:ph``
+  references only, no copied text; date, footer and slide number left to the layout), and
+  a given title goes into the title placeholder (``layout_has_no_title`` without one).
+  ``presentation.xml``, its relationships and the content types are byte splices.
+- **move_slide** moves one ``p:sldId`` inside ``p:sldIdLst`` (a byte splice) and nothing
+  else, so relationships, hidden slides and custom shows (which name slides by
+  relationship id) are untouched; a deck with sections is refused (``deck_has_sections``).
 - **Refused for the file** (the read says ``editable`` false): macros (``has_macros``), a
   signed package (``signed``), Strict Open XML (``strict_ooxml``), a password to modify
   (``p:modifyVerifier``, ``document_protected``); an encrypted file is ``encrypted``.
@@ -32,10 +43,24 @@ its original XML declaration kept byte for byte (as for docx).
 
 from __future__ import annotations
 
+import posixpath
 from typing import TYPE_CHECKING, Any, Literal
 
 from persona.documents.errors import CorruptDocumentError
-from persona.files.engines._ooxml import Package, refuse_doctype, serialize_tree
+from persona.files.engines._ooxml import (
+    CONTENT_TYPES,
+    Element,
+    Package,
+    children,
+    close_start,
+    refuse_doctype,
+    rels_name,
+    require_spliceable,
+    serialize_tree,
+    splice,
+    top_level,
+    xml_escape,
+)
 from persona.files.engines._text import cut, within_read_budget
 from persona.files.errors import FileEditWouldDamageError, UnsupportedFileOperationError
 from persona.files.limits import MAX_RENDER_BYTES, MAX_WINDOW_ITEMS
@@ -79,6 +104,11 @@ LIMITS: tuple[str, ...] = (
     "Notes are shown only for slides that have them; reading never adds notes.",
     "Text on layouts and masters (placeholder prompts, footers) is not shown or edited.",
     "Layouts count from 1 across the deck's masters, in order.",
+    "A new slide gets its layout's placeholders, empty but for the title, and no notes; "
+    "it goes at the end, and into the last section when the deck has sections.",
+    "Slides are moved but never deleted; the slides of a deck with sections are not moved.",
+    "The deck's properties (its slide count and titles) are not updated: the application "
+    "rewrites them when the deck is next saved.",
 )
 
 
@@ -151,6 +181,11 @@ class _Deck:
         self.r = STRICT_R if self.strict else R
         self.relationships = self.package.relationships(part)
         self._parsed: dict[str, tuple[Any, bytes]] = {}
+
+    def refresh(self) -> None:
+        """Read the presentation part again, after an operation changed its bytes."""
+        self.root = parse(self.part, self.package.read(self.part))
+        self.relationships = self.package.relationships(self.part)
 
     def qp(self, name: str) -> str:
         return f"{{{self.p}}}{name}"
@@ -508,8 +543,10 @@ class PptxEngine:
                 part = _replace_run_text(deck, op, number)
                 if part not in touched:
                     touched.append(part)
-            elif isinstance(op, (AddSlide, MoveSlide)):
-                raise _refused("unknown_operation", op.op, number, "this operation lands in T6b")
+            elif isinstance(op, AddSlide):
+                _add_slide(deck, op, number)
+            elif isinstance(op, MoveSlide):
+                _move_slide(deck, op, number)
             else:  # pragma: no cover - the edit's union admits nothing else
                 msg = "not a pptx operation"
                 raise TypeError(msg)
@@ -564,6 +601,287 @@ def _replace_run_text(deck: _Deck, op: PptxReplaceRunText, operation: int) -> st
         raise _refused("unsupported_layout", op.op, operation, "the run has no text element")
     run.text = op.text  # python-pptx's run setter: the a:t text, the a:rPr kept
     return part
+
+
+# ----- adding and moving slides (T6b) ---------------------------------------------------
+
+_SLIDE_TYPE = "application/vnd.openxmlformats-officedocument.presentationml.slide+xml"
+_RELS_TYPE = "application/vnd.openxmlformats-package.relationships+xml"
+_DECLARATION = b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+#: Placeholders a new slide does not get: python-pptx leaves these to the layout too.
+_LATENT = frozenset({"dt", "ftr", "sldNum"})
+#: Placeholder types that get a text frame (python-pptx's ``new_placeholder_sp``).
+_WITH_TEXT = frozenset({"title", "ctrTitle", "subTitle", "body", "obj"})
+#: python-pptx's ``ph_basename``: a new placeholder's name, before its number.
+_PLACEHOLDER_NAMES = {
+    "clipArt": "ClipArt Placeholder",
+    "body": "Text Placeholder",
+    "ctrTitle": "Title",
+    "chart": "Chart Placeholder",
+    "hdr": "Header Placeholder",
+    "media": "Media Placeholder",
+    "obj": "Content Placeholder",
+    "dgm": "SmartArt Placeholder",
+    "pic": "Picture Placeholder",
+    "subTitle": "Subtitle",
+    "tbl": "Table Placeholder",
+    "title": "Title",
+}
+_MIN_SLIDE_ID = 256
+_MAX_SLIDE_ID = 2_147_483_647
+
+
+def _attr(value: str) -> str:
+    return xml_escape(value, attribute=True)
+
+
+def _placeholders(deck: _Deck, layout: str) -> list[tuple[str, str, str, str, str]]:
+    """The layout's placeholders a new slide clones, in z-order, as python-pptx clones
+    them: (type, idx, orient, sz, name) with the attribute defaults left out."""
+    tree = deck.tree(layout).find(f"{deck.qp('cSld')}/{deck.qp('spTree')}")
+    found = []
+    for shape in tree if tree is not None else ():
+        holder = shape[0] if len(shape) else None
+        ph = holder.find(f"{deck.qp('nvPr')}/{deck.qp('ph')}") if holder is not None else None
+        if ph is None:
+            continue
+        kind = str(ph.get("type", "obj"))
+        if kind in _LATENT:
+            continue
+        orient = str(ph.get("orient", "horz"))
+        base = _PLACEHOLDER_NAMES.get(kind, "Placeholder")
+        found.append(
+            (
+                kind,
+                str(ph.get("idx", "0")),
+                orient,
+                str(ph.get("sz", "full")),
+                f"Vertical {base}" if orient == "vert" else base,
+            )
+        )
+    return found
+
+
+def _new_slide(deck: _Deck, layout: str, title: str | None) -> bytes:
+    """A slide part like python-pptx's ``add_slide``: the layout's placeholders by
+    ``p:ph`` reference only, and the title written into the title placeholder."""
+    shapes = []
+    names: set[str] = set()
+    titled = False
+    for number, (kind, idx, orient, size, base) in enumerate(_placeholders(deck, layout), 2):
+        attributes = "".join(
+            f' {name}="{_attr(value)}"'
+            for name, value, default in (
+                ("type", kind, "obj"),
+                ("idx", idx, "0"),
+                ("orient", orient, "horz"),
+                ("sz", size, "full"),
+            )
+            if value != default
+        )
+        suffix = number - 1
+        while f"{base} {suffix}" in names:
+            suffix += 1
+        name = f"{base} {suffix}"
+        names.add(name)
+        body = ""
+        if kind in _WITH_TEXT:
+            paragraph = "<a:p/>"
+            if title is not None and not titled and kind in ("title", "ctrTitle"):
+                titled = True
+                paragraph = f"<a:p><a:r><a:t>{xml_escape(title)}</a:t></a:r></a:p>"
+            body = f"<p:txBody><a:bodyPr/><a:lstStyle/>{paragraph}</p:txBody>"
+        shapes.append(
+            f'<p:sp><p:nvSpPr><p:cNvPr id="{number}" name="{_attr(name)}"/><p:cNvSpPr>'
+            f'<a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph{attributes}/></p:nvPr>'
+            f"</p:nvSpPr><p:spPr/>{body}</p:sp>"
+        )
+    return (
+        _DECLARATION
+        + (
+            f'<p:sld xmlns:a="{deck.a}" xmlns:p="{deck.p}" xmlns:r="{deck.r}"><p:cSld><p:spTree>'
+            '<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
+            f"<p:grpSpPr/>{''.join(shapes)}</p:spTree></p:cSld><p:clrMapOvr>"
+            "<a:masterClrMapping/></p:clrMapOvr></p:sld>"
+        ).encode()
+    )
+
+
+def _free_name(package: Package, pattern: str) -> str:
+    number = 1
+    while package.find(pattern % number) is not None:
+        number += 1
+    return pattern % number
+
+
+def _free_rel_id(package: Package, source: str) -> str:
+    used = {r.id for r in package.relationships(source)}
+    number = 1
+    while f"rId{number}" in used:
+        number += 1
+    return f"rId{number}"
+
+
+def _free_slide_id(used: list[int]) -> int:
+    """python-pptx's rule: one past the largest id in use, from 256; past the largest id a
+    deck may hold, the lowest free one."""
+    simple = max([_MIN_SLIDE_ID - 1, *used]) + 1
+    if simple <= _MAX_SLIDE_ID:
+        return simple
+    taken = set(used)
+    return next(n for n in range(_MIN_SLIDE_ID, _MAX_SLIDE_ID + 1) if n not in taken)
+
+
+def _append_child(data: bytes, name: str, element: bytes, operation: int) -> bytes:
+    """``data`` with ``element`` added as the root's last child (bytes spliced)."""
+    require_spliceable(name, data, kind="pptx")
+    root, _, close = top_level(data, kind="pptx")
+    if root.empty:
+        raise _refused("unsupported_layout", "add_slide", operation, f"{name} is empty")
+    return splice(data, [(close, close, element)])
+
+
+def _r_prefix(deck: _Deck) -> tuple[str, str]:
+    """The prefix ``presentation.xml``'s root binds to the relationships namespace, and a
+    local declaration to add when the root binds none."""
+    for prefix, uri in deck.root.nsmap.items():
+        if uri == deck.r and prefix:
+            return str(prefix), ""
+    return "r", f' xmlns:r="{deck.r}"'
+
+
+def _find(data: bytes, parent: Element, local_name: bytes) -> list[Element]:
+    return [c for c in children(data, parent, kind="pptx") if c.open.local == local_name]
+
+
+def _with_child(data: bytes, parent: Element, element: bytes) -> bytes:
+    """``element`` added as ``parent``'s last child (an empty parent is opened)."""
+    if parent.open.empty:
+        tag = parent.open
+        opened = b"<" + tag.qname + tag.attrs + b">" + element + b"</" + tag.qname + b">"
+        return splice(data, [(tag.start, tag.end, opened)])
+    close = close_start(data, parent)
+    return splice(data, [(close, close, element)])
+
+
+def _add_to_presentation(deck: _Deck, slide_id: int, rel_id: str, operation: int) -> None:
+    """The new ``p:sldId`` at the end of ``p:sldIdLst``, and in the last section if the deck
+    has sections (a slide added at the end belongs to the last one)."""
+    data = deck.package.read(deck.part)
+    require_spliceable(deck.part, data, kind="pptx")
+    root, top, _ = top_level(data, kind="pptx")
+    prefix, declaration = _r_prefix(deck)
+    p = root.prefix
+    entry = f'<{p.decode()}sldId id="{slide_id}" {prefix}:id="{rel_id}"{declaration}/>'.encode()
+    listed = next((c for c in top if c.open.local == b"sldIdLst"), None)
+    if listed is not None:
+        data = _with_child(data, listed, entry)
+    else:  # no slides yet: the list goes after the master lists that precede it
+        before = (b"sldMasterIdLst", b"notesMasterIdLst", b"handoutMasterIdLst")
+        anchor = max((c.end for c in top if c.open.local in before), default=root.end)
+        lst = b"<" + p + b"sldIdLst>" + entry + b"</" + p + b"sldIdLst>"
+        data = splice(data, [(anchor, anchor, lst)])
+    if deck.has_sections():
+        data = _add_to_last_section(data, slide_id, operation)
+    deck.package.write(deck.part, data)
+
+
+def _add_to_last_section(data: bytes, slide_id: int, operation: int) -> bytes:
+    _, top, _ = top_level(data, kind="pptx")
+    sections: list[Element] = []
+    for extensions in (c for c in top if c.open.local == b"extLst"):
+        for extension in _find(data, extensions, b"ext"):
+            for section_list in _find(data, extension, b"sectionLst"):
+                sections.extend(_find(data, section_list, b"section"))
+    if not sections:
+        return data
+    listed = _find(data, sections[-1], b"sldIdLst")
+    if not listed:
+        raise _refused(
+            "unsupported_layout", "add_slide", operation, "the last section lists no slides"
+        )
+    prefix = listed[0].open.prefix.decode()
+    return _with_child(data, listed[0], f'<{prefix}sldId id="{slide_id}"/>'.encode())
+
+
+def _add_slide(deck: _Deck, op: AddSlide, operation: int) -> None:
+    layouts = deck.layouts()
+    if op.layout > len(layouts):
+        raise _refused("out_of_range", op.op, operation, f"the deck has {len(layouts)} layouts")
+    layout = layouts[op.layout - 1]
+    if op.title is not None and not any(
+        kind in ("title", "ctrTitle") for kind, *_ in _placeholders(deck, layout)
+    ):
+        raise _refused("layout_has_no_title", op.op, operation)
+    package = deck.package
+    part = _free_name(package, "ppt/slides/slide%d.xml")
+    package.write(part, _new_slide(deck, layout, op.title))
+    target = posixpath.relpath(layout, posixpath.dirname(part))
+    package.write(
+        rels_name(part),
+        _DECLARATION
+        + (
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/'
+            f'relationships"><Relationship Id="rId1" Type="{_rel_type(deck, "slideLayout")}"'
+            f' Target="{_attr(target)}"/></Relationships>'
+        ).encode(),
+    )
+    rel_id = _free_rel_id(package, deck.part)
+    presentation_rels = rels_name(deck.part)
+    package.write(
+        presentation_rels,
+        _append_child(
+            package.read(presentation_rels),
+            presentation_rels,
+            (
+                f'<Relationship Id="{rel_id}" Type="{_rel_type(deck, "slide")}" '
+                f'Target="{_attr(posixpath.relpath(part, posixpath.dirname(deck.part)))}"/>'
+            ).encode(),
+            operation,
+        ),
+    )
+    types = package.read(CONTENT_TYPES)
+    overrides = f'<Override PartName="/{part}" ContentType="{_SLIDE_TYPE}"/>'
+    if package.content_type(rels_name(part)) == "":
+        overrides += f'<Override PartName="/{rels_name(part)}" ContentType="{_RELS_TYPE}"/>'
+    package.write(CONTENT_TYPES, _append_child(types, CONTENT_TYPES, overrides.encode(), operation))
+    used = [int(str(e.get("id", "0"))) for e, _ in deck.slides() if str(e.get("id", "")).isdigit()]
+    _add_to_presentation(deck, _free_slide_id(used), rel_id, operation)
+    deck.refresh()
+
+
+def _rel_type(deck: _Deck, name: str) -> str:
+    """The relationship type URI for ``name``, in the deck's own flavour."""
+    for rel in deck.relationships:
+        if rel.type_name == "slideMaster":
+            return rel.type.rsplit("/", 1)[0] + "/" + name
+    return f"{R}/{name}"
+
+
+def _move_slide(deck: _Deck, op: MoveSlide, operation: int) -> None:
+    if deck.has_sections():
+        raise _refused("deck_has_sections", op.op, operation)
+    slides = deck.slides()
+    if op.slide > len(slides) or op.to_position > len(slides):
+        raise _refused("out_of_range", op.op, operation, f"the deck has {len(slides)} slides")
+    if op.slide == op.to_position:
+        return
+    data = deck.package.read(deck.part)
+    require_spliceable(deck.part, data, kind="pptx")
+    _, top, _ = top_level(data, kind="pptx")
+    listed = next(c for c in top if c.open.local == b"sldIdLst")
+    entries = _find(data, listed, b"sldId")
+    moving = entries[op.slide - 1]
+    rest = [e for e in entries if e is not moving]
+    anchor = (
+        rest[op.to_position - 1].open.start
+        if op.to_position <= len(rest)
+        else close_start(data, listed)
+    )
+    piece = data[moving.open.start : moving.end]
+    data = splice(data, [(moving.open.start, moving.end, b""), (anchor, anchor, piece)])
+    deck.package.write(deck.part, data)
+    deck.refresh()
 
 
 ENGINE = PptxEngine()
