@@ -520,15 +520,6 @@ def test_strict_open_xml_is_read_but_not_edited() -> None:
     assert [r.text for r in read.paragraphs[0].runs] == ["strict text"]
 
 
-def test_the_operations_of_t5b_wait_for_it() -> None:
-    data = Docx(paragraph("x")).build()
-    with pytest.raises(UnsupportedFileOperationError) as caught:
-        DOCX.apply(
-            data, edit("docx", {"op": "insert_paragraph_after", "paragraph": 1, "text": "y"})
-        )
-    assert caught.value.reason == "unknown_operation"
-
-
 def test_a_position_past_the_document_is_out_of_range() -> None:
     data = Docx(paragraph("one", "two")).build()
     for op in (_run_op(2, 1, "x"), _run_op(1, 3, "x")):

@@ -18,11 +18,30 @@ also ignores. Its original XML declaration (and any byte order mark) is kept.
   in reading order, counting from 1, including the runs inside hyperlinks, inline content
   controls, smart tags and simple fields (never those inside a deletion, a drawing or a
   text box). The read and the edits use the same enumeration.
-- **Edits** (T5a): ``replace_run_text`` and ``replace_text``. A run's text is set by
-  python-docx's setter: a tab becomes ``w:tab``, surrounding spaces get
-  ``xml:space="preserve"``; a line break never arrives (the contract refuses one in a
-  paragraph's text). The run keeps its formatting; comment ranges and bookmarks are
-  siblings of runs and stay where they are.
+- **Edits.** ``replace_run_text`` and ``replace_text`` set a run's text with python-docx's
+  setter: a tab becomes ``w:tab``, surrounding spaces get ``xml:space="preserve"``; a line
+  break never arrives (the contract refuses one in a paragraph's text). The run keeps its
+  formatting; comment ranges and bookmarks are siblings of runs and stay where they are.
+  Operations apply in order, and each one's numbers see what the earlier ones did.
+- **New text in a new run** (``insert_paragraph_after``, an empty ``set_table_cell`` cell,
+  ``add_table_row``) takes the formatting (``rPr``) of the source paragraph's last plain
+  text run, never one inside a hyperlink or a field (whose formatting belongs to the link
+  or the field), or else the paragraph mark's. No new element copies an ``rsid`` or a
+  ``w14:paraId``: ids are never duplicated.
+- **insert_paragraph_after** copies the paragraph's ``pPr`` without its ``w:sectPr`` (the
+  new paragraph never ends a section) and with its ``w:numPr`` (after a list item, the
+  new paragraph is the next item). It is refused as ``in_field`` after a paragraph that
+  ends inside a field (a table of contents spans paragraphs).
+- **set_table_cell** sets a cell that holds one paragraph: its first run takes the text and
+  its other runs are emptied. A cell with more than one paragraph or any other block
+  (a nested table, a content control) and the continuation of a merge are refused as
+  ``unsupported_layout``.
+- **add_table_row** adds a row after the last one, shaped like it: its ``tblPrEx`` and
+  ``trPr`` without ``w:tblHeader`` (a new row never repeats as a header), and per cell its
+  ``tcPr`` without ``w:vMerge`` or ``w:hMerge`` (``w:gridSpan`` kept) and one paragraph
+  with the source cell's first ``pPr``. Fewer texts than cells leave the rest empty.
+- **Rows and cells** are counted as written, through row- and cell-level content controls
+  and custom XML, never into a nested table; the read and the edits count alike.
 - **Refused for the file** (the read says ``editable`` false): macros (``has_macros``),
   a signed package (``signed``), Strict Open XML (``strict_ooxml``), tracked changes in
   the body or ``w:trackRevisions`` in the settings (``tracked_changes``), enforced
@@ -34,6 +53,7 @@ also ignores. Its original XML declaration (and any byte order mark) is kept.
 
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Literal
 
 from persona.documents.errors import CorruptDocumentError
@@ -85,6 +105,13 @@ LIMITS: tuple[str, ...] = (
     "(insert a paragraph instead).",
     "Paragraph styles are shown by their style id. Table cells are listed as written: a "
     "cell merged across columns counts once.",
+    "A new paragraph takes the paragraph before it's style and list numbering (after a list "
+    "item it is the next item) and its last plain run's formatting; it never takes a "
+    "section break.",
+    "A table cell is set only when it holds one paragraph and is not the continued part of a "
+    "merged cell; its first run takes the text and its other runs are emptied.",
+    "A new table row is shaped like the last row, without merging down and without "
+    "repeating as a header row.",
 )
 
 #: Containers a paragraph's own runs sit in (inline content): walked for runs.
@@ -129,6 +156,24 @@ _TRACKED = frozenset(
     }
 )
 _OFF = ("0", "false", "off")
+#: Row- and cell-level wrappers walked when counting rows and cells.
+_ROW_WRAPPERS = frozenset({"sdt", "sdtContent", "customXml"})
+#: What a cell may hold besides its paragraph for ``set_table_cell``: ranges and marks.
+_CELL_MARKS = frozenset(
+    {
+        "tcPr",
+        "p",
+        "bookmarkStart",
+        "bookmarkEnd",
+        "commentRangeStart",
+        "commentRangeEnd",
+        "permStart",
+        "permEnd",
+        "proofErr",
+    }
+)
+#: Revision marks a paragraph mark's ``rPr`` may hold that a run's ``rPr`` may not.
+_MARK_ONLY = frozenset({"ins", "del", "moveFrom", "moveTo", "rPrChange"})
 
 
 def parser() -> Any:  # noqa: ANN401 - an lxml parser (no type stubs)
@@ -256,23 +301,45 @@ class _Doc:
                 parts.append("-")
         return "".join(parts)
 
-    def field_runs(self) -> set[Any]:
-        """Every run that is part of a field: between a complex field's begin and end (its
-        code and its result), or inside a simple field."""
+    def fields(self) -> tuple[set[Any], set[Any]]:
+        """Every run that is part of a field (between a complex field's begin and end, its
+        code and its result, or inside a simple field), and every body paragraph that ends
+        inside a complex field."""
         inside: set[Any] = set()
+        open_after: set[Any] = set()
         depth = 0
-        for run in self.body.iter(self.q("r")):
-            kinds = [c.get(self.q("fldCharType")) for c in run.iter(self.q("fldChar"))]
-            if depth > 0 or kinds or run.find(self.q("instrText")) is not None:
-                inside.add(run)
-            for kind in kinds:
-                if kind == "begin":
-                    depth += 1
-                elif kind == "end":
-                    depth = max(depth - 1, 0)
+        for block in self.body:
+            for run in block.iter(self.q("r")):
+                kinds = [c.get(self.q("fldCharType")) for c in run.iter(self.q("fldChar"))]
+                if depth > 0 or kinds or run.find(self.q("instrText")) is not None:
+                    inside.add(run)
+                for kind in kinds:
+                    if kind == "begin":
+                        depth += 1
+                    elif kind == "end":
+                        depth = max(depth - 1, 0)
+            if depth > 0 and block.tag == self.q("p"):
+                open_after.add(block)
         for simple in self.body.iter(self.q("fldSimple")):
             inside.update(simple.iter(self.q("r")))
-        return inside
+        return inside, open_after
+
+    def _walk(self, element: Any, tag: str) -> list[Any]:  # noqa: ANN401
+        found: list[Any] = []
+        for child in element:
+            if child.tag == self.q(tag):
+                found.append(child)
+            elif _namespace(child) == self.w and _local(child) in _ROW_WRAPPERS:
+                found.extend(self._walk(child, tag))
+        return found
+
+    def rows(self, table: Any) -> list[Any]:  # noqa: ANN401
+        """A table's own rows, through row-level wrappers, never a nested table's."""
+        return self._walk(table, "tr")
+
+    def cells(self, row: Any) -> list[Any]:  # noqa: ANN401
+        """A row's own cells, through cell-level wrappers."""
+        return self._walk(row, "tc")
 
     def text_only(self, run: Any) -> bool:  # noqa: ANN401
         for child in run:
@@ -416,13 +483,9 @@ class DocxEngine:
         table_spent = 0
         for number, table in enumerate(doc.tables(), start=1):
             rows = []
-            for row in table.iter(doc.q("tr")):
-                if row.getparent() is not table:
-                    continue  # a nested table's rows belong to its cell, not to this table
+            for row in doc.rows(table):  # a nested table's rows belong to its cell
                 cells = []
-                for cell in row:
-                    if cell.tag != doc.q("tc"):
-                        continue
+                for cell in doc.cells(row):
                     text, was_cut = cut(_cell_text(doc, cell))
                     truncated = truncated or was_cut
                     cells.append(text)
@@ -493,7 +556,7 @@ class DocxEngine:
         reason = doc.damage()
         if reason is not None:
             raise FileEditWouldDamageError(kind="docx", reason=reason)
-        fields = doc.field_runs()
+        fields, open_after = doc.fields()
         for number, op in enumerate(operations, start=1):
             if isinstance(op, DocxReplaceRunText):
                 run = _run(doc, op.paragraph, op.run, op.op, number)
@@ -501,8 +564,12 @@ class DocxEngine:
                 run.text = op.text  # python-docx's run setter: w:t, w:tab, xml:space
             elif isinstance(op, ReplaceText):
                 _replace_text(doc, op, fields, number)
-            elif isinstance(op, (InsertParagraphAfter, SetTableCell, AddTableRow)):
-                raise _refused("unknown_operation", op.op, number, "this operation lands in T5b")
+            elif isinstance(op, InsertParagraphAfter):
+                _insert_paragraph_after(doc, op, fields, open_after, number)
+            elif isinstance(op, SetTableCell):
+                _set_table_cell(doc, op, fields, number)
+            elif isinstance(op, AddTableRow):
+                _add_table_row(doc, op, fields, number)
             else:  # pragma: no cover - the edit's union admits nothing else
                 msg = "not a docx operation"
                 raise TypeError(msg)
@@ -581,6 +648,162 @@ def _replace_text(doc: _Doc, op: ReplaceText, fields: set[Any], operation: int) 
             last = offset + len(op.find)
         rebuilt.append(text[last:])
         runs[index].text = "".join(rebuilt)  # python-docx's run setter
+
+
+# ----- new paragraphs, cells and rows -------------------------------------------------
+
+
+def _copy(element: Any, *, without: frozenset[str] = frozenset()) -> Any:  # noqa: ANN401
+    """A deep copy of ``element`` with its children named in ``without`` removed."""
+    copied = deepcopy(element)
+    for child in list(copied):
+        if _local(child) in without:
+            copied.remove(child)
+    return copied
+
+
+def _in_hyperlink(doc: _Doc, run: Any, paragraph: Any) -> bool:  # noqa: ANN401
+    parent = run.getparent()
+    while parent is not None and parent is not paragraph:
+        if parent.tag == doc.q("hyperlink"):
+            return True
+        parent = parent.getparent()
+    return False
+
+
+def _run_properties(doc: _Doc, paragraph: Any | None, fields: set[Any]) -> Any | None:  # noqa: ANN401
+    """The ``rPr`` new text takes: the paragraph's last plain text run's (not in a hyperlink
+    or a field), or else the paragraph mark's, without its revision marks."""
+    if paragraph is None:
+        return None
+    for run in reversed(doc.runs(paragraph)):
+        if run in fields or not doc.text_only(run) or _in_hyperlink(doc, run, paragraph):
+            continue
+        properties = run.find(doc.q("rPr"))
+        return None if properties is None else _copy(properties)
+    mark = paragraph.find(f"{doc.q('pPr')}/{doc.q('rPr')}")
+    return None if mark is None else _copy(mark, without=_MARK_ONLY)
+
+
+def _new_run(doc: _Doc, parent: Any, properties: Any | None, text: str) -> None:  # noqa: ANN401
+    """Append a run holding ``text`` (none for empty text) to ``parent``."""
+    if not text:
+        return
+    run = parent.makeelement(doc.q("r"))
+    if properties is not None:
+        run.append(properties)
+    parent.append(run)
+    run.text = text  # python-docx's run setter: w:t, w:tab, xml:space
+
+
+def _new_paragraph(doc: _Doc, holder: Any, properties: Any | None) -> Any:  # noqa: ANN401
+    paragraph = holder.makeelement(doc.q("p"))
+    if properties is not None:
+        paragraph.append(properties)
+    return paragraph
+
+
+def _insert_paragraph_after(
+    doc: _Doc, op: InsertParagraphAfter, fields: set[Any], open_after: set[Any], operation: int
+) -> None:
+    source = _paragraph(doc, op.paragraph, op.op, operation)
+    if source in open_after:
+        raise _refused("in_field", op.op, operation, "that paragraph ends inside a field")
+    properties = source.find(doc.q("pPr"))
+    paragraph = _new_paragraph(
+        doc,
+        source,
+        None if properties is None else _copy(properties, without=frozenset({"sectPr"})),
+    )
+    source.addnext(paragraph)
+    _new_run(doc, paragraph, _run_properties(doc, source, fields), op.text)
+
+
+def _table(doc: _Doc, number: int, op: str, operation: int) -> Any:  # noqa: ANN401
+    tables = doc.tables()
+    if number > len(tables):
+        raise _refused("out_of_range", op, operation, f"the body has {len(tables)} tables")
+    return tables[number - 1]
+
+
+def _merged_on(doc: _Doc, cell: Any) -> bool:  # noqa: ANN401
+    """Whether ``cell`` continues a vertical or a horizontal merge (its text is hidden)."""
+    properties = cell.find(doc.q("tcPr"))
+    if properties is None:
+        return False
+    for name in ("vMerge", "hMerge"):
+        merge = properties.find(doc.q(name))
+        if merge is not None and merge.get(doc.q("val"), "continue") != "restart":
+            return True
+    return False
+
+
+def _set_table_cell(doc: _Doc, op: SetTableCell, fields: set[Any], operation: int) -> None:
+    rows = doc.rows(_table(doc, op.table, op.op, operation))
+    if op.row > len(rows):
+        raise _refused("out_of_range", op.op, operation, f"table {op.table} has {len(rows)} rows")
+    cells = doc.cells(rows[op.row - 1])
+    if op.column > len(cells):
+        raise _refused("out_of_range", op.op, operation, f"row {op.row} has {len(cells)} cells")
+    cell = cells[op.column - 1]
+    if _merged_on(doc, cell):
+        raise _refused("unsupported_layout", op.op, operation, "the cell continues a merged cell")
+    paragraphs = [c for c in cell if c.tag == doc.q("p")]
+    other = [c for c in cell if not (_namespace(c) == doc.w and _local(c) in _CELL_MARKS)]
+    if len(paragraphs) != 1 or other:
+        raise _refused(
+            "unsupported_layout",
+            op.op,
+            operation,
+            "the cell holds more than one paragraph (or a nested table or other block)",
+        )
+    runs = doc.runs(paragraphs[0])
+    for run in runs:
+        _editable(doc, run, fields, op.op, operation)  # every run is changed
+    if not runs:
+        _new_run(doc, paragraphs[0], _run_properties(doc, paragraphs[0], fields), op.text)
+        return
+    runs[0].text = op.text  # python-docx's run setter
+    for run in runs[1:]:
+        run.text = ""
+
+
+def _top(element: Any, table: Any) -> Any:  # noqa: ANN401
+    """``element``'s ancestor (or itself) that is a child of ``table``."""
+    while element.getparent() is not table:
+        element = element.getparent()
+    return element
+
+
+def _add_table_row(doc: _Doc, op: AddTableRow, fields: set[Any], operation: int) -> None:
+    table = _table(doc, op.table, op.op, operation)
+    rows = doc.rows(table)
+    if not rows:
+        raise _refused("unsupported_layout", op.op, operation, "the table has no rows")
+    last = rows[-1]
+    sources = doc.cells(last)
+    if len(op.cells) > len(sources):
+        raise _refused("out_of_range", op.op, operation, f"the last row has {len(sources)} cells")
+    row = last.makeelement(doc.q("tr"))
+    for name, without in (("tblPrEx", frozenset()), ("trPr", frozenset({"tblHeader"}))):
+        properties = last.find(doc.q(name))
+        if properties is not None:
+            row.append(_copy(properties, without=without))
+    texts = list(op.cells) + [""] * (len(sources) - len(op.cells))
+    for source, text in zip(sources, texts, strict=True):
+        cell = row.makeelement(doc.q("tc"))
+        properties = source.find(doc.q("tcPr"))
+        if properties is not None:
+            cell.append(_copy(properties, without=frozenset({"vMerge", "hMerge"})))
+        first = source.find(doc.q("p"))
+        paragraph_properties = first.find(doc.q("pPr")) if first is not None else None
+        paragraph = _new_paragraph(
+            doc, cell, None if paragraph_properties is None else _copy(paragraph_properties)
+        )
+        cell.append(paragraph)
+        row.append(cell)
+        _new_run(doc, cell[-1], _run_properties(doc, first, fields), text)
+    _top(last, table).addnext(row)
 
 
 ENGINE = DocxEngine()
