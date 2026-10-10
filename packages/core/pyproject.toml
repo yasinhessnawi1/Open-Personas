@@ -153,11 +153,14 @@ sandbox = [
 #   generation, and the difference is a stated decision, not drift.
 # - python-pptx (MIT; it brings XlsxWriter, BSD-2-Clause) is the pptx engine's element
 #   classes (FV0 T6); the engine parses and writes the package itself.
+# - lxml (BSD-3-Clause) is what the docx and pptx engines parse with; python-docx and
+#   python-pptx bring it too, and the engines import it directly, so it is named here.
 # - pypdfium2 rasterises scanned PDF pages (persona-api ``document_service``). Its wheel
 #   bundles a PDFium binary carrying permissive third-party licences (ICU, FreeType used
 #   under the FreeType License option, IJG, zlib, libpng, libtiff and others), shipped in
 #   its ``dist-info/licenses``; the same set Pillow already bundles.
 documents = [
+    "lxml>=6.0,<7",
     "openpyxl>=3.1,<4",
     "python-docx>=1.2,<2",
     "python-pptx>=1.0,<2",

@@ -32,6 +32,8 @@ _API_PYPROJECT = _REPO / "packages" / "api" / "pyproject.toml"
 _DOCUMENT_PATH_SOURCES = (
     *sorted((_REPO / "packages/core/src/persona/documents/parsers").glob("*.py")),
     _REPO / "packages/core/src/persona/documents/archive_guard.py",
+    # the file engines (FV0): docx and pptx parse with lxml and their libraries' classes
+    *sorted((_REPO / "packages/core/src/persona/files/engines").glob("*.py")),
     *sorted((_REPO / "packages/api/src/persona_api/document_worker").glob("*.py")),
     _REPO / "packages/api/src/persona_api/services/document_service.py",
     _REPO / "packages/api/src/persona_api/services/document_parsing.py",
@@ -88,7 +90,14 @@ def test_persona_api_requests_the_documents_extra() -> None:
 def test_the_documents_extra_names_the_parser_libraries() -> None:
     extras = _project(_CORE_PYPROJECT)["optional-dependencies"]
     assert isinstance(extras, dict)
-    assert _names(extras["documents"]) == {"openpyxl", "python-docx", "pypdf", "pypdfium2"}
+    assert _names(extras["documents"]) == {
+        "lxml",
+        "openpyxl",
+        "python-docx",
+        "python-pptx",
+        "pypdf",
+        "pypdfium2",
+    }
 
 
 def test_every_library_the_document_path_imports_reaches_production() -> None:
@@ -97,7 +106,7 @@ def test_every_library_the_document_path_imports_reaches_production() -> None:
         assert source.is_file(), source
         modules |= _third_party_modules(source)
     # The discovery must see the libraries this test exists for, or it proves nothing.
-    assert {"pypdf", "docx", "openpyxl", "pypdfium2"} <= modules, modules
+    assert {"pypdf", "docx", "openpyxl", "pypdfium2", "pptx", "lxml"} <= modules, modules
 
     providers = packages_distributions()
     production = _production_distributions()
