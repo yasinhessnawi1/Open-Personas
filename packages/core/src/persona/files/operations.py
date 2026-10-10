@@ -83,7 +83,8 @@ __all__ = [
 #: A sheet name as Excel allows it: 1 to 31 characters, none of ``[ ] : * ? / \``.
 _SHEET_NAME = re.compile(r"^[^\[\]:*?/\\]{1,31}$")
 _A1_CELL = r"^[A-Z]{1,3}[1-9][0-9]{0,6}$"
-_PLAIN_NUMBER = re.compile(r"^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$")
+#: A plain number: ASCII digits only, the whole value (no trailing line break).
+_PLAIN_NUMBER = re.compile(r"[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?")
 
 #: Text one operation writes: at most ``MAX_WRITE_CHARS`` characters.
 _Write = Annotated[str, Field(max_length=MAX_WRITE_CHARS)]
@@ -97,7 +98,7 @@ def is_formula_injection(value: str) -> bool:
     """
     if not value or value[0] not in "=+-@\t\r":
         return False
-    return not _PLAIN_NUMBER.match(value)
+    return _PLAIN_NUMBER.fullmatch(value) is None
 
 
 def _one_line(value: str) -> str:

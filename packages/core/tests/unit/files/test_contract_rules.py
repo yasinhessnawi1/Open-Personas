@@ -231,8 +231,12 @@ def test_a_render_is_at_most_64_kib() -> None:
         ("+3", False),
         ("1e5", False),
         ("-.5", False),
+        ("-1", False),
         ("plain", False),
         ("", False),
+        ("-1\n", True),  # a number is the whole value, with no line break after it
+        ("-\u0661", True),  # ASCII digits only: an Arabic-Indic one is not a plain number
+        ("-1 ", True),
     ],
 )
 def test_the_csv_formula_injection_rule(value: str, injection: bool) -> None:
