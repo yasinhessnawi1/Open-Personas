@@ -600,6 +600,7 @@ def test_every_read_position_counts_from_1() -> None:
         "ParagraphRead.number",
         "TableRead.number",
         "SlideRead.number",
+        "LayoutRead.number",
         "SheetInfo.number",
         "CommentAnchor.paragraph",
         "NumberedLine.number",

@@ -18,7 +18,7 @@ import posixpath
 import re
 import zipfile
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote
 from xml.etree import ElementTree
 
@@ -45,6 +45,7 @@ __all__ = [
     "parse_ref",
     "refuse_doctype",
     "require_spliceable",
+    "serialize_tree",
     "splice",
     "tags",
     "top_level",
@@ -391,6 +392,21 @@ def parse_part(name: str, data: bytes, *, kind: str = "xlsx") -> ElementTree.Ele
             f"this {kind} file has a malformed XML part",
             context={"format": kind, "reason": "malformed_xml", "part": name},
         ) from exc
+
+
+def serialize_tree(root: Any, original: bytes) -> bytes:  # noqa: ANN401 - an lxml element
+    """An lxml tree written out again, with ``original``'s XML declaration, any byte order
+    mark and the whitespace after the declaration kept byte for byte (docx and pptx parts
+    are held to C14N equality, and their declaration to byte identity)."""
+    from lxml import etree  # noqa: PLC0415 - the worker only
+
+    body = etree.tostring(root.getroottree(), encoding="UTF-8", xml_declaration=False)
+    start = 3 if original.startswith(b"\xef\xbb\xbf") else 0
+    if original.startswith(b"<?xml", start):
+        end = original.index(b"?>", start) + 2
+        gap = len(original[end:]) - len(original[end:].lstrip())
+        return bytes(original[: end + gap]) + bytes(body)
+    return bytes(original[:start]) + bytes(body)
 
 
 # ----- the package --------------------------------------------------------------------

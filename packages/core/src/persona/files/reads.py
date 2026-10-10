@@ -53,6 +53,7 @@ __all__ = [
     "Heading",
     "JsonNode",
     "JsonRead",
+    "LayoutRead",
     "MarkdownRead",
     "NumberedLine",
     "OtherRead",
@@ -314,9 +315,14 @@ class ShapeParagraph(_Part):
 
 
 class ShapeRead(_Part):
+    """A shape with text. ``table`` holds a table's cell text instead of paragraphs: a
+    table is read, never edited (``editable`` false)."""
+
     shape_id: int = Field(ge=0)  # the id in the file, not a position
     name: str
     paragraphs: tuple[ShapeParagraph, ...]
+    table: tuple[tuple[_Value, ...], ...] | None = None
+    editable: bool = True
 
 
 class SlideRead(_Part):
@@ -324,17 +330,28 @@ class SlideRead(_Part):
 
     number: int = Field(ge=1)
     layout: str | None = None
+    hidden: bool = False
     shapes: tuple[ShapeRead, ...]
     notes: _Value | None = None
 
 
+class LayoutRead(_Part):
+    """A slide layout ``add_slide`` can use: numbered from 1 across the deck's masters."""
+
+    number: int = Field(ge=1)
+    name: str
+    has_title: bool
+
+
 class PptxRead(_Read):
-    """pptx: a window of slides, their text shapes, and whether the deck has sections."""
+    """pptx: a window of slides, their text shapes, the layouts, and whether the deck has
+    sections."""
 
     kind: Literal["pptx"] = "pptx"
     total_slides: int = Field(ge=0)
     window: ReadWindow
     slides: tuple[SlideRead, ...] = Field(max_length=MAX_WINDOW_ITEMS)
+    layouts: tuple[LayoutRead, ...] = Field(default=(), max_length=MAX_WINDOW_ITEMS)
     has_sections: bool = False
 
 

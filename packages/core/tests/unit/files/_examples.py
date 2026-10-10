@@ -131,6 +131,7 @@ READS: dict[type, Any] = {
                 notes="Say hello",
             ),
         ),
+        layouts=(reads.LayoutRead(number=1, name="Title Slide", has_title=True),),
     ),
     reads.PdfRead: reads.PdfRead(
         page_count=1,

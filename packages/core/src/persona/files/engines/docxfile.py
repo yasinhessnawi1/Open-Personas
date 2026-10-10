@@ -59,6 +59,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from persona.documents.errors import CorruptDocumentError
 from persona.files.engines._ooxml import Package, refuse_doctype
+from persona.files.engines._ooxml import serialize_tree as serialize
 from persona.files.engines._text import cut, within_read_budget
 from persona.files.errors import FileEditWouldDamageError, UnsupportedFileOperationError
 from persona.files.limits import MAX_RENDER_BYTES
@@ -208,19 +209,6 @@ def parse(name: str, data: bytes) -> Any:  # noqa: ANN401
             "this docx file has an XML part the parser refuses",
             context={"format": "docx", "reason": "malformed_xml", "part": name},
         ) from exc
-
-
-def serialize(root: Any, original: bytes) -> bytes:  # noqa: ANN401
-    """The part written again, with the original declaration (and byte order mark) kept."""
-    from lxml import etree  # noqa: PLC0415
-
-    body = etree.tostring(root.getroottree(), encoding="UTF-8", xml_declaration=False)
-    start = 3 if original.startswith(b"\xef\xbb\xbf") else 0
-    if original.startswith(b"<?xml", start):
-        end = original.index(b"?>", start) + 2
-        gap = len(original[end:]) - len(original[end:].lstrip())
-        return bytes(original[: end + gap]) + bytes(body)
-    return bytes(original[:start]) + bytes(body)
 
 
 def _local(element: Any) -> str:  # noqa: ANN401
