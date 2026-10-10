@@ -1,0 +1,550 @@
+"""The pptx engine (D-FV0-13, and the T6 ruling of 2026-10-10).
+
+An edit changes the slide parts it names and nothing else. Every other part of the package
+keeps its uncompressed bytes (T4's package writer). A changed slide part is parsed and
+serialized with lxml, so it is held to **C14N equality** outside the edited elements, with
+its original XML declaration kept byte for byte (as for docx).
+
+- **The parser is the only door** (:func:`parser`): every pptx part the engine reads goes
+  through one hardened lxml parser that keeps blank text (python-pptx's own drops the
+  whitespace LibreOffice writes between elements), resolves no entity, reaches no
+  network, loads no DTD and has libxml2's size limits on. python-pptx's element classes
+  are attached, so a run's ``text`` setter is python-pptx's own; ``pptx.Presentation``
+  and python-pptx's save are never used, so no other part is rewritten.
+- **Numbering.** Slides count from 1 in ``p:sldIdLst`` order, hidden slides included and
+  marked. A shape is named by its ``p:cNvPr`` id, which stays with it when slides move;
+  shapes inside group shapes are listed on their own. A text shape's paragraphs are its
+  ``a:p`` elements and a paragraph's runs its ``a:r`` and ``a:fld`` children in order,
+  all counting from 1; ``a:br`` is not a run. The read and the edits use the same walk.
+- **Read, never edited:** a table's cell text. Not shown: chart text, SmartArt,
+  pictures, media, comments, and shapes inside alternate content (``mc:AlternateContent``
+  holds a choice and a fallback copy, and editing one would leave the other stale).
+- **Notes** are read only through a slide's existing notes relationship: reading never
+  makes a notes slide (python-pptx's ``notes_slide`` would).
+- **Layouts** count from 1 across the deck's masters, in ``p:sldMasterIdLst`` and then
+  ``p:sldLayoutIdLst`` order.
+- **Edits** (T6a): ``replace_run_text``. The text is set by python-pptx's run setter; the
+  run keeps its ``a:rPr``. A field (a slide number, a date) is refused as ``in_field``.
+- **Refused for the file** (the read says ``editable`` false): macros (``has_macros``), a
+  signed package (``signed``), Strict Open XML (``strict_ooxml``), a password to modify
+  (``p:modifyVerifier``, ``document_protected``); an encrypted file is ``encrypted``.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any, Literal
+
+from persona.documents.errors import CorruptDocumentError
+from persona.files.engines._ooxml import Package, refuse_doctype, serialize_tree
+from persona.files.engines._text import cut, within_read_budget
+from persona.files.errors import FileEditWouldDamageError, UnsupportedFileOperationError
+from persona.files.limits import MAX_RENDER_BYTES, MAX_WINDOW_ITEMS
+from persona.files.operations import AddSlide, MoveSlide, PptxReplaceRunText
+from persona.files.ports import EngineOutput
+from persona.files.reads import (
+    LayoutRead,
+    PptxRead,
+    RenderedText,
+    RunRead,
+    ShapeParagraph,
+    ShapeRead,
+    SlideRead,
+)
+from persona.files.windows import SlideWindow
+
+if TYPE_CHECKING:
+    from persona.files.operations import FileEdit
+    from persona.files.reads import FileRead
+    from persona.files.refusals import DamageReason, UnsupportedReason
+    from persona.files.windows import ReadWindow
+
+__all__ = ["ENGINE", "LIMITS", "PptxEngine", "parser"]
+
+P = "http://schemas.openxmlformats.org/presentationml/2006/main"
+A = "http://schemas.openxmlformats.org/drawingml/2006/main"
+R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+STRICT_P = "http://purl.oclc.org/ooxml/presentationml/main"
+STRICT_A = "http://purl.oclc.org/ooxml/drawingml/main"
+STRICT_R = "http://purl.oclc.org/ooxml/officeDocument/relationships"
+P14 = "http://schemas.microsoft.com/office/powerpoint/2010/main"
+
+LIMITS: tuple[str, ...] = (
+    "Slides count from 1 in the deck's order; hidden slides are counted and marked.",
+    "A shape is named by its id in the file, which stays the same when slides move; "
+    "shapes inside groups are listed on their own.",
+    "A shape's paragraphs and a paragraph's runs count from 1. A field (a slide number, "
+    "a date) counts as a run and is not edited; a line break is not a run.",
+    "Only text shapes are edited. Tables are shown but not edited; chart text, SmartArt, "
+    "pictures, media, comments and shapes inside alternate content are not shown.",
+    "Notes are shown only for slides that have them; reading never adds notes.",
+    "Text on layouts and masters (placeholder prompts, footers) is not shown or edited.",
+    "Layouts count from 1 across the deck's masters, in order.",
+)
+
+
+def parser() -> Any:  # noqa: ANN401 - an lxml parser (no type stubs)
+    """The one parser every pptx part goes through (T6 ruling): blank text kept, no entity
+    resolved, no network, no DTD, libxml2's size and depth limits on, python-pptx's
+    element classes attached."""
+    from lxml import etree  # noqa: PLC0415 - the worker only
+    from pptx.oxml import element_class_lookup  # noqa: PLC0415
+
+    hardened = etree.XMLParser(
+        remove_blank_text=False,
+        resolve_entities=False,
+        no_network=True,
+        load_dtd=False,
+        huge_tree=False,
+    )
+    hardened.set_element_class_lookup(element_class_lookup)
+    return hardened
+
+
+def parse(name: str, data: bytes) -> Any:  # noqa: ANN401
+    """``data`` parsed through :func:`parser`, after the DOCTYPE refusal. Anything libxml2
+    refuses (malformed, nested too deep, a text node too large) is corrupt."""
+    from lxml import etree  # noqa: PLC0415
+
+    refuse_doctype(name, data, kind="pptx")
+    try:
+        return etree.fromstring(data, parser())
+    except etree.XMLSyntaxError as exc:
+        raise CorruptDocumentError(
+            "this pptx file has an XML part the parser refuses",
+            context={"format": "pptx", "reason": "malformed_xml", "part": name},
+        ) from exc
+
+
+def _local(element: Any) -> str:  # noqa: ANN401
+    tag = element.tag
+    return tag.rsplit("}", 1)[-1] if isinstance(tag, str) else ""
+
+
+def _namespace(element: Any) -> str:  # noqa: ANN401
+    tag = element.tag
+    return tag[1:].split("}", 1)[0] if isinstance(tag, str) and tag.startswith("{") else ""
+
+
+def _missing(what: str) -> CorruptDocumentError:
+    return CorruptDocumentError(
+        f"this pptx file has no {what}", context={"format": "pptx", "reason": "missing_part"}
+    )
+
+
+class _Deck:
+    """A pptx package, its presentation part, and the slide parts read so far."""
+
+    def __init__(self, data: bytes) -> None:
+        self.package = Package(data, kind="pptx")
+        office = next(
+            (r for r in self.package.relationships("") if r.type_name == "officeDocument"),
+            None,
+        )
+        part = self.package.find(office.target) if office is not None else None
+        if part is None:
+            raise _missing("presentation part")
+        self.part = part
+        self.root = parse(part, self.package.read(part))
+        self.p = _namespace(self.root) or P
+        self.strict = self.p == STRICT_P
+        self.a = STRICT_A if self.strict else A
+        self.r = STRICT_R if self.strict else R
+        self.relationships = self.package.relationships(part)
+        self._parsed: dict[str, tuple[Any, bytes]] = {}
+
+    def qp(self, name: str) -> str:
+        return f"{{{self.p}}}{name}"
+
+    def qa(self, name: str) -> str:
+        return f"{{{self.a}}}{name}"
+
+    # ----- parts ------------------------------------------------------------------------
+
+    def tree(self, part: str) -> Any:  # noqa: ANN401
+        """``part`` parsed once (edits change this tree)."""
+        if part not in self._parsed:
+            data = self.package.read(part)
+            self._parsed[part] = (parse(part, data), data)
+        return self._parsed[part][0]
+
+    def write_back(self, part: str) -> None:
+        root, original = self._parsed[part]
+        self.package.write(part, serialize_tree(root, original))
+
+    def _targets(self, source: str) -> dict[str, str]:
+        return {r.id: r.target for r in self.package.relationships(source) if not r.external}
+
+    def slides(self) -> list[tuple[Any, str]]:
+        """Each ``p:sldId`` with its slide part, in the deck's order."""
+        listed = self.root.find(self.qp("sldIdLst"))
+        targets = self._targets(self.part)
+        found = []
+        for entry in listed if listed is not None else ():
+            if entry.tag != self.qp("sldId"):
+                continue
+            part = self.package.find(targets.get(entry.get(f"{{{self.r}}}id", ""), ""))
+            if part is None:
+                raise _missing("slide part for a listed slide")
+            found.append((entry, part))
+        return found
+
+    def related(self, part: str, type_name: str) -> str | None:
+        for rel in self.package.relationships(part):
+            if rel.type_name == type_name and not rel.external:
+                stored = self.package.find(rel.target)
+                if stored is not None:
+                    return stored
+        return None
+
+    def layouts(self) -> list[str]:
+        """Every layout part, numbered across the masters (the order ``add_slide`` uses)."""
+        found: list[str] = []
+        masters = self.root.find(self.qp("sldMasterIdLst"))
+        targets = self._targets(self.part)
+        for entry in masters if masters is not None else ():
+            master = self.package.find(targets.get(entry.get(f"{{{self.r}}}id", ""), ""))
+            if master is None:
+                continue
+            listed = self.tree(master).find(self.qp("sldLayoutIdLst"))
+            layout_targets = self._targets(master)
+            for item in listed if listed is not None else ():
+                layout = self.package.find(layout_targets.get(item.get(f"{{{self.r}}}id", ""), ""))
+                if layout is not None and layout not in found:
+                    found.append(layout)
+        return found
+
+    def name(self, part: str) -> str:
+        data = self.tree(part).find(self.qp("cSld"))
+        return str(data.get("name", "")) if data is not None else ""
+
+    def has_title(self, part: str) -> bool:
+        return any(
+            ph.get("type") in ("title", "ctrTitle") for ph in self.tree(part).iter(self.qp("ph"))
+        )
+
+    # ----- shapes -----------------------------------------------------------------------
+
+    def shapes(self, slide: Any) -> list[Any]:  # noqa: ANN401
+        """The slide's text shapes and tables in reading order, through group shapes,
+        never into alternate content."""
+        found: list[Any] = []
+
+        def walk(container: Any) -> None:  # noqa: ANN401
+            for child in container:
+                if child.tag == self.qp("sp") and child.find(self.qp("txBody")) is not None:
+                    found.append(child)
+                elif child.tag == self.qp("grpSp"):
+                    walk(child)
+                elif child.tag == self.qp("graphicFrame") and self.table(child) is not None:
+                    found.append(child)
+
+        tree = slide.find(f"{self.qp('cSld')}/{self.qp('spTree')}")
+        if tree is not None:
+            walk(tree)
+        return found
+
+    def shape_id(self, shape: Any) -> tuple[int, str] | None:  # noqa: ANN401
+        """The shape's ``p:cNvPr`` id and name, or None when the id is not a number."""
+        for holder in shape:
+            properties = holder.find(self.qp("cNvPr"))
+            if properties is not None:
+                value = str(properties.get("id", ""))
+                if value.isascii() and value.isdigit():
+                    return int(value), str(properties.get("name", ""))
+                return None
+        return None
+
+    def table(self, frame: Any) -> Any | None:  # noqa: ANN401
+        return frame.find(f".//{self.qa('graphicData')}/{self.qa('tbl')}")
+
+    def paragraphs(self, shape: Any) -> list[Any]:  # noqa: ANN401
+        body = shape.find(self.qp("txBody"))
+        return [] if body is None else [c for c in body if c.tag == self.qa("p")]
+
+    def runs(self, paragraph: Any) -> list[Any]:  # noqa: ANN401
+        """A paragraph's runs: its ``a:r`` and ``a:fld`` children, in order."""
+        return [c for c in paragraph if c.tag in (self.qa("r"), self.qa("fld"))]
+
+    def run_text(self, run: Any) -> str:  # noqa: ANN401
+        text = run.find(self.qa("t"))
+        return "" if text is None or text.text is None else str(text.text)
+
+    def text_of(self, paragraphs: list[Any]) -> str:
+        return "\n".join("".join(self.run_text(r) for r in self.runs(p)) for p in paragraphs)
+
+    def table_rows(self, frame: Any) -> list[tuple[str, ...]]:  # noqa: ANN401
+        rows = []
+        table = self.table(frame)
+        for row in table if table is not None else ():
+            if row.tag != self.qa("tr"):
+                continue
+            cells = []
+            for cell in row:
+                if cell.tag != self.qa("tc"):
+                    continue
+                body = cell.find(self.qa("txBody"))
+                paragraphs = [] if body is None else [c for c in body if c.tag == self.qa("p")]
+                cells.append(cut(self.text_of(paragraphs))[0])
+            rows.append(tuple(cells))
+        return rows
+
+    def notes(self, slide_part: str) -> str | None:
+        """The notes text, only through the slide's existing notes relationship."""
+        part = self.related(slide_part, "notesSlide")
+        if part is None:
+            return None
+        texts = []
+        for shape in self.shapes(self.tree(part)):
+            placeholder = shape.find(f".//{self.qp('ph')}")
+            if placeholder is not None and placeholder.get("type") == "body":
+                texts.append(self.text_of(self.paragraphs(shape)))
+        return "\n".join(texts)
+
+    # ----- the file ---------------------------------------------------------------------
+
+    def has_sections(self) -> bool:
+        return self.root.find(f".//{{{P14}}}sectionLst") is not None
+
+    def damage(self) -> DamageReason | None:
+        names = self.package.names()
+        kinds = [(n.casefold(), self.package.content_type(n).casefold()) for n in names]
+        if any(
+            "vbaproject" in kind or "macroenabled" in kind or name.endswith("vbaproject.bin")
+            for name, kind in kinds
+        ) or any(r.type_name == "vbaProject" for r in self.relationships):
+            return "has_macros"
+        package_rels = self.package.relationships("")
+        if any(r.type.endswith("digital-signature/origin") for r in package_rels) or any(
+            name.startswith("_xmlsignatures/") for name, _ in kinds
+        ):
+            return "signed"
+        if self.strict:
+            return "strict_ooxml"
+        if self.root.find(self.qp("modifyVerifier")) is not None:
+            return "document_protected"
+        return None
+
+
+# ----- reading --------------------------------------------------------------------------
+
+
+def _hidden(slide: Any) -> bool:  # noqa: ANN401
+    """A slide left out of the slide show: ``show="0"`` on its ``p:sld``."""
+    return str(slide.get("show", "1")).lower() in ("0", "false")
+
+
+def _window(window: ReadWindow | None) -> SlideWindow:
+    return window if isinstance(window, SlideWindow) else SlideWindow()
+
+
+_SHARE = 0.8  # of the read's JSON bound, for slides; the rest is layouts and framing
+
+
+def _shape_read(deck: _Deck, shape: Any) -> tuple[ShapeRead | None, str, bool]:  # noqa: ANN401
+    """The shape as read (None without a numeric id), its text for the budget, and
+    whether a value was cut."""
+    identity = deck.shape_id(shape)
+    if identity is None:
+        return None, "", False
+    shape_id, name = identity
+    name = cut(name)[0]
+    if shape.tag == deck.qp("graphicFrame"):
+        rows = deck.table_rows(shape)
+        read = ShapeRead(
+            shape_id=shape_id, name=name, paragraphs=(), table=tuple(rows), editable=False
+        )
+        return read, repr(rows) + name, False
+    paragraphs = []
+    was_cut = False
+    texts = [name]
+    for number, paragraph in enumerate(deck.paragraphs(shape), start=1):
+        runs = []
+        for run_number, run in enumerate(deck.runs(paragraph), start=1):
+            text, cut_here = cut(deck.run_text(run))
+            texts.append(text)
+            was_cut = was_cut or cut_here
+            runs.append(RunRead(number=run_number, text=text, truncated=cut_here))
+        paragraphs.append(ShapeParagraph(number=number, runs=tuple(runs)))
+    read = ShapeRead(shape_id=shape_id, name=name, paragraphs=tuple(paragraphs))
+    return read, "".join(texts) + " " * (8 * len(texts)), was_cut
+
+
+class PptxEngine:
+    kind: Literal["pptx"] = "pptx"
+
+    def inspect(self, data: bytes, window: ReadWindow | None) -> FileRead:
+        deck = _Deck(data)
+        chosen = _window(window)
+        slides = deck.slides()
+        first = chosen.start - 1
+        picked = slides[first : first + chosen.count]
+        truncated = first + len(picked) < len(slides)
+        spent = 0
+        shown: list[SlideRead] = []
+        for offset, (_entry, part) in enumerate(picked):
+            tree = deck.tree(part)
+            shapes: list[ShapeRead] = []
+            fits = True
+            for shape in deck.shapes(tree):
+                read, text, was_cut = _shape_read(deck, shape)
+                spent, fits = within_read_budget(spent, text, _SHARE)
+                if not fits:
+                    break
+                truncated = truncated or was_cut
+                if read is not None:
+                    shapes.append(read)
+            notes = deck.notes(part)
+            notes_text, notes_cut = cut(notes) if notes is not None else (None, False)
+            if fits:
+                spent, fits = within_read_budget(spent, notes_text or "", _SHARE)
+            if not fits:
+                truncated = True
+                if shown:
+                    break  # the window ends before this slide
+                notes_text = None  # the first slide is shown in part rather than not at all
+            layout = deck.related(part, "slideLayout")
+            shown.append(
+                SlideRead(
+                    number=first + offset + 1,
+                    layout=deck.name(layout) if layout is not None else None,
+                    hidden=_hidden(tree),
+                    shapes=tuple(shapes),
+                    notes=notes_text,
+                )
+            )
+            truncated = truncated or notes_cut
+            if not fits:
+                break
+        layout_parts = deck.layouts()[:MAX_WINDOW_ITEMS]
+        layouts = tuple(
+            LayoutRead(number=n, name=cut(deck.name(part))[0], has_title=deck.has_title(part))
+            for n, part in enumerate(layout_parts, start=1)
+        )
+        reason = deck.damage()
+        extra: dict[str, Any] = {}
+        if reason is not None:
+            extra = {"editable": False, "not_editable_reason": reason}
+        return PptxRead(
+            total_slides=len(slides),
+            window=chosen,
+            slides=tuple(shown),
+            layouts=layouts,
+            has_sections=deck.has_sections(),
+            truncated=truncated,
+            limits=LIMITS,
+            **extra,
+        )
+
+    def render(self, data: bytes, window: ReadWindow | None) -> RenderedText:
+        deck = _Deck(data)
+        chosen = _window(window)
+        slides = deck.slides()
+        first = chosen.start - 1
+        header = f"{len(slides)} slides\n"
+        parts, size, shown = [header], len(header.encode()), 0
+        for offset, (_entry, part) in enumerate(slides[first : first + chosen.count]):
+            tree = deck.tree(part)
+            hidden = " (hidden)" if _hidden(tree) else ""
+            lines = [f"Slide {first + offset + 1}{hidden}"]
+            for shape in deck.shapes(tree):
+                identity = deck.shape_id(shape)
+                label = f"  #{identity[0]} {identity[1]}" if identity else "  #?"
+                if shape.tag == deck.qp("graphicFrame"):
+                    for row in deck.table_rows(shape):
+                        lines.append(f"{label} | " + " | ".join(row))
+                    continue
+                for paragraph in deck.paragraphs(shape):
+                    text = "".join(deck.run_text(r) for r in deck.runs(paragraph))
+                    lines.append(f"{label}: {cut(text)[0]}")
+            notes = deck.notes(part)
+            if notes:
+                lines.append(f"  notes: {cut(notes)[0]}")
+            block = "\n".join(lines) + "\n"
+            size += len(block.encode("utf-8"))
+            if size > MAX_RENDER_BYTES:
+                break
+            parts.append(block)
+            shown += 1
+        more = first + shown < len(slides)
+        return RenderedText(
+            kind="pptx",
+            text="".join(parts),
+            truncated=more,
+            next_window=SlideWindow(start=first + shown + 1, count=chosen.count) if more else None,
+        )
+
+    # ----- editing --------------------------------------------------------------------
+
+    def apply(self, data: bytes, edit: FileEdit) -> EngineOutput:
+        operations = getattr(edit, "operations", ())
+        if not operations:
+            return EngineOutput(data=data, changed=False)
+        deck = _Deck(data)
+        reason = deck.damage()
+        if reason is not None:
+            raise FileEditWouldDamageError(kind="pptx", reason=reason)
+        touched: list[str] = []
+        for number, op in enumerate(operations, start=1):
+            if isinstance(op, PptxReplaceRunText):
+                part = _replace_run_text(deck, op, number)
+                if part not in touched:
+                    touched.append(part)
+            elif isinstance(op, (AddSlide, MoveSlide)):
+                raise _refused("unknown_operation", op.op, number, "this operation lands in T6b")
+            else:  # pragma: no cover - the edit's union admits nothing else
+                msg = "not a pptx operation"
+                raise TypeError(msg)
+        for part in touched:
+            deck.write_back(part)
+        if not deck.package.changed:
+            return EngineOutput(data=data, changed=False)
+        deck.package.check_changed_parts()  # never a malformed part: refuse instead
+        out = deck.package.to_bytes()
+        return EngineOutput(data=out, changed=out != data)
+
+
+def _refused(
+    reason: UnsupportedReason, op: str, number: int, detail: str = ""
+) -> UnsupportedFileOperationError:
+    return UnsupportedFileOperationError(
+        kind="pptx", reason=reason, op=op, operation_number=number, detail=detail
+    )
+
+
+def _replace_run_text(deck: _Deck, op: PptxReplaceRunText, operation: int) -> str:
+    slides = deck.slides()
+    if op.slide > len(slides):
+        raise _refused("out_of_range", op.op, operation, f"the deck has {len(slides)} slides")
+    part = slides[op.slide - 1][1]
+    matches = [
+        s for s in deck.shapes(deck.tree(part)) if (deck.shape_id(s) or (None,))[0] == op.shape_id
+    ]
+    if not matches:
+        raise _refused(
+            "out_of_range", op.op, operation, f"slide {op.slide} has no text shape {op.shape_id}"
+        )
+    if len(matches) > 1:
+        raise _refused(
+            "unsupported_layout", op.op, operation, "two shapes on that slide share the id"
+        )
+    shape = matches[0]
+    if shape.tag != deck.qp("sp"):
+        raise _refused("unsupported_layout", op.op, operation, "a table is read, not edited")
+    paragraphs = deck.paragraphs(shape)
+    if op.paragraph > len(paragraphs):
+        raise _refused(
+            "out_of_range", op.op, operation, f"the shape has {len(paragraphs)} paragraphs"
+        )
+    runs = deck.runs(paragraphs[op.paragraph - 1])
+    if op.run > len(runs):
+        raise _refused("out_of_range", op.op, operation, f"the paragraph has {len(runs)} runs")
+    run = runs[op.run - 1]
+    if run.tag == deck.qa("fld"):
+        raise _refused("in_field", op.op, operation, "a slide number or date fills itself in")
+    if run.find(deck.qa("t")) is None:
+        raise _refused("unsupported_layout", op.op, operation, "the run has no text element")
+    run.text = op.text  # python-pptx's run setter: the a:t text, the a:rPr kept
+    return part
+
+
+ENGINE = PptxEngine()

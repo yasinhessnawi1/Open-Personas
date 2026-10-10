@@ -244,7 +244,7 @@ def test_a_part_whose_stream_ends_with_output_still_buffered_passes(
 
 
 def test_every_real_office_file_in_the_repo_passes_the_guard() -> None:
-    """Corpus: every well-formed docx and xlsx the repository carries passes.
+    """Corpus: every well-formed docx, xlsx and pptx the repository carries passes.
 
     The two ``corrupt.*`` fixtures exist to be unreadable and are excluded by name. A
     password-protected file is not a zip at all: the worker refuses it as encrypted before
@@ -253,7 +253,7 @@ def test_every_real_office_file_in_the_repo_passes_the_guard() -> None:
     root = Path(__file__).resolve().parents[5]
     files = sorted(
         path
-        for pattern in ("*.docx", "*.xlsx")
+        for pattern in ("*.docx", "*.xlsx", "*.pptx")
         for path in (root / "packages").rglob(pattern)
         if "node_modules" not in path.parts and not path.name.startswith("corrupt.")
     )
@@ -261,6 +261,7 @@ def test_every_real_office_file_in_the_repo_passes_the_guard() -> None:
     encrypted = [p for p in files if is_encrypted_office_file(p.read_bytes())]
     assert sorted(p.name for p in encrypted) == [
         "libreoffice_password.docx",
+        "libreoffice_password.pptx",
         "libreoffice_password.xlsx",
     ]
     for path in files:
