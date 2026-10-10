@@ -166,6 +166,12 @@ def test_a_byte_order_mark_and_the_declaration_are_kept() -> None:
     assert b"<w:t>y</w:t>" in out
 
 
+def test_a_byte_order_mark_without_a_declaration_is_kept() -> None:
+    data = Docx(paragraph("x"), declaration="\ufeff").build()
+    out = _parts(_apply(data, _run_op(1, 1, "y")))[DOCUMENT]
+    assert out.startswith(b"\xef\xbb\xbf<w:document")
+
+
 @pytest.mark.parametrize(
     ("text", "xml"),
     [
@@ -252,6 +258,18 @@ def test_a_reads_run_number_edits_the_same_run_through_hyperlinks_and_controls()
     xml = _parts(out)[DOCUMENT]
     assert b'<w:hyperlink r:id="rIdH"><w:r><w:t>new link</w:t></w:r></w:hyperlink>' in xml
     assert b"<w:sdtContent><w:r><w:t>new control</w:t></w:r></w:sdtContent>" in xml
+
+
+def test_deleted_runs_and_containers_of_other_namespaces_are_not_counted() -> None:
+    data = Docx(
+        paragraph(
+            "kept",
+            '<w:del w:id="1" w:author="A"><w:r><w:delText>gone</w:delText></w:r></w:del>',
+            '<x:hyperlink xmlns:x="urn:other"><w:r><w:t>foreign</w:t></w:r></x:hyperlink>',
+            " end",
+        )
+    ).build()
+    assert _texts(data)[0] == ["kept", " end"]
 
 
 def test_real_hyperlinks_and_content_controls_are_counted_and_edited() -> None:
@@ -352,6 +370,22 @@ def test_a_run_that_holds_more_than_text_is_refused(run_xml: str) -> None:
     assert caught.value.reason == "unsupported_layout"
 
 
+@pytest.mark.parametrize(
+    ("body", "find", "reason"),
+    [
+        (FIELD, "7", "in_field"),
+        (FIELD, "9", "in_field"),
+        (paragraph("a", "<w:r><w:t>pic</w:t><w:drawing/></w:r>"), "pic", "unsupported_layout"),
+    ],
+)
+def test_replace_text_refuses_a_field_and_a_run_that_holds_more_than_text(
+    body: str, find: str, reason: str
+) -> None:
+    with pytest.raises(UnsupportedFileOperationError) as caught:
+        DOCX.apply(Docx(body).build(), edit("docx", _find_op(1, find, "x")))
+    assert caught.value.reason == reason
+
+
 # ----- comments and bookmarks stay where they are -----------------------------------------
 
 
@@ -378,6 +412,15 @@ def test_an_edited_run_inside_a_comment_and_a_bookmark_keeps_both_anchored() -> 
         (0, 1, "Ada", "check this")
     ]
     _assert_only_the_edit_changed(data, out, {1: {2}})
+
+
+def test_a_comment_across_paragraphs_is_anchored_where_it_starts() -> None:
+    body = paragraph('<w:commentRangeStart w:id="3"/>', "first") + paragraph(
+        "second", '<w:commentRangeEnd w:id="3"/>', '<w:r><w:commentReference w:id="3"/></w:r>'
+    )
+    comments = '<w:comment w:id="3"><w:p><w:r><w:t>both</w:t></w:r></w:p></w:comment>'
+    read = _read(Docx(body, comments=comments).build())
+    assert [(c.comment_id, c.paragraph) for c in read.comments] == [(3, 1)]
 
 
 def test_a_real_commented_run_keeps_its_comment() -> None:
@@ -412,6 +455,30 @@ def test_a_document_that_must_not_change_is_read_but_never_edited(
     assert read.paragraphs
     with pytest.raises(FileEditWouldDamageError) as caught:
         DOCX.apply(data, edit("docx", _run_op(1, 1, "x")))
+    assert caught.value.reason == reason
+
+
+@pytest.mark.parametrize(
+    ("document", "reason"),
+    [
+        (
+            Docx(paragraph("x", '<w:ins w:id="1" w:author="A"><w:r><w:t>y</w:t></w:r></w:ins>')),
+            "tracked_changes",
+        ),
+        (
+            Docx(
+                paragraph("x"), main_type="application/vnd.ms-word.document.macroEnabled.main+xml"
+            ),
+            "has_macros",
+        ),
+        (Docx(paragraph("x"), parts={"word/vbaProject.bin": (None, b"\0" * 8)}), "has_macros"),
+    ],
+)
+def test_one_sign_alone_is_enough_to_refuse_the_document(document: Docx, reason: str) -> None:
+    data = document.build()
+    assert _read(data).not_editable_reason == reason
+    with pytest.raises(FileEditWouldDamageError) as caught:
+        DOCX.apply(data, edit("docx", _run_op(1, 1, "z")))
     assert caught.value.reason == reason
 
 

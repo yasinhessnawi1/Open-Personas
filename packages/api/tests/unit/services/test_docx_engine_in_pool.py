@@ -160,5 +160,19 @@ def test_a_document_nested_past_the_parsers_limit_is_corrupt_through_the_pool() 
                 body = body.replace(b"<w:body>", b"<w:body>" + deep, 1)
             archive.writestr(name, body)
     data = out.getvalue()
-    with pytest.raises(CorruptDocumentError):
+    with pytest.raises(CorruptDocumentError) as caught:
         _run(lambda pool: pool.inspect_file(data, kind="docx", window=None, owner_id="u1"))
+    assert caught.value.context["reason"] == "malformed_xml"  # the engine's, not a crash
+
+
+def test_a_macro_part_alone_is_refused_through_the_pool() -> None:
+    source = zipfile.ZipFile(io.BytesIO(_fixture("libreoffice_plain.docx")))
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name in source.namelist():
+            archive.writestr(name, source.read(name))
+        archive.writestr("word/vbaProject.bin", b"\0" * 8)
+    data = out.getvalue()
+    with pytest.raises(FileEditWouldDamageError) as caught:
+        _run(lambda pool: pool.edit_file(data, edit=_edit(_run_op(1, 1, "x")), owner_id="u1"))
+    assert caught.value.reason == "has_macros"
