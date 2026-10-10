@@ -88,10 +88,14 @@ def _file_job(job: dict[str, object], frames: object, mode: str) -> None:
         elif mode == "file:edit_ok_wrong_hash":
             reply["content_hash"] = "0" * 32
         elif mode == "file:edit_ok_symlink":
+            # A link whose own size (its target path's length) equals the data's, so only
+            # the regular-file and no-follow checks can tell it from a real output.
             target.unlink()
             secret = out_dir.parent / "secret.txt"
+            data = b"s" * len(str(secret))
             secret.write_bytes(data)
             target.symlink_to(secret)
+            reply.update({"size_bytes": len(data), "content_hash": _hash(data)})
         elif mode == "file:edit_ok_sections":
             reply["parse_result"] = {"sections": [{"text": "w"}] * 200_001}
     elif mode == "file:unchanged":
