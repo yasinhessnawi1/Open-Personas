@@ -437,6 +437,29 @@ def test_a_part_with_a_doctype_is_corrupt() -> None:
         XLSX.apply(data, edit("xlsx", _set("S", {"ref": "A1", "value": 1})))
 
 
+def test_a_comment_hiding_a_tag_in_a_small_part_is_refused_not_followed() -> None:
+    """Without the refusal, the commented calcPr would be the one given fullCalcOnLoad."""
+    data = _book(workbook_children='<!-- <calcPr calcId="1"/> -->')
+    with pytest.raises(UnsupportedFileOperationError) as caught:
+        XLSX.apply(data, edit("xlsx", _set("S", {"ref": "A1", "value": 1})))
+    assert caught.value.reason == "unsupported_layout"
+
+
+@pytest.mark.parametrize("part", ["xl/sharedStrings.xml", "xl/workbook.xml"])
+def test_a_doctype_in_a_small_part_is_refused_before_it_is_parsed(part: str) -> None:
+    """expat would expand an internal entity; the part is refused before it is parsed."""
+    data = _book()
+    original = parts(data)
+    doctype = b'<?xml version="1.0"?><!DOCTYPE x [<!ENTITY e "boom">]>'
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, body in original.items():
+            archive.writestr(name, doctype + body if name == part else body)
+    with pytest.raises(CorruptDocumentError) as caught:
+        XLSX.inspect(out.getvalue(), None)
+    assert caught.value.context["reason"] == "xml_doctype"
+
+
 # ----- refusals for the whole workbook --------------------------------------------------
 
 
