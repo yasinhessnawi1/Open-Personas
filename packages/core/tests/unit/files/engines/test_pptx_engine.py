@@ -438,7 +438,7 @@ def test_a_long_run_is_cut_and_a_large_window_stays_bounded() -> None:
     [
         sp(2, "Many runs", "<a:p>" + "".join(run(f"w{n} ") for n in range(30_000)) + "</a:p>"),
         sp(2, "Many paragraphs", *(para(f"p{n}") for n in range(30_000))),
-        table(9, *((f"r{n}", "cell") for n in range(20_000))),
+        table(9, *((f"row {n}", "a cell") for n in range(60_000))),
     ],
 )
 def test_one_shape_too_large_for_a_read_is_shown_in_part(shapes: str) -> None:
