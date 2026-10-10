@@ -47,12 +47,12 @@ WINDOWS: dict[type, Any] = {
     windows.RowWindow: windows.RowWindow(start_row=2, row_count=5),
     windows.JsonWindow: windows.JsonWindow(pointer="/items/0", max_nodes=10),
     windows.CellWindow: windows.CellWindow(sheet="Q3", cell_range="A1:H20"),
-    windows.ParagraphWindow: windows.ParagraphWindow(start=0, count=10),
+    windows.ParagraphWindow: windows.ParagraphWindow(start=1, count=10),
     windows.SlideWindow: windows.SlideWindow(start=1, count=2),
     windows.PageWindow: windows.PageWindow(start_page=1, page_count=3),
 }
 
-_RUN = reads.RunRead(index=0, text="Quarterly")
+_RUN = reads.RunRead(number=1, text="Quarterly")
 
 READS: dict[type, Any] = {
     reads.TextRead: reads.TextRead(
@@ -92,7 +92,7 @@ READS: dict[type, Any] = {
         ),
     ),
     reads.XlsxRead: reads.XlsxRead(
-        sheets=(reads.SheetInfo(name="Q3", index=0, used_range="A1:B3"),),
+        sheets=(reads.SheetInfo(name="Q3", number=1, used_range="A1:B3"),),
         window=windows.CellWindow(sheet="Q3"),
         sheet="Q3",
         cells=(
@@ -107,9 +107,9 @@ READS: dict[type, Any] = {
     reads.DocxRead: reads.DocxRead(
         total_paragraphs=1,
         window=windows.ParagraphWindow(),
-        paragraphs=(reads.ParagraphRead(index=0, style="Heading 1", runs=(_RUN,)),),
-        tables=(reads.TableRead(index=0, rows=(("a", "b"),)),),
-        comments=(reads.CommentAnchor(comment_id=0, paragraph_index=0, author="Ann", text="ok"),),
+        paragraphs=(reads.ParagraphRead(number=1, style="Heading 1", runs=(_RUN,)),),
+        tables=(reads.TableRead(number=1, rows=(("a", "b"),)),),
+        comments=(reads.CommentAnchor(comment_id=0, paragraph=1, author="Ann", text="ok"),),
         editable=False,
         not_editable_reason="tracked_changes",
         has_tracked_changes=True,
@@ -119,13 +119,13 @@ READS: dict[type, Any] = {
         window=windows.SlideWindow(),
         slides=(
             reads.SlideRead(
-                index=0,
+                number=1,
                 layout="Title Slide",
                 shapes=(
                     reads.ShapeRead(
                         shape_id=2,
                         name="Title 1",
-                        paragraphs=(reads.ShapeParagraph(index=0, runs=(_RUN,)),),
+                        paragraphs=(reads.ShapeParagraph(number=1, runs=(_RUN,)),),
                     ),
                 ),
                 notes="Say hello",
@@ -155,7 +155,7 @@ RENDERED = reads.RenderedText(
 
 OPERATIONS: dict[type, Any] = {
     operations.ReplaceLines: operations.ReplaceLines(start_line=2, end_line=3, lines=("a", "b")),
-    operations.InsertLines: operations.InsertLines(after_line=0, lines=("top",)),
+    operations.InsertLines: operations.InsertLines(before_line=1, lines=("top",)),
     operations.AppendText: operations.AppendText(text="tail\n"),
     operations.SetCell: operations.SetCell(row=2, column=2, value="1300"),
     operations.InsertRow: operations.InsertRow(before_row=2, cells=("a", "b")),
@@ -175,18 +175,18 @@ OPERATIONS: dict[type, Any] = {
             operations.CellWrite(ref="C4", value="text"),
         ),
     ),
-    operations.AddSheet: operations.AddSheet(name="Q4", index=1),
+    operations.AddSheet: operations.AddSheet(name="Q4", position=2),
     operations.RenameSheet: operations.RenameSheet(sheet="Q3", new_name="Q3 final"),
-    operations.DocxReplaceRunText: operations.DocxReplaceRunText(paragraph=0, run=0, text="Annual"),
+    operations.DocxReplaceRunText: operations.DocxReplaceRunText(paragraph=1, run=1, text="Annual"),
     operations.ReplaceText: operations.ReplaceText(paragraph=1, find="draft", replace="final"),
-    operations.InsertParagraphAfter: operations.InsertParagraphAfter(paragraph=0, text="New"),
-    operations.SetTableCell: operations.SetTableCell(table=0, row=1, column=0, text="x"),
-    operations.AddTableRow: operations.AddTableRow(table=0, cells=("a", "b")),
+    operations.InsertParagraphAfter: operations.InsertParagraphAfter(paragraph=1, text="New"),
+    operations.SetTableCell: operations.SetTableCell(table=1, row=2, column=1, text="x"),
+    operations.AddTableRow: operations.AddTableRow(table=1, cells=("a", "b")),
     operations.PptxReplaceRunText: operations.PptxReplaceRunText(
-        slide=0, shape_id=2, paragraph=0, run=0, text="Hello"
+        slide=1, shape_id=2, paragraph=1, run=1, text="Hello"
     ),
-    operations.AddSlide: operations.AddSlide(layout=1, title="Next"),
-    operations.MoveSlide: operations.MoveSlide(slide=2, to_index=0),
+    operations.AddSlide: operations.AddSlide(layout=2, title="Next"),
+    operations.MoveSlide: operations.MoveSlide(slide=3, to_position=1),
     operations.FillFields: operations.FillFields(
         fields=(
             operations.FieldFill(name="name", value="Ann"),

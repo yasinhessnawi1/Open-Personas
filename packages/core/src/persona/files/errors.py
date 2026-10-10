@@ -50,7 +50,8 @@ class StaleFileVersionError(PersonaError):
 class UnsupportedFileOperationError(PersonaError):
     """This operation cannot be applied to this file as asked; other operations can.
 
-    ``index`` is the position of the refused operation in the edit; nothing was changed.
+    ``operation_number`` is the refused operation's place in the edit, from 1; nothing was
+    changed.
     """
 
     def __init__(
@@ -59,7 +60,7 @@ class UnsupportedFileOperationError(PersonaError):
         kind: str,
         reason: UnsupportedReason,
         op: str = "",
-        index: int | None = None,
+        operation_number: int | None = None,
         detail: str = "",
     ) -> None:
         if reason not in UNSUPPORTED_REASONS:
@@ -67,15 +68,18 @@ class UnsupportedFileOperationError(PersonaError):
             raise ValueError(msg)
         sentence = REFUSAL_SENTENCES[reason]
         context = {"kind": kind, "reason": reason, "op": op}
-        if index is not None:
-            context["index"] = str(index)
+        if operation_number is not None:
+            if operation_number < 1:
+                msg = "operations are numbered from 1"
+                raise ValueError(msg)
+            context["operation_number"] = str(operation_number)
         if detail:
             context["detail"] = detail
         super().__init__(sentence, context=context)
         self.kind = kind
         self.reason: UnsupportedReason = reason
         self.op = op
-        self.index = index
+        self.operation_number = operation_number
 
 
 class FileEditWouldDamageError(PersonaError):

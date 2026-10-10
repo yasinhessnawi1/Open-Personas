@@ -11,8 +11,12 @@ whose match crosses runs, a csv value that would run as a formula, or a slide mo
 deck with sections. :func:`is_formula_injection` is the csv rule, here so every reader of
 the contract applies the same one.
 
-Numbering follows the read windows: lines, csv rows and csv columns from 1; paragraphs,
-runs, tables, table rows and columns, slides and shapes by the indexes the read returned.
+**Positions count from 1 (ruling, 2026-10-10).** Every position a person or a persona
+sees counts from 1: lines, csv rows and columns, pages, docx paragraphs, runs, tables,
+table rows and cells, pptx slides and layouts, xlsx sheet positions. "Slide 3" means the
+third slide everywhere. The one exception is a JSON Pointer's array index, which RFC 6901
+defines from 0. Engines convert at their own boundary, inside the worker. Ids read from a
+file (a pptx shape id, a docx comment id) are ids, not positions, and are kept as written.
 """
 
 from __future__ import annotations
@@ -172,10 +176,10 @@ class ReplaceLines(_Op):
 
 
 class InsertLines(_Op):
-    """Insert ``lines`` after line ``after_line`` (0 inserts at the top)."""
+    """Insert ``lines`` before line ``before_line`` (one past the last line appends)."""
 
     op: Literal["insert_lines"] = "insert_lines"
-    after_line: int = Field(ge=0)
+    before_line: int = Field(ge=1)
     lines: tuple[_Line, ...] = Field(min_length=1)
 
 
@@ -242,7 +246,10 @@ class JsonDelete(_Op):
 
 
 class JsonInsert(_Op):
-    """Insert into an array at ``pointer``: its last token is an index, or ``-`` for the end."""
+    """Insert into an array at ``pointer``: its last token is an index, or ``-`` for the end.
+
+    The index counts from 0, as RFC 6901 defines it: the only 0-based position here.
+    """
 
     op: Literal["insert"] = "insert"
     pointer: Annotated[JsonPointer, Field(min_length=2)]
@@ -293,11 +300,11 @@ class SetCells(_Op):
 
 
 class AddSheet(_Op):
-    """Add a sheet called ``name``, at ``index`` (the end if unset)."""
+    """Add a sheet called ``name``, as sheet number ``position`` (the last if unset)."""
 
     op: Literal["add_sheet"] = "add_sheet"
     name: _SheetName
-    index: int | None = Field(default=None, ge=0)
+    position: int | None = Field(default=None, ge=1)
 
 
 class RenameSheet(_Op):
@@ -316,8 +323,8 @@ class DocxReplaceRunText(_Op):
     """Replace one run's text; the run keeps its formatting."""
 
     op: Literal["replace_run_text"] = "replace_run_text"
-    paragraph: int = Field(ge=0)
-    run: int = Field(ge=0)
+    paragraph: int = Field(ge=1)
+    run: int = Field(ge=1)
     text: _InParagraph
 
 
@@ -325,7 +332,7 @@ class ReplaceText(_Op):
     """Replace ``find`` with ``replace`` in a paragraph, only if the match lies in one run."""
 
     op: Literal["replace_text"] = "replace_text"
-    paragraph: int = Field(ge=0)
+    paragraph: int = Field(ge=1)
     find: Annotated[_InParagraph, Field(min_length=1)]
     replace: _InParagraph
 
@@ -334,15 +341,15 @@ class InsertParagraphAfter(_Op):
     """Insert a paragraph after ``paragraph``, in that paragraph's style."""
 
     op: Literal["insert_paragraph_after"] = "insert_paragraph_after"
-    paragraph: int = Field(ge=0)
+    paragraph: int = Field(ge=1)
     text: _InParagraph
 
 
 class SetTableCell(_Op):
     op: Literal["set_table_cell"] = "set_table_cell"
-    table: int = Field(ge=0)
-    row: int = Field(ge=0)
-    column: int = Field(ge=0)
+    table: int = Field(ge=1)
+    row: int = Field(ge=1)
+    column: int = Field(ge=1)
     text: _InParagraph
 
 
@@ -350,7 +357,7 @@ class AddTableRow(_Op):
     """Add a row at the end of a table, shaped like its last row. Rows are never removed."""
 
     op: Literal["add_table_row"] = "add_table_row"
-    table: int = Field(ge=0)
+    table: int = Field(ge=1)
     cells: tuple[_InParagraph, ...] = Field(min_length=1)
 
 
@@ -365,27 +372,27 @@ DocxOperation = Annotated[
 
 class PptxReplaceRunText(_Op):
     op: Literal["replace_run_text"] = "replace_run_text"
-    slide: int = Field(ge=0)
-    shape_id: int = Field(ge=0)
-    paragraph: int = Field(ge=0)
-    run: int = Field(ge=0)
+    slide: int = Field(ge=1)
+    shape_id: int = Field(ge=0)  # the shape's id in the file, from the read; not a position
+    paragraph: int = Field(ge=1)
+    run: int = Field(ge=1)
     text: _InParagraph
 
 
 class AddSlide(_Op):
-    """Add a slide at the end, from layout ``layout`` (an index), with an optional title."""
+    """Add a slide at the end, from layout number ``layout``, with an optional title."""
 
     op: Literal["add_slide"] = "add_slide"
-    layout: int = Field(ge=0)
+    layout: int = Field(ge=1)
     title: _InParagraph | None = None
 
 
 class MoveSlide(_Op):
-    """Move slide ``slide`` to position ``to_index``. Slides are never deleted."""
+    """Move slide ``slide`` so it becomes slide ``to_position``. Slides are never deleted."""
 
     op: Literal["move_slide"] = "move_slide"
-    slide: int = Field(ge=0)
-    to_index: int = Field(ge=0)
+    slide: int = Field(ge=1)
+    to_position: int = Field(ge=1)
 
 
 PptxOperation = Annotated[PptxReplaceRunText | AddSlide | MoveSlide, Field(discriminator="op")]

@@ -271,7 +271,7 @@ def test_an_edit_writes_at_most_two_thousand_cells() -> None:
 
 def test_a_line_holds_no_line_break() -> None:
     with pytest.raises(ValidationError, match="line break"):
-        operations.InsertLines(after_line=0, lines=("a\nb",))
+        operations.InsertLines(before_line=1, lines=("a\nb",))
     with pytest.raises(ValidationError, match="line break"):
         operations.ReplaceLines(start_line=1, end_line=1, lines=("a\r",))
 
@@ -283,10 +283,10 @@ def test_replaced_lines_are_in_order() -> None:
 
 def test_text_inside_a_paragraph_holds_no_line_break() -> None:
     for build in (
-        lambda: operations.DocxReplaceRunText(paragraph=0, run=0, text="a\nb"),
-        lambda: operations.ReplaceText(paragraph=0, find="a", replace="b\vc"),
-        lambda: operations.AddTableRow(table=0, cells=("a", "b\fc")),
-        lambda: operations.PptxReplaceRunText(slide=0, shape_id=1, paragraph=0, run=0, text="\r"),
+        lambda: operations.DocxReplaceRunText(paragraph=1, run=1, text="a\nb"),
+        lambda: operations.ReplaceText(paragraph=1, find="a", replace="b\vc"),
+        lambda: operations.AddTableRow(table=1, cells=("a", "b\fc")),
+        lambda: operations.PptxReplaceRunText(slide=1, shape_id=1, paragraph=1, run=1, text="\r"),
     ):
         with pytest.raises(ValidationError, match="line break"):
             build()
@@ -362,10 +362,10 @@ def test_stale_carries_the_head() -> None:
 
 def test_a_refusal_carries_its_reason_and_sentence() -> None:
     err = UnsupportedFileOperationError(
-        kind="docx", reason="match_spans_runs", op="replace_text", index=0
+        kind="docx", reason="match_spans_runs", op="replace_text", operation_number=1
     )
     assert err.message == refusals.REFUSAL_SENTENCES["match_spans_runs"]
-    assert err.context["index"] == "0"
+    assert err.context["operation_number"] == "1"
     damage = FileEditWouldDamageError(kind="xlsx", reason="workbook_has_macros")
     assert damage.context == {"kind": "xlsx", "reason": "workbook_has_macros"}
 
@@ -474,3 +474,105 @@ def test_the_contract_imports_no_document_library() -> None:
         [sys.executable, "-c", script], capture_output=True, text=True, timeout=60, check=True
     )
     assert done.stdout.strip() == "[]"
+
+
+# ----- positions count from 1 (ruling, 2026-10-10) ----------------------------------------
+
+#: Fields that hold an id read from the file, not a position: kept as the file has them.
+_IDS_NOT_POSITIONS = {"shape_id", "comment_id"}
+
+#: Read fields that are positions.
+_READ_POSITIONS = {"number", "paragraph", "line"}
+
+
+def _int_minimum(field: Any) -> int | None:  # noqa: ANN401
+    for meta in field.metadata:
+        ge = getattr(meta, "ge", None)
+        if ge is not None:
+            return int(ge)
+    return None
+
+
+def _all_models(module: Any, base: type) -> list[type]:  # noqa: ANN401
+    return [
+        obj
+        for obj in vars(module).values()
+        if isinstance(obj, type) and issubclass(obj, base) and obj.__module__ == module.__name__
+    ]
+
+
+def _is_int(field: Any) -> bool:  # noqa: ANN401
+    annotation = field.annotation
+    return annotation is int or (
+        getattr(annotation, "__args__", None) is not None and int in annotation.__args__
+    )
+
+
+def test_every_window_and_operation_position_counts_from_1() -> None:
+    """Every int field of a window or an operation is a position or a count: at least 1.
+
+    The exceptions are ids read from the file (a pptx shape id). A JSON Pointer's array
+    index is not an int field: it is text inside the pointer, 0-based by RFC 6901.
+    """
+    from pydantic import BaseModel
+
+    checked = []
+    for module in (windows, operations):
+        for model_class in _all_models(module, BaseModel):
+            for name, field in model_class.model_fields.items():
+                if name in _IDS_NOT_POSITIONS or not _is_int(field):
+                    continue
+                checked.append(f"{model_class.__name__}.{name}")
+                assert _int_minimum(field) == 1, f"{model_class.__name__}.{name} is not from 1"
+    # the visible cases the ruling named are among them
+    for named in (
+        "ParagraphWindow.start",
+        "SlideWindow.start",
+        "DocxReplaceRunText.paragraph",
+        "DocxReplaceRunText.run",
+        "SetTableCell.table",
+        "SetTableCell.row",
+        "SetTableCell.column",
+        "PptxReplaceRunText.slide",
+        "MoveSlide.to_position",
+        "AddSheet.position",
+        "AddSlide.layout",
+        "InsertLines.before_line",
+    ):
+        assert named in checked
+
+
+def test_every_read_position_counts_from_1() -> None:
+    from pydantic import BaseModel
+
+    checked = []
+    for model_class in _all_models(reads, BaseModel):
+        for name, field in model_class.model_fields.items():
+            if name in _READ_POSITIONS and _is_int(field):
+                checked.append(f"{model_class.__name__}.{name}")
+                assert _int_minimum(field) == 1, f"{model_class.__name__}.{name} is not from 1"
+    for named in (
+        "RunRead.number",
+        "ParagraphRead.number",
+        "TableRead.number",
+        "SlideRead.number",
+        "SheetInfo.number",
+        "CommentAnchor.paragraph",
+        "NumberedLine.number",
+        "PageText.number",
+        "CsvRow.number",
+    ):
+        assert named in checked
+
+
+def test_a_json_pointer_index_counts_from_0_and_a_json_read_says_so() -> None:
+    assert operations.JsonInsert(pointer="/items/0", value="1").pointer == "/items/0"
+    read = ex.READS[reads.JsonRead]
+    assert reads.JSON_POINTER_LIMIT in read.limits
+    with pytest.raises(ValidationError, match="count from 0"):
+        reads.JsonRead.model_validate({**read.model_dump(), "limits": ()})
+
+
+def test_an_operation_number_counts_from_1() -> None:
+    with pytest.raises(ValueError, match="from 1"):
+        UnsupportedFileOperationError(kind="csv", reason="out_of_range", operation_number=0)

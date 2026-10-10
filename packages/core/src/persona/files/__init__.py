@@ -14,6 +14,10 @@ persona's tools, the document worker and FV1's viewers all read:
 - :mod:`.ports`: the engine and the gateway;
 - :mod:`.jobs`: the document worker's jobs and replies.
 
+Every position a person or persona sees counts from 1 (lines, rows, columns, pages,
+paragraphs, runs, tables, slides, sheets); only a JSON Pointer's array index counts from 0,
+as RFC 6901 defines it. Engines convert at their boundary, inside the worker.
+
 Nothing here imports a document library; the engines that do live beside it and are
 imported only by the document worker.
 """

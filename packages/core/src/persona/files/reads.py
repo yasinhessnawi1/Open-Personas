@@ -40,6 +40,7 @@ from persona.files.refusals import NotEditableReason  # noqa: TC001 - pydantic r
 from persona.files.windows import WINDOW_TYPE_BY_KIND, ReadWindow
 
 __all__ = [
+    "JSON_POINTER_LIMIT",
     "XLSX_FORMULA_LIMIT",
     "CellRead",
     "CellScalar",
@@ -74,6 +75,12 @@ __all__ = [
 XLSX_FORMULA_LIMIT: str = (
     "Formulas show no value in viewers that do not calculate, until the file is opened in a "
     "spreadsheet application."
+)
+
+#: The stated limit every json read carries: its pointers' array indexes count from 0.
+JSON_POINTER_LIMIT: str = (
+    "Array positions in JSON pointers count from 0, as RFC 6901 defines them; every other "
+    "position counts from 1."
 )
 
 #: One value as a read returns it, at most ``MAX_VALUE_CHARS`` characters.
@@ -201,6 +208,14 @@ class JsonRead(_Read):
     indent: str = Field(max_length=16)
     window: ReadWindow
     nodes: tuple[JsonNode, ...] = Field(max_length=MAX_WINDOW_ITEMS)
+    limits: tuple[str, ...] = (JSON_POINTER_LIMIT,)
+
+    @model_validator(mode="after")
+    def _says_how_pointers_count(self) -> JsonRead:
+        if JSON_POINTER_LIMIT not in self.limits:
+            msg = "a json read states that pointer array indexes count from 0"
+            raise ValueError(msg)
+        return self
 
 
 # ----- xlsx ---------------------------------------------------------------------------
@@ -208,7 +223,7 @@ class JsonRead(_Read):
 
 class SheetInfo(_Part):
     name: str = Field(min_length=1, max_length=31)
-    index: int = Field(ge=0)
+    number: int = Field(ge=1)
     used_range: str | None = None
     hidden: bool = False
 
@@ -251,25 +266,25 @@ class XlsxRead(_Read):
 
 
 class RunRead(_Part):
-    index: int = Field(ge=0)
+    number: int = Field(ge=1)
     text: _Value
     truncated: bool = False
 
 
 class ParagraphRead(_Part):
-    index: int = Field(ge=0)
+    number: int = Field(ge=1)
     style: str | None = None
     runs: tuple[RunRead, ...]
 
 
 class TableRead(_Part):
-    index: int = Field(ge=0)
+    number: int = Field(ge=1)
     rows: tuple[tuple[_Value, ...], ...]
 
 
 class CommentAnchor(_Part):
-    comment_id: int = Field(ge=0)
-    paragraph_index: int | None = Field(default=None, ge=0)
+    comment_id: int = Field(ge=0)  # the id in the file, not a position
+    paragraph: int | None = Field(default=None, ge=1)
     author: str | None = None
     text: _Value
 
@@ -290,12 +305,12 @@ class DocxRead(_Read):
 
 
 class ShapeParagraph(_Part):
-    index: int = Field(ge=0)
+    number: int = Field(ge=1)
     runs: tuple[RunRead, ...]
 
 
 class ShapeRead(_Part):
-    shape_id: int = Field(ge=0)
+    shape_id: int = Field(ge=0)  # the id in the file, not a position
     name: str
     paragraphs: tuple[ShapeParagraph, ...]
 
@@ -303,7 +318,7 @@ class ShapeRead(_Part):
 class SlideRead(_Part):
     """A slide; ``notes`` only when the slide has a notes slide (reading never makes one)."""
 
-    index: int = Field(ge=0)
+    number: int = Field(ge=1)
     layout: str | None = None
     shapes: tuple[ShapeRead, ...]
     notes: _Value | None = None

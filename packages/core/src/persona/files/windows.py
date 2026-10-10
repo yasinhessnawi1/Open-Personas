@@ -1,8 +1,14 @@
 """Read windows: which part of a file a read or a render returns (Spec FV0, D-FV0-13).
 
-Each kind has one window type. Lines, rows and pages are numbered from 1, as a person reads
-them; paragraphs, tables, runs and slides are indexed from 0, as the documents store them.
-A window past the end returns what there is, empty if nothing.
+Each kind has one window type. A window past the end returns what there is, empty if
+nothing.
+
+**Positions count from 1 (ruling, 2026-10-10).** Every position a person or a persona
+sees counts from 1: lines, csv rows and columns, pages, docx paragraphs, runs, tables,
+table rows and cells, pptx slides and layouts, xlsx sheet positions. "Slide 3" means the
+third slide everywhere. The one exception is a JSON Pointer's array index, which RFC 6901
+defines from 0. Engines convert at their own boundary, inside the worker. Ids read from a
+file (a pptx shape id, a docx comment id) are ids, not positions, and are kept as written.
 """
 
 from __future__ import annotations
@@ -99,18 +105,18 @@ class CellWindow(_Window):
 
 
 class ParagraphWindow(_Window):
-    """docx: ``count`` paragraphs from index ``start``, and every table and comment."""
+    """docx: ``count`` paragraphs from paragraph ``start``, and every table and comment."""
 
     type: Literal["paragraphs"] = "paragraphs"
-    start: int = Field(default=0, ge=0)
+    start: int = Field(default=1, ge=1)
     count: int = Field(default=200, ge=1, le=MAX_WINDOW_ITEMS)
 
 
 class SlideWindow(_Window):
-    """pptx: ``count`` slides from index ``start``."""
+    """pptx: ``count`` slides from slide ``start``."""
 
     type: Literal["slides"] = "slides"
-    start: int = Field(default=0, ge=0)
+    start: int = Field(default=1, ge=1)
     count: int = Field(default=50, ge=1, le=MAX_WINDOW_ITEMS)
 
 
