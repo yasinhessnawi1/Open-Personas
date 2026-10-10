@@ -463,3 +463,12 @@ def test_renaming_a_real_sheet_changes_one_attribute_or_is_refused_for_a_reason(
     assert parts(out)[WORKBOOK] == parts(data)[WORKBOOK].replace(
         f'name="{escaped}"'.encode(), b'name="Renamed"', 1
     )
+
+
+def test_a_malformed_part_is_refused_never_written(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The last check before bytes leave the engine: every small part it changed is parsed."""
+    from persona.files.engines import xlsxfile
+
+    monkeypatch.setattr(xlsxfile, "_NEW_SHEET", b"<worksheet><sheetData></worksheet>")
+    with pytest.raises(CorruptDocumentError):
+        XLSX.apply(_two(), edit("xlsx", _add("New")))
