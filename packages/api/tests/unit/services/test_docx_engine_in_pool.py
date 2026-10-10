@@ -1,0 +1,164 @@
+"""FV0 T5a: the docx engine runs in the real worker, through the real pool.
+
+An edit, a read and a render cross the pipe to a real worker, after T0's archive guard;
+each refusal comes back as the contract's error.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import zipfile
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import pytest
+from persona.documents.errors import CorruptDocumentError
+from persona.files.engines import engine_for
+from persona.files.errors import FileEditWouldDamageError, UnsupportedFileOperationError
+from persona.files.operations import FileEdit
+from persona.files.reads import DocxRead
+from persona.files.windows import ParagraphWindow
+from persona_api.document_worker.pool import ProcessDocumentParser
+from pydantic import TypeAdapter
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+FIXTURES = Path(__file__).resolve().parents[4] / "core" / "tests" / "fixtures" / "docx"
+_EDIT: TypeAdapter[Any] = TypeAdapter(FileEdit)
+W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+
+
+def _edit(*ops: dict[str, Any]) -> Any:  # noqa: ANN401
+    return _EDIT.validate_python({"kind": "docx", "base_version": 1, "operations": list(ops)})
+
+
+def _run_op(p: int, r: int, text: str) -> dict[str, Any]:
+    return {"op": "replace_run_text", "paragraph": p, "run": r, "text": text}
+
+
+def _run(work: Callable[[ProcessDocumentParser], Any]) -> Any:  # noqa: ANN401
+    async def _go() -> Any:  # noqa: ANN401
+        pool = ProcessDocumentParser(workers=1, spare_worker=False)
+        try:
+            return await work(pool)
+        finally:
+            await pool.aclose()
+
+    return asyncio.run(_go())
+
+
+def _fixture(name: str) -> bytes:
+    return (FIXTURES / name).read_bytes()
+
+
+def test_an_edit_through_the_real_pool_is_the_engines_and_brings_back_the_text() -> None:
+    data = _fixture("libreoffice_combined.docx")
+    edit = _edit(_run_op(1, 1, "The lease runs twelve months, "))
+    outcome = _run(lambda pool: pool.edit_file(data, edit=edit, owner_id="u1", extract_text=True))
+    assert outcome.changed
+    assert outcome.data == engine_for("docx").apply(data, edit).data
+    assert outcome.parse_result is not None
+    assert "twelve months" in " ".join(s.text for s in outcome.parse_result.sections)
+
+
+def test_a_read_and_a_render_through_the_real_pool() -> None:
+    data = _fixture("python_docx_features.docx")
+
+    async def _both(pool: ProcessDocumentParser) -> tuple[Any, Any]:
+        read = await pool.inspect_file(
+            data, kind="docx", window=ParagraphWindow(count=3), owner_id="u1"
+        )
+        rendered = await pool.render_file(data, kind="docx", window=None, owner_id="u1")
+        return read, rendered
+
+    read, rendered = _run(_both)
+    assert isinstance(read, DocxRead)
+    assert read.paragraphs[0].runs[0].text == "A heading"
+    assert [(c.comment_id, c.paragraph) for c in read.comments] == [(0, 2)]
+    assert "A heading" in rendered.text
+
+
+@pytest.mark.parametrize(
+    ("fixture", "reason"),
+    [
+        ("handmade_macros.docm", "has_macros"),
+        ("handmade_signed.docx", "signed"),
+        ("libreoffice_tracked.docx", "tracked_changes"),
+        ("handmade_track_revisions.docx", "tracked_changes"),
+        ("handmade_protection.docx", "document_protected"),
+        ("libreoffice_password.docx", "encrypted"),
+    ],
+)
+def test_each_document_refusal_crosses_the_pipe(fixture: str, reason: str) -> None:
+    data = _fixture(fixture)
+    with pytest.raises(FileEditWouldDamageError) as caught:
+        _run(lambda pool: pool.edit_file(data, edit=_edit(_run_op(1, 1, "x")), owner_id="u1"))
+    assert caught.value.reason == reason
+
+
+def _first_run_of(data: bytes, needle: str) -> tuple[int, int]:
+    read = engine_for("docx").inspect(data, ParagraphWindow(count=1000))
+    assert isinstance(read, DocxRead)
+    for paragraph in read.paragraphs:
+        for run in paragraph.runs:
+            if needle in run.text:
+                return paragraph.number, run.number
+    raise AssertionError(needle)
+
+
+def _field_run(data: bytes) -> tuple[int, int]:
+    """A run inside a real complex field: the paragraph of the first fldChar, its run 2."""
+    from lxml import etree
+
+    root = etree.fromstring(zipfile.ZipFile(io.BytesIO(data)).read("word/document.xml"))
+    body = root.find(f"{{{W}}}body")
+    paragraphs = [c for c in body if c.tag == f"{{{W}}}p"]
+    number = next(
+        n for n, p in enumerate(paragraphs, start=1) if p.find(f".//{{{W}}}fldChar") is not None
+    )
+    return number, 2
+
+
+@pytest.mark.parametrize(
+    ("fixture", "op", "reason"),
+    [
+        ("libreoffice_fields.docx", lambda d: _run_op(*_field_run(d), "x"), "in_field"),
+        ("handmade_fldsimple.docx", lambda _d: _run_op(2, 2, "x"), "in_field"),
+        ("libreoffice_notes.docx", lambda _d: _run_op(3, 1, "x"), "unsupported_layout"),
+        (
+            "libreoffice_plain.docx",
+            lambda _d: {"op": "replace_text", "paragraph": 1, "find": "with bold", "replace": "x"},
+            "match_spans_runs",
+        ),
+        ("libreoffice_plain.docx", lambda _d: _run_op(40, 1, "x"), "out_of_range"),
+    ],
+)
+def test_each_run_refusal_crosses_the_pipe(fixture: str, op: Any, reason: str) -> None:  # noqa: ANN401
+    data = _fixture(fixture)
+    with pytest.raises(UnsupportedFileOperationError) as caught:
+        _run(lambda pool: pool.edit_file(data, edit=_edit(op(data)), owner_id="u1"))
+    assert caught.value.reason == reason
+
+
+def test_a_password_protected_document_cannot_be_read_through_the_pool() -> None:
+    data = _fixture("libreoffice_password.docx")
+    with pytest.raises(FileEditWouldDamageError) as caught:
+        _run(lambda pool: pool.inspect_file(data, kind="docx", window=None, owner_id="u1"))
+    assert caught.value.reason == "encrypted"
+
+
+def test_a_document_nested_past_the_parsers_limit_is_corrupt_through_the_pool() -> None:
+    source = zipfile.ZipFile(io.BytesIO(_fixture("libreoffice_plain.docx")))
+    deep = b"<w:sdt><w:sdtContent>" * 300 + b"<w:p/>" + b"</w:sdtContent></w:sdt>" * 300
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name in source.namelist():
+            body = source.read(name)
+            if name == "word/document.xml":
+                body = body.replace(b"<w:body>", b"<w:body>" + deep, 1)
+            archive.writestr(name, body)
+    data = out.getvalue()
+    with pytest.raises(CorruptDocumentError):
+        _run(lambda pool: pool.inspect_file(data, kind="docx", window=None, owner_id="u1"))

@@ -28,6 +28,7 @@ ENGINE_MODULES: dict[str, str] = {
     "csv": "persona.files.engines.csvfile",
     "json": "persona.files.engines.jsonfile",
     "xlsx": "persona.files.engines.xlsxfile",
+    "docx": "persona.files.engines.docxfile",
 }
 
 

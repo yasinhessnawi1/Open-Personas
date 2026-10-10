@@ -259,7 +259,10 @@ def test_every_real_office_file_in_the_repo_passes_the_guard() -> None:
     )
     assert len(files) >= 3, f"corpus too small to mean anything: {files}"
     encrypted = [p for p in files if is_encrypted_office_file(p.read_bytes())]
-    assert [p.name for p in encrypted] == ["libreoffice_password.xlsx"]
+    assert sorted(p.name for p in encrypted) == [
+        "libreoffice_password.docx",
+        "libreoffice_password.xlsx",
+    ]
     for path in files:
         if path not in encrypted:
             check_ooxml_archive(path, document_format=path.suffix.lstrip("."))

@@ -27,4 +27,5 @@ _ONE: dict[str, tuple[dict[str, Any], ...]] = {
     "csv": ({"op": "append_row", "cells": ["x"]},),
     "json": ({"op": "delete", "pointer": "/x"},),
     "xlsx": ({"op": "set_cells", "sheet": "S", "cells": [{"ref": "A1", "value": 1}]},),
+    "docx": ({"op": "replace_run_text", "paragraph": 1, "run": 1, "text": "x"},),
 }

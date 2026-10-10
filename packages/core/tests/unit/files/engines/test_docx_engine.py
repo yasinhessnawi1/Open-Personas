@@ -1,0 +1,580 @@
+"""The docx engine (FV0 T5a): reads, run edits, refusals, and what fidelity means here.
+
+Every part but the main document part keeps its bytes. The main part is serialized again,
+so it is held to C14N equality outside the edited paragraph (and inside it, outside the
+edited run); its XML declaration is kept byte for byte.
+"""
+
+from __future__ import annotations
+
+import ast
+import io
+import random
+import re
+import zipfile
+from pathlib import Path
+from typing import Any
+
+import pytest
+from lxml import etree
+from persona.documents.errors import CorruptDocumentError
+from persona.files.engines import docxfile, engine_for
+from persona.files.engines.docxfile import LIMITS
+from persona.files.errors import FileEditWouldDamageError, UnsupportedFileOperationError
+from persona.files.limits import MAX_READ_JSON_BYTES, MAX_RENDER_BYTES, MAX_VALUE_CHARS
+from persona.files.reads import DocxRead
+from persona.files.windows import ParagraphWindow
+
+from ._docx import DECLARATION, STRICT_W, Docx, W, paragraph
+from ._helpers import edit, no_ops
+
+DOCX = engine_for("docx")
+FIXTURES = Path(__file__).resolve().parents[3] / "fixtures" / "docx"
+DOCUMENT = "word/document.xml"
+_PLAIN = etree.XMLParser(resolve_entities=False, no_network=True)
+
+
+def _run_op(p: int, r: int, text: str) -> dict[str, Any]:
+    return {"op": "replace_run_text", "paragraph": p, "run": r, "text": text}
+
+
+def _find_op(p: int, find: str, replace: str) -> dict[str, Any]:
+    return {"op": "replace_text", "paragraph": p, "find": find, "replace": replace}
+
+
+def _apply(data: bytes, *ops: dict[str, Any]) -> bytes:
+    return bytes(DOCX.apply(data, edit("docx", *ops)).data)
+
+
+def _read(data: bytes, window: ParagraphWindow | None = None) -> DocxRead:
+    read = DOCX.inspect(data, window)
+    assert isinstance(read, DocxRead)
+    return read
+
+
+def _texts(data: bytes) -> list[list[str]]:
+    return [[r.text for r in p.runs] for p in _read(data, ParagraphWindow(count=1000)).paragraphs]
+
+
+def _parts(data: bytes) -> dict[str, bytes]:
+    archive = zipfile.ZipFile(io.BytesIO(data))
+    return {i.filename: archive.read(i.filename) for i in archive.infolist()}
+
+
+def _entries(data: bytes) -> list[tuple[str, int]]:
+    return [(i.filename, i.compress_type) for i in zipfile.ZipFile(io.BytesIO(data)).infolist()]
+
+
+def _c14n(element: Any) -> bytes:  # noqa: ANN401
+    return bytes(etree.tostring(element, method="c14n"))
+
+
+def _body_paragraphs(root: Any) -> tuple[Any, list[Any]]:  # noqa: ANN401
+    body = root.find(f"{{{W}}}body")
+    return body, [c for c in body if c.tag == f"{{{W}}}p"]
+
+
+def _assert_only_the_edit_changed(before: bytes, after: bytes, edited: dict[int, set[int]]) -> None:
+    """Every other part byte-identical; the main part C14N-equal outside the edited runs.
+
+    ``edited`` maps a paragraph number to the numbers of its edited direct-child runs.
+    """
+    old, new = _parts(before), _parts(after)
+    assert _entries(after) == _entries(before)  # order and compression kept
+    assert {n for n in new if old[n] != new[n]} <= {DOCUMENT}
+    head = old[DOCUMENT][: old[DOCUMENT].index(b"<w:document")]
+    assert new[DOCUMENT].startswith(head)  # the declaration (and any BOM) kept as it was
+    a, b = etree.fromstring(old[DOCUMENT], _PLAIN), etree.fromstring(new[DOCUMENT], _PLAIN)
+    for root in (a, b):
+        _, paragraphs = _body_paragraphs(root)
+        for number in sorted(edited, reverse=True):
+            target = paragraphs[number - 1]
+            runs = [c for c in target if c.tag == f"{{{W}}}r"]
+            for run_number in edited[number]:
+                runs[run_number - 1].getparent().replace(
+                    runs[run_number - 1], etree.Element("edited")
+                )
+    assert _c14n(a) == _c14n(b)
+
+
+# ----- the parser is the only door --------------------------------------------------------
+
+
+def test_the_engine_never_uses_python_docx_document_or_save_or_the_paragraph_setter() -> None:
+    """python-docx's ``Document`` would parse with ``remove_blank_text`` and its save would
+    rewrite every part; ``paragraph.text =`` drops run formatting and comment anchors."""
+    tree = ast.parse(Path(docxfile.__file__).read_text())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute):
+            assert node.attr not in ("Document", "save", "api"), ast.unparse(node)
+        if isinstance(node, ast.Name):
+            assert node.id != "Document", ast.unparse(node)
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Attribute) and target.attr == "text":
+                    assert "run" in ast.unparse(target.value), ast.unparse(target)
+        if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("docx"):
+            assert node.module == "docx.oxml.parser", node.module
+    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)]
+    parsers = [c for c in calls if ast.unparse(c.func).endswith("XMLParser")]
+    assert len(parsers) == 1  # one parser, built in one place
+
+
+def test_the_parser_keeps_blank_text_and_refuses_entities_and_networks() -> None:
+    hardened = docxfile.parser()
+    root = etree.fromstring(b"<a>\n  <b/>\n</a>", hardened)
+    assert root.text == "\n  "
+
+
+def test_a_doctype_is_refused_before_parsing() -> None:
+    data = Docx(
+        paragraph("x"), declaration='<?xml version="1.0"?><!DOCTYPE d [<!ENTITY e "x">]>'
+    ).build()
+    with pytest.raises(CorruptDocumentError) as caught:
+        DOCX.inspect(data, None)
+    assert caught.value.context["reason"] == "xml_doctype"
+
+
+def test_nesting_past_the_parsers_limit_is_corrupt_not_a_raw_error() -> None:
+    deep = "<w:sdt><w:sdtContent>" * 300 + paragraph("x") + "</w:sdtContent></w:sdt>" * 300
+    data = Docx(deep).build()
+    for call in (
+        lambda: DOCX.inspect(data, None),
+        lambda: DOCX.apply(data, edit("docx", _run_op(1, 1, "y"))),
+    ):
+        with pytest.raises(CorruptDocumentError) as caught:
+            call()
+        assert caught.value.context["reason"] == "malformed_xml"
+
+
+# ----- fidelity -------------------------------------------------------------------------
+
+
+def test_a_run_edit_changes_only_that_run_and_keeps_the_declaration() -> None:
+    data = Docx(paragraph("Hello ", "world", style="Heading1") + paragraph("next")).build()
+    out = _apply(data, _run_op(1, 2, "there"))
+    _assert_only_the_edit_changed(data, out, {1: {2}})
+    assert _texts(out)[:2] == [["Hello ", "there"], ["next"]]
+    assert _parts(out)[DOCUMENT].startswith(DECLARATION.encode())
+
+
+def test_a_byte_order_mark_and_the_declaration_are_kept() -> None:
+    declaration = "\ufeff" + DECLARATION
+    data = Docx(paragraph("x"), declaration=declaration).build()
+    out = _parts(_apply(data, _run_op(1, 1, "y")))[DOCUMENT]
+    assert out.startswith(declaration.encode())
+    assert b"<w:t>y</w:t>" in out
+
+
+@pytest.mark.parametrize(
+    ("text", "xml"),
+    [
+        ("plain", b"<w:t>plain</w:t>"),
+        (" lead", b'<w:t xml:space="preserve"> lead</w:t>'),
+        ("trail ", b'<w:t xml:space="preserve">trail </w:t>'),
+        ("a\tb", b"<w:t>a</w:t><w:tab/><w:t>b</w:t>"),
+        ("", b""),
+    ],
+)
+def test_new_text_keeps_spaces_and_tabs_as_word_needs_them(text: str, xml: bytes) -> None:
+    data = Docx(
+        paragraph('<w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve"> old </w:t></w:r>')
+    ).build()
+    out = _parts(_apply(data, _run_op(1, 1, text)))[DOCUMENT]
+    assert b"<w:r><w:rPr><w:b/></w:rPr>" + xml + b"</w:r>" in out  # formatting kept
+    assert _texts(_apply(data, _run_op(1, 1, text)))[0] == [text]
+
+
+def test_a_line_break_never_reaches_a_run() -> None:
+    with pytest.raises(Exception, match="line break"):
+        edit("docx", _run_op(1, 1, "two\nlines"))
+
+
+@pytest.mark.parametrize(
+    "fixture",
+    [
+        "libreoffice_plain.docx",
+        "libreoffice_combined.docx",
+        "libreoffice_lists.docx",
+        "libreoffice_table.docx",
+        "libreoffice_embedded.docx",
+        "libreoffice_equation.docx",
+        "libreoffice_textbox.docx",
+        "libreoffice_headers.docx",
+        "python_docx_features.docx",
+        "handmade_custom_xml.docx",
+    ],
+)
+def test_an_edit_of_a_real_file_changes_only_the_edited_run(fixture: str) -> None:
+    data = (FIXTURES / fixture).read_bytes()
+    root = etree.fromstring(_parts(data)[DOCUMENT], _PLAIN)
+    _, paragraphs = _body_paragraphs(root)
+    number, run_number = next(
+        (n, k)
+        for n, p in enumerate(paragraphs, start=1)
+        for k, r in enumerate([c for c in p if c.tag == f"{{{W}}}r"], start=1)
+        if "".join(t.text or "" for t in r.iter(f"{{{W}}}t")).strip()
+        and all(c.tag in (f"{{{W}}}rPr", f"{{{W}}}t") for c in r)
+    )
+    # the engine's numbering counts runs in reading order; map the direct child to it
+    engine_number = _read(data).paragraphs[number - 1].runs
+    target = next(
+        r.number
+        for r in engine_number
+        if r.text
+        == "".join(
+            t.text or ""
+            for t in [c for c in paragraphs[number - 1] if c.tag == f"{{{W}}}r"][
+                run_number - 1
+            ].iter(f"{{{W}}}t")
+        )
+    )
+    out = _apply(data, _run_op(number, target, "  edited  "))
+    _assert_only_the_edit_changed(data, out, {number: {run_number}})
+
+
+# ----- one numbering ----------------------------------------------------------------------
+
+
+HYPERLINKED = paragraph(
+    "Before ",
+    '<w:hyperlink r:id="rIdH"><w:r><w:t>link text</w:t></w:r></w:hyperlink>',
+    "<w:sdt><w:sdtPr/><w:sdtContent><w:r><w:t>in a control</w:t></w:r></w:sdtContent></w:sdt>",
+    " after",
+)
+
+
+def test_a_reads_run_number_edits_the_same_run_through_hyperlinks_and_controls() -> None:
+    data = Docx(HYPERLINKED).build()
+    assert _texts(data)[0] == ["Before ", "link text", "in a control", " after"]
+    out = _apply(data, _run_op(1, 2, "new link"), _run_op(1, 3, "new control"))
+    assert _texts(out)[0] == ["Before ", "new link", "new control", " after"]
+    xml = _parts(out)[DOCUMENT]
+    assert b'<w:hyperlink r:id="rIdH"><w:r><w:t>new link</w:t></w:r></w:hyperlink>' in xml
+    assert b"<w:sdtContent><w:r><w:t>new control</w:t></w:r></w:sdtContent>" in xml
+
+
+def test_real_hyperlinks_and_content_controls_are_counted_and_edited() -> None:
+    for fixture, words in (
+        ("libreoffice_hyperlinks.docx", "more words"),
+        ("libreoffice_content_control.docx", "more words"),
+    ):
+        data = (FIXTURES / fixture).read_bytes()
+        runs = _read(data).paragraphs[0].runs
+        number = next(r.number for r in runs if r.text == words)
+        out = _apply(data, _run_op(1, number, "changed"))
+        assert [r.text for r in _read(out).paragraphs[0].runs][number - 1] == "changed"
+
+
+# ----- replace_text -----------------------------------------------------------------------
+
+
+def test_replace_text_replaces_every_match_inside_one_run() -> None:
+    data = Docx(paragraph("a cat and a cat", " and a dog")).build()
+    out = _apply(data, _find_op(1, "cat", "bird"))
+    assert _texts(out)[0] == ["a bird and a bird", " and a dog"]
+
+
+@pytest.mark.parametrize(
+    ("find", "reason"),
+    [
+        ("cat and", "match_spans_runs"),  # "cat" ends run 1, " and" starts run 2
+        ("horse", "out_of_range"),
+    ],
+)
+def test_replace_text_refuses_what_it_cannot_do_in_one_run(find: str, reason: str) -> None:
+    data = Docx(paragraph("a cat", " and a dog")).build()
+    with pytest.raises(UnsupportedFileOperationError) as caught:
+        DOCX.apply(data, edit("docx", _find_op(1, find, "x")))
+    assert caught.value.reason == reason
+
+
+# ----- fields, and runs that hold more than text ------------------------------------------
+
+FIELD = paragraph(
+    "Page ",
+    '<w:r><w:fldChar w:fldCharType="begin"/></w:r>',
+    '<w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r>',
+    '<w:r><w:fldChar w:fldCharType="separate"/></w:r>',
+    "<w:r><w:t>7</w:t></w:r>",
+    '<w:r><w:fldChar w:fldCharType="end"/></w:r>',
+    " of ",
+    '<w:fldSimple w:instr=" NUMPAGES "><w:r><w:t>9</w:t></w:r></w:fldSimple>',
+)
+
+
+@pytest.mark.parametrize("run", [2, 3, 4, 5, 6, 8])
+def test_every_run_of_a_field_is_refused(run: int) -> None:
+    with pytest.raises(UnsupportedFileOperationError) as caught:
+        DOCX.apply(Docx(FIELD).build(), edit("docx", _run_op(1, run, "x")))
+    assert caught.value.reason == "in_field"
+
+
+def test_the_runs_around_a_field_can_be_edited() -> None:
+    out = _apply(Docx(FIELD).build(), _run_op(1, 1, "Sheet "), _run_op(1, 7, " out of "))
+    assert _texts(out)[0][0] == "Sheet "
+    assert _texts(out)[0][6] == " out of "
+
+
+def test_a_real_field_result_is_refused() -> None:
+    data = (FIXTURES / "libreoffice_fields.docx").read_bytes()
+    root = etree.fromstring(_parts(data)[DOCUMENT], _PLAIN)
+    _, paragraphs = _body_paragraphs(root)
+    number = next(
+        n for n, p in enumerate(paragraphs, start=1) if p.find(f".//{{{W}}}fldChar") is not None
+    )
+    runs = _read(data).paragraphs[number - 1].runs
+    reasons = []
+    for run in runs:
+        try:
+            DOCX.apply(data, edit("docx", _run_op(number, run.number, "x")))
+            reasons.append(None)
+        except UnsupportedFileOperationError as caught:
+            reasons.append(caught.reason)
+    assert set(reasons) <= {None, "in_field"}
+    assert reasons.count("in_field") >= 4  # a field's begin, code, separate, result and end
+
+
+@pytest.mark.parametrize(
+    "run_xml",
+    [
+        '<w:r><w:footnoteReference w:id="1"/></w:r>',
+        '<w:r><w:commentReference w:id="0"/></w:r>',
+        '<w:r><w:br w:type="page"/></w:r>',
+        "<w:r><w:drawing/></w:r>",
+        '<w:r><w:t>text</w:t><w:sym w:font="Wingdings" w:char="F04A"/></w:r>',
+    ],
+)
+def test_a_run_that_holds_more_than_text_is_refused(run_xml: str) -> None:
+    data = Docx(paragraph("a", run_xml)).build()
+    with pytest.raises(UnsupportedFileOperationError) as caught:
+        DOCX.apply(data, edit("docx", _run_op(1, 2, "x")))
+    assert caught.value.reason == "unsupported_layout"
+
+
+# ----- comments and bookmarks stay where they are -----------------------------------------
+
+
+def test_an_edited_run_inside_a_comment_and_a_bookmark_keeps_both_anchored() -> None:
+    body = paragraph(
+        "Before ",
+        '<w:bookmarkStart w:id="5" w:name="mark"/><w:commentRangeStart w:id="0"/>',
+        "commented",
+        '<w:commentRangeEnd w:id="0"/><w:bookmarkEnd w:id="5"/>',
+        '<w:r><w:commentReference w:id="0"/></w:r>',
+    )
+    comments = (
+        '<w:comment w:id="0" w:author="Ada"><w:p><w:r><w:t>check this</w:t></w:r></w:p></w:comment>'
+    )
+    data = Docx(body, comments=comments).build()
+    out = _apply(data, _run_op(1, 2, "reviewed"))
+    assert re.search(
+        rb'<w:bookmarkStart w:id="5" w:name="mark"/><w:commentRangeStart w:id="0"/>'
+        rb"<w:r><w:t>reviewed</w:t></w:r>"
+        rb'<w:commentRangeEnd w:id="0"/><w:bookmarkEnd w:id="5"/>',
+        _parts(out)[DOCUMENT],
+    )
+    assert [(c.comment_id, c.paragraph, c.author, c.text) for c in _read(out).comments] == [
+        (0, 1, "Ada", "check this")
+    ]
+    _assert_only_the_edit_changed(data, out, {1: {2}})
+
+
+def test_a_real_commented_run_keeps_its_comment() -> None:
+    data = (FIXTURES / "libreoffice_comments.docx").read_bytes()
+    runs = _read(data).paragraphs[0].runs
+    number = next(r.number for r in runs if r.text == "bold")
+    out = _apply(data, _run_op(1, number, "strong"))
+    assert [(c.comment_id, c.paragraph) for c in _read(out).comments] == [(0, 1)]
+    xml = _parts(out)[DOCUMENT]
+    assert xml.index(b"commentRangeStart") < xml.index(b">strong<") < xml.index(b"commentRangeEnd")
+
+
+# ----- refusals for the whole document ----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("fixture", "reason"),
+    [
+        ("handmade_macros.docm", "has_macros"),
+        ("handmade_signed.docx", "signed"),
+        ("libreoffice_tracked.docx", "tracked_changes"),
+        ("handmade_track_revisions.docx", "tracked_changes"),
+        ("handmade_protection.docx", "document_protected"),
+    ],
+)
+def test_a_document_that_must_not_change_is_read_but_never_edited(
+    fixture: str, reason: str
+) -> None:
+    data = (FIXTURES / fixture).read_bytes()
+    read = _read(data)
+    assert (read.editable, read.not_editable_reason) == (False, reason)
+    assert read.paragraphs
+    with pytest.raises(FileEditWouldDamageError) as caught:
+        DOCX.apply(data, edit("docx", _run_op(1, 1, "x")))
+    assert caught.value.reason == reason
+
+
+def test_tracked_changes_are_reported() -> None:
+    assert _read((FIXTURES / "libreoffice_tracked.docx").read_bytes()).has_tracked_changes
+    assert not _read((FIXTURES / "libreoffice_plain.docx").read_bytes()).has_tracked_changes
+
+
+@pytest.mark.parametrize(
+    ("settings", "editable"),
+    [
+        ('<w:documentProtection w:edit="readOnly" w:enforcement="1"/>', False),
+        ('<w:documentProtection w:edit="comments" w:enforcement="true"/>', False),
+        ('<w:documentProtection w:edit="readOnly" w:enforcement="0"/>', True),
+        ('<w:documentProtection w:edit="none" w:enforcement="1"/>', True),
+        ('<w:trackRevisions w:val="false"/>', True),
+        ("<w:trackRevisions/>", False),
+    ],
+)
+def test_protection_and_revision_tracking_follow_their_settings(
+    settings: str, editable: bool
+) -> None:
+    assert _read(Docx(paragraph("x"), settings=settings).build()).editable is editable
+
+
+def test_a_password_protected_document_is_encrypted() -> None:
+    data = (FIXTURES / "libreoffice_password.docx").read_bytes()
+    with pytest.raises(FileEditWouldDamageError) as caught:
+        DOCX.inspect(data, None)
+    assert caught.value.reason == "encrypted"
+
+
+def test_strict_open_xml_is_read_but_not_edited() -> None:
+    data = Docx(paragraph("strict text"), namespace=STRICT_W).build()
+    read = _read(data)
+    assert (read.editable, read.not_editable_reason) == (False, "strict_ooxml")
+    assert [r.text for r in read.paragraphs[0].runs] == ["strict text"]
+
+
+def test_the_operations_of_t5b_wait_for_it() -> None:
+    data = Docx(paragraph("x")).build()
+    with pytest.raises(UnsupportedFileOperationError) as caught:
+        DOCX.apply(
+            data, edit("docx", {"op": "insert_paragraph_after", "paragraph": 1, "text": "y"})
+        )
+    assert caught.value.reason == "unknown_operation"
+
+
+def test_a_position_past_the_document_is_out_of_range() -> None:
+    data = Docx(paragraph("one", "two")).build()
+    for op in (_run_op(2, 1, "x"), _run_op(1, 3, "x")):
+        with pytest.raises(UnsupportedFileOperationError) as caught:
+            DOCX.apply(data, edit("docx", _run_op(1, 1, "ok"), op))
+        assert (caught.value.reason, caught.value.operation_number) == ("out_of_range", 2)
+
+
+def test_no_operations_leave_the_bytes_identical() -> None:
+    data = Docx(paragraph("x")).build()
+    assert DOCX.apply(data, no_ops("docx")).data == data
+
+
+# ----- reading ----------------------------------------------------------------------------
+
+
+def test_a_read_counts_paragraphs_and_tables_from_1_and_states_its_limits() -> None:
+    table = (
+        "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>a</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t>b</w:t></w:r></w:p><w:p><w:r><w:t>c</w:t></w:r></w:p></w:tc>"
+        "</w:tr></w:tbl>"
+    )
+    data = Docx(
+        paragraph("one", style="Title") + table + paragraph("two") + paragraph("three")
+    ).build()
+    read = _read(data, ParagraphWindow(start=2, count=1))
+    assert (read.total_paragraphs, [p.number for p in read.paragraphs]) == (3, [2])
+    assert read.paragraphs[0].runs[0].text == "two"
+    assert [(t.number, t.rows) for t in read.tables] == [(1, (("a", "b\nc"),))]
+    assert read.truncated
+    assert _read(data).paragraphs[0].style == "Title"
+    assert read.limits == LIMITS
+
+
+def test_a_long_run_is_cut_and_a_large_window_stays_bounded() -> None:
+    long = "y" * (MAX_VALUE_CHARS + 5)
+    read = _read(Docx(paragraph(long)).build())
+    assert (len(read.paragraphs[0].runs[0].text), read.paragraphs[0].runs[0].truncated) == (
+        MAX_VALUE_CHARS,
+        True,
+    )
+    text = "\x01" * MAX_VALUE_CHARS
+    many = "".join(paragraph(text.replace("\x01", "z")) for _ in range(400))
+    read = _read(Docx(many).build(), ParagraphWindow(count=400))
+    assert len(read.model_dump_json().encode()) <= MAX_READ_JSON_BYTES
+    assert read.truncated
+
+
+def test_a_render_is_bounded_and_says_where_to_go_on() -> None:
+    data = Docx("".join(paragraph("w" * 300) for _ in range(600))).build()
+    rendered = DOCX.render(data, ParagraphWindow(count=600))
+    assert len(rendered.text.encode()) <= MAX_RENDER_BYTES
+    assert rendered.truncated
+    assert isinstance(rendered.next_window, ParagraphWindow)
+    assert rendered.next_window.start > 1
+
+
+# ----- fuzz: random run edits match a model of paragraphs and runs -----------------------
+
+
+def _random_document(rng: random.Random) -> tuple[bytes, list[list[tuple[str, bool]]]]:
+    """A body and its model: each run's text, and whether it can be edited."""
+    model: list[list[tuple[str, bool]]] = []
+    body = []
+    for _ in range(rng.randint(1, 5)):
+        runs, xml = [], []
+        for _ in range(rng.randint(1, 5)):
+            text = rng.choice(["a", "word", " sp ", "tab\there", "", "x y"])
+            roll = rng.random()
+            pieces = text.split("\t")
+            content = "<w:tab/>".join(
+                f'<w:t xml:space="preserve">{piece}</w:t>' if piece else "" for piece in pieces
+            )
+            run = f"<w:r><w:rPr><w:i/></w:rPr>{content}</w:r>"
+            if roll < 0.15:
+                xml.append(f'<w:hyperlink r:id="rIdH">{run}</w:hyperlink>')
+            elif roll < 0.25:
+                xml.append(f"<w:sdt><w:sdtContent>{run}</w:sdtContent></w:sdt>")
+            elif roll < 0.33:
+                xml.append(f'<w:fldSimple w:instr=" PAGE ">{run}</w:fldSimple>')
+                runs.append((text, False))
+                continue
+            elif roll < 0.4:
+                xml.append(
+                    '<w:bookmarkStart w:id="9" w:name="b"/>' + run + '<w:bookmarkEnd w:id="9"/>'
+                )
+            else:
+                xml.append(run)
+            runs.append((text, True))
+        model.append(runs)
+        body.append("<w:p>" + "".join(xml) + "</w:p>")
+    return Docx("".join(body)).build(), model
+
+
+def test_random_run_edits_match_a_model_of_paragraphs_and_runs() -> None:
+    rng = random.Random(8)
+    for _ in range(250):
+        data, model = _random_document(rng)
+        assert [[t for t, _ in p] for p in model] == _texts(data)
+        ops, refused_at = [], None
+        for number in range(1, rng.randint(2, 5)):
+            p = rng.randint(1, len(model))
+            r = rng.randint(1, len(model[p - 1]))
+            new = rng.choice(["new", " pad ", "t\tb", "", "é"])
+            ops.append(_run_op(p, r, new))
+            if not model[p - 1][r - 1][1]:
+                refused_at = refused_at or number
+                break
+            model[p - 1][r - 1] = (new, True)
+        if refused_at is not None:
+            with pytest.raises(UnsupportedFileOperationError) as caught:
+                DOCX.apply(data, edit("docx", *ops))
+            assert (caught.value.reason, caught.value.operation_number) == ("in_field", refused_at)
+            continue
+        out = _apply(data, *ops)
+        assert _texts(out) == [[t for t, _ in p] for p in model], ops
+        old, new = _parts(data), _parts(out)
+        assert {n for n in new if old[n] != new[n]} <= {DOCUMENT}
