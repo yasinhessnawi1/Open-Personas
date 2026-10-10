@@ -441,6 +441,8 @@ def test_a_real_commented_run_keeps_its_comment() -> None:
     [
         ("handmade_macros.docm", "has_macros"),
         ("handmade_signed.docx", "signed"),
+        ("handmade_signed_parts_only.docx", "signed"),  # no origin relationship
+        ("handmade_signed_origin_only.docx", "signed"),  # no _xmlsignatures parts
         ("libreoffice_tracked.docx", "tracked_changes"),
         ("handmade_track_revisions.docx", "tracked_changes"),
         ("handmade_protection.docx", "document_protected"),

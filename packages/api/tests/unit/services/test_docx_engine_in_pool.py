@@ -85,6 +85,8 @@ def test_a_read_and_a_render_through_the_real_pool() -> None:
     [
         ("handmade_macros.docm", "has_macros"),
         ("handmade_signed.docx", "signed"),
+        ("handmade_signed_parts_only.docx", "signed"),
+        ("handmade_signed_origin_only.docx", "signed"),
         ("libreoffice_tracked.docx", "tracked_changes"),
         ("handmade_track_revisions.docx", "tracked_changes"),
         ("handmade_protection.docx", "document_protected"),
