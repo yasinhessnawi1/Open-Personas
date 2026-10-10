@@ -45,7 +45,8 @@ also ignores. Its original XML declaration (and any byte order mark) is kept.
 - **Refused for the file** (the read says ``editable`` false): macros (``has_macros``),
   a signed package (``signed``), Strict Open XML (``strict_ooxml``), tracked changes in
   the body or ``w:trackRevisions`` in the settings (``tracked_changes``), enforced
-  document protection (``document_protected``); an encrypted file is ``encrypted``.
+  document protection or a password to modify (``document_protected``); an encrypted
+  file is ``encrypted``.
 - **Refused for a run:** part of a field, complex or simple (``in_field``); a run that
   holds more than text, such as an image, a note or comment reference or a page break
   (``unsupported_layout``: setting its text would delete them).
@@ -372,9 +373,14 @@ class _Doc:
         return flag is not None and flag.get(self.q("val"), "1").lower() not in _OFF
 
     def protected(self) -> bool:
+        """Enforced editing restrictions, or a password to modify (``w:writeProtection``
+        with anything more than ``w:recommended``, which only suggests opening read-only)."""
         settings = self.related("settings")
         if settings is None:
             return False
+        write = settings.find(self.q("writeProtection"))
+        if write is not None and set(write.attrib) - {self.q("recommended")}:
+            return True
         protection = settings.find(self.q("documentProtection"))
         if protection is None:
             return False

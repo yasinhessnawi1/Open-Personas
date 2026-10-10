@@ -95,15 +95,14 @@ REFUSAL_SENTENCES: dict[str, str] = {
         "be read and downloaded."
     ),
     "document_protected": (
-        "This document is protected against editing by its author; it can still be read and "
-        "downloaded."
+        "This file is protected against editing by its author; it can still be read and downloaded."
     ),
     "encrypted": (
         "This file is protected with a password, so it cannot be read or edited here; it can "
         "still be downloaded."
     ),
     "signed": (
-        "This PDF is signed, and an edit would break the signature; it can still be read "
+        "This file is signed, and an edit would break the signature; it can still be read "
         "and downloaded."
     ),
     "formula_injection": (

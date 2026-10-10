@@ -497,6 +497,14 @@ def test_tracked_changes_are_reported() -> None:
         ('<w:documentProtection w:edit="readOnly" w:enforcement="0"/>', True),
         ('<w:documentProtection w:edit="none" w:enforcement="1"/>', True),
         ('<w:trackRevisions w:val="false"/>', True),
+        (  # a password to modify (Word's "Restrict editing" password on save)
+            '<w:writeProtection w:cryptProviderType="rsaAES" w:cryptAlgorithmClass="hash" '
+            'w:cryptAlgorithmType="typeAny" w:cryptAlgorithmSid="14" w:cryptSpinCount="100000" '
+            'w:hash="AAAA" w:salt="AAAA"/>',
+            False,
+        ),
+        ('<w:writeProtection w:algorithmName="SHA-512" w:hashValue="AA" w:saltValue="AA"/>', False),
+        ('<w:writeProtection w:recommended="1"/>', True),  # only a suggestion
         ("<w:trackRevisions/>", False),
     ],
 )
