@@ -3231,6 +3231,7 @@ documents = [
     { name = "pypdf" },
     { name = "pypdfium2" },
     { name = "python-docx" },
+    { name = "python-pptx" },
 ]
 local = [
     { name = "accelerate" },
@@ -3278,6 +3279,7 @@ requires-dist = [
     { name = "python-dateutil", specifier = ">=2.9,<3" },
     { name = "python-docx", marker = "extra == 'documents'", specifier = ">=1.2,<2" },
     { name = "python-jose", extras = ["cryptography"], specifier = ">=3.3,<4" },
+    { name = "python-pptx", marker = "extra == 'documents'", specifier = ">=1.0,<2" },
     { name = "pyyaml", specifier = ">=6.0,<7" },
     { name = "regex", specifier = ">=2024.0,<2027" },
     { name = "sentence-transformers", specifier = ">=3.0,<4" },

@@ -151,6 +151,8 @@ sandbox = [
 #
 # - python-docx ``>=1.2`` is deliberate (D-FV0-16): the sandbox image still pins 1.1.2 for
 #   generation, and the difference is a stated decision, not drift.
+# - python-pptx (MIT; it brings XlsxWriter, BSD-2-Clause) is the pptx engine's element
+#   classes (FV0 T6); the engine parses and writes the package itself.
 # - pypdfium2 rasterises scanned PDF pages (persona-api ``document_service``). Its wheel
 #   bundles a PDFium binary carrying permissive third-party licences (ICU, FreeType used
 #   under the FreeType License option, IJG, zlib, libpng, libtiff and others), shipped in
@@ -158,6 +160,7 @@ sandbox = [
 documents = [
     "openpyxl>=3.1,<4",
     "python-docx>=1.2,<2",
+    "python-pptx>=1.0,<2",
     "pypdf>=6.19,<7",
     "pypdfium2>=5.14,<6",
 ]
