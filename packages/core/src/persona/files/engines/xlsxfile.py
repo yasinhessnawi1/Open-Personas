@@ -18,7 +18,9 @@ library and saved again, so nothing the library does not model is lost.
 - **Refused for the whole file:** macros (``workbook_has_macros``); charts, images, shapes,
   form controls or embedded objects (``workbook_has_drawings``); Strict Open XML
   (``strict_ooxml``). All three are found in the package's parts (content types,
-  relationships, part names), never from what a library kept after loading.
+  relationships, part names), never from what a library kept after loading. A password to
+  modify (``fileSharing`` with ``reservationPassword`` or a hash) is ``document_protected``;
+  a ``fileSharing`` that only recommends opening read-only is not.
 - **Refused for a cell:** inside an array formula or data table (``in_array_formula``); a
   shared formula's master (``shared_formula_master``); a table's header row
   (``table_header``); inside a pivot table (``in_pivot_table``); past Excel's grid
@@ -104,6 +106,8 @@ LIMITS: tuple[str, ...] = (
     APP_PROPERTIES_LIMIT,
 )
 
+#: ``fileSharing`` attributes that carry a password to modify (legacy, then hashed).
+_MODIFY_PASSWORD_ATTRIBUTES = ("reservationPassword", "algorithmName", "hashValue")
 _STRICT_MAIN = "http://purl.oclc.org/ooxml/spreadsheetml/main"
 _MACRO_TYPES = ("vbaproject", "macroenabled", "macrosheet", "dialogsheet")
 _DRAWING_TYPES = (
@@ -194,11 +198,17 @@ class Workbook:
         self.date1904 = False
         #: ``workbookProtection lockStructure``: no sheet may be added or renamed.
         self.structure_locked = False
+        #: ``fileSharing`` with a password: the author asked for one before any change.
+        self.password_to_modify = False
         self.relationships = {r.id: r for r in self.package.relationships(self.part)}
         self.sheets: list[SheetEntry] = []
         for child in root:
             if local(child.tag) == "workbookPr":
                 self.date1904 = child.get("date1904", "").lower() in ("1", "true")
+            if local(child.tag) == "fileSharing":
+                self.password_to_modify = any(
+                    child.get(name) for name in _MODIFY_PASSWORD_ATTRIBUTES
+                )
             if local(child.tag) == "workbookProtection":
                 lock = child.get("lockStructure", "").lower()
                 self.structure_locked = lock in ("1", "true")
@@ -248,6 +258,8 @@ class Workbook:
                     return "workbook_has_drawings"
         if self.strict:
             return "strict_ooxml"
+        if self.password_to_modify:
+            return "document_protected"
         return None
 
     def sheet_xml(self, part: str) -> SheetXml | None:

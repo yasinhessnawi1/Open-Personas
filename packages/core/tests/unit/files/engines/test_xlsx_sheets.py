@@ -488,3 +488,45 @@ def test_a_malformed_part_is_refused_never_written(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(xlsxfile, "_NEW_SHEET", b"<worksheet><sheetData></worksheet>")
     with pytest.raises(CorruptDocumentError):
         XLSX.apply(_two(), edit("xlsx", _add("New")))
+
+
+# ----- a password to modify (fileSharing) -------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("file_sharing", "protected"),
+    [
+        ('<fileSharing userName="Ada" reservationPassword="CBEB"/>', True),  # Excel's legacy hash
+        (
+            '<fileSharing userName="Ada" algorithmName="SHA-512" hashValue="AA==" '
+            'saltValue="AA==" spinCount="100000"/>',
+            True,
+        ),
+        ('<fileSharing readOnlyRecommended="1"/>', False),  # only a suggestion
+        ('<fileSharing readOnlyRecommended="1" userName="Ada"/>', False),
+    ],
+)
+def test_a_password_to_modify_refuses_the_workbook(file_sharing: str, protected: bool) -> None:
+    data = Book(
+        [("S", sheet('<row r="1"><c r="A1"><v>1</v></c></row>'))], workbook_pr=file_sharing
+    ).build()
+    read = _read(data)
+    if not protected:
+        assert read.editable
+        assert _apply(data, _set("S", {"ref": "A1", "value": 2}))
+        return
+    assert (read.editable, read.not_editable_reason) == (False, "document_protected")
+    for op in (_set("S", {"ref": "A1", "value": 2}), _add("New"), _rename("S", "T")):
+        with pytest.raises(FileEditWouldDamageError) as caught:
+            XLSX.apply(data, edit("xlsx", op))
+        assert caught.value.reason == "document_protected"
+
+
+def test_real_workbooks_with_a_recommendation_and_with_a_password_to_modify() -> None:
+    recommended = (FIXTURES / "xlsxwriter_read_only_recommended.xlsx").read_bytes()
+    assert _read(recommended).editable
+    assert _apply(recommended, _set("Data", {"ref": "A1", "value": "changed"}))
+    guarded = (FIXTURES / "handmade_file_sharing_password.xlsx").read_bytes()
+    read = _read(guarded)
+    assert (read.editable, read.not_editable_reason) == (False, "document_protected")
+    assert [c.value for c in read.cells] == ["suggested"]

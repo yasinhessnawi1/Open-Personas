@@ -109,6 +109,12 @@ def test_a_workbook_that_is_not_editable_still_reads_through_the_pool() -> None:
             "strict_ooxml",
         ),
         (
+            "handmade_file_sharing_password.xlsx",
+            _set("Data", "A1", value=1),
+            FileEditWouldDamageError,
+            "document_protected",
+        ),
+        (
             "handmade_refusals.xlsx",
             _set("S", "E2", value=1),
             UnsupportedFileOperationError,
