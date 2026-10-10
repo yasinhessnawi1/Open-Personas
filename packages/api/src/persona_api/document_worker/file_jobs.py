@@ -31,6 +31,7 @@ from persona.documents.errors import (
     MissingDependencyError,
     UnsupportedFormatError,
 )
+from persona.documents.parsers import SUPPORTED_EXTENSIONS
 from persona.files.engines import engine_for
 from persona.files.errors import (
     FileEditWouldDamageError,
@@ -128,9 +129,11 @@ def _run(job: InspectJob | RenderJob | EditJob) -> dict[str, Any]:
     if len(output.data) > edit_byte_cap(job.kind):
         raise FileTooLargeError(kind=job.kind, size_bytes=len(output.data))
     out_path = _write_output(Path(job.output_dir), job.kind, output.data)
+    # A kind the parsers do not read (pptx, deferred by D-14-X-pptx-deferral) has no
+    # text to re-extract: the edit still stands, with no parse result.
     parse_result = (
         parse_untrusted_document(out_path, render_dir=None).parse_result
-        if job.extract_text
+        if job.extract_text and out_path.suffix in SUPPORTED_EXTENSIONS
         else None
     )
     return EditReply(

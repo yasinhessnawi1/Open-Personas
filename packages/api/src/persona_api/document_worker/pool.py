@@ -639,7 +639,8 @@ class ProcessDocumentParser:
         """Apply ``edit`` to ``data`` in a worker process; the new bytes come back.
 
         With ``extract_text`` the worker also re-extracts the new text, as a parse would
-        (an edited document's text, for its index).
+        (an edited document's text, for its index). A kind the parsers do not read (pptx)
+        comes back with no parse result.
 
         Raises:
             As :meth:`inspect_file`.

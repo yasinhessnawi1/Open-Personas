@@ -1,0 +1,172 @@
+"""FV0 T6a: the pptx engine runs in the real worker, through the real pool.
+
+An edit, a read and a render cross the pipe to a real worker, after T0's archive guard;
+each refusal comes back as the contract's error.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import zipfile
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import pytest
+from persona.documents.errors import CorruptDocumentError
+from persona.files.engines import engine_for
+from persona.files.errors import (
+    FileEditWouldDamageError,
+    FileTooLargeError,
+    UnsupportedFileOperationError,
+)
+from persona.files.limits import MAX_EDIT_BYTES_OFFICE
+from persona.files.operations import FileEdit
+from persona.files.reads import PptxRead
+from persona.files.windows import SlideWindow
+from persona_api.document_worker.pool import ProcessDocumentParser
+from pydantic import TypeAdapter
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+FIXTURES = Path(__file__).resolve().parents[4] / "core" / "tests" / "fixtures" / "pptx"
+_EDIT: TypeAdapter[Any] = TypeAdapter(FileEdit)
+
+
+def _edit(*ops: dict[str, Any]) -> Any:  # noqa: ANN401
+    return _EDIT.validate_python({"kind": "pptx", "base_version": 1, "operations": list(ops)})
+
+
+def _op(slide: int, shape: int, p: int, r: int, text: str) -> dict[str, Any]:
+    return {
+        "op": "replace_run_text",
+        "slide": slide,
+        "shape_id": shape,
+        "paragraph": p,
+        "run": r,
+        "text": text,
+    }
+
+
+def _run(work: Callable[[ProcessDocumentParser], Any]) -> Any:  # noqa: ANN401
+    async def _go() -> Any:  # noqa: ANN401
+        pool = ProcessDocumentParser(workers=1, spare_worker=False)
+        try:
+            return await work(pool)
+        finally:
+            await pool.aclose()
+
+    return asyncio.run(_go())
+
+
+def _fixture(name: str) -> bytes:
+    return (FIXTURES / name).read_bytes()
+
+
+def test_an_edit_through_the_real_pool_is_the_engines() -> None:
+    data = _fixture("libreoffice_combined.pptx")
+    edit = _edit(_op(1, 14, 1, 1, "Words changed through the pool "))
+    outcome = _run(lambda pool: pool.edit_file(data, edit=edit, owner_id="u1"))
+    assert outcome.changed
+    assert outcome.data == engine_for("pptx").apply(data, edit).data
+
+
+def test_an_edit_asked_for_its_text_still_stands_with_no_text() -> None:
+    """The text parsers do not read pptx yet (D-14-X-pptx-deferral)."""
+    data = _fixture("python_pptx_minimal.pptx")
+    edit = _edit(_op(1, 2, 1, 1, "Renamed"))
+    outcome = _run(lambda pool: pool.edit_file(data, edit=edit, owner_id="u1", extract_text=True))
+    assert outcome.changed
+    assert outcome.parse_result is None
+
+
+def test_a_read_and_a_render_through_the_real_pool() -> None:
+    data = _fixture("python_pptx_features.pptx")
+
+    async def _both(pool: ProcessDocumentParser) -> tuple[Any, Any]:
+        read = await pool.inspect_file(
+            data, kind="pptx", window=SlideWindow(count=3), owner_id="u1"
+        )
+        rendered = await pool.render_file(data, kind="pptx", window=None, owner_id="u1")
+        return read, rendered
+
+    read, rendered = _run(_both)
+    assert isinstance(read, PptxRead)
+    assert read.total_slides == 11
+    assert read.slides[1].notes == "Speaker notes on the content slide"
+    assert [s.number for s in read.slides if s.hidden] == [3]
+    assert len(read.layouts) == 11
+    assert "Layout 2: Title and Content" in rendered.text
+
+
+@pytest.mark.parametrize(
+    ("fixture", "reason"),
+    [
+        ("handmade_macros.pptm", "has_macros"),
+        ("handmade_signed.pptx", "signed"),
+        ("handmade_strict.pptx", "strict_ooxml"),
+        ("handmade_modify_verifier.pptx", "document_protected"),
+        ("libreoffice_password.pptx", "encrypted"),
+    ],
+)
+def test_each_deck_refusal_crosses_the_pipe(fixture: str, reason: str) -> None:
+    data = _fixture(fixture)
+    with pytest.raises(FileEditWouldDamageError) as caught:
+        _run(lambda pool: pool.edit_file(data, edit=_edit(_op(1, 2, 1, 1, "x")), owner_id="u1"))
+    assert caught.value.reason == reason
+
+
+@pytest.mark.parametrize(
+    ("fixture", "op", "reason"),
+    [
+        ("libreoffice_fields.pptx", _op(1, 9, 1, 2, "x"), "in_field"),
+        ("libreoffice_table.pptx", _op(2, 11, 1, 1, "x"), "unsupported_layout"),
+        ("libreoffice_plain.pptx", _op(3, 7, 1, 1, "x"), "out_of_range"),
+        ("libreoffice_plain.pptx", {"op": "add_slide", "layout": 1}, "unknown_operation"),
+    ],
+)
+def test_each_run_refusal_crosses_the_pipe(fixture: str, op: dict[str, Any], reason: str) -> None:
+    data = _fixture(fixture)
+    with pytest.raises(UnsupportedFileOperationError) as caught:
+        _run(lambda pool: pool.edit_file(data, edit=_edit(op), owner_id="u1"))
+    assert caught.value.reason == reason
+
+
+def test_a_password_protected_deck_cannot_be_read_through_the_pool() -> None:
+    data = _fixture("libreoffice_password.pptx")
+    with pytest.raises(FileEditWouldDamageError) as caught:
+        _run(lambda pool: pool.inspect_file(data, kind="pptx", window=None, owner_id="u1"))
+    assert caught.value.reason == "encrypted"
+
+
+def test_a_deck_nested_past_the_parsers_limit_is_corrupt_through_the_pool() -> None:
+    source = zipfile.ZipFile(io.BytesIO(_fixture("python_pptx_minimal.pptx")))
+    group = (
+        b'<p:grpSp><p:nvGrpSpPr><p:cNvPr id="99" name="g"/><p:cNvGrpSpPr/><p:nvPr/>'
+        b"</p:nvGrpSpPr><p:grpSpPr/>"
+    )
+    deep = group * 300 + b"</p:grpSp>" * 300
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name in source.namelist():
+            body = source.read(name)
+            if name == "ppt/slides/slide1.xml":
+                body = body.replace(b"<p:grpSpPr/>", b"<p:grpSpPr/>" + deep, 1)
+            archive.writestr(name, body)
+    data = out.getvalue()
+    with pytest.raises(CorruptDocumentError) as caught:
+        _run(lambda pool: pool.inspect_file(data, kind="pptx", window=None, owner_id="u1"))
+    assert caught.value.context["reason"] == "malformed_xml"  # the engine's, not a crash
+
+
+def test_a_deck_past_the_edit_size_never_reaches_a_worker() -> None:
+    data = b"PK" + b"\0" * MAX_EDIT_BYTES_OFFICE
+
+    async def _go(pool: ProcessDocumentParser) -> tuple[int, ...]:
+        with pytest.raises(FileTooLargeError) as caught:
+            await pool.edit_file(data, edit=_edit(_op(1, 2, 1, 1, "x")), owner_id="u1")
+        assert caught.value.max_bytes == MAX_EDIT_BYTES_OFFICE
+        return pool.worker_pids
+
+    assert _run(_go) == ()
