@@ -365,31 +365,31 @@ def require_spliceable(name: str, data: bytes) -> None:
         ) from exc
 
 
-def refuse_doctype(name: str, data: bytes) -> None:
+def refuse_doctype(name: str, data: bytes, *, kind: str = "xlsx") -> None:
     """Refuse a part with a DOCTYPE or an entity declaration, in UTF-8 or UTF-16."""
     utf16 = data.startswith((b"\xff\xfe", b"\xfe\xff"))
     text = data.decode("utf-16" if utf16 else "utf-8", "replace")
     if "<!DOCTYPE" in text or "<!ENTITY" in text or b"<!DOCTYPE" in data or b"<!ENTITY" in data:
         raise CorruptDocumentError(
-            "this workbook has an XML part with a DOCTYPE",
-            context={"format": "xlsx", "reason": "xml_doctype", "part": name},
+            f"this {kind} file has an XML part with a DOCTYPE",
+            context={"format": kind, "reason": "xml_doctype", "part": name},
         )
 
 
-def parse_part(name: str, data: bytes) -> ElementTree.Element:
+def parse_part(name: str, data: bytes, *, kind: str = "xlsx") -> ElementTree.Element:
     """A small part as a tree, for reading only (never written back).
 
     The standard library's parser (expat) never fetches an external entity; a part with a
     DOCTYPE or an entity declaration is refused before it is parsed, so no entity is ever
     declared or expanded either (defusedxml is not a dependency, and this is its guard).
     """
-    refuse_doctype(name, data)
+    refuse_doctype(name, data, kind=kind)
     try:
         return ElementTree.fromstring(data)
     except ElementTree.ParseError as exc:
         raise CorruptDocumentError(
-            "this workbook has a malformed XML part",
-            context={"format": "xlsx", "reason": "malformed_xml", "part": name},
+            f"this {kind} file has a malformed XML part",
+            context={"format": kind, "reason": "malformed_xml", "part": name},
         ) from exc
 
 
@@ -417,16 +417,17 @@ def rels_name(part: str) -> str:
 class Package:
     """A zip package: its parts in order, what an edit changed, and the bytes to write."""
 
-    def __init__(self, data: bytes) -> None:
+    def __init__(self, data: bytes, *, kind: str = "xlsx") -> None:
+        self.kind = kind
         if is_encrypted_office_file(data):
-            raise FileEditWouldDamageError(kind="xlsx", reason="encrypted")
+            raise FileEditWouldDamageError(kind=kind, reason="encrypted")
         try:
             self._zip = zipfile.ZipFile(io.BytesIO(data))
             self._infos = self._zip.infolist()
         except (zipfile.BadZipFile, zipfile.LargeZipFile, ValueError) as exc:
             raise CorruptDocumentError(
-                "this workbook is not a valid zip package",
-                context={"format": "xlsx", "reason": "not_a_zip"},
+                f"this {kind} file is not a valid zip package",
+                context={"format": kind, "reason": "not_a_zip"},
             ) from exc
         self._by_folded = {info.filename.casefold(): info.filename for info in self._infos}
         self._changed: dict[str, bytes] = {}
@@ -437,10 +438,10 @@ class Package:
         self._overrides: dict[str, str] = {}
         if self.find(CONTENT_TYPES) is None:
             raise CorruptDocumentError(
-                "this workbook has no content types part",
-                context={"format": "xlsx", "reason": "missing_part"},
+                f"this {kind} file has no content types part",
+                context={"format": kind, "reason": "missing_part"},
             )
-        for child in parse_part(CONTENT_TYPES, self.read(CONTENT_TYPES)):
+        for child in parse_part(CONTENT_TYPES, self.read(CONTENT_TYPES), kind=kind):
             attrs = child.attrib
             if local(child.tag) == "Default" and "Extension" in attrs:
                 self._defaults[attrs["Extension"].casefold()] = attrs.get("ContentType", "")
@@ -504,7 +505,7 @@ class Package:
             data = self.read(name)
             is_xml = name.endswith((".xml", ".rels")) or self.content_type(name).endswith("xml")
             if is_xml and len(data) <= 8 * 1024 * 1024:
-                parse_part(name, data)
+                parse_part(name, data, kind=self.kind)
 
     @property
     def changed(self) -> bool:
@@ -524,7 +525,7 @@ class Package:
             return []
         found: list[Relationship] = []
         base = posixpath.dirname(source)
-        for child in parse_part(name, self.read(name)):
+        for child in parse_part(name, self.read(name), kind=self.kind):
             if local(child.tag) != "Relationship":
                 continue
             attrs = child.attrib

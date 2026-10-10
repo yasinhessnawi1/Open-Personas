@@ -190,6 +190,12 @@ ignore_missing_imports = true
 module = ["openpyxl.*"]
 ignore_missing_imports = true
 
+# lxml (pulled in by python-docx, persona-core [documents] extra) ships no type stubs;
+# the docx engine parses with it inside the document worker only (FV0 T5).
+[[tool.mypy.overrides]]
+module = ["lxml", "lxml.*"]
+ignore_missing_imports = true
+
 # boto3 / botocore (Spec R5 R5-D-4) — the OPTIONAL S3 storage backend. The
 # imports are guarded (only ``S3FileStorage`` needs them; the local/community
 # path pulls nothing). ``boto3-stubs`` lags + is heavy; mirror the e2b / docker

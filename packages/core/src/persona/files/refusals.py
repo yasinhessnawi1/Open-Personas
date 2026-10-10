@@ -34,6 +34,8 @@ DamageReason = Literal[
     "encrypted",
     "signed",
     "strict_ooxml",
+    "has_macros",
+    "document_protected",
 ]
 
 UnsupportedReason = Literal[
@@ -55,6 +57,7 @@ UnsupportedReason = Literal[
     "sheet_protected",
     "workbook_protected",
     "sheet_referenced",
+    "in_field",
 ]
 
 #: Why a read says a file is not editable: damage, or a kind with no engine.
@@ -84,8 +87,16 @@ REFUSAL_SENTENCES: dict[str, str] = {
         "or reject them first, or download it."
     ),
     "strict_ooxml": (
-        "This workbook is saved as Strict Open XML, which cannot be edited here yet; it can "
-        "still be read and downloaded."
+        "This file is saved as Strict Open XML, which cannot be edited here yet; it can still "
+        "be read and downloaded."
+    ),
+    "has_macros": (
+        "This file has macros, which editing could break or carry along unseen; it can still "
+        "be read and downloaded."
+    ),
+    "document_protected": (
+        "This document is protected against editing by its author; it can still be read and "
+        "downloaded."
     ),
     "encrypted": (
         "This file is protected with a password, so it cannot be read or edited here; it can "
@@ -139,7 +150,11 @@ REFUSAL_SENTENCES: dict[str, str] = {
         "renaming it would break them, so it is not renamed."
     ),
     "unsupported_layout": (
-        "This sheet is written in a way the editor does not change safely, so it is not "
-        "changed; it can still be read and downloaded."
+        "This part of the file is written in a way the editor does not change safely, so it "
+        "is not changed; it can still be read and downloaded."
+    ),
+    "in_field": (
+        "That text is part of a field (a page number, a date, a table of contents), which "
+        "the document fills in itself, so it is not edited."
     ),
 }
