@@ -250,8 +250,10 @@ def test_markdown_outlines_headings_outside_code() -> None:
 
 
 def test_a_fence_closes_only_on_its_own_kind_and_at_least_its_length() -> None:
-    lines = ["````", "```", "~~~~", "# inside", "````", "# outside"]
-    assert [h.text for h in outline(lines)[0]] == ["outside"]
+    shorter = ["````", "```", "# inside", "````", "# outside"]
+    assert [h.text for h in outline(shorter)[0]] == ["outside"]
+    other_kind = ["```", "~~~", "# inside", "```", "# outside"]
+    assert [h.text for h in outline(other_kind)[0]] == ["outside"]
 
 
 def test_markdown_edits_like_txt() -> None:
