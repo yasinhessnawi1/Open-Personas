@@ -129,6 +129,13 @@ def _file_job(job: dict[str, object], frames: object, mode: str) -> None:
             "message": "x",
             "context": {"reason": "made_up"},
         }
+    elif mode == "file:where":
+        reply = {
+            "kind": "ok",
+            "type": "render",
+            "job_id": job_id,
+            "rendered": {"kind": "txt", "text": str(job["path"])},
+        }
     elif mode == "file:scratch":
         listing = sorted(p.name for p in Path(str(job["path"])).parent.iterdir())
         reply = {
@@ -213,6 +220,10 @@ def main() -> None:
         elif mode == "twoframes":
             write_frame(frames, _ok(job, "reply one, for this job"))
             write_frame(frames, _ok(job, "INJECTED: a stale reply for the next job"))
+        elif mode == "notype":
+            reply = _ok(job)
+            reply.pop("type")
+            write_frame(frames, reply)
         elif mode == "wrongjob":
             write_frame(frames, {**_ok(job), "job_id": "f" * 32})
         elif mode == "nojob":

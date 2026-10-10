@@ -76,10 +76,14 @@ class TestTheRealWorker:
     def test_a_file_past_its_edit_size_never_reaches_a_worker(self) -> None:
         pool = _pool()
         data = b"x" * (MAX_EDIT_BYTES_TEXT + 1)
-        with pytest.raises(FileTooLargeError) as caught:
-            _run(_with(pool, pool.render_file(data, kind="csv", window=None, owner_id="u1")))
-        assert caught.value.max_bytes == MAX_EDIT_BYTES_TEXT
-        assert pool.worker_pids == ()
+
+        async def _go() -> tuple[int, ...]:
+            with pytest.raises(FileTooLargeError) as caught:
+                await pool.render_file(data, kind="csv", window=None, owner_id="u1")
+            assert caught.value.max_bytes == MAX_EDIT_BYTES_TEXT
+            return pool.worker_pids  # read before the pool closes
+
+        assert _run(_with(pool, _go())) == ()
 
     def test_parse_still_parses(self, tmp_path: Path) -> None:
         memo = tmp_path / "memo.txt"
@@ -140,6 +144,23 @@ class TestWellFormedReplies:
             _run(_with(pool, pool.edit_file(b"file:refusal", edit=_EDIT, owner_id="u1")))
         assert caught.value.reason == "out_of_range"
         assert caught.value.operation_number == 2
+
+    def test_the_scratch_directory_is_removed_after_the_job(self) -> None:
+        pool = _pool()
+        rendered = _run(
+            _with(pool, pool.render_file(b"file:where", kind="txt", window=None, owner_id="u1"))
+        )
+        scratch = Path(rendered.text).parent
+        assert scratch.name.startswith("persona-filejob-")
+        assert not scratch.exists()
+
+    def test_a_parse_reply_without_its_type_is_refused(self, tmp_path: Path) -> None:
+        upload = tmp_path / "upload.pdf"
+        upload.write_text("notype", encoding="utf-8")
+        pool = _pool()
+        with pytest.raises(CorruptDocumentError) as caught:
+            _run(_with(pool, pool.parse(upload, render_dir=None, owner_id="u1", purpose="reparse")))
+        assert caught.value.context["limit"] == "reply"
 
     def test_the_scratch_directory_holds_only_the_input_and_the_output_directory(self) -> None:
         pool = _pool()
