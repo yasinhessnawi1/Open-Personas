@@ -378,6 +378,28 @@ def test_a_read_lists_slides_layouts_hidden_slides_and_notes() -> None:
     assert not read.has_sections
 
 
+def test_notes_are_the_notes_placeholder_only() -> None:
+    number = sp(5, "Slide Number", para("7"), placeholder='<p:ph type="sldNum" idx="2"/>')
+    data = Deck([sp(2, "T", para("x"))], notes={1: "Say it"}, notes_extra=number).build()
+    assert _read(data).slides[0].notes == "Say it"
+
+
+def test_a_window_says_whether_slides_follow() -> None:
+    data = Deck([sp(2, "T", para(str(n))) for n in range(3)]).build()
+    part = _read(data, SlideWindow(start=2, count=1))
+    assert ([s.number for s in part.slides], part.truncated) == ([2], True)
+    whole = _read(data, SlideWindow(count=3))
+    assert ([s.number for s in whole.slides], whole.truncated) == ([1, 2, 3], False)
+
+
+def test_one_slide_too_large_for_a_read_is_shown_in_part() -> None:
+    data = Deck(["".join(sp(n, f"S{n}", para("x" * 3000)) for n in range(2, 402))]).build()
+    read = _read(data)
+    assert read.truncated
+    assert 0 < len(read.slides[0].shapes) < 400
+    assert len(read.model_dump_json().encode()) <= MAX_READ_JSON_BYTES
+
+
 def test_reading_never_makes_notes_and_an_edit_adds_none() -> None:
     data = PLAIN.build()
     before = bytes(data)

@@ -76,6 +76,8 @@ class Deck:
     slides: list[str]
     hidden: set[int] = field(default_factory=set)
     notes: dict[int, str] = field(default_factory=dict)
+    #: more shapes on every notes slide (a slide number placeholder, say)
+    notes_extra: str = ""
     #: XML put just before ``</p:presentation>`` (an extLst) or after defaultTextStyle
     presentation_tail: str = ""
     after_default_text_style: str = ""
@@ -134,6 +136,7 @@ class Deck:
                         para(self.notes[number]),
                         placeholder='<p:ph type="body" idx="1"/>',
                     )
+                    + self.notes_extra
                     + "</p:spTree></p:cSld></p:notes>"
                 ).encode()
                 types = types.replace(
