@@ -25,6 +25,7 @@ __all__ = ["ENGINE_MODULES", "engine_for"]
 ENGINE_MODULES: dict[str, str] = {
     "txt": "persona.files.engines.text",
     "md": "persona.files.engines.markdown",
+    "csv": "persona.files.engines.csvfile",
 }
 
 
