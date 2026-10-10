@@ -15,7 +15,12 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from persona.documents.errors import CorruptDocumentError
 from persona.files.engines import engine_for
-from persona.files.errors import FileEditWouldDamageError, UnsupportedFileOperationError
+from persona.files.errors import (
+    FileEditWouldDamageError,
+    FileTooLargeError,
+    UnsupportedFileOperationError,
+)
+from persona.files.limits import MAX_EDIT_BYTES_OFFICE
 from persona.files.operations import FileEdit
 from persona.files.reads import DocxRead
 from persona.files.windows import ParagraphWindow
@@ -178,3 +183,94 @@ def test_a_macro_part_alone_is_refused_through_the_pool() -> None:
     with pytest.raises(FileEditWouldDamageError) as caught:
         _run(lambda pool: pool.edit_file(data, edit=_edit(_run_op(1, 1, "x")), owner_id="u1"))
     assert caught.value.reason == "has_macros"
+
+
+# ----- T5b: paragraphs, cells and rows ---------------------------------------------------
+
+
+def _with_body(fixture: str, body: bytes) -> bytes:
+    """``fixture`` with ``body`` put at the start of its main part's body."""
+    source = zipfile.ZipFile(io.BytesIO(_fixture(fixture)))
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name in source.namelist():
+            data = source.read(name)
+            if name == "word/document.xml":
+                data = data.replace(b"<w:body>", b"<w:body>" + body, 1)
+            archive.writestr(name, data)
+    return out.getvalue()
+
+
+def test_structural_edits_through_the_real_pool_are_the_engines() -> None:
+    data = _fixture("libreoffice_table.docx")
+    edit = _edit(
+        {"op": "insert_paragraph_after", "paragraph": 1, "text": "A new paragraph"},
+        {"op": "set_table_cell", "table": 1, "row": 2, "column": 1, "text": "set"},
+        {"op": "add_table_row", "table": 1, "cells": ["n0", "n1", "n2"]},
+    )
+    outcome = _run(lambda pool: pool.edit_file(data, edit=edit, owner_id="u1", extract_text=True))
+    assert outcome.changed
+    assert outcome.data == engine_for("docx").apply(data, edit).data
+    read = engine_for("docx").inspect(outcome.data, ParagraphWindow(count=100))
+    assert isinstance(read, DocxRead)
+    assert read.tables[0].rows[1][0] == "set"
+    assert read.tables[0].rows[-1] == ("n0", "n1", "n2")
+    assert any(r.text == "A new paragraph" for p in read.paragraphs for r in p.runs)
+
+
+_FIELD_ACROSS = (
+    b'<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> TOC </w:instrText>'
+    b'</w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>entry</w:t></w:r></w:p>'
+    b'<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>'
+)
+
+
+@pytest.mark.parametrize(
+    ("data", "op", "reason"),
+    [
+        (
+            lambda: _fixture("libreoffice_table.docx"),
+            {"op": "set_table_cell", "table": 1, "row": 3, "column": 3, "text": "x"},
+            "unsupported_layout",  # the continued part of a vertical merge
+        ),
+        (
+            lambda: _fixture("libreoffice_table.docx"),
+            {"op": "set_table_cell", "table": 1, "row": 2, "column": 3, "text": "x"},
+            "unsupported_layout",  # two paragraphs
+        ),
+        (
+            lambda: _fixture("libreoffice_table.docx"),
+            {"op": "add_table_row", "table": 1, "cells": ["1", "2", "3", "4"]},
+            "out_of_range",
+        ),
+        (
+            lambda: _with_body("libreoffice_plain.docx", _FIELD_ACROSS),
+            {"op": "insert_paragraph_after", "paragraph": 1, "text": "x"},
+            "in_field",
+        ),
+        (
+            lambda: _fixture("libreoffice_plain.docx"),
+            {"op": "set_table_cell", "table": 1, "row": 1, "column": 1, "text": "x"},
+            "out_of_range",
+        ),
+    ],
+)
+def test_each_structural_refusal_crosses_the_pipe(
+    data: Callable[[], bytes], op: dict[str, Any], reason: str
+) -> None:
+    payload = data()
+    with pytest.raises(UnsupportedFileOperationError) as caught:
+        _run(lambda pool: pool.edit_file(payload, edit=_edit(op), owner_id="u1"))
+    assert caught.value.reason == reason
+
+
+def test_a_docx_past_the_edit_size_never_reaches_a_worker() -> None:
+    data = b"PK" + b"\0" * MAX_EDIT_BYTES_OFFICE
+
+    async def _go(pool: ProcessDocumentParser) -> tuple[int, ...]:
+        with pytest.raises(FileTooLargeError) as caught:
+            await pool.edit_file(data, edit=_edit(_run_op(1, 1, "x")), owner_id="u1")
+        assert caught.value.max_bytes == MAX_EDIT_BYTES_OFFICE
+        return pool.worker_pids
+
+    assert _run(_go) == ()

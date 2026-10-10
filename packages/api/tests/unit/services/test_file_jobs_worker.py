@@ -148,7 +148,8 @@ def test_an_existing_output_is_never_overwritten(tmp_path: Path, engine: _Engine
 
 
 @pytest.mark.parametrize(
-    ("kind", "cap"), [("txt", MAX_EDIT_BYTES_TEXT), ("pdf", MAX_EDIT_BYTES_OFFICE)]
+    ("kind", "cap"),
+    [("txt", MAX_EDIT_BYTES_TEXT), ("pdf", MAX_EDIT_BYTES_OFFICE), ("docx", MAX_EDIT_BYTES_OFFICE)],
 )
 def test_a_file_past_its_kinds_edit_size_is_refused_before_the_engine(
     tmp_path: Path, engine: _Engine, kind: str, cap: int
