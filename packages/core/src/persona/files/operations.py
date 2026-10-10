@@ -81,8 +81,9 @@ __all__ = [
     "json_problem",
 ]
 
-#: A sheet name as Excel allows it: 1 to 31 characters, none of ``[ ] : * ? / \``.
-_SHEET_NAME = re.compile(r"^[^\[\]:*?/\\]{1,31}$")
+#: A sheet name as Excel allows it: 1 to 31 characters, none of ``[ ] : * ? / \`` and no
+#: control character (blank names and apostrophes at either end are checked in code).
+_SHEET_NAME = re.compile(r"[^\[\]:*?/\\\x00-\x1f]{1,31}")
 _A1_CELL = r"^[A-Z]{1,3}[1-9][0-9]{0,6}$"
 #: A plain number: ASCII digits only, the whole value (no trailing line break).
 _PLAIN_NUMBER = re.compile(r"[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?")
@@ -160,8 +161,13 @@ def _in_paragraph(value: str) -> str:
 
 
 def _sheet_name(name: str) -> str:
-    if not _SHEET_NAME.match(name):
-        msg = "a sheet name is 1 to 31 characters, with none of [ ] : * ? / \\"
+    """Excel's rules: 1 to 31 characters, none of ``[ ] : * ? / \\``, not blank, and not
+    starting or ending with an apostrophe."""
+    if not _SHEET_NAME.fullmatch(name) or not name.strip() or name[0] == "'" or name[-1] == "'":
+        msg = (
+            "a sheet name is 1 to 31 characters, not blank, with none of [ ] : * ? / \\ "
+            "and no apostrophe at either end"
+        )
         raise ValueError(msg)
     return name
 
@@ -183,7 +189,7 @@ _CellValue = (
     Annotated[StrictStr, Field(max_length=MAX_WRITE_CHARS)]
     | StrictBool
     | StrictInt
-    | StrictFloat
+    | Annotated[StrictFloat, Field(allow_inf_nan=False)]
     | None
 )
 

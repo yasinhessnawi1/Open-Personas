@@ -33,6 +33,7 @@ DamageReason = Literal[
     "tracked_changes",
     "encrypted",
     "signed",
+    "strict_ooxml",
 ]
 
 UnsupportedReason = Literal[
@@ -46,6 +47,11 @@ UnsupportedReason = Literal[
     "no_such_field",
     "not_editable_kind",
     "unknown_operation",
+    "in_array_formula",
+    "shared_formula_master",
+    "table_header",
+    "in_pivot_table",
+    "unsupported_layout",
 ]
 
 #: Why a read says a file is not editable: damage, or a kind with no engine.
@@ -74,6 +80,10 @@ REFUSAL_SENTENCES: dict[str, str] = {
         "This document has tracked changes, and an edit here would not be tracked; accept "
         "or reject them first, or download it."
     ),
+    "strict_ooxml": (
+        "This workbook is saved as Strict Open XML, which cannot be edited here yet; it can "
+        "still be read and downloaded."
+    ),
     "encrypted": "This PDF is encrypted, so it cannot be edited; it can still be downloaded.",
     "signed": (
         "This PDF is signed, and an edit would break the signature; it can still be read "
@@ -96,4 +106,23 @@ REFUSAL_SENTENCES: dict[str, str] = {
     "no_such_field": "There is no form field with that name.",
     "not_editable_kind": "Files of this type can be downloaded but not edited.",
     "unknown_operation": "That operation does not exist for this kind of file.",
+    "in_array_formula": (
+        "That cell is part of an array formula, which changes only as a whole in a spreadsheet "
+        "application, so it is not written."
+    ),
+    "shared_formula_master": (
+        "Other cells copy that cell's formula, so writing it would change them too; it is "
+        "not written."
+    ),
+    "table_header": (
+        "That cell is a table's header and names the table's column, so it is not written."
+    ),
+    "in_pivot_table": (
+        "That cell is inside a pivot table, which the spreadsheet rebuilds from its source, "
+        "so it is not written."
+    ),
+    "unsupported_layout": (
+        "This sheet is written in a way the editor does not change safely, so it is not "
+        "changed; it can still be read and downloaded."
+    ),
 }

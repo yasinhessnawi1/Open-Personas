@@ -233,6 +233,8 @@ class CellRead(_Part):
 
     A formula cell has ``formula`` (``=SUM(A1:A9)``) and ``value`` None; ``cached_value`` is
     what the file holds from its last calculation, absent after an FV0 edit (D-FV0-12).
+    A date or time is shown as ISO 8601 text (``2026-10-10``, ``2026-10-10T09:30:00``,
+    ``09:30:00``), counted from the workbook's own epoch (1900, or 1904 with ``date1904``).
     """
 
     ref: str = Field(pattern=r"^[A-Z]{1,3}[1-9][0-9]{0,6}$")

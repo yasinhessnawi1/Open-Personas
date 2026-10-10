@@ -338,12 +338,26 @@ def test_a_cell_gets_a_value_or_a_formula() -> None:
         operations.CellWrite(ref="A0", value=1)
 
 
-@pytest.mark.parametrize("name", ["", "a" * 32, "Q3/Q4", "x[1]", "a:b", "what?", "*"])
+@pytest.mark.parametrize(
+    "name",
+    ["", "a" * 32, "Q3/Q4", "x[1]", "a:b", "what?", "*", "   ", "'Q3", "Q3'", "Q3\n", "a\tb"],
+)
 def test_a_sheet_name_is_excels(name: str) -> None:
     with pytest.raises(ValidationError, match="sheet name"):
         operations.AddSheet(name=name)
     with pytest.raises(ValidationError, match="sheet name"):
         operations.RenameSheet(sheet="Q3", new_name=name)
+
+
+@pytest.mark.parametrize("name", ["a" * 31, "it's", "Q3 2026", "\u00e9t\u00e9"])
+def test_a_sheet_name_excel_takes_is_taken(name: str) -> None:
+    assert operations.AddSheet(name=name).name == name
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_a_cell_value_is_a_finite_number(value: float) -> None:
+    with pytest.raises(ValidationError):
+        operations.CellWrite(ref="A1", value=value)
 
 
 def test_a_field_is_filled_once_per_operation() -> None:
