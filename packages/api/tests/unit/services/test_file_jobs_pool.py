@@ -2,8 +2,9 @@
 
 Three levels:
 
-- the real worker, through the real pool: a kind with no engine yet is refused as
-  unsupported, over the pipe; a file past its kind's edit size never reaches a worker;
+- the real worker, through the real pool: a kind with no engine yet (pdf) is refused as
+  unsupported, over the pipe; a file past its kind's edit size never reaches a worker
+  (the text engines through the real pool: ``test_text_engines_in_pool``);
 - the misbehaving stand-in worker (``_fake_document_worker``), through the real pool:
   well-formed replies come back as the contract's models, and every reply that is not the
   one its job asked for (another type, another kind, an output outside its directory, a
@@ -24,7 +25,7 @@ import pytest
 from persona.documents.errors import CorruptDocumentError, UnsupportedFormatError
 from persona.files.errors import FileTooLargeError, UnsupportedFileOperationError
 from persona.files.limits import MAX_EDIT_BYTES_TEXT
-from persona.files.operations import AppendText, TextEdit
+from persona.files.operations import AppendText, FieldFill, FillFields, PdfEdit, TextEdit
 from persona.files.reads import TextRead
 from persona.files.windows import LineWindow
 from persona_api.document_worker import pool as pool_module
@@ -62,16 +63,24 @@ async def _with(pool: ProcessDocumentParser, coro: Any) -> Any:  # noqa: ANN401
 
 
 class TestTheRealWorker:
+    # pdf has no engine yet (and, unlike the Office kinds, no archive check before it).
+
     def test_a_kind_with_no_engine_yet_is_refused_over_the_pipe(self) -> None:
         pool = _pool()
         with pytest.raises(UnsupportedFormatError) as caught:
-            _run(_with(pool, pool.inspect_file(b"hello", kind="txt", window=None, owner_id="u1")))
+            _run(
+                _with(pool, pool.inspect_file(b"%PDF-1.7", kind="pdf", window=None, owner_id="u1"))
+            )
         assert caught.value.context["reason"] == "no_engine"
 
     def test_an_edit_of_a_kind_with_no_engine_is_refused_too(self) -> None:
         pool = _pool()
+        fill = PdfEdit(
+            base_version=1,
+            operations=(FillFields(fields=(FieldFill(name="name", value="Ada"),)),),
+        )
         with pytest.raises(UnsupportedFormatError):
-            _run(_with(pool, pool.edit_file(b"hello", edit=_EDIT, owner_id="u1")))
+            _run(_with(pool, pool.edit_file(b"%PDF-1.7", edit=fill, owner_id="u1")))
 
     def test_a_file_past_its_edit_size_never_reaches_a_worker(self) -> None:
         pool = _pool()

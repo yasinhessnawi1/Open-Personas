@@ -219,9 +219,9 @@ def test_a_read_past_the_contracts_bounds_is_never_sent(tmp_path: Path, engine: 
 
 
 def test_a_kind_with_no_engine_is_unsupported(tmp_path: Path) -> None:
-    path, _ = _scratch(tmp_path, b"x")
-    assert engines.ENGINE_MODULES == {}
-    reply, leave = file_jobs.run_file_job(_job("txt", path, "inspect"))
+    path, _ = _scratch(tmp_path, b"%PDF-1.7")
+    assert "pdf" not in engines.ENGINE_MODULES
+    reply, leave = file_jobs.run_file_job(_job("pdf", path, "inspect"))
     assert (reply["error"], reply["context"]["reason"], leave) == (
         "unsupported",
         "no_engine",

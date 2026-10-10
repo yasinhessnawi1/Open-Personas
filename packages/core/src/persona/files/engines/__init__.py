@@ -22,7 +22,10 @@ if TYPE_CHECKING:
 __all__ = ["ENGINE_MODULES", "engine_for"]
 
 #: The module holding each kind's engine. Filled as each engine lands (T3 to T7).
-ENGINE_MODULES: dict[str, str] = {}
+ENGINE_MODULES: dict[str, str] = {
+    "txt": "persona.files.engines.text",
+    "md": "persona.files.engines.markdown",
+}
 
 
 def engine_for(kind: str) -> FileEngine:
