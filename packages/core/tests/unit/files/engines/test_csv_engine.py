@@ -129,10 +129,12 @@ def test_a_delete_never_lets_two_terminators_read_back_as_one() -> None:
 
 
 def test_an_inserted_row_never_swallows_an_empty_row_after_it() -> None:
-    out = CSV.apply(
-        b"a\r\n\nb\r", edit("csv", {"op": "insert_row", "before_row": 2, "cells": ["n"]})
-    ).data
-    assert _rows(out, ",") == [["a"], ["n"], [], ["b"]]
+    """CR is this file's most common terminator, so a new row takes it; before an empty
+    row ending in LF, it would read back as one CRLF and the empty row would be lost."""
+    data = b"a\rx\n\nb\rc\r"
+    out = CSV.apply(data, edit("csv", {"op": "insert_row", "before_row": 3, "cells": ["n"]})).data
+    assert out == b"a\rx\nn\r\n\nb\rc\r"
+    assert _rows(out, ",") == [["a"], ["x"], ["n"], [], ["b"], ["c"]]
 
 
 def test_no_operations_and_a_no_op_leave_the_bytes_identical() -> None:

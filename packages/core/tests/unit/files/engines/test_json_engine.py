@@ -104,6 +104,32 @@ def test_insert_counts_array_indexes_from_0(pointer: str, expected: bytes) -> No
     assert _apply(b'{"a": [1, 2, 3]}', _insert(pointer, "0")) == expected
 
 
+@pytest.mark.parametrize("unit", ["\t", "    "])
+def test_a_new_container_takes_the_files_own_indent_unit(unit: str) -> None:
+    data = ("{\n" + unit + '"a": []\n}').encode()
+    out = _apply(data, _insert("/a/0", "1"), _set("/b", '{"k": [2]}'))
+    u = unit.encode()
+    assert out == (
+        b"{\n"
+        + u
+        + b'"a": [\n'
+        + u * 2
+        + b"1\n"
+        + u
+        + b"],\n"
+        + u
+        + b'"b": {\n'
+        + u * 2
+        + b'"k": [\n'
+        + u * 3
+        + b"2\n"
+        + u * 2
+        + b"]\n"
+        + u
+        + b"}\n}"
+    )
+
+
 def test_insert_into_an_empty_array_in_a_pretty_file() -> None:
     out = _apply(b'{\n  "a": [],\n  "b": {}\n}', _insert("/a/0", "1"), _set("/b/k", '"v"'))
     assert out == b'{\n  "a": [\n    1\n  ],\n  "b": {\n    "k": "v"\n  }\n}'

@@ -205,6 +205,13 @@ def test_a_long_line_is_cut_and_marked() -> None:
     assert read.truncated
 
 
+def test_a_line_exactly_at_the_bound_is_not_cut_and_one_more_is() -> None:
+    read = TXT.inspect(b"x" * MAX_VALUE_CHARS + b"\n" + b"y" * (MAX_VALUE_CHARS + 1) + b"\n", None)
+    assert isinstance(read, TextRead)
+    assert (len(read.lines[0].text), read.lines[0].truncated) == (MAX_VALUE_CHARS, False)
+    assert (len(read.lines[1].text), read.lines[1].truncated) == (MAX_VALUE_CHARS, True)
+
+
 def test_a_window_of_long_lines_stays_within_the_read_bound() -> None:
     data = ("\x01" * MAX_VALUE_CHARS + "\n").encode() * 2_000
     read = TXT.inspect(data, LineWindow(line_count=2_000))
@@ -240,6 +247,11 @@ def test_markdown_outlines_headings_outside_code() -> None:
         (2, "Part two", 7),
     ]
     assert outline(["~~~", "# no", "~~~", "#yes"])[0] == ()  # "#yes" lacks the space
+
+
+def test_a_fence_closes_only_on_its_own_kind_and_at_least_its_length() -> None:
+    lines = ["````", "```", "~~~~", "# inside", "````", "# outside"]
+    assert [h.text for h in outline(lines)[0]] == ["outside"]
 
 
 def test_markdown_edits_like_txt() -> None:
