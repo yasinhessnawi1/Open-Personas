@@ -578,3 +578,20 @@ def test_random_run_edits_match_a_model_of_paragraphs_and_runs() -> None:
         assert _texts(out) == [[t for t, _ in p] for p in model], ops
         old, new = _parts(data), _parts(out)
         assert {n for n in new if old[n] != new[n]} <= {DOCUMENT}
+
+
+def test_a_nested_tables_rows_belong_to_its_cell_not_to_the_outer_table() -> None:
+    inner = "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>inner</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+    outer = (
+        "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>outer</w:t></w:r></w:p></w:tc>"
+        f"<w:tc>{inner}<w:p/></w:tc></w:tr></w:tbl>"
+    )
+    read = _read(Docx(paragraph("x") + outer).build())
+    assert [(t.number, t.rows) for t in read.tables] == [(1, (("outer", ""),))]
+
+
+def test_a_malformed_main_part_is_refused_never_written(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The last check before bytes leave the engine: the changed part is parsed again."""
+    monkeypatch.setattr(docxfile, "serialize", lambda *_: b"<w:document><broken>")
+    with pytest.raises(CorruptDocumentError):
+        DOCX.apply(Docx(paragraph("x")).build(), edit("docx", _run_op(1, 1, "y")))
