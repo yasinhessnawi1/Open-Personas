@@ -215,7 +215,7 @@ class _Deck:
     def write_back(self, part: str) -> None:
         root, original = self._parsed[part]
         self.guard.check_untouched(part, self.runs, self.run_text)
-        written = serialize_tree(root, original)
+        written = serialize_tree(root, original, kind="pptx")
         self.guard.check_written(part, root, written, parse)
         self.package.write(part, written)
 

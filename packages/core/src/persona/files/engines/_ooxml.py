@@ -403,28 +403,41 @@ _DECLARED_ENCODING = re.compile(r"""encoding\s*=\s*(["'])([^"']*)\1""")
 _UTF16_STARTS = (b"\xff\xfe", b"\xfe\xff", b"<\x00?\x00", b"\x00<\x00?")
 
 
-def _head(original: bytes) -> tuple[str, str, str] | None:
+def _head(original: bytes, *, kind: str = "docx") -> tuple[str, str, str] | None:
     """``original``'s declaration, the whitespace after it, and the encoding it was read in,
     decoded; None when the part has no declaration. A UTF-16 part is recognised by its byte
-    order mark or by the shape of its first characters."""
+    order mark or by the shape of its first characters.
+
+    XML allows any amount of whitespace inside a declaration, so when its end is not in the
+    first 4,096 characters the whole part is read for it (Review A, B-2); a declaration
+    that never ends is ``corrupt`` (``malformed_xml``), never a raw error.
+    """
     if original.startswith(_UTF16_STARTS):
         codec = (
             "utf-16"
             if original.startswith((b"\xff\xfe", b"\xfe\xff"))
             else ("utf-16-le" if original.startswith(b"<\x00") else "utf-16-be")
         )
-        text = original[:4096].decode(codec, errors="ignore")
+        unmarked = original
     else:
         codec = "latin-1"  # the declaration itself is ASCII in every single-byte encoding
-        text = original.removeprefix(b"\xef\xbb\xbf")[:4096].decode("latin-1")
+        unmarked = original.removeprefix(b"\xef\xbb\xbf")
+    text = unmarked[:4096].decode(codec, errors="ignore")
     if not text.startswith("<?xml"):
         return ("", "", codec) if codec.startswith("utf-16") else None
-    end = text.index("?>") + 2
-    rest = text[end:]
-    return text[:end], rest[: len(rest) - len(rest.lstrip())], codec
+    if "?>" not in text:
+        text = unmarked.decode(codec, errors="ignore")
+    end = text.find("?>")
+    if end < 0:
+        raise CorruptDocumentError(
+            f"this {kind} file has an XML declaration that never ends",
+            context={"format": kind, "reason": "malformed_xml"},
+        )
+    rest = text[end + 2 : end + 2 + 4096]
+    return text[: end + 2], rest[: len(rest) - len(rest.lstrip())], codec
 
 
-def serialize_tree(root: Any, original: bytes) -> bytes:  # noqa: ANN401 - an lxml element
+def serialize_tree(root: Any, original: bytes, *, kind: str = "docx") -> bytes:  # noqa: ANN401
     """An lxml tree written out again as UTF-8 (Review A, A-1).
 
     A UTF-8 part keeps its XML declaration, any byte order mark and the whitespace after
@@ -437,7 +450,7 @@ def serialize_tree(root: Any, original: bytes) -> bytes:  # noqa: ANN401 - an lx
     from lxml import etree  # noqa: PLC0415 - the worker only
 
     body = bytes(etree.tostring(root.getroottree(), encoding="UTF-8", xml_declaration=False))
-    head = _head(original)
+    head = _head(original, kind=kind)
     if head is None:  # no declaration: UTF-8 by default, an optional UTF-8 BOM kept
         start = 3 if original.startswith(b"\xef\xbb\xbf") else 0
         return bytes(original[:start]) + body
