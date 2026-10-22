@@ -906,7 +906,7 @@ class SandboxFileRenderer:
                 document_ref=doc.doc_ref,
             )
         self._storage.put(key + SPEC_14_SIDECAR_SUFFIX, doc.model_dump_json().encode("utf-8"))
-        # The F5 `.f5.json` sidecar — UNCHANGED contract; this is what
+        # The F5 `.f5.json` sidecar, its contract unchanged; this is what
         # GET /v1/personas/{id}/artifacts (the chat Files viewer's actual data source,
         # useConversationArtifacts) reads. original_name carries the human-readable title
         # (with extension) rather than the on-disk slug.

@@ -718,7 +718,7 @@ class TestPersisterPolicyBareRefResolution:
       * ``intermediate/<name>.parquet`` (Spec 17 cross-turn cache) — stays
         at workspace root (consumed by ``_augmented_input_files_provider``
         on the next-turn dispatch).
-      * everything else — since Spec FV0 T9a a registered file at
+      * everything else: since Spec FV0 T9a, a registered file at
         ``files/<hash>/<filename>.<ext>`` (closing R9-258); the ref has a slash,
         which the resolver passes through.
 
