@@ -182,6 +182,9 @@ _SHAPES: dict[str, bytes] = {
     + b'{"op":"set_cells","sheet":"S","cells":[{"ref":"A1",'
     + _keys(_N // 2)
     + b"}]}]}",
+    "40,000 valid operations": _TXT
+    + b",".join([b'{"op":"append_text","text":"a"}'] * 40_000)
+    + b"]}",
     "lines near the byte cap, the last one bad": _TXT
     + b'{"op":"insert_lines","before_line":1,"lines":['
     + b",".join([b'"' + b"x" * 62 + b'"'] * 120_000)
@@ -206,3 +209,19 @@ def test_a_body_under_both_caps_is_refused_with_few_errors_and_little_memory(
     assert all("input" not in e for e in errors)
     assert len(r.content) < 8192
     assert peak < 40
+
+
+def test_more_errors_than_listed_are_counted_never_echoed(world: _World) -> None:
+    """Fourteen unknown keys in one operation (sixteen keys in all) are within the shape
+    check and are fourteen validation errors: ten are listed, without their input, then
+    the count."""
+    secret = b"the body's own words"
+    unknown = b",".join(b'"k%d":"' % i + secret + b'"' for i in range(14))
+    body = _TXT + b'{"op":"append_text","text":"a",' + unknown + b"}]}"
+    r, _ = _send(world, "edits", body, _auth(_A))
+    assert r.status_code == 422, r.text
+    errors = r.json()["detail"]
+    assert len(errors) == MAX_LISTED_ERRORS + 1
+    assert errors[-1]["type"] == "more_errors"
+    assert errors[-1]["ctx"]["errors"] >= 14  # noqa: PLR2004
+    assert secret not in r.content
