@@ -1,0 +1,355 @@
+"""A persona's files and their versions, recorded (Spec FV0 T8, D-FV0-19 and D-FV0-20).
+
+:class:`PostgresFileVersionStore` is the api's ``persona.files.ports.FileVersionStore``,
+on the owner-scoped engine (the ``PostgresSkillConsentStore`` precedent). It runs on
+Postgres in the hosted product, under RLS (migration 061), and on the community SQLite
+engine (ruling A, 2026-10-22), where every query's own ``owner_id`` predicate does the
+scoping. Every query carries that predicate on Postgres too, beside RLS.
+
+- **Compare-and-set.** An edit is one transaction: the single
+  ``UPDATE files SET head_version = head_version + 1 ... WHERE id = :id AND
+  head_version = :base RETURNING head_version`` and the new version's insert. Zero rows is
+  stale: :class:`~persona.files.errors.StaleFileVersionError` with the current head, and
+  nothing is recorded. Under Postgres's read committed, a second writer on the same base
+  waits for the first's row lock and then finds the head moved; the primary key
+  ``(file_id, version)`` makes a double head impossible whatever the interleaving.
+- **Rollback to K** is the same compare-and-set, recording K's bytes (path, hash, size)
+  with ``restored_from = K`` and no operations.
+- **Provenance** (D-FV0-20): ``source`` and ``actor`` on every version; ``operations``
+  holds the edit's operations as JSON, empty for version 1 and for a rollback.
+- **Ownership** (ruling on T8 finding 3): ``files.conversation_id`` is a plain foreign
+  key, so the database alone would let a file name another owner's conversation.
+  :meth:`create_file` first selects the persona and the conversation in the owner's
+  session (RLS on Postgres, the owner predicate everywhere) and refuses either one it
+  cannot see, or a conversation of another persona, as ``PersonaNotFoundError``.
+
+Anything the owner cannot see is ``PersonaNotFoundError``, which discloses nothing.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any
+
+from persona.errors import PersonaNotFoundError
+from persona.files.errors import StaleFileVersionError
+from persona.files.model import EditResult, FileRef, FileVersion
+from sqlalchemy import insert, select, update
+
+from persona_api.db.engine import aware_utc, rls_connection
+from persona_api.db.models import conversations as conversations_t
+from persona_api.db.models import file_versions as versions_t
+from persona_api.db.models import files as files_t
+from persona_api.db.models import personas as personas_t
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from persona.files.kinds import FileKind
+    from persona.files.model import FileOrigin, VersionContent, VersionSource
+    from sqlalchemy import Connection, Engine, Row
+
+__all__ = ["PostgresFileVersionStore"]
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+class PostgresFileVersionStore:
+    """The ``FileVersionStore`` for one owner, on the owner-scoped engine."""
+
+    def __init__(
+        self, rls_engine: Engine, owner_id: str, *, clock: Callable[[], datetime] = _utc_now
+    ) -> None:
+        self._engine = rls_engine
+        self._owner = owner_id
+        self._clock = clock
+
+    # ----- reads ------------------------------------------------------------------------
+
+    def get_file(self, file_id: str) -> FileRef:
+        with rls_connection(self._engine, self._owner) as conn:
+            return self._file(conn, file_id)
+
+    def head(self, file_id: str) -> int:
+        return self.get_file(file_id).head_version
+
+    def versions(self, file_id: str) -> tuple[FileVersion, ...]:
+        with rls_connection(self._engine, self._owner) as conn:
+            self._file(conn, file_id)
+            rows = conn.execute(
+                select(versions_t)
+                .where(versions_t.c.file_id == file_id, versions_t.c.owner_id == self._owner)
+                .order_by(versions_t.c.version)
+            ).all()
+        return tuple(_version(row) for row in rows)
+
+    def version(self, file_id: str, version: int) -> FileVersion:
+        with rls_connection(self._engine, self._owner) as conn:
+            return self._version(conn, file_id, version)
+
+    # ----- writes -----------------------------------------------------------------------
+
+    def create_file(  # noqa: PLR0913 - a file's identity, and its first version's provenance
+        self,
+        *,
+        persona_id: str,
+        origin: FileOrigin,
+        kind: FileKind,
+        display_name: str,
+        media_type: str,
+        content: VersionContent,
+        source: VersionSource,
+        actor: str,
+        conversation_id: str | None = None,
+        document_ref: str | None = None,
+        legacy_ref: str | None = None,
+    ) -> EditResult:
+        file_id = str(uuid.uuid4())
+        now = self._clock()
+        with rls_connection(self._engine, self._owner) as conn:
+            self._check_home(conn, persona_id, conversation_id)
+            conn.execute(
+                insert(files_t).values(
+                    id=file_id,
+                    owner_id=self._owner,
+                    persona_id=persona_id,
+                    conversation_id=conversation_id,
+                    origin=origin,
+                    kind=kind,
+                    display_name=display_name,
+                    media_type=media_type,
+                    head_version=1,
+                    legacy_ref=legacy_ref,
+                    document_ref=document_ref,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            self._insert_version(
+                conn,
+                file_id,
+                1,
+                content=(content.workspace_path, content.content_hash, content.size_bytes),
+                source=source,
+                actor=actor,
+                conversation_id=conversation_id,
+                operations=(),
+                restored_from=None,
+                now=now,
+            )
+            return EditResult(
+                file=self._file(conn, file_id),
+                version=self._version(conn, file_id, 1),
+                changed=True,
+            )
+
+    def append_version(  # noqa: PLR0913 - the compare-and-set, and the version's provenance
+        self,
+        file_id: str,
+        *,
+        base_version: int,
+        content: VersionContent,
+        source: VersionSource,
+        actor: str,
+        conversation_id: str | None = None,
+        operations: tuple[dict[str, Any], ...] = (),
+    ) -> EditResult:
+        now = self._clock()
+        with rls_connection(self._engine, self._owner) as conn:
+            version = self._advance(conn, file_id, base_version, now)
+            self._insert_version(
+                conn,
+                file_id,
+                version,
+                content=(content.workspace_path, content.content_hash, content.size_bytes),
+                source=source,
+                actor=actor,
+                conversation_id=conversation_id,
+                operations=operations,
+                restored_from=None,
+                now=now,
+            )
+            return EditResult(
+                file=self._file(conn, file_id),
+                version=self._version(conn, file_id, version),
+                changed=True,
+            )
+
+    def rollback(  # noqa: PLR0913 - the compare-and-set, and the version's provenance
+        self,
+        file_id: str,
+        *,
+        base_version: int,
+        to_version: int,
+        source: VersionSource,
+        actor: str,
+        conversation_id: str | None = None,
+    ) -> EditResult:
+        now = self._clock()
+        with rls_connection(self._engine, self._owner) as conn:
+            version = self._advance(conn, file_id, base_version, now)
+            if not 1 <= to_version < version:
+                raise PersonaNotFoundError(
+                    "There is no such version of that file to restore.",
+                    context={"file_id": file_id, "version": str(to_version)},
+                )
+            earlier = self._version(conn, file_id, to_version)
+            self._insert_version(
+                conn,
+                file_id,
+                version,
+                content=(earlier.workspace_path, earlier.content_hash, earlier.size_bytes),
+                source=source,
+                actor=actor,
+                conversation_id=conversation_id,
+                operations=(),
+                restored_from=to_version,
+                now=now,
+            )
+            return EditResult(
+                file=self._file(conn, file_id),
+                version=self._version(conn, file_id, version),
+                changed=True,
+            )
+
+    # ----- the parts --------------------------------------------------------------------
+
+    def _advance(self, conn: Connection, file_id: str, base_version: int, now: datetime) -> int:
+        """The compare-and-set: the new head, or stale with the current one."""
+        moved = conn.execute(
+            update(files_t)
+            .where(
+                files_t.c.id == file_id,
+                files_t.c.owner_id == self._owner,
+                files_t.c.head_version == base_version,
+            )
+            .values(head_version=files_t.c.head_version + 1, updated_at=now)
+            .returning(files_t.c.head_version)
+        ).scalar_one_or_none()
+        if moved is None:
+            head = self._file(conn, file_id).head_version  # not visible: not found
+            raise StaleFileVersionError(
+                file_id=file_id, base_version=base_version, head_version=head
+            )
+        return int(moved)
+
+    def _check_home(self, conn: Connection, persona_id: str, conversation_id: str | None) -> None:
+        """The persona, and the conversation if any, must be this owner's (and the
+        conversation that persona's): a plain foreign key would not stop either."""
+        persona = conn.execute(
+            select(personas_t.c.id).where(
+                personas_t.c.id == persona_id, personas_t.c.owner_id == self._owner
+            )
+        ).first()
+        if persona is None:
+            raise PersonaNotFoundError(
+                "That persona was not found.", context={"persona_id": persona_id}
+            )
+        if conversation_id is None:
+            return
+        conversation = conn.execute(
+            select(conversations_t.c.id).where(
+                conversations_t.c.id == conversation_id,
+                conversations_t.c.owner_id == self._owner,
+                conversations_t.c.persona_id == persona_id,
+            )
+        ).first()
+        if conversation is None:
+            raise PersonaNotFoundError(
+                "That conversation was not found.", context={"conversation_id": conversation_id}
+            )
+
+    def _insert_version(  # noqa: PLR0913 - one row's columns
+        self,
+        conn: Connection,
+        file_id: str,
+        version: int,
+        *,
+        content: tuple[str, str, int],
+        source: VersionSource,
+        actor: str,
+        conversation_id: str | None,
+        operations: tuple[dict[str, Any], ...],
+        restored_from: int | None,
+        now: datetime,
+    ) -> None:
+        path, content_hash, size = content
+        conn.execute(
+            insert(versions_t).values(
+                file_id=file_id,
+                version=version,
+                owner_id=self._owner,
+                workspace_path=path,
+                content_hash=content_hash,
+                size_bytes=size,
+                source=source,
+                actor=actor,
+                conversation_id=conversation_id,
+                operations=list(operations),
+                restored_from=restored_from,
+                created_at=now,
+            )
+        )
+
+    def _file(self, conn: Connection, file_id: str) -> FileRef:
+        row = conn.execute(
+            select(files_t).where(files_t.c.id == file_id, files_t.c.owner_id == self._owner)
+        ).first()
+        if row is None:
+            raise PersonaNotFoundError("That file was not found.", context={"file_id": file_id})
+        return FileRef(
+            file_id=row.id,
+            persona_id=row.persona_id,
+            conversation_id=row.conversation_id,
+            origin=row.origin,
+            kind=row.kind,
+            display_name=row.display_name,
+            media_type=row.media_type,
+            head_version=row.head_version,
+            document_ref=row.document_ref,
+            created_at=_instant(row.created_at),
+            updated_at=_instant(row.updated_at),
+        )
+
+    def _version(self, conn: Connection, file_id: str, version: int) -> FileVersion:
+        row = conn.execute(
+            select(versions_t).where(
+                versions_t.c.file_id == file_id,
+                versions_t.c.version == version,
+                versions_t.c.owner_id == self._owner,
+            )
+        ).first()
+        if row is None:
+            raise PersonaNotFoundError(
+                "That version of the file was not found.",
+                context={"file_id": file_id, "version": str(version)},
+            )
+        return _version(row)
+
+
+def _instant(value: datetime | str) -> datetime:
+    """A stored instant, tz-aware UTC (community SQLite hands it back naive)."""
+    instant = aware_utc(value)
+    if instant is None:  # pragma: no cover - the columns are NOT NULL
+        msg = "a stored instant is missing"
+        raise ValueError(msg)
+    return instant
+
+
+def _version(row: Row[Any]) -> FileVersion:
+    return FileVersion(
+        file_id=row.file_id,
+        version=row.version,
+        workspace_path=row.workspace_path,
+        content_hash=row.content_hash,
+        size_bytes=row.size_bytes,
+        source=row.source,
+        actor=row.actor,
+        conversation_id=row.conversation_id,
+        operations=tuple(row.operations or ()),
+        restored_from=row.restored_from,
+        created_at=_instant(row.created_at),
+    )
