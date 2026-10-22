@@ -237,6 +237,19 @@ def test_a_render_is_at_most_64_kib() -> None:
         ("-1\n", True),  # a number is the whole value, with no line break after it
         ("-\u0661", True),  # ASCII digits only: an Arabic-Indic one is not a plain number
         ("-1 ", True),
+        # Review A, A-2: every segment a reader might cut the value into is held to the rule
+        ("10,=1+1", True),
+        ("10;=1+1", True),
+        ("10\t=1+1", True),
+        ("10|=1+1", True),
+        ("a\n=1", True),
+        ("a\r\n@x", True),
+        ("x, =1", True),  # leading spaces dropped from a segment
+        ("1;+A3|ok", True),
+        ("1,-2", False),  # the plain-number exception holds per segment
+        ("a; -12.5", False),
+        ("a,b;c|d\te", False),
+        ("x=1, y-2", False),
     ],
 )
 def test_the_csv_formula_injection_rule(value: str, injection: bool) -> None:

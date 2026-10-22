@@ -339,3 +339,68 @@ def test_random_edits_leave_a_csv_that_parses_to_the_model() -> None:
         assert _rows(out, delimiter, strict=strict) == model, (data, ops, out)
         strict_files += strict
     assert strict_files > 1_000
+
+
+# ----- Review A, A-2: a reader that splits on another delimiter -----------------------------
+
+CANDIDATES = (",", ";", "\t", "|")
+#: Review A's three cases (a file, and the delimiter its reader splits on), and a pipe one.
+CROSSING = [
+    (b"name;amount\r\nAda;10\r\n", ","),
+    (b"name,amount\r\nAda,10\r\n", ";"),
+    (b"name\tamount\r\nAda\t10\r\n", ","),
+    (b"name,amount\r\nAda,10\r\n", "|"),
+]
+WRITES = [
+    lambda v: _set(2, 2, v),
+    lambda v: _set(1, 2, v),  # the header row
+    lambda v: {"op": "insert_row", "before_row": 2, "cells": ["Bo", v]},
+    lambda v: {"op": "append_row", "cells": ["Bo", v]},
+]
+
+
+@pytest.mark.parametrize(("data", "reader"), CROSSING)
+@pytest.mark.parametrize("write", WRITES)
+def test_a_formula_behind_another_delimiter_is_refused(
+    data: bytes, reader: str, write: object
+) -> None:
+    value = "10" + reader + "=1+1"
+    with pytest.raises(UnsupportedFileOperationError) as caught:
+        CSV.apply(data, edit("csv", {"op": "append_row", "cells": ["x"]}, write(value)))  # type: ignore[operator]
+    assert (caught.value.reason, caught.value.operation_number) == ("formula_injection", 2)
+
+
+@pytest.mark.parametrize("value", ["a\n=1", "x, =1", "1;+A3|ok", "ok|@cmd", "a\t-b", "a,b;-c+d"])
+@pytest.mark.parametrize("write", WRITES)
+def test_every_segment_is_held_to_the_rule(value: str, write: object) -> None:
+    with pytest.raises(UnsupportedFileOperationError) as caught:
+        CSV.apply(b"name,amount\r\nAda,10\r\n", edit("csv", write(value)))  # type: ignore[operator]
+    assert caught.value.reason == "formula_injection"
+
+
+@pytest.mark.parametrize("data", [data for data, _ in CROSSING])
+@pytest.mark.parametrize("value", ["1,-2", "a; -12.5", "x=1, y-2", "1|2\t3"])
+def test_a_value_with_other_delimiters_is_quoted_and_reads_back_whole(
+    data: bytes, value: str
+) -> None:
+    """Quoted, the value is one cell to a reader on any delimiter that honours quotes."""
+    out = CSV.apply(data, edit("csv", _set(2, 2, value))).data
+    own = CsvFile.parse(data).delimiter
+    assert out.endswith(own.encode() + b'"' + value.encode() + b'"\r\n')
+    assert _rows(out, own)[1] == ["Ada", value]
+    for delimiter in CANDIDATES:
+        cells = [c for row in _rows(out, delimiter, strict=False) for c in row]
+        assert not any(c[:1] in ("=", "@") for c in cells)
+
+
+@pytest.mark.parametrize("value", ["10;20", "1,5", "a|b", "a\tb"])
+@pytest.mark.parametrize("write", WRITES)
+def test_any_candidate_delimiter_in_a_value_quotes_it(value: str, write: object) -> None:
+    out = CSV.apply(b"name,amount\r\nAda,10\r\n", edit("csv", write(value))).data  # type: ignore[operator]
+    assert b'"' + value.encode() + b'"' in out
+    assert value in [c for row in _rows(out, ",") for c in row]
+
+
+def test_a_value_with_no_delimiter_is_still_written_bare() -> None:
+    out = CSV.apply(b"name;amount\r\nAda;10\r\n", edit("csv", _set(2, 2, "-12.5"))).data
+    assert out == b"name;amount\r\nAda;-12.5\r\n"

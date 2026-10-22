@@ -260,3 +260,39 @@ def _common_prefix(a: bytes, b: bytes) -> int:
         else:
             high = middle - 1
     return low
+
+
+# ----- Review A, A-2: a reader that splits on another delimiter -----------------------------
+
+
+@pytest.mark.parametrize(
+    ("data", "value"),
+    [
+        (b"name;amount\r\nAda;10\r\n", "10,=1+1"),
+        (b"name,amount\r\nAda,10\r\n", "10;=1+1"),
+        (b"name\tamount\r\nAda\t10\r\n", "10,=1+1"),
+    ],
+)
+@pytest.mark.parametrize(
+    "write",
+    [
+        lambda v: {"op": "set_cell", "row": 2, "column": 2, "value": v},
+        lambda v: {"op": "set_cell", "row": 1, "column": 2, "value": v},
+        lambda v: {"op": "insert_row", "before_row": 2, "cells": ["Bo", v]},
+        lambda v: {"op": "append_row", "cells": ["Bo", v]},
+    ],
+)
+def test_a_formula_behind_another_delimiter_is_refused_through_the_real_pool(
+    data: bytes, value: str, write: Callable[[str], dict[str, Any]]
+) -> None:
+    with pytest.raises(UnsupportedFileOperationError) as caught:
+        _run(lambda pool: pool.edit_file(data, edit=_edit("csv", write(value)), owner_id="u1"))
+    assert caught.value.reason == "formula_injection"
+
+
+def test_a_value_with_another_delimiter_is_quoted_through_the_real_pool() -> None:
+    data = b"name;amount\r\nAda;10\r\n"
+    edit = _edit("csv", {"op": "set_cell", "row": 2, "column": 2, "value": "1,-2"})
+    outcome = _run(lambda pool: pool.edit_file(data, edit=edit, owner_id="u1"))
+    assert outcome.data == b'name;amount\r\nAda;"1,-2"\r\n'
+    assert outcome.data == engine_for("csv").apply(data, edit).data
