@@ -18,9 +18,14 @@ also ignores. Its original XML declaration (and any byte order mark) is kept.
   in reading order, counting from 1, including the runs inside hyperlinks, inline content
   controls, smart tags and simple fields (never those inside a deletion, a drawing or a
   text box). The read and the edits use the same enumeration.
-- **Edits.** ``replace_run_text`` and ``replace_text`` set a run's text with python-docx's
-  setter: a tab becomes ``w:tab``, surrounding spaces get ``xml:space="preserve"``; a line
-  break never arrives (the contract refuses one in a paragraph's text). The run keeps its
+- **Edits.** ``replace_run_text`` sets a run's whole text with python-docx's setter: a tab
+  becomes ``w:tab``, surrounding spaces get ``xml:space="preserve"``; a line break never
+  arrives (the contract refuses one in a paragraph's text). Being the whole run, a
+  non-breaking hyphen in it becomes a plain ``-``, a positional tab a plain tab, and a soft
+  hyphen goes (``limits`` says so). ``replace_text`` changes only the ``w:t`` that holds
+  each match (Review A, B-1): the run's other children stay as they are, and a match that
+  takes in a tab, a positional tab, a break or a non-breaking hyphen, or crosses from one
+  ``w:t`` into the next, is refused as ``unsupported_layout``. The run keeps its
   formatting; comment ranges and bookmarks are siblings of runs and stay where they are.
   Operations apply in order, and each one's numbers see what the earlier ones did.
 - **New text in a new run** (``insert_paragraph_after``, an empty ``set_table_cell`` cell,
@@ -105,6 +110,11 @@ LIMITS: tuple[str, ...] = (
     "edited: the document fills it in itself.",
     "A tab in new text becomes a tab; a line break is not accepted in a paragraph's text "
     "(insert a paragraph instead).",
+    "replace_run_text replaces the run's whole text: a non-breaking hyphen in that run "
+    "becomes an ordinary hyphen, a right-aligned or leader tab an ordinary tab, and a soft "
+    "hyphen is dropped. replace_text changes only the matched text and keeps those; it "
+    "refuses a match that includes a tab, a break or a non-breaking hyphen, or that crosses "
+    "a soft hyphen.",
     "Paragraph styles are shown by their style id. Table cells are listed as written: a "
     "cell merged across columns counts once.",
     "A new paragraph takes the paragraph before it's style and list numbering (after a list "
@@ -639,16 +649,86 @@ def _replace_text(doc: _Doc, op: ReplaceText, fields: set[Any], operation: int) 
         by_run.setdefault(index, []).append(match - starts[index])
     for index in by_run:
         _editable(doc, runs[index], fields, op.op, operation)
-    for index, offsets in by_run.items():
-        text = texts[index]
-        rebuilt, last = [], 0
-        for offset in offsets:
-            rebuilt.append(text[last:offset])
-            rebuilt.append(op.replace)
-            last = offset + len(op.find)
-        rebuilt.append(text[last:])
-        runs[index].text = "".join(rebuilt)  # python-docx's run setter
-        doc.guard.touched.add(runs[index])
+    # Review A, B-1: only the w:t that holds a match changes; the run's other children (a
+    # non-breaking or soft hyphen, a positional tab, a break) stay as they are. Every
+    # match is placed before anything changes, so a refusal leaves nothing half done.
+    placed = [
+        (
+            runs[index],
+            [
+                _text_node(doc, runs[index], offset, len(op.find), op.op, operation)
+                for offset in offsets
+            ],
+        )
+        for index, offsets in by_run.items()
+    ]
+    for run, spots in placed:
+        for node, start in reversed(spots):  # right to left: earlier offsets stay true
+            _splice_text(doc, node, start, len(op.find), op.replace)
+        doc.guard.touched.add(run)
+
+
+def _text_node(
+    doc: _Doc,
+    run: Any,  # noqa: ANN401
+    offset: int,
+    length: int,
+    op: str,
+    operation: int,
+) -> tuple[Any, int]:
+    """The ``w:t`` holding ``[offset, offset + length)`` of ``run``'s text, and where the
+    match starts in it. A match that takes in a character no ``w:t`` holds (a tab, a
+    positional tab, a break, a non-breaking hyphen) or that crosses from one ``w:t`` into
+    the next (a soft hyphen may sit between them) is refused: changing it would rebuild
+    the run."""
+    position = 0
+    for child in run:
+        name = _local(child)
+        if name == "t":
+            size = len(child.text or "")
+        elif name in ("tab", "ptab", "noBreakHyphen", "cr") or (
+            name == "br" and child.get(doc.q("type"), "textWrapping") == "textWrapping"
+        ):
+            size = 1
+        else:
+            continue  # rPr, a soft hyphen, a rendered page break: no character
+        if position <= offset and offset + length <= position + size and name == "t":
+            return child, offset - position
+        if offset < position + size and position < offset + length:
+            break  # the match touches this child but does not lie inside one w:t
+        position += size
+    raise _refused(
+        "unsupported_layout",
+        op,
+        operation,
+        "the match crosses a tab, a break, a special hyphen or a text boundary in the run",
+    )
+
+
+def _splice_text(doc: _Doc, t_node: Any, start: int, length: int, replace: str) -> None:  # noqa: ANN401
+    """Replace ``length`` characters of ``t_node``'s text at ``start``; a tab in ``replace``
+    becomes a ``w:tab`` between two ``w:t``, as the run setter writes one."""
+    text = t_node.text or ""
+    before, after = text[:start], text[start + length :]
+    pieces = replace.split("\t")
+    _set_t(t_node, before + pieces[0] + (after if len(pieces) == 1 else ""))
+    anchor = t_node
+    for number, piece in enumerate(pieces[1:], start=2):
+        tab = t_node.makeelement(doc.q("tab"))
+        anchor.addnext(tab)
+        anchor = tab
+        rest = piece + (after if number == len(pieces) else "")
+        if rest:
+            following = t_node.makeelement(doc.q("t"))
+            _set_t(following, rest)
+            anchor.addnext(following)
+            anchor = following
+
+
+def _set_t(t_node: Any, text: str) -> None:  # noqa: ANN401
+    t_node.text = text
+    if text != text.strip():
+        t_node.set(_XML_SPACE, "preserve")
 
 
 # ----- new paragraphs, cells and rows -------------------------------------------------
