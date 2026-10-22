@@ -843,6 +843,12 @@ def test_a_match_across_two_text_elements_of_one_run_is_refused() -> None:
     assert kept == "<w:r><w:t>ab</w:t><w:t>x</w:t></w:r>"
 
 
+def test_a_carriage_return_counts_as_one_character_of_the_run() -> None:
+    data = Docx(paragraph("<w:r><w:t>ab</w:t><w:cr/><w:t>cd</w:t></w:r>")).build()
+    out = _first_run(_apply(data, _find_op(1, "cd", "x")))
+    assert out == "<w:r><w:t>ab</w:t><w:cr/><w:t>x</w:t></w:r>"
+
+
 def test_every_match_in_a_run_is_replaced_right_to_left() -> None:
     run = "<w:r><w:t>a DRAFT b DRAFT</w:t><w:tab/><w:t>DRAFT c</w:t></w:r>"
     out = _apply(Docx(paragraph(run)).build(), _find_op(1, "DRAFT", "FINAL\tX"))
