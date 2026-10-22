@@ -341,3 +341,9 @@ def test_legacy_upload_refs_keep_their_headers(world: _World) -> None:
         == ("nosniff")
     )
     assert "content-disposition" not in image.headers
+    # Only files/<32 hex>/<name> is a version path; other nested refs promise nothing.
+    for nested in ("files/not-a-hash/notes.md", "uploads/sub/notes.md"):
+        _put(world, nested, b"# hi\n")
+        served = world.client.get(f"/v1/personas/{world.pid}/uploads/{nested}")
+        assert served.status_code == 200, nested
+        assert "cache-control" not in served.headers, nested
