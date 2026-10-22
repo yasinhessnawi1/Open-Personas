@@ -35,6 +35,7 @@ from pathlib import Path  # noqa: TC003 — runtime use in workspace path resolu
 from typing import TYPE_CHECKING
 
 from persona.errors import SandboxViolationError
+from persona.files.paths import PROTECTED_PATH_SENTENCE, NonCanonicalRefError, protected_path_reason
 from persona.logging import get_logger
 from persona.sandbox.errors import ProducedFileRefusedError
 from persona.sandbox.result import SandboxFile
@@ -42,6 +43,7 @@ from persona.sandbox.tool import make_code_execution_tool
 from persona.tasks import SpendKind, report_leg_spend
 from persona.tools._sandbox import (
     iter_regular_files_nofollow,
+    protected_write_refusal,
     read_nofollow_bytes,
     resolve_sandbox_path,
 )
@@ -76,6 +78,15 @@ _logger = get_logger("sandbox.runtime_tool")
 # D-12-3 flat per-execution credit cost (v0.1). v0.2 switches to duration-
 # based against E2B's per-second billing per D-12-3's "Reversibility ~1 day".
 _CODE_EXECUTION_CREDIT_COST = 1
+
+
+def _protected_name(name: str) -> bool:
+    """Whether a produced file's own name is one only ``file_edit`` may write (a sidecar
+    or a document sidecar), or not a name a ref could use (Review B, B-H1)."""
+    try:
+        return protected_path_reason(name) is not None
+    except NonCanonicalRefError:
+        return True
 
 
 def make_pool_code_execution_tool(
@@ -313,6 +324,13 @@ def make_pool_code_execution_tool(
         try:
             resolve_sandbox_path(persona_workspace, f"uploads/{ref}")
             name = ref.rsplit("/", 1)[-1]
+            # Review B, B-H1: a produced name is never a sidecar or document sidecar
+            # (only file_edit changes what describes a file).
+            if _protected_name(name):
+                raise ProducedFileRefusedError(
+                    "produced file refused",
+                    context={"ref": ref, "reason": PROTECTED_PATH_SENTENCE},
+                )
             with tempfile.TemporaryDirectory(prefix="persona-produced-") as scratch:
                 scratch_root = Path(scratch)
                 target = resolve_sandbox_path(scratch_root, name)
@@ -437,6 +455,14 @@ def make_pool_code_execution_tool(
                     f"({exc.context.get('reason', 'invalid')})",
                 },
             ) from exc
+        # Review B, B-H1 (D-FV0-17): ``charts/../files/...`` and the like resolve into
+        # the file model's own paths, which only file_edit changes. Judged on the path
+        # the copy would really write.
+        if protected_write_refusal(persona_workspace, target) is not None:
+            raise ProducedFileRefusedError(
+                "produced file refused",
+                context={"ref": ref, "reason": PROTECTED_PATH_SENTENCE},
+            )
         try:
             await pool.sandbox.copy_produced_file_to(
                 session_id, ref, target, root=persona_workspace

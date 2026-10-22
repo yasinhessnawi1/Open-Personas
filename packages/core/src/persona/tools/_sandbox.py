@@ -62,6 +62,7 @@ __all__ = [
     "iter_regular_files_nofollow",
     "make_dirs_nofollow",
     "open_nofollow",
+    "protected_write_refusal",
     "read_file_under_root",
     "read_nofollow_bytes",
     "resolve_request_sandbox_root",
@@ -640,3 +641,30 @@ def _preview(s: str, *, max_len: int = 120) -> str:
     if len(cleaned) <= max_len:
         return cleaned
     return cleaned[:max_len] + "...<truncated>"
+
+
+def protected_write_refusal(root: Path, resolved: Path) -> str | None:
+    """The refusal a persona's byte writer gives for ``resolved``, a path
+    :func:`resolve_sandbox_path` returned under ``root``, or ``None`` when it may write
+    there (Spec FV0 D-FV0-17, Review B B-H1).
+
+    The path is judged as the resolver will really write it: relative to the resolved
+    root, so no spelling of the request (``./``, ``x/../``) changes the answer. A file's
+    versions, a conversation document, content-addressed bytes and sidecars change only
+    through ``file_edit`` (:func:`persona.files.paths.protected_path_reason`).
+    """
+    from persona.files.paths import (  # noqa: PLC0415 - tools stay importable without files
+        PROTECTED_PATH_SENTENCE,
+        NonCanonicalRefError,
+        protected_path_reason,
+    )
+
+    relative = resolved.relative_to(root.resolve(strict=False)).as_posix()
+    try:
+        if protected_path_reason(relative) is None:
+            return None
+    except NonCanonicalRefError:
+        # A name no ref may use (a percent-encoded dot or slash): it could never be
+        # served, listed or deleted by its ref, so it is not written either.
+        return "SandboxViolationError: that file name is not in its plain form."
+    return f"FileEditRequired: {PROTECTED_PATH_SENTENCE}"
