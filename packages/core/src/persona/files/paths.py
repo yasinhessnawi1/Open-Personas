@@ -29,6 +29,7 @@ and ``x.f5.json.`` is ``x.f5.json``.
 from __future__ import annotations
 
 import re
+import unicodedata
 
 from persona.errors import PersonaError
 
@@ -36,6 +37,7 @@ __all__ = [
     "PROTECTED_PATH_SENTENCE",
     "NonCanonicalRefError",
     "canonical_ref",
+    "fold",
     "protected_name_reason",
     "protected_path_reason",
 ]
@@ -54,6 +56,20 @@ _SIDECAR_SUFFIXES = (".f5.json", ".meta.json", ".text.json", ".index.json")
 _CONTENT_ADDRESSED_NAME = re.compile(r"^[0-9a-f]{32}(\.[^/]*)?$")
 _HEX = re.compile(r"[0-9a-f]{32}")
 _PRODUCT_DIRS = ("files", "uploads")
+
+
+def fold(text: str) -> str:
+    """The one form in which two names a disk may treat as the same compare equal (Review
+    B third pass, D-3). Every case comparison of a workspace ref goes through it.
+
+    Compatibility-decomposed (NFKD: ``ﬁ`` is ``fi``, a fullwidth ``ｆ`` is ``f``, the Kelvin
+    sign is ``K``), with combining marks dropped (``İ`` is ``I``), upper-cased (``ı`` and
+    ``ſ`` become ``I`` and ``S``, as NTFS's upcase table maps them), then case-folded. It
+    folds more than any filesystem does, so it refuses more, never less.
+    """
+    decomposed = unicodedata.normalize("NFKD", text)
+    bare = "".join(c for c in decomposed if not unicodedata.combining(c))
+    return bare.upper().casefold()
 
 
 class NonCanonicalRefError(PersonaError):
@@ -83,7 +99,7 @@ def canonical_ref(ref: str) -> str:
         raise NonCanonicalRefError(ref, "control_character")
     if "\\" in ref:
         raise NonCanonicalRefError(ref, "backslash")
-    folded = ref.casefold()
+    folded = fold(ref)
     if any(alias in folded for alias in _PERCENT_ALIASES):
         raise NonCanonicalRefError(ref, "percent_encoded")
     segments = ref.split("/")
@@ -96,10 +112,11 @@ def canonical_ref(ref: str) -> str:
 
 def _another_case(segments: list[str]) -> bool:
     """Whether a product path is spelled in another letter case (Review B second pass,
-    C-4). The product writes ``files/`` and ``uploads/`` and its 32-hex names in lower
-    case only; on a case-insensitive disk any other case opens the same object."""
+    C-4; third pass, D-3, through :func:`fold`). The product writes ``files/`` and
+    ``uploads/`` and its 32-hex names in lower case only; on a case-insensitive disk any
+    other case opens the same object."""
     first = segments[0]
-    if first.casefold() not in _PRODUCT_DIRS:
+    if fold(first) not in _PRODUCT_DIRS:
         return False
     if first not in _PRODUCT_DIRS:
         return True
@@ -112,7 +129,7 @@ def _another_case(segments: list[str]) -> bool:
         stem = second.split(".", 1)[0]  # the whole name, extension included, is lower case
     else:
         stem = second  # files/<32 hex>/<name>: the name is the user's, any case
-    return _HEX.fullmatch(stem.casefold()) is not None and second != second.casefold()
+    return _HEX.fullmatch(fold(stem)) is not None and second != fold(second)
 
 
 def protected_path_reason(ref: str) -> str | None:
@@ -137,5 +154,5 @@ def protected_name_reason(name: str) -> str | None:
 
 def _as_stored(part: str) -> str:
     """A path segment as a case-insensitive disk that drops trailing dots and spaces
-    compares it."""
-    return part.rstrip(" .").casefold()
+    compares it (:func:`fold`, then the trailing dots and spaces dropped)."""
+    return fold(part).rstrip(" .")

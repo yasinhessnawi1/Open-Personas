@@ -33,7 +33,7 @@ from persona.schema.tools import PersistedArtifact
 
 from persona_api.sandbox import get_sandbox_request_context
 from persona_api.services.artifact_metadata import WorkspaceArtifactMetadata, utcnow
-from persona_api.services.artifact_storage import artifact_key, read_sidecar, write_sidecar
+from persona_api.services.artifact_storage import artifact_key, write_sidecar
 from persona_api.services.file_registry import FileRegistrar
 from persona_api.services.file_version_store import PathInUseError
 
@@ -159,19 +159,14 @@ class WorkspaceDirPersister:
             original_name=_display_name_for(suggested_filename),
         )
 
-        def _sidecar_unless_present() -> None:
-            # Review B second pass, C-3: an existing sidecar is never rewritten. It may be
-            # an upload's, at the same content-addressed path.
-            try:
-                present = read_sidecar(self._file_storage, key) is not None
-            except Exception:  # noqa: BLE001 - one that does not read is still there
-                present = True
-            if not present:
-                write_sidecar(self._file_storage, key, metadata)
+        def _sidecar() -> None:
+            # Write-once (Review B third pass, D-1): an existing sidecar, perhaps an
+            # upload's at the same content-addressed path, is never rewritten.
+            write_sidecar(self._file_storage, key, metadata)
 
         if self._rls_engine is None:
             self._file_storage.put(key, data, content_type=mime_type)
-            _sidecar_unless_present()
+            _sidecar()
         else:
             # Spec FV0 T9a (D-FV0-02): the persisted bytes are a new file, version 1 at
             # their content-addressed path (nothing is copied). Its home conversation is
@@ -196,7 +191,7 @@ class WorkspaceDirPersister:
                     actor=self._persona_id,
                     media_type=mime_type,
                     conversation_id=registrar.home(ctx.conversation_id),
-                    then=_sidecar_unless_present,
+                    then=_sidecar,
                 )
 
         return PersistedArtifact(

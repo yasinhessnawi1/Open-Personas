@@ -438,6 +438,12 @@ async def test_the_rendered_document_is_registered_through_the_storage_backend(
             puts.append(key)
             return super().put(key, data, content_type=content_type)
 
+        def put_if_absent(
+            self, key: str, data: bytes, *, content_type: str | None = None
+        ) -> bool:  # a sidecar's write-once create (Review B third pass, D-1)
+            puts.append(key)
+            return super().put_if_absent(key, data, content_type=content_type)
+
     workspace = tmp_path / "work"
     renderer = SandboxFileRenderer(
         pool=SandboxPool(sandbox=fake),

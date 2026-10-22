@@ -52,7 +52,7 @@ from persona.files.errors import (
 from persona.files.kinds import EDITABLE_KINDS
 from persona.files.limits import edit_byte_cap
 from persona.files.model import EditResult, ResolvedRef
-from persona.files.paths import canonical_ref
+from persona.files.paths import canonical_ref, fold
 from persona.logging import get_logger
 
 from persona_api.middleware.rls_context import current_user_id
@@ -385,6 +385,9 @@ class FileEditService:
             conversation_id=registrar.home(actor.conversation_id),
             operations=tuple(op.model_dump(mode="json") for op in edit.operations),
             put=put,
+            # Review B third pass, D-1: a persona's edit never lands on a path an upload
+            # or another producer's version uses.
+            exclusive_path=actor.source == "persona_self",
         )
 
     def _commit_rollback(
@@ -744,8 +747,8 @@ def _document_parts(ref: str) -> tuple[str, str] | None:
     parts = ref.split("/")
     if not (
         len(parts) >= 3  # noqa: PLR2004 - conversations/<id>/documents
-        and parts[0].casefold() == "conversations"
-        and parts[2].casefold() == "documents"
+        and fold(parts[0]) == "conversations"
+        and fold(parts[2]) == "documents"
     ):
         return None
     if len(parts) != 4 or parts[0] != "conversations" or parts[2] != "documents":  # noqa: PLR2004

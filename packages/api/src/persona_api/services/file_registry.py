@@ -165,10 +165,14 @@ class FileRegistrar:
         conversation_id: str | None = None,
         document_ref: str | None = None,
         kind_other: bool = False,
+        then: Callable[[str], object] | None = None,
     ) -> EditResult:
-        """Put ``data`` at ``files/<hash>/<name>`` and record it as a new file."""
+        """Put ``data`` at ``files/<hash>/<name>`` and record it as a new file. ``then``
+        gets the version's workspace path and runs right after the put, under the same
+        lock (a producer's F5 sidecar)."""
+        content = self.content_at(version_path(data, name), data)
         return self._create(
-            self.content_at(version_path(data, name), data),
+            content,
             data,
             name=name,
             origin=origin,
@@ -178,6 +182,7 @@ class FileRegistrar:
             conversation_id=conversation_id,
             document_ref=document_ref,
             kind_other=kind_other,
+            then=None if then is None else (lambda: then(content.workspace_path)),
         )
 
     def register_at(  # noqa: PLR0913 - a file's identity and provenance

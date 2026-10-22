@@ -338,6 +338,21 @@ def make_pool_code_execution_tool(
             persona_id=persona_id,
         )
         home = await asyncio.to_thread(registrar.home, ctx.conversation_id)
+        artifact_type, producing_spec = _classify_for_sidecar(ref) or ("doc", "12")
+        metadata = WorkspaceArtifactMetadata(
+            source="generated",
+            type=artifact_type,  # type: ignore[arg-type]
+            producing_spec=producing_spec,  # type: ignore[arg-type]
+            conversation_id=ctx.conversation_id,
+            created_at=utcnow(),
+            original_name=name or None,
+        )
+        owner_id = ctx.owner_id
+
+        def _sidecar(relative: str) -> None:
+            # Under the registration's lock, and write-once (Review B third pass, D-1).
+            write_sidecar(storage, artifact_key(owner_id, persona_id, relative), metadata)
+
         try:
             result = await asyncio.to_thread(
                 functools.partial(
@@ -348,6 +363,7 @@ def make_pool_code_execution_tool(
                     source="persona_self",
                     actor=persona_id,
                     conversation_id=home,
+                    then=_sidecar,
                 )
             )
         except ProtectedNameError as exc:
@@ -358,9 +374,9 @@ def make_pool_code_execution_tool(
                 context={"ref": ref, "reason": PROTECTED_PATH_SENTENCE},
             ) from exc
         except PathInUseError as exc:
-            # Review B second pass, C-3: the same bytes under the same name are already
-            # another file's version. Nothing is recorded and its sidecar is left alone;
-            # the result names that path.
+            # Review B second pass, C-3 (narrowed by the third pass, D-4): the same bytes
+            # under the same name are already an upload's or another producer's version.
+            # Nothing is recorded and its sidecar is left alone; the result names that path.
             return exc.path
         except (OSError, SandboxViolationError) as exc:  # a link at the destination
             if isinstance(exc, OSError) and exc.errno != errno.ELOOP:
@@ -372,21 +388,7 @@ def make_pool_code_execution_tool(
                     "reason": "a link or shortcut sits where it would be saved",
                 },
             ) from exc
-        relative = result.version.workspace_path
-        artifact_type, producing_spec = _classify_for_sidecar(ref) or ("doc", "12")
-        write_sidecar(
-            storage,
-            artifact_key(ctx.owner_id, persona_id, relative),
-            WorkspaceArtifactMetadata(
-                source="generated",
-                type=artifact_type,  # type: ignore[arg-type]
-                producing_spec=producing_spec,  # type: ignore[arg-type]
-                conversation_id=ctx.conversation_id,
-                created_at=utcnow(),
-                original_name=name or None,
-            ),
-        )
-        return relative
+        return result.version.workspace_path
 
     async def _persist_produced_file(session_id: str, ref: str) -> str | None:
         """Copy a produced file from the sandbox session to the persona workspace.

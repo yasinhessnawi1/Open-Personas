@@ -48,6 +48,7 @@ __all__ = [
     "delete_files",
     "delete_persona_files",
     "hidden_listing_paths",
+    "listing_facts",
 ]
 
 _log = get_logger("api.file_lifecycle")
@@ -56,6 +57,13 @@ _log = get_logger("api.file_lifecycle")
 def hidden_listing_paths(*, rls_engine: Engine, owner_id: str, persona_id: str) -> set[str]:
     """The persona-relative paths the Files list skips (one query)."""
     return PostgresFileVersionStore(rls_engine, owner_id).hidden_listing_paths(persona_id)
+
+
+def listing_facts(
+    *, rls_engine: Engine, owner_id: str, persona_id: str
+) -> dict[str, tuple[set[str], set[str]]]:
+    """Per listed path: the origins and home conversations of the files there."""
+    return PostgresFileVersionStore(rls_engine, owner_id).listing_facts(persona_id)
 
 
 def delete_files(

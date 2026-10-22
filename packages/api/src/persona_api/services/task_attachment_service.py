@@ -114,7 +114,17 @@ def upload(
     key = artifact_key(owner_id, persona_id, relative)
     file_storage.put(key, file_bytes, content_type=declared_media_type or None)
 
+    metadata = WorkspaceArtifactMetadata(
+        source="upload",
+        type="doc",
+        producing_spec="14",
+        conversation_id=None,
+        created_at=utcnow(),
+        original_name=filename,
+    )
     if registrar is not None:
+        # The sidecar is written under the registration's lock, write-once (Review B
+        # third pass, D-1).
         registrar.register_at(
             relative,
             file_bytes,
@@ -123,20 +133,10 @@ def upload(
             source="user",
             actor=owner_id,
             media_type=declared_media_type or None,
+            then=lambda: write_sidecar(file_storage, key, metadata),
         )
-
-    write_sidecar(
-        file_storage,
-        key,
-        WorkspaceArtifactMetadata(
-            source="upload",
-            type="doc",
-            producing_spec="14",
-            conversation_id=None,
-            created_at=utcnow(),
-            original_name=filename,
-        ),
-    )
+    else:
+        write_sidecar(file_storage, key, metadata)
 
     _log.info(
         "task attachment stored",

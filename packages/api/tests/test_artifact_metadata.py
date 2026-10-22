@@ -215,8 +215,9 @@ def test_read_returns_none_when_sidecar_missing(tmp_path: Path) -> None:
     assert read_artifact_sidecar(bytes_path, root=tmp_path) is None
 
 
-def test_write_is_idempotent_overwrite(tmp_path: Path) -> None:
-    """Re-writing the same path overwrites the sidecar (last-writer-wins)."""
+def test_a_sidecar_is_written_once_and_never_rewritten(tmp_path: Path) -> None:
+    """Review B third pass, D-1: a second write to the same path keeps the first sidecar
+    (it was last-writer-wins)."""
     bytes_path = tmp_path / "uploads" / "abc.png"
     bytes_path.parent.mkdir(parents=True)
     bytes_path.write_bytes(b"FAKE PNG")
@@ -224,11 +225,11 @@ def test_write_is_idempotent_overwrite(tmp_path: Path) -> None:
     meta_v1 = _make_meta(original_name="version1.png")
     meta_v2 = _make_meta(original_name="version2.png")
 
-    write_artifact_sidecar(bytes_path, meta_v1, root=tmp_path)
+    assert write_artifact_sidecar(bytes_path, meta_v1, root=tmp_path)
     assert read_artifact_sidecar(bytes_path, root=tmp_path) == meta_v1
 
-    write_artifact_sidecar(bytes_path, meta_v2, root=tmp_path)
-    assert read_artifact_sidecar(bytes_path, root=tmp_path) == meta_v2
+    assert not write_artifact_sidecar(bytes_path, meta_v2, root=tmp_path)
+    assert read_artifact_sidecar(bytes_path, root=tmp_path) == meta_v1
 
 
 def test_read_raises_validation_error_on_malformed_sidecar(tmp_path: Path) -> None:

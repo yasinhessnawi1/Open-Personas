@@ -192,13 +192,16 @@ def test_a_persona_write_of_an_uploads_bytes_never_takes_over_its_ref(world: _Wo
     assert _at(world, ref).read_bytes() == _CSV
 
 
-def test_a_persona_write_of_its_own_bytes_again_records_nothing_new(world: _World) -> None:
+def test_a_persona_write_of_its_own_bytes_again_shares_the_path(world: _World) -> None:
+    """Review B third pass, D-4 (narrowing C-3): the persona's own earlier output may
+    share a path. A second file is recorded there, and the first sidecar is kept."""
     first = _persona_file_write(world, "out/a.csv", "x,y\r\n")
+    (path,) = [a.workspace_path for a in first.artifacts]
+    sidecar = _at(world, path + ".f5.json").read_bytes()
     again = _persona_file_write(world, "out/b.csv", "x,y\r\n")
-    assert [a.workspace_path for a in first.artifacts] == [
-        a.workspace_path for a in again.artifacts
-    ]
-    assert len(world.rows()) == 1
+    assert [a.workspace_path for a in again.artifacts] == [path]
+    assert len(world.rows()) == 2  # noqa: PLR2004
+    assert _at(world, path + ".f5.json").read_bytes() == sidecar
 
 
 def test_a_code_execution_copy_of_a_documents_version_records_nothing(world: _World) -> None:

@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from persona.errors import PersonaError, PersonaNotFoundError, SandboxViolationError
-from persona.files.paths import canonical_ref, protected_path_reason
+from persona.files.paths import canonical_ref, fold, protected_path_reason
 from persona.logging import get_logger
 from pydantic import ValidationError
 
@@ -213,6 +213,11 @@ async def list_artifacts(
             file_storage=file_storage, owner_id=user.id, persona_id=persona_id
         )
     }
+    facts = (
+        file_lifecycle.listing_facts(rls_engine=rls_engine, owner_id=user.id, persona_id=persona_id)
+        if rls_engine is not None
+        else {}
+    )
     candidates: list[tuple[str, WorkspaceArtifactMetadata | None, int]] = []
     for obj in file_storage.list(prefix):
         if is_any_sidecar(Path(obj.key)):
@@ -227,6 +232,24 @@ async def list_artifacts(
             _log.warning("artifact metadata malformed; listed without it", ref=obj.key[:120])
             meta = None
         ref = obj.key[len(strip) :] if obj.key.startswith(strip) else obj.key
+        origins, homes = facts.get(ref, (set(), set()))
+        if meta is not None and "uploaded" in origins and meta.source != "upload":
+            # Review B third pass: a write-once sidecar is its path's first writer's. When
+            # a user's upload shares the path, the path resolves to the upload, and it is
+            # shown as one.
+            meta = meta.model_copy(update={"source": "upload"})
+        if ref in facts and meta is not None:
+            # Each conversation whose file is at the path lists it, and only those (D-4):
+            # the sidecar is the first writer's, the rows say where the files are now.
+            # A file with no home conversation (a background run's) keeps the sidecar's.
+            listed_in: str | None
+            if conversation_id in homes:
+                listed_in = conversation_id
+            elif not homes or meta.conversation_id in homes:
+                listed_in = meta.conversation_id
+            else:
+                listed_in = min(homes)
+            meta = meta.model_copy(update={"conversation_id": listed_in})
         candidates.append((ref, meta, obj.size))
 
     filtered = [
@@ -277,11 +300,7 @@ def is_document_workspace_ref(ref: str) -> bool:
     """
     normalised = posixpath.normpath("/" + ref.replace("\\", "/")).lstrip("/")
     parts = normalised.split("/")
-    return (
-        len(parts) >= 3
-        and parts[0].casefold() == "conversations"
-        and parts[2].casefold() == "documents"
-    )
+    return len(parts) >= 3 and fold(parts[0]) == "conversations" and fold(parts[2]) == "documents"
 
 
 @router.delete(
@@ -294,6 +313,7 @@ async def delete_artifact(
     ref: str,
     request: Request,
     user: AuthenticatedUser = Depends(get_current_user),
+    conversation_id: str | None = Query(None, max_length=200),
 ) -> None:
     """Delete a workspace artifact (bytes + sidecar) per D-F5-X-artifact-delete-shape.
 
@@ -335,6 +355,9 @@ async def delete_artifact(
             owner_id=user.id,
             persona_id=persona_id,
             ref=ref,
+            # The panel's conversation, when it sends one: on a path several files share,
+            # the file deleted is that conversation's (D-FV0-23).
+            conversation_id=conversation_id,
         )
         if outcome == "document":
             raise HTTPException(

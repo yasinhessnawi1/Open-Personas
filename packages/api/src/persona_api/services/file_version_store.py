@@ -29,6 +29,7 @@ Anything the owner cannot see is ``PersonaNotFoundError``, which discloses nothi
 from __future__ import annotations
 
 import hashlib
+import re
 import uuid
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -36,7 +37,8 @@ from typing import TYPE_CHECKING, Any
 from persona.errors import PersonaError, PersonaNotFoundError
 from persona.files.errors import StaleFileVersionError
 from persona.files.model import EditResult, FileRef, FileVersion
-from sqlalchemy import delete, func, insert, literal, select, text, update
+from persona.files.paths import fold
+from sqlalchemy import delete, insert, select, text, update
 
 from persona_api.db.engine import aware_utc, rls_connection
 from persona_api.db.models import conversations as conversations_t
@@ -52,6 +54,9 @@ if TYPE_CHECKING:
     from sqlalchemy import Connection, Engine, Row
 
 __all__ = ["PathInUseError", "PostgresFileVersionStore"]
+
+#: A content-addressed path, once folded: ``files/<hash>/<name>`` or ``uploads/<hash><ext>``.
+_CONTENT_ADDRESSED = re.compile(r"^(?:files/([0-9a-f]{32})/|uploads/([0-9a-f]{32})(?:\.[^/]*)?$)")
 
 
 class PathInUseError(PersonaError):
@@ -144,6 +149,35 @@ class PostgresFileVersionStore:
             r.workspace_path for r in rows if r.version == r.head_version and r.document_ref is None
         }
         return hidden - shown
+
+    def listing_facts(self, persona_id: str) -> dict[str, tuple[set[str], set[str]]]:
+        """For each path that is the head of a file that is no conversation document: the
+        origins and home conversations of every such file there, in one query (Review B
+        third pass). A shared path has one write-once sidecar, so the Files list takes who
+        and where from the rows: each conversation whose file is there lists it, and an
+        upload there is shown as an upload."""
+        with rls_connection(self._engine, self._owner) as conn:
+            rows = conn.execute(
+                select(versions_t.c.workspace_path, files_t.c.origin, files_t.c.conversation_id)
+                .join(
+                    files_t,
+                    (files_t.c.id == versions_t.c.file_id)
+                    & (files_t.c.owner_id == versions_t.c.owner_id),
+                )
+                .where(
+                    files_t.c.owner_id == self._owner,
+                    files_t.c.persona_id == persona_id,
+                    files_t.c.document_ref.is_(None),
+                    versions_t.c.version == files_t.c.head_version,
+                )
+            ).all()
+        facts: dict[str, tuple[set[str], set[str]]] = {}
+        for row in rows:
+            origins, conversations = facts.setdefault(row.workspace_path, (set(), set()))
+            origins.add(str(row.origin))
+            if row.conversation_id is not None:
+                conversations.add(str(row.conversation_id))
+        return facts
 
     def file_for_ref(self, persona_id: str, ref: str, conversation_id: str | None) -> str | None:
         """The file a workspace ref names (D-FV0-23's rule when a path is shared, amended by
@@ -288,25 +322,51 @@ class PostgresFileVersionStore:
             remove()
             return True
 
-    def _file_at(self, conn: Connection, persona_id: str, path: str) -> str | None:
-        """A file of the persona with a version at ``path``, or ``None``. Compared
-        case-folded, by the database's own ``lower`` on both sides (Review B second pass,
-        C-4): on a case-insensitive disk another case of a version's path opens its bytes."""
-        found = conn.execute(
-            select(versions_t.c.file_id)
+    def _files_at(self, conn: Connection, persona_id: str, path: str) -> list[Row[Any]]:
+        """The persona's versions at ``path``, with their file's origin, compared through
+        :func:`~persona.files.paths.fold` (Review B second pass C-4, third pass D-3): on a
+        case-insensitive disk any spelling that folds to a version's path opens its bytes.
+        A content-addressed path is narrowed to its hash first, which every version at
+        such a path has; any other path is compared against all the persona's versions."""
+        folded = fold(path)
+        query = (
+            select(
+                versions_t.c.file_id,
+                versions_t.c.workspace_path,
+                versions_t.c.source,
+                files_t.c.origin,
+            )
             .join(
                 files_t,
                 (files_t.c.id == versions_t.c.file_id)
                 & (files_t.c.owner_id == versions_t.c.owner_id),
             )
-            .where(
-                files_t.c.owner_id == self._owner,
-                files_t.c.persona_id == persona_id,
-                func.lower(versions_t.c.workspace_path) == func.lower(literal(path)),
-            )
-            .limit(1)
-        ).first()
-        return None if found is None else str(found[0])
+            .where(files_t.c.owner_id == self._owner, files_t.c.persona_id == persona_id)
+        )
+        hashed = _CONTENT_ADDRESSED.match(folded)
+        if hashed is not None:
+            query = query.where(versions_t.c.content_hash == (hashed[1] or hashed[2]))
+        return [r for r in conn.execute(query).all() if fold(r.workspace_path) == folded]
+
+    def _file_at(self, conn: Connection, persona_id: str, path: str) -> str | None:
+        """A file of the persona with a version at ``path``, or ``None``."""
+        rows = self._files_at(conn, persona_id, path)
+        return str(rows[0].file_id) if rows else None
+
+    def _taken_for_persona(
+        self, conn: Connection, persona_id: str, path: str, *, besides: str | None = None
+    ) -> str | None:
+        """The file that keeps a persona's write off ``path``, or ``None`` (Review B second
+        pass C-3, narrowed by the third pass, D-4): an uploaded file, or a version there that
+        is not the persona's own (a user's or a system producer's). The persona's own earlier
+        outputs may share a path, since sidecars are write-once and shared bytes are kept
+        while any file names them. ``besides`` is the file being edited."""
+        for row in self._files_at(conn, persona_id, path):
+            if row.file_id == besides:
+                continue
+            if row.origin == "uploaded" or row.source != "persona_self":
+                return str(row.file_id)
+        return None
 
     def version(self, file_id: str, version: int) -> FileVersion:
         with rls_connection(self._engine, self._owner) as conn:
@@ -335,16 +395,17 @@ class PostgresFileVersionStore:
         transaction, under the path's lock, so a delete of another file naming the same
         bytes cannot remove them between the put and the row (T10's race ruling).
 
-        ``exclusive_path`` (a persona's write, Review B second pass, C-3): when any file of
-        the persona already has a version at the path, nothing is put or recorded and
-        :class:`PathInUseError` names that file. Checked under the same lock.
+        ``exclusive_path`` (a persona's write, Review B second pass C-3, third pass D-4):
+        when an uploaded file, or a version that is not the persona's own, is already at the
+        path, nothing is put or recorded and :class:`PathInUseError` names that file.
+        Checked under the same lock.
         """
         file_id = str(uuid.uuid4())
         now = self._clock()
         with rls_connection(self._engine, self._owner) as conn:
             self._lock_paths(conn, persona_id, [content.workspace_path])
             if exclusive_path:
-                taken = self._file_at(conn, persona_id, content.workspace_path)
+                taken = self._taken_for_persona(conn, persona_id, content.workspace_path)
                 if taken is not None:
                     raise PathInUseError(content.workspace_path, taken)
             if put is not None:
@@ -470,15 +531,24 @@ class PostgresFileVersionStore:
         conversation_id: str | None = None,
         operations: tuple[dict[str, Any], ...] = (),
         put: Callable[[], object] | None = None,
+        exclusive_path: bool = False,
     ) -> EditResult:
         """``put`` stores the new version's bytes inside the transaction, under the
-        path's lock (an api addition beside the port, as for :meth:`create_file`)."""
+        path's lock (an api addition beside the port, as for :meth:`create_file`).
+        ``exclusive_path`` (a persona's edit, Review B third pass, D-1): as for
+        :meth:`create_file`, the file being edited aside."""
         now = self._clock()
         # A file's persona never changes; read it first, so the lock is the
         # transaction's first statement (SQLite's ``BEGIN IMMEDIATE`` must be).
         persona_id = self.get_file(file_id).persona_id
         with rls_connection(self._engine, self._owner) as conn:
             self._lock_paths(conn, persona_id, [content.workspace_path])
+            if exclusive_path:
+                taken = self._taken_for_persona(
+                    conn, persona_id, content.workspace_path, besides=file_id
+                )
+                if taken is not None:
+                    raise PathInUseError(content.workspace_path, taken)
             if put is not None:
                 put()
             version = self._advance(conn, file_id, base_version, now)
@@ -567,7 +637,8 @@ class PostgresFileVersionStore:
         if conn.dialect.name == "sqlite":
             conn.exec_driver_sql("BEGIN IMMEDIATE")
             return
-        for path in sorted(set(paths)):
+        # One lock for every spelling that folds to the same path (Review B third pass).
+        for path in sorted({fold(each) for each in paths}):
             conn.execute(
                 text("SELECT pg_advisory_xact_lock(:key)"),
                 {"key": _path_key(self._owner, persona_id, path)},

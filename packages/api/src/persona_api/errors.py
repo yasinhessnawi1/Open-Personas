@@ -490,6 +490,7 @@ def register_exception_handlers(app: FastAPI) -> None:
     from persona_runtime.errors import TierNotConfiguredError
 
     from persona_api.services.file_edit_service import StagedCopyError
+    from persona_api.services.file_version_store import PathInUseError
 
     @app.exception_handler(AuthenticationError)
     async def _auth(_: Request, exc: AuthenticationError) -> JSONResponse:
@@ -991,6 +992,15 @@ def register_exception_handlers(app: FastAPI) -> None:
         return JSONResponse(
             status_code=status.HTTP_404_NOT_FOUND,
             content=_body("non_canonical_ref", exc.message, exc.context),
+        )
+
+    @app.exception_handler(PathInUseError)
+    async def _path_in_use_409(_: Request, exc: PathInUseError) -> JSONResponse:
+        # Review B third pass, D-1: a persona's edit or write would land on a path an
+        # upload's or another producer's version uses. Nothing was written.
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content=_body("path_in_use", exc.message, exc.context),
         )
 
     @app.exception_handler(StagedCopyError)
