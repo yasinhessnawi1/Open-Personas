@@ -460,7 +460,12 @@ def build_worker_registry(
         register_file_extract_handler(
             registry,
             extractor=build_file_extract_generator(file_extract_backend),
-            renderer=SandboxFileRenderer(pool=sandbox_pool, workspace_root=workspace_root),
+            renderer=SandboxFileRenderer(
+                pool=sandbox_pool,
+                workspace_root=workspace_root,
+                file_storage=file_storage,
+                rls_engine=rls_engine,
+            ),
             episodic_query=episodic_query,
             event_channel=event_channel,
             # Spec M3 (T5): owner-billed extraction model call AND sandbox render,

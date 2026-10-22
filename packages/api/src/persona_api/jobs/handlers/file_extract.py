@@ -95,8 +95,9 @@ import asyncio
 import html
 import json
 import re
+import tempfile
 import uuid
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 from persona.documents.chunker import DocumentSection
@@ -107,7 +108,7 @@ from persona.logging import get_logger
 from persona.sandbox.errors import SandboxError
 from persona.sandbox.result import NetworkPolicy, ResourceLimits
 from persona.skills import count_tokens
-from persona.tools._sandbox import resolve_sandbox_path, write_file_under_root
+from persona.tools._sandbox import read_nofollow_bytes, resolve_sandbox_path
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
@@ -117,19 +118,20 @@ from persona_api.services.artifact_metadata import (
     SPEC_14_SIDECAR_SUFFIX,
     WorkspaceArtifactMetadata,
     utcnow,
-    write_artifact_sidecar,
 )
+from persona_api.services.artifact_storage import write_sidecar
 from persona_api.services.background_billing import bill_background_infra, bill_background_llm
 from persona_api.services.document_service import (
     DOCUMENT_DIR_NAME,
     DocumentRef,
     text_sidecar_bytes,
 )
+from persona_api.services.file_registry import FileRegistrar
 from persona_api.services.llm_usage_collector import collect_llm_usage
+from persona_api.storage import LocalFileStorage
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
-    from pathlib import Path
 
     from persona.audit import AuditLogger
     from persona.backends import ChatBackend
@@ -143,6 +145,7 @@ if TYPE_CHECKING:
     from persona_api.jobs.queue import JobQueue, JobRecord
     from persona_api.realtime.channel import UserEventChannel
     from persona_api.sandbox.pool import SandboxPool
+    from persona_api.storage import FileStorage
 
 __all__ = [
     "FILE_EXTRACT_JOB_TYPE",
@@ -700,9 +703,25 @@ class SandboxFileRenderer:
     capability).
     """
 
-    def __init__(self, *, pool: SandboxPool, workspace_root: Path) -> None:
+    def __init__(
+        self,
+        *,
+        pool: SandboxPool,
+        workspace_root: Path,
+        file_storage: FileStorage | None = None,
+        rls_engine: Engine | None = None,
+    ) -> None:
         self._pool = pool
         self._workspace_root = workspace_root
+        #: Spec FV0 T9a (ruling U3, D-FV0-18): every write goes through the storage
+        #: backend; without one, the local backend over the workspace root (the same
+        #: no-follow writes this path made itself before).
+        self._storage: FileStorage = (
+            file_storage if file_storage is not None else LocalFileStorage(workspace_root)
+        )
+        #: Spec FV0 T9a (ruling U3): the rendered document is registered as a file,
+        #: ``origin='produced'``, ``source='system'``, linked by its doc ref.
+        self._rls_engine = rls_engine
 
     async def render(
         self,
@@ -775,18 +794,19 @@ class SandboxFileRenderer:
                     },
                 )
 
-            # Spec WIN T1.5: the destination is resolved like any workspace path and
-            # written through the no-follow helpers under the workspace root.
-            target = resolve_sandbox_path(
-                self._workspace_root,
-                f"{owner_id}/{persona_id}/conversations/{conversation_id}"
-                f"/{DOCUMENT_DIR_NAME}/{persisted_name}",
-            )
+            # Spec FV0 T9a (ruling U3, D-FV0-18): the produced bytes are copied out to a
+            # private scratch directory, then every write goes through the storage
+            # backend (the original, its text, the file registration, then the
+            # `.meta.json` that lists it, then the F5 sidecar: the upload's order).
             try:
                 assert handle is not None  # noqa: S101 — set by the acquire() above, never reset
-                await self._pool.sandbox.copy_produced_file_to(
-                    handle.session_id, produced.path, target, root=self._workspace_root
-                )
+                with tempfile.TemporaryDirectory(prefix="persona-extract-") as scratch:
+                    scratch_root = Path(scratch)
+                    target = resolve_sandbox_path(scratch_root, persisted_name)
+                    await self._pool.sandbox.copy_produced_file_to(
+                        handle.session_id, produced.path, target, root=scratch_root
+                    )
+                    data = await asyncio.to_thread(read_nofollow_bytes, target, root=scratch_root)
             except SandboxError as exc:
                 raise FileExtractionError(
                     "file_extract failed to copy the produced file out of the sandbox",
@@ -818,52 +838,90 @@ class SandboxFileRenderer:
                 workspace_path=workspace_path,
                 strategy=IngestStrategy.RETRIEVAL,
                 token_count=count_tokens(content.body_markdown),
-                size_bytes=produced.size_bytes,
+                size_bytes=len(data),
                 text_stored=True,
                 index_state="pending",
                 chunks_indexed=0,
             )
-            # The text the index reads, written before the `.meta.json` that lists the
-            # document (the upload's order): the extracted body the file was rendered
-            # from, one section.
-            write_file_under_root(
-                target.with_name(target.name + DOCUMENT_TEXT_SIDECAR_SUFFIX),
-                text_sidecar_bytes((DocumentSection(text=content.body_markdown),)),
-                root=self._workspace_root,
-            )
-            write_file_under_root(
-                target.with_name(target.name + SPEC_14_SIDECAR_SUFFIX),
-                doc.model_dump_json().encode("utf-8"),
-                root=self._workspace_root,
-            )
-
-            # The F5 `.f5.json` sidecar — UNCHANGED contract, new location; this is
-            # what GET /v1/personas/{id}/artifacts (the chat Files viewer's actual
-            # data source, useConversationArtifacts) reads. original_name carries
-            # the human-readable title (with extension) rather than the on-disk
-            # slug, so the panel shows "Board Game Night Plan.pdf", not the ref.
-            write_artifact_sidecar(
-                target,
-                root=self._workspace_root,
-                meta=WorkspaceArtifactMetadata(
-                    source="generated",
-                    type=_SIDECAR_TYPE_BY_FORMAT[format],  # type: ignore[arg-type]
-                    producing_spec=_PRODUCING_SPEC_BY_FORMAT[format],  # type: ignore[arg-type]
-                    conversation_id=conversation_id,
-                    created_at=utcnow(),
-                    original_name=f"{content.title}{_EXT_BY_FORMAT[format]}",
-                ),
+            display_name = f"{content.title}{_EXT_BY_FORMAT[format]}"
+            await asyncio.to_thread(
+                self._store,
+                key=workspace_path,
+                data=data,
+                body_markdown=content.body_markdown,
+                doc=doc,
+                format=format,
+                display_name=display_name,
+                owner_id=owner_id,
+                persona_id=persona_id,
+                conversation_id=conversation_id,
             )
 
             return RenderedFile(
                 workspace_path=f"conversations/{conversation_id}/{DOCUMENT_DIR_NAME}/{persisted_name}",
                 media_type=_MEDIA_TYPE_BY_FORMAT[format],
-                size_bytes=produced.size_bytes,
+                size_bytes=len(data),
                 format=format,
             )
         finally:
             if handle is not None:
                 await self._pool.release(handle)
+
+    def _store(  # noqa: PLR0913 - one rendered document's writes
+        self,
+        *,
+        key: str,
+        data: bytes,
+        body_markdown: str,
+        doc: DocumentRef,
+        format: str,  # noqa: A002
+        display_name: str,
+        owner_id: str,
+        persona_id: str,
+        conversation_id: str,
+    ) -> None:
+        """Persist a rendered document through the storage backend, register it, then
+        list it: the original, its text (what the index reads), the file (version 1 under
+        ``files/``, linked by doc ref), the `.meta.json`, the F5 sidecar."""
+        self._storage.put(key, data, content_type=_MEDIA_TYPE_BY_FORMAT[format])
+        self._storage.put(
+            key + DOCUMENT_TEXT_SIDECAR_SUFFIX,
+            text_sidecar_bytes((DocumentSection(text=body_markdown),)),
+            content_type="application/json",
+        )
+        if self._rls_engine is not None:
+            FileRegistrar(
+                rls_engine=self._rls_engine,
+                file_storage=self._storage,
+                owner_id=owner_id,
+                persona_id=persona_id,
+            ).register_new(
+                data,
+                name=display_name,
+                origin="produced",
+                source="system",
+                actor="file_extract",
+                media_type=_MEDIA_TYPE_BY_FORMAT[format],
+                conversation_id=conversation_id,
+                document_ref=doc.doc_ref,
+            )
+        self._storage.put(key + SPEC_14_SIDECAR_SUFFIX, doc.model_dump_json().encode("utf-8"))
+        # The F5 `.f5.json` sidecar — UNCHANGED contract; this is what
+        # GET /v1/personas/{id}/artifacts (the chat Files viewer's actual data source,
+        # useConversationArtifacts) reads. original_name carries the human-readable title
+        # (with extension) rather than the on-disk slug.
+        write_sidecar(
+            self._storage,
+            key,
+            WorkspaceArtifactMetadata(
+                source="generated",
+                type=_SIDECAR_TYPE_BY_FORMAT[format],  # type: ignore[arg-type]
+                producing_spec=_PRODUCING_SPEC_BY_FORMAT[format],  # type: ignore[arg-type]
+                conversation_id=conversation_id,
+                created_at=utcnow(),
+                original_name=display_name,
+            ),
+        )
 
 
 # ----- the handler ------------------------------------------------------------
