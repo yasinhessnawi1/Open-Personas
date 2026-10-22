@@ -341,3 +341,30 @@ def test_a_match_taking_in_a_special_child_is_refused_through_the_real_pool() ->
     with pytest.raises(UnsupportedFileOperationError) as caught:
         _run(lambda pool: pool.edit_file(data, edit=edit, owner_id="u1"))
     assert (caught.value.reason, caught.value.operation_number) == ("unsupported_layout", 1)
+
+
+# ----- Review A, B-2: a declaration longer than 4,096 bytes ---------------------------------
+
+
+@pytest.mark.parametrize("codec", ["utf-8", "latin-1", "utf-16"])
+def test_a_long_declaration_is_edited_through_the_real_pool(codec: str) -> None:
+    """Review A's decl_pool case came back as an internal error; it is an edit now."""
+    declared = {"utf-8": "UTF-8", "latin-1": "ISO-8859-1", "utf-16": "UTF-16"}[codec]
+    source, out = zipfile.ZipFile(io.BytesIO(_fixture("libreoffice_plain.docx"))), io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name in source.namelist():
+            body = source.read(name)
+            if name == "word/document.xml":
+                text = body.decode()
+                text = (
+                    f'<?xml version="1.0"{" " * 5000}encoding="{declared}"?>'
+                    + text[text.index("?>") + 2 :]
+                )
+                body = text.encode(codec)
+            archive.writestr(name, body)
+    data = out.getvalue()
+    edit = _edit(_run_op(1, 1, "edited"))
+    outcome = _run(lambda pool: pool.edit_file(data, edit=edit, owner_id="u1"))
+    assert outcome.data == engine_for("docx").apply(data, edit).data
+    part = zipfile.ZipFile(io.BytesIO(outcome.data)).read("word/document.xml")
+    assert part.startswith(f'<?xml version="1.0"{" " * 5000}encoding="UTF-8"?>'.encode())

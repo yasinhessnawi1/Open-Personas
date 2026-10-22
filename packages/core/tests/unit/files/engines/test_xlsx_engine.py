@@ -889,3 +889,12 @@ def test_a_utf32_part_is_never_written(part: str) -> None:
     data = reencoded(_latin_book(), part, "utf-32-le", b"", None)
     with pytest.raises((UnsupportedFileOperationError, CorruptDocumentError)):
         XLSX.apply(data, edit("xlsx", _set("S", {"ref": "B1", "value": "word"})))
+
+
+def test_a_sheet_with_a_long_utf8_declaration_is_spliced() -> None:
+    """Review A, B-2: whitespace inside a declaration is unbounded in XML."""
+    head = f'<?xml version="1.0"{" " * 5000}encoding="UTF-8"?>\n'
+    data = Book([("S", head + sheet('<row r="1"><c r="A1"><v>1</v></c></row>'))]).build()
+    out = _apply(data, _set("S", {"ref": "B1", "value": 2}))
+    assert parts(out)["xl/worksheets/sheet1.xml"].startswith(head.encode())
+    assert _cells(out, CellWindow(sheet="S", cell_range="A1:B1"))["B1"] == (2, None, None)

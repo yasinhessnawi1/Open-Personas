@@ -869,3 +869,45 @@ def test_replace_run_text_replaces_the_whole_run_as_limits_says() -> None:
     )
     read = DOCX.inspect(Docx(paragraph(SPECIAL)).build(), None)
     assert any("non-breaking hyphen" in line for line in read.limits)
+
+
+# ----- Review A, B-2: a declaration longer than 4,096 bytes ---------------------------------
+
+LONG = " " * 5000
+
+
+@pytest.mark.parametrize("quote", ['"', "'"])
+def test_a_long_utf8_declaration_is_kept_byte_for_byte(quote: str) -> None:
+    declaration = f"<?xml version={quote}1.0{quote}{LONG}encoding={quote}UTF-8{quote}?>\r\n"
+    data = Docx(paragraph("x"), declaration=declaration).build()
+    out = _parts(_apply(data, _run_op(1, 1, "y")))[DOCUMENT]
+    assert out.startswith(declaration.encode() + b"<w:document")
+    assert _texts(_apply(data, _run_op(1, 1, "y"))) == [["y"]]
+
+
+@pytest.mark.parametrize("codec", ["latin-1", "utf-16", "utf-16-le"])
+def test_a_long_declaration_in_another_encoding_is_rewritten(codec: str) -> None:
+    declared = "ISO-8859-1" if codec == "latin-1" else "UTF-16"
+    declaration = f'<?xml version="1.0"{LONG}encoding="{declared}"?>'
+    data = Docx(paragraph("x", "Straße"), declaration=declaration).build()
+    archive, out = zipfile.ZipFile(io.BytesIO(data)), io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as target:
+        for name in archive.namelist():
+            body = archive.read(name)
+            target.writestr(name, body.decode().encode(codec) if name == DOCUMENT else body)
+    written = _apply(out.getvalue(), _run_op(1, 1, "y"))
+    assert _texts(written) == [["y", "Straße"]]
+    assert _parts(written)[DOCUMENT].startswith(
+        f'<?xml version="1.0"{LONG}encoding="UTF-8"?>'.encode()
+    )
+
+
+def test_a_declaration_that_never_ends_is_corrupt_not_a_raw_error() -> None:
+    """Unreachable through a parse (it would not parse), but the serializer never raises
+    anything else."""
+    from persona.files.engines._ooxml import serialize_tree  # noqa: PLC0415
+
+    root = etree.fromstring(b"<a/>")
+    with pytest.raises(CorruptDocumentError) as caught:
+        serialize_tree(root, b'<?xml version="1.0"' + LONG.encode() + b"<a/>", kind="pptx")
+    assert caught.value.context == {"format": "pptx", "reason": "malformed_xml"}

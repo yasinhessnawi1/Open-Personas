@@ -239,3 +239,29 @@ def test_a_slide_in_another_encoding_keeps_every_character_through_the_real_pool
     assert any("Ærøskøbing" in "".join(runs) for p in new.values() for runs in p)
     part = zipfile.ZipFile(io.BytesIO(outcome.data)).read("ppt/slides/slide1.xml")
     assert part.startswith(b'<?xml version="1.0" encoding="UTF-8"')
+
+
+# ----- Review A, B-2: a declaration longer than 4,096 bytes ---------------------------------
+
+
+def test_a_slide_with_a_long_declaration_is_edited_through_the_real_pool() -> None:
+    source, out = zipfile.ZipFile(io.BytesIO(_fixture("handmade_iso_8859_1.pptx"))), io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name in source.namelist():
+            body = source.read(name)
+            if name == "ppt/slides/slide1.xml":
+                body = body.replace(b'<?xml version="1.0"', b'<?xml version="1.0"' + b" " * 5000, 1)
+            archive.writestr(name, body)
+    data = out.getvalue()
+
+    async def _go(pool: ProcessDocumentParser) -> tuple[Any, Any]:
+        read = await pool.inspect_file(data, kind="pptx", window=SlideWindow(), owner_id="u1")
+        shape = next(s.shape_id for s in read.slides[0].shapes if s.paragraphs)
+        edit = _edit(_op(1, shape, 1, 1, "edited"))
+        return edit, await pool.edit_file(data, edit=edit, owner_id="u1")
+
+    edit, outcome = _run(_go)
+    assert outcome.data == engine_for("pptx").apply(data, edit).data
+    part = zipfile.ZipFile(io.BytesIO(outcome.data)).read("ppt/slides/slide1.xml")
+    assert part.startswith(b'<?xml version="1.0"' + b" " * 5000)
+    assert b'encoding="UTF-8"' in part[: part.index(b"?>")]

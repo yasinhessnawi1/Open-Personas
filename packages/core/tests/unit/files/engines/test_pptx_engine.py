@@ -175,7 +175,7 @@ def test_nesting_past_the_parsers_limit_is_corrupt_not_a_raw_error() -> None:
 
 def test_a_malformed_slide_is_refused_never_written(monkeypatch: pytest.MonkeyPatch) -> None:
     """The last check before bytes leave the engine: the changed part is parsed again."""
-    monkeypatch.setattr(pptxfile, "serialize_tree", lambda *_: b"<p:sld><broken>")
+    monkeypatch.setattr(pptxfile, "serialize_tree", lambda *_, **__: b"<p:sld><broken>")
     with pytest.raises(CorruptDocumentError):
         PPTX.apply(PLAIN.build(), edit("pptx", _op(1, 2, 1, 1, "y")))
 
@@ -686,7 +686,7 @@ def test_a_presentation_part_in_another_encoding_is_never_spliced() -> None:
 def test_a_slide_that_would_not_read_back_as_edited_is_never_written(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def _old(root: Any, original: bytes) -> bytes:  # noqa: ANN401
+    def _old(root: Any, original: bytes, **_: str) -> bytes:  # noqa: ANN401
         body = etree.tostring(root.getroottree(), encoding="UTF-8", xml_declaration=False)
         return original[: original.index(b"?>") + 2] + b"\n" + body
 
@@ -727,3 +727,31 @@ def test_slide_text_the_edit_did_not_name_must_read_as_before(
     with pytest.raises(CorruptDocumentError) as caught:
         PPTX.apply(data, edit("pptx", _op(2, 2, 1, 1, "x")))
     assert caught.value.context["reason"] == "untouched_text_changed"
+
+
+# ----- Review A, B-2: a declaration longer than 4,096 bytes ---------------------------------
+
+
+@pytest.mark.parametrize("codec", ["utf-8", "latin-1", "utf-16"])
+def test_a_slide_with_a_long_declaration_is_edited(codec: str) -> None:
+    source = zipfile.ZipFile(io.BytesIO(PLAIN.build()))
+    declared = {"utf-8": "UTF-8", "latin-1": "ISO-8859-1", "utf-16": "UTF-16"}[codec]
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name in source.namelist():
+            body = source.read(name)
+            if name == SLIDE1:
+                text = body.decode()
+                text = (
+                    f'<?xml version="1.0"{" " * 5000}encoding="{declared}"?>'
+                    + text[text.index("?>") + 2 :]
+                )
+                body = text.encode(codec)
+            archive.writestr(name, body)
+    data = out.getvalue()
+    before = _texts(data)
+    shape = next(iter(before[0]))
+    written = _apply(data, _op(1, shape, 1, 1, "edited"))
+    assert _texts(written)[0][shape][0][0] == "edited"
+    assert _parts(written)[SLIDE1].startswith(b'<?xml version="1.0"' + b" " * 5000)
+    assert b'encoding="UTF-8"?>' in _parts(written)[SLIDE1][:5100]
