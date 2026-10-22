@@ -27,11 +27,13 @@ too large 413, unsupported and would-damage 422; a busy or limited worker 503 or
 from __future__ import annotations
 
 import asyncio
+import re
 import uuid
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import Response
 from fastapi.routing import APIRoute
 from persona.documents.errors import CorruptDocumentError
@@ -57,7 +59,11 @@ from persona_api.document_worker.pool import (
     DocumentParserUnavailableError,
 )
 from persona_api.middleware.rate_limit import rate_limit
-from persona_api.routes.uploads import serve_workspace_file
+from persona_api.routes.uploads import (
+    authenticate_before_body,
+    rate_limit_before_body,
+    serve_workspace_file,
+)
 from persona_api.services import persona_service
 from persona_api.services.file_edit_service import (
     FileActor,
@@ -69,12 +75,19 @@ from persona_api.services.file_version_store import PostgresFileVersionStore
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-__all__ = ["MAX_EDIT_BODY_BYTES", "FileDetail", "FileVersions", "router"]
+__all__ = [
+    "MAX_EDIT_BODY_BYTES",
+    "MAX_EDIT_JSON_VALUES",
+    "FileDetail",
+    "FileVersions",
+    "router",
+]
 
-#: The largest edit or rollback body the routes read. The contract bounds an edit's
-#: operations (200) and writes (2,000 cells of at most 32,767 characters); this bounds the
-#: bytes before any of it is parsed, far above a real edit and under the worker's frame.
-MAX_EDIT_BODY_BYTES: int = 16 * 1024 * 1024
+#: The largest edit or rollback body the routes read (Review B, B-M3: 16 MiB at T13). The
+#: contract bounds an edit's operations (200) and cell writes (2,000), not its bytes; 8 MiB
+#: holds a whole rewrite of a 5 MiB text file (the text edit cap) with its JSON escaping,
+#: and keeps the parse of the largest body a few times its size, never hundreds of MiB.
+MAX_EDIT_BODY_BYTES: int = 8 * 1024 * 1024
 
 
 class FileDetail(BaseModel):
@@ -109,9 +122,45 @@ def _edit_too_large(received: int) -> HTTPException:
     )
 
 
+#: The most JSON values (strings, numbers, literals, objects, arrays) an edit body may hold,
+#: counted before it is parsed (Review B, B-M3). The bytes alone do not bound the parse: a
+#: 16 MiB body of ``[{},{},...]`` is 5.6 million objects. A real edit holds at most 200
+#: operations and 2,000 cell writes; a whole-file rewrite of a 5 MiB text file as lines is
+#: about 100,000 values at 50 characters a line.
+MAX_EDIT_JSON_VALUES: int = 250_000
+
+#: One JSON value's start, strings consumed whole (possessive, so no backtracking), so
+#: brackets and digits inside a string are never counted.
+_JSON_VALUE = re.compile(rb'"(?:[^"\\]++|\\.)*+"|[\[{]|-?[0-9]++|true|false|null')
+
+
+def _too_many_values(count: int) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+        detail={
+            "error": "edit_too_large",
+            "detail": "This edit holds too many values to send in one request.",
+            "context": {"max_values": str(MAX_EDIT_JSON_VALUES), "values": str(count)},
+        },
+    )
+
+
+def _count_values(body: bytes) -> int:
+    """JSON values in ``body``, counting to one past the limit at most."""
+    count = 0
+    for _ in _JSON_VALUE.finditer(body):
+        count += 1
+        if count > MAX_EDIT_JSON_VALUES:
+            break
+    return count
+
+
 class _BoundedBodyRoute(APIRoute):
-    """Refuses a POST body past :data:`MAX_EDIT_BODY_BYTES`: a declared ``Content-Length``
-    before anything is read, and the bytes actually received, however the body arrives."""
+    """An edit or rollback body is read only after the caller is known and counted
+    (Review B, B-M3, the uploads route's F7): authentication and the rate limit run first,
+    then a declared ``Content-Length`` over :data:`MAX_EDIT_BODY_BYTES` is refused, the
+    bytes actually received are counted however the body arrives, and the JSON values in
+    it are counted (:data:`MAX_EDIT_JSON_VALUES`) before anything parses it."""
 
     def get_route_handler(self) -> Any:  # noqa: ANN401 (Starlette's handler type)
         original = super().get_route_handler()
@@ -119,6 +168,8 @@ class _BoundedBodyRoute(APIRoute):
         async def bounded(request: Request) -> Any:  # noqa: ANN401
             if request.method != "POST":
                 return await original(request)
+            user = await authenticate_before_body(request)
+            rate_limit_before_body(request, user)
             declared = request.headers.get("content-length")
             if declared is not None and declared.isdigit() and int(declared) > MAX_EDIT_BODY_BYTES:
                 raise _edit_too_large(int(declared))
@@ -134,7 +185,27 @@ class _BoundedBodyRoute(APIRoute):
                         raise _edit_too_large(received)
                 return message
 
-            return await original(Request(request.scope, counted))
+            body = await Request(request.scope, counted).body()
+            values = await asyncio.to_thread(_count_values, body)
+            if values > MAX_EDIT_JSON_VALUES:
+                raise _too_many_values(values)
+            replayed = False
+
+            async def replay() -> Any:  # noqa: ANN401 (an ASGI message)
+                nonlocal replayed
+                if replayed:
+                    return await receive()
+                replayed = True
+                return {"type": "http.request", "body": body, "more_body": False}
+
+            try:
+                return await original(Request(request.scope, replay))
+            except RequestValidationError as exc:
+                # The contract's own refusal of the body, without echoing the body back:
+                # an 8 MiB value repeated in the error would cost several times its size.
+                raise RequestValidationError(
+                    [{k: v for k, v in e.items() if k != "input"} for e in exc.errors()]
+                ) from None
 
         return bounded
 
