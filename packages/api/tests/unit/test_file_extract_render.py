@@ -404,3 +404,77 @@ async def test_unsupported_format_raises_before_touching_the_pool(tmp_path: Path
         )
     assert fake.execute_calls == []
     assert fake.created_sessions == set()
+
+
+# ----- Spec FV0 T9a, ruling U3: a Turn-into-file document is a registered file -----------
+
+
+async def test_the_rendered_document_is_registered_through_the_storage_backend(
+    tmp_path: Path,
+) -> None:
+    """Every write goes through FileStorage (D-FV0-18), and the document is a file:
+    ``origin='produced'``, ``source='system'``, actor ``file_extract``, its doc ref linked,
+    version 1 at ``files/<hash>/<title><ext>``."""
+    from _file_rows import file_rows, seeded_engine  # noqa: PLC0415
+    from persona_api.services.file_registry import version_path  # noqa: PLC0415
+    from persona_api.storage import LocalFileStorage  # noqa: PLC0415
+
+    fake = _FakeCodeSandbox(
+        produced_files=(
+            SandboxFile(path="board-game-report.pdf", size_bytes=9, media_type="application/pdf"),
+        ),
+        produced_bytes={"board-game-report.pdf": b"%PDF-fake"},
+    )
+    engine = seeded_engine(
+        tmp_path / "community.db",
+        owner="owner_1",
+        personas=("persona_1",),
+        conversations={"conv_1": "persona_1"},
+    )
+    puts: list[str] = []
+
+    class _Recording(LocalFileStorage):
+        def put(self, key: str, data: bytes, *, content_type: str | None = None) -> str:
+            puts.append(key)
+            return super().put(key, data, content_type=content_type)
+
+    workspace = tmp_path / "work"
+    renderer = SandboxFileRenderer(
+        pool=SandboxPool(sandbox=fake),
+        workspace_root=workspace,
+        file_storage=_Recording(workspace),
+        rls_engine=engine,
+    )
+    result = await renderer.render(
+        _content(),
+        format="pdf",
+        owner_id="owner_1",
+        persona_id="persona_1",
+        conversation_id="conv_1",
+        message_id="msg_1",
+    )
+    persisted = result.workspace_path.rsplit("/", 1)[-1]
+    doc_ref = persisted.rsplit(".", 1)[0]
+    (row,) = file_rows(engine)
+    assert {k: row[k] for k in ("origin", "conversation_id", "document_ref", "display_name")} == {
+        "origin": "produced",
+        "conversation_id": "conv_1",
+        "document_ref": doc_ref,
+        "display_name": "Board Game Report.pdf",
+    }
+    (version,) = row["versions"]
+    assert (version["source"], version["actor"]) == ("system", "file_extract")
+    assert version["workspace_path"] == version_path(b"%PDF-fake", "Board Game Report.pdf")
+    prefix = "owner_1/persona_1/"
+    base = f"{prefix}{result.workspace_path}"
+    # Every write through the backend, in the upload's order: the file is registered
+    # before the `.meta.json` that lists the document.
+    assert puts == [
+        base,
+        base + ".text.json",
+        prefix + version["workspace_path"],
+        base + ".meta.json",
+        base + ".f5.json",
+    ]
+    # No copy stage was ever under the workspace: the sandbox wrote to a scratch path.
+    assert not Path(str(fake.copy_calls[0]["target_path"])).is_relative_to(workspace)

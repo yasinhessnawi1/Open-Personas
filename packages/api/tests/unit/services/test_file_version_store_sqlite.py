@@ -316,3 +316,74 @@ def test_a_rollback_to_a_middle_version_records_exactly_its_bytes(
     assert _bytes(restored.version) != _bytes(store.version(file_id, to_version - 1))
     assert _bytes(restored.version) != _bytes(store.version(file_id, to_version + 1))
     assert _bytes(store.version(file_id, 5)) == wanted  # as stored, not only as returned
+
+
+# ----- Spec FV0 T9a: lazy registration (D-FV0-02) ---------------------------------------
+
+
+def _legacy(store: PostgresFileVersionStore, **values: Any) -> Any:  # noqa: ANN401
+    arguments: dict[str, Any] = {
+        "persona_id": "p1_owner_a",
+        "legacy_ref": "uploads/report.docx",
+        "origin": "produced",
+        "kind": "docx",
+        "display_name": "report.docx",
+        "media_type": "application/octet-stream",
+        "content": VersionContent(
+            workspace_path="uploads/report.docx", content_hash="a" * 32, size_bytes=7
+        ),
+        "source": "system",
+        "actor": "legacy",
+        **values,
+    }
+    return store.register_legacy(**arguments)
+
+
+def test_a_legacy_file_registers_once_and_then_is_found(engine: Engine) -> None:
+    store = PostgresFileVersionStore(engine, "owner_a")
+    first = _legacy(store)
+    again = _legacy(store)
+    assert (first.changed, again.changed) == (True, False)
+    assert again.file == first.file
+    assert again.version == first.version
+    assert first.version.workspace_path == "uploads/report.docx"  # the existing path
+    assert _rows(engine) == [(first.file.file_id, 1), (first.file.file_id, 1)]
+
+
+def test_a_pre_fv0_document_registers_once_by_its_doc_ref(engine: Engine) -> None:
+    store = PostgresFileVersionStore(engine, "owner_a")
+    values = {
+        "legacy_ref": "conversations/c_p1_owner_a/documents/d1.docx",
+        "origin": "uploaded",
+        "conversation_id": "c_p1_owner_a",
+        "document_ref": "d1",
+    }
+    first = _legacy(store, **values)
+    # The same document under another legacy spelling still converges on its doc key.
+    again = _legacy(store, **{**values, "legacy_ref": "conversations/x/../c_p1_owner_a/d1"})
+    assert (first.changed, again.changed, again.file.file_id) == (True, False, first.file.file_id)
+
+
+def test_racing_first_resolves_on_sqlite_register_exactly_one_file(engine: Engine) -> None:
+    store = PostgresFileVersionStore(engine, "owner_a")
+    barrier, outcomes = threading.Barrier(6), []
+
+    def _resolve() -> None:
+        barrier.wait()
+        outcomes.append(_legacy(store).changed)
+
+    threads = [threading.Thread(target=_resolve) for _ in range(6)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(outcomes) == [False] * 5 + [True]
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT count(*) FROM files")).scalar_one() == 1
+        assert conn.execute(text("SELECT count(*) FROM file_versions")).scalar_one() == 1
+
+
+def test_another_owner_cannot_register_into_this_persona(engine: Engine) -> None:
+    with pytest.raises(PersonaNotFoundError):
+        _legacy(PostgresFileVersionStore(engine, "owner_b"))
+    assert _rows(engine) == []

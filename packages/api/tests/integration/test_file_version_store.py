@@ -26,6 +26,7 @@ from sqlalchemy import create_engine, text
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from pathlib import Path
 
     from sqlalchemy.engine import Engine
 
@@ -324,3 +325,91 @@ def test_a_rollback_to_a_middle_version_records_exactly_its_bytes(
     assert rows[5][:3] != rows[to_version - 1][:3]
     assert rows[5][:3] != rows[to_version + 1][:3]
     assert (restored.version.content_hash, restored.file.head_version) == (rows[5][1], 5)
+
+
+# ----- Spec FV0 T9a: lazy registration races (D-FV0-02) ----------------------------------
+
+
+@pytest.mark.parametrize("round_", range(3))
+def test_racing_first_resolves_register_exactly_one_file(
+    seeded: Engine, app_engine: Engine, tmp_path: Path, round_: int
+) -> None:
+    """N first resolves of one legacy ref at once, through the real registrar (it reads
+    the legacy bytes through FileStorage): one file, one version, everyone gets it."""
+    from persona_api.services.file_registry import FileRegistrar
+    from persona_api.storage import LocalFileStorage
+
+    storage = LocalFileStorage(tmp_path)
+    storage.put("user_a/p_user_a/uploads/report.docx", b"legacy bytes")
+    barrier = threading.Barrier(WRITERS)
+    outcomes: dict[int, tuple[bool, str]] = {}
+
+    def _resolve(n: int) -> None:
+        registrar = FileRegistrar(
+            rls_engine=app_engine, file_storage=storage, owner_id="user_a", persona_id="p_user_a"
+        )
+        barrier.wait()
+        result = registrar.register_legacy(
+            "uploads/report.docx",
+            name="report.docx",
+            origin="produced",
+            source="system",
+            actor="legacy",
+        )
+        outcomes[n] = (result.changed, result.file.file_id)
+
+    threads = [threading.Thread(target=_resolve, args=(n,)) for n in range(WRITERS)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(changed for changed, _ in outcomes.values()) == [False] * (WRITERS - 1) + [
+        True
+    ], (round_, outcomes)
+    with seeded.connect() as conn:
+        files = conn.execute(text("SELECT id, legacy_ref FROM files")).all()
+        versions = conn.execute(text("SELECT file_id, workspace_path FROM file_versions")).all()
+    assert len(files) == 1
+    assert {file_id for _, file_id in outcomes.values()} == {files[0][0]}
+    assert [tuple(v) for v in versions] == [(files[0][0], "uploads/report.docx")]
+
+
+def test_racing_first_resolves_of_a_pre_fv0_document_register_one_file(
+    seeded: Engine, app_engine: Engine, tmp_path: Path
+) -> None:
+    """A T0 document from before FV0: its bytes are copied to files/ first, and the
+    document key (conversation, doc ref) converges the race."""
+    from persona_api.services.file_registry import FileRegistrar, version_path
+    from persona_api.storage import LocalFileStorage
+
+    storage = LocalFileStorage(tmp_path)
+    ref = "conversations/c_user_a/documents/d1.docx"
+    storage.put(f"user_a/p_user_a/{ref}", b"document bytes")
+    barrier = threading.Barrier(WRITERS)
+
+    def _resolve() -> None:
+        registrar = FileRegistrar(
+            rls_engine=app_engine, file_storage=storage, owner_id="user_a", persona_id="p_user_a"
+        )
+        barrier.wait()
+        registrar.register_legacy(
+            ref,
+            name="lease.docx",
+            origin="uploaded",
+            source="user",
+            actor="user_a",
+            conversation_id="c_user_a",
+            document_ref="d1",
+            copy=True,
+        )
+
+    threads = [threading.Thread(target=_resolve) for _ in range(WRITERS)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    with seeded.connect() as conn:
+        files = conn.execute(text("SELECT document_ref, legacy_ref FROM files")).all()
+        versions = conn.execute(text("SELECT workspace_path FROM file_versions")).scalars().all()
+    assert [tuple(f) for f in files] == [("d1", ref)]
+    assert versions == [version_path(b"document bytes", "lease.docx")]

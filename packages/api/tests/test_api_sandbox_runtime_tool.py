@@ -26,6 +26,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import pytest_asyncio
+from _file_rows import file_rows, seeded_engine
 from persona.sandbox.errors import (
     ProducedFileSizeError,
     SandboxQuotaExceededError,
@@ -33,6 +34,7 @@ from persona.sandbox.errors import (
 )
 from persona.sandbox.result import ExecutionResult, NetworkPolicy, ResourceLimits, SandboxFile
 from persona.sandbox.tool import make_code_execution_tool
+from persona.tools._sandbox import write_file_under_root
 from persona_api.sandbox import (
     SandboxRequestContext,
     make_pool_code_execution_tool,
@@ -40,6 +42,7 @@ from persona_api.sandbox import (
     set_sandbox_request_context,
 )
 from persona_api.sandbox.pool import SandboxPool
+from persona_api.services.file_registry import version_path
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -119,6 +122,8 @@ class _FakeSandbox:
         self.copy_roots.append(root)
         if self.copy_raises is not None:
             raise self.copy_raises
+        if root is not None:  # writes like the real backends: under root, no-follow
+            write_file_under_root(target_path, b"fake-bytes", root=root)
 
     async def read_produced_file_bytes(self, session_id: str, ref: str) -> bytes:
         self.read_calls.append((session_id, ref))
@@ -577,7 +582,9 @@ class TestWorkspaceRootPersisterWiring:
         Regression: a ``None`` conversation_id is filtered out of the
         conversation-scoped artifact walk, so the produced file persists on
         disk but never appears in the Files viewer. The ref basename gives the
-        viewer a human name instead of falling back to a hash.
+        viewer a human name instead of falling back to a hash. Since Spec FV0
+        T9a the file sits at ``files/<hash>/<name>`` and is registered, with the
+        conversation as its home.
         """
         from persona_api.services.artifact_metadata import read_artifact_sidecar
 
@@ -587,14 +594,11 @@ class TestWorkspaceRootPersisterWiring:
                 path="marketing_strategy.pdf", size_bytes=30030, media_type="application/pdf"
             ),
         )
-        rls_engine = object()
+        engine = seeded_engine(tmp_path / "community.db", conversations={"conv-42": "persona-A"})
         workspace_root = tmp_path / "workspaces"
-        # write_artifact_sidecar does not autocreate parents — the real persister
-        # creates them on copy; the fake copy is a no-op, so make uploads/ here.
-        (workspace_root / "alice" / "persona-A" / "uploads").mkdir(parents=True)
         tool = make_pool_code_execution_tool(
             pool=pool,
-            rls_engine=rls_engine,  # type: ignore[arg-type]
+            rls_engine=engine,
             persona_id="persona-A",
             workspace_root=workspace_root,
         )
@@ -606,12 +610,20 @@ class TestWorkspaceRootPersisterWiring:
         finally:
             reset_sandbox_request_context(token)
         assert not result.is_error
-        target = workspace_root / "alice" / "persona-A" / "uploads" / "marketing_strategy.pdf"
+        relative = version_path(b"fake-bytes", "marketing_strategy.pdf")
+        assert [a.workspace_path for a in result.artifacts] == [relative]
+        target = workspace_root / "alice" / "persona-A" / relative
         meta = read_artifact_sidecar(target, root=tmp_path)
         assert meta is not None
         assert meta.source == "generated"
         assert meta.conversation_id == "conv-42"
         assert meta.original_name == "marketing_strategy.pdf"
+        (row,) = file_rows(engine)
+        assert (row["conversation_id"], row["origin"], row["display_name"]) == (
+            "conv-42",
+            "produced",
+            "marketing_strategy.pdf",
+        )
 
 
 class TestCrossTurnIntermediateStaging:
@@ -706,8 +718,9 @@ class TestPersisterPolicyBareRefResolution:
       * ``intermediate/<name>.parquet`` (Spec 17 cross-turn cache) — stays
         at workspace root (consumed by ``_augmented_input_files_provider``
         on the next-turn dispatch).
-      * everything else — routes into ``uploads/<filename>.<ext>`` so the
-        slash-aware resolver's slash-less branch lands on the right path.
+      * everything else — since Spec FV0 T9a a registered file at
+        ``files/<hash>/<filename>.<ext>`` (closing R9-258); the ref has a slash,
+        which the resolver passes through.
 
     Each branch is a regression assertion (A + B preserve existing
     behaviour) OR the primary fix assertion (C). All three must hold for
@@ -810,7 +823,7 @@ class TestPersisterPolicyBareRefResolution:
         ],
     )
     @pytest.mark.asyncio
-    async def test_branch_c_bare_filename_routes_to_uploads(
+    async def test_branch_c_bare_filename_is_a_registered_file(
         self,
         pool_with_fake: tuple[SandboxPool, _FakeSandbox],
         tmp_path: Path,
@@ -836,11 +849,11 @@ class TestPersisterPolicyBareRefResolution:
                 media_type="application/octet-stream",
             ),
         )
-        rls_engine = object()
+        engine = seeded_engine(tmp_path / "community.db", conversations={"c-7": "persona-A"})
         workspace_root = tmp_path / "workspaces"
         tool = make_pool_code_execution_tool(
             pool=pool,
-            rls_engine=rls_engine,  # type: ignore[arg-type]
+            rls_engine=engine,
             persona_id="persona-A",
             workspace_root=workspace_root,
         )
@@ -855,9 +868,16 @@ class TestPersisterPolicyBareRefResolution:
         assert len(fake.copy_calls) == 1
         _session_id, ref, target = fake.copy_calls[0]
         assert ref == filename
-        # Bare ref routes to uploads/<filename> so the slash-aware resolver
-        # at image_service.fetch:300 lands on the right path.
-        assert target == workspace_root / "alice" / "persona-A" / "uploads" / filename
+        # Spec FV0 T9a (closing R9-258): copied out to a private scratch directory,
+        # then put at files/<hash>/<filename> and registered; never uploads/<filename>.
+        assert target.name == filename
+        assert not target.is_relative_to(workspace_root)
+        relative = version_path(b"fake-bytes", filename)
+        assert [a.workspace_path for a in result.artifacts] == [relative]
+        assert (workspace_root / "alice" / "persona-A" / relative).read_bytes() == b"fake-bytes"
+        assert not (workspace_root / "alice" / "persona-A" / "uploads" / filename).exists()
+        (row,) = file_rows(engine)
+        assert row["versions"][0]["workspace_path"] == relative
 
     @pytest.mark.asyncio
     async def test_charts_prefix_is_exact_match_not_substring(
@@ -876,11 +896,11 @@ class TestPersisterPolicyBareRefResolution:
         fake.produced_files = (
             SandboxFile(path="charts_archive/old.png", size_bytes=10, media_type="image/png"),
         )
-        rls_engine = object()
+        engine = seeded_engine(tmp_path / "community.db", conversations={"c-7": "persona-A"})
         workspace_root = tmp_path / "workspaces"
         tool = make_pool_code_execution_tool(
             pool=pool,
-            rls_engine=rls_engine,  # type: ignore[arg-type]
+            rls_engine=engine,
             persona_id="persona-A",
             workspace_root=workspace_root,
         )
@@ -894,11 +914,12 @@ class TestPersisterPolicyBareRefResolution:
         assert not result.is_error
         _session_id, ref, target = fake.copy_calls[0]
         assert ref == "charts_archive/old.png"
-        # Routes to uploads/charts_archive/old.png — NOT to /charts_archive/old.png.
-        assert (
-            target
-            == workspace_root / "alice" / "persona-A" / "uploads" / "charts_archive" / "old.png"
-        )
+        # Not a chart: a registered file at files/<hash>/old.png, never charts_archive/.
+        assert [a.workspace_path for a in result.artifacts] == [
+            version_path(b"fake-bytes", "old.png")
+        ]
+        assert not (workspace_root / "alice" / "persona-A" / "charts_archive").exists()
+        assert target.name == "old.png"
 
 
 # =================================================== image-workspace cascade (Part 4)

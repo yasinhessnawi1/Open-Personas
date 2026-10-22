@@ -986,6 +986,8 @@ class TestCsa2DispatcherCompatibility:
             # Fourth review finding 1: the caller may refuse a document that would wait
             # for the index, before anything is stored.
             "admit_retrieval",
+            # Spec FV0 T9a: the upload registers its file (version 1 under files/).
+            "registrar",
         }
         assert set(sig.parameters) == expected
 
