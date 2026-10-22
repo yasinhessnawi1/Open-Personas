@@ -365,12 +365,17 @@ class PageText(_Part):
 
 
 class FormField(_Part):
-    """A form field. ``value`` is text, or true or false for a checkbox."""
+    """A form field, by its fully qualified name. ``value`` is text, or true or false for
+    a checkbox; ``page`` is where its first widget sits."""
 
     name: str = Field(min_length=1)
     field_type: Literal["text", "checkbox", "radio", "choice", "signature", "other"]
-    value: StrictStr | StrictBool | None = None
-    options: tuple[str, ...] = ()
+    value: _Value | StrictBool | None = None
+    options: tuple[_Value, ...] = ()
+    read_only: bool = False
+    multiline: bool = False
+    max_length: int | None = Field(default=None, ge=0)
+    page: int | None = Field(default=None, ge=1)
 
 
 class PdfRead(_Read):
@@ -384,6 +389,8 @@ class PdfRead(_Read):
     annotation_count: int = Field(default=0, ge=0)
     encrypted: bool = False
     signed: bool = False
+    #: An XFA form: ``hybrid`` keeps AcroForm fields beside it, ``full`` has only XFA.
+    xfa: Literal["none", "hybrid", "full"] = "none"
 
 
 # ----- other --------------------------------------------------------------------------

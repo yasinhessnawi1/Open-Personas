@@ -271,6 +271,11 @@ def test_an_edit_writes_at_most_two_thousand_cells() -> None:
     row = {"op": "append_row", "cells": ["x"] * 1_000}
     with pytest.raises(ValidationError, match="2000 cells"):
         _edit("csv", row, row, {"op": "set_cell", "row": 1, "column": 1, "value": "y"})
+    fields = [{"name": f"f{n}", "value": "x"} for n in range(1_000)]
+    fill = {"op": "fill_fields", "fields": fields}
+    _edit("pdf", fill, fill)
+    with pytest.raises(ValidationError, match="2000 cells"):
+        _edit("pdf", fill, fill, {"op": "fill_fields", "fields": fields[:1]})
 
 
 def test_a_line_holds_no_line_break() -> None:

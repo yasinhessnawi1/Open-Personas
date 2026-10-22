@@ -479,13 +479,16 @@ PdfOperation = Annotated[FillFields, Field(discriminator="op")]
 
 
 def cell_writes(operations: tuple[object, ...]) -> int:
-    """How many cells ``operations`` write (csv and xlsx), for :data:`MAX_CELL_WRITES`."""
+    """How many cells (csv and xlsx) or form fields (pdf) ``operations`` write, for
+    :data:`MAX_CELL_WRITES`."""
     total = 0
     for op in operations:
         if isinstance(op, SetCell):
             total += 1
         elif isinstance(op, InsertRow | AppendRow | SetCells):
             total += len(op.cells)
+        elif isinstance(op, FillFields):
+            total += len(op.fields)
     return total
 
 

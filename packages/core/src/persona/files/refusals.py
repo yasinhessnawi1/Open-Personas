@@ -36,6 +36,8 @@ DamageReason = Literal[
     "strict_ooxml",
     "has_macros",
     "document_protected",
+    "xfa_form",
+    "broken_structure",
 ]
 
 UnsupportedReason = Literal[
@@ -59,6 +61,11 @@ UnsupportedReason = Literal[
     "sheet_referenced",
     "in_field",
     "layout_has_no_title",
+    "field_read_only",
+    "field_not_fillable",
+    "single_line_field",
+    "unsupported_characters",
+    "wrong_value_type",
 ]
 
 #: Why a read says a file is not editable: damage, or a kind with no engine.
@@ -153,6 +160,28 @@ REFUSAL_SENTENCES: dict[str, str] = {
         "This part of the file is written in a way the editor does not change safely, so it "
         "is not changed; it can still be read and downloaded."
     ),
+    "xfa_form": (
+        "This form is built with XFA, which keeps its own copy of the fields; filling only "
+        "the other copy would leave the two disagreeing, so it is not edited. It can still be "
+        "read and downloaded."
+    ),
+    "broken_structure": (
+        "This PDF's internal index is damaged; a viewer can still open it, but a change could "
+        "not be added to it safely. It can still be read and downloaded."
+    ),
+    "field_read_only": "That form field is read-only, so it is not filled.",
+    "field_not_fillable": (
+        "Only text fields and checkboxes are filled here; that field is a list, a signature or "
+        "a button."
+    ),
+    "single_line_field": (
+        "That form field holds one line, so text with a line break is not written into it."
+    ),
+    "unsupported_characters": (
+        "That form field's font cannot show some of the characters in the text, so it is not "
+        "written; plain Latin letters, digits and punctuation work."
+    ),
+    "wrong_value_type": "A text field takes text, and a checkbox takes true or false.",
     "layout_has_no_title": (
         "That layout has no title placeholder, so a slide made from it cannot take a title; "
         "choose a layout with one, or add the slide without a title."
