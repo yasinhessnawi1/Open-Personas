@@ -305,3 +305,39 @@ def test_a_part_in_another_encoding_keeps_every_character_through_the_real_pool(
     assert any("Ærøskøbing" in "".join(runs) for runs in new)
     part = zipfile.ZipFile(io.BytesIO(outcome.data)).read("word/document.xml")
     assert part.startswith(b'<?xml version="1.0" encoding="UTF-8"')
+
+
+# ----- Review A, B-1: replace_text keeps the run's other children ----------------------------
+
+_SPECIAL = (
+    "<w:p><w:r><w:t>co</w:t><w:noBreakHyphen/><w:t>op hy</w:t><w:softHyphen/><w:t>phen</w:t>"
+    '<w:ptab w:relativeTo="margin" w:alignment="right" w:leader="dot"/><w:t>DRAFT</w:t></w:r></w:p>'
+)
+
+
+def _with_first_paragraph(data: bytes, paragraph: str) -> bytes:
+    source, out = zipfile.ZipFile(io.BytesIO(data)), io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name in source.namelist():
+            body = source.read(name)
+            if name == "word/document.xml":
+                body = body.replace(b"<w:body>", b"<w:body>" + paragraph.encode(), 1)
+            archive.writestr(name, body)
+    return out.getvalue()
+
+
+def test_replace_text_keeps_special_children_through_the_real_pool() -> None:
+    data = _with_first_paragraph(_fixture("libreoffice_plain.docx"), _SPECIAL)
+    edit = _edit({"op": "replace_text", "paragraph": 1, "find": "DRAFT", "replace": "FINAL"})
+    outcome = _run(lambda pool: pool.edit_file(data, edit=edit, owner_id="u1"))
+    assert outcome.data == engine_for("docx").apply(data, edit).data
+    part = zipfile.ZipFile(io.BytesIO(outcome.data)).read("word/document.xml")
+    assert _SPECIAL.replace("DRAFT", "FINAL").encode() in part
+
+
+def test_a_match_taking_in_a_special_child_is_refused_through_the_real_pool() -> None:
+    data = _with_first_paragraph(_fixture("libreoffice_plain.docx"), _SPECIAL)
+    edit = _edit({"op": "replace_text", "paragraph": 1, "find": "co-op", "replace": "x"})
+    with pytest.raises(UnsupportedFileOperationError) as caught:
+        _run(lambda pool: pool.edit_file(data, edit=edit, owner_id="u1"))
+    assert (caught.value.reason, caught.value.operation_number) == ("unsupported_layout", 1)

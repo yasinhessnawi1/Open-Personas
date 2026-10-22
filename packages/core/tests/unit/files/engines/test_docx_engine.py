@@ -116,7 +116,9 @@ def test_the_engine_never_uses_python_docx_document_or_save_or_the_paragraph_set
         if isinstance(node, ast.Assign):
             for target in node.targets:
                 if isinstance(target, ast.Attribute) and target.attr == "text":
-                    assert "run" in ast.unparse(target.value), ast.unparse(target)
+                    # a run's text (the run setter), or one w:t's (replace_text, B-1)
+                    held = ast.unparse(target.value)
+                    assert "run" in held or held == "t_node", ast.unparse(target)
         if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("docx"):
             assert node.module == "docx.oxml.parser", node.module
     calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)]
@@ -775,3 +777,95 @@ def test_text_the_edit_did_not_name_must_read_as_before(
     with pytest.raises(CorruptDocumentError) as caught:
         DOCX.apply(data, edit("docx", _find_op(1, "one", "uno")))
     assert caught.value.context["reason"] == "untouched_text_changed"
+
+
+# ----- Review A, B-1: replace_text changes only the w:t holding the match --------------------
+
+SPECIAL = (
+    "<w:r><w:rPr><w:b/></w:rPr><w:t>co</w:t><w:noBreakHyphen/><w:t>op hy</w:t><w:softHyphen/>"
+    '<w:t>phen</w:t><w:ptab w:relativeTo="margin" w:alignment="right" w:leader="dot"/>'
+    "<w:t>DRAFT</w:t></w:r>"
+)
+
+
+def _first_run(data: bytes) -> str:
+    root = etree.fromstring(_parts(data)[DOCUMENT], _PLAIN)
+    run = root.find(f".//{{{W}}}r")
+    return re.sub(r' xmlns:\w+="[^"]*"', "", etree.tostring(run).decode())
+
+
+@pytest.mark.parametrize(
+    ("find", "replace", "expected"),
+    [
+        ("DRAFT", "FINAL", SPECIAL.replace("DRAFT", "FINAL")),  # Review A's case
+        ("op", "co", SPECIAL.replace("<w:t>op hy</w:t>", "<w:t>co hy</w:t>")),
+        ("hy", "", SPECIAL.replace("<w:t>op hy</w:t>", '<w:t xml:space="preserve">op </w:t>')),
+        ("co", "", SPECIAL.replace("<w:t>co</w:t>", "<w:t/>")),
+        (
+            "AF",
+            "a\tb",
+            SPECIAL.replace(
+                "<w:t>DRAFT</w:t>", "<w:t>DRa</w:t><w:tab/><w:t>bT</w:t>"
+            ),  # a tab in the replacement becomes w:tab, as the run setter writes it
+        ),
+        ("T", "\t", SPECIAL.replace("<w:t>DRAFT</w:t>", "<w:t>DRAF</w:t><w:tab/>")),
+    ],
+)
+def test_replace_text_keeps_the_runs_other_children(find: str, replace: str, expected: str) -> None:
+    """A non-breaking hyphen, a soft hyphen, a positional tab and the formatting stay."""
+    out = _apply(Docx(paragraph(SPECIAL)).build(), _find_op(1, find, replace))
+    assert _first_run(out) == expected
+
+
+@pytest.mark.parametrize(
+    "find",
+    [
+        "co-op",  # takes in the non-breaking hyphen
+        "-",  # is the non-breaking hyphen
+        "hyphen",  # crosses the soft hyphen, from one w:t into the next
+        "phen\tDR",  # takes in the positional tab
+        "\t",
+    ],
+)
+def test_a_match_that_takes_in_a_special_child_is_refused(find: str) -> None:
+    data = Docx(paragraph(SPECIAL)).build()
+    with pytest.raises(UnsupportedFileOperationError) as caught:
+        DOCX.apply(data, edit("docx", _find_op(1, find, "x")))
+    assert (caught.value.reason, caught.value.operation_number) == ("unsupported_layout", 1)
+
+
+def test_a_match_across_two_text_elements_of_one_run_is_refused() -> None:
+    data = Docx(paragraph("<w:r><w:t>ab</w:t><w:t>cd</w:t></w:r>")).build()
+    with pytest.raises(UnsupportedFileOperationError) as caught:
+        DOCX.apply(data, edit("docx", _find_op(1, "bc", "x")))
+    assert caught.value.reason == "unsupported_layout"
+    kept = _first_run(_apply(data, _find_op(1, "cd", "x")))
+    assert kept == "<w:r><w:t>ab</w:t><w:t>x</w:t></w:r>"
+
+
+def test_every_match_in_a_run_is_replaced_right_to_left() -> None:
+    run = "<w:r><w:t>a DRAFT b DRAFT</w:t><w:tab/><w:t>DRAFT c</w:t></w:r>"
+    out = _apply(Docx(paragraph(run)).build(), _find_op(1, "DRAFT", "FINAL\tX"))
+    assert _first_run(out) == (
+        "<w:r><w:t>a FINAL</w:t><w:tab/><w:t>X b FINAL</w:t><w:tab/><w:t>X</w:t><w:tab/>"
+        "<w:t>FINAL</w:t><w:tab/><w:t>X c</w:t></w:r>"
+    )
+    assert _texts(out) == [["a FINAL\tX b FINAL\tX\tFINAL\tX c"]]
+
+
+def test_one_refused_match_refuses_the_whole_operation() -> None:
+    """The first run's match is fine, the second run's takes in a non-breaking hyphen."""
+    data = Docx(paragraph("<w:r><w:t>so o-o</w:t></w:r>", SPECIAL)).build()
+    with pytest.raises(UnsupportedFileOperationError) as caught:
+        DOCX.apply(data, edit("docx", _find_op(1, "o-o", "x")))
+    assert caught.value.reason == "unsupported_layout"
+
+
+def test_replace_run_text_replaces_the_whole_run_as_limits_says() -> None:
+    """The run setter writes plain text: the stated behaviour of replace_run_text."""
+    out = _apply(Docx(paragraph(SPECIAL)).build(), _run_op(1, 1, "co-op\tFINAL"))
+    assert _first_run(out) == (
+        "<w:r><w:rPr><w:b/></w:rPr><w:t>co-op</w:t><w:tab/><w:t>FINAL</w:t></w:r>"
+    )
+    read = DOCX.inspect(Docx(paragraph(SPECIAL)).build(), None)
+    assert any("non-breaking hyphen" in line for line in read.limits)
