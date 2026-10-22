@@ -87,6 +87,7 @@ from persona_api.auth import AuthenticatedUser, get_current_user
 from persona_api.imagegen import service as imagegen_service
 from persona_api.middleware.rate_limit import rate_limit
 from persona_api.services import audit_service, persona_service
+from persona_api.services.file_registry import registrar_for
 
 if TYPE_CHECKING:
     from persona.imagegen.protocol import ImageBackend
@@ -301,6 +302,8 @@ async def post_imagegen(
             persona_visual_style=persona_visual_style,
             prompt=body.prompt,
             options=options,
+            # Spec FV0 T9a, ruling U1: the generated images are files (P16).
+            registrar=registrar_for(request.app.state, owner_id=user.id, persona_id=persona_id),
             # Spec M3 (T3a): real-cost billing — the shared pricing chain prices the
             # token-metered image model (estimate_catalog fallback when the response
             # carries no usage.cost); the ceiling is pre-deducted then trued-up to

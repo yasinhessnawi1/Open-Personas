@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import hashlib
 import mimetypes
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
 from persona.schema.tools import PersistedArtifact
@@ -32,8 +33,11 @@ from persona.schema.tools import PersistedArtifact
 from persona_api.sandbox import get_sandbox_request_context
 from persona_api.services.artifact_metadata import WorkspaceArtifactMetadata, utcnow
 from persona_api.services.artifact_storage import artifact_key, write_sidecar
+from persona_api.services.file_registry import FileRegistrar
 
 if TYPE_CHECKING:
+    from sqlalchemy import Engine
+
     from persona_api.storage import FileStorage
 
 __all__ = ["WorkspaceDirPersister"]
@@ -109,9 +113,12 @@ class WorkspaceDirPersister:
     the persona owner via the sandbox request context (D-28-X-persister-user-scope).
     """
 
-    def __init__(self, *, file_storage: FileStorage, persona_id: str) -> None:
+    def __init__(
+        self, *, file_storage: FileStorage, persona_id: str, rls_engine: Engine | None = None
+    ) -> None:
         self._file_storage = file_storage
         self._persona_id = persona_id
+        self._rls_engine = rls_engine
 
     async def persist(
         self,
@@ -154,6 +161,27 @@ class WorkspaceDirPersister:
                 original_name=_display_name_for(suggested_filename),
             ),
         )
+
+        if self._rls_engine is not None:
+            # Spec FV0 T9a (D-FV0-02): the persisted bytes are a new file, version 1 at
+            # their content-addressed path (nothing is copied). Its home conversation is
+            # the request's, when that is a conversation (a background run's is not).
+            registrar = FileRegistrar(
+                rls_engine=self._rls_engine,
+                file_storage=self._file_storage,
+                owner_id=ctx.owner_id,
+                persona_id=self._persona_id,
+            )
+            registrar.register_at(
+                relative,
+                data,
+                name=_display_name_for(suggested_filename) or PurePosixPath(relative).name,
+                origin="produced",
+                source="persona_self",
+                actor=self._persona_id,
+                media_type=mime_type,
+                conversation_id=registrar.home(ctx.conversation_id),
+            )
 
         return PersistedArtifact(
             workspace_path=relative,

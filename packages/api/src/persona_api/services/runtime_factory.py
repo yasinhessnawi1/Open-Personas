@@ -882,7 +882,11 @@ class RuntimeFactory:
         # §2.9). None when no workspace_root is configured (CLI / test path) ⇒
         # tools produce their pre-Spec-28 result shape (criterion #9).
         workspace_persister = (
-            WorkspaceDirPersister(file_storage=self._file_storage, persona_id=persona.persona_id)
+            WorkspaceDirPersister(
+                file_storage=self._file_storage,
+                persona_id=persona.persona_id,
+                rls_engine=self._engine,
+            )
             if self._file_storage is not None and persona.persona_id is not None
             else None
         )
@@ -937,6 +941,7 @@ class RuntimeFactory:
                     persona_id=persona.persona_id,
                     deferred_input_files_provider=provider,
                     workspace_root=self._workspace_root,
+                    file_storage=self._file_storage,
                 )
             )
         # Spec 15 T16 + Spec 25 §2.9 — register ``generate_image`` when an

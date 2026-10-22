@@ -63,6 +63,7 @@ from PIL import Image, UnidentifiedImageError
 from persona_api.services.artifact_storage import artifact_key
 
 if TYPE_CHECKING:
+    from persona_api.services.file_registry import FileRegistrar
     from persona_api.storage import FileStorage
 
 # Defence-in-depth: Pillow's own decompression-bomb guard. The pre-decode
@@ -144,6 +145,7 @@ def upload(
     declared_media_type: str,
     conversation_id: str | None = None,
     original_name: str | None = None,
+    registrar: FileRegistrar | None = None,
 ) -> ImageRef:
     """Validate + store an uploaded image; return its :class:`ImageRef`.
 
@@ -283,6 +285,21 @@ def upload(
             "F5 sidecar write failed (upload still succeeded)",
             workspace_path=relative,
             error=str(exc),
+        )
+
+    if registrar is not None:
+        # Spec FV0 T9a (D-FV0-02): an uploaded image is a file of kind ``other``, listed
+        # and never edited; version 1 is its content-addressed path, nothing is copied.
+        registrar.register_at(
+            relative,
+            file_bytes,
+            name=original_name or PurePosixPath(relative).name,
+            origin="uploaded",
+            source="user",
+            actor=owner_id,
+            media_type=declared_media_type,
+            conversation_id=registrar.home(conversation_id),
+            kind_other=True,
         )
 
     return ImageRef(

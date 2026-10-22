@@ -76,6 +76,7 @@ from persona_api.services import (
 )
 from persona_api.services.document_index import DocumentIndexBacklogFullError
 from persona_api.services.document_parsing import ParsedDocument
+from persona_api.services.file_registry import registrar_for
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -564,6 +565,7 @@ def _handle_task_attachment_upload(
             file_bytes=file_bytes,
             filename=filename,
             declared_media_type=declared_media_type,
+            registrar=registrar_for(request.app.state, owner_id=user.id, persona_id=persona_id),
         )
     except PersonaError as exc:
         raise _remap_attachment_error(exc) from exc
@@ -613,6 +615,7 @@ def _handle_image_upload(
             declared_media_type=declared_media_type,
             conversation_id=conversation_id,
             original_name=filename,
+            registrar=registrar_for(request.app.state, owner_id=user.id, persona_id=persona_id),
         )
     except PersonaError as exc:
         raise _remap_image_error(exc) from exc
@@ -896,6 +899,8 @@ def _store_and_audit_held(
         # Fourth review finding 1: at most MAX_PENDING_DOCUMENTS_PER_OWNER documents wait
         # for the index per owner; past it the upload is refused before anything is stored.
         admit_retrieval=(lambda: scheduler.admit(user.id)) if scheduler is not None else None,
+        # Spec FV0 T9a: the upload is a file, version 1 under files/, linked by doc ref.
+        registrar=registrar_for(request.app.state, owner_id=user.id, persona_id=persona_id),
     )
     audit_service.record(
         engine=request.app.state.rls_engine,

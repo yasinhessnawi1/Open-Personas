@@ -1,0 +1,252 @@
+"""Registering a file's version 1 where it comes in (Spec FV0 T9a, D-FV0-01 and D-FV0-02).
+
+Every producer that brings a file into a persona's world records it here, through the T8
+store (:class:`~persona_api.services.file_version_store.PostgresFileVersionStore`), so
+ownership and RLS hold the same way for all of them:
+
+- **Bytes that already sit at a content-addressed, immutable path** (``uploads/<hash><ext>``,
+  written by ``WorkspaceDirPersister``, the image upload and image generation) are
+  recorded where they are (:meth:`FileRegistrar.register_at`): nothing is copied.
+- **Bytes that sit at a mutable or by-name path** (a document's working copy, a
+  code-execution file, a task attachment, a Turn-into-file document) are put first at
+  ``files/<blake2b-16>/<name>`` through ``FileStorage`` (:meth:`FileRegistrar.put_version`,
+  D-FV0-18), then recorded (:meth:`FileRegistrar.register_new`). The 32-hex directory makes
+  the path unique per content; the name keeps the card's human name.
+- **Files from before FV0** register the first time they are resolved, inspected or edited
+  (:meth:`FileRegistrar.register_legacy`): version 1 is the existing path, recorded once
+  however many first resolves race.
+
+A put whose registration then fails leaves a content-addressed object that nothing names: a
+harmless duplicate, as D-FV0-19 allows.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import mimetypes
+from pathlib import PurePosixPath
+from typing import TYPE_CHECKING
+
+from persona.files.kinds import kind_for_name
+from persona.files.model import VersionContent
+
+from persona_api.services.artifact_storage import artifact_key
+from persona_api.services.file_version_store import PostgresFileVersionStore
+
+if TYPE_CHECKING:
+    from persona.files.model import EditResult, FileOrigin, VersionSource
+    from sqlalchemy import Engine
+
+    from persona_api.storage import FileStorage
+
+__all__ = [
+    "VERSIONS_PREFIX",
+    "FileRegistrar",
+    "content_hash",
+    "registrar_for",
+    "version_path",
+]
+
+#: Where versioned bytes live in a persona's workspace (D-FV0-01).
+VERSIONS_PREFIX = "files"
+
+_MAX_NAME = 255
+
+
+def content_hash(data: bytes) -> str:
+    """``blake2b(data, digest_size=16)`` as 32 lowercase hex digits (the contract's hash)."""
+    return hashlib.blake2b(data, digest_size=16).hexdigest()
+
+
+def _clean_name(name: str) -> str:
+    """The display name a version's path ends in: the last path segment, with no control
+    character, at most 255 characters, never empty."""
+    base = name.replace("\\", "/").rsplit("/", 1)[-1]
+    cleaned = "".join(c for c in base if ord(c) >= 32 and c != "\x7f").strip()
+    if cleaned in {"", ".", ".."}:
+        cleaned = "file"
+    if len(cleaned) > _MAX_NAME:
+        suffix = PurePosixPath(cleaned).suffix[:16]
+        cleaned = cleaned[: _MAX_NAME - len(suffix)] + suffix
+    return cleaned
+
+
+def version_path(data: bytes, name: str) -> str:
+    """The workspace-relative path of a version: ``files/<hash>/<name>``."""
+    return f"{VERSIONS_PREFIX}/{content_hash(data)}/{_clean_name(name)}"
+
+
+class FileRegistrar:
+    """Registers files for one owner and persona, through the T8 store."""
+
+    def __init__(
+        self, *, rls_engine: Engine, file_storage: FileStorage, owner_id: str, persona_id: str
+    ) -> None:
+        self._store = PostgresFileVersionStore(rls_engine, owner_id)
+        self._storage = file_storage
+        self._owner = owner_id
+        self._persona = persona_id
+
+    @property
+    def store(self) -> PostgresFileVersionStore:
+        return self._store
+
+    def home(self, conversation_id: str | None) -> str | None:
+        """The conversation a produced file belongs to: ``conversation_id`` if it is this
+        persona's conversation, else none (a background run's context names the run)."""
+        return self._store.conversation_of(self._persona, conversation_id)
+
+    def put_version(
+        self, data: bytes, name: str, *, media_type: str | None = None
+    ) -> VersionContent:
+        """Put ``data`` at ``files/<hash>/<name>`` through ``FileStorage`` (D-FV0-18)."""
+        relative = version_path(data, name)
+        self._storage.put(
+            artifact_key(self._owner, self._persona, relative),
+            data,
+            content_type=media_type or _media_type(name),
+        )
+        return VersionContent(
+            workspace_path=relative, content_hash=content_hash(data), size_bytes=len(data)
+        )
+
+    def register_new(  # noqa: PLR0913 - a file's identity and provenance
+        self,
+        data: bytes,
+        *,
+        name: str,
+        origin: FileOrigin,
+        source: VersionSource,
+        actor: str,
+        media_type: str | None = None,
+        conversation_id: str | None = None,
+        document_ref: str | None = None,
+        kind_other: bool = False,
+    ) -> EditResult:
+        """Put ``data`` at ``files/<hash>/<name>`` and record it as a new file."""
+        content = self.put_version(data, name, media_type=media_type)
+        return self._create(
+            content,
+            name=name,
+            origin=origin,
+            source=source,
+            actor=actor,
+            media_type=media_type,
+            conversation_id=conversation_id,
+            document_ref=document_ref,
+            kind_other=kind_other,
+        )
+
+    def register_at(  # noqa: PLR0913 - a file's identity and provenance
+        self,
+        relative: str,
+        data: bytes,
+        *,
+        name: str,
+        origin: FileOrigin,
+        source: VersionSource,
+        actor: str,
+        media_type: str | None = None,
+        conversation_id: str | None = None,
+        kind_other: bool = False,
+    ) -> EditResult:
+        """Record bytes already put at a content-addressed, immutable ``relative`` path."""
+        content = VersionContent(
+            workspace_path=relative, content_hash=content_hash(data), size_bytes=len(data)
+        )
+        return self._create(
+            content,
+            name=name,
+            origin=origin,
+            source=source,
+            actor=actor,
+            media_type=media_type,
+            conversation_id=conversation_id,
+            document_ref=None,
+            kind_other=kind_other,
+        )
+
+    def register_legacy(  # noqa: PLR0913 - a file's identity and provenance
+        self,
+        ref: str,
+        *,
+        name: str,
+        origin: FileOrigin,
+        source: VersionSource,
+        actor: str,
+        media_type: str | None = None,
+        conversation_id: str | None = None,
+        document_ref: str | None = None,
+        copy: bool = False,
+    ) -> EditResult:
+        """Register a file from before FV0 the first time it is met (D-FV0-02).
+
+        ``ref`` is its existing workspace-relative path. Version 1 points at it, unless
+        ``copy`` (a pre-FV0 T0 document, whose path is the head's working copy and will be
+        overwritten by an edit): then its bytes are put at ``files/<hash>/<name>`` first.
+        Idempotent and race-safe: the store's ``register_legacy``.
+        """
+        data = self._storage.get(artifact_key(self._owner, self._persona, ref))
+        content = (
+            self.put_version(data, name, media_type=media_type)
+            if copy
+            else VersionContent(
+                workspace_path=ref, content_hash=content_hash(data), size_bytes=len(data)
+            )
+        )
+        return self._store.register_legacy(
+            persona_id=self._persona,
+            legacy_ref=ref,
+            origin=origin,
+            kind=kind_for_name(name),
+            display_name=_clean_name(name),
+            media_type=media_type or _media_type(name),
+            content=content,
+            source=source,
+            actor=actor,
+            conversation_id=conversation_id,
+            document_ref=document_ref,
+        )
+
+    def _create(  # noqa: PLR0913 - a file's identity and provenance
+        self,
+        content: VersionContent,
+        *,
+        name: str,
+        origin: FileOrigin,
+        source: VersionSource,
+        actor: str,
+        media_type: str | None,
+        conversation_id: str | None,
+        document_ref: str | None,
+        kind_other: bool,
+    ) -> EditResult:
+        return self._store.create_file(
+            persona_id=self._persona,
+            origin=origin,
+            kind="other" if kind_other else kind_for_name(name),
+            display_name=_clean_name(name),
+            media_type=media_type or _media_type(name),
+            content=content,
+            source=source,
+            actor=actor,
+            conversation_id=conversation_id,
+            document_ref=document_ref,
+        )
+
+
+def _media_type(name: str) -> str:
+    return mimetypes.guess_type(name)[0] or "application/octet-stream"
+
+
+def registrar_for(state: object, *, owner_id: str, persona_id: str) -> FileRegistrar | None:
+    """The registrar for an app's ``state`` (its owner-scoped engine and storage), or
+    ``None`` when the app has no engine (a unit test that set ``rls_engine`` to ``None``;
+    a served app always has one, Postgres or the community SQLite)."""
+    engine = getattr(state, "rls_engine", None)
+    storage = getattr(state, "file_storage", None)
+    if engine is None or storage is None:
+        return None
+    return FileRegistrar(
+        rls_engine=engine, file_storage=storage, owner_id=owner_id, persona_id=persona_id
+    )

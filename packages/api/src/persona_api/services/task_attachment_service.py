@@ -35,6 +35,7 @@ from persona_api.services.artifact_storage import artifact_key, write_sidecar
 from persona_api.services.image_service import MAX_UPLOAD_BYTES
 
 if TYPE_CHECKING:
+    from persona_api.services.file_registry import FileRegistrar
     from persona_api.storage import FileStorage
 
 __all__ = ["MAX_ATTACHMENT_BYTES", "TaskAttachmentRef", "upload"]
@@ -71,6 +72,7 @@ def upload(
     file_bytes: bytes,
     filename: str,
     declared_media_type: str = "",
+    registrar: FileRegistrar | None = None,
 ) -> TaskAttachmentRef:
     """Store an attached document under the persona's workspace and describe it back.
 
@@ -81,6 +83,8 @@ def upload(
         file_bytes: The raw bytes from the multipart upload.
         filename: The client-supplied name; its extension decides acceptance.
         declared_media_type: The multipart part's media type, when it had one.
+        registrar: Records the attachment as a file (Spec FV0 T9a, D-FV0-02):
+            ``origin='uploaded'``, version 1 at its content-addressed path, no copy.
 
     Returns:
         The :class:`TaskAttachmentRef` the task contract carries.
@@ -109,6 +113,17 @@ def upload(
     relative = f"{_UPLOAD_DIR_NAME}/{ref}{suffix}"
     key = artifact_key(owner_id, persona_id, relative)
     file_storage.put(key, file_bytes, content_type=declared_media_type or None)
+
+    if registrar is not None:
+        registrar.register_at(
+            relative,
+            file_bytes,
+            name=filename,
+            origin="uploaded",
+            source="user",
+            actor=owner_id,
+            media_type=declared_media_type or None,
+        )
 
     write_sidecar(
         file_storage,

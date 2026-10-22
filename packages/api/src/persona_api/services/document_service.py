@@ -111,6 +111,7 @@ if TYPE_CHECKING:
     from persona_runtime.prompt import DocumentContext
 
     from persona_api.services.document_index import DocumentIndexScheduler
+    from persona_api.services.file_registry import FileRegistrar
     from persona_api.storage import FileStorage
 
 __all__ = [
@@ -432,6 +433,7 @@ def upload(
     filename: str,
     parsed: ParsedDocument,
     admit_retrieval: Callable[[], None] | None = None,
+    registrar: FileRegistrar | None = None,
 ) -> DocumentRef:
     """Store an upload that has already been parsed. Returns the reference.
 
@@ -455,6 +457,11 @@ def upload(
         admit_retrieval: Called before anything is stored when the document will be
             indexed (retrieval); it raises to refuse the upload (the owner's index
             backlog is full, fourth review finding 1).
+        registrar: Records the upload as a file (Spec FV0 T9a, D-FV0-02): version 1 at
+            ``files/<hash>/<name>``, ``origin='uploaded'``, linked by ``document_ref``.
+            The document directory stays the head's working copy. Done after the
+            original and its text are stored and before the ``.meta.json`` that lists
+            the document, so a listed document always has its file.
 
     Returns:
         :class:`DocumentRef` with the strategy and metadata. A scanned PDF returns like
@@ -523,6 +530,16 @@ def upload(
         # before the ``.meta.json`` that lists the document, so a listed document has
         # its text.
         _store_text(file_storage, key, parse_result.sections)
+    if registrar is not None:
+        registrar.register_new(
+            file_bytes,
+            name=_safe_filename(filename),
+            origin="uploaded",
+            source="user",
+            actor=owner_id,
+            conversation_id=conversation_id,
+            document_ref=doc_ref,
+        )
     # The ``.meta.json`` DocumentRef sidecar — a SIBLING object (list works on S3).
     file_storage.put(f"{key}{SPEC_14_SIDECAR_SUFFIX}", ref.model_dump_json().encode("utf-8"))
     # Spec 35: ALSO register the upload as a conversation ARTIFACT via the distinct
