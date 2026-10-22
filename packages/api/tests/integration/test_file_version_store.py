@@ -479,3 +479,45 @@ def test_a_persona_write_never_records_a_file_at_a_path_another_file_uses(
     with seeded.connect() as conn:
         assert conn.execute(text("SELECT count(*) FROM files")).scalar_one() == 1
     assert store.file_for_ref("p_user_a", _content(1).workspace_path, "c_user_a") == users
+
+
+def test_a_persona_edit_is_kept_off_an_uploads_path_but_may_share_its_own(
+    seeded: Engine,  # noqa: ARG001 - the rows it seeds
+    app_engine: Engine,
+) -> None:
+    """Review B third pass, D-1 and D-4, as the app role: ``append_version`` refuses a
+    persona's edit onto an upload's path, and lets it share the persona's own output's;
+    the reference check folds ``ı`` like an upcasing disk."""
+    from persona_api.services.file_version_store import PathInUseError  # noqa: PLC0415
+
+    store = PostgresFileVersionStore(app_engine, "user_a")
+    users = _create(store, origin="uploaded", source="user", actor="user_a")
+    own = _create(store, content=_content(2))
+    mine = _create(store, content=_content(3))
+    with pytest.raises(PathInUseError) as taken:
+        store.append_version(
+            mine,
+            base_version=1,
+            content=_content(1),
+            source="persona_self",
+            actor="p_user_a",
+            exclusive_path=True,
+        )
+    assert taken.value.file_id == users
+    shared = store.append_version(
+        mine,
+        base_version=1,
+        content=_content(2),
+        source="persona_self",
+        actor="p_user_a",
+        exclusive_path=True,
+    )
+    assert (shared.version.version, shared.version.workspace_path) == (
+        2,
+        _content(2).workspace_path,
+    )
+    assert own != mine
+    removed: list[str] = []
+    dotless = "fıles/" + _content(1).workspace_path.split("/", 1)[1]
+    assert not store.remove_if_unreferenced("p_user_a", dotless, lambda: removed.append("x"))
+    assert removed == []

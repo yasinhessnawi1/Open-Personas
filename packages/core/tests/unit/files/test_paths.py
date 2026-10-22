@@ -7,6 +7,7 @@ from persona.files.paths import (
     PROTECTED_PATH_SENTENCE,
     NonCanonicalRefError,
     canonical_ref,
+    fold,
     protected_name_reason,
     protected_path_reason,
 )
@@ -148,3 +149,50 @@ def test_the_refusal_names_file_edit() -> None:
     assert "use file_edit" in PROTECTED_PATH_SENTENCE
     assert chr(0x2014) not in PROTECTED_PATH_SENTENCE  # no em dash
     assert chr(0x2013) not in PROTECTED_PATH_SENTENCE  # no en dash
+
+
+# ----- Review B third pass, D-3: one fold -------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "folded"),
+    [
+        ("files", "files"),
+        ("FILES", "files"),
+        ("fıles", "files"),  # dotless i: NTFS upcases it to I
+        ("FİLES", "files"),  # dotted capital I: the dot is a combining mark
+        ("ﬁles", "files"),  # the fi ligature
+        ("ｆｉｌｅｓ", "files"),  # fullwidth
+        ("uploaḋs", "uploads"),  # d with a dot above
+        ("uploadsſ", "uploadss"),  # the long s
+        ("K", "k"),  # the Kelvin sign
+        ("Straße", "strasse"),
+    ],
+)
+def test_the_fold_maps_names_as_a_case_insensitive_disk_may(text: str, folded: str) -> None:
+    assert fold(text) == folded
+
+
+@pytest.mark.parametrize(
+    "ref",
+    [
+        f"fıles/{_HASH}/notes.txt",
+        f"FİLES/{_HASH}/notes.txt",
+        f"ﬁles/{_HASH}/notes.txt",
+        f"uploadſ/{_HASH}.png",
+        f"files/{_HASH[:-1]}ｆ/notes.txt",  # a fullwidth hex digit
+    ],
+)
+def test_no_unicode_spelling_of_a_product_path_is_canonical(ref: str) -> None:
+    with pytest.raises(NonCanonicalRefError) as refused:
+        canonical_ref(ref)
+    assert refused.value.reason == "letter_case"
+
+
+@pytest.mark.parametrize("name", ["notes.txt.ındex.json", "notes.txt.METÂ.json", "a.f5.json…"])
+def test_a_sidecar_name_in_any_spelling_is_one(name: str) -> None:
+    assert protected_name_reason(name) == "sidecar"
+
+
+def test_a_documents_folder_in_any_spelling_is_protected() -> None:
+    assert protected_path_reason("conversations/c/documénts/x.txt") == "document"
