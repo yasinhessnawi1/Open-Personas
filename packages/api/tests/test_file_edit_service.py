@@ -43,6 +43,12 @@ if TYPE_CHECKING:
     from persona.stores.embedder import Embedder
 
 _EDIT: TypeAdapter[Any] = TypeAdapter(FileEdit)
+#: A 1x1 PNG.
+_PNG = bytes.fromhex(
+    "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de"
+    "0000000c49444154789c63f8cfc0000003010100c9fe92ef0000000049454e44ae"
+    "426082"
+)
 _FIXTURES = Path(__file__).resolve().parents[2] / "core" / "tests" / "fixtures"
 _YAML = (
     "schema_version: '1.0'\n"
@@ -91,10 +97,15 @@ class _World:
         with self.state.rls_engine.connect() as conn:
             return str(conn.execute(text("SELECT owner_id FROM personas")).scalar_one())
 
-    def service(self, editor: Any = None, **seams: Any) -> FileEditService:  # noqa: ANN401
+    def service(
+        self,
+        editor: Any = None,  # noqa: ANN401
+        file_storage: Any = None,  # noqa: ANN401
+        **seams: Any,  # noqa: ANN401
+    ) -> FileEditService:
         return FileEditService(
             rls_engine=self.state.rls_engine,
-            file_storage=self.state.file_storage,
+            file_storage=file_storage or self.state.file_storage,
             editor=editor or self.state.document_parser,
             on_version=self._notice,
             **seams,
@@ -399,3 +410,57 @@ def test_the_consent_seam_runs_before_any_worker_and_refuses_with_nothing_record
     assert calls == []
     (row,) = world.rows()
     assert [v["version"] for v in row["versions"]] == [1]
+
+
+def test_a_put_that_fails_records_no_version(world: _World) -> None:
+    """The bytes go in before the compare-and-set: a version never names bytes not there."""
+    ref = world.upload("notes.txt", b"a\n", "text/plain")
+    real = world.state.file_storage
+
+    class _FailingPut:
+        def __getattr__(self, name: str) -> Any:  # noqa: ANN401
+            return getattr(real, name)
+
+        def put(self, key: str, data: bytes, *, content_type: str | None = None) -> str:
+            if "/files/" in key:
+                raise OSError
+            return str(real.put(key, data, content_type=content_type))
+
+    with pytest.raises(OSError):  # noqa: PT011 - the storage's own failure, untouched
+        world.edit(
+            ref,
+            _edit("txt", {"op": "append_text", "text": "b\n"}),
+            file_storage=_FailingPut(),
+        )
+    (row,) = world.rows()
+    assert (row["head_version"], [v["version"] for v in row["versions"]]) == (1, [1])
+    assert world.bytes_at(ref) == b"a\n"
+    assert world.notices == []
+
+
+def test_an_edit_of_another_kind_or_of_a_kind_with_no_engine_is_refused_before_the_worker(
+    world: _World,
+) -> None:
+    ref = world.upload("ledger.csv", b"a,b\r\n1,2\r\n", "text/csv")
+    image = world.client.post(
+        f"/v1/personas/{world.pid}/uploads",
+        files={"file": ("dot.png", _PNG, "image/png")},
+        data={"conversation_id": world.conv},
+    )
+    assert image.status_code == 201, image.text
+    calls: list[str] = []
+
+    class _Spy:
+        async def edit_file(self, data: bytes, **kwargs: Any) -> Any:  # noqa: ANN401
+            calls.append("edit")
+            return await world.state.document_parser.edit_file(data, **kwargs)
+
+    text_edit = _edit("txt", {"op": "append_text", "text": "x\n"})
+    with pytest.raises(UnsupportedFileOperationError) as other_kind:
+        world.edit(ref, text_edit, editor=_Spy())
+    with pytest.raises(UnsupportedFileOperationError) as no_engine:
+        world.edit(image.json()["workspace_path"], text_edit, editor=_Spy())
+    assert (other_kind.value.kind, other_kind.value.reason) == ("csv", "unknown_operation")
+    assert (no_engine.value.kind, no_engine.value.reason) == ("other", "not_editable_kind")
+    assert calls == []
+    assert all(len(row["versions"]) == 1 for row in world.rows())
