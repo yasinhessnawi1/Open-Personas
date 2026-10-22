@@ -51,7 +51,7 @@ from persona.files.errors import (
 )
 from persona.files.kinds import EDITABLE_KINDS
 from persona.files.limits import edit_byte_cap
-from persona.files.model import EditResult
+from persona.files.model import EditResult, ResolvedRef
 from persona.logging import get_logger
 
 from persona_api.middleware.rls_context import current_user_id
@@ -282,6 +282,24 @@ class FileEditService:
         if file_id is None:
             file_id = self._register(owner_id, persona_id, ref)
         return store.get_file(file_id)
+
+    def resolved(
+        self, *, owner_id: str, persona_id: str, ref: str, conversation_id: str | None = None
+    ) -> ResolvedRef:
+        """What a workspace ref names (D-FV0-03): the file (registered lazily if need be),
+        and the version the ref is, the latest one stored at that path; a document's
+        working copy, which is no version's path, is the head. Synchronous.
+
+        Raises:
+            PersonaNotFoundError: Nothing this owner and persona can see.
+        """
+        file = self.resolve(
+            owner_id=owner_id, persona_id=persona_id, file=ref, conversation_id=conversation_id
+        )
+        path = ref if _is_file_id(ref) else _normalised(ref)
+        versions = PostgresFileVersionStore(self._engine, owner_id).versions(file.file_id)
+        at_path = [v.version for v in versions if v.workspace_path == path]
+        return ResolvedRef(file=file, version=max(at_path) if at_path else file.head_version)
 
     # ----- the steps ------------------------------------------------------------------------
 

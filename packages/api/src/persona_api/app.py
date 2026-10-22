@@ -91,6 +91,7 @@ from persona_api.routes import (
     connectors,
     conversations,
     documents,
+    files,
     health,
     imagegen,
     mcp_servers,
@@ -1409,6 +1410,7 @@ def _register_routers(app: FastAPI) -> None:
     app.include_router(uploads.router)
     app.include_router(imagegen.router)
     app.include_router(artifacts.router)
+    app.include_router(files.router)  # Spec FV0 T13: files, versions, edits, rollback
     app.include_router(mcp_servers.router)  # spec 30: bring-your-own MCP
     app.include_router(memory.router)  # spec K5: the knowledge-graph UI ("Memory")
     app.include_router(connectors.router)  # spec C6: connector management front-door

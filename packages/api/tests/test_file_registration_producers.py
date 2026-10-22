@@ -11,6 +11,7 @@ and ``unit/test_file_extract_render.py``.
 from __future__ import annotations
 
 import base64
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -21,8 +22,6 @@ from persona_api.config import APIConfig, Edition
 from persona_api.services.file_registry import content_hash, version_path
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from fastapi import FastAPI
     from persona.stores.embedder import Embedder
 
@@ -313,12 +312,16 @@ async def test_an_old_by_name_ref_and_a_new_produced_ref_both_serve(client: Test
     from persona_api.sandbox.pool import SandboxPool  # noqa: PLC0415
     from persona_api.services.artifact_storage import artifact_key  # noqa: PLC0415
 
+    # Real office bytes: a docx is served only after its structure check (T13, R9-149).
+    fixtures = Path(__file__).resolve().parents[2] / "core" / "tests" / "fixtures" / "docx"
+    old_bytes = (fixtures / "libreoffice_plain.docx").read_bytes()
+    new_bytes = (fixtures / "libreoffice_combined.docx").read_bytes()
     pid, conv = _persona_and_conversation(client)
     state = client.app.state  # type: ignore[attr-defined]
     owner = state.config.community_owner_id
     # A file a code run saved by name before FV0, as durable history still names it.
-    state.file_storage.put(artifact_key(owner, pid, "uploads/report.docx"), b"old bytes")
-    pool = SandboxPool(sandbox=_CopyingSandbox("report.docx", b"new bytes"))
+    state.file_storage.put(artifact_key(owner, pid, "uploads/report.docx"), old_bytes)
+    pool = SandboxPool(sandbox=_CopyingSandbox("report.docx", new_bytes))
     tool = make_pool_code_execution_tool(
         pool=pool,
         rls_engine=state.rls_engine,
@@ -334,12 +337,12 @@ async def test_an_old_by_name_ref_and_a_new_produced_ref_both_serve(client: Test
         await pool.aclose()
     assert not result.is_error, result.content
     (artifact,) = result.artifacts
-    assert artifact.workspace_path == version_path(b"new bytes", "report.docx")
+    assert artifact.workspace_path == version_path(new_bytes, "report.docx")
 
     old = client.get(f"/v1/personas/{pid}/uploads/uploads/report.docx")
     new = client.get(f"/v1/personas/{pid}/uploads/{artifact.workspace_path}")
-    assert (old.status_code, old.content) == (200, b"old bytes")  # not overwritten (R9-258)
-    assert (new.status_code, new.content) == (200, b"new bytes")
+    assert (old.status_code, old.content) == (200, old_bytes)  # not overwritten (R9-258)
+    assert (new.status_code, new.content) == (200, new_bytes)
     (row,) = _rows(client)
     assert (row["origin"], row["conversation_id"]) == ("produced", conv)
 

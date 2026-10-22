@@ -57,6 +57,7 @@ import struct
 import xml.parsers.expat
 import zipfile
 import zlib
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, BinaryIO
 
 from persona.documents.errors import CorruptDocumentError
@@ -72,6 +73,7 @@ __all__ = [
     "MAX_XML_ELEMENTS",
     "MAX_XML_PART_BYTES",
     "check_ooxml_archive",
+    "check_ooxml_directory",
     "is_encrypted_office_file",
 ]
 
@@ -128,7 +130,9 @@ def _safe_name(name: str) -> str:
     return "".join(c for c in name if ord(c) >= 32 and ord(c) != 127)[:_NAME_LIMIT]
 
 
-def _refuse(reason: str, *, document_format: str, path: Path, **extra: str) -> CorruptDocumentError:
+def _refuse(
+    reason: str, *, document_format: str, path: Path | PurePosixPath, **extra: str
+) -> CorruptDocumentError:
     """Build the refusal every check raises, with the standard document error context."""
     return CorruptDocumentError(
         f"{document_format} file refused: {reason.replace('_', ' ')}",
@@ -281,7 +285,118 @@ def check_ooxml_archive(path: Path, *, document_format: str) -> None:
             )
 
 
-def _check_directory(entries: list[zipfile.ZipInfo], *, document_format: str, path: Path) -> None:
+#: The end of central directory record, its fixed size, and the longest comment after it.
+_EOCD_MAGIC = b"PK\x05\x06"
+_EOCD = struct.Struct("<4s4H2LH")
+_MAX_COMMENT = 0xFFFF
+#: The Zip64 end of central directory locator, just before the classic record, and the
+#: Zip64 record it points to.
+_ZIP64_LOCATOR_MAGIC = b"PK\x06\x07"
+_ZIP64_LOCATOR = struct.Struct("<4sLQL")
+_ZIP64_EOCD_MAGIC = b"PK\x06\x06"
+_ZIP64_EOCD = struct.Struct("<4sQ2H2L4Q")
+#: One central directory record's fixed part.
+_CENTRAL_MAGIC = b"PK\x01\x02"
+_CENTRAL = struct.Struct("<4s6H3L5H2L")
+#: The Zip64 extra field that carries a size too large for its 32-bit field.
+_ZIP64_EXTRA_ID = 0x0001
+_FULL_32 = 0xFFFFFFFF
+#: Bit 11 of the flags: the entry's name is UTF-8 (else CP437).
+_UTF8_FLAG = 0x800
+
+
+def check_ooxml_directory(data: bytes, *, document_format: str, name: str) -> None:
+    """Refuse Office bytes whose zip directory is shaped like an attack, before serving
+    them (D-FV0-23, R9-149): the first stage of :func:`check_ooxml_archive`, in memory.
+
+    Nothing is decompressed: the central directory is read record by record with
+    :mod:`struct`, stopping at :data:`MAX_ARCHIVE_ENTRIES` plus one, so the cost is bounded
+    by the entry limit, never by what the directory claims. (:mod:`zipfile` builds an object
+    for every record a directory holds before anyone can count them.) The same refusals as
+    the parse path's first stage: data before the archive, too many entries, duplicate
+    names, encrypted entries, a compression other than stored or deflate, declared sizes
+    over the limits, a missing ``[Content_Types].xml``; and a directory that does not fit
+    the bytes.
+
+    Raises:
+        CorruptDocumentError: With ``context["reason"]`` as :func:`check_ooxml_archive`'s
+            first stage gives it.
+    """
+    path = PurePosixPath(name)
+    if not data.startswith(_LOCAL_HEADER_MAGIC):
+        raise _refuse("not_a_zip", document_format=document_format, path=path)
+    entries = _directory_entries(data, document_format=document_format, path=path)
+    _check_directory(entries, document_format=document_format, path=path)
+
+
+def _directory_entries(
+    data: bytes, *, document_format: str, path: PurePosixPath
+) -> list[zipfile.ZipInfo]:
+    """The central directory's entries, read without :mod:`zipfile`, at most one past the
+    entry limit."""
+
+    def broken() -> CorruptDocumentError:
+        return _refuse("not_a_zip", document_format=document_format, path=path)
+
+    eocd = data.rfind(_EOCD_MAGIC, max(0, len(data) - _EOCD.size - _MAX_COMMENT))
+    if eocd < 0 or eocd + _EOCD.size > len(data):
+        raise broken()
+    _, _, _, _, count, size, offset, _ = _EOCD.unpack_from(data, eocd)
+    if _FULL_32 in (size, offset) or count == 0xFFFF:
+        locator = eocd - _ZIP64_LOCATOR.size
+        if locator < 0 or data[locator : locator + 4] != _ZIP64_LOCATOR_MAGIC:
+            raise broken()
+        record = _ZIP64_LOCATOR.unpack_from(data, locator)[2]
+        if record + _ZIP64_EOCD.size > len(data) or data[record : record + 4] != _ZIP64_EOCD_MAGIC:
+            raise broken()
+        fields = _ZIP64_EOCD.unpack_from(data, record)
+        size, offset = fields[8], fields[9]
+    if offset + size > len(data):
+        raise broken()
+    entries: list[zipfile.ZipInfo] = []
+    at, end = offset, offset + size
+    while at < end:
+        if len(entries) > MAX_ARCHIVE_ENTRIES:
+            break  # one past the limit is enough for the directory check to refuse
+        if at + _CENTRAL.size > end or data[at : at + 4] != _CENTRAL_MAGIC:
+            raise broken()
+        fields = _CENTRAL.unpack_from(data, at)
+        flags, method = fields[3], fields[4]
+        file_size, name_len, extra_len, comment_len = fields[9], fields[10], fields[11], fields[12]
+        name_at = at + _CENTRAL.size
+        extra_at = name_at + name_len
+        after = extra_at + extra_len + comment_len
+        if after > end:
+            raise broken()
+        raw = data[name_at:extra_at]
+        entry = zipfile.ZipInfo(raw.decode("utf-8" if flags & _UTF8_FLAG else "cp437"))
+        entry.flag_bits = flags
+        entry.compress_type = method
+        entry.file_size = (
+            _zip64_size(data[extra_at : extra_at + extra_len])
+            if file_size == _FULL_32
+            else file_size
+        )
+        entries.append(entry)
+        at = after
+    return entries
+
+
+def _zip64_size(extra: bytes) -> int:
+    """The uncompressed size a Zip64 extra field carries (its first value), or the
+    largest size there is when the field is missing, which the size limit refuses."""
+    at = 0
+    while at + 4 <= len(extra):
+        header, length = struct.unpack_from("<2H", extra, at)
+        if header == _ZIP64_EXTRA_ID and length >= 8 and at + 4 + 8 <= len(extra):
+            return int(struct.unpack_from("<Q", extra, at + 4)[0])
+        at += 4 + length
+    return 2**64 - 1
+
+
+def _check_directory(
+    entries: list[zipfile.ZipInfo], *, document_format: str, path: Path | PurePosixPath
+) -> None:
     """Refuse on what the central directory declares, before anything is decompressed."""
     if len(entries) > MAX_ARCHIVE_ENTRIES:
         raise _refuse(

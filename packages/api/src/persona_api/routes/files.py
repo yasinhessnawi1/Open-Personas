@@ -1,0 +1,397 @@
+"""A persona's files and their versions over HTTP (Spec FV0 T13, D-FV0-23).
+
+Every route is owner-scoped and runs the persona-visibility pre-flight first, so another
+owner's persona answers 404 exactly as a persona that does not exist, before any file is
+looked at. Edits and rollbacks are the user's own (``source='user'``), through the one
+:class:`~persona_api.services.file_edit_service.FileEditService` the persona's tool uses
+too; the service records the ``file.edit`` audit row.
+
+- ``GET .../files/resolve?ref=``: the file and version a workspace ref names, with D-FV0-23's
+  rule when a path is shared (the request's conversation's file, else the most recent);
+  a ref no file names registers lazily (D-FV0-02).
+- ``GET .../files/{file_id}``: the file and its head.
+- ``GET .../files/{file_id}/versions``: every version, oldest first.
+- ``GET .../files/{file_id}/versions/{n}/content``: version ``n``'s bytes, served by the
+  same function and header rules as the uploads serve route (``nosniff``, attachment for
+  office types after their structure check, the immutable cache for ``files/`` refs).
+- ``POST .../files/{file_id}/edits``: the kind's ``FileEdit``; its ``base_version`` must be
+  the head, else 409 with the head.
+- ``POST .../files/{file_id}/rollback``: a new head with version K's bytes.
+
+The contract's refusals answer with their sentence and reason: stale 409, consent 403,
+too large 413, unsupported and would-damage 422; a busy or limited worker 503 or 429 with
+``Retry-After``, as the upload does. An edit body is bounded before it is parsed
+(:data:`MAX_EDIT_BODY_BYTES`).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from functools import partial
+from typing import TYPE_CHECKING, Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.responses import Response
+from fastapi.routing import APIRoute
+from persona.documents.errors import CorruptDocumentError
+from persona.errors import PersonaError, PersonaNotFoundError
+from persona.files.errors import (
+    FileEditConsentRequiredError,
+    FileEditWouldDamageError,
+    FileTooLargeError,
+    StaleFileVersionError,
+    UnsupportedFileOperationError,
+)
+from persona.files.model import EditResult, FileRef, FileVersion, ResolvedRef
+from persona.files.operations import FileEdit, Rollback  # noqa: TC002 - FastAPI reads them
+from pydantic import BaseModel, ConfigDict
+
+from persona_api.auth import AuthenticatedUser, get_current_user
+from persona_api.document_worker.admission import (
+    DocumentParseBudgetError,
+    DocumentParseCooldownError,
+)
+from persona_api.document_worker.pool import (
+    DocumentParserBusyError,
+    DocumentParserUnavailableError,
+)
+from persona_api.middleware.rate_limit import rate_limit
+from persona_api.routes.uploads import serve_workspace_file
+from persona_api.services import persona_service
+from persona_api.services.file_edit_service import (
+    FileActor,
+    FileEditService,
+    file_edit_service_for,
+)
+from persona_api.services.file_version_store import PostgresFileVersionStore
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+__all__ = ["MAX_EDIT_BODY_BYTES", "FileDetail", "FileVersions", "router"]
+
+#: The largest edit or rollback body the routes read. The contract bounds an edit's
+#: operations (200) and writes (2,000 cells of at most 32,767 characters); this bounds the
+#: bytes before any of it is parsed, far above a real edit and under the worker's frame.
+MAX_EDIT_BODY_BYTES: int = 16 * 1024 * 1024
+
+
+class FileDetail(BaseModel):
+    """A file and its head version."""
+
+    model_config = ConfigDict(frozen=True)
+
+    file: FileRef
+    head: FileVersion
+
+
+class FileVersions(BaseModel):
+    """Every version of a file, oldest first."""
+
+    model_config = ConfigDict(frozen=True)
+
+    file: FileRef
+    versions: tuple[FileVersion, ...]
+
+
+def _edit_too_large(received: int) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+        detail={
+            "error": "edit_too_large",
+            "detail": (
+                f"This edit is too large to send: the limit is "
+                f"{MAX_EDIT_BODY_BYTES // (1024 * 1024)} MB."
+            ),
+            "context": {"max_bytes": str(MAX_EDIT_BODY_BYTES), "received_bytes": str(received)},
+        },
+    )
+
+
+class _BoundedBodyRoute(APIRoute):
+    """Refuses a POST body past :data:`MAX_EDIT_BODY_BYTES`: a declared ``Content-Length``
+    before anything is read, and the bytes actually received, however the body arrives."""
+
+    def get_route_handler(self) -> Any:  # noqa: ANN401 (Starlette's handler type)
+        original = super().get_route_handler()
+
+        async def bounded(request: Request) -> Any:  # noqa: ANN401
+            if request.method != "POST":
+                return await original(request)
+            declared = request.headers.get("content-length")
+            if declared is not None and declared.isdigit() and int(declared) > MAX_EDIT_BODY_BYTES:
+                raise _edit_too_large(int(declared))
+            received = 0
+            receive = request.receive
+
+            async def counted() -> Any:  # noqa: ANN401 (an ASGI message)
+                nonlocal received
+                message = await receive()
+                if message.get("type") == "http.request":
+                    received += len(message.get("body", b""))
+                    if received > MAX_EDIT_BODY_BYTES:
+                        raise _edit_too_large(received)
+                return message
+
+            return await original(Request(request.scope, counted))
+
+        return bounded
+
+
+router = APIRouter(prefix="/v1/personas", tags=["files"], route_class=_BoundedBodyRoute)
+
+
+def _ensure_persona_visible(request: Request, persona_id: str) -> None:
+    """The pre-flight: another owner's persona is not found, before any file is read."""
+    persona_service.get_persona(rls_engine=request.app.state.rls_engine, persona_id=persona_id)
+
+
+def _service(request: Request) -> FileEditService:
+    service = file_edit_service_for(request.app.state)
+    if service is None:  # pragma: no cover - a served app always has an engine
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"error": "files_unavailable", "detail": "files are not available here"},
+        )
+    return service
+
+
+def _file_id(file_id: str) -> str:
+    """A path's file id must be one: anything else names no file (never a ref here)."""
+    try:
+        if str(uuid.UUID(file_id)) == file_id:
+            return file_id
+    except ValueError:
+        pass
+    raise PersonaNotFoundError("That file was not found.", context={"file_id": file_id[:64]})
+
+
+def _refusal(code: int, error: str, exc: PersonaError, **headers: str) -> HTTPException:
+    return HTTPException(
+        status_code=code,
+        detail={"error": error, "detail": exc.message, "context": dict(exc.context)},
+        headers=headers or None,
+    )
+
+
+async def _run(work: Callable[[], Any]) -> Any:  # noqa: ANN401
+    """Run a service call, answering the contract's refusals with their status, sentence
+    and reason. Not-found passes through to the standard 404."""
+    try:
+        return await work()
+    except StaleFileVersionError as exc:
+        raise _refusal(status.HTTP_409_CONFLICT, "stale_file_version", exc) from exc
+    except FileEditConsentRequiredError as exc:
+        raise _refusal(status.HTTP_403_FORBIDDEN, "file_edit_consent_required", exc) from exc
+    except FileTooLargeError as exc:
+        raise _refusal(status.HTTP_413_CONTENT_TOO_LARGE, "file_too_large", exc) from exc
+    except UnsupportedFileOperationError as exc:
+        raise _refusal(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "unsupported_file_operation", exc
+        ) from exc
+    except FileEditWouldDamageError as exc:
+        raise _refusal(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "file_edit_would_damage", exc
+        ) from exc
+    except CorruptDocumentError as exc:
+        raise _refusal(status.HTTP_422_UNPROCESSABLE_CONTENT, "corrupt_document", exc) from exc
+    except (DocumentParseBudgetError, DocumentParseCooldownError) as exc:
+        retry = exc.context.get("retry_after_seconds", "60")
+        raise _refusal(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            exc.context.get("reason", "parse_budget_exhausted"),
+            exc,
+            **{"Retry-After": retry},
+        ) from exc
+    except DocumentParserBusyError as exc:
+        retry = exc.context.get("retry_after_seconds", "10")
+        raise _refusal(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "parser_busy", exc, **{"Retry-After": retry}
+        ) from exc
+    except DocumentParserUnavailableError as exc:
+        raise _refusal(status.HTTP_503_SERVICE_UNAVAILABLE, "parser_unavailable", exc) from exc
+
+
+@router.get(
+    "/{persona_id}/files/resolve",
+    response_model=ResolvedRef,
+    dependencies=[Depends(rate_limit("default"))],
+)
+async def resolve_file(
+    persona_id: str,
+    request: Request,
+    ref: str = Query(min_length=1, max_length=1024),
+    conversation_id: str | None = Query(default=None, max_length=128),
+    user: AuthenticatedUser = Depends(get_current_user),
+) -> ResolvedRef:
+    """The file and version ``ref`` names; registers a file from before FV0 the first time."""
+    _ensure_persona_visible(request, persona_id)
+    service = _service(request)
+    resolved: ResolvedRef = await _run(
+        partial(
+            asyncio.to_thread,
+            partial(
+                service.resolved,
+                owner_id=user.id,
+                persona_id=persona_id,
+                ref=ref,
+                conversation_id=conversation_id,
+            ),
+        )
+    )
+    return resolved
+
+
+def _owned_file(
+    service: FileEditService, user: AuthenticatedUser, persona_id: str, file_id: str
+) -> FileRef:
+    return service.resolve(owner_id=user.id, persona_id=persona_id, file=_file_id(file_id))
+
+
+@router.get(
+    "/{persona_id}/files/{file_id}",
+    response_model=FileDetail,
+    dependencies=[Depends(rate_limit("default"))],
+)
+async def get_file(
+    persona_id: str,
+    file_id: str,
+    request: Request,
+    user: AuthenticatedUser = Depends(get_current_user),
+) -> FileDetail:
+    """The file and its head version."""
+    _ensure_persona_visible(request, persona_id)
+    service = _service(request)
+
+    def _detail() -> FileDetail:
+        file = _owned_file(service, user, persona_id, file_id)
+        store = PostgresFileVersionStore(request.app.state.rls_engine, user.id)
+        return FileDetail(file=file, head=store.version(file.file_id, file.head_version))
+
+    detail: FileDetail = await asyncio.to_thread(_detail)
+    return detail
+
+
+@router.get(
+    "/{persona_id}/files/{file_id}/versions",
+    response_model=FileVersions,
+    dependencies=[Depends(rate_limit("default"))],
+)
+async def list_file_versions(
+    persona_id: str,
+    file_id: str,
+    request: Request,
+    user: AuthenticatedUser = Depends(get_current_user),
+) -> FileVersions:
+    """Every version of the file, oldest first."""
+    _ensure_persona_visible(request, persona_id)
+    service = _service(request)
+
+    def _versions() -> FileVersions:
+        file = _owned_file(service, user, persona_id, file_id)
+        store = PostgresFileVersionStore(request.app.state.rls_engine, user.id)
+        return FileVersions(file=file, versions=store.versions(file.file_id))
+
+    versions: FileVersions = await asyncio.to_thread(_versions)
+    return versions
+
+
+@router.get(
+    "/{persona_id}/files/{file_id}/versions/{version}/content",
+    dependencies=[Depends(rate_limit("default"))],
+    response_class=Response,
+    responses={
+        200: {
+            "description": "The version's bytes, typed by its name's extension.",
+            "content": {"application/octet-stream": {}},
+        },
+        422: {"description": "An office file that fails its structure check; nothing sent."},
+    },
+)
+async def get_file_version_content(
+    persona_id: str,
+    file_id: str,
+    version: int,
+    request: Request,
+    user: AuthenticatedUser = Depends(get_current_user),
+) -> Response:
+    """Version ``version``'s bytes, by the uploads serve route's rules."""
+    _ensure_persona_visible(request, persona_id)
+    service = _service(request)
+
+    def _path() -> str:
+        file = _owned_file(service, user, persona_id, file_id)
+        store = PostgresFileVersionStore(request.app.state.rls_engine, user.id)
+        return store.version(file.file_id, version).workspace_path
+
+    path: str = await asyncio.to_thread(_path)
+    return serve_workspace_file(request, owner_id=user.id, persona_id=persona_id, ref=path)
+
+
+@router.post(
+    "/{persona_id}/files/{file_id}/edits",
+    response_model=EditResult,
+    dependencies=[Depends(rate_limit("default"))],
+    responses={
+        409: {"description": "``base_version`` is not the head; the context carries it."},
+        403: {"description": "Refused by the consent gate (never for the user's own edit)."},
+        413: {"description": "The file, or the edit, is too large."},
+        422: {"description": "The edit is refused, with its reason and sentence."},
+    },
+)
+async def edit_file(
+    persona_id: str,
+    file_id: str,
+    edit: FileEdit,
+    request: Request,
+    conversation_id: str | None = Query(default=None, max_length=128),
+    user: AuthenticatedUser = Depends(get_current_user),
+) -> EditResult:
+    """Apply the kind's ``FileEdit`` to the head, as the user."""
+    _ensure_persona_visible(request, persona_id)
+    service = _service(request)
+    result: EditResult = await _run(
+        partial(
+            service.edit,
+            owner_id=user.id,
+            persona_id=persona_id,
+            file=_file_id(file_id),
+            edit=edit,
+            actor=FileActor(source="user", actor_id=user.id, conversation_id=conversation_id),
+        )
+    )
+    return result
+
+
+@router.post(
+    "/{persona_id}/files/{file_id}/rollback",
+    response_model=EditResult,
+    dependencies=[Depends(rate_limit("default"))],
+    responses={
+        409: {"description": "``base_version`` is not the head; the context carries it."},
+        404: {"description": "No such file, or no such earlier version."},
+    },
+)
+async def rollback_file(
+    persona_id: str,
+    file_id: str,
+    rollback: Rollback,
+    request: Request,
+    conversation_id: str | None = Query(default=None, max_length=128),
+    user: AuthenticatedUser = Depends(get_current_user),
+) -> EditResult:
+    """Make a new head with version ``to_version``'s bytes, as the user."""
+    _ensure_persona_visible(request, persona_id)
+    service = _service(request)
+    result: EditResult = await _run(
+        partial(
+            service.rollback,
+            owner_id=user.id,
+            persona_id=persona_id,
+            file=_file_id(file_id),
+            rollback=rollback,
+            actor=FileActor(source="user", actor_id=user.id, conversation_id=conversation_id),
+        )
+    )
+    return result

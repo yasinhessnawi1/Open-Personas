@@ -43,6 +43,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
 from fastapi.responses import Response
 from fastapi.routing import APIRoute
+from persona.documents.archive_guard import check_ooxml_directory, is_encrypted_office_file
 from persona.documents.errors import (
     CorruptDocumentError,
     MissingDependencyError,
@@ -76,7 +77,7 @@ from persona_api.services import (
 )
 from persona_api.services.document_index import DocumentIndexBacklogFullError
 from persona_api.services.document_parsing import ParsedDocument
-from persona_api.services.file_registry import registrar_for
+from persona_api.services.file_registry import VERSIONS_PREFIX, registrar_for
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -327,9 +328,16 @@ def is_content_addressed_ref(ref: str) -> bool:
     year-long ``immutable`` response safe, and why no cache invalidation exists
     anywhere: there is nothing to invalidate.
 
+    Two shapes: ``uploads/<32 hex><ext>`` (the stem is the hash), and a file
+    version's ``files/<32 hex>/<name>`` (Spec FV0, D-FV0-23: the directory is the
+    hash and the name keeps the human name, so the stem says nothing there).
+
     Anything else (a human-named upload, say) gets no caching promise.
     """
-    return bool(_CONTENT_ADDRESSED_STEM.match(PurePosixPath(ref).stem))
+    path = PurePosixPath(ref)
+    if len(path.parts) == 3 and path.parts[0] == VERSIONS_PREFIX:  # noqa: PLR2004
+        return bool(_CONTENT_ADDRESSED_STEM.match(path.parts[1]))
+    return bool(_CONTENT_ADDRESSED_STEM.match(path.stem))
 
 
 # Reasons the image service raises that map to 422 (validation failures).
@@ -944,16 +952,65 @@ async def get_upload(
     persona avatars on every navigation.
     """
     _ensure_persona_visible(request, persona_id)
+    return serve_workspace_file(request, owner_id=user.id, persona_id=persona_id, ref=ref)
 
+
+#: Each office type's format, for the structure check before it is served.
+_OOXML_FORMAT_BY_MEDIA_TYPE: dict[str, str] = {
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+}
+
+
+def _check_office_structure(file_bytes: bytes, media_type: str, ref: str) -> None:
+    """The archive guard's directory check before an office file is served (D-FV0-23,
+    R9-149): in process, stdlib and bounded by the entry limit, nothing decompressed. A
+    password-protected Office file (an OLE container, not a zip) is served as it is, as
+    an attachment: there is no zip structure to check, and refusing it would stop the
+    owner downloading their own protected file.
+
+    Raises:
+        HTTPException: 422 ``unsafe_document`` with a sentence; nothing is served.
+    """
+    document_format = _OOXML_FORMAT_BY_MEDIA_TYPE.get(media_type)
+    if document_format is None or is_encrypted_office_file(file_bytes):
+        return
+    try:
+        check_ooxml_directory(
+            file_bytes, document_format=document_format, name=PurePosixPath(ref).name
+        )
+    except CorruptDocumentError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={
+                "error": "unsafe_document",
+                "detail": (
+                    "This file cannot be opened or downloaded here: it is not a well-formed "
+                    f"{document_format} file."
+                ),
+                "context": {"reason": exc.context.get("reason", "corrupt")},
+            },
+        ) from exc
+
+
+def serve_workspace_file(request: Request, *, owner_id: str, persona_id: str, ref: str) -> Response:
+    """Serve one workspace file by its persona-relative ``ref``: the media type from its
+    extension, ``nosniff``, a year's ``immutable`` cache for a content-addressed ref,
+    office types as attachments after their structure check. The caller has run the
+    persona-visibility pre-flight. Shared by this route and a file version's content
+    (``routes/files.py``), so both follow the same rules.
+    """
     try:
         file_bytes, media_type = image_service.fetch(
             file_storage=request.app.state.file_storage,
-            owner_id=user.id,
+            owner_id=owner_id,
             persona_id=persona_id,
             ref=ref,
         )
     except PersonaError as exc:
         raise _remap_image_error(exc) from exc
+    _check_office_structure(file_bytes, media_type, ref)
 
     # Copy rate-limit headers from the stashed decision so the binary response
     # carries the standard X-RateLimit-* surface (same pattern as the SSE
@@ -988,4 +1045,4 @@ async def get_upload(
     return Response(content=file_bytes, media_type=media_type, headers=headers)
 
 
-__all__ = ["is_content_addressed_ref", "router"]
+__all__ = ["is_content_addressed_ref", "router", "serve_workspace_file"]
