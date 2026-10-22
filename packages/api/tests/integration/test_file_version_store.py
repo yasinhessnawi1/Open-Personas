@@ -458,3 +458,24 @@ def test_a_delete_never_removes_bytes_a_producer_registers_meanwhile(
     with seeded.connect() as conn:  # only the producer's file is left, naming the bytes
         paths = conn.execute(text("SELECT workspace_path FROM file_versions")).scalars().all()
     assert paths == [seen["path"]]
+
+
+def test_a_persona_write_never_records_a_file_at_a_path_another_file_uses(
+    seeded: Engine, app_engine: Engine
+) -> None:
+    """Review B second pass, C-3 (a), as the app role: under the path's lock, nothing is
+    put and nothing is recorded, in any letter case of the path."""
+    from persona_api.services.file_version_store import PathInUseError  # noqa: PLC0415
+
+    store = PostgresFileVersionStore(app_engine, "user_a")
+    users = _create(store, origin="uploaded", source="user", actor="user_a")
+    put: list[str] = []
+    for path in (_content(1).workspace_path, _content(1).workspace_path.upper()):
+        content = VersionContent(workspace_path=path, content_hash=f"{1:032x}", size_bytes=101)
+        with pytest.raises(PathInUseError) as taken:
+            _create(store, content=content, put=lambda: put.append("put"), exclusive_path=True)
+        assert taken.value.file_id == users
+    assert put == []
+    with seeded.connect() as conn:
+        assert conn.execute(text("SELECT count(*) FROM files")).scalar_one() == 1
+    assert store.file_for_ref("p_user_a", _content(1).workspace_path, "c_user_a") == users

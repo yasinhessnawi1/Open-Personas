@@ -21,7 +21,11 @@ from typing import Any
 
 import pytest
 from persona_api.middleware.rate_limit import InMemoryRateLimitStore, RateLimiter
-from persona_api.routes.files import MAX_EDIT_BODY_BYTES, MAX_EDIT_JSON_VALUES
+from persona_api.routes.files import (
+    MAX_EDIT_BODY_BYTES,
+    MAX_EDIT_JSON_VALUES,
+    MAX_LISTED_ERRORS,
+)
 from test_file_routes_postgres import _A, _auth, _World, world  # noqa: F401
 
 pytestmark = pytest.mark.integration
@@ -142,3 +146,63 @@ def test_a_declared_length_over_the_cap_reads_no_byte_at_all(world: _World) -> N
     world.client.portal.call(_call)
     status = next(m["status"] for m in sent if m["type"] == "http.response.start")
     assert (status, asked) == (413, [])
+
+
+# ----- Review B second pass, C-1: validation stays small however the body is shaped ------
+
+_N = MAX_EDIT_JSON_VALUES - 20
+_TXT = b'{"kind":"txt","base_version":1,"operations":['
+
+
+def _keys(n: int) -> bytes:
+    return b",".join(b'"k%d":0' % i for i in range(n))
+
+
+_SHAPES: dict[str, bytes] = {
+    "operations of zeros": _TXT + b",".join([b"0"] * _N) + b"]}",
+    "operations of empty objects": _TXT + b",".join([b"{}"] * (_N // 2)) + b"]}",
+    "unknown top-level keys": _TXT + b'{"op":"append_text","text":"a"}],' + _keys(_N // 2) + b"}",
+    "one operation with unknown keys": _TXT
+    + b'{"op":"append_text","text":"a",'
+    + _keys(_N // 2)
+    + b"}]}",
+    "lines of numbers": _TXT
+    + b'{"op":"insert_lines","before_line":1,"lines":['
+    + b",".join([b"0"] * _N)
+    + b"]}]}",
+    "lines of empty objects": _TXT
+    + b'{"op":"insert_lines","before_line":1,"lines":['
+    + b",".join([b"{}"] * _N)
+    + b"]}]}",
+    "cells of empty objects": b'{"kind":"xlsx","base_version":1,"operations":['
+    + b'{"op":"set_cells","sheet":"S","cells":['
+    + b",".join([b"{}"] * (_N // 2))
+    + b"]}]}",
+    "a cell with unknown keys": b'{"kind":"xlsx","base_version":1,"operations":['
+    + b'{"op":"set_cells","sheet":"S","cells":[{"ref":"A1",'
+    + _keys(_N // 2)
+    + b"}]}]}",
+    "lines near the byte cap, the last one bad": _TXT
+    + b'{"op":"insert_lines","before_line":1,"lines":['
+    + b",".join([b'"' + b"x" * 62 + b'"'] * 120_000)
+    + b',"a\\nb"]}]}',
+}
+
+
+@pytest.mark.parametrize("shape", list(_SHAPES))
+def test_a_body_under_both_caps_is_refused_with_few_errors_and_little_memory(
+    world: _World, shape: str
+) -> None:
+    body = _SHAPES[shape]
+    assert len(body) <= MAX_EDIT_BODY_BYTES
+    r, peak = _send(world, "edits", body, _auth(_A))
+    errors = r.json()["detail"]
+    print(
+        f"\n[C-1] {shape}: body {len(body) / _MIB:.2f} MiB -> {r.status_code}, "
+        f"{len(errors)} errors listed, response {len(r.content)} bytes, peak {peak:.1f} MiB"
+    )
+    assert r.status_code == 422, r.text[:300]
+    assert len(errors) <= MAX_LISTED_ERRORS + 1
+    assert all("input" not in e for e in errors)
+    assert len(r.content) < 8192
+    assert peak < 40
