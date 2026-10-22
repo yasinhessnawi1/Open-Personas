@@ -98,3 +98,47 @@ def test_a_refused_body_is_not_echoed_back(world: _World) -> None:
     assert r.status_code == 422, r.text[:300]
     assert len(r.content) < 4096
     assert peak < 5 * len(body) / _MIB
+
+
+def test_a_declared_length_over_the_cap_reads_no_byte_at_all(world: _World) -> None:
+    """A server hands a body over in chunks: the declared length is refused before the
+    first chunk is asked for, not after 8 MiB of them were counted."""
+    asked: list[int] = []
+    sent: list[Any] = []
+
+    async def _call() -> None:
+        async def receive() -> dict[str, Any]:
+            asked.append(1)
+            return {"type": "http.request", "body": b"{" * 65536, "more_body": True}
+
+        async def send(message: Any) -> None:  # noqa: ANN401 (an ASGI message)
+            sent.append(message)
+
+        path = f"/v1/personas/{world.pid}/files/{uuid.uuid4()}/edits"
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode(),
+            "root_path": "",
+            "query_string": b"",
+            "headers": [
+                (b"host", b"testserver"),
+                (b"content-type", b"application/json"),
+                (b"content-length", str(16 * _MIB).encode()),
+                *[(k.lower().encode(), v.encode()) for k, v in _auth(_A).items()],
+            ],
+            "client": ("testclient", 50000),
+            "server": ("testserver", 80),
+            "state": world.client.app_state.copy(),
+            "extensions": {},
+        }
+        await world.client.app(scope, receive, send)  # type: ignore[arg-type]
+
+    assert world.client.portal is not None
+    world.client.portal.call(_call)
+    status = next(m["status"] for m in sent if m["type"] == "http.response.start")
+    assert (status, asked) == (413, [])

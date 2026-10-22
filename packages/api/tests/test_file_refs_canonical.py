@@ -21,7 +21,8 @@ from urllib.parse import unquote
 
 import pytest
 from fastapi.testclient import TestClient
-from persona_api.services import chat_service
+from persona.files.paths import NonCanonicalRefError
+from persona_api.services import chat_service, file_lifecycle
 from persona_api.services.file_registry import FileRegistrar, content_hash, version_path
 from test_file_edit_service import _app, _World
 
@@ -34,6 +35,8 @@ _SPELLINGS = [
     "files//{h}/{n}",
     "files/{h}//{n}",
     "files/%2E/{h}/{n}",
+    "files/%252E/{h}/{n}",  # decoded once by the server: a literal %2E reaches the ref
+    "files/{h}%252F{n}",
     "files/./{h}/{n}",
     "files/x/../{h}/{n}",
     "files/{h}/{n}/",
@@ -145,6 +148,32 @@ def test_a_mangled_ref_never_removes_bytes_two_files_share(world: _World) -> Non
     assert len(world.rows()) == 2
 
 
+def test_the_lifecycle_lookup_refuses_another_spelling_itself(world: _World) -> None:
+    """The lookup a delete by ref starts from takes only the canonical spelling, whoever
+    calls it, so a lookup and the delete after it never use two strings."""
+    file_id, _ = _edited_document(world)
+    produced = FileRegistrar(
+        rls_engine=world.state.rls_engine,
+        file_storage=world.state.file_storage,
+        owner_id=world.owner,
+        persona_id=world.pid,
+    ).register_new(
+        b"made\n", name="m.txt", origin="produced", source="persona_self", actor=world.pid
+    )
+    made = produced.version.workspace_path
+    for spelling in (made.replace("/", "//", 1), f"./{made}", made.replace("/", "/%2e/", 1)):
+        with pytest.raises(NonCanonicalRefError):
+            file_lifecycle.delete_file_for_ref(
+                rls_engine=world.state.rls_engine,
+                file_storage=world.state.file_storage,
+                owner_id=world.owner,
+                persona_id=world.pid,
+                ref=spelling,
+            )
+    assert {row["id"] for row in world.rows()} == {file_id, produced.file.file_id}
+    assert world.client.get(f"/v1/personas/{world.pid}/uploads/{made}").content == b"made\n"
+
+
 def test_serve_and_resolve_refuse_another_spelling(world: _World) -> None:
     _, v1 = _edited_document(world)
     for spelling in (v1.replace("files/", "files//"), "./" + v1, v1.replace("/", "/./", 1)):
@@ -211,6 +240,19 @@ def test_a_by_name_path_registers_a_copy_whose_version_never_changes(world: _Wor
     assert content.content == b"the persona's pre-FV0 report\n"
     assert content_hash(content.content) == v1["content_hash"]
     assert _resolve(world, "uploads/report.txt").json()["file"]["file_id"] == file_id
+
+    edited = world.client.post(
+        f"/v1/personas/{world.pid}/files/{file_id}/edits",
+        json={
+            "kind": "txt",
+            "base_version": 1,
+            "operations": [{"op": "append_text", "text": "x\n"}],
+        },
+    )
+    assert edited.status_code == 200, edited.text
+    again = _resolve(world, "uploads/report.txt").json()
+    # The by-name ref is what version 1 copied, not the head an edit made since.
+    assert (again["file"]["head_version"], again["version"]) == (2, 1)
 
 
 def test_a_content_addressed_upload_is_recorded_in_place_only_if_its_bytes_match(
