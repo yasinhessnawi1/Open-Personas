@@ -812,3 +812,80 @@ def test_random_writes_match_a_model_of_the_grid() -> None:
             if c.value is not None
         }
         assert independent == {k: v for k, v in model.items() if v not in ("",)}, (data, cells)
+
+
+# ----- Review A, A-1: a part in another encoding is refused, never spliced ------------------
+
+#: (codec, byte order mark, declared encoding); the BOM-less UTF-16 cases are ASCII text,
+#: which would decode as UTF-8 but for its NUL bytes.
+ENCODINGS = [
+    ("utf-16-le", b"\xff\xfe", "UTF-16"),
+    ("utf-16-be", b"\xfe\xff", "UTF-16"),
+    ("utf-16-le", b"", "UTF-16"),
+    ("utf-16-be", b"", "UTF-16"),
+    ("utf-16-le", b"", None),
+    ("utf-16-be", b"", None),
+    ("latin-1", b"", "ISO-8859-1"),
+    ("cp1252", b"", "windows-1252"),
+]
+
+
+def reencoded(data: bytes, part: str, codec: str, mark: bytes, declared: str | None) -> bytes:
+    """``data`` with ``part`` rewritten in ``codec`` (other parts kept as they are)."""
+    source = zipfile.ZipFile(io.BytesIO(data))
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name in source.namelist():
+            body = source.read(name)
+            if name == part:
+                head = f'<?xml version="1.0" encoding="{declared}"?>\n' if declared else ""
+                body = mark + (head + body.decode()).encode(codec)
+            archive.writestr(name, body)
+    return out.getvalue()
+
+
+def _latin_book() -> bytes:
+    rows = '<row r="1"><c r="A1" t="inlineStr"><is><t>Ærøskøbing façade</t></is></c></row>'
+    return Book([("S", sheet(rows))], shared_strings=["x"], calc_chain=True).build()
+
+
+@pytest.mark.parametrize(("codec", "mark", "declared"), ENCODINGS)
+@pytest.mark.parametrize("part", ["xl/worksheets/sheet1.xml", "xl/workbook.xml"])
+def test_a_part_to_be_changed_in_another_encoding_is_refused(
+    part: str, codec: str, mark: bytes, declared: str | None
+) -> None:
+    data = reencoded(_latin_book(), part, codec, mark, declared)
+    with pytest.raises(UnsupportedFileOperationError) as caught:
+        XLSX.apply(data, edit("xlsx", _set("S", {"ref": "B1", "value": "word"})))
+    assert caught.value.reason == "unsupported_layout"
+    assert caught.value.context["detail"] == f"part {part}"  # the encoding check, no other
+
+
+@pytest.mark.parametrize(("codec", "mark", "declared"), ENCODINGS)
+def test_adding_a_sheet_refuses_a_workbook_in_another_encoding(
+    codec: str, mark: bytes, declared: str | None
+) -> None:
+    data = reencoded(_latin_book(), "xl/workbook.xml", codec, mark, declared)
+    with pytest.raises(UnsupportedFileOperationError) as caught:
+        XLSX.apply(data, edit("xlsx", {"op": "add_sheet", "name": "T", "position": 2}))
+    assert caught.value.reason == "unsupported_layout"
+
+
+@pytest.mark.parametrize(("codec", "mark", "declared"), ENCODINGS)
+def test_a_part_the_edit_leaves_alone_may_be_in_any_encoding(
+    codec: str, mark: bytes, declared: str | None
+) -> None:
+    """Only a part that is written must be UTF-8: another sheet stays byte for byte."""
+    rows = '<row r="1"><c r="A1" t="inlineStr"><is><t>Straße</t></is></c></row>'
+    book = Book([("S", sheet(rows)), ("T", sheet(rows))]).build()
+    data = reencoded(book, "xl/worksheets/sheet2.xml", codec, mark, declared)
+    out = _apply(data, _set("S", {"ref": "B1", "value": 1}))
+    assert parts(out)["xl/worksheets/sheet2.xml"] == parts(data)["xl/worksheets/sheet2.xml"]
+
+
+@pytest.mark.parametrize("part", ["xl/worksheets/sheet1.xml", "xl/workbook.xml"])
+def test_a_utf32_part_is_never_written(part: str) -> None:
+    """lxml cannot read an unmarked UTF-32 workbook (corrupt); a sheet is refused unread."""
+    data = reencoded(_latin_book(), part, "utf-32-le", b"", None)
+    with pytest.raises((UnsupportedFileOperationError, CorruptDocumentError)):
+        XLSX.apply(data, edit("xlsx", _set("S", {"ref": "B1", "value": "word"})))

@@ -309,3 +309,41 @@ def test_a_legacy_binary_workbook_is_still_corrupt_through_the_pool() -> None:
     with pytest.raises(CorruptDocumentError) as caught:
         _run(lambda pool: pool.inspect_file(data, kind="xlsx", window=None, owner_id="u1"))
     assert caught.value.context["reason"] == "not_a_zip"
+
+
+# ----- Review A, A-1: a part in another encoding is refused, never spliced ------------------
+
+
+def _reencoded(data: bytes, part: str, codec: str, declared: str | None) -> bytes:
+    source = zipfile.ZipFile(io.BytesIO(data))
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name in source.namelist():
+            body = source.read(name)
+            if name == part:
+                text = body.decode().replace('encoding="UTF-8"', f'encoding="{declared}"', 1)
+                if declared is None:
+                    text = text[text.index("?>") + 2 :].lstrip()
+                body = text.encode(codec)
+            archive.writestr(name, body)
+    return out.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("part", "codec", "declared", "op"),
+    [
+        ("xl/worksheets/sheet1.xml", "utf-16", "UTF-16", _set("Data", "B7", value="Straße")),
+        ("xl/worksheets/sheet1.xml", "utf-16-le", None, _set("Data", "B7", value=1)),
+        ("xl/worksheets/sheet1.xml", "latin-1", "ISO-8859-1", _set("Data", "B7", value=1)),
+        ("xl/workbook.xml", "latin-1", "ISO-8859-1", _set("Data", "B7", value=1)),
+        ("xl/workbook.xml", "utf-16", "UTF-16", {"op": "add_sheet", "name": "New"}),
+        ("xl/workbook.xml", "utf-16-be", None, {"op": "add_sheet", "name": "New"}),
+    ],
+)
+def test_a_part_in_another_encoding_is_refused_through_the_real_pool(
+    part: str, codec: str, declared: str | None, op: dict[str, Any]
+) -> None:
+    data = _reencoded((FIXTURES / "libreoffice_pivot.xlsx").read_bytes(), part, codec, declared)
+    with pytest.raises(UnsupportedFileOperationError) as caught:
+        _run(lambda pool: pool.edit_file(data, edit=_edit(op), owner_id="u1"))
+    assert caught.value.reason == "unsupported_layout"

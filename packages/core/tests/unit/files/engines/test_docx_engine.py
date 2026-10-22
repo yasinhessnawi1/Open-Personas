@@ -663,3 +663,79 @@ def test_a_malformed_main_part_is_refused_never_written(monkeypatch: pytest.Monk
     monkeypatch.setattr(docxfile, "serialize", lambda *_: b"<w:document><broken>")
     with pytest.raises(CorruptDocumentError):
         DOCX.apply(Docx(paragraph("x")).build(), edit("docx", _run_op(1, 1, "y")))
+
+
+# ----- Review A, A-1: a part in another encoding --------------------------------------------
+
+
+def _c14n_without_first_run(data: bytes) -> bytes:
+    """The main part's C14N, read with its own declaration, its first run marked."""
+    root = etree.fromstring(_parts(data)[DOCUMENT], _PLAIN)
+    _, paragraphs = _body_paragraphs(root)
+    run = paragraphs[0].find(f"{{{W}}}r")
+    run.getparent().replace(run, etree.Element("edited"))
+    return _c14n(root)
+
+
+@pytest.mark.parametrize("fixture", ["handmade_iso_8859_1.docx", "handmade_utf_16.docx"])
+def test_a_part_in_another_encoding_is_written_as_utf8_with_every_character_kept(
+    fixture: str,
+) -> None:
+    data = (FIXTURES / fixture).read_bytes()
+    before = _texts(data)
+    out = _apply(data, _run_op(1, 1, "edited"))
+    after = _texts(out)
+    assert after[0] == ["edited"]
+    assert after[1:] == before[1:]  # every other paragraph, heavy non-ASCII included
+    part = _parts(out)[DOCUMENT]
+    assert part.startswith(b'<?xml version="1.0" encoding="UTF-8"')  # the one byte change
+    part.decode("utf-8")
+    assert _c14n_without_first_run(out) == _c14n_without_first_run(data)
+    old, new = _parts(data), _parts(out)
+    assert {n for n in new if old[n] != new[n]} == {DOCUMENT}
+
+
+def test_structural_edits_keep_another_encodings_text() -> None:
+    data = (FIXTURES / "handmade_iso_8859_1.docx").read_bytes()
+    before = _texts(data)
+    out = _apply(data, {"op": "insert_paragraph_after", "paragraph": 1, "text": "Ünïcödé"})
+    assert _texts(out) == [before[0], ["Ünïcödé"], *before[1:]]
+
+
+def test_a_utf8_part_keeps_its_declaration_byte_for_byte() -> None:
+    data = Docx(paragraph("x"), declaration="<?xml version='1.0' encoding='utf-8'?>\n").build()
+    out = _parts(_apply(data, _run_op(1, 1, "y")))[DOCUMENT]
+    assert out.startswith(b"<?xml version='1.0' encoding='utf-8'?>\n<w:document")
+
+
+def _old_serialize(root: Any, original: bytes) -> bytes:  # noqa: ANN401
+    """The serializer Review A found: the original declaration over a UTF-8 body."""
+    body = etree.tostring(root.getroottree(), encoding="UTF-8", xml_declaration=False)
+    end = original.index(b"?>") + 2
+    return original[:end] + b"\n" + body
+
+
+def test_a_part_that_would_not_read_back_as_edited_is_never_written(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The safety net catches A-1 itself, should the serializer ever regress."""
+    monkeypatch.setattr(docxfile, "serialize", _old_serialize)
+    data = (FIXTURES / "handmade_iso_8859_1.docx").read_bytes()
+    with pytest.raises(CorruptDocumentError) as caught:
+        DOCX.apply(data, edit("docx", _run_op(1, 1, "edited")))
+    assert caught.value.context["reason"] == "written_text_changed"
+
+
+def test_text_the_edit_did_not_name_must_read_as_before(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An edit that changed another run in memory is refused before anything is written."""
+    original = docxfile._replace_text  # noqa: SLF001
+
+    def _also_elsewhere(doc: Any, op: Any, fields: Any, operation: int) -> None:  # noqa: ANN401
+        original(doc, op, fields, operation)
+        doc.runs(doc.paragraphs()[1])[0].text = "collateral"
+
+    monkeypatch.setattr(docxfile, "_replace_text", _also_elsewhere)
+    data = Docx(paragraph("one") + paragraph("two")).build()
+    with pytest.raises(CorruptDocumentError) as caught:
+        DOCX.apply(data, edit("docx", _find_op(1, "one", "uno")))
+    assert caught.value.context["reason"] == "untouched_text_changed"

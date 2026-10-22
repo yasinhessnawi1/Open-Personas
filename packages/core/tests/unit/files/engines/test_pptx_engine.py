@@ -637,3 +637,76 @@ def test_random_run_edits_match_a_model_of_slides_shapes_and_runs() -> None:
         old, new_parts = _parts(data), _parts(out)
         changed = {n for n in new_parts if old[n] != new_parts[n]}
         assert changed <= {f"ppt/slides/slide{n}.xml" for n in range(1, len(model) + 1)}
+
+
+# ----- Review A, A-1: a part in another encoding --------------------------------------------
+
+
+@pytest.mark.parametrize("fixture", ["handmade_iso_8859_1.pptx", "handmade_utf_16.pptx"])
+def test_a_slide_in_another_encoding_is_written_as_utf8_with_every_character_kept(
+    fixture: str,
+) -> None:
+    data = (FIXTURES / fixture).read_bytes()
+    before = _texts(data)
+    shape = next(iter(before[0]))
+    out = _apply(data, _op(1, shape, 1, 1, "edited"))
+    after = _texts(out)
+    assert after[0][shape][0][0] == "edited"
+    assert after[0][shape][1:] == before[0][shape][1:]  # the heavy non-ASCII paragraph
+    assert after[1:] == before[1:]
+    part = _parts(out)[SLIDE1]
+    assert part.startswith(b'<?xml version="1.0" encoding="UTF-8"')
+    part.decode("utf-8")
+    marker = [(shape, 1, 1)]
+    assert _without_runs(out, SLIDE1, marker) == _without_runs(data, SLIDE1, marker)
+
+
+def test_a_presentation_part_in_another_encoding_is_never_spliced() -> None:
+    """add_slide and move_slide splice presentation.xml's bytes, which needs UTF-8."""
+    source = zipfile.ZipFile(io.BytesIO(PLAIN.build()))
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name in source.namelist():
+            body = source.read(name)
+            if name == "ppt/presentation.xml":
+                body = body.replace(b"encoding='UTF-8'", b"encoding='ISO-8859-1'")
+            archive.writestr(name, body)
+    data = out.getvalue()
+    for op in (
+        {"op": "add_slide", "layout": 1},
+        {"op": "move_slide", "slide": 2, "to_position": 1},
+    ):
+        assert _refusal(data, op) == ("unsupported_layout", 1)
+
+
+def test_a_slide_that_would_not_read_back_as_edited_is_never_written(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _old(root: Any, original: bytes) -> bytes:  # noqa: ANN401
+        body = etree.tostring(root.getroottree(), encoding="UTF-8", xml_declaration=False)
+        return original[: original.index(b"?>") + 2] + b"\n" + body
+
+    monkeypatch.setattr(pptxfile, "serialize_tree", _old)
+    data = (FIXTURES / "handmade_iso_8859_1.pptx").read_bytes()
+    shape = next(iter(_texts(data)[0]))
+    with pytest.raises(CorruptDocumentError) as caught:
+        PPTX.apply(data, edit("pptx", _op(1, shape, 1, 1, "edited")))
+    assert caught.value.context["reason"] == "written_text_changed"
+
+
+def test_slide_text_the_edit_did_not_name_must_read_as_before(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = pptxfile._replace_run_text  # noqa: SLF001
+
+    def _also_elsewhere(deck: Any, op: Any, operation: int) -> str:  # noqa: ANN401
+        part = original(deck, op, operation)
+        other = deck.paragraphs(deck.shapes(deck.tree(part))[1])[0]
+        deck.runs(other)[0].text = "collateral"
+        return part
+
+    monkeypatch.setattr(pptxfile, "_replace_run_text", _also_elsewhere)
+    data = PLAIN.build()
+    with pytest.raises(CorruptDocumentError) as caught:
+        PPTX.apply(data, edit("pptx", _op(2, 2, 1, 1, "x")))
+    assert caught.value.context["reason"] == "untouched_text_changed"

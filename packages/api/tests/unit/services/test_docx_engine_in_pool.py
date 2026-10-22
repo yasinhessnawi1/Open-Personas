@@ -274,3 +274,34 @@ def test_a_docx_past_the_edit_size_never_reaches_a_worker() -> None:
         return pool.worker_pids
 
     assert _run(_go) == ()
+
+
+# ----- Review A, A-1: a part in another encoding --------------------------------------------
+
+
+def _paragraph_texts(read: DocxRead) -> list[list[str]]:
+    return [[str(run.text) for run in p.runs] for p in read.paragraphs]
+
+
+@pytest.mark.parametrize("fixture", ["handmade_iso_8859_1.docx", "handmade_utf_16.docx"])
+def test_a_part_in_another_encoding_keeps_every_character_through_the_real_pool(
+    fixture: str,
+) -> None:
+    """Review A's A-1, end to end: an edit, then a read, both through the worker."""
+    data = _fixture(fixture)
+    edit = _edit(_run_op(1, 1, "edited"))
+
+    async def _go(pool: ProcessDocumentParser) -> tuple[Any, Any, Any]:
+        before = await pool.inspect_file(data, kind="docx", window=None, owner_id="u1")
+        outcome = await pool.edit_file(data, edit=edit, owner_id="u1")
+        after = await pool.inspect_file(outcome.data, kind="docx", window=None, owner_id="u1")
+        return before, outcome, after
+
+    before, outcome, after = _run(_go)
+    assert outcome.data == engine_for("docx").apply(data, edit).data
+    old, new = _paragraph_texts(before), _paragraph_texts(after)
+    assert new[0] == ["edited"]
+    assert new[1:] == old[1:]
+    assert any("Ærøskøbing" in "".join(runs) for runs in new)
+    part = zipfile.ZipFile(io.BytesIO(outcome.data)).read("word/document.xml")
+    assert part.startswith(b'<?xml version="1.0" encoding="UTF-8"')

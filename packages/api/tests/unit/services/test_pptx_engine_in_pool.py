@@ -199,3 +199,43 @@ def test_a_deck_past_the_edit_size_never_reaches_a_worker() -> None:
         return pool.worker_pids
 
     assert _run(_go) == ()
+
+
+# ----- Review A, A-1: a slide in another encoding -------------------------------------------
+
+
+def _shape_texts(read: PptxRead) -> dict[int, list[list[str]]]:
+    return {
+        shape.shape_id: [[str(run.text) for run in p.runs] for p in shape.paragraphs]
+        for shape in read.slides[0].shapes
+    }
+
+
+@pytest.mark.parametrize("fixture", ["handmade_iso_8859_1.pptx", "handmade_utf_16.pptx"])
+def test_a_slide_in_another_encoding_keeps_every_character_through_the_real_pool(
+    fixture: str,
+) -> None:
+    """Review A's A-1, end to end: a read, an edit, then a read, all through the worker."""
+    data = _fixture(fixture)
+
+    async def _go(pool: ProcessDocumentParser) -> tuple[Any, Any, Any, Any]:
+        window = SlideWindow(start=1, count=1)
+        before = await pool.inspect_file(data, kind="pptx", window=window, owner_id="u1")
+        shape = next(s.shape_id for s in before.slides[0].shapes if s.paragraphs)
+        edit = _edit(_op(1, shape, 1, 1, "edited"))
+        outcome = await pool.edit_file(data, edit=edit, owner_id="u1")
+        after = await pool.inspect_file(outcome.data, kind="pptx", window=window, owner_id="u1")
+        return before, edit, outcome, after
+
+    before, edit, outcome, after = _run(_go)
+    assert outcome.data == engine_for("pptx").apply(data, edit).data
+    old, new = _shape_texts(before), _shape_texts(after)
+    shape = next(k for k, paragraphs in old.items() if paragraphs)
+    assert new[shape][0][0] == "edited"
+    assert new[shape][1:] == old[shape][1:]
+    assert {k: v for k, v in new.items() if k != shape} == {
+        k: v for k, v in old.items() if k != shape
+    }
+    assert any("Ærøskøbing" in "".join(runs) for p in new.values() for runs in p)
+    part = zipfile.ZipFile(io.BytesIO(outcome.data)).read("ppt/slides/slide1.xml")
+    assert part.startswith(b'<?xml version="1.0" encoding="UTF-8"')
