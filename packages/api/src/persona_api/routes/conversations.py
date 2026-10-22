@@ -217,6 +217,21 @@ async def delete_conversation(
     # the chunk delete matches nothing and they stay behind (fourth review finding 7).
     # The documents waiting for the index leave its backlog too.
     file_storage = getattr(request.app.state, "file_storage", None)
+    # Spec FV0 T9b (the owner's option A): every document's file in the conversation,
+    # uploaded or made for it, goes BEFORE the row, with the bytes no other file
+    # references. ``files_document_ref_check`` refuses the row delete otherwise. A produced
+    # file without a doc ref keeps D-FV0-04: the row delete only clears its home. Also
+    # before the documents' objects (Spec FV0 T11): an edit landing meanwhile then finds
+    # its file gone after writing and removes what it wrote (the resurrection guard).
+    if file_storage is not None and getattr(request.app.state, "rls_engine", None) is not None:
+        file_lifecycle.delete_document_files(
+            rls_engine=request.app.state.rls_engine,
+            file_storage=file_storage,
+            owner_id=user.id,
+            persona_id=persona_id,
+            conversation_id=conversation_id,
+        )
+
     build_document_store = getattr(request.app.state, "build_document_store", None)
     if file_storage is not None and build_document_store is not None:
         document_service.remove_all_for_conversation(
@@ -234,19 +249,6 @@ async def delete_conversation(
             )
         except Exception:  # noqa: BLE001 - a waiting document of a deleted conversation is skipped
             _log.warning("could not drop the index backlog of {}", conversation_id)
-
-    # Spec FV0 T9b (the owner's option A): every document's file in the conversation,
-    # uploaded or made for it, goes BEFORE the row, with the bytes no other file
-    # references. ``files_document_ref_check`` refuses the row delete otherwise. A produced
-    # file without a doc ref keeps D-FV0-04: the row delete only clears its home.
-    if file_storage is not None and getattr(request.app.state, "rls_engine", None) is not None:
-        file_lifecycle.delete_document_files(
-            rls_engine=request.app.state.rls_engine,
-            file_storage=file_storage,
-            owner_id=user.id,
-            persona_id=persona_id,
-            conversation_id=conversation_id,
-        )
 
     # DB delete (existing cascade to messages + turn_logs) + the K11-T3 episodic cascade.
     chat_service.delete_conversation(

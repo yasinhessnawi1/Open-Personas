@@ -33,12 +33,15 @@ The store and storage calls are synchronous (R9-122) and run off the event loop.
 from __future__ import annotations
 
 import asyncio
+import functools
 import posixpath
+import tempfile
 import uuid
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Literal, Protocol
 
+from persona.documents.ingest import IngestStrategy
 from persona.errors import PersonaNotFoundError, SandboxViolationError
 from persona.files.errors import (
     FileTooLargeError,
@@ -50,20 +53,28 @@ from persona.files.limits import edit_byte_cap
 from persona.files.model import EditResult
 from persona.logging import get_logger
 
+from persona_api.middleware.rls_context import current_user_id
 from persona_api.services import audit_service, document_service
 from persona_api.services.artifact_metadata import is_any_sidecar
 from persona_api.services.artifact_storage import artifact_key, read_sidecar, write_sidecar
+from persona_api.services.document_index import run_fenced
 from persona_api.services.file_registry import VERSIONS_PREFIX, FileRegistrar, version_path
 from persona_api.services.file_version_store import PostgresFileVersionStore
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from persona.documents.parsers import ParseResult
     from persona.files.model import FileRef, FileVersion
     from persona.files.operations import FileEdit, Rollback
+    from persona.stores.document_store import DocumentStore
     from sqlalchemy import Engine
 
-    from persona_api.document_worker.pool import FileEditOutcome
+    from persona_api.document_worker.admission import UploadLease
+    from persona_api.document_worker.pool import FileEditOutcome, ParsePurpose
+    from persona_api.document_worker.untrusted import ParsedDocument
+    from persona_api.services.document_index import DocumentIndexScheduler
+    from persona_api.services.document_service import DocumentRef
     from persona_api.storage import FileStorage
 
 __all__ = [
@@ -105,11 +116,29 @@ class FileVersionNotice:
 
 
 class FileEditor(Protocol):
-    """The worker pool's edit job (T2): ``ProcessDocumentParser.edit_file``."""
+    """The worker pool (T2): its edit job, and its parse for a rolled-back document's
+    text (``ProcessDocumentParser``)."""
 
     async def edit_file(
         self, data: bytes, *, edit: FileEdit, owner_id: str, extract_text: bool = False
     ) -> FileEditOutcome: ...
+
+    async def parse(
+        self,
+        path: Path,
+        *,
+        render_dir: Path | None,
+        owner_id: str,
+        purpose: ParsePurpose,
+        lease: UploadLease | None = None,
+    ) -> ParsedDocument: ...
+
+
+class _NoChunks:
+    """The chunk store of an app without one: nothing to delete."""
+
+    def delete_document(self, conversation_id: str, doc_ref: str) -> None:
+        _ = (conversation_id, doc_ref)
 
 
 def _no_consent_gate(file: FileRef, actor: FileActor) -> None:
@@ -129,12 +158,16 @@ class FileEditService:
         editor: FileEditor,
         consent_gate: Callable[[FileRef, FileActor], None] = _no_consent_gate,
         on_version: Callable[[FileVersionNotice], None] | None = None,
+        document_store: Callable[[], DocumentStore] | None = None,
+        index_scheduler: DocumentIndexScheduler | None = None,
     ) -> None:
         self._engine = rls_engine
         self._storage = file_storage
         self._editor = editor
         self._consent_gate = consent_gate
         self._on_version = on_version
+        self._document_store = document_store
+        self._index_scheduler = index_scheduler
 
     # ----- the entry points -----------------------------------------------------------------
 
@@ -172,14 +205,20 @@ class FileEditService:
         data = await asyncio.to_thread(
             self._storage.get, artifact_key(owner_id, persona_id, head.workspace_path)
         )
-        outcome = await self._editor.edit_file(data, edit=edit, owner_id=owner_id)
+        # A document's new text comes back from the same job (re-plan 2(b)), for its index.
+        outcome = await self._editor.edit_file(
+            data, edit=edit, owner_id=owner_id, extract_text=target.document_ref is not None
+        )
         if not outcome.changed or outcome.data is None:
             return EditResult(file=target, version=head, changed=False)
         new_data = outcome.data
         result = await asyncio.to_thread(
             self._commit_edit, owner_id, persona_id, target, head, edit, new_data, actor
         )
-        await asyncio.to_thread(self._after_commit, owner_id, result, new_data, actor, edit.kind)
+        rewritten = await asyncio.to_thread(
+            self._after_commit, owner_id, result, new_data, outcome.parse_result, actor, edit.kind
+        )
+        await self._requeue(owner_id, result, rewritten)
         self._publish(result)
         return result
 
@@ -201,18 +240,27 @@ class FileEditService:
         """
         target, _ = await asyncio.to_thread(self._prepare, owner_id, persona_id, file, actor)
         self._consent_gate(target, actor)
+        data: bytes | None = None
+        parse_result: ParseResult | None = None
+        if target.document_ref is not None:
+            # A document's text is version K's again: parsed through the worker pool
+            # before anything is committed, so a refused parse records nothing.
+            earlier = await asyncio.to_thread(
+                PostgresFileVersionStore(self._engine, owner_id).version,
+                target.file_id,
+                rollback.to_version,
+            )
+            data = await asyncio.to_thread(
+                self._storage.get, artifact_key(owner_id, persona_id, earlier.workspace_path)
+            )
+            parse_result = await self._reparse(owner_id, data, target.display_name)
         result = await asyncio.to_thread(
             self._commit_rollback, owner_id, persona_id, target, rollback, actor
         )
-        data = (
-            await asyncio.to_thread(
-                self._storage.get,
-                artifact_key(owner_id, persona_id, result.version.workspace_path),
-            )
-            if result.file.document_ref is not None
-            else None
+        rewritten = await asyncio.to_thread(
+            self._after_commit, owner_id, result, data, parse_result, actor, "rollback"
         )
-        await asyncio.to_thread(self._after_commit, owner_id, result, data, actor, "rollback")
+        await self._requeue(owner_id, result, rewritten)
         self._publish(result)
         return result
 
@@ -305,18 +353,22 @@ class FileEditService:
             conversation_id=registrar.home(actor.conversation_id),
         )
 
-    def _after_commit(
+    def _after_commit(  # noqa: PLR0913 - the committed version and what it brought
         self,
         owner_id: str,
         result: EditResult,
         data: bytes | None,
+        parse_result: ParseResult | None,
         actor: FileActor,
         what: str,
-    ) -> None:
-        """The working copy, then the audit row. Both after commit: a stale or refused
-        edit never reaches here."""
-        if data is not None:
-            self._write_working_copy(owner_id, result, data)
+    ) -> DocumentRef | None:
+        """A document's directory, then the audit row. Both after commit: a stale or
+        refused edit never reaches here. Returns the rewritten document, if any."""
+        rewritten = (
+            self._rewrite_document(owner_id, result, data, parse_result)
+            if data is not None
+            else None
+        )
         if actor.source == "user":
             metadata = {
                 "persona_id": result.file.persona_id,
@@ -333,42 +385,142 @@ class FileEditService:
                 target=result.file.file_id,
                 metadata=metadata,
             )
+        return rewritten
 
-    def _write_working_copy(self, owner_id: str, result: EditResult, data: bytes) -> None:
-        """A conversation document's working copy (re-plan 2(a)): its original's exact name,
-        found from its ``.meta.json``. Written only while this version is the head, so
-        two edits leave it at the later one's bytes. A document deleted meanwhile has
-        none. Its text and ``.meta.json`` follow the edit in T11."""
+    def _rewrite_document(
+        self,
+        owner_id: str,
+        result: EditResult,
+        data: bytes,
+        parse_result: ParseResult | None,
+    ) -> DocumentRef | None:
+        """A conversation document's directory becomes the new head's (re-plan 2(a) and
+        2(c), Spec FV0 T11): working copy, text, pages, index and ``.meta.json``
+        (:func:`document_service.rewrite_after_edit`), under the document's index fence.
+        Written only while this version is the head, so two edits leave it at the later
+        one's. A document deleted before has none.
+
+        **The resurrection guard** (T0's check-after-write): after the ``.meta.json`` is
+        written, the file must still exist. A document delete removes the file's rows
+        before the document's objects, so a delete that ran meanwhile is seen here, and
+        what this wrote is removed with the rest of the document.
+        """
         file = result.file
         if file.document_ref is None or file.conversation_id is None:
-            return
+            return None
+        # The chunk store's RLS scope is the owner's, as in their own request or job.
+        token = current_user_id.set(owner_id)
+        try:
+            return self._rewrite_document_as_owner(owner_id, result, data, parse_result)
+        finally:
+            current_user_id.reset(token)
+
+    def _rewrite_document_as_owner(
+        self,
+        owner_id: str,
+        result: EditResult,
+        data: bytes,
+        parse_result: ParseResult | None,
+    ) -> DocumentRef | None:
+        file = result.file
+        doc_ref, conversation_id = str(file.document_ref), str(file.conversation_id)
         document = document_service.find_document(
             file_storage=self._storage,
             owner_id=owner_id,
             persona_id=file.persona_id,
-            conversation_id=file.conversation_id,
-            doc_ref=file.document_ref,
+            conversation_id=conversation_id,
+            doc_ref=doc_ref,
         )
         key = (
             document_service.document_original_key(
                 document,
                 owner_id=owner_id,
                 persona_id=file.persona_id,
-                conversation_id=file.conversation_id,
+                conversation_id=conversation_id,
             )
             if document is not None
             else None
         )
         if key is None:
-            return
-        prefix = artifact_key(owner_id, file.persona_id, "")
-        PostgresFileVersionStore(self._engine, owner_id).write_if_head(
+            return None
+        store = PostgresFileVersionStore(self._engine, owner_id)
+        chunks = self._document_store() if self._document_store is not None else None
+        rewrite = functools.partial(
+            document_service.rewrite_after_edit,
+            file_storage=self._storage,
+            document_store=chunks,
+            owner_id=owner_id,
+            persona_id=file.persona_id,
+            conversation_id=conversation_id,
+            doc_ref=doc_ref,
+            file_id=file.file_id,
+            file_version=result.version.version,
+            file_bytes=data,
+            media_type=file.media_type,
+            parse_result=parse_result,
+        )
+        outcome: list[tuple[DocumentRef, list[str]] | None] = []
+        store.write_if_head(
             file.persona_id,
             file.file_id,
             result.version.version,
-            key.removeprefix(prefix),
-            lambda: self._storage.put(key, data, content_type=file.media_type),
+            key.removeprefix(artifact_key(owner_id, file.persona_id, "")),
+            lambda: outcome.append(
+                run_fenced(owner_id, file.persona_id, conversation_id, doc_ref, rewrite)
+            ),
         )
+        rewritten = outcome[0] if outcome else None
+        if rewritten is None:
+            return None
+        try:
+            store.get_file(file.file_id)
+        except PersonaNotFoundError:
+            _log.info("a document deleted during its edit; removing what the edit wrote")
+            document_service.remove_document(
+                file_storage=self._storage,
+                owner_id=owner_id,
+                persona_id=file.persona_id,
+                conversation_id=conversation_id,
+                doc_ref=doc_ref,
+                document_store=chunks if chunks is not None else _NoChunks(),  # type: ignore[arg-type]
+            )
+            return None
+        return rewritten[0]
+
+    async def _reparse(self, owner_id: str, data: bytes, name: str) -> ParseResult | None:
+        """``data``'s text through the worker pool's parse, or ``None`` if it has none."""
+        with tempfile.TemporaryDirectory(prefix="persona-rollback-") as scratch:
+            path = Path(scratch) / f"document{PurePosixPath(name).suffix.lower()}"
+            await asyncio.to_thread(path.write_bytes, data)
+            parsed = await self._editor.parse(
+                path, render_dir=None, owner_id=owner_id, purpose="reparse"
+            )
+        return parsed.parse_result
+
+    async def _requeue(
+        self, owner_id: str, result: EditResult, rewritten: DocumentRef | None
+    ) -> None:
+        """An edited retrieval document waits to be indexed again (Spec FV0 T11). A full
+        backlog leaves it ``pending`` for a later pick-up; nothing here fails the edit."""
+        if (
+            rewritten is None
+            or rewritten.strategy != IngestStrategy.RETRIEVAL
+            or self._index_scheduler is None
+            or result.file.conversation_id is None
+        ):
+            return
+        try:
+            queued = await self._index_scheduler.requeue(
+                owner_id=owner_id,
+                persona_id=result.file.persona_id,
+                conversation_id=result.file.conversation_id,
+                doc_ref=rewritten.doc_ref,
+            )
+        except Exception:  # noqa: BLE001 - picked up again on the next turn
+            _log.warning("could not schedule the re-index of {}", rewritten.doc_ref)
+            return
+        if not queued:
+            _log.info("index backlog full; {} stays pending for a later pick-up", rewritten.doc_ref)
 
     def _publish(self, result: EditResult) -> None:
         """After commit only. A failing hook never undoes or fails the edit."""
@@ -490,6 +642,8 @@ def file_edit_service_for(
         editor=editor,
         consent_gate=consent_gate,
         on_version=on_version,
+        document_store=getattr(state, "build_document_store", None),
+        index_scheduler=getattr(state, "document_index_scheduler", None),
     )
 
 

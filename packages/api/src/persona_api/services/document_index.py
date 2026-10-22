@@ -136,6 +136,7 @@ __all__ = [
     "LocalDocumentIndexQueue",
     "PostgresIndexQuota",
     "register_document_index_handler",
+    "run_fenced",
     "run_slice",
 ]
 
@@ -448,7 +449,13 @@ def _fence_for(
     return _fences[hash((owner_id, persona_id, conversation_id, doc_ref)) % _FENCE_STRIPES]
 
 
-def _fenced(fence: threading.Lock, write: Callable[[], object], *, cleanup: bool = False) -> bool:
+def _fenced(
+    fence: threading.Lock,
+    write: Callable[[], object],
+    *,
+    cleanup: bool = False,
+    current: Callable[[], bool] | None = None,
+) -> bool:
     """Run ``write`` under the document's fence unless this slice was abandoned. True if it ran.
 
     Fifth review F2: an abandoned slice must never write. The attempt token is the slice's
@@ -459,6 +466,10 @@ def _fenced(fence: threading.Lock, write: Callable[[], object], *, cleanup: bool
     slice wrote lands after anything its retry wrote. ``cleanup`` skips the token: for
     removing a DELETED document's leftovers, which no retry can own.
 
+    ``current`` (Spec FV0 T11) is asked under the fence too: a slice of a file version
+    that is no longer the document's writes nothing once an edit has landed, because the
+    edit rewrites the document under this same fence (:func:`run_fenced`).
+
     Raises:
         DocumentIndexWriteBlockedError: The fence stayed held (a write stuck in a call).
     """
@@ -468,10 +479,42 @@ def _fenced(fence: threading.Lock, write: Callable[[], object], *, cleanup: bool
     try:
         if not cleanup and _given_up():
             return False
+        if current is not None and not current():
+            return False
         write()
         return True
     finally:
         fence.release()
+
+
+def run_fenced(
+    owner_id: str, persona_id: str, conversation_id: str, doc_ref: str, fn: Callable[[], _T]
+) -> _T:
+    """Run ``fn`` under the document's index fence: an edit rewriting the document (Spec
+    FV0 T11) is then ordered with every index write of this process to it.
+
+    Raises:
+        DocumentIndexWriteBlockedError: The fence stayed held (a write stuck in a call).
+    """
+    fence = _fence_for(owner_id, persona_id, conversation_id, doc_ref)
+    if not fence.acquire(timeout=FENCE_WAIT_SECONDS):
+        msg = "a document index write is still blocked by an earlier slice"
+        raise DocumentIndexWriteBlockedError(msg)
+    try:
+        return fn()
+    finally:
+        fence.release()
+
+
+_GONE = object()
+
+
+def _meta_file_version(storage: FileStorage, meta_key: str) -> object:
+    """The file version the document's ``.meta.json`` names now, or :data:`_GONE`."""
+    try:
+        return DocumentRef.model_validate_json(storage.get(meta_key).decode("utf-8")).file_version
+    except Exception:  # noqa: BLE001 - absent or unreadable: the document is gone
+        return _GONE
 
 
 def install_statement_bound(engine: Any) -> None:  # noqa: ANN401 - a SQLAlchemy Engine
@@ -1109,6 +1152,13 @@ def run_slice(
     if sections is None:
         msg = "the document has no stored text to index"
         raise DocumentIndexUnreadableError(msg, context={"doc_ref": doc_ref})
+    # The file version this slice indexes (Spec FV0 T11): its chunks and progress carry
+    # it, and every write first checks, under the fence, that it is still the document's.
+    version = ref.file_version
+    meta_key = f"{original_key}{SPEC_14_SIDECAR_SUFFIX}"
+
+    def current() -> bool:
+        return _meta_file_version(storage, meta_key) == version
 
     # A fresh start's delete of older chunks is the caller's, before this slice is
     # submitted (:func:`index_one_slice`): done here, an abandoned slice would run it
@@ -1131,10 +1181,15 @@ def run_slice(
         if written + len(batch) >= room:
             more = True
             break
+        if version is not None:
+            chunk = chunk.model_copy(update={"file_version": version})  # noqa: PLW2901
         batch.append(chunk)
         last = after
         if len(batch) == EMBED_BATCH:
-            if not _fenced(fence, functools.partial(store.write, conversation_id, batch)):
+            if not _fenced(
+                fence, functools.partial(store.write, conversation_id, batch), current=current
+            ):
+                batch = []
                 break
             written += len(batch)
             batch = []
@@ -1143,10 +1198,9 @@ def run_slice(
     if (
         batch
         and not _given_up()
-        and _fenced(fence, functools.partial(store.write, conversation_id, batch))
+        and _fenced(fence, functools.partial(store.write, conversation_id, batch), current=current)
     ):
         written += len(batch)
-    meta_key = f"{original_key}{SPEC_14_SIDECAR_SUFFIX}"
     if _given_up():
         return _abandoned(
             fence, store, storage, conversation_id, doc_ref, original_key, written, cursor, started
@@ -1166,14 +1220,35 @@ def run_slice(
         section=last.section,
         offset=last.offset,
         restarts=previous.restarts if previous is not None else 0,
+        file_version=version,
     )
     if not _fenced(
         fence,
         functools.partial(document_service.write_index_progress, storage, original_key, progress),
+        current=current,
     ):
-        return _abandoned(
-            fence, store, storage, conversation_id, doc_ref, original_key, written, cursor, started
-        )
+        if _given_up():
+            return _abandoned(
+                fence,
+                store,
+                storage,
+                conversation_id,
+                doc_ref,
+                original_key,
+                written,
+                cursor,
+                started,
+            )
+        if not storage.exists(meta_key):  # deleted meanwhile: as below
+            _fenced(
+                fence,
+                lambda: _forget(store, storage, conversation_id, doc_ref, original_key),
+                cleanup=True,
+            )
+            return SliceOutcome("gone", written, last, time.thread_time() - started)
+        # Superseded (Spec FV0 T11): an edit made another version the document's. This
+        # slice writes no progress; the edit reset it, and the next turn starts afresh.
+        return SliceOutcome("indexing", written, cursor, time.thread_time() - started)
     # The delete removes the ``.meta.json`` before the chunks: a delete that ran during
     # this slice is seen here, after every write, and what the slice wrote goes with it.
     if not storage.exists(meta_key):
@@ -1352,10 +1427,14 @@ def _start_cursor(
     found = _resolve(deps, entry, owner_id)
     if found is None:
         return ChunkCursor()  # the slice sees it is gone and cleans up
-    _, original_key = found
+    ref, original_key = found
+    if ref.strategy != IngestStrategy.RETRIEVAL:
+        return None  # an edit made it a whole document: nothing to index
     progress = document_service.read_index_progress(deps.file_storage, original_key)
     if progress is None or progress.state == "pending":
         return ChunkCursor()
+    if progress.file_version != ref.file_version:
+        return ChunkCursor()  # a superseded version's progress (Spec FV0 T11)
     if progress.state == "indexing":
         return ChunkCursor(progress.section, progress.offset, progress.chunks_indexed)
     return None
@@ -1729,6 +1808,16 @@ class DocumentIndexScheduler(Protocol):
         refs: Iterable[DocumentRef],
     ) -> None: ...
 
+    async def requeue(
+        self, *, owner_id: str, persona_id: str, conversation_id: str, doc_ref: str
+    ) -> bool:
+        """An edited document waits again (Spec FV0 T11): back in the backlog, or keeping
+        its place there (one row per document, so several edits make one re-index), and
+        the owner gets a turn. ``False`` when the backlog is full: the document stays
+        ``pending`` and a later pick-up puts it back. The edit is never refused for it.
+        """
+        ...
+
     def admit(self, owner_id: str) -> None:
         """Refuse one more waiting document past :data:`MAX_PENDING_DOCUMENTS_PER_OWNER`.
 
@@ -1814,6 +1903,21 @@ class JobDocumentIndexScheduler:
 
     def admit(self, owner_id: str) -> None:
         _admit(self._backlog, owner_id)
+
+    async def requeue(
+        self, *, owner_id: str, persona_id: str, conversation_id: str, doc_ref: str
+    ) -> bool:
+        if not await asyncio.to_thread(
+            _room_for, self._backlog, owner_id, conversation_id, doc_ref
+        ):
+            return False
+        await self.schedule(
+            owner_id=owner_id,
+            persona_id=persona_id,
+            conversation_id=conversation_id,
+            doc_ref=doc_ref,
+        )
+        return True
 
     async def forget_conversation(self, *, owner_id: str, conversation_id: str) -> None:
         await asyncio.to_thread(self._backlog.remove_conversation, owner_id, conversation_id)
@@ -1914,6 +2018,19 @@ class LocalDocumentIndexQueue:
 
     def admit(self, owner_id: str) -> None:
         _admit(self._backlog, owner_id)
+
+    async def requeue(
+        self, *, owner_id: str, persona_id: str, conversation_id: str, doc_ref: str
+    ) -> bool:
+        if not _room_for(self._backlog, owner_id, conversation_id, doc_ref):
+            return False
+        await self.schedule(
+            owner_id=owner_id,
+            persona_id=persona_id,
+            conversation_id=conversation_id,
+            doc_ref=doc_ref,
+        )
+        return True
 
     async def forget_conversation(self, *, owner_id: str, conversation_id: str) -> None:
         self._backlog.remove_conversation(owner_id, conversation_id)

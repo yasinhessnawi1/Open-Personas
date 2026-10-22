@@ -372,7 +372,7 @@ def test_the_working_copy_ends_at_the_head_whatever_order_the_writes_come_in(
     second = world.edit(ref, _edit("txt", {"op": "append_text", "text": "b\n"}))
     world.edit(ref, _edit("txt", {"op": "append_text", "text": "c\n"}, base=2))
 
-    world.service()._write_working_copy(world.owner, second, b"a\nb\n")  # noqa: SLF001
+    world.service()._rewrite_document(world.owner, second, b"a\nb\n", None)  # noqa: SLF001
 
     assert world.bytes_at(ref) == b"a\nb\nc\n"
 

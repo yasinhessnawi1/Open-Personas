@@ -325,9 +325,18 @@ class ChromaBackend:
             "include": ["documents", "metadatas", "distances"],
         }
         if where:
-            kwargs["where"] = where
+            kwargs["where"] = _chroma_where(where)
         raw = collection.query(**kwargs)
         return _materialise_query(raw)
+
+
+def _chroma_where(where: dict[str, Any]) -> dict[str, Any]:
+    """Several plain equality keys (the exact-match shape the Postgres backend takes, as
+    ``{"doc_ref": ..., "file_version": ...}``) as Chroma's ``$and``: Chroma refuses a
+    ``where`` with more than one key. Anything already an operator passes through."""
+    if len(where) < 2 or any(key.startswith("$") for key in where):  # noqa: PLR2004
+        return where
+    return {"$and": [{key: value} for key, value in where.items()]}
 
 
 # -- materialisation helpers -------------------------------------------------

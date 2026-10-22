@@ -78,9 +78,9 @@ import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from persona.documents.chunker import DocumentSection
+from persona.documents.chunker import DocumentSection, iter_document_chunks
 from persona.documents.errors import CorruptDocumentError
-from persona.documents.ingest import IngestStrategy, decide_strategy
+from persona.documents.ingest import MAX_DOCUMENT_CHUNKS, IngestStrategy, decide_strategy
 from persona.documents.parsers import (
     FLAG_PARTIAL_EXTRACTION,
     FLAG_ROW_CAP_TRUNCATED,
@@ -107,6 +107,7 @@ from persona_api.services.image_service import MAX_UPLOAD_BYTES
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
+    from persona.documents.parsers import ParseResult
     from persona.stores.document_store import DocumentStore
     from persona_runtime.prompt import DocumentContext
 
@@ -299,6 +300,20 @@ class DocumentRef(BaseModel):
     """How many chunks of the document are in the store. ``None`` when not recorded
     (a document stored before this field existed)."""
 
+    file_id: str | None = None
+    """The document's file (Spec FV0 T11), written by an edit. ``None`` until the
+    document is first edited."""
+
+    file_version: int | None = Field(default=None, ge=1)
+    """The file version this document's working copy, text and index are (Spec FV0 T11).
+    ``None`` until the document is first edited (it is then at version 1). Once set, the
+    index tags each chunk with it and retrieval reads only chunks of this version."""
+
+    chunks_total: int | None = Field(default=None, ge=0)
+    """How many chunks an edited retrieval document's new text makes, at most the
+    document cap (Spec FV0 T11), for the turn's "N of M parts" while it is re-indexed.
+    ``None`` before any edit."""
+
     @model_validator(mode="before")
     @classmethod
     def _index_state_of_an_older_document(cls, data: Any) -> Any:  # noqa: ANN401
@@ -369,7 +384,13 @@ def document_note(ref: DocumentRef) -> str | None:
     sentences: list[str] = []
     if ref.strategy == IngestStrategy.RETRIEVAL:
         done = ref.chunks_indexed or 0
-        if ref.index_state == "pending" or (ref.index_state == "indexing" and done == 0):
+        edited = ref.file_version is not None and ref.chunks_total is not None
+        if edited and ref.index_state in ("pending", "indexing"):
+            sentences.append(
+                f"{title} was edited; its new text is being indexed "
+                f"({done} of {_parts(ref.chunks_total or 0)} searchable)."
+            )
+        elif ref.index_state == "pending" or (ref.index_state == "indexing" and done == 0):
             sentences.append(
                 f"{title} is still waiting to be indexed, so none of its text can be searched yet."
             )
@@ -570,6 +591,128 @@ def upload(
     return ref
 
 
+def rewrite_after_edit(  # noqa: PLR0913 - the document, and the version that replaces it
+    *,
+    file_storage: FileStorage,
+    document_store: DocumentStore | None,
+    owner_id: str,
+    persona_id: str,
+    conversation_id: str,
+    doc_ref: str,
+    file_id: str,
+    file_version: int,
+    file_bytes: bytes,
+    media_type: str,
+    parse_result: ParseResult | None,
+) -> tuple[DocumentRef, list[str]] | None:
+    """Make an edited document's directory its new head's (Spec FV0 T11, re-plan 2(a), 2(c)).
+
+    In this order, all through the storage backend: the working copy; the extracted text
+    the worker re-extracted (``.text.json``); the scanned pages, removed (U4: an edit
+    invalidates them, so they are never shown stale; the document reads as scanned
+    pages that cannot be seen here); the index, restarted (the older versions' chunks
+    deleted, and the progress ``pending`` for this version, or removed when the document
+    is now whole); then the ``.meta.json``, with ``file_id``, ``file_version``, the
+    strategy decided again from the new text, and the parts the new text makes. The
+    caller holds the document's index fence and checks after this that the file still
+    exists (the resurrection guard).
+
+    Returns the new reference and the keys written, or ``None`` when the document is
+    gone (nothing is written then).
+    """
+    ref = find_document(
+        file_storage=file_storage,
+        owner_id=owner_id,
+        persona_id=persona_id,
+        conversation_id=conversation_id,
+        doc_ref=doc_ref,
+    )
+    key = (
+        document_original_key(
+            ref, owner_id=owner_id, persona_id=persona_id, conversation_id=conversation_id
+        )
+        if ref is not None
+        else None
+    )
+    if ref is None or key is None:
+        return None
+    written = [key]
+    file_storage.put(key, file_bytes, content_type=media_type)
+    update: dict[str, Any] = {
+        "images": (),
+        "file_id": file_id,
+        "file_version": file_version,
+        "size_bytes": len(file_bytes),
+    }
+    if parse_result is None:
+        # No text came back: none is kept, so no turn reads the old version's; a turn
+        # then re-parses the original once (``text_stored`` false), as for an older file.
+        update["text_stored"] = False
+    else:
+        ingest = decide_strategy(parse_result, doc_ref=doc_ref)
+        strategy = (
+            IngestStrategy.VISION_HANDOFF
+            if ingest.strategy == IngestStrategy.VISION_HANDOFF_REQUIRED
+            else ingest.strategy
+        )
+        retrieval = strategy == IngestStrategy.RETRIEVAL
+        update |= {
+            "strategy": strategy,
+            "token_count": ingest.token_count,
+            "page_count": parse_result.page_count,
+            "sheet_names": parse_result.sheet_names,
+            "text_stored": strategy in (IngestStrategy.WHOLE_INJECT, IngestStrategy.RETRIEVAL),
+            "text_partial": bool(_PARTIAL_FLAGS.intersection(parse_result.flags)),
+            "index_state": "pending" if retrieval else "not_needed",
+            "chunks_indexed": 0 if retrieval else None,
+            "chunks_total": _chunks_total(parse_result.sections, ref) if retrieval else None,
+        }
+    new = DocumentRef.model_validate({**ref.model_dump(), **update})
+    text_key = f"{key}{DOCUMENT_TEXT_SIDECAR_SUFFIX}"
+    if new.text_stored and parse_result is not None:
+        _store_text(file_storage, key, parse_result.sections)
+        written.append(text_key)
+    else:
+        file_storage.delete(text_key)
+    prefix = _conversation_documents_prefix(owner_id, persona_id, conversation_id)
+    page = re.compile(re.escape(doc_ref) + r"\.page-\d{4}\.png")
+    for obj in list(file_storage.list(prefix)):
+        if page.fullmatch(obj.key[len(prefix) + 1 :]):
+            file_storage.delete(obj.key)
+    if document_store is not None:
+        document_store.delete_document(conversation_id, doc_ref)
+    progress_key = f"{key}{DOCUMENT_INDEX_SIDECAR_SUFFIX}"
+    if new.strategy == IngestStrategy.RETRIEVAL:
+        write_index_progress(
+            file_storage,
+            key,
+            IndexProgress(state="pending", chunks_indexed=0, file_version=file_version),
+        )
+        written.append(progress_key)
+    else:
+        file_storage.delete(progress_key)
+    meta_key = f"{key}{SPEC_14_SIDECAR_SUFFIX}"
+    file_storage.put(meta_key, new.model_dump_json().encode("utf-8"))
+    written.append(meta_key)
+    return new, written
+
+
+def _chunks_total(sections: Sequence[DocumentSection], ref: DocumentRef) -> int:
+    """How many chunks ``sections`` make, counted without embedding, up to the cap."""
+    total = 0
+    for _ in iter_document_chunks(
+        sections,
+        conversation_id="count",
+        doc_ref=ref.doc_ref,
+        document_format=ref.format,
+        title=ref.title,
+    ):
+        total += 1
+        if total >= MAX_DOCUMENT_CHUNKS:
+            break
+    return total
+
+
 def list_for_conversation(
     *,
     file_storage: FileStorage,
@@ -597,7 +740,9 @@ def list_for_conversation(
         original = obj.key[: -len(SPEC_14_SIDECAR_SUFFIX)]
         if f"{original}{DOCUMENT_INDEX_SIDECAR_SUFFIX}" in keys:
             progress = read_index_progress(file_storage, original)
-            if progress is not None:
+            # A superseded slice's progress (another file version's, Spec FV0 T11)
+            # says nothing about this version's index.
+            if progress is not None and progress.file_version == ref.file_version:
                 ref = ref.model_copy(
                     update={
                         "index_state": progress.state,
@@ -611,8 +756,9 @@ def list_for_conversation(
 class IndexProgress(BaseModel):
     """A retrieval document's index progress: the ``.index.json`` the index job writes.
 
-    Kept apart from the ``.meta.json``, which only the upload writes: a job that wrote
-    the ``.meta.json`` could race a delete and list a deleted document again. A stray
+    Kept apart from the ``.meta.json``, which only the upload and an edit write (an edit
+    checks after writing that its file still exists, Spec FV0 T11): a job that wrote the
+    ``.meta.json`` could race a delete and list a deleted document again. A stray
     ``.index.json`` lists nothing.
     """
 
@@ -624,6 +770,10 @@ class IndexProgress(BaseModel):
     section: int = Field(default=0, ge=0)
     offset: int = Field(default=0, ge=0)
     restarts: int = Field(default=0, ge=0)
+    #: The file version this progress is for (Spec FV0 T11), as the document's
+    #: ``.meta.json`` named it when the slice started. Progress for another version is a
+    #: superseded slice's, and means nothing for the head.
+    file_version: int | None = Field(default=None, ge=1)
 
 
 def read_index_progress(file_storage: FileStorage, original_key: str) -> IndexProgress | None:
@@ -847,13 +997,19 @@ async def build_document_context(
             # Per-doc retrieval scoped by metadata.doc_ref so each doc's
             # chunks compete only within their own document (avoids one
             # noisy long doc swamping the top-K).
+            # An edited document's chunks carry their file version (Spec FV0 T11): only
+            # the head's are read, so a slice of an older version that wrote after the
+            # edit (in another process, past this one's fence) is never searched.
+            filters: dict[str, str] = {"doc_ref": ref.doc_ref}
+            if ref.file_version is not None:
+                filters["file_version"] = str(ref.file_version)
             try:
                 chunks = await asyncio.to_thread(
                     document_store.query,
                     conversation_id,
                     user_message,
                     top_k=retrieval_top_k,
-                    doc_ref=ref.doc_ref,
+                    **filters,
                 )
             except Exception:  # noqa: BLE001 — RETRIEVAL is best-effort
                 _log.warning(
