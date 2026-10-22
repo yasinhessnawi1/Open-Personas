@@ -309,7 +309,7 @@ _FILE_VIOLATIONS: list[tuple[dict[str, Any], str]] = [
     ({"origin": "found"}, "files_origin_check"),
     ({"kind": "exe"}, "files_kind_check"),
     ({"head_version": 0}, "files_head_version_check"),
-    ({"document_ref": "d1", "conversation_id": "c_user_a"}, "files_document_ref_check"),
+    ({"document_ref": "d1"}, "files_document_ref_check"),  # produced, no conversation
     ({"document_ref": "d1", "origin": "uploaded"}, "files_document_ref_check"),
     ({"persona_id": "p_user_b"}, "fk_files_persona_owner"),
     ({"conversation_id": "nowhere"}, "files_conversation_id_fkey"),
@@ -390,17 +390,19 @@ def test_deleting_a_conversation_nulls_a_produced_files_home_and_keeps_its_histo
     assert (home, versions) == (None, 1)
 
 
-def test_a_conversation_with_an_uploaded_documents_file_cannot_be_deleted_before_it(
-    seeded: Engine,
+@pytest.mark.parametrize("origin", ["uploaded", "produced"])
+def test_a_conversation_with_a_documents_file_cannot_be_deleted_before_it(
+    seeded: Engine, origin: str
 ) -> None:
     """SET NULL would break files_document_ref_check, so the delete is refused: the
-    document's file must go first (the owner's option A, done by T9's delete)."""
+    document's file, uploaded or made for the conversation (ruling U3), must go first
+    (the owner's option A, done by T9b's delete)."""
     with seeded.begin() as conn:
         _insert_file(
             conn,
             "user_a",
             "f1",
-            origin="uploaded",
+            origin=origin,
             conversation_id="c_user_a",
             document_ref="d1",
         )
@@ -413,12 +415,32 @@ def test_a_conversation_with_an_uploaded_documents_file_cannot_be_deleted_before
 
 
 def test_deleting_a_persona_or_a_user_takes_its_files_and_versions(seeded: Engine) -> None:
+    """Documents' files included: the cascade that nulls the conversation also deletes
+    the file, so files_document_ref_check never stands in the way."""
     with seeded.begin() as conn:
         for owner in ("user_a", "user_b"):
             _insert_file(conn, owner, f"f_{owner}")
             _insert_version(conn, owner, f"f_{owner}", 1)
+            for n, origin in enumerate(("uploaded", "produced")):
+                _insert_file(
+                    conn,
+                    owner,
+                    f"doc{n}_{owner}",
+                    origin=origin,
+                    conversation_id=f"c_{owner}",
+                    document_ref=f"d{n}",
+                )
+                _insert_version(conn, owner, f"doc{n}_{owner}", 1)
         conn.execute(text("DELETE FROM personas WHERE id = 'p_user_a'"))
         conn.execute(text("DELETE FROM users WHERE id = 'user_b'"))
         left = conn.execute(text("SELECT count(*) FROM files")).scalar_one()
         left += conn.execute(text("SELECT count(*) FROM file_versions")).scalar_one()
     assert left == 0
+
+
+def test_a_produced_conversation_document_links_its_doc_ref(seeded: Engine) -> None:
+    """Ruling U3: Turn-into-file documents are produced and still carry document_ref."""
+    with seeded.begin() as conn:
+        _insert_file(conn, "user_a", "f1", conversation_id="c_user_a", document_ref="d1")
+        stored = conn.execute(text("SELECT origin, document_ref FROM files")).one()
+    assert tuple(stored) == ("produced", "d1")

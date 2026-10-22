@@ -76,12 +76,12 @@ def test_the_edit_caps_per_kind() -> None:
 # ----- identity -------------------------------------------------------------------------
 
 
-def test_only_a_document_uploaded_into_a_conversation_has_a_document_ref() -> None:
+def test_only_a_document_in_a_conversation_has_a_document_ref() -> None:
+    """Uploaded or made for the conversation (Turn-into-file, ruling U3)."""
     data = ex.FILE.model_dump()
     with pytest.raises(ValidationError, match="document_ref"):
-        model.FileRef.model_validate({**data, "origin": "produced"})
-    with pytest.raises(ValidationError, match="document_ref"):
         model.FileRef.model_validate({**data, "conversation_id": None})
+    model.FileRef.model_validate({**data, "origin": "produced"})
     model.FileRef.model_validate({**data, "origin": "produced", "document_ref": None})
 
 

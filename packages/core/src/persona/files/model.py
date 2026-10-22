@@ -56,7 +56,8 @@ class FileRef(_Frozen):
     """A file, at its head.
 
     ``conversation_id`` is the conversation the file came from, if any. ``document_ref`` is
-    set for a document the user uploaded into a conversation: it is that document's doc
+    set for a conversation document: one the user uploaded, or one made for the
+    conversation (Turn-into-file, ruling U3 of 2026-10-22). It is that document's doc
     ref, which its chunks, its index and the turn know it by.
     """
 
@@ -73,11 +74,9 @@ class FileRef(_Frozen):
     updated_at: datetime
 
     @model_validator(mode="after")
-    def _a_document_was_uploaded_into_a_conversation(self) -> FileRef:
-        if self.document_ref is not None and (
-            self.origin != "uploaded" or self.conversation_id is None
-        ):
-            msg = "only a document uploaded into a conversation has a document_ref"
+    def _a_document_belongs_to_a_conversation(self) -> FileRef:
+        if self.document_ref is not None and self.conversation_id is None:
+            msg = "only a document in a conversation has a document_ref"
             raise ValueError(msg)
         return self
 

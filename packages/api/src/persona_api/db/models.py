@@ -762,7 +762,8 @@ document_index_backlog = Table(
 # owner-scoped under RLS created entirely in 061; the composite foreign keys keep the
 # direct ``owner_id`` honest: a file cannot name another owner's persona, and a version
 # cannot claim another owner's file. An uploaded T0 document links to its file by
-# ``document_ref`` (its doc ref), one file per (conversation, document).
+# ``document_ref`` (its doc ref), one file per (conversation, document); so does a
+# document made for a conversation (Turn-into-file, ruling U3 of 2026-10-22).
 files = Table(
     "files",
     metadata,
@@ -782,7 +783,7 @@ files = Table(
     Column("media_type", Text, nullable=False),
     Column("head_version", Integer, nullable=False, server_default=text("1")),
     Column("legacy_ref", Text, nullable=True),  # set only by lazy registration (D-FV0-02)
-    Column("document_ref", Text, nullable=True),  # an uploaded T0 document's doc ref
+    Column("document_ref", Text, nullable=True),  # a conversation document's doc ref
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     ForeignKeyConstraint(
@@ -801,7 +802,7 @@ files = Table(
     ),
     CheckConstraint("head_version >= 1", name="files_head_version_check"),
     CheckConstraint(
-        "document_ref IS NULL OR (origin = 'uploaded' AND conversation_id IS NOT NULL)",
+        "document_ref IS NULL OR conversation_id IS NOT NULL",
         name="files_document_ref_check",
     ),
     Index("idx_files_owner", "owner_id"),

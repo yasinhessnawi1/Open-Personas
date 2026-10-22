@@ -2,8 +2,11 @@
 
 ``files`` holds one row per file; its ``head_version`` moves only by a compare-and-set
 (D-FV0-19). ``file_versions`` is append-only, keyed ``(file_id, version)``, so two heads of
-one version cannot both be written whatever the interleaving. An uploaded T0 document links
-to its file by ``document_ref``, one file per (conversation, document).
+one version cannot both be written whatever the interleaving. A conversation document links
+to its file by ``document_ref``, one file per (conversation, document): an uploaded T0
+document, or one made for the conversation (Turn-into-file; ruling U3 of 2026-10-22 relaxed
+``files_document_ref_check`` to ``document_ref IS NULL OR conversation_id IS NOT NULL``,
+editing this not yet deployed migration in place).
 
 Split-home (the 009 / 011 / 060 pattern): both tables are declared on the canonical
 ``persona_api.db.models`` metadata, so on a fresh database ``001_initial``'s
