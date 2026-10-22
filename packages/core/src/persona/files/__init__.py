@@ -11,7 +11,7 @@ persona's tools, the document worker and FV1's viewers all read:
 - :mod:`.operations`: the closed operation unions, per kind, and a rollback;
 - :mod:`.refusals`: why an edit is refused, with one sentence per reason;
 - :mod:`.errors`: the domain errors;
-- :mod:`.ports`: the engine and the gateway;
+- :mod:`.ports`: the engine, the gateway and the version store;
 - :mod:`.jobs`: the document worker's jobs and replies.
 
 Every position a person or persona sees counts from 1 (lines, rows, columns, pages,
@@ -40,6 +40,7 @@ from persona.files.model import (
     FileRef,
     FileVersion,
     ResolvedRef,
+    VersionContent,
     VersionSource,
 )
 from persona.files.operations import FileEdit, Rollback
@@ -49,6 +50,7 @@ from persona.files.ports import (
     FileEngine,
     FileInspection,
     FileRendering,
+    FileVersionStore,
 )
 from persona.files.reads import FileRead, RenderedText
 from persona.files.windows import ReadWindow
@@ -74,12 +76,14 @@ __all__ = [
     "FileRendering",
     "FileTooLargeError",
     "FileVersion",
+    "FileVersionStore",
     "ReadWindow",
     "RenderedText",
     "ResolvedRef",
     "Rollback",
     "StaleFileVersionError",
     "UnsupportedFileOperationError",
+    "VersionContent",
     "VersionSource",
     "kind_for_name",
 ]

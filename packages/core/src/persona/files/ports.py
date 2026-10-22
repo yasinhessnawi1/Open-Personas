@@ -5,6 +5,10 @@
 - :class:`FileEditGateway`: the one door both actors use. The api implements it
   (``FileEditService``); the persona's tools and the web's routes call it. An instance is
   bound to one owner, one persona, one conversation and one actor, so no call names them.
+- :class:`FileVersionStore`: where files and their versions are recorded (T8, a contract
+  addition ruled 2026-10-22). The api implements it on its owner-scoped engine
+  (``PostgresFileVersionStore``, Postgres in the hosted product and SQLite in community);
+  the gateway's service uses it. An instance is bound to one owner.
 """
 
 from __future__ import annotations
@@ -17,8 +21,18 @@ from persona.files.model import FileRef  # noqa: TC001 - pydantic reads it at ru
 from persona.files.reads import FileRead, RenderedText  # noqa: TC001 - pydantic reads them
 
 if TYPE_CHECKING:
-    from persona.files.kinds import EditableKind
-    from persona.files.model import EditResult, FileListing, FileVersion, ResolvedRef
+    from typing import Any
+
+    from persona.files.kinds import EditableKind, FileKind
+    from persona.files.model import (
+        EditResult,
+        FileListing,
+        FileOrigin,
+        FileVersion,
+        ResolvedRef,
+        VersionContent,
+        VersionSource,
+    )
     from persona.files.operations import FileEdit, Rollback
     from persona.files.windows import ReadWindow
 
@@ -28,6 +42,7 @@ __all__ = [
     "FileEngine",
     "FileInspection",
     "FileRendering",
+    "FileVersionStore",
 ]
 
 
@@ -132,4 +147,84 @@ class FileEditGateway(Protocol):
 
     async def versions(self, file_id: str) -> tuple[FileVersion, ...]:
         """Every version of a file, oldest first."""
+        ...
+
+
+@runtime_checkable
+class FileVersionStore(Protocol):
+    """A persona's files and their versions, for one owner (D-FV0-19, D-FV0-20).
+
+    The head moves only by compare-and-set: an edit names the version it was based on and
+    is recorded only if that is still the head, in one transaction with the new version's
+    row. Versions are never changed or removed by an edit; a rollback is a new version with
+    an earlier version's bytes. The bytes are put before a version is recorded
+    (content-addressed, so a put whose version is never recorded is a harmless duplicate).
+
+    Raises (any method that names a file, a persona or a conversation):
+        PersonaNotFoundError: Not visible to this owner (another owner's, or none).
+        StaleFileVersionError: ``base_version`` is not the head; nothing was recorded.
+    """
+
+    def create_file(  # noqa: PLR0913 - a file's identity, and its first version's provenance
+        self,
+        *,
+        persona_id: str,
+        origin: FileOrigin,
+        kind: FileKind,
+        display_name: str,
+        media_type: str,
+        content: VersionContent,
+        source: VersionSource,
+        actor: str,
+        conversation_id: str | None = None,
+        document_ref: str | None = None,
+        legacy_ref: str | None = None,
+    ) -> EditResult:
+        """Record a new file and its version 1. The persona and the conversation must be
+        this owner's (and the conversation that persona's)."""
+        ...
+
+    def get_file(self, file_id: str) -> FileRef:
+        """The file at its head."""
+        ...
+
+    def head(self, file_id: str) -> int:
+        """The file's head version."""
+        ...
+
+    def versions(self, file_id: str) -> tuple[FileVersion, ...]:
+        """Every version of the file, oldest first."""
+        ...
+
+    def version(self, file_id: str, version: int) -> FileVersion:
+        """One version of the file."""
+        ...
+
+    def append_version(  # noqa: PLR0913 - the compare-and-set, and the version's provenance
+        self,
+        file_id: str,
+        *,
+        base_version: int,
+        content: VersionContent,
+        source: VersionSource,
+        actor: str,
+        conversation_id: str | None = None,
+        operations: tuple[dict[str, Any], ...] = (),
+    ) -> EditResult:
+        """Make ``base_version + 1`` the head with ``content``, if ``base_version`` is
+        still the head."""
+        ...
+
+    def rollback(  # noqa: PLR0913 - the compare-and-set, and the version's provenance
+        self,
+        file_id: str,
+        *,
+        base_version: int,
+        to_version: int,
+        source: VersionSource,
+        actor: str,
+        conversation_id: str | None = None,
+    ) -> EditResult:
+        """Make ``base_version + 1`` the head with ``to_version``'s bytes and
+        ``restored_from = to_version``, if ``base_version`` is still the head."""
         ...

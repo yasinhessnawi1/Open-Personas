@@ -28,6 +28,7 @@ __all__ = [
     "FileRef",
     "FileVersion",
     "ResolvedRef",
+    "VersionContent",
     "VersionSource",
 ]
 
@@ -79,6 +80,15 @@ class FileRef(_Frozen):
             msg = "only a document uploaded into a conversation has a document_ref"
             raise ValueError(msg)
         return self
+
+
+class VersionContent(_Frozen):
+    """Where a version's bytes were put, before the version is recorded (D-FV0-19): the
+    bytes are stored first, content-addressed, and the store records them."""
+
+    workspace_path: str = Field(min_length=1)
+    content_hash: ContentHash
+    size_bytes: int = Field(ge=0)
 
 
 class FileVersion(_Frozen):
