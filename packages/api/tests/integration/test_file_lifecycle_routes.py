@@ -207,6 +207,37 @@ def test_a_file_after_an_edit_is_listed_only_at_its_head(world: _World) -> None:
     assert first["workspace_path"] not in listed  # version 1 is history, not a file
 
 
+def test_a_path_that_is_one_files_history_and_anothers_head_is_listed(world: _World) -> None:
+    """Content addressing: file A's version 1 and file B's head are the same bytes, so the
+    same path. A's history must not hide B."""
+    from persona_api.services.artifact_metadata import WorkspaceArtifactMetadata, utcnow
+    from persona_api.services.artifact_storage import artifact_key, write_sidecar
+
+    pid = world.persona()
+    shared = world.upload(pid, "brief.csv", b"a,b\n1,2\n", "text/csv", scope="task")
+    (a,) = world.files()
+    registrar = world.registrar(pid)
+    content = registrar.put_version(b"a,b\n1,3\n", "brief.csv")
+    write_sidecar(
+        world.client.app.state.file_storage,  # type: ignore[attr-defined]
+        artifact_key(_A, pid, content.workspace_path),
+        WorkspaceArtifactMetadata(
+            source="generated",
+            type="data",
+            producing_spec="12",
+            conversation_id=None,
+            created_at=utcnow(),
+            original_name="brief.csv",
+        ),
+    )
+    registrar.store.append_version(
+        a["id"], base_version=1, content=content, source="user", actor=_A
+    )
+    world.upload(pid, "copy.csv", b"a,b\n1,2\n", "text/csv", scope="task")  # file B
+    assert len(world.files()) == 2
+    assert world.listed(pid) == sorted([shared["workspace_path"], content.workspace_path])
+
+
 def test_a_file_from_before_fv0_is_listed_once(world: _World) -> None:
     from persona_api.services.artifact_storage import artifact_key
 
