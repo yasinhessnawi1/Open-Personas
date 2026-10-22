@@ -86,6 +86,22 @@ class PostgresFileVersionStore:
             ).all()
         return tuple(_version(row) for row in rows)
 
+    def conversation_of(self, persona_id: str, conversation_id: str | None) -> str | None:
+        """``conversation_id`` when it is one of this owner's persona's conversations, else
+        ``None``. A producer's request context may name a background run rather than a
+        conversation; such a file has no home conversation. (An api helper beside the port.)"""
+        if conversation_id is None:
+            return None
+        with rls_connection(self._engine, self._owner) as conn:
+            found = conn.execute(
+                select(conversations_t.c.id).where(
+                    conversations_t.c.id == conversation_id,
+                    conversations_t.c.owner_id == self._owner,
+                    conversations_t.c.persona_id == persona_id,
+                )
+            ).first()
+        return conversation_id if found is not None else None
+
     def version(self, file_id: str, version: int) -> FileVersion:
         with rls_connection(self._engine, self._owner) as conn:
             return self._version(conn, file_id, version)
@@ -128,6 +144,75 @@ class PostgresFileVersionStore:
                     updated_at=now,
                 )
             )
+            self._insert_version(
+                conn,
+                file_id,
+                1,
+                content=(content.workspace_path, content.content_hash, content.size_bytes),
+                source=source,
+                actor=actor,
+                conversation_id=conversation_id,
+                operations=(),
+                restored_from=None,
+                now=now,
+            )
+            return EditResult(
+                file=self._file(conn, file_id),
+                version=self._version(conn, file_id, 1),
+                changed=True,
+            )
+
+    def register_legacy(  # noqa: PLR0913 - a file's identity, and its first version's provenance
+        self,
+        *,
+        persona_id: str,
+        legacy_ref: str,
+        origin: FileOrigin,
+        kind: FileKind,
+        display_name: str,
+        media_type: str,
+        content: VersionContent,
+        source: VersionSource,
+        actor: str,
+        conversation_id: str | None = None,
+        document_ref: str | None = None,
+    ) -> EditResult:
+        """Lazy registration (D-FV0-02): ``INSERT ... ON CONFLICT DO NOTHING`` on the
+        unique keys ``(persona_id, legacy_ref)`` and ``(conversation_id, document_ref)``,
+        so two first resolves at once converge on one file. Under read committed the
+        second insert waits for the first one's transaction, then does nothing; the file
+        it then reads is the first one's."""
+        file_id = str(uuid.uuid4())
+        now = self._clock()
+        with rls_connection(self._engine, self._owner) as conn:
+            self._check_home(conn, persona_id, conversation_id)
+            inserted = conn.execute(
+                _insert_ignoring_conflicts(conn)(files_t)
+                .values(
+                    id=file_id,
+                    owner_id=self._owner,
+                    persona_id=persona_id,
+                    conversation_id=conversation_id,
+                    origin=origin,
+                    kind=kind,
+                    display_name=display_name,
+                    media_type=media_type,
+                    head_version=1,
+                    legacy_ref=legacy_ref,
+                    document_ref=document_ref,
+                    created_at=now,
+                    updated_at=now,
+                )
+                .on_conflict_do_nothing()
+                .returning(files_t.c.id)
+            ).scalar_one_or_none()
+            if inserted is None:
+                existing = self._registered(conn, persona_id, legacy_ref, document_ref)
+                return EditResult(
+                    file=existing,
+                    version=self._version(conn, existing.file_id, existing.head_version),
+                    changed=False,
+                )
             self._insert_version(
                 conn,
                 file_id,
@@ -294,6 +379,32 @@ class PostgresFileVersionStore:
             )
         )
 
+    def _registered(
+        self, conn: Connection, persona_id: str, legacy_ref: str, document_ref: str | None
+    ) -> FileRef:
+        """The file a conflicting registration already made: by its legacy ref, else by its
+        document."""
+        by_ref = conn.execute(
+            select(files_t.c.id).where(
+                files_t.c.owner_id == self._owner,
+                files_t.c.persona_id == persona_id,
+                files_t.c.legacy_ref == legacy_ref,
+            )
+        ).scalar_one_or_none()
+        if by_ref is None and document_ref is not None:
+            by_ref = conn.execute(
+                select(files_t.c.id).where(
+                    files_t.c.owner_id == self._owner,
+                    files_t.c.persona_id == persona_id,
+                    files_t.c.document_ref == document_ref,
+                )
+            ).scalar_one_or_none()
+        if by_ref is None:  # pragma: no cover - a conflict always names a visible row
+            raise PersonaNotFoundError(
+                "That file was not found.", context={"legacy_ref": legacy_ref[:120]}
+            )
+        return self._file(conn, str(by_ref))
+
     def _file(self, conn: Connection, file_id: str) -> FileRef:
         row = conn.execute(
             select(files_t).where(files_t.c.id == file_id, files_t.c.owner_id == self._owner)
@@ -328,6 +439,17 @@ class PostgresFileVersionStore:
                 context={"file_id": file_id, "version": str(version)},
             )
         return _version(row)
+
+
+def _insert_ignoring_conflicts(conn: Connection) -> Callable[..., Any]:
+    """The dialect's ``insert`` with ``on_conflict_do_nothing`` (Postgres and SQLite)."""
+    if conn.dialect.name == "postgresql":
+        from sqlalchemy.dialects.postgresql import insert as postgres_insert  # noqa: PLC0415
+
+        return postgres_insert
+    from sqlalchemy.dialects.sqlite import insert as sqlite_insert  # noqa: PLC0415
+
+    return sqlite_insert
 
 
 def _instant(value: datetime | str) -> datetime:

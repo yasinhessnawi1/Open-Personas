@@ -184,6 +184,28 @@ class FileVersionStore(Protocol):
         this owner's (and the conversation that persona's)."""
         ...
 
+    def register_legacy(  # noqa: PLR0913 - a file's identity, and its first version's provenance
+        self,
+        *,
+        persona_id: str,
+        legacy_ref: str,
+        origin: FileOrigin,
+        kind: FileKind,
+        display_name: str,
+        media_type: str,
+        content: VersionContent,
+        source: VersionSource,
+        actor: str,
+        conversation_id: str | None = None,
+        document_ref: str | None = None,
+    ) -> EditResult:
+        """Register a file that existed before FV0 (D-FV0-02), the first time it is
+        resolved, inspected or edited. Idempotent and safe under a race: when the persona
+        already has a file for ``legacy_ref`` (or the conversation one for
+        ``document_ref``), that file is returned at its head with ``changed`` false, and
+        nothing is recorded."""
+        ...
+
     def get_file(self, file_id: str) -> FileRef:
         """The file at its head."""
         ...
