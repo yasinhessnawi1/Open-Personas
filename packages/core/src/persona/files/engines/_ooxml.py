@@ -45,6 +45,7 @@ __all__ = [
     "parse_ref",
     "refuse_doctype",
     "require_spliceable",
+    "TextGuard",
     "serialize_tree",
     "splice",
     "tags",
@@ -337,7 +338,10 @@ def require_spliceable(name: str, data: bytes, *, kind: str = "xlsx") -> None:
     A DOCTYPE is refused as the archive guard refuses it. A part that is not UTF-8, or that
     holds a comment, a CDATA section or a processing instruction after its declaration
     (which no spreadsheet application writes, and which could hide a tag from the
-    scanner), is ``unsupported_layout``.
+    scanner), is ``unsupported_layout``. Not UTF-8 covers a declared encoding, a UTF-16
+    byte order mark, bytes that do not decode, and any NUL byte: XML forbids the character,
+    so a NUL is UTF-16 or UTF-32 without a mark, which ASCII text would otherwise let decode
+    as UTF-8 (Review A).
     """
     if b"<!DOCTYPE" in data or b"<!ENTITY" in data:
         raise CorruptDocumentError(
@@ -351,6 +355,7 @@ def require_spliceable(name: str, data: bytes, *, kind: str = "xlsx") -> None:
     if (
         encoding not in ("utf-8", "utf8")
         or data.startswith((b"\xff\xfe", b"\xfe\xff"))
+        or b"\x00" in data
         or b"<!--" in body
         or b"<![CDATA[" in body
         or b"<?" in body
@@ -394,19 +399,117 @@ def parse_part(name: str, data: bytes, *, kind: str = "xlsx") -> ElementTree.Ele
         ) from exc
 
 
+_DECLARED_ENCODING = re.compile(r"""encoding\s*=\s*(["'])([^"']*)\1""")
+_UTF16_STARTS = (b"\xff\xfe", b"\xfe\xff", b"<\x00?\x00", b"\x00<\x00?")
+
+
+def _head(original: bytes) -> tuple[str, str, str] | None:
+    """``original``'s declaration, the whitespace after it, and the encoding it was read in,
+    decoded; None when the part has no declaration. A UTF-16 part is recognised by its byte
+    order mark or by the shape of its first characters."""
+    if original.startswith(_UTF16_STARTS):
+        codec = (
+            "utf-16"
+            if original.startswith((b"\xff\xfe", b"\xfe\xff"))
+            else ("utf-16-le" if original.startswith(b"<\x00") else "utf-16-be")
+        )
+        text = original[:4096].decode(codec, errors="ignore")
+    else:
+        codec = "latin-1"  # the declaration itself is ASCII in every single-byte encoding
+        text = original.removeprefix(b"\xef\xbb\xbf")[:4096].decode("latin-1")
+    if not text.startswith("<?xml"):
+        return ("", "", codec) if codec.startswith("utf-16") else None
+    end = text.index("?>") + 2
+    rest = text[end:]
+    return text[:end], rest[: len(rest) - len(rest.lstrip())], codec
+
+
 def serialize_tree(root: Any, original: bytes) -> bytes:  # noqa: ANN401 - an lxml element
-    """An lxml tree written out again, with ``original``'s XML declaration, any byte order
-    mark and the whitespace after the declaration kept byte for byte (docx and pptx parts
-    are held to C14N equality, and their declaration to byte identity)."""
+    """An lxml tree written out again as UTF-8 (Review A, A-1).
+
+    A UTF-8 part keeps its XML declaration, any byte order mark and the whitespace after
+    the declaration byte for byte (docx and pptx parts are held to C14N equality, and their
+    declaration to byte identity). A part in any other encoding (ISO-8859-1, UTF-16, ...)
+    is written in UTF-8 too, so its declaration's ``encoding`` is rewritten to ``UTF-8``
+    and a UTF-16 byte order mark is dropped: the one byte change outside the edit, and
+    only for a part that was not UTF-8. Every character is kept.
+    """
     from lxml import etree  # noqa: PLC0415 - the worker only
 
-    body = etree.tostring(root.getroottree(), encoding="UTF-8", xml_declaration=False)
-    start = 3 if original.startswith(b"\xef\xbb\xbf") else 0
-    if original.startswith(b"<?xml", start):
+    body = bytes(etree.tostring(root.getroottree(), encoding="UTF-8", xml_declaration=False))
+    head = _head(original)
+    if head is None:  # no declaration: UTF-8 by default, an optional UTF-8 BOM kept
+        start = 3 if original.startswith(b"\xef\xbb\xbf") else 0
+        return bytes(original[:start]) + body
+    declaration, gap, codec = head
+    found = _DECLARED_ENCODING.search(declaration)
+    declared = found.group(2).strip().lower() if found else ""
+    if not codec.startswith("utf-16") and declared in ("", "utf-8", "utf8"):
+        start = 3 if original.startswith(b"\xef\xbb\xbf") else 0
         end = original.index(b"?>", start) + 2
-        gap = len(original[end:]) - len(original[end:].lstrip())
-        return bytes(original[: end + gap]) + bytes(body)
-    return bytes(original[:start]) + bytes(body)
+        size = len(original[end:]) - len(original[end:].lstrip())
+        return bytes(original[: end + size]) + body
+    if not declaration:  # UTF-16 with no declaration: UTF-8 needs none
+        return body
+    if found:
+        quote = found.group(1)
+        declaration = (
+            declaration[: found.start()]
+            + f"encoding={quote}UTF-8{quote}"
+            + declaration[found.end() :]
+        )
+    return (declaration + gap).encode("utf-8") + body
+
+
+class TextGuard:
+    """The safety net Review A asked for (A-1): before bytes leave a docx or pptx engine,
+    every paragraph and run the edit did not name must read as it did, and the part as
+    written must read back, through the engine's own parser, as the tree the edit holds.
+
+    ``snapshot`` is taken when a part is parsed, before any edit; the engine adds every
+    run it changes to ``touched``.
+    """
+
+    def __init__(self, kind: str) -> None:
+        self.kind = kind
+        self.snapshots: dict[str, list[tuple[Any, Any, str]]] = {}
+        self.touched: set[Any] = set()
+
+    def snapshot(self, part: str, paragraphs: list[Any], runs_of: Any, text_of: Any) -> None:  # noqa: ANN401
+        """Record each paragraph and each of its runs with its text, as read now."""
+        entries: list[tuple[Any, Any, str]] = []
+        for paragraph in paragraphs:
+            runs = runs_of(paragraph)
+            entries.append((paragraph, tuple(runs), "".join(text_of(r) for r in runs)))
+            entries.extend((run, None, text_of(run)) for run in runs)
+        self.snapshots[part] = entries
+
+    def check_untouched(self, part: str, runs_of: Any, text_of: Any) -> None:  # noqa: ANN401
+        for element, runs, text in self.snapshots.get(part, ()):
+            if runs is None:
+                if element in self.touched:
+                    continue
+                now = text_of(element)
+            else:
+                if any(r in self.touched for r in runs) or tuple(runs_of(element)) != runs:
+                    continue  # a paragraph the edit changed (its runs, or new runs in it)
+                now = "".join(text_of(r) for r in runs)
+            if now != text:
+                raise CorruptDocumentError(
+                    f"an edit would have changed {self.kind} text it did not name",
+                    context={"format": self.kind, "reason": "untouched_text_changed", "part": part},
+                )
+
+    def check_written(self, part: str, root: Any, written: bytes, parse: Any) -> None:  # noqa: ANN401
+        from lxml import etree  # noqa: PLC0415 - the worker only
+
+        again = parse(part, written)
+        held = etree.tostring(root.getroottree(), method="c14n")
+        if etree.tostring(again.getroottree(), method="c14n") != held:
+            raise CorruptDocumentError(
+                f"this {self.kind} part would not read back as edited",
+                context={"format": self.kind, "reason": "written_text_changed", "part": part},
+            )
 
 
 # ----- the package --------------------------------------------------------------------

@@ -44,13 +44,14 @@ its original XML declaration kept byte for byte (as for docx).
 from __future__ import annotations
 
 import posixpath
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from persona.documents.errors import CorruptDocumentError
 from persona.files.engines._ooxml import (
     CONTENT_TYPES,
     Element,
     Package,
+    TextGuard,
     children,
     close_start,
     refuse_doctype,
@@ -78,12 +79,16 @@ from persona.files.reads import (
 from persona.files.windows import SlideWindow
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from persona.files.operations import FileEdit
     from persona.files.reads import FileRead
     from persona.files.refusals import DamageReason, UnsupportedReason
     from persona.files.windows import ReadWindow
 
 __all__ = ["ENGINE", "LIMITS", "PptxEngine", "parser"]
+
+_Structural = TypeVar("_Structural", AddSlide, MoveSlide)
 
 P = "http://schemas.openxmlformats.org/presentationml/2006/main"
 A = "http://schemas.openxmlformats.org/drawingml/2006/main"
@@ -164,7 +169,7 @@ def _missing(what: str) -> CorruptDocumentError:
 class _Deck:
     """A pptx package, its presentation part, and the slide parts read so far."""
 
-    def __init__(self, data: bytes) -> None:
+    def __init__(self, data: bytes, *, editing: bool = False) -> None:
         self.package = Package(data, kind="pptx")
         office = next(
             (r for r in self.package.relationships("") if r.type_name == "officeDocument"),
@@ -181,6 +186,8 @@ class _Deck:
         self.r = STRICT_R if self.strict else R
         self.relationships = self.package.relationships(part)
         self._parsed: dict[str, tuple[Any, bytes]] = {}
+        self.guard = TextGuard("pptx")
+        self.editing = editing  # only an edit needs the snapshot its last check compares against
 
     def refresh(self) -> None:
         """Read the presentation part again, after an operation changed its bytes."""
@@ -199,12 +206,18 @@ class _Deck:
         """``part`` parsed once (edits change this tree)."""
         if part not in self._parsed:
             data = self.package.read(part)
-            self._parsed[part] = (parse(part, data), data)
+            root = parse(part, data)
+            self._parsed[part] = (root, data)
+            if self.editing:
+                self.guard.snapshot(part, list(root.iter(self.qa("p"))), self.runs, self.run_text)
         return self._parsed[part][0]
 
     def write_back(self, part: str) -> None:
         root, original = self._parsed[part]
-        self.package.write(part, serialize_tree(root, original))
+        self.guard.check_untouched(part, self.runs, self.run_text)
+        written = serialize_tree(root, original)
+        self.guard.check_written(part, root, written, parse)
+        self.package.write(part, written)
 
     def _targets(self, source: str) -> dict[str, str]:
         return {r.id: r.target for r in self.package.relationships(source) if not r.external}
@@ -533,7 +546,7 @@ class PptxEngine:
         operations = getattr(edit, "operations", ())
         if not operations:
             return EngineOutput(data=data, changed=False)
-        deck = _Deck(data)
+        deck = _Deck(data, editing=True)
         reason = deck.damage()
         if reason is not None:
             raise FileEditWouldDamageError(kind="pptx", reason=reason)
@@ -544,9 +557,9 @@ class PptxEngine:
                 if part not in touched:
                     touched.append(part)
             elif isinstance(op, AddSlide):
-                _add_slide(deck, op, number)
+                _numbered(_add_slide, deck, op, number)
             elif isinstance(op, MoveSlide):
-                _move_slide(deck, op, number)
+                _numbered(_move_slide, deck, op, number)
             else:  # pragma: no cover - the edit's union admits nothing else
                 msg = "not a pptx operation"
                 raise TypeError(msg)
@@ -557,6 +570,20 @@ class PptxEngine:
         deck.package.check_changed_parts()  # never a malformed part: refuse instead
         out = deck.package.to_bytes()
         return EngineOutput(data=out, changed=out != data)
+
+
+def _numbered(
+    run: Callable[[_Deck, _Structural, int], object], deck: _Deck, op: _Structural, number: int
+) -> None:
+    """Run a structural operation; a refusal from the shared byte scanner (which knows no
+    operation) is given this one's name and number."""
+    try:
+        run(deck, op, number)
+    except UnsupportedFileOperationError as exc:
+        if exc.operation_number is not None:
+            raise
+        detail = str(exc.context.get("detail", ""))
+        raise _refused(exc.reason, op.op, number, detail) from exc
 
 
 def _refused(
@@ -600,6 +627,7 @@ def _replace_run_text(deck: _Deck, op: PptxReplaceRunText, operation: int) -> st
     if run.find(deck.qa("t")) is None:
         raise _refused("unsupported_layout", op.op, operation, "the run has no text element")
     run.text = op.text  # python-pptx's run setter: the a:t text, the a:rPr kept
+    deck.guard.touched.add(run)
     return part
 
 

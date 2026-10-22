@@ -58,7 +58,7 @@ from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Literal
 
 from persona.documents.errors import CorruptDocumentError
-from persona.files.engines._ooxml import Package, refuse_doctype
+from persona.files.engines._ooxml import Package, TextGuard, refuse_doctype
 from persona.files.engines._ooxml import serialize_tree as serialize
 from persona.files.engines._text import cut, within_read_budget
 from persona.files.errors import FileEditWouldDamageError, UnsupportedFileOperationError
@@ -224,7 +224,7 @@ def _namespace(element: Any) -> str:  # noqa: ANN401
 class _Doc:
     """A docx package and its main document part, parsed through the one door."""
 
-    def __init__(self, data: bytes) -> None:
+    def __init__(self, data: bytes, *, editing: bool = False) -> None:
         self.package = Package(data, kind="docx")
         office = next(
             (r for r in self.package.relationships("") if r.type_name == "officeDocument"),
@@ -248,6 +248,9 @@ class _Doc:
             )
         self.body = body
         self.relationships = self.package.relationships(part)
+        self.guard = TextGuard("docx")
+        if editing:  # only an edit needs the snapshot its last check compares against
+            self.guard.snapshot(part, list(self.body.iter(self.q("p"))), self.runs, self.run_text)
 
     def q(self, name: str) -> str:
         return f"{{{self.w}}}{name}"
@@ -546,7 +549,7 @@ class DocxEngine:
         operations = getattr(edit, "operations", ())
         if not operations:
             return EngineOutput(data=data, changed=False)
-        doc = _Doc(data)
+        doc = _Doc(data, editing=True)
         reason = doc.damage()
         if reason is not None:
             raise FileEditWouldDamageError(kind="docx", reason=reason)
@@ -556,6 +559,7 @@ class DocxEngine:
                 run = _run(doc, op.paragraph, op.run, op.op, number)
                 _editable(doc, run, fields, op.op, number)
                 run.text = op.text  # python-docx's run setter: w:t, w:tab, xml:space
+                doc.guard.touched.add(run)
             elif isinstance(op, ReplaceText):
                 _replace_text(doc, op, fields, number)
             elif isinstance(op, InsertParagraphAfter):
@@ -567,7 +571,9 @@ class DocxEngine:
             else:  # pragma: no cover - the edit's union admits nothing else
                 msg = "not a docx operation"
                 raise TypeError(msg)
+        doc.guard.check_untouched(doc.part, doc.runs, doc.run_text)
         out_part = serialize(doc.root, doc.data)
+        doc.guard.check_written(doc.part, doc.root, out_part, parse)
         doc.package.write(doc.part, out_part)
         if not doc.package.changed:
             return EngineOutput(data=data, changed=False)
@@ -642,6 +648,7 @@ def _replace_text(doc: _Doc, op: ReplaceText, fields: set[Any], operation: int) 
             last = offset + len(op.find)
         rebuilt.append(text[last:])
         runs[index].text = "".join(rebuilt)  # python-docx's run setter
+        doc.guard.touched.add(runs[index])
 
 
 # ----- new paragraphs, cells and rows -------------------------------------------------
@@ -760,6 +767,7 @@ def _set_table_cell(doc: _Doc, op: SetTableCell, fields: set[Any], operation: in
     runs[0].text = op.text  # python-docx's run setter
     for run in runs[1:]:
         run.text = ""
+    doc.guard.touched.update(runs)
 
 
 def _top(element: Any, table: Any) -> Any:  # noqa: ANN401
