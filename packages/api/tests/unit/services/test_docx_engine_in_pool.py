@@ -335,9 +335,10 @@ def test_replace_text_keeps_special_children_through_the_real_pool() -> None:
     assert _SPECIAL.replace("DRAFT", "FINAL").encode() in part
 
 
-def test_a_match_taking_in_a_special_child_is_refused_through_the_real_pool() -> None:
+@pytest.mark.parametrize("find", ["co-op", "-"])  # across, and exactly, the special hyphen
+def test_a_match_taking_in_a_special_child_is_refused_through_the_real_pool(find: str) -> None:
     data = _with_first_paragraph(_fixture("libreoffice_plain.docx"), _SPECIAL)
-    edit = _edit({"op": "replace_text", "paragraph": 1, "find": "co-op", "replace": "x"})
+    edit = _edit({"op": "replace_text", "paragraph": 1, "find": find, "replace": "x"})
     with pytest.raises(UnsupportedFileOperationError) as caught:
         _run(lambda pool: pool.edit_file(data, edit=edit, owner_id="u1"))
     assert (caught.value.reason, caught.value.operation_number) == ("unsupported_layout", 1)
