@@ -7,7 +7,7 @@ registration (a pptx, which the upload route does not take). The rows are read b
 stored and the bytes from disk.
 
 Postgres (a real race, rollback, a refusal, an oversize edit, lazy registration on first
-edit) is in ``integration/test_file_edit_service.py``.
+edit) is in ``integration/test_file_edit_service_postgres.py``.
 """
 
 # ruff: noqa: PLC0415 - imports local to helpers.
