@@ -30,6 +30,7 @@ from __future__ import annotations
 from functools import partial
 from typing import TYPE_CHECKING, Literal
 
+from persona.files.paths import canonical_ref
 from persona.logging import get_logger
 
 from persona_api.services.artifact_metadata import SIDECAR_SUFFIX
@@ -107,7 +108,8 @@ def delete_file_for_ref(
     only with the document delete.
     """
     store = PostgresFileVersionStore(rls_engine, owner_id)
-    file_id = store.file_for_ref(persona_id, ref, conversation_id)
+    # Review B, B-H3: looked up by the one canonical spelling the caller then deletes by.
+    file_id = store.file_for_ref(persona_id, canonical_ref(ref), conversation_id)
     if file_id is None:
         return "not_a_file"
     if store.get_file(file_id).document_ref is not None:

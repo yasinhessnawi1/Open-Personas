@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from persona.errors import PersonaError, PersonaNotFoundError, SandboxViolationError
+from persona.files.paths import canonical_ref, protected_path_reason
 from pydantic import ValidationError
 
 from persona_api.auth import AuthenticatedUser, get_current_user
@@ -39,6 +40,7 @@ from persona_api.services.artifact_metadata import (
     is_any_sidecar,
 )
 from persona_api.services.artifact_storage import read_sidecar
+from persona_api.services.file_version_store import PostgresFileVersionStore
 from persona_api.services.provenance import ai_generated_from_source
 
 if TYPE_CHECKING:
@@ -297,6 +299,9 @@ async def delete_artifact(
     Cross-tenant persona ids return 404 via the pre-flight RLS check.
     """
     _ensure_persona_visible(request, persona_id)
+    # Review B, B-H3: one spelling per path. A ref another spelling could alias is
+    # refused (404), so the lookup below and the delete after it use the same string.
+    ref = canonical_ref(ref)
     if is_document_workspace_ref(ref):
         # F3 (second review): an attached document is a set of objects (the original,
         # its sidecars, its stored text, its page images) plus store chunks. Deleting
@@ -354,34 +359,58 @@ async def delete_artifact(
             context={"reason": "not_found", "ref": ref[:120]},
         )
 
-    # Bytes-first per the atomicity invariant (D-F5-X-artifact-delete-shape).
-    try:
-        file_storage.delete(key)
-    except OSError as exc:
-        raise HTTPException(
-            status_code=500,
-            detail={
-                "error": "workspace_consistency_error",
-                "phase": "delete_bytes",
-                "ref": ref[:120],
-            },
-        ) from exc
+    def _remove() -> None:
+        # Bytes-first per the atomicity invariant (D-F5-X-artifact-delete-shape).
+        try:
+            file_storage.delete(key)
+        except OSError as exc:
+            raise HTTPException(
+                status_code=500,
+                detail={
+                    "error": "workspace_consistency_error",
+                    "phase": "delete_bytes",
+                    "ref": ref[:120],
+                },
+            ) from exc
+        # The F5 ``.f5.json`` sidecar is a sibling object: remove it after the bytes.
+        try:
+            file_storage.delete(key + SIDECAR_SUFFIX)
+        except OSError as exc:
+            raise HTTPException(
+                status_code=500,
+                detail={
+                    "error": "workspace_consistency_error",
+                    "phase": "delete_sidecar",
+                    "ref": ref[:120],
+                    "bytes_already_deleted": True,
+                },
+            ) from exc
 
-    # The F5 ``.f5.json`` sidecar is a sibling object — remove it after the bytes.
-    try:
-        file_storage.delete(key + SIDECAR_SUFFIX)
-    except OSError as exc:
-        raise HTTPException(
-            status_code=500,
-            detail={
-                "error": "workspace_consistency_error",
-                "phase": "delete_sidecar",
-                "ref": ref[:120],
-                "bytes_already_deleted": True,
-            },
-        ) from exc
+    if rls_engine is None:
+        _remove()
+        return
+    # Review B, B-H3: a path a version names is never deleted by its ref here (whole
+    # files go above, by the same canonical ref). Version bytes under ``files/`` in any
+    # letter case are refused outright, and anything else is removed only under the
+    # path's lock, after checking that no file references it (``remove_if_unreferenced``).
+    if protected_path_reason(ref) == "version":
+        raise _file_managed(ref)
+    removed = PostgresFileVersionStore(rls_engine, user.id).remove_if_unreferenced(
+        persona_id, ref, _remove
+    )
+    if not removed:
+        raise _file_managed(ref)
 
-    return
+
+def _file_managed(ref: str) -> HTTPException:
+    return HTTPException(
+        status_code=409,
+        detail={
+            "error": "file_managed",
+            "detail": "these bytes belong to a file's versions; delete the file instead",
+            "ref": ref[:120],
+        },
+    )
 
 
 __all__ = ["is_document_workspace_ref", "router"]

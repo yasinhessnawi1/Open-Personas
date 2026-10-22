@@ -159,6 +159,19 @@ class PostgresFileVersionStore:
         ]
         return str(home[0] if home else rows[0].id)
 
+    def file_for_legacy_ref(self, persona_id: str, legacy_ref: str) -> str | None:
+        """The file registered from a path that existed before FV0, by that path (its
+        version 1 is a copy, so the path is no version's), or ``None``."""
+        with rls_connection(self._engine, self._owner) as conn:
+            found = conn.execute(
+                select(files_t.c.id).where(
+                    files_t.c.owner_id == self._owner,
+                    files_t.c.persona_id == persona_id,
+                    files_t.c.legacy_ref == legacy_ref,
+                )
+            ).scalar_one_or_none()
+        return None if found is None else str(found)
+
     def file_for_document(self, persona_id: str, conversation_id: str, doc_ref: str) -> str | None:
         """The file of a conversation's document (its working copy is not a version path,
         so :meth:`file_for_ref` does not find it), or ``None``."""

@@ -74,18 +74,35 @@ def test_resolve_names_the_version_a_ref_is_and_the_head(world: _World) -> None:
     assert working["version"] == 2  # the working copy is the head
 
 
-def test_resolve_registers_a_file_from_before_fv0_once(world: _World) -> None:
+def test_resolve_registers_a_file_from_before_fv0_once_as_a_copy(world: _World) -> None:
     legacy = world.workspace / world.owner / world.pid / "uploads" / "report.txt"
     legacy.parent.mkdir(parents=True)
     legacy.write_bytes(b"old\n")
 
     first = world.client.get(f"{_base(world)}/resolve", params={"ref": "uploads/report.txt"})
-    again = world.client.get(f"{_base(world)}/resolve", params={"ref": "uploads/./report.txt"})
+    again = world.client.get(f"{_base(world)}/resolve", params={"ref": "uploads/report.txt"})
+    other_spelling = world.client.get(
+        f"{_base(world)}/resolve", params={"ref": "uploads/./report.txt"}
+    )
 
     assert first.status_code == again.status_code == 200
     assert first.json() == again.json()
+    assert first.json()["version"] == 1
+    # Review B, B-H3: another spelling is refused, never normalised to the same file.
+    assert other_spelling.status_code == 404
+    assert other_spelling.json()["error"] == "non_canonical_ref"
     (row,) = world.rows()
-    assert (row["legacy_ref"], row["head_version"]) == ("uploads/report.txt", 1)
+    assert (row["legacy_ref"], row["head_version"], row["origin"]) == (
+        "uploads/report.txt",
+        1,
+        "uploaded",
+    )
+    # Review B, B-M1: version 1 is a copy, so the by-name path changing later never
+    # changes it.
+    assert row["versions"][0]["workspace_path"] == version_path(b"old\n", "report.txt")
+    legacy.write_bytes(b"changed later\n")
+    file_id = first.json()["file"]["file_id"]
+    assert world.client.get(f"{_base(world)}/{file_id}/versions/1/content").content == b"old\n"
 
 
 def test_a_shared_path_resolves_by_the_conversation_then_the_most_recent(world: _World) -> None:

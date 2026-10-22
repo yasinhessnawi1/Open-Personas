@@ -498,7 +498,6 @@ def test_walks_nested_subdirectories(client: TestClient, persona_root: Path) -> 
         "conversations/conv_1/documents/lease-1a2b3c4d.page-0001.png",
         "./conversations/conv_1/documents/lease-1a2b3c4d.pdf",
         "conversations/conv_1/other/../documents/lease-1a2b3c4d.pdf",
-        "conversations//conv_1//documents/lease-1a2b3c4d.pdf",
     ],
 )
 def test_an_attached_document_cannot_be_deleted_as_an_artifact(
@@ -508,6 +507,21 @@ def test_an_attached_document_cannot_be_deleted_as_an_artifact(
     resp = client.delete(f"/v1/personas/astrid/artifacts/{ref}", headers=_auth())
     assert resp.status_code == 409, resp.text
     assert resp.json()["detail"]["error"] == "document_managed"
+    assert stored.is_file()
+
+
+def test_another_spelling_of_an_attached_document_is_refused_as_not_plain(
+    client: TestClient, persona_root: Path
+) -> None:
+    """Review B, B-H3: a ref with an empty segment is refused before anything is looked
+    up, instead of being folded into the plain spelling."""
+    stored = _seed(persona_root, "conversations/conv_1/documents/lease-1a2b3c4d.pdf")
+    resp = client.delete(
+        "/v1/personas/astrid/artifacts/conversations//conv_1//documents/lease-1a2b3c4d.pdf",
+        headers=_auth(),
+    )
+    assert resp.status_code == 404, resp.text
+    assert resp.json()["error"] == "non_canonical_ref"
     assert stored.is_file()
 
 

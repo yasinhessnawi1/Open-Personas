@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING
 from persona.files.kinds import kind_for_name
 from persona.files.model import VersionContent
 
-from persona_api.services.artifact_storage import artifact_key
+from persona_api.services.artifact_storage import artifact_key, read_sidecar, write_sidecar
 from persona_api.services.file_version_store import PostgresFileVersionStore
 
 if TYPE_CHECKING:
@@ -198,7 +198,8 @@ class FileRegistrar:
 
         ``ref`` is its existing workspace-relative path. Version 1 points at it, unless
         ``copy`` (a pre-FV0 T0 document, whose path is the head's working copy and will be
-        overwritten by an edit): then its bytes are put at ``files/<hash>/<name>`` first.
+        overwritten by an edit, or any by-name path, which may change: Review B, B-M1):
+        then its bytes are put at ``files/<hash>/<name>`` first.
         Idempotent and race-safe: the store's ``register_legacy``. Under the race lock the
         copy is put; a path recorded in place is put back only if a racing delete removed
         it (it may be a by-name path, so bytes that are there are never overwritten).
@@ -209,6 +210,20 @@ class FileRegistrar:
         content = self.content_at(version_path(data, name) if copy else ref, data)
         put_back = self.putter(content.workspace_path, data, media_type=media)
         put = put_back if copy else (lambda: None if self._storage.exists(key) else put_back())
+        sidecar = read_sidecar(self._storage, key) if copy and document_ref is None else None
+        if sidecar is not None:
+            # A copied file keeps its F5 sidecar beside version 1, so the Files list still
+            # shows it in its conversation (D-FV0-04). Listing only: origin never comes
+            # from a sidecar (Review B, B-H2).
+            put_bytes, sidecar_key = (
+                put,
+                artifact_key(self._owner, self._persona, content.workspace_path),
+            )
+
+            def put() -> None:
+                put_bytes()
+                write_sidecar(self._storage, sidecar_key, sidecar)
+
         return self._store.register_legacy(
             persona_id=self._persona,
             legacy_ref=ref,

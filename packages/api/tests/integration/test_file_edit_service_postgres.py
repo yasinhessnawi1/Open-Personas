@@ -372,7 +372,9 @@ def test_an_oversize_edit_is_refused_before_its_bytes_are_read_or_a_worker_start
     assert [v["version"] for v in row["versions"]] == [1]
 
 
-def test_the_first_edit_of_a_file_from_before_fv0_registers_it_in_place(world: _World) -> None:
+def test_the_first_edit_of_a_file_from_before_fv0_registers_a_copy_as_uploaded(
+    world: _World,
+) -> None:
     legacy = "uploads/report.txt"
     world.path(legacy).parent.mkdir(parents=True)
     world.path(legacy).write_bytes(b"old\n")
@@ -386,13 +388,16 @@ def test_the_first_edit_of_a_file_from_before_fv0_registers_it_in_place(world: _
 
     (row,) = world.files()
     v1, v2 = row["versions"]
+    # Review B, B-H2: the sidecar says "generated", and the origin is still uploaded:
+    # it is never taken from a sidecar a persona could have written.
     assert (row["origin"], row["legacy_ref"], row["conversation_id"]) == (
-        "produced",
+        "uploaded",
         legacy,
         world.conv,
     )
+    # Review B, B-M1: version 1 is a copy of the by-name path's bytes.
     assert (v1["workspace_path"], v1["source"], v1["actor"]) == (
-        legacy,
+        version_path(b"old\n", "report.txt"),
         "system",
         REGISTRATION_ACTOR,
     )

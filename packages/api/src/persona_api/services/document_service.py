@@ -797,6 +797,26 @@ def write_index_progress(
     )
 
 
+def staged_document_names(*, file_storage: FileStorage, owner_id: str, persona_id: str) -> set[str]:
+    """The names a turn stages documents under, ``uploads/<filename>``, for every
+    conversation of the persona (``chat_service._resolve_turn_documents``): read from the
+    documents' ``.meta.json``. The staged copy is never a file (D-FV0-02)."""
+    prefix = f"{owner_id}/{persona_id}/conversations/"
+    names: set[str] = set()
+    for obj in file_storage.list(prefix):
+        parts = obj.key[len(prefix) :].split("/")
+        if len(parts) != 3 or parts[1] != DOCUMENT_DIR_NAME:  # noqa: PLR2004
+            continue
+        if not parts[2].endswith(SPEC_14_SIDECAR_SUFFIX):
+            continue
+        try:
+            ref = DocumentRef.model_validate_json(file_storage.get(obj.key).decode("utf-8"))
+        except Exception:  # noqa: BLE001 - an unreadable .meta.json lists nothing
+            continue
+        names.add(ref.filename)
+    return names
+
+
 def find_document(
     *,
     file_storage: FileStorage,

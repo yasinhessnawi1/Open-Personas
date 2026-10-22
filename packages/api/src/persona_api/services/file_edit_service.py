@@ -35,7 +35,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
-import posixpath
+import re
 import tempfile
 import uuid
 from dataclasses import dataclass
@@ -43,7 +43,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Literal, Protocol
 
 from persona.documents.ingest import IngestStrategy
-from persona.errors import PersonaNotFoundError, SandboxViolationError
+from persona.errors import PersonaError, PersonaNotFoundError, SandboxViolationError
 from persona.files.errors import (
     FileTooLargeError,
     StaleFileVersionError,
@@ -52,6 +52,7 @@ from persona.files.errors import (
 from persona.files.kinds import EDITABLE_KINDS
 from persona.files.limits import edit_byte_cap
 from persona.files.model import EditResult, ResolvedRef
+from persona.files.paths import canonical_ref
 from persona.logging import get_logger
 
 from persona_api.middleware.rls_context import current_user_id
@@ -60,7 +61,12 @@ from persona_api.services.artifact_metadata import is_any_sidecar
 from persona_api.services.artifact_storage import artifact_key, read_sidecar, write_sidecar
 from persona_api.services.document_index import run_fenced
 from persona_api.services.file_edit_consent import UploadEditConsent
-from persona_api.services.file_registry import VERSIONS_PREFIX, FileRegistrar, version_path
+from persona_api.services.file_registry import (
+    VERSIONS_PREFIX,
+    FileRegistrar,
+    content_hash,
+    version_path,
+)
 from persona_api.services.file_version_store import PostgresFileVersionStore
 
 if TYPE_CHECKING:
@@ -80,6 +86,7 @@ if TYPE_CHECKING:
     from persona_api.storage import FileStorage
 
 __all__ = [
+    "StagedCopyError",
     "REGISTRATION_ACTOR",
     "FileActor",
     "FileEditService",
@@ -95,6 +102,18 @@ REGISTRATION_ACTOR = "file_resolver"
 
 #: The audit action of a user's edit or rollback (D-FV0-20, the upload route's precedent).
 AUDIT_ACTION = "file.edit"
+
+
+class StagedCopyError(PersonaError):
+    """A ref naming the copy of a conversation document a turn stages for the tools
+    (``uploads/<name>``): a working copy, never a file (D-FV0-02)."""
+
+    def __init__(self, ref: str) -> None:
+        super().__init__(
+            "That path is a copy of a conversation document made for this persona's tools, "
+            "not a file of its own: open or edit the document itself.",
+            context={"reason": "staged_copy", "ref": ref[:120]},
+        )
 
 
 @dataclass(frozen=True)
@@ -271,17 +290,31 @@ class FileEditService:
         Raises:
             PersonaNotFoundError: Nothing this owner and persona can see.
         """
+        return self._resolve_ref(owner_id, persona_id, file, conversation_id)[0]
+
+    def _resolve_ref(
+        self, owner_id: str, persona_id: str, file: str, conversation_id: str | None
+    ) -> tuple[FileRef, bool]:
+        """The file, and whether it was found by its legacy ref (a by-name path from
+        before FV0, recorded once and copied, Review B B-M1).
+
+        Raises:
+            NonCanonicalRefError: A ref not in its one canonical spelling (Review B, B-H3).
+        """
         store = PostgresFileVersionStore(self._engine, owner_id)
         if _is_file_id(file):
             found = store.get_file(file)
             if found.persona_id != persona_id:
                 raise _not_found(file)
-            return found
-        ref = _normalised(file)
+            return found, False
+        ref = canonical_ref(file)
         file_id = store.file_for_ref(persona_id, ref, conversation_id)
+        if file_id is not None:
+            return store.get_file(file_id), False
+        file_id = store.file_for_legacy_ref(persona_id, ref)
         if file_id is None:
             file_id = self._register(owner_id, persona_id, ref)
-        return store.get_file(file_id)
+        return store.get_file(file_id), True
 
     def resolved(
         self, *, owner_id: str, persona_id: str, ref: str, conversation_id: str | None = None
@@ -293,13 +326,16 @@ class FileEditService:
         Raises:
             PersonaNotFoundError: Nothing this owner and persona can see.
         """
-        file = self.resolve(
-            owner_id=owner_id, persona_id=persona_id, file=ref, conversation_id=conversation_id
-        )
-        path = ref if _is_file_id(ref) else _normalised(ref)
+        file, by_legacy_ref = self._resolve_ref(owner_id, persona_id, ref, conversation_id)
         versions = PostgresFileVersionStore(self._engine, owner_id).versions(file.file_id)
-        at_path = [v.version for v in versions if v.workspace_path == path]
-        return ResolvedRef(file=file, version=max(at_path) if at_path else file.head_version)
+        at_path = [v.version for v in versions if v.workspace_path == ref]
+        if at_path:
+            version = max(at_path)
+        elif by_legacy_ref and file.document_ref is None:
+            version = 1  # a by-name ref from before FV0 is what version 1 copied
+        else:
+            version = file.head_version  # a document's working copy follows the head
+        return ResolvedRef(file=file, version=version)
 
     # ----- the steps ------------------------------------------------------------------------
 
@@ -556,7 +592,22 @@ class FileEditService:
     # ----- lazy registration ----------------------------------------------------------------
 
     def _register(self, owner_id: str, persona_id: str, ref: str) -> str:
-        """Register the file a ref names that no file names yet (D-FV0-02), or refuse."""
+        """Register the file a canonical ref names that no file names yet (D-FV0-02), or
+        refuse.
+
+        - **Origin, fail closed** (Review B, B-H2): every lazily registered file is
+          ``uploaded``, whatever its F5 sidecar says. The sidecar sits in the persona's
+          own workspace, so a persona could have written it; the consent gate's answer
+          is never taken from it. A persona needs the grant to edit its own files from
+          before FV0. Files registered where they are produced keep the origin their
+          producer records (T9a).
+        - **Version 1 is immutable** (Review B, B-M1): the bytes are copied to
+          ``files/<hash>/<name>`` unless the path is already content-addressed (an
+          ``uploads/<32 hex><ext>`` whose bytes hash to its name), so a by-name path
+          that changes later never changes version 1.
+        - **The staged document mirror never registers** (D-FV0-02): ``uploads/<name>``
+          of a conversation document is a copy staged for the tools each turn.
+        """
         if ref.split("/", 1)[0] == VERSIONS_PREFIX or is_any_sidecar(Path(ref)):
             raise _not_found(ref)  # version bytes no row names, or a sidecar: no file
         registrar = self._registrar(owner_id, persona_id)
@@ -569,20 +620,37 @@ class FileEditService:
             present = False
         if not present:
             raise _not_found(ref)
+        if self._is_staged_mirror(owner_id, persona_id, ref):
+            raise StagedCopyError(ref)
         meta = read_sidecar(self._storage, key)
-        # Without a sidecar the origin is unknown: ``uploaded`` is the one the consent gate
-        # guards (D-FV0-24), so an unknown file is never treated as the persona's own.
-        origin: Literal["produced", "uploaded"] = (
-            "produced" if meta is not None and meta.source == "generated" else "uploaded"
-        )
         return registrar.register_legacy(
             ref,
             name=PurePosixPath(ref).name,
-            origin=origin,
+            origin="uploaded",
             source="system",
             actor=REGISTRATION_ACTOR,
             conversation_id=registrar.home(meta.conversation_id if meta is not None else None),
+            copy=not self._content_addressed(key, ref),
         ).file.file_id
+
+    def _content_addressed(self, key: str, ref: str) -> bool:
+        """Whether ``ref`` is ``uploads/<32 hex><ext>`` holding the bytes its name hashes."""
+        path = PurePosixPath(ref)
+        if len(path.parts) != 2 or path.parts[0] != "uploads":  # noqa: PLR2004
+            return False
+        if re.fullmatch(r"[0-9a-f]{32}", path.stem) is None:
+            return False
+        return content_hash(self._storage.get(key)) == path.stem
+
+    def _is_staged_mirror(self, owner_id: str, persona_id: str, ref: str) -> bool:
+        """Whether ``ref`` is ``uploads/<name>`` that a turn stages from a document named
+        ``name`` (``chat_service._resolve_turn_documents``) in any conversation."""
+        path = PurePosixPath(ref)
+        if len(path.parts) != 2 or path.parts[0] != "uploads":  # noqa: PLR2004
+            return False
+        return path.name in document_service.staged_document_names(
+            file_storage=self._storage, owner_id=owner_id, persona_id=persona_id
+        )
 
     def _register_document(
         self, owner_id: str, persona_id: str, ref: str, conversation_id: str, name: str
@@ -666,17 +734,6 @@ def _is_file_id(value: str) -> bool:
         return str(uuid.UUID(value)) == value
     except ValueError:
         return False
-
-
-def _normalised(ref: str) -> str:
-    """A workspace-relative ref with ``.``, ``..``, doubled and backward slashes resolved,
-    so every spelling of one path is one legacy ref; nothing above the workspace."""
-    if "\x00" in ref:
-        raise _not_found(ref)
-    normalised = posixpath.normpath("/" + ref.replace("\\", "/")).lstrip("/")
-    if normalised in {"", "."}:
-        raise _not_found(ref)
-    return normalised
 
 
 def _document_parts(ref: str) -> tuple[str, str] | None:

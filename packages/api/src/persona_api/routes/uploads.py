@@ -51,6 +51,7 @@ from persona.documents.errors import (
 )
 from persona.documents.parsers import SUPPORTED_EXTENSIONS
 from persona.errors import PersonaError, PersonaNotFoundError
+from persona.files.paths import canonical_ref
 from persona.logging import get_logger
 
 from persona_api.auth import AuthenticatedUser, get_current_user
@@ -201,7 +202,7 @@ def _counting_receive(
     return counted
 
 
-async def _authenticate_before_body(request: Request) -> AuthenticatedUser:
+async def authenticate_before_body(request: Request) -> AuthenticatedUser:
     """Resolve the caller the way :func:`get_current_user` does, before the body is read.
 
     Raises the same authentication error the dependency would (401). The dependency
@@ -213,7 +214,7 @@ async def _authenticate_before_body(request: Request) -> AuthenticatedUser:
     return user
 
 
-def _rate_limit_before_body(request: Request, user: AuthenticatedUser) -> None:
+def rate_limit_before_body(request: Request, user: AuthenticatedUser) -> None:
     """Count the upload against the caller's rate limit before the body is read.
 
     Third security review finding 5: the limit was a dependency, and FastAPI reads the
@@ -258,8 +259,8 @@ class _BoundedUploadRoute(APIRoute):
                 # F7 (second review): who is asking is settled before a byte of the body
                 # is read, so an unauthenticated client cannot make the api receive and
                 # spool a 20 MiB body only to be refused afterwards.
-                user = await _authenticate_before_body(request)
-                _rate_limit_before_body(request, user)
+                user = await authenticate_before_body(request)
+                rate_limit_before_body(request, user)
                 declared = request.headers.get("content-length")
                 if declared is not None:
                     try:
@@ -1001,6 +1002,8 @@ def serve_workspace_file(request: Request, *, owner_id: str, persona_id: str, re
     persona-visibility pre-flight. Shared by this route and a file version's content
     (``routes/files.py``), so both follow the same rules.
     """
+    # Review B, B-H3: one spelling per path; another spelling is refused (404).
+    ref = canonical_ref(ref)
     try:
         file_bytes, media_type = image_service.fetch(
             file_storage=request.app.state.file_storage,
