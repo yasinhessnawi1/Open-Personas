@@ -192,6 +192,13 @@ _SHAPES: dict[str, bytes] = {
 }
 
 
+_OVER_THE_OPERATION_CAP = (
+    "operations of zeros",
+    "operations of empty objects",
+    "40,000 valid operations",
+)
+
+
 @pytest.mark.parametrize("shape", list(_SHAPES))
 def test_a_body_under_both_caps_is_refused_with_few_errors_and_little_memory(
     world: _World, shape: str
@@ -209,6 +216,16 @@ def test_a_body_under_both_caps_is_refused_with_few_errors_and_little_memory(
     assert all("input" not in e for e in errors)
     assert len(r.content) < 8192
     assert peak < 40
+    if shape in _OVER_THE_OPERATION_CAP:
+        # Refused by the count before any model validates an operation.
+        assert errors == [
+            {
+                "type": "too_long",
+                "loc": ["body", "operations"],
+                "msg": "One edit holds at most 200 operations.",
+                "ctx": errors[0]["ctx"],
+            }
+        ]
 
 
 def test_more_errors_than_listed_are_counted_never_echoed(world: _World) -> None:
