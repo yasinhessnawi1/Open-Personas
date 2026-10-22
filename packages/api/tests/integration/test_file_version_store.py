@@ -291,3 +291,36 @@ def test_without_its_check_the_database_alone_would_take_another_owners_conversa
     _create(store, conversation_id="c_user_b")
     with seeded.connect() as conn:
         assert conn.execute(text("SELECT conversation_id FROM files")).scalar_one() == "c_user_b"
+
+
+@pytest.mark.parametrize("to_version", [2, 3])
+def test_a_rollback_to_a_middle_version_records_exactly_its_bytes(
+    seeded: Engine, app_engine: Engine, to_version: int
+) -> None:
+    """Every version's contents differ (path, hash and size), so a copy of a neighbour
+    cannot pass for version K. Judged from the rows as stored."""
+    store = PostgresFileVersionStore(app_engine, "user_a")
+    file_id = _create(store)
+    for base in (1, 2, 3):
+        store.append_version(
+            file_id, base_version=base, content=_content(base + 1), source="user", actor="u"
+        )
+    restored = store.rollback(
+        file_id, base_version=4, to_version=to_version, source="user", actor="user_a"
+    )
+    with seeded.connect() as conn:
+        rows = {
+            r[0]: (r[1], r[2], r[3], r[4])
+            for r in conn.execute(
+                text(
+                    "SELECT version, workspace_path, content_hash, size_bytes, restored_from "
+                    "FROM file_versions WHERE file_id = :f"
+                ),
+                {"f": file_id},
+            )
+        }
+    assert sorted(rows) == [1, 2, 3, 4, 5]
+    assert rows[5] == (*rows[to_version][:3], to_version)
+    assert rows[5][:3] != rows[to_version - 1][:3]
+    assert rows[5][:3] != rows[to_version + 1][:3]
+    assert (restored.version.content_hash, restored.file.head_version) == (rows[5][1], 5)

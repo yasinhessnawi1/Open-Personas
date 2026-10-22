@@ -289,3 +289,30 @@ def test_racing_writers_on_sqlite_leave_one_winner(engine: Engine) -> None:
         )
     assert versions == [1, 2]
     assert store.head(file_id) == 2
+
+
+@pytest.mark.parametrize("to_version", [2, 3])
+def test_a_rollback_to_a_middle_version_records_exactly_its_bytes(
+    engine: Engine, to_version: int
+) -> None:
+    """Every version's contents differ (path, hash and size), so a copy of a neighbour
+    cannot pass for version K."""
+    store = PostgresFileVersionStore(engine, "owner_a")
+    file_id = _create(store)
+    for base in (1, 2, 3):
+        store.append_version(
+            file_id, base_version=base, content=_content(base + 1), source="user", actor="o"
+        )
+    restored = store.rollback(
+        file_id, base_version=4, to_version=to_version, source="user", actor="owner_a"
+    )
+
+    def _bytes(version: Any) -> tuple[str, str, int]:  # noqa: ANN401
+        return (version.workspace_path, version.content_hash, version.size_bytes)
+
+    wanted = _bytes(store.version(file_id, to_version))
+    assert (restored.version.version, restored.version.restored_from) == (5, to_version)
+    assert _bytes(restored.version) == wanted
+    assert _bytes(restored.version) != _bytes(store.version(file_id, to_version - 1))
+    assert _bytes(restored.version) != _bytes(store.version(file_id, to_version + 1))
+    assert _bytes(store.version(file_id, 5)) == wanted  # as stored, not only as returned
