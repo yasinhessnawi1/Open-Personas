@@ -1,0 +1,100 @@
+"""Review B, B-M3: an edit or rollback body is read only after the caller is known.
+
+The hosted app on Postgres, over real HTTP. Memory is the request's peak, measured
+in-process with tracemalloc, one request at a time:
+
+- no ``Authorization``: 401 before a byte of a 16 MiB body is read;
+- a caller over the rate limit: 429 before the body is read;
+- a declared length over :data:`MAX_EDIT_BODY_BYTES`: 413 before the body is read;
+- a body under the cap holding more than :data:`MAX_EDIT_JSON_VALUES` values: 413
+  before it is parsed;
+- a body the contract refuses (422) never echoes the body back.
+"""
+
+# ruff: noqa: F811 - the hosted app fixture is imported by name.
+from __future__ import annotations
+
+import gc
+import tracemalloc
+import uuid
+from typing import Any
+
+import pytest
+from persona_api.middleware.rate_limit import InMemoryRateLimitStore, RateLimiter
+from persona_api.routes.files import MAX_EDIT_BODY_BYTES, MAX_EDIT_JSON_VALUES
+from test_file_routes_postgres import _A, _auth, _World, world  # noqa: F401
+
+pytestmark = pytest.mark.integration
+
+_MIB = 1024 * 1024
+_JSON = {"content-type": "application/json"}
+
+
+def _send(world: _World, route: str, body: bytes, headers: dict[str, str]) -> tuple[Any, float]:
+    url = f"/v1/personas/{world.pid}/files/{uuid.uuid4()}/{route}"
+    gc.collect()
+    tracemalloc.start()
+    try:
+        r = world.client.post(url, content=body, headers={**_JSON, **headers})
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    return r, peak / _MIB
+
+
+def _empty_objects(size: int) -> bytes:
+    """An edit body of ``size`` bytes or just under: a list of empty objects, the
+    costliest shape per byte to parse."""
+    head, tail = b'{"kind":"txt","base_version":1,"operations":[', b"]}"
+    n = (size - len(head) - len(tail) + 1) // 3
+    return head + b",".join([b"{}"] * n) + tail
+
+
+@pytest.mark.parametrize("route", ["edits", "rollback"])
+def test_no_authorization_is_refused_before_a_byte_of_the_body(world: _World, route: str) -> None:
+    r, peak = _send(world, route, _empty_objects(16 * _MIB), {})
+    print(f"\n[B-M3] no Authorization, 16 MiB {route} body -> {r.status_code}, peak {peak:.1f} MiB")
+    assert r.status_code == 401, r.text
+    assert peak < 1
+
+
+def test_a_caller_over_the_rate_limit_is_refused_before_the_body(world: _World) -> None:
+    world.client.app.state.rate_limiter = RateLimiter(  # type: ignore[attr-defined]
+        InMemoryRateLimitStore(), default_limit=2, per_endpoint={}
+    )
+    for _ in range(2):
+        assert _send(world, "edits", b"{}", _auth(_A))[0].status_code == 422
+    r, peak = _send(world, "edits", _empty_objects(MAX_EDIT_BODY_BYTES), _auth(_A))
+    print(f"\n[B-M3] over the rate limit, 8 MiB body -> {r.status_code}, peak {peak:.1f} MiB")
+    assert r.status_code == 429, r.text
+    assert peak < 1
+
+
+def test_a_declared_length_over_the_cap_is_refused_unread(world: _World) -> None:
+    r, peak = _send(world, "edits", _empty_objects(16 * _MIB), _auth(_A))
+    print(f"\n[B-M3] authenticated, 16 MiB body -> {r.status_code}, peak {peak:.1f} MiB")
+    assert r.status_code == 413, r.text
+    assert r.json()["detail"]["error"] == "edit_too_large"
+    assert peak < 1
+
+
+def test_too_many_values_under_the_cap_are_refused_before_parsing(world: _World) -> None:
+    body = _empty_objects(MAX_EDIT_BODY_BYTES)
+    assert len(body) <= MAX_EDIT_BODY_BYTES
+    r, peak = _send(world, "edits", body, _auth(_A))
+    print(f"\n[B-M3] authenticated, 8 MiB of {{}} -> {r.status_code}, peak {peak:.1f} MiB")
+    assert r.status_code == 413, r.text
+    assert r.json()["detail"]["error"] == "edit_too_large"
+    assert r.json()["detail"]["context"]["max_values"] == str(MAX_EDIT_JSON_VALUES)
+    assert peak < 2 * len(body) / _MIB
+
+
+def test_a_refused_body_is_not_echoed_back(world: _World) -> None:
+    head = b'{"kind":"txt","base_version":1,"operations":[{"op":"append_text","text":'
+    filler = b'"' + b"x" * (MAX_EDIT_BODY_BYTES - len(head) - 64) + b'"'
+    body = head + filler + b'}],"unknown":1}'
+    r, peak = _send(world, "edits", body, _auth(_A))
+    print(f"\n[B-M3] authenticated, one 8 MiB string -> {r.status_code}, peak {peak:.1f} MiB")
+    assert r.status_code == 422, r.text[:300]
+    assert len(r.content) < 4096
+    assert peak < 5 * len(body) / _MIB
