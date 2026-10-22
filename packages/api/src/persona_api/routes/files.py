@@ -27,6 +27,7 @@ too large 413, unsupported and would-damage 422; a busy or limited worker 503 or
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import uuid
 from functools import partial
@@ -45,6 +46,7 @@ from persona.files.errors import (
     StaleFileVersionError,
     UnsupportedFileOperationError,
 )
+from persona.files.limits import MAX_OPERATIONS
 from persona.files.model import EditResult, FileRef, FileVersion, ResolvedRef
 from persona.files.operations import FileEdit, Rollback  # noqa: TC002 - FastAPI reads them
 from pydantic import BaseModel, ConfigDict
@@ -155,6 +157,81 @@ def _count_values(body: bytes) -> int:
     return count
 
 
+#: The most keys any object in an edit or rollback body may have (Review B second pass,
+#: C-1). The contract's widest object has six fields and no free-form object (a JSON edit's
+#: value is JSON text); each key past the model's fields is one validation error.
+MAX_EDIT_OBJECT_KEYS: int = 16
+
+#: The most validation errors an edit or rollback answer lists; the rest are counted.
+MAX_LISTED_ERRORS: int = 10
+
+
+def _shape_errors(parsed: object) -> list[dict[str, Any]]:
+    """What the body's shape already refuses, before any model validates it: more
+    operations than the contract allows, or an object with more keys than any of its
+    models has. Each would otherwise cost one validation error per element."""
+    if isinstance(parsed, dict):
+        operations = parsed.get("operations")
+        if isinstance(operations, list) and len(operations) > MAX_OPERATIONS:
+            return [
+                {
+                    "type": "too_long",
+                    "loc": ("body", "operations"),
+                    "msg": f"One edit holds at most {MAX_OPERATIONS} operations.",
+                    "ctx": {"max_length": MAX_OPERATIONS, "actual_length": len(operations)},
+                }
+            ]
+    # Only the containers are walked, and no location is kept for each: an object with
+    # too many keys is reported against the body.
+    stack: list[object] = [parsed]
+    while stack:
+        value = stack.pop()
+        if isinstance(value, dict):
+            if len(value) > MAX_EDIT_OBJECT_KEYS:
+                return [
+                    {
+                        "type": "too_many_keys",
+                        "loc": ("body",),
+                        "msg": f"An object in this edit has at most {MAX_EDIT_OBJECT_KEYS} keys.",
+                        "ctx": {"max_keys": MAX_EDIT_OBJECT_KEYS, "keys": len(value)},
+                    }
+                ]
+            stack.extend(each for each in value.values() if isinstance(each, dict | list))
+        elif isinstance(value, list):
+            stack.extend(each for each in value if isinstance(each, dict | list))
+    return []
+
+
+def _parsed(body: bytes) -> tuple[object, list[dict[str, Any]]] | None:
+    """The body parsed once, with what its shape refuses; ``None`` when it does not parse
+    (FastAPI then answers its own ``json_invalid``)."""
+    try:
+        parsed = json.loads(body)
+    except (ValueError, RecursionError):
+        return None
+    return parsed, _shape_errors(parsed)
+
+
+def _listed(errors: list[Any]) -> list[dict[str, Any]]:
+    """At most :data:`MAX_LISTED_ERRORS` errors, never with their input, then a count of
+    the rest (Review B second pass, C-1)."""
+    listed: list[dict[str, Any]] = [
+        {k: v for k, v in e.items() if k not in ("input", "url")}
+        for e in errors[:MAX_LISTED_ERRORS]
+    ]
+    if len(errors) > MAX_LISTED_ERRORS:
+        rest = len(errors) - MAX_LISTED_ERRORS
+        listed.append(
+            {
+                "type": "more_errors",
+                "loc": ("body",),
+                "msg": f"{rest} more errors are not listed.",
+                "ctx": {"errors": len(errors)},
+            }
+        )
+    return listed
+
+
 class _BoundedBodyRoute(APIRoute):
     """An edit or rollback body is read only after the caller is known and counted
     (Review B, B-M3, the uploads route's F7): authentication and the rate limit run first,
@@ -189,6 +266,13 @@ class _BoundedBodyRoute(APIRoute):
             values = await asyncio.to_thread(_count_values, body)
             if values > MAX_EDIT_JSON_VALUES:
                 raise _too_many_values(values)
+            # Review B second pass, C-1: parsed once, here, and its shape checked before
+            # any model validates it, so a small body cannot raise one validation error
+            # per element (each list the contract validates also stops at its first bad
+            # item, ``fail_fast``).
+            parsed = await asyncio.to_thread(_parsed, body)
+            if parsed is not None and parsed[1]:
+                raise RequestValidationError(parsed[1])
             replayed = False
 
             async def replay() -> Any:  # noqa: ANN401 (an ASGI message)
@@ -198,14 +282,18 @@ class _BoundedBodyRoute(APIRoute):
                 replayed = True
                 return {"type": "http.request", "body": body, "more_body": False}
 
+            replaying = Request(request.scope, replay)
+            if parsed is not None:
+                # FastAPI reads the JSON through ``Request.json``, which keeps what it
+                # parsed in ``_json``: the body is not parsed a second time.
+                replaying._json = parsed[0]  # noqa: SLF001
             try:
-                return await original(Request(request.scope, replay))
+                return await original(replaying)
             except RequestValidationError as exc:
-                # The contract's own refusal of the body, without echoing the body back:
-                # an 8 MiB value repeated in the error would cost several times its size.
-                raise RequestValidationError(
-                    [{k: v for k, v in e.items() if k != "input"} for e in exc.errors()]
-                ) from None
+                # The contract's own refusal of the body, without echoing the body back
+                # (an 8 MiB value repeated in the error would cost several times its
+                # size), and at most a few errors (C-1).
+                raise RequestValidationError(_listed(list(exc.errors()))) from None
 
         return bounded
 

@@ -229,7 +229,7 @@ class ReplaceLines(_Op):
     op: Literal["replace_lines"] = "replace_lines"
     start_line: int = Field(ge=1)
     end_line: int = Field(ge=1)
-    lines: tuple[_Line, ...] = ()
+    lines: tuple[_Line, ...] = Field(default=(), fail_fast=True)
 
     @model_validator(mode="after")
     def _in_order(self) -> ReplaceLines:
@@ -244,7 +244,7 @@ class InsertLines(_Op):
 
     op: Literal["insert_lines"] = "insert_lines"
     before_line: int = Field(ge=1)
-    lines: tuple[_Line, ...] = Field(min_length=1)
+    lines: tuple[_Line, ...] = Field(min_length=1, fail_fast=True)
 
 
 class AppendText(_Op):
@@ -274,12 +274,12 @@ class InsertRow(_Op):
 
     op: Literal["insert_row"] = "insert_row"
     before_row: int = Field(ge=1)
-    cells: tuple[_Write, ...] = Field(min_length=1)
+    cells: tuple[_Write, ...] = Field(min_length=1, fail_fast=True)
 
 
 class AppendRow(_Op):
     op: Literal["append_row"] = "append_row"
-    cells: tuple[_Write, ...] = Field(min_length=1)
+    cells: tuple[_Write, ...] = Field(min_length=1, fail_fast=True)
 
 
 class DeleteRow(_Op):
@@ -360,7 +360,7 @@ class CellWrite(_Op):
 class SetCells(_Op):
     op: Literal["set_cells"] = "set_cells"
     sheet: str = Field(min_length=1, max_length=31)
-    cells: tuple[CellWrite, ...] = Field(min_length=1)
+    cells: tuple[CellWrite, ...] = Field(min_length=1, fail_fast=True)
 
 
 class AddSheet(_Op):
@@ -422,7 +422,7 @@ class AddTableRow(_Op):
 
     op: Literal["add_table_row"] = "add_table_row"
     table: int = Field(ge=1)
-    cells: tuple[_InParagraph, ...] = Field(min_length=1)
+    cells: tuple[_InParagraph, ...] = Field(min_length=1, fail_fast=True)
 
 
 DocxOperation = Annotated[
@@ -476,7 +476,7 @@ class FillFields(_Op):
     """Fill form fields, saved incrementally so the original bytes are kept (D-FV0-14)."""
 
     op: Literal["fill_fields"] = "fill_fields"
-    fields: tuple[FieldFill, ...] = Field(min_length=1)
+    fields: tuple[FieldFill, ...] = Field(min_length=1, fail_fast=True)
 
     @model_validator(mode="after")
     def _each_field_once(self) -> FillFields:
@@ -520,7 +520,9 @@ class _Edit(BaseModel):
         return self
 
 
-_Ops = Field(min_length=1, max_length=MAX_OPERATIONS)
+#: Every list the contract validates stops at its first bad item (``fail_fast``, Review B
+#: second pass, C-1): a bad list costs one error, never one per element.
+_Ops = Field(min_length=1, max_length=MAX_OPERATIONS, fail_fast=True)
 
 
 class TextEdit(_Edit):
