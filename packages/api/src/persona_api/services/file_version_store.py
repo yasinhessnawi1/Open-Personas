@@ -159,6 +159,39 @@ class PostgresFileVersionStore:
         ]
         return str(home[0] if home else rows[0].id)
 
+    def file_for_document(self, persona_id: str, conversation_id: str, doc_ref: str) -> str | None:
+        """The file of a conversation's document (its working copy is not a version path,
+        so :meth:`file_for_ref` does not find it), or ``None``."""
+        with rls_connection(self._engine, self._owner) as conn:
+            found = conn.execute(
+                select(files_t.c.id).where(
+                    files_t.c.owner_id == self._owner,
+                    files_t.c.persona_id == persona_id,
+                    files_t.c.conversation_id == conversation_id,
+                    files_t.c.document_ref == doc_ref,
+                )
+            ).scalar_one_or_none()
+        return None if found is None else str(found)
+
+    def write_if_head(
+        self, persona_id: str, file_id: str, version: int, path: str, write: Callable[[], object]
+    ) -> bool:
+        """Under ``path``'s lock: call ``write`` only if ``version`` is still the file's
+        head. Two edits that commit one after the other then write a working copy in
+        that order whatever order they get here, so it always ends at the head's bytes:
+        the earlier one, coming late, finds the head moved and writes nothing."""
+        with rls_connection(self._engine, self._owner) as conn:
+            self._lock_paths(conn, persona_id, [path])
+            head = conn.execute(
+                select(files_t.c.head_version).where(
+                    files_t.c.id == file_id, files_t.c.owner_id == self._owner
+                )
+            ).scalar_one_or_none()
+            if head != version:
+                return False
+            write()
+            return True
+
     def document_files(self, conversation_id: str, doc_ref: str | None = None) -> list[str]:
         """The files of a conversation's documents (uploaded or made for it), or of one."""
         query = select(files_t.c.id).where(
