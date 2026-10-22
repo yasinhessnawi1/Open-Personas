@@ -29,6 +29,8 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import functools
+import tempfile
 from pathlib import Path  # noqa: TC003 — runtime use in workspace path resolution
 from typing import TYPE_CHECKING
 
@@ -46,6 +48,10 @@ from persona.tools._sandbox import (
 
 from persona_api.editions import MeteredCreditsPolicy
 from persona_api.sandbox.context import get_sandbox_request_context
+from persona_api.services.artifact_metadata import WorkspaceArtifactMetadata, utcnow
+from persona_api.services.artifact_storage import artifact_key, write_sidecar
+from persona_api.services.file_registry import FileRegistrar
+from persona_api.storage import LocalFileStorage
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -61,6 +67,7 @@ if TYPE_CHECKING:
 
     from persona_api.editions import CreditsPolicy
     from persona_api.sandbox.pool import SandboxPool
+    from persona_api.storage import FileStorage
 
 __all__ = ["make_pool_code_execution_tool"]
 
@@ -83,6 +90,7 @@ def make_pool_code_execution_tool(
     credit_cost: int = _CODE_EXECUTION_CREDIT_COST,
     deferred_input_files_provider: Callable[[], list[SandboxFile]] | None = None,
     workspace_root: Path | None = None,
+    file_storage: FileStorage | None = None,
 ) -> AsyncTool:
     """Build the API-composed ``code_execution`` tool.
 
@@ -288,6 +296,83 @@ def make_pool_code_execution_tool(
             return ("data", "12")
         return ("doc", "12")
 
+    async def _register_produced_file(session_id: str, ref: str) -> str | None:
+        """Copy a user-facing produced file out of the sandbox into a private scratch
+        directory, then put it at ``files/<hash>/<name>`` through ``FileStorage`` and record
+        version 1 (Spec FV0 T9a). Its F5 sidecar is written beside it, so the Files
+        panel lists it as before. Returns the version's workspace-relative path, which the
+        tool result carries."""
+        ctx = get_sandbox_request_context()
+        persona_workspace = _resolve_persona_workspace()
+        if ctx is None or workspace_root is None or persona_id is None or persona_workspace is None:
+            return None
+        # Spec WIN T1.5, unchanged: the name came from code the model wrote, so it must
+        # be a plain workspace path, as it was when it was saved under uploads/. A
+        # refusal skips THIS file with a human reason. Only its last segment names the
+        # version (files/<hash>/<name>).
+        try:
+            resolve_sandbox_path(persona_workspace, f"uploads/{ref}")
+            name = ref.rsplit("/", 1)[-1]
+            with tempfile.TemporaryDirectory(prefix="persona-produced-") as scratch:
+                scratch_root = Path(scratch)
+                target = resolve_sandbox_path(scratch_root, name)
+                await pool.sandbox.copy_produced_file_to(session_id, ref, target, root=scratch_root)
+                data = await asyncio.to_thread(read_nofollow_bytes, target, root=scratch_root)
+        except SandboxViolationError as exc:
+            raise ProducedFileRefusedError(
+                "produced file refused",
+                context={
+                    "ref": ref,
+                    "reason": "its name is not allowed as a workspace path "
+                    f"({exc.context.get('reason', 'invalid')})",
+                },
+            ) from exc
+        storage = file_storage if file_storage is not None else LocalFileStorage(workspace_root)
+        registrar = FileRegistrar(
+            rls_engine=rls_engine,
+            file_storage=storage,
+            owner_id=ctx.owner_id,
+            persona_id=persona_id,
+        )
+        home = await asyncio.to_thread(registrar.home, ctx.conversation_id)
+        try:
+            result = await asyncio.to_thread(
+                functools.partial(
+                    registrar.register_new,
+                    data,
+                    name=name,
+                    origin="produced",
+                    source="persona_self",
+                    actor=persona_id,
+                    conversation_id=home,
+                )
+            )
+        except (OSError, SandboxViolationError) as exc:  # a link at the destination
+            if isinstance(exc, OSError) and exc.errno != errno.ELOOP:
+                raise
+            raise ProducedFileRefusedError(
+                "produced file refused",
+                context={
+                    "ref": ref,
+                    "reason": "a link or shortcut sits where it would be saved",
+                },
+            ) from exc
+        relative = result.version.workspace_path
+        artifact_type, producing_spec = _classify_for_sidecar(ref) or ("doc", "12")
+        write_sidecar(
+            storage,
+            artifact_key(ctx.owner_id, persona_id, relative),
+            WorkspaceArtifactMetadata(
+                source="generated",
+                type=artifact_type,  # type: ignore[arg-type]
+                producing_spec=producing_spec,  # type: ignore[arg-type]
+                conversation_id=ctx.conversation_id,
+                created_at=utcnow(),
+                original_name=name or None,
+            ),
+        )
+        return relative
+
     async def _persist_produced_file(session_id: str, ref: str) -> str | None:
         """Copy a produced file from the sandbox session to the persona workspace.
 
@@ -314,11 +399,14 @@ def make_pool_code_execution_tool(
             next-turn input-staging in
             :func:`_augmented_input_files_provider` above.
           * everything else (Spec 16 docx/pptx/xlsx/pdf produced as bare
-            ``<filename>.<ext>``; general bare-ref produced files) →
-            routes into ``uploads/<filename>.<ext>`` so the resolver's
-            slash-less branch
-            (``relative = f"{_UPLOAD_DIR_NAME}/{ref}"``) lands on the
-            right path.
+            ``<filename>.<ext>``; general bare-ref produced files) → since
+            Spec FV0 T9a (D-FV0-02, closing R9-258) a new file: its bytes go
+            through ``FileStorage`` to ``files/<hash>/<filename>.<ext>`` and
+            version 1 is recorded (:func:`_register_produced_file`). Never
+            ``uploads/<filename>`` again, so two runs that produce the same
+            name no longer overwrite each other, and neither does the staged
+            document mirror. The returned ref has a slash, which the resolver
+            passes through.
 
         Pre-T02c, Spec 16 docs persisted at workspace root and the GET
         resolver looked under ``uploads/`` → every document download
@@ -328,10 +416,12 @@ def make_pool_code_execution_tool(
         persona_workspace = _resolve_persona_workspace()
         if persona_workspace is None:
             return None
-        if ref.startswith("charts/") or ref.startswith("intermediate/"):
-            relative = ref
-        else:
-            relative = f"uploads/{ref}"
+        if not (ref.startswith("charts/") or ref.startswith("intermediate/")):
+            # Spec FV0 T9a (D-FV0-02, D-FV0-18; closes R9-258): a user-facing produced
+            # file is a new file, never written by name: its bytes go through
+            # FileStorage to files/<hash>/<name> and version 1 is recorded.
+            return await _register_produced_file(session_id, ref)
+        relative = ref
         # Spec WIN T1.5: the name comes from code the model wrote, so the destination
         # is resolved like any other workspace path (no escape, no Windows path
         # shapes) and written through the no-follow helpers under the workspace
