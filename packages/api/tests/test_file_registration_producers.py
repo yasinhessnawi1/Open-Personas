@@ -342,3 +342,15 @@ async def test_an_old_by_name_ref_and_a_new_produced_ref_both_serve(client: Test
     assert (new.status_code, new.content) == (200, b"new bytes")
     (row,) = _rows(client)
     assert (row["origin"], row["conversation_id"]) == ("produced", conv)
+
+
+def test_an_image_is_kind_other_whatever_name_the_client_gives_it(client: TestClient) -> None:
+    """The kind comes from what was stored (an image), never from the client's name."""
+    pid, _ = _persona_and_conversation(client)
+    response = client.post(
+        f"/v1/personas/{pid}/uploads",
+        files={"file": ("chart.csv", _PNG, "image/png")},
+    )
+    assert response.status_code == 201, response.text
+    (row,) = _rows(client)
+    assert (row["kind"], row["display_name"]) == ("other", "chart.csv")

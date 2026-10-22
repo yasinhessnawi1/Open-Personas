@@ -413,3 +413,29 @@ def test_racing_first_resolves_of_a_pre_fv0_document_register_one_file(
         versions = conn.execute(text("SELECT workspace_path FROM file_versions")).scalars().all()
     assert [tuple(f) for f in files] == [("d1", ref)]
     assert versions == [version_path(b"document bytes", "lease.docx")]
+
+
+def test_a_pre_fv0_document_met_under_another_spelling_is_the_same_file(
+    seeded: Engine, app_engine: Engine
+) -> None:
+    """The document key (conversation, doc ref) finds it when the legacy ref differs."""
+    store = PostgresFileVersionStore(app_engine, "user_a")
+    content = _content(1)
+    values: dict[str, Any] = {
+        "persona_id": "p_user_a",
+        "origin": "uploaded",
+        "kind": "docx",
+        "display_name": "lease.docx",
+        "media_type": "application/octet-stream",
+        "content": content,
+        "source": "user",
+        "actor": "user_a",
+        "conversation_id": "c_user_a",
+        "document_ref": "d1",
+    }
+    first = store.register_legacy(legacy_ref="conversations/c_user_a/documents/d1.docx", **values)
+    again = store.register_legacy(legacy_ref="conversations/c_user_a/documents/./d1.docx", **values)
+    assert (first.changed, again.changed) == (True, False)
+    assert again.file.file_id == first.file.file_id
+    with seeded.connect() as conn:
+        assert conn.execute(text("SELECT count(*) FROM files")).scalar_one() == 1
