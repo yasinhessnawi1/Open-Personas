@@ -92,15 +92,30 @@ _PLAIN_NUMBER = re.compile(r"[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?
 _Write = Annotated[str, Field(max_length=MAX_WRITE_CHARS)]
 
 
+#: Where a reader might cut a csv value into cells: every delimiter a spreadsheet splits on
+#: by locale (comma, semicolon, tab, pipe), whatever the file's own, and a line break.
+_CSV_CUTS = re.compile(r"[,;\t|\r\n]")
+
+
+def _starts_formula(text: str) -> bool:
+    if not text or text[0] not in "=+-@\t\r":
+        return False
+    return _PLAIN_NUMBER.fullmatch(text) is None
+
+
 def is_formula_injection(value: str) -> bool:
     """Whether a csv value would run as a formula when opened (research 4.6).
 
     A value starting with ``=``, ``+``, ``-``, ``@``, a tab or a carriage return does,
-    unless it is a plain number (``-12.5`` is fine).
+    unless it is a plain number (``-12.5`` is fine). So does a value with such a segment
+    (Review A, A-2): a spreadsheet opening the file may split on its locale's delimiter, not
+    the file's, and a reader may ignore quotes, so the value is cut on every comma,
+    semicolon, tab, pipe and line break, and each segment, its leading spaces dropped, is
+    held to the same rule. The plain-number exception holds per segment: ``1,-2`` is fine.
     """
-    if not value or value[0] not in "=+-@\t\r":
-        return False
-    return _PLAIN_NUMBER.fullmatch(value) is None
+    if _starts_formula(value):
+        return True
+    return any(_starts_formula(segment.lstrip(" ")) for segment in _CSV_CUTS.split(value))
 
 
 def _one_line(value: str) -> str:

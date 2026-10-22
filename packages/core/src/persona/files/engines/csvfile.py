@@ -8,12 +8,17 @@ or absence of a final line ending.
 
 - **Rows and columns count from 1.** Row 1 is the file's first record, the header if it
   has one.
-- **A written value is quoted only when it must be** (it holds the delimiter, the quote
-  character or a line break), with an inner quote doubled.
+- **A written value is quoted only when it must be** (it holds the file's delimiter, any
+  other of ``,``, ``;``, tab or ``|``, the quote character or a line break), with an inner
+  quote doubled. A spreadsheet opening the file splits on its locale's delimiter, which
+  need not be the file's (Review A, A-2).
 - **Formula injection is refused** (``formula_injection``): a value starting with ``=``,
   ``+``, ``-``, ``@``, a tab or a carriage return would run as a formula when the file is
   opened in a spreadsheet, unless the whole value is a plain number. So ``-1``, ``-12.5``,
-  ``+3`` and ``1e5`` are written as typed; ``-1+2`` and ``=SUM(A1)`` are refused.
+  ``+3`` and ``1e5`` are written as typed; ``-1+2`` and ``=SUM(A1)`` are refused. The rule
+  holds for every segment of the value cut on ``,``, ``;``, tab, ``|`` and line breaks,
+  leading spaces dropped, so a reader on another delimiter, or one that ignores quotes,
+  never meets a formula: ``10,=1+1`` is refused, ``1,-2`` is written (quoted).
 - **A position past the file, or a column past a row's cells, is** ``out_of_range``: a
   row is never widened silently.
 - **A file that is not UTF-8 is never edited** (``not_utf8``).
@@ -143,8 +148,10 @@ def decode_field(raw: str) -> str:
 
 
 def encode_field(value: str, delimiter: str) -> str:
-    """A value as written: quoted only when it must be, inner quotes doubled."""
-    if any(c in value for c in (delimiter, QUOTE, "\r", "\n")):
+    """A value as written: quoted when it holds the file's delimiter, any other delimiter a
+    reader might split on (Review A, A-2: a spreadsheet splits on its locale's), a quote or
+    a line break; inner quotes doubled."""
+    if any(c in value for c in (delimiter, *_DELIMITERS, QUOTE, "\r", "\n")):
         return QUOTE + value.replace(QUOTE, QUOTE * 2) + QUOTE
     return value
 

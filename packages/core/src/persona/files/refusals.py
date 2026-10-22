@@ -114,9 +114,9 @@ REFUSAL_SENTENCES: dict[str, str] = {
         "and downloaded."
     ),
     "formula_injection": (
-        "A value starting with =, +, -, @, a tab or a carriage return would run as a formula "
-        "when the file is opened in a spreadsheet, so it is not written; a plain number is "
-        "fine."
+        "A value starting with =, +, -, @, a tab or a carriage return, or with such a part "
+        "after a comma, semicolon, tab, pipe or line break, would run as a formula when the "
+        "file is opened in a spreadsheet, so it is not written; a plain number is fine."
     ),
     "match_spans_runs": (
         "That text crosses formatting boundaries in the paragraph, so it cannot be replaced "
