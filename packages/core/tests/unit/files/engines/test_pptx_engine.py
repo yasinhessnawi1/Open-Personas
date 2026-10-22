@@ -547,15 +547,6 @@ def test_a_password_protected_deck_is_encrypted() -> None:
     assert caught.value.reason == "encrypted"
 
 
-def test_the_operations_of_t6b_wait_for_it() -> None:
-    data = PLAIN.build()
-    for op in (
-        {"op": "add_slide", "layout": 1},
-        {"op": "move_slide", "slide": 2, "to_position": 1},
-    ):
-        assert _refusal(data, op) == ("unknown_operation", 1)
-
-
 def test_no_operations_leave_the_bytes_identical() -> None:
     data = PLAIN.build()
     assert PPTX.apply(data, no_ops("pptx")).data == data

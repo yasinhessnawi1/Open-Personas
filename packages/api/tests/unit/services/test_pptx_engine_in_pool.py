@@ -72,6 +72,20 @@ def test_an_edit_through_the_real_pool_is_the_engines() -> None:
     assert outcome.data == engine_for("pptx").apply(data, edit).data
 
 
+def test_adding_and_moving_slides_through_the_real_pool_is_the_engines() -> None:
+    data = _fixture("libreoffice_custom_show.pptx")
+    edit = _edit(
+        {"op": "add_slide", "layout": 1, "title": "Added through the pool"},
+        {"op": "move_slide", "slide": 3, "to_position": 1},
+    )
+    outcome = _run(lambda pool: pool.edit_file(data, edit=edit, owner_id="u1"))
+    assert outcome.changed
+    assert outcome.data == engine_for("pptx").apply(data, edit).data
+    read = engine_for("pptx").inspect(outcome.data, SlideWindow())
+    assert isinstance(read, PptxRead)
+    assert read.slides[0].shapes[0].paragraphs[0].runs[0].text == "Added through the pool"
+
+
 def test_an_edit_asked_for_its_text_still_stands_with_no_text() -> None:
     """The text parsers do not read pptx yet (D-14-X-pptx-deferral)."""
     data = _fixture("python_pptx_minimal.pptx")
@@ -123,7 +137,22 @@ def test_each_deck_refusal_crosses_the_pipe(fixture: str, reason: str) -> None:
         ("libreoffice_fields.pptx", _op(1, 9, 1, 2, "x"), "in_field"),
         ("libreoffice_table.pptx", _op(2, 11, 1, 1, "x"), "unsupported_layout"),
         ("libreoffice_plain.pptx", _op(3, 7, 1, 1, "x"), "out_of_range"),
-        ("libreoffice_plain.pptx", {"op": "add_slide", "layout": 1}, "unknown_operation"),
+        ("libreoffice_plain.pptx", {"op": "add_slide", "layout": 2}, "out_of_range"),
+        (
+            "python_pptx_minimal.pptx",
+            {"op": "add_slide", "layout": 7, "title": "x"},
+            "layout_has_no_title",
+        ),
+        (
+            "handmade_sections.pptx",
+            {"op": "move_slide", "slide": 2, "to_position": 1},
+            "deck_has_sections",
+        ),
+        (
+            "libreoffice_plain.pptx",
+            {"op": "move_slide", "slide": 3, "to_position": 1},
+            "out_of_range",
+        ),
     ],
 )
 def test_each_run_refusal_crosses_the_pipe(fixture: str, op: dict[str, Any], reason: str) -> None:
