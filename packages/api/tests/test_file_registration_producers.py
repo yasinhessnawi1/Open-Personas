@@ -354,3 +354,175 @@ def test_an_image_is_kind_other_whatever_name_the_client_gives_it(client: TestCl
     assert response.status_code == 201, response.text
     (row,) = _rows(client)
     assert (row["kind"], row["display_name"]) == ("other", "chart.csv")
+
+
+# ----- Spec FV0 T9b on the community path: the list and a delete ---------------------------
+
+
+def test_community_lists_an_uploaded_document_once_and_deletes_it_with_its_conversation(
+    client: TestClient,
+) -> None:
+    pid, conv = _persona_and_conversation(client)
+    client.post(
+        f"/v1/personas/{pid}/uploads",
+        files={"file": ("lease.txt", b"twelve months\n", "text/plain")},
+        data={"conversation_id": conv},
+    )
+    (row,) = _rows(client)
+    listed = [i["ref"] for i in client.get(f"/v1/personas/{pid}/artifacts").json()["items"]]
+    scoped = [
+        i["ref"]
+        for i in client.get(
+            f"/v1/personas/{pid}/artifacts", params={"conversation_id": conv}
+        ).json()["items"]
+    ]
+    assert row["versions"][0]["workspace_path"] not in listed
+    assert len([r for r in listed if r.startswith(f"conversations/{conv}/")]) == 1
+    assert scoped == [r for r in listed if r.startswith(f"conversations/{conv}/")]
+    assert client.delete(f"/v1/conversations/{conv}").status_code == 204
+    assert _rows(client) == []
+
+
+# ----- Spec FV0 T9b: the composition sites keep D-FV0-01's identity, and still open -------
+
+
+async def _produce(client: TestClient, pid: str, conv: str, name: str, data: bytes) -> Any:  # noqa: ANN401
+    """A real produced file, through the real code-execution tool, as a card carries it."""
+    from persona_api.sandbox import (  # noqa: PLC0415
+        SandboxRequestContext,
+        make_pool_code_execution_tool,
+        reset_sandbox_request_context,
+        set_sandbox_request_context,
+    )
+    from persona_api.sandbox.pool import SandboxPool  # noqa: PLC0415
+
+    state = client.app.state  # type: ignore[attr-defined]
+    pool = SandboxPool(sandbox=_CopyingSandbox(name, data))
+    tool = make_pool_code_execution_tool(
+        pool=pool,
+        rls_engine=state.rls_engine,
+        persona_id=pid,
+        workspace_root=state.workspace_root,
+        file_storage=state.file_storage,
+    )
+    owner = state.config.community_owner_id
+    token = set_sandbox_request_context(SandboxRequestContext(owner_id=owner, conversation_id=conv))
+    try:
+        result = await tool.execute(code=f"save('{name}')")
+    finally:
+        reset_sandbox_request_context(token)
+        await pool.aclose()
+    (artifact,) = result.artifacts
+    return artifact
+
+
+#: D-FV0-01: no artifact shape changes in FV0.
+_ARTIFACT_FIELDS = {"workspace_path", "mime_type", "size_bytes", "rendered_inline", "ai_generated"}
+
+
+@pytest.mark.asyncio
+async def test_a_card_from_durable_history_carries_the_ref_and_opens(client: TestClient) -> None:
+    """A real turn records a tool result with the artifact; the conversation, read back,
+    carries it in the same shape, and its ref opens through the serve route."""
+    from persona.schema.tools import ToolResult  # noqa: PLC0415
+    from persona_runtime.agentic.events import RunEvent  # noqa: PLC0415
+
+    pid, conv = _persona_and_conversation(client)
+    artifact = await _produce(client, pid, conv, "plan.pdf", b"%PDF-plan")
+
+    class _Loop:
+        async def turn(
+            self,
+            conversation: Any,  # noqa: ANN401
+            user_message: str,
+            on_event: Any = None,  # noqa: ANN401
+            **_: Any,  # noqa: ANN401
+        ) -> Any:  # noqa: ANN401
+            from datetime import UTC, datetime  # noqa: PLC0415
+
+            from persona.backends import StreamChunk, TokenUsage  # noqa: PLC0415
+            from persona.schema.conversation import ConversationMessage  # noqa: PLC0415
+
+            now = datetime.now(UTC)
+            conversation.messages.append(
+                ConversationMessage(role="user", content=user_message, created_at=now)
+            )
+            if on_event is not None:
+                result = ToolResult(tool_name="code_execution", content="ok", artifacts=(artifact,))
+                await on_event(RunEvent.tool_result(0, "code_execution", result))
+            yield StreamChunk(delta="Done.", is_final=False)
+            conversation.messages.append(
+                ConversationMessage(role="assistant", content="Done.", created_at=now)
+            )
+            yield StreamChunk(
+                delta="",
+                is_final=True,
+                usage=TokenUsage(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+            )
+
+    async def _build(_pid: str) -> _Loop:
+        return _Loop()
+
+    client.app.state.build_conversation_loop = _build  # type: ignore[attr-defined]
+    sent = client.post(f"/v1/conversations/{conv}/messages", json={"content": "make a plan"})
+    assert sent.status_code == 200, sent.text
+    history = client.get(f"/v1/conversations/{conv}").json()
+    cards = [
+        card
+        for message in history["messages"]
+        for event in (message.get("events") or [])
+        if event.get("type") == "tool_result"
+        for card in event.get("data", event).get("artifacts", [])
+    ]
+    assert len(cards) == 1, history
+    (card,) = cards
+    assert set(card) <= _ARTIFACT_FIELDS
+    assert card["workspace_path"] == artifact.workspace_path
+    opened = client.get(f"/v1/personas/{pid}/uploads/{card['workspace_path']}")
+    assert (opened.status_code, opened.content) == (200, b"%PDF-plan")
+
+
+@pytest.mark.asyncio
+async def test_a_run_step_and_a_task_pointer_carry_the_ref_and_open(client: TestClient) -> None:
+    from datetime import UTC, datetime  # noqa: PLC0415
+
+    from persona.schema.tools import ToolResult  # noqa: PLC0415
+    from persona.tasks.artifacts import pointers_from_artifacts  # noqa: PLC0415
+    from persona_api.services import run_record  # noqa: PLC0415
+    from persona_runtime.agentic.events import RunEvent  # noqa: PLC0415
+
+    pid, conv = _persona_and_conversation(client)
+    artifact = await _produce(client, pid, conv, "out.csv", b"a,b\n1,2\n")
+    state = client.app.state  # type: ignore[attr-defined]
+    owner = state.config.community_owner_id
+    run_record.insert_run(
+        state.rls_engine,
+        run_id="run_files_1",
+        owner_id=owner,
+        persona_id=pid,
+        task="export",
+        started_at=datetime.now(UTC),
+    )
+    event = RunEvent.tool_result(
+        0,
+        "code_execution",
+        ToolResult(tool_name="code_execution", content="ok", artifacts=(artifact,)),
+    )
+    run_record.persist_progress(
+        state.rls_engine,
+        run_id="run_files_1",
+        event_log=[event.model_dump(mode="json")],
+        owner_id=owner,
+    )
+    run = client.get("/v1/runs/run_files_1")
+    assert run.status_code == 200, run.text
+    refs = [
+        card["workspace_path"]
+        for step in run.json()["steps"]
+        for card in step.get("data", {}).get("artifacts", [])
+    ]
+    (pointer,) = pointers_from_artifacts([artifact])
+    assert refs == [artifact.workspace_path] == [pointer.ref]
+    for ref in refs:
+        opened = client.get(f"/v1/personas/{pid}/uploads/{ref}")
+        assert (opened.status_code, opened.content) == (200, b"a,b\n1,2\n")
