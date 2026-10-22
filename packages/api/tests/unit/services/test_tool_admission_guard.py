@@ -417,3 +417,24 @@ def test_record_user_fact_is_auto_allowed_not_a_catalog_entry() -> None:
     """
     assert _INSTANCE in SELF_KNOWLEDGE_TOOLS
     assert _INSTANCE not in known_tool_names()
+
+
+@pytest.mark.asyncio
+async def test_a_granted_capability_is_never_composed_or_advertised(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Spec FV0 T12 (D-FV0-24): ``file_edit_uploads`` is a catalog permission the edit
+    service reads. Granting it composes nothing and advertises nothing, so this guard has
+    nothing new to admit; the catalog entry only lets the grant path accept the name."""
+    from persona.tools.catalog import catalog_entry
+
+    composed, toolbox = await _compose(
+        monkeypatch, tmp_path, tools=["file_read", "file_edit_uploads"]
+    )
+
+    entry = catalog_entry("file_edit_uploads")
+    assert entry is not None
+    assert entry.capability
+    assert "file_edit_uploads" not in {t.name for t in composed}
+    assert "file_edit_uploads" not in toolbox.names()
+    assert "file_read" in toolbox.names()
