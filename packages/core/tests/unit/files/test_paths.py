@@ -114,5 +114,5 @@ def test_a_protected_check_refuses_a_non_canonical_ref() -> None:
 
 def test_the_refusal_names_file_edit() -> None:
     assert "use file_edit" in PROTECTED_PATH_SENTENCE
-    assert "—" not in PROTECTED_PATH_SENTENCE
-    assert "–" not in PROTECTED_PATH_SENTENCE
+    assert chr(0x2014) not in PROTECTED_PATH_SENTENCE  # no em dash
+    assert chr(0x2013) not in PROTECTED_PATH_SENTENCE  # no en dash
