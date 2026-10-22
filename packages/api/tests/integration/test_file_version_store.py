@@ -1,0 +1,293 @@
+"""Spec FV0 T8: ``PostgresFileVersionStore`` on Postgres, as the app role under RLS.
+
+- N writers race on one base: exactly one wins and the rest are stale with the right
+  head, judged from the rows. A second test holds the winner inside its transaction, so
+  the loser's compare-and-set is shown to wait on the row lock and then find the head
+  moved.
+- The store's own queries under RLS: another owner sees and changes nothing, even with
+  the store's owner predicate taken away (only RLS is left; see the mutations).
+- ``create_file`` refuses another owner's persona or conversation.
+- Rollback and provenance (D-FV0-20).
+"""
+
+# ruff: noqa: PLC0415, SLF001 - fixture-local imports; the lock test wraps a private step.
+from __future__ import annotations
+
+import os
+import threading
+from typing import TYPE_CHECKING, Any
+
+import pytest
+from persona.errors import PersonaNotFoundError
+from persona.files.errors import StaleFileVersionError
+from persona.files.model import VersionContent
+from persona_api.services.file_version_store import PostgresFileVersionStore
+from sqlalchemy import create_engine, text
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+    from sqlalchemy.engine import Engine
+
+pytestmark = pytest.mark.integration
+
+WRITERS = 8
+
+
+def _content(n: int) -> VersionContent:
+    digest = f"{n:032x}"
+    return VersionContent(
+        workspace_path=f"files/{digest}/report.docx", content_hash=digest, size_bytes=100 + n
+    )
+
+
+@pytest.fixture
+def seeded(migrated_engine: Engine) -> Engine:
+    with migrated_engine.begin() as conn:
+        for owner in ("user_a", "user_b"):
+            conn.execute(
+                text("INSERT INTO users (id, email) VALUES (:o, :e)"),
+                {"o": owner, "e": f"{owner}@example.com"},
+            )
+            conn.execute(
+                text("INSERT INTO personas (id, owner_id, yaml) VALUES (:p, :o, 'name: x')"),
+                {"p": f"p_{owner}", "o": owner},
+            )
+            conn.execute(
+                text("INSERT INTO conversations (id, owner_id, persona_id) VALUES (:c, :o, :p)"),
+                {"c": f"c_{owner}", "o": owner, "p": f"p_{owner}"},
+            )
+    return migrated_engine
+
+
+@pytest.fixture
+def app_engine(seeded: Engine) -> Iterator[Engine]:  # noqa: ARG001 - seeds first
+    app_url = os.environ.get("APP_DATABASE_URL")
+    if not app_url:
+        pytest.skip("APP_DATABASE_URL not set")
+    engine = create_engine(app_url.replace("+asyncpg", "+psycopg"), pool_size=WRITERS + 2)
+    yield engine
+    engine.dispose()
+
+
+def _create(store: PostgresFileVersionStore, owner: str = "user_a", **values: Any) -> str:  # noqa: ANN401
+    arguments: dict[str, Any] = {
+        "persona_id": f"p_{owner}",
+        "origin": "produced",
+        "kind": "xlsx",
+        "display_name": "budget.xlsx",
+        "media_type": "application/octet-stream",
+        "content": _content(1),
+        "source": "persona_self",
+        "actor": f"p_{owner}",
+        "conversation_id": f"c_{owner}",
+        **values,
+    }
+    return store.create_file(**arguments).file.file_id
+
+
+def _rows(seeded: Engine, file_id: str) -> tuple[int, list[tuple[int, str]]]:
+    with seeded.connect() as conn:  # the superuser: what is really there
+        head = conn.execute(
+            text("SELECT head_version FROM files WHERE id = :f"), {"f": file_id}
+        ).scalar_one()
+        versions = conn.execute(
+            text("SELECT version, actor FROM file_versions WHERE file_id = :f ORDER BY version"),
+            {"f": file_id},
+        ).all()
+    return head, [(r[0], r[1]) for r in versions]
+
+
+@pytest.mark.parametrize("round_", range(5))
+def test_n_writers_on_one_base_leave_exactly_one_winner(
+    seeded: Engine, app_engine: Engine, round_: int
+) -> None:
+    store = PostgresFileVersionStore(app_engine, "user_a")
+    file_id = _create(store)
+    barrier = threading.Barrier(WRITERS)
+    outcomes: dict[int, str] = {}
+
+    def _write(n: int) -> None:
+        barrier.wait()
+        try:
+            store.append_version(
+                file_id,
+                base_version=1,
+                content=_content(10 + n),
+                source="user",
+                actor=f"writer_{n}",
+            )
+            outcomes[n] = "won"
+        except StaleFileVersionError as stale:
+            outcomes[n] = f"stale@{stale.head_version}"
+
+    threads = [threading.Thread(target=_write, args=(n,)) for n in range(WRITERS)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    winners = [n for n, outcome in outcomes.items() if outcome == "won"]
+    assert len(winners) == 1, (round_, outcomes)
+    assert sorted(o for o in outcomes.values() if o != "won") == ["stale@2"] * (WRITERS - 1)
+    head, versions = _rows(seeded, file_id)
+    assert (head, versions) == (2, [(1, "p_user_a"), (2, f"writer_{winners[0]}")])
+
+
+def test_a_second_writer_waits_on_the_row_lock_then_finds_the_head_moved(
+    seeded: Engine, app_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The winner is held inside its transaction (after its update, before its insert);
+    the second writer's compare-and-set must wait, then see the new head."""
+    store = PostgresFileVersionStore(app_engine, "user_a")
+    file_id = _create(store)
+    inside, release, second_done = threading.Event(), threading.Event(), threading.Event()
+    insert_version = PostgresFileVersionStore._insert_version
+    holding = threading.local()
+
+    def _held(self: PostgresFileVersionStore, *args: Any, **kwargs: Any) -> None:  # noqa: ANN401
+        if getattr(holding, "hold", False):
+            inside.set()
+            assert release.wait(10)
+        insert_version(self, *args, **kwargs)
+
+    outcome: list[str] = []
+
+    def _first() -> None:
+        holding.hold = True
+        store.append_version(
+            file_id, base_version=1, content=_content(2), source="user", actor="first"
+        )
+
+    def _second() -> None:
+        try:
+            store.append_version(
+                file_id, base_version=1, content=_content(3), source="user", actor="second"
+            )
+            outcome.append("won")
+        except StaleFileVersionError as stale:
+            outcome.append(f"stale@{stale.head_version}")
+        second_done.set()
+
+    monkeypatch.setattr(PostgresFileVersionStore, "_insert_version", _held)
+    first = threading.Thread(target=_first)
+    first.start()
+    assert inside.wait(10)
+    second = threading.Thread(target=_second)
+    second.start()
+    assert not second_done.wait(1)  # blocked on the first writer's row lock
+    release.set()
+    first.join()
+    second.join()
+    assert outcome == ["stale@2"]
+    assert _rows(seeded, file_id) == (2, [(1, "p_user_a"), (2, "first")])
+
+
+def test_rollback_and_provenance_on_postgres(seeded: Engine, app_engine: Engine) -> None:
+    store = PostgresFileVersionStore(app_engine, "user_a")
+    file_id = _create(store)
+    operations = ({"op": "set_cells", "sheet": "S", "cells": [{"ref": "A1", "value": 1}]},)
+    store.append_version(
+        file_id,
+        base_version=1,
+        content=_content(2),
+        source="persona_self",
+        actor="p_user_a",
+        conversation_id="c_user_a",
+        operations=operations,
+    )
+    restored = store.rollback(file_id, base_version=2, to_version=1, source="user", actor="user_a")
+    versions = store.versions(file_id)
+    assert [(v.version, v.source, v.actor, v.operations, v.restored_from) for v in versions] == [
+        (1, "persona_self", "p_user_a", (), None),
+        (2, "persona_self", "p_user_a", operations, None),
+        (3, "user", "user_a", (), 1),
+    ]
+    assert (restored.version.content_hash, restored.version.workspace_path) == (
+        versions[0].content_hash,
+        versions[0].workspace_path,
+    )
+    assert restored.file.head_version == 3
+    with seeded.connect() as conn:  # the JSON as stored
+        stored = (
+            conn.execute(
+                text("SELECT operations FROM file_versions WHERE file_id = :f ORDER BY version"),
+                {"f": file_id},
+            )
+            .scalars()
+            .all()
+        )
+    assert stored == [[], [dict(operations[0])], []]
+
+
+def test_another_owner_sees_and_changes_nothing_through_the_store(
+    seeded: Engine, app_engine: Engine
+) -> None:
+    file_id = _create(PostgresFileVersionStore(app_engine, "user_a"))
+    theirs = PostgresFileVersionStore(app_engine, "user_b")
+    for call in (
+        lambda: theirs.get_file(file_id),
+        lambda: theirs.versions(file_id),
+        lambda: theirs.version(file_id, 1),
+        lambda: theirs.append_version(
+            file_id, base_version=1, content=_content(2), source="user", actor="user_b"
+        ),
+        lambda: theirs.rollback(
+            file_id, base_version=1, to_version=1, source="user", actor="user_b"
+        ),
+    ):
+        with pytest.raises(PersonaNotFoundError):
+            call()
+    assert _rows(seeded, file_id) == (1, [(1, "p_user_a")])
+
+
+def test_rls_alone_hides_another_owners_rows_from_the_stores_queries(app_engine: Engine) -> None:
+    """The store's lookups with its owner predicate left out, in the other owner's RLS
+    session: nothing comes back and nothing moves. RLS holds without the predicate (and
+    the predicate holds without RLS, on SQLite: the unit tests)."""
+    from persona_api.db.engine import rls_connection
+    from persona_api.db.models import file_versions as versions_t
+    from persona_api.db.models import files as files_t
+    from sqlalchemy import select, update
+
+    file_id = _create(PostgresFileVersionStore(app_engine, "user_a"))
+    with rls_connection(app_engine, "user_b") as conn:
+        assert conn.execute(select(files_t).where(files_t.c.id == file_id)).first() is None
+        assert conn.execute(select(versions_t).where(versions_t.c.file_id == file_id)).all() == []
+        moved = conn.execute(
+            update(files_t)
+            .where(files_t.c.id == file_id, files_t.c.head_version == 1)
+            .values(head_version=files_t.c.head_version + 1)
+            .returning(files_t.c.head_version)
+        ).first()
+    assert moved is None
+    with rls_connection(app_engine, "user_a") as conn:
+        assert conn.execute(select(files_t.c.head_version)).scalar_one() == 1
+
+
+@pytest.mark.parametrize(
+    ("values", "missing"),
+    [
+        ({"persona_id": "p_user_b", "conversation_id": None}, "persona_id"),
+        ({"conversation_id": "c_user_b"}, "conversation_id"),
+    ],
+)
+def test_create_file_refuses_another_owners_persona_or_conversation(
+    seeded: Engine, app_engine: Engine, values: dict[str, Any], missing: str
+) -> None:
+    store = PostgresFileVersionStore(app_engine, "user_a")
+    with pytest.raises(PersonaNotFoundError) as caught:
+        _create(store, **values)
+    assert missing in caught.value.context
+    with seeded.connect() as conn:
+        assert conn.execute(text("SELECT count(*) FROM files")).scalar_one() == 0
+
+
+def test_without_its_check_the_database_alone_would_take_another_owners_conversation(
+    seeded: Engine, app_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Why the store checks (ruling on finding 3): the plain foreign key accepts it."""
+    store = PostgresFileVersionStore(app_engine, "user_a")
+    monkeypatch.setattr(store, "_check_home", lambda *_: None)
+    _create(store, conversation_id="c_user_b")
+    with seeded.connect() as conn:
+        assert conn.execute(text("SELECT conversation_id FROM files")).scalar_one() == "c_user_b"
