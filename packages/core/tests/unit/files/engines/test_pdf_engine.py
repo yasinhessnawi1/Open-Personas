@@ -23,6 +23,7 @@ from persona.files.limits import MAX_READ_JSON_BYTES, MAX_RENDER_BYTES
 from persona.files.reads import PdfRead
 from persona.files.windows import PageWindow
 
+from . import _pdf
 from ._helpers import edit, no_ops
 
 PDF = engine_for("pdf")
@@ -448,3 +449,68 @@ def test_random_fills_match_a_model_and_keep_every_earlier_byte() -> None:
         model.update(values)
         assert _values(out) == model
         data = out  # the next fill is an update on top of this one
+
+
+# ----- hand-built structure ---------------------------------------------------------------
+
+
+def test_a_field_tree_past_its_depth_bound_is_corrupt() -> None:
+    """Acyclic, but 100 levels deep: refused before any walk could run away."""
+    depth = 100
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R] >> >>",
+        b"<< /Type /Pages /Kids [4 0 R] /Count 1 >>",
+        _pdf.FONT,
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [%d 0 R] >>" % (4 + depth),
+    ]
+    for level in range(depth - 1):
+        objects.append(b"<< /T (n%d) /Kids [%d 0 R] >>" % (level, 6 + level))
+    objects.append(_pdf.text_field(b"leaf", 4))
+    data = _pdf.build(objects)
+    with pytest.raises(CorruptDocumentError) as caught:
+        PDF.inspect(data, None)
+    assert caught.value.context["reason"] == "too_deep"
+
+
+def test_fields_that_share_a_name_are_one_field() -> None:
+    first = _pdf.text_field(b"dup", 4)
+    second = _pdf.text_field(b"dup", 4).replace(b"[50 50 250 70]", b"[50 90 250 110]")
+    data = _pdf.form([first, second])
+    fields = _read(data).fields
+    assert [f.name for f in fields] == ["dup"]
+    out = _apply(data, _fill(dup="Both"))
+    reader = pypdf.PdfReader(io.BytesIO(out))
+    widgets = [ref.get_object() for ref in reader.pages[0]["/Annots"]]
+    assert [w["/V"] for w in widgets] == ["Both", "Both"]
+    assert all(b"(Both) Tj" in _appearance(w) for w in widgets)
+
+
+def test_very_many_fields_keep_a_read_within_its_bound() -> None:
+    fields = [_pdf.text_field(b"f%04d_" % n + b"x" * 1000, 4) for n in range(600)]
+    read = _read(_pdf.form(fields))
+    assert read.truncated
+    assert 0 < len(read.fields) < 600
+    assert len(read.model_dump_json().encode()) <= MAX_READ_JSON_BYTES
+
+
+def test_a_render_of_long_pages_stays_within_its_bound() -> None:
+    data = _pdf.form([_pdf.text_field(b"name", 4)], pages_text=[b"w " * 500] * 200)
+    rendered = PDF.render(data, PageWindow(page_count=500))
+    assert len(rendered.text.encode()) <= MAX_RENDER_BYTES
+    assert rendered.truncated
+    assert rendered.next_window is not None
+
+
+@pytest.mark.parametrize(
+    ("error", "reason"), [(RecursionError(), "too_deep"), (KeyError("/Kids"), "malformed_pdf")]
+)
+def test_a_failure_deep_inside_is_corrupt_never_raw(
+    monkeypatch: pytest.MonkeyPatch, error: BaseException, reason: str
+) -> None:
+    def _fails(_form: Any) -> Any:  # noqa: ANN401
+        raise error
+
+    monkeypatch.setattr(pdffile, "_walk_fields", _fails)
+    with pytest.raises(CorruptDocumentError) as caught:
+        PDF.inspect(_data("reportlab_fields.pdf"), None)
+    assert caught.value.context["reason"] == reason
