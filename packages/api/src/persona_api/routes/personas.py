@@ -78,6 +78,7 @@ from persona_api.services import (
     avatar_billing,
     catalog_service,
     consent_service,
+    file_lifecycle,
     notifications_service,
     persona_service,
     skill_consent_service,
@@ -1468,6 +1469,17 @@ async def delete_persona(
     user: AuthenticatedUser = Depends(get_current_user),
 ) -> None:
     """Delete a persona + all its conversations and memory (cascade)."""
+    # Spec FV0 T9b: every file of the persona goes first with its versions' bytes, so
+    # they go on S3 too (the row cascade alone, and the local tree removal below, would
+    # leave a remote backend's objects behind).
+    file_storage = getattr(request.app.state, "file_storage", None)
+    if file_storage is not None and getattr(request.app.state, "rls_engine", None) is not None:
+        file_lifecycle.delete_persona_files(
+            rls_engine=request.app.state.rls_engine,
+            file_storage=file_storage,
+            owner_id=user.id,
+            persona_id=persona_id,
+        )
     persona_service.delete_persona(
         rls_engine=request.app.state.rls_engine,
         persona_id=persona_id,

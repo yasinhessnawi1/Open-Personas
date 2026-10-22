@@ -32,7 +32,7 @@ from persona_api.schemas import (
     ArtifactListResponse,
     ArtifactMetadataView,
 )
-from persona_api.services import persona_service
+from persona_api.services import file_lifecycle, persona_service
 from persona_api.services.artifact_metadata import (
     SIDECAR_SUFFIX,
     WorkspaceArtifactMetadata,
@@ -190,9 +190,22 @@ async def list_artifacts(
     prefix = f"{user.id}/{persona_id}"
     strip = f"{prefix}/"
 
+    # Spec FV0 T9b (D-FV0-04): each file once, at its head. One query names the paths to
+    # skip: non-head versions, and a conversation document's versions (its working copy
+    # is listed). Objects no file names (from before FV0) are listed as before.
+    rls_engine = getattr(request.app.state, "rls_engine", None)
+    hidden = (
+        file_lifecycle.hidden_listing_paths(
+            rls_engine=rls_engine, owner_id=user.id, persona_id=persona_id
+        )
+        if rls_engine is not None
+        else set()
+    )
     candidates: list[tuple[str, WorkspaceArtifactMetadata | None, int]] = []
     for obj in file_storage.list(prefix):
         if is_any_sidecar(Path(obj.key)):
+            continue
+        if obj.key.startswith(strip) and obj.key[len(strip) :] in hidden:
             continue
         try:
             meta = read_sidecar(file_storage, obj.key)
@@ -300,6 +313,30 @@ async def delete_artifact(
 
     file_storage: FileStorage = request.app.state.file_storage
     key = f"{user.id}/{persona_id}/{ref}"
+
+    # Spec FV0 T9b (D-FV0-04): a ref that names a file deletes the whole file (its rows,
+    # and the bytes of every version no other file references). A ref no file names
+    # keeps the behaviour below.
+    rls_engine = getattr(request.app.state, "rls_engine", None)
+    if rls_engine is not None:
+        outcome = file_lifecycle.delete_file_for_ref(
+            rls_engine=rls_engine,
+            file_storage=file_storage,
+            owner_id=user.id,
+            persona_id=persona_id,
+            ref=ref,
+        )
+        if outcome == "document":
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error": "document_managed",
+                    "detail": "attached documents are removed with the document delete",
+                    "ref": ref[:120],
+                },
+            )
+        if outcome == "deleted":
+            return
 
     # Existence + traversal-safety through the backend: LocalFileStorage.exists
     # runs resolve_sandbox_path (traversal → SandboxViolationError) +

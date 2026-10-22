@@ -30,7 +30,12 @@ from persona.logging import get_logger
 
 from persona_api.auth import AuthenticatedUser, get_current_user
 from persona_api.middleware.rate_limit import rate_limit
-from persona_api.services import audit_service, chat_service, document_service
+from persona_api.services import (
+    audit_service,
+    chat_service,
+    document_service,
+    file_lifecycle,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -127,6 +132,17 @@ async def delete_document(
         conversation_id=conversation_id,
     )
     persona_id = str(conv["persona_id"])
+    # Spec FV0 T9b: the document's file goes with it (rows, and the bytes no other file
+    # references), uploaded or made for the conversation.
+    if getattr(request.app.state, "rls_engine", None) is not None:
+        file_lifecycle.delete_document_files(
+            rls_engine=request.app.state.rls_engine,
+            file_storage=request.app.state.file_storage,
+            owner_id=user.id,
+            persona_id=persona_id,
+            conversation_id=conversation_id,
+            doc_ref=doc_ref,
+        )
     document_service.remove_document(
         file_storage=request.app.state.file_storage,
         owner_id=user.id,

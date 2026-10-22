@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING, Any
 from persona.errors import PersonaNotFoundError
 from persona.files.errors import StaleFileVersionError
 from persona.files.model import EditResult, FileRef, FileVersion
-from sqlalchemy import insert, select, update
+from sqlalchemy import delete, insert, select, update
 
 from persona_api.db.engine import aware_utc, rls_connection
 from persona_api.db.models import conversations as conversations_t
@@ -101,6 +101,126 @@ class PostgresFileVersionStore:
                 )
             ).first()
         return conversation_id if found is not None else None
+
+    # ----- api helpers beside the port: the Files list and deletes (T9b, D-FV0-04) ------
+
+    def hidden_listing_paths(self, persona_id: str) -> set[str]:
+        """The workspace paths the Files list skips for this persona, in one query
+        (D-FV0-04): every version that is not its file's head, and every version of a
+        conversation document (its working copy is what the list shows), unless the same
+        path is the head of another, non-document file (content addressing shares paths)."""
+        with rls_connection(self._engine, self._owner) as conn:
+            rows = conn.execute(
+                select(
+                    versions_t.c.workspace_path,
+                    versions_t.c.version,
+                    files_t.c.head_version,
+                    files_t.c.document_ref,
+                )
+                .join(
+                    files_t,
+                    (files_t.c.id == versions_t.c.file_id)
+                    & (files_t.c.owner_id == versions_t.c.owner_id),
+                )
+                .where(files_t.c.owner_id == self._owner, files_t.c.persona_id == persona_id)
+            ).all()
+        hidden = {r.workspace_path for r in rows if r.version != r.head_version or r.document_ref}
+        shown = {
+            r.workspace_path for r in rows if r.version == r.head_version and r.document_ref is None
+        }
+        return hidden - shown
+
+    def file_for_ref(self, persona_id: str, ref: str, conversation_id: str | None) -> str | None:
+        """The file a workspace ref names (D-FV0-23's rule when a path is shared): one whose
+        home is ``conversation_id``, else the most recently created; ``None`` when no file
+        has a version at ``ref``."""
+        with rls_connection(self._engine, self._owner) as conn:
+            rows = conn.execute(
+                select(files_t.c.id, files_t.c.conversation_id, files_t.c.created_at)
+                .where(
+                    files_t.c.owner_id == self._owner,
+                    files_t.c.persona_id == persona_id,
+                    files_t.c.id.in_(
+                        select(versions_t.c.file_id).where(
+                            versions_t.c.owner_id == self._owner,
+                            versions_t.c.workspace_path == ref,
+                        )
+                    ),
+                )
+                .order_by(files_t.c.created_at.desc(), files_t.c.id.desc())
+            ).all()
+        if not rows:
+            return None
+        home = [
+            r.id
+            for r in rows
+            if conversation_id is not None and r.conversation_id == conversation_id
+        ]
+        return str(home[0] if home else rows[0].id)
+
+    def document_files(self, conversation_id: str, doc_ref: str | None = None) -> list[str]:
+        """The files of a conversation's documents (uploaded or made for it), or of one."""
+        query = select(files_t.c.id).where(
+            files_t.c.owner_id == self._owner,
+            files_t.c.conversation_id == conversation_id,
+            files_t.c.document_ref.is_not(None),
+        )
+        if doc_ref is not None:
+            query = query.where(files_t.c.document_ref == doc_ref)
+        with rls_connection(self._engine, self._owner) as conn:
+            return [str(r) for r in conn.execute(query).scalars()]
+
+    def persona_files(self, persona_id: str) -> list[str]:
+        with rls_connection(self._engine, self._owner) as conn:
+            return [
+                str(r)
+                for r in conn.execute(
+                    select(files_t.c.id).where(
+                        files_t.c.owner_id == self._owner, files_t.c.persona_id == persona_id
+                    )
+                ).scalars()
+            ]
+
+    def delete_files(self, persona_id: str, file_ids: list[str]) -> set[str]:
+        """Delete whole files (D-FV0-04): their rows go (the versions cascade), in one
+        transaction. Returns the workspace paths of their versions that no other file of
+        the persona still has a version at: the bytes the caller may now remove."""
+        if not file_ids:
+            return set()
+        with rls_connection(self._engine, self._owner) as conn:
+            paths = set(
+                conn.execute(
+                    select(versions_t.c.workspace_path).where(
+                        versions_t.c.owner_id == self._owner,
+                        versions_t.c.file_id.in_(file_ids),
+                    )
+                ).scalars()
+            )
+            conn.execute(
+                delete(files_t).where(
+                    files_t.c.owner_id == self._owner,
+                    files_t.c.persona_id == persona_id,
+                    files_t.c.id.in_(file_ids),
+                )
+            )
+            if not paths:
+                return set()
+            still = set(
+                conn.execute(
+                    select(versions_t.c.workspace_path)
+                    .join(
+                        files_t,
+                        (files_t.c.id == versions_t.c.file_id)
+                        & (files_t.c.owner_id == versions_t.c.owner_id),
+                    )
+                    .where(
+                        files_t.c.owner_id == self._owner,
+                        files_t.c.persona_id == persona_id,
+                        versions_t.c.workspace_path.in_(paths),
+                    )
+                ).scalars()
+            )
+        return paths - still
 
     def version(self, file_id: str, version: int) -> FileVersion:
         with rls_connection(self._engine, self._owner) as conn:
