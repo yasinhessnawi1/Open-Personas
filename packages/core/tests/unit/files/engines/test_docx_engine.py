@@ -695,6 +695,22 @@ def test_a_part_in_another_encoding_is_written_as_utf8_with_every_character_kept
     assert {n for n in new if old[n] != new[n]} == {DOCUMENT}
 
 
+@pytest.mark.parametrize("codec", ["utf-16-le", "utf-16-be"])
+def test_a_utf16_part_without_a_byte_order_mark_is_written_as_utf8_too(codec: str) -> None:
+    """UTF-16 is recognised by the shape of its first characters when it has no mark."""
+    source = (FIXTURES / "handmade_utf_16.docx").read_bytes()
+    unmarked = _parts(source)[DOCUMENT].decode("utf-16").encode(codec)
+    archive, out = zipfile.ZipFile(io.BytesIO(source)), io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as target:
+        for name in archive.namelist():
+            target.writestr(name, unmarked if name == DOCUMENT else archive.read(name))
+    data = out.getvalue()
+    before = _texts(data)
+    written = _apply(data, _run_op(1, 1, "edited"))
+    assert _texts(written) == [["edited"], *before[1:]]
+    assert _parts(written)[DOCUMENT].startswith(b'<?xml version="1.0" encoding="UTF-8"')
+
+
 def test_structural_edits_keep_another_encodings_text() -> None:
     data = (FIXTURES / "handmade_iso_8859_1.docx").read_bytes()
     before = _texts(data)
