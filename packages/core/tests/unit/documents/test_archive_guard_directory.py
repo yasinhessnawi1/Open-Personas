@@ -127,8 +127,28 @@ def test_bytes_that_are_not_a_zip_are_refused() -> None:
     assert _reason(b"not an archive at all") == "not_a_zip"
 
 
+def _prefixed_with_offsets_fixed(prefix: bytes, data: bytes) -> bytes:
+    """``prefix`` before the archive, with every offset moved to match: a polyglot whose
+    directory is consistent, so only the first bytes give it away."""
+    raw = bytearray(data)
+    end = raw.rfind(b"PK\x05\x06")
+    count, _, offset = struct.unpack_from("<H2L", raw, end + 10)
+    at = offset
+    for _ in range(count):
+        name_length, extra_length, comment_length = struct.unpack_from("<3H", raw, at + 28)
+        (local,) = struct.unpack_from("<L", raw, at + 42)
+        struct.pack_into("<L", raw, at + 42, local + len(prefix))
+        at += 46 + name_length + extra_length + comment_length
+    struct.pack_into("<L", raw, end + 16, offset + len(prefix))
+    return prefix + bytes(raw)
+
+
 def test_data_prefixed_before_the_archive_is_refused() -> None:
     assert _reason(b"<html>" + _docx_bytes()) == "not_a_zip"
+    polyglot = _prefixed_with_offsets_fixed(b"<html><script>x</script>", _docx_bytes())
+    with zipfile.ZipFile(io.BytesIO(polyglot)) as archive:
+        assert archive.testzip() is None, "precondition: a consistent archive behind the prefix"
+    assert _reason(polyglot) == "not_a_zip"
 
 
 def test_a_directory_that_does_not_fit_the_bytes_is_refused() -> None:
