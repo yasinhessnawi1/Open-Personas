@@ -8,13 +8,18 @@ ownership and RLS hold the same way for all of them:
   written by ``WorkspaceDirPersister``, the image upload and image generation) are
   recorded where they are (:meth:`FileRegistrar.register_at`): nothing is copied.
 - **Bytes that sit at a mutable or by-name path** (a document's working copy, a
-  code-execution file, a task attachment, a Turn-into-file document) are put first at
-  ``files/<blake2b-16>/<name>`` through ``FileStorage`` (:meth:`FileRegistrar.put_version`,
-  D-FV0-18), then recorded (:meth:`FileRegistrar.register_new`). The 32-hex directory makes
-  the path unique per content; the name keeps the card's human name.
+  code-execution file, a task attachment, a Turn-into-file document) are put at
+  ``files/<blake2b-16>/<name>`` through ``FileStorage`` (D-FV0-18) and recorded
+  (:meth:`FileRegistrar.register_new`). The 32-hex directory makes the path unique per
+  content; the name keeps the card's human name.
 - **Files from before FV0** register the first time they are resolved, inspected or edited
   (:meth:`FileRegistrar.register_legacy`): version 1 is the existing path, recorded once
   however many first resolves race.
+
+Every put runs inside the store's transaction, under the path's race lock (T10's ruling):
+take the lock, put the bytes, insert the version row, commit. A delete of another file that
+named the same content-addressed bytes takes the same lock to check and remove them, so it
+either sees this file's row (and keeps the bytes) or ran first (and this put restores them).
 
 A put whose registration then fails leaves a content-addressed object that nothing names: a
 harmless duplicate, as D-FV0-19 allows.
@@ -34,6 +39,8 @@ from persona_api.services.artifact_storage import artifact_key
 from persona_api.services.file_version_store import PostgresFileVersionStore
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from persona.files.model import EditResult, FileOrigin, VersionSource
     from sqlalchemy import Engine
 
@@ -99,16 +106,24 @@ class FileRegistrar:
     def put_version(
         self, data: bytes, name: str, *, media_type: str | None = None
     ) -> VersionContent:
-        """Put ``data`` at ``files/<hash>/<name>`` through ``FileStorage`` (D-FV0-18)."""
-        relative = version_path(data, name)
-        self._storage.put(
-            artifact_key(self._owner, self._persona, relative),
-            data,
-            content_type=media_type or _media_type(name),
-        )
+        """Put ``data`` at ``files/<hash>/<name>`` through ``FileStorage`` (D-FV0-18), now.
+        Registration puts through :meth:`putter` instead, under the race lock."""
+        content = self.content_at(version_path(data, name), data)
+        self.putter(content.workspace_path, data, media_type=media_type or _media_type(name))()
+        return content
+
+    @staticmethod
+    def content_at(relative: str, data: bytes) -> VersionContent:
+        """The version content of ``data`` at the workspace-relative ``relative``."""
         return VersionContent(
             workspace_path=relative, content_hash=content_hash(data), size_bytes=len(data)
         )
+
+    def putter(self, relative: str, data: bytes, *, media_type: str) -> Callable[[], object]:
+        """The put of ``data`` at ``relative`` through ``FileStorage``, for the store to run
+        inside its transaction, under the path's lock."""
+        key = artifact_key(self._owner, self._persona, relative)
+        return lambda: self._storage.put(key, data, content_type=media_type)
 
     def register_new(  # noqa: PLR0913 - a file's identity and provenance
         self,
@@ -124,9 +139,9 @@ class FileRegistrar:
         kind_other: bool = False,
     ) -> EditResult:
         """Put ``data`` at ``files/<hash>/<name>`` and record it as a new file."""
-        content = self.put_version(data, name, media_type=media_type)
         return self._create(
-            content,
+            self.content_at(version_path(data, name), data),
+            data,
             name=name,
             origin=origin,
             source=source,
@@ -150,12 +165,12 @@ class FileRegistrar:
         conversation_id: str | None = None,
         kind_other: bool = False,
     ) -> EditResult:
-        """Record bytes already put at a content-addressed, immutable ``relative`` path."""
-        content = VersionContent(
-            workspace_path=relative, content_hash=content_hash(data), size_bytes=len(data)
-        )
+        """Record bytes already put at a content-addressed, immutable ``relative`` path.
+        They are put there again under the race lock (the same bytes at the same path), so
+        a racing delete that removed them cannot leave this file's version without them."""
         return self._create(
-            content,
+            self.content_at(relative, data),
+            data,
             name=name,
             origin=origin,
             source=source,
@@ -184,16 +199,16 @@ class FileRegistrar:
         ``ref`` is its existing workspace-relative path. Version 1 points at it, unless
         ``copy`` (a pre-FV0 T0 document, whose path is the head's working copy and will be
         overwritten by an edit): then its bytes are put at ``files/<hash>/<name>`` first.
-        Idempotent and race-safe: the store's ``register_legacy``.
+        Idempotent and race-safe: the store's ``register_legacy``. Under the race lock the
+        copy is put; a path recorded in place is put back only if a racing delete removed
+        it (it may be a by-name path, so bytes that are there are never overwritten).
         """
-        data = self._storage.get(artifact_key(self._owner, self._persona, ref))
-        content = (
-            self.put_version(data, name, media_type=media_type)
-            if copy
-            else VersionContent(
-                workspace_path=ref, content_hash=content_hash(data), size_bytes=len(data)
-            )
-        )
+        key = artifact_key(self._owner, self._persona, ref)
+        data = self._storage.get(key)
+        media = media_type or _media_type(name)
+        content = self.content_at(version_path(data, name) if copy else ref, data)
+        put_back = self.putter(content.workspace_path, data, media_type=media)
+        put = put_back if copy else (lambda: None if self._storage.exists(key) else put_back())
         return self._store.register_legacy(
             persona_id=self._persona,
             legacy_ref=ref,
@@ -206,11 +221,13 @@ class FileRegistrar:
             actor=actor,
             conversation_id=conversation_id,
             document_ref=document_ref,
+            put=put,
         )
 
     def _create(  # noqa: PLR0913 - a file's identity and provenance
         self,
         content: VersionContent,
+        data: bytes,
         *,
         name: str,
         origin: FileOrigin,
@@ -221,17 +238,19 @@ class FileRegistrar:
         document_ref: str | None,
         kind_other: bool,
     ) -> EditResult:
+        media = media_type or _media_type(name)
         return self._store.create_file(
             persona_id=self._persona,
             origin=origin,
             kind="other" if kind_other else kind_for_name(name),
             display_name=_clean_name(name),
-            media_type=media_type or _media_type(name),
+            media_type=media,
             content=content,
             source=source,
             actor=actor,
             conversation_id=conversation_id,
             document_ref=document_ref,
+            put=self.putter(content.workspace_path, data, media_type=media),
         )
 
 

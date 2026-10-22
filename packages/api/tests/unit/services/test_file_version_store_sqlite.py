@@ -387,3 +387,22 @@ def test_another_owner_cannot_register_into_this_persona(engine: Engine) -> None
     with pytest.raises(PersonaNotFoundError):
         _legacy(PostgresFileVersionStore(engine, "owner_b"))
     assert _rows(engine) == []
+
+
+def test_a_delete_never_removes_bytes_a_producer_registers_meanwhile_on_sqlite(
+    engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T10's race ruling on SQLite (``BEGIN IMMEDIATE``): the delete checks, the producer
+    registers the same bytes, the delete removes. Forced by hooks; see ``_path_lock_race``."""
+    import _path_lock_race  # noqa: PLC0415 - the shared interleaving
+
+    seen = _path_lock_race.run(
+        monkeypatch, engine=engine, root=tmp_path / "ws", owner="owner_a", persona="p1_owner_a"
+    )
+    assert seen["error"] is None
+    assert (seen["refused"], seen["registered_first"]) == (True, False)
+    assert seen["path"] == seen["deleted_path"]
+    assert seen["bytes_survive"]
+    with engine.connect() as conn:  # only the producer's file is left, naming the bytes
+        paths = conn.execute(text("SELECT workspace_path FROM file_versions")).scalars().all()
+    assert paths == [seen["path"]]

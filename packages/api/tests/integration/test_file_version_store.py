@@ -439,3 +439,22 @@ def test_a_pre_fv0_document_met_under_another_spelling_is_the_same_file(
     assert again.file.file_id == first.file.file_id
     with seeded.connect() as conn:
         assert conn.execute(text("SELECT count(*) FROM files")).scalar_one() == 1
+
+
+def test_a_delete_never_removes_bytes_a_producer_registers_meanwhile(
+    seeded: Engine, app_engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T10's race ruling on Postgres (the advisory lock): the delete checks, the producer
+    registers the same bytes, the delete removes. Forced by hooks; see ``_path_lock_race``."""
+    import _path_lock_race
+
+    seen = _path_lock_race.run(
+        monkeypatch, engine=app_engine, root=tmp_path / "ws", owner="user_a", persona="p_user_a"
+    )
+    assert seen["error"] is None
+    assert (seen["refused"], seen["registered_first"]) == (True, False)
+    assert seen["path"] == seen["deleted_path"]
+    assert seen["bytes_survive"]
+    with seeded.connect() as conn:  # only the producer's file is left, naming the bytes
+        paths = conn.execute(text("SELECT workspace_path FROM file_versions")).scalars().all()
+    assert paths == [seen["path"]]

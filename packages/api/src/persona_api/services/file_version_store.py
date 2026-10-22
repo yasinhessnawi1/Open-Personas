@@ -28,6 +28,7 @@ Anything the owner cannot see is ``PersonaNotFoundError``, which discloses nothi
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -35,7 +36,7 @@ from typing import TYPE_CHECKING, Any
 from persona.errors import PersonaNotFoundError
 from persona.files.errors import StaleFileVersionError
 from persona.files.model import EditResult, FileRef, FileVersion
-from sqlalchemy import delete, insert, select, update
+from sqlalchemy import delete, insert, select, text, update
 
 from persona_api.db.engine import aware_utc, rls_connection
 from persona_api.db.models import conversations as conversations_t
@@ -183,8 +184,8 @@ class PostgresFileVersionStore:
 
     def delete_files(self, persona_id: str, file_ids: list[str]) -> set[str]:
         """Delete whole files (D-FV0-04): their rows go (the versions cascade), in one
-        transaction. Returns the workspace paths of their versions that no other file of
-        the persona still has a version at: the bytes the caller may now remove."""
+        transaction. Returns the workspace paths their versions had: each may now be
+        unreferenced, which :meth:`remove_if_unreferenced` decides under the path's lock."""
         if not file_ids:
             return set()
         with rls_connection(self._engine, self._owner) as conn:
@@ -203,24 +204,35 @@ class PostgresFileVersionStore:
                     files_t.c.id.in_(file_ids),
                 )
             )
-            if not paths:
-                return set()
-            still = set(
-                conn.execute(
-                    select(versions_t.c.workspace_path)
-                    .join(
-                        files_t,
-                        (files_t.c.id == versions_t.c.file_id)
-                        & (files_t.c.owner_id == versions_t.c.owner_id),
-                    )
-                    .where(
-                        files_t.c.owner_id == self._owner,
-                        files_t.c.persona_id == persona_id,
-                        versions_t.c.workspace_path.in_(paths),
-                    )
-                ).scalars()
-            )
-        return paths - still
+        return paths
+
+    def remove_if_unreferenced(
+        self, persona_id: str, path: str, remove: Callable[[], object]
+    ) -> bool:
+        """Under the path's lock: when no file of the persona has a version at ``path``,
+        call ``remove`` (which deletes its bytes) before the lock is released. A producer
+        registering the same bytes takes the same lock, so it either committed first (the
+        bytes are referenced, and kept) or puts them again after (T10's race ruling)."""
+        with rls_connection(self._engine, self._owner) as conn:
+            self._lock_paths(conn, persona_id, [path])
+            referenced = conn.execute(
+                select(versions_t.c.file_id)
+                .join(
+                    files_t,
+                    (files_t.c.id == versions_t.c.file_id)
+                    & (files_t.c.owner_id == versions_t.c.owner_id),
+                )
+                .where(
+                    files_t.c.owner_id == self._owner,
+                    files_t.c.persona_id == persona_id,
+                    versions_t.c.workspace_path == path,
+                )
+                .limit(1)
+            ).first()
+            if referenced is not None:
+                return False
+            remove()
+            return True
 
     def version(self, file_id: str, version: int) -> FileVersion:
         with rls_connection(self._engine, self._owner) as conn:
@@ -242,10 +254,17 @@ class PostgresFileVersionStore:
         conversation_id: str | None = None,
         document_ref: str | None = None,
         legacy_ref: str | None = None,
+        put: Callable[[], object] | None = None,
     ) -> EditResult:
+        """``put`` (an api addition beside the port) stores the version's bytes inside the
+        transaction, under the path's lock, so a delete of another file naming the same
+        bytes cannot remove them between the put and the row (T10's race ruling)."""
         file_id = str(uuid.uuid4())
         now = self._clock()
         with rls_connection(self._engine, self._owner) as conn:
+            self._lock_paths(conn, persona_id, [content.workspace_path])
+            if put is not None:
+                put()
             self._check_home(conn, persona_id, conversation_id)
             conn.execute(
                 insert(files_t).values(
@@ -296,15 +315,20 @@ class PostgresFileVersionStore:
         actor: str,
         conversation_id: str | None = None,
         document_ref: str | None = None,
+        put: Callable[[], object] | None = None,
     ) -> EditResult:
         """Lazy registration (D-FV0-02): ``INSERT ... ON CONFLICT DO NOTHING`` on the
         unique keys ``(persona_id, legacy_ref)`` and ``(conversation_id, document_ref)``,
         so two first resolves at once converge on one file. Under read committed the
         second insert waits for the first one's transaction, then does nothing; the file
-        it then reads is the first one's."""
+        it then reads is the first one's. The version's path is locked, and ``put`` (when
+        the bytes are copied) runs under the lock, as for :meth:`create_file`."""
         file_id = str(uuid.uuid4())
         now = self._clock()
         with rls_connection(self._engine, self._owner) as conn:
+            self._lock_paths(conn, persona_id, [content.workspace_path])
+            if put is not None:
+                put()
             self._check_home(conn, persona_id, conversation_id)
             inserted = conn.execute(
                 _insert_ignoring_conflicts(conn)(files_t)
@@ -361,9 +385,18 @@ class PostgresFileVersionStore:
         actor: str,
         conversation_id: str | None = None,
         operations: tuple[dict[str, Any], ...] = (),
+        put: Callable[[], object] | None = None,
     ) -> EditResult:
+        """``put`` stores the new version's bytes inside the transaction, under the
+        path's lock (an api addition beside the port, as for :meth:`create_file`)."""
         now = self._clock()
+        # A file's persona never changes; read it first, so the lock is the
+        # transaction's first statement (SQLite's ``BEGIN IMMEDIATE`` must be).
+        persona_id = self.get_file(file_id).persona_id
         with rls_connection(self._engine, self._owner) as conn:
+            self._lock_paths(conn, persona_id, [content.workspace_path])
+            if put is not None:
+                put()
             version = self._advance(conn, file_id, base_version, now)
             self._insert_version(
                 conn,
@@ -440,6 +473,21 @@ class PostgresFileVersionStore:
                 file_id=file_id, base_version=base_version, head_version=head
             )
         return int(moved)
+
+    def _lock_paths(self, conn: Connection, persona_id: str, paths: list[str]) -> None:
+        """The race lock (T10's ruling): held to the end of the transaction, so a put plus
+        its version row, and a reference check plus its byte removal, never interleave.
+        Postgres: a transaction-scoped advisory lock per (owner, persona, path), taken in a
+        fixed order. SQLite (community, one owner): ``BEGIN IMMEDIATE``, the database's
+        write lock taken at once, which serializes every writer."""
+        if conn.dialect.name == "sqlite":
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+            return
+        for path in sorted(set(paths)):
+            conn.execute(
+                text("SELECT pg_advisory_xact_lock(:key)"),
+                {"key": _path_key(self._owner, persona_id, path)},
+            )
 
     def _check_home(self, conn: Connection, persona_id: str, conversation_id: str | None) -> None:
         """The persona, and the conversation if any, must be this owner's (and the
@@ -559,6 +607,14 @@ class PostgresFileVersionStore:
                 context={"file_id": file_id, "version": str(version)},
             )
         return _version(row)
+
+
+def _path_key(owner_id: str, persona_id: str, path: str) -> int:
+    """A signed 64-bit advisory-lock key for one owner's persona's workspace path."""
+    digest = hashlib.blake2b(
+        f"{owner_id}\x00{persona_id}\x00{path}".encode(), digest_size=8
+    ).digest()
+    return int.from_bytes(digest, "big", signed=True)
 
 
 def _insert_ignoring_conflicts(conn: Connection) -> Callable[..., Any]:

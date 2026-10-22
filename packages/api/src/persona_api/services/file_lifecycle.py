@@ -9,7 +9,9 @@
   cascade) in one transaction, then the bytes (and F5 sidecar) of every version that no
   other file of the persona still has a version at. Bytes shared through content addressing
   are kept. Rows go first: a byte object whose delete then fails is a harmless orphan,
-  never a version whose bytes are gone.
+  never a version whose bytes are gone. Each path's check and removal run under the path's
+  race lock (T10's ruling), the lock a producer holds from its put to its version row, so
+  a producer registering the same bytes meanwhile never loses them.
 - **The delete paths**, each calling :func:`delete_files`: an artifact delete whose ref
   names a file (:func:`delete_file_for_ref`; a ref no file names keeps today's behaviour),
   a document delete (:func:`delete_document_files`), a conversation delete (every
@@ -25,6 +27,7 @@ predicate everywhere).
 
 from __future__ import annotations
 
+from functools import partial
 from typing import TYPE_CHECKING, Literal
 
 from persona.logging import get_logger
@@ -64,15 +67,27 @@ def delete_files(
 ) -> set[str]:
     """Delete whole files: rows first, then the bytes no other file references. Returns
     the paths whose bytes were removed."""
-    unreferenced = PostgresFileVersionStore(rls_engine, owner_id).delete_files(persona_id, file_ids)
-    for path in sorted(unreferenced):
-        key = artifact_key(owner_id, persona_id, path)
-        for each in (key, key + SIDECAR_SUFFIX):
-            try:
-                file_storage.delete(each)
-            except Exception:  # noqa: BLE001 - an orphan object is harmless; the rows are gone
-                _log.warning("could not remove a deleted file's bytes at {}", path)
-    return unreferenced
+    store = PostgresFileVersionStore(rls_engine, owner_id)
+    removed: set[str] = set()
+    for path in sorted(store.delete_files(persona_id, file_ids)):
+        remove = partial(_remove_bytes, file_storage, owner_id, persona_id, path)
+        try:
+            if store.remove_if_unreferenced(persona_id, path, remove):
+                removed.add(path)
+        except Exception:  # noqa: BLE001 - an orphan object is harmless; the rows are gone
+            _log.warning("could not check a deleted file's bytes at {}", path)
+    return removed
+
+
+def _remove_bytes(file_storage: FileStorage, owner_id: str, persona_id: str, path: str) -> None:
+    """Remove a version's bytes and its F5 sidecar, each on its own: an object whose
+    delete fails is a harmless orphan."""
+    key = artifact_key(owner_id, persona_id, path)
+    for each in (key, key + SIDECAR_SUFFIX):
+        try:
+            file_storage.delete(each)
+        except Exception:  # noqa: BLE001 - an orphan object is harmless; the rows are gone
+            _log.warning("could not remove a deleted file's bytes at {}", path)
 
 
 def delete_file_for_ref(
