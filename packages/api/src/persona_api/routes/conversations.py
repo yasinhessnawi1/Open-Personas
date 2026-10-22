@@ -223,6 +223,19 @@ async def delete_conversation(
     # file without a doc ref keeps D-FV0-04: the row delete only clears its home. Also
     # before the documents' objects (Spec FV0 T11): an edit landing meanwhile then finds
     # its file gone after writing and removes what it wrote (the resurrection guard).
+    # Review B second pass, C-5: what the documents' staged copies could hold, read before
+    # the documents and their files go, so the copies go with them.
+    staged = (
+        document_service.staged_copies(
+            file_storage=file_storage,
+            rls_engine=getattr(request.app.state, "rls_engine", None),
+            owner_id=user.id,
+            persona_id=persona_id,
+            conversation_id=conversation_id,
+        )
+        if file_storage is not None
+        else {}
+    )
     if file_storage is not None and getattr(request.app.state, "rls_engine", None) is not None:
         file_lifecycle.delete_document_files(
             rls_engine=request.app.state.rls_engine,
@@ -240,6 +253,10 @@ async def delete_conversation(
             persona_id=persona_id,
             conversation_id=conversation_id,
             document_store=build_document_store(),
+        )
+    if file_storage is not None:
+        document_service.remove_staged_copies(
+            file_storage=file_storage, owner_id=user.id, persona_id=persona_id, copies=staged
         )
     index_scheduler = getattr(request.app.state, "document_index_scheduler", None)
     if index_scheduler is not None:

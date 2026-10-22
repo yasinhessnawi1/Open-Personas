@@ -33,10 +33,10 @@ import uuid
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from persona.errors import PersonaNotFoundError
+from persona.errors import PersonaError, PersonaNotFoundError
 from persona.files.errors import StaleFileVersionError
 from persona.files.model import EditResult, FileRef, FileVersion
-from sqlalchemy import delete, insert, select, text, update
+from sqlalchemy import delete, func, insert, literal, select, text, update
 
 from persona_api.db.engine import aware_utc, rls_connection
 from persona_api.db.models import conversations as conversations_t
@@ -51,7 +51,21 @@ if TYPE_CHECKING:
     from persona.files.model import FileOrigin, VersionContent, VersionSource
     from sqlalchemy import Connection, Engine, Row
 
-__all__ = ["PostgresFileVersionStore"]
+__all__ = ["PathInUseError", "PostgresFileVersionStore"]
+
+
+class PathInUseError(PersonaError):
+    """A persona's write would record a new file at a path another file's version already
+    uses (Review B second pass, C-3). Nothing was put or recorded; ``file_id`` names the
+    file already there."""
+
+    def __init__(self, path: str, file_id: str) -> None:
+        super().__init__(
+            "Another file is already saved at that path.",
+            context={"reason": "path_in_use", "ref": path[:120], "file_id": file_id},
+        )
+        self.path = path
+        self.file_id = file_id
 
 
 def _utc_now() -> datetime:
@@ -132,12 +146,15 @@ class PostgresFileVersionStore:
         return hidden - shown
 
     def file_for_ref(self, persona_id: str, ref: str, conversation_id: str | None) -> str | None:
-        """The file a workspace ref names (D-FV0-23's rule when a path is shared): one whose
-        home is ``conversation_id``, else the most recently created; ``None`` when no file
-        has a version at ``ref``."""
+        """The file a workspace ref names (D-FV0-23's rule when a path is shared, amended by
+        Review B's second pass): an uploaded file first, then one whose home is
+        ``conversation_id``, then the most recently created; ``None`` when no file has a
+        version at ``ref``."""
         with rls_connection(self._engine, self._owner) as conn:
             rows = conn.execute(
-                select(files_t.c.id, files_t.c.conversation_id, files_t.c.created_at)
+                select(
+                    files_t.c.id, files_t.c.conversation_id, files_t.c.origin, files_t.c.created_at
+                )
                 .where(
                     files_t.c.owner_id == self._owner,
                     files_t.c.persona_id == persona_id,
@@ -152,12 +169,17 @@ class PostgresFileVersionStore:
             ).all()
         if not rows:
             return None
-        home = [
-            r.id
-            for r in rows
-            if conversation_id is not None and r.conversation_id == conversation_id
-        ]
-        return str(home[0] if home else rows[0].id)
+        # D-FV0-23 as amended by Review B's second pass (C-3): an uploaded file first, so a
+        # user's ref never resolves to a file a persona made; then the request's
+        # conversation's; then the most recent (``rows`` is newest first; the sort is stable).
+        best = min(
+            rows,
+            key=lambda r: (
+                r.origin != "uploaded",
+                conversation_id is None or r.conversation_id != conversation_id,
+            ),
+        )
+        return str(best.id)
 
     def file_for_legacy_ref(self, persona_id: str, legacy_ref: str) -> str | None:
         """The file registered from a path that existed before FV0, by that path (its
@@ -261,24 +283,30 @@ class PostgresFileVersionStore:
         bytes are referenced, and kept) or puts them again after (T10's race ruling)."""
         with rls_connection(self._engine, self._owner) as conn:
             self._lock_paths(conn, persona_id, [path])
-            referenced = conn.execute(
-                select(versions_t.c.file_id)
-                .join(
-                    files_t,
-                    (files_t.c.id == versions_t.c.file_id)
-                    & (files_t.c.owner_id == versions_t.c.owner_id),
-                )
-                .where(
-                    files_t.c.owner_id == self._owner,
-                    files_t.c.persona_id == persona_id,
-                    versions_t.c.workspace_path == path,
-                )
-                .limit(1)
-            ).first()
-            if referenced is not None:
+            if self._file_at(conn, persona_id, path) is not None:
                 return False
             remove()
             return True
+
+    def _file_at(self, conn: Connection, persona_id: str, path: str) -> str | None:
+        """A file of the persona with a version at ``path``, or ``None``. Compared
+        case-folded, by the database's own ``lower`` on both sides (Review B second pass,
+        C-4): on a case-insensitive disk another case of a version's path opens its bytes."""
+        found = conn.execute(
+            select(versions_t.c.file_id)
+            .join(
+                files_t,
+                (files_t.c.id == versions_t.c.file_id)
+                & (files_t.c.owner_id == versions_t.c.owner_id),
+            )
+            .where(
+                files_t.c.owner_id == self._owner,
+                files_t.c.persona_id == persona_id,
+                func.lower(versions_t.c.workspace_path) == func.lower(literal(path)),
+            )
+            .limit(1)
+        ).first()
+        return None if found is None else str(found[0])
 
     def version(self, file_id: str, version: int) -> FileVersion:
         with rls_connection(self._engine, self._owner) as conn:
@@ -301,14 +329,24 @@ class PostgresFileVersionStore:
         document_ref: str | None = None,
         legacy_ref: str | None = None,
         put: Callable[[], object] | None = None,
+        exclusive_path: bool = False,
     ) -> EditResult:
         """``put`` (an api addition beside the port) stores the version's bytes inside the
         transaction, under the path's lock, so a delete of another file naming the same
-        bytes cannot remove them between the put and the row (T10's race ruling)."""
+        bytes cannot remove them between the put and the row (T10's race ruling).
+
+        ``exclusive_path`` (a persona's write, Review B second pass, C-3): when any file of
+        the persona already has a version at the path, nothing is put or recorded and
+        :class:`PathInUseError` names that file. Checked under the same lock.
+        """
         file_id = str(uuid.uuid4())
         now = self._clock()
         with rls_connection(self._engine, self._owner) as conn:
             self._lock_paths(conn, persona_id, [content.workspace_path])
+            if exclusive_path:
+                taken = self._file_at(conn, persona_id, content.workspace_path)
+                if taken is not None:
+                    raise PathInUseError(content.workspace_path, taken)
             if put is not None:
                 put()
             self._check_home(conn, persona_id, conversation_id)

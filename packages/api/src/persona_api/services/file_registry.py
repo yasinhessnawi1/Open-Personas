@@ -32,8 +32,15 @@ import mimetypes
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
+from persona.errors import PersonaError
 from persona.files.kinds import kind_for_name
 from persona.files.model import VersionContent
+from persona.files.paths import (
+    PROTECTED_PATH_SENTENCE,
+    NonCanonicalRefError,
+    canonical_ref,
+    protected_name_reason,
+)
 
 from persona_api.services.artifact_storage import artifact_key, read_sidecar, write_sidecar
 from persona_api.services.file_version_store import PostgresFileVersionStore
@@ -49,6 +56,7 @@ if TYPE_CHECKING:
 __all__ = [
     "VERSIONS_PREFIX",
     "FileRegistrar",
+    "ProtectedNameError",
     "content_hash",
     "registrar_for",
     "version_path",
@@ -76,6 +84,26 @@ def _clean_name(name: str) -> str:
         suffix = PurePosixPath(cleaned).suffix[:16]
         cleaned = cleaned[: _MAX_NAME - len(suffix)] + suffix
     return cleaned
+
+
+class ProtectedNameError(PersonaError):
+    """A persona's file would be saved under a name only ``file_edit`` may write: the
+    name the version path really ends in, after cleaning, is a sidecar's (Review B second
+    pass, C-2), or not a plain ref. Nothing was put or recorded."""
+
+    def __init__(self, path: str, reason: str) -> None:
+        super().__init__(PROTECTED_PATH_SENTENCE, context={"reason": reason, "ref": path[:120]})
+        self.reason = reason
+
+
+def _persona_path_refusal(path: str) -> str | None:
+    """Why a persona's new version may not be saved at ``path``, its final storage key
+    relative to the workspace, or ``None``."""
+    try:
+        canonical_ref(path)
+    except NonCanonicalRefError as exc:
+        return exc.reason
+    return protected_name_reason(PurePosixPath(path).name)
 
 
 def version_path(data: bytes, name: str) -> str:
@@ -164,10 +192,12 @@ class FileRegistrar:
         media_type: str | None = None,
         conversation_id: str | None = None,
         kind_other: bool = False,
+        then: Callable[[], object] | None = None,
     ) -> EditResult:
-        """Record bytes already put at a content-addressed, immutable ``relative`` path.
-        They are put there again under the race lock (the same bytes at the same path), so
-        a racing delete that removed them cannot leave this file's version without them."""
+        """Record bytes at a content-addressed, immutable ``relative`` path. They are put
+        there under the race lock (the same bytes at the same path), so a racing delete
+        that removed them cannot leave this file's version without them. ``then`` runs
+        right after that put, under the same lock (a producer's F5 sidecar)."""
         return self._create(
             self.content_at(relative, data),
             data,
@@ -179,6 +209,7 @@ class FileRegistrar:
             conversation_id=conversation_id,
             document_ref=None,
             kind_other=kind_other,
+            then=then,
         )
 
     def register_legacy(  # noqa: PLR0913 - a file's identity and provenance
@@ -252,8 +283,26 @@ class FileRegistrar:
         conversation_id: str | None,
         document_ref: str | None,
         kind_other: bool,
+        then: Callable[[], object] | None = None,
     ) -> EditResult:
+        """Every new file is recorded here. A persona's own write (``persona_self``) is
+        judged on its final storage key (Review B second pass): its name is never a
+        sidecar's (C-2), and it never lands on a path another file's version uses (C-3,
+        :class:`~persona_api.services.file_version_store.PathInUseError`)."""
+        persona_write = source == "persona_self"
+        if persona_write:
+            refused = _persona_path_refusal(content.workspace_path)
+            if refused is not None:
+                raise ProtectedNameError(content.workspace_path, refused)
         media = media_type or _media_type(name)
+        put = self.putter(content.workspace_path, data, media_type=media)
+        if then is not None:
+            put_bytes, after = put, then
+
+            def put() -> None:
+                put_bytes()
+                after()
+
         return self._store.create_file(
             persona_id=self._persona,
             origin=origin,
@@ -265,7 +314,8 @@ class FileRegistrar:
             actor=actor,
             conversation_id=conversation_id,
             document_ref=document_ref,
-            put=self.putter(content.workspace_path, data, media_type=media),
+            put=put,
+            exclusive_path=persona_write,
         )
 
 

@@ -35,7 +35,7 @@ from pathlib import Path  # noqa: TC003 — runtime use in workspace path resolu
 from typing import TYPE_CHECKING
 
 from persona.errors import SandboxViolationError
-from persona.files.paths import PROTECTED_PATH_SENTENCE, NonCanonicalRefError, protected_path_reason
+from persona.files.paths import PROTECTED_PATH_SENTENCE
 from persona.logging import get_logger
 from persona.sandbox.errors import ProducedFileRefusedError
 from persona.sandbox.result import SandboxFile
@@ -52,7 +52,8 @@ from persona_api.editions import MeteredCreditsPolicy
 from persona_api.sandbox.context import get_sandbox_request_context
 from persona_api.services.artifact_metadata import WorkspaceArtifactMetadata, utcnow
 from persona_api.services.artifact_storage import artifact_key, write_sidecar
-from persona_api.services.file_registry import FileRegistrar
+from persona_api.services.file_registry import FileRegistrar, ProtectedNameError
+from persona_api.services.file_version_store import PathInUseError
 from persona_api.storage import LocalFileStorage
 
 if TYPE_CHECKING:
@@ -78,15 +79,6 @@ _logger = get_logger("sandbox.runtime_tool")
 # D-12-3 flat per-execution credit cost (v0.1). v0.2 switches to duration-
 # based against E2B's per-second billing per D-12-3's "Reversibility ~1 day".
 _CODE_EXECUTION_CREDIT_COST = 1
-
-
-def _protected_name(name: str) -> bool:
-    """Whether a produced file's own name is one only ``file_edit`` may write (a sidecar
-    or a document sidecar), or not a name a ref could use (Review B, B-H1)."""
-    try:
-        return protected_path_reason(name) is not None
-    except NonCanonicalRefError:
-        return True
 
 
 def make_pool_code_execution_tool(
@@ -324,13 +316,6 @@ def make_pool_code_execution_tool(
         try:
             resolve_sandbox_path(persona_workspace, f"uploads/{ref}")
             name = ref.rsplit("/", 1)[-1]
-            # Review B, B-H1: a produced name is never a sidecar or document sidecar
-            # (only file_edit changes what describes a file).
-            if _protected_name(name):
-                raise ProducedFileRefusedError(
-                    "produced file refused",
-                    context={"ref": ref, "reason": PROTECTED_PATH_SENTENCE},
-                )
             with tempfile.TemporaryDirectory(prefix="persona-produced-") as scratch:
                 scratch_root = Path(scratch)
                 target = resolve_sandbox_path(scratch_root, name)
@@ -365,6 +350,18 @@ def make_pool_code_execution_tool(
                     conversation_id=home,
                 )
             )
+        except ProtectedNameError as exc:
+            # Review B, B-H1 and second pass C-2: judged by the registrar on the name the
+            # version really ends in, after cleaning, never on the raw name.
+            raise ProducedFileRefusedError(
+                "produced file refused",
+                context={"ref": ref, "reason": PROTECTED_PATH_SENTENCE},
+            ) from exc
+        except PathInUseError as exc:
+            # Review B second pass, C-3: the same bytes under the same name are already
+            # another file's version. Nothing is recorded and its sidecar is left alone;
+            # the result names that path.
+            return exc.path
         except (OSError, SandboxViolationError) as exc:  # a link at the destination
             if isinstance(exc, OSError) and exc.errno != errno.ELOOP:
                 raise

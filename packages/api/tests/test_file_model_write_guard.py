@@ -110,8 +110,13 @@ def test_file_write_refuses_every_file_model_path_whatever_the_spelling(world: _
         before = _bytes_or_none(world, target)
         result = _file_write(world, target, "persona bytes\n")
         assert result.is_error, label
-        assert PROTECTED_PATH_SENTENCE in result.content, label
-        assert "use file_edit" in result.content, label
+        if "letter case" in label:
+            # Review B second pass, C-4: another case of the product's own folder is not
+            # a plain ref at all, and is refused as one.
+            assert "not in its plain form" in result.content, label
+        else:
+            assert PROTECTED_PATH_SENTENCE in result.content, label
+            assert "use file_edit" in result.content, label
         assert _bytes_or_none(world, target) == before, label
 
 

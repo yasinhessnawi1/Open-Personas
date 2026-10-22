@@ -74,7 +74,16 @@ class _World:
         assert r.status_code == 201, r.text
         return f"conversations/{self.conv}/documents/{r.json()['doc_ref']}.txt"
 
-    def produce(self, data: bytes, name: str, conversation: str | None = None) -> str:
+    def produce(
+        self,
+        data: bytes,
+        name: str,
+        conversation: str | None = None,
+        *,
+        origin: str = "produced",
+    ) -> str:
+        """A file a system producer made (two may share a path; a persona's own write
+        may not, Review B second pass C-3), or with ``origin='uploaded'`` a user's."""
         return (
             FileRegistrar(
                 rls_engine=self.state.rls_engine,
@@ -85,9 +94,9 @@ class _World:
             .register_new(
                 data,
                 name=name,
-                origin="produced",
-                source="persona_self",
-                actor=self.pid,
+                origin=origin,  # type: ignore[arg-type]
+                source="system" if origin == "produced" else "user",
+                actor="file_extract" if origin == "produced" else _A,
                 conversation_id=conversation,
             )
             .file.file_id
@@ -192,6 +201,11 @@ def test_the_shared_path_rule_and_lazy_registration_through_resolve(world: _Worl
 
     assert _resolved(conversation_id=world.conv) == older
     assert _resolved() == newer
+    # D-FV0-23 as amended (Review B second pass, C-3): an upload at the path comes first.
+    uploaded = world.produce(data, "shared.txt", origin="uploaded")
+    world.produce(data, "shared.txt", world.conv)
+    for params in ({}, {"conversation_id": world.conv}, {"conversation_id": other}):
+        assert _resolved(**params) == uploaded, params
 
     legacy = world.workspace / _A / world.pid / "uploads" / "report.txt"
     legacy.parent.mkdir(parents=True)

@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from persona.errors import PersonaError, PersonaNotFoundError, SandboxViolationError
 from persona.files.paths import canonical_ref, protected_path_reason
+from persona.logging import get_logger
 from pydantic import ValidationError
 
 from persona_api.auth import AuthenticatedUser, get_current_user
@@ -33,7 +34,7 @@ from persona_api.schemas import (
     ArtifactListResponse,
     ArtifactMetadataView,
 )
-from persona_api.services import file_lifecycle, persona_service
+from persona_api.services import document_service, file_lifecycle, persona_service
 from persona_api.services.artifact_metadata import (
     SIDECAR_SUFFIX,
     WorkspaceArtifactMetadata,
@@ -47,6 +48,7 @@ if TYPE_CHECKING:
     from persona_api.storage import FileStorage
 
 router = APIRouter(prefix="/v1/personas", tags=["artifacts"])
+_log = get_logger("api.artifacts")
 
 # Mirror image_service._EXT_MEDIA_TYPES for content-type derivation. Kept local
 # so this route doesn't import a private symbol.
@@ -203,6 +205,14 @@ async def list_artifacts(
         if rls_engine is not None
         else set()
     )
+    # Review B second pass, C-5: a document's copy staged for the tools
+    # (``uploads/<filename>``) is never a file, and is not listed.
+    hidden |= {
+        f"uploads/{name}"
+        for name in document_service.staged_document_names(
+            file_storage=file_storage, owner_id=user.id, persona_id=persona_id
+        )
+    }
     candidates: list[tuple[str, WorkspaceArtifactMetadata | None, int]] = []
     for obj in file_storage.list(prefix):
         if is_any_sidecar(Path(obj.key)):
@@ -211,16 +221,11 @@ async def list_artifacts(
             continue
         try:
             meta = read_sidecar(file_storage, obj.key)
-        except PersonaError as exc:  # pragma: no cover — defence-in-depth
-            raise PersonaNotFoundError(
-                "artifact metadata malformed",
-                context={"reason": "invalid", "ref": obj.key[:120]},
-            ) from exc
-        except ValidationError as exc:
-            raise PersonaNotFoundError(
-                "artifact metadata malformed",
-                context={"reason": "invalid", "ref": obj.key[:120]},
-            ) from exc
+        except (PersonaError, ValidationError):
+            # Review B second pass, C-2: one sidecar that does not read never fails the
+            # whole list; its object is listed without metadata, as one with none is.
+            _log.warning("artifact metadata malformed; listed without it", ref=obj.key[:120])
+            meta = None
         ref = obj.key[len(strip) :] if obj.key.startswith(strip) else obj.key
         candidates.append((ref, meta, obj.size))
 

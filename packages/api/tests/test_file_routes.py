@@ -105,7 +105,12 @@ def test_resolve_registers_a_file_from_before_fv0_once_as_a_copy(world: _World) 
     assert world.client.get(f"{_base(world)}/{file_id}/versions/1/content").content == b"old\n"
 
 
-def test_a_shared_path_resolves_by_the_conversation_then_the_most_recent(world: _World) -> None:
+def test_a_shared_path_resolves_uploaded_then_by_the_conversation_then_the_most_recent(
+    world: _World,
+) -> None:
+    """D-FV0-23, amended by Review B's second pass (C-3): a path two system producers share
+    resolves by the conversation, then the most recent; once a user's upload shares it,
+    the upload, whatever the conversation, so a user's ref never names a made file."""
     other = world.client.post(f"/v1/personas/{world.pid}/conversations", json={"title": ""}).json()[
         "id"
     ]
@@ -117,8 +122,8 @@ def test_a_shared_path_resolves_by_the_conversation_then_the_most_recent(world: 
             data,
             name="shared.txt",
             origin="produced",
-            source="persona_self",
-            actor=world.pid,
+            source="system",
+            actor="file_extract",
             conversation_id=conversation,
         ).file.file_id
 
@@ -130,9 +135,17 @@ def test_a_shared_path_resolves_by_the_conversation_then_the_most_recent(world: 
         assert r.status_code == 200, r.text
         return str(r.json()["file"]["file_id"])
 
-    assert _resolved(conversation_id=world.conv) == older  # step 1: the home conversation
-    assert _resolved() == newer  # step 2: else the most recent
+    assert _resolved(conversation_id=world.conv) == older  # the home conversation
+    assert _resolved() == newer  # else the most recent
     assert _resolved(conversation_id="conv_elsewhere") == newer
+
+    uploaded = registrar.register_new(
+        data, name="shared.txt", origin="uploaded", source="user", actor=world.owner
+    ).file.file_id
+    newest = _make(world.conv)
+    for params in ({}, {"conversation_id": world.conv}, {"conversation_id": other}):
+        assert _resolved(**params) == uploaded, params  # the upload first, always
+    assert newest != uploaded
 
 
 def test_refs_that_are_no_file_are_not_found(world: _World) -> None:

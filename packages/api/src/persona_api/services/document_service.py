@@ -70,6 +70,7 @@ tier. The interim exception this path used to raise no longer exists.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 import tempfile
@@ -110,6 +111,7 @@ if TYPE_CHECKING:
     from persona.documents.parsers import ParseResult
     from persona.stores.document_store import DocumentStore
     from persona_runtime.prompt import DocumentContext
+    from sqlalchemy import Engine
 
     from persona_api.services.document_index import DocumentIndexScheduler
     from persona_api.services.file_registry import FileRegistrar
@@ -126,6 +128,8 @@ __all__ = [
     "get_document_text",
     "list_for_conversation",
     "remove_all_for_conversation",
+    "remove_staged_copies",
+    "staged_copies",
     "remove_document",
     "upload",
 ]
@@ -815,6 +819,92 @@ def staged_document_names(*, file_storage: FileStorage, owner_id: str, persona_i
             continue
         names.add(ref.filename)
     return names
+
+
+def staged_copies(  # noqa: PLR0913 - the scope, and the document or the conversation
+    *,
+    file_storage: FileStorage,
+    rls_engine: Engine | None,
+    owner_id: str,
+    persona_id: str,
+    conversation_id: str,
+    doc_ref: str | None = None,
+) -> dict[str, set[str]]:
+    """Before a document (``doc_ref``) or every document of a conversation is deleted:
+    each name its copy is staged under for the tools (``uploads/<filename>``), with every
+    content hash the copy could hold, its working copy's and each version's (Review B
+    second pass, C-5). :func:`remove_staged_copies` takes this after the delete."""
+    from persona_api.services.file_version_store import (  # noqa: PLC0415 - no import cycle
+        PostgresFileVersionStore,
+    )
+
+    names: dict[str, str] = {}
+    copies: dict[str, set[str]] = {}
+    for ref in list_for_conversation(
+        file_storage=file_storage,
+        owner_id=owner_id,
+        persona_id=persona_id,
+        conversation_id=conversation_id,
+    ):
+        if doc_ref is not None and ref.doc_ref != doc_ref:
+            continue
+        names[ref.doc_ref] = ref.filename
+        hashes = copies.setdefault(ref.filename, set())
+        data = read_document_bytes(
+            file_storage=file_storage,
+            owner_id=owner_id,
+            persona_id=persona_id,
+            conversation_id=conversation_id,
+            ref=ref,
+        )
+        if data is not None:
+            hashes.add(_content_hash(data))
+    if rls_engine is not None:
+        store = PostgresFileVersionStore(rls_engine, owner_id)
+        for file_id in store.document_files(conversation_id, doc_ref):
+            name = names.get(store.get_file(file_id).document_ref or "")
+            if name is not None:
+                copies[name].update(v.content_hash for v in store.versions(file_id))
+    return copies
+
+
+def remove_staged_copies(
+    *, file_storage: FileStorage, owner_id: str, persona_id: str, copies: dict[str, set[str]]
+) -> list[str]:
+    """After the delete: remove each staged copy that no remaining document is staged
+    under and that holds bytes the deleted document had, so a deleted document never
+    comes back through it (Review B second pass, C-5). A file of the persona's own at
+    that name, with other bytes, stays. Returns the refs removed."""
+    from persona.files.paths import NonCanonicalRefError, canonical_ref  # noqa: PLC0415
+
+    remaining = staged_document_names(
+        file_storage=file_storage, owner_id=owner_id, persona_id=persona_id
+    )
+    removed: list[str] = []
+    for name, hashes in sorted(copies.items()):
+        if name in remaining or not hashes:
+            continue
+        ref = f"uploads/{name}"
+        try:
+            canonical_ref(ref)
+        except NonCanonicalRefError:
+            continue
+        if ref.count("/") != 1:
+            continue
+        key = f"{owner_id}/{persona_id}/{ref}"
+        try:
+            data = file_storage.get(key)
+        except Exception:  # noqa: BLE001 - no copy there (never staged, or already gone)
+            continue
+        if _content_hash(data) in hashes:
+            file_storage.delete(key)
+            removed.append(ref)
+    return removed
+
+
+def _content_hash(data: bytes) -> str:
+    """The contract's content hash (``file_registry.content_hash``)."""
+    return hashlib.blake2b(data, digest_size=16).hexdigest()
 
 
 def find_document(

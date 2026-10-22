@@ -23,6 +23,7 @@ indistinguishable from the operator path downstream.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import mimetypes
 from pathlib import PurePosixPath
@@ -32,8 +33,9 @@ from persona.schema.tools import PersistedArtifact
 
 from persona_api.sandbox import get_sandbox_request_context
 from persona_api.services.artifact_metadata import WorkspaceArtifactMetadata, utcnow
-from persona_api.services.artifact_storage import artifact_key, write_sidecar
+from persona_api.services.artifact_storage import artifact_key, read_sidecar, write_sidecar
 from persona_api.services.file_registry import FileRegistrar
+from persona_api.services.file_version_store import PathInUseError
 
 if TYPE_CHECKING:
     from sqlalchemy import Engine
@@ -148,40 +150,54 @@ class WorkspaceDirPersister:
         relative = f"{_UPLOAD_DIR_NAME}/{digest}{ext}"
         key = artifact_key(ctx.owner_id, self._persona_id, relative)
 
-        self._file_storage.put(key, data, content_type=mime_type)
-        write_sidecar(
-            self._file_storage,
-            key,
-            WorkspaceArtifactMetadata(
-                source="generated",
-                type=_sidecar_type_for(mime_type),  # type: ignore[arg-type]
-                producing_spec="28",
-                conversation_id=ctx.conversation_id,
-                created_at=utcnow(),
-                original_name=_display_name_for(suggested_filename),
-            ),
+        metadata = WorkspaceArtifactMetadata(
+            source="generated",
+            type=_sidecar_type_for(mime_type),  # type: ignore[arg-type]
+            producing_spec="28",
+            conversation_id=ctx.conversation_id,
+            created_at=utcnow(),
+            original_name=_display_name_for(suggested_filename),
         )
 
-        if self._rls_engine is not None:
+        def _sidecar_unless_present() -> None:
+            # Review B second pass, C-3: an existing sidecar is never rewritten. It may be
+            # an upload's, at the same content-addressed path.
+            try:
+                present = read_sidecar(self._file_storage, key) is not None
+            except Exception:  # noqa: BLE001 - one that does not read is still there
+                present = True
+            if not present:
+                write_sidecar(self._file_storage, key, metadata)
+
+        if self._rls_engine is None:
+            self._file_storage.put(key, data, content_type=mime_type)
+            _sidecar_unless_present()
+        else:
             # Spec FV0 T9a (D-FV0-02): the persisted bytes are a new file, version 1 at
             # their content-addressed path (nothing is copied). Its home conversation is
             # the request's, when that is a conversation (a background run's is not).
+            # Review B second pass, C-3: a path another file's version already uses (a
+            # user's upload of the same bytes) is left as it is: nothing is put, no sidecar
+            # is written and no file is recorded; the result names that path, which
+            # resolves to the upload (D-FV0-23 as amended).
             registrar = FileRegistrar(
                 rls_engine=self._rls_engine,
                 file_storage=self._file_storage,
                 owner_id=ctx.owner_id,
                 persona_id=self._persona_id,
             )
-            registrar.register_at(
-                relative,
-                data,
-                name=_display_name_for(suggested_filename) or PurePosixPath(relative).name,
-                origin="produced",
-                source="persona_self",
-                actor=self._persona_id,
-                media_type=mime_type,
-                conversation_id=registrar.home(ctx.conversation_id),
-            )
+            with contextlib.suppress(PathInUseError):
+                registrar.register_at(
+                    relative,
+                    data,
+                    name=_display_name_for(suggested_filename) or PurePosixPath(relative).name,
+                    origin="produced",
+                    source="persona_self",
+                    actor=self._persona_id,
+                    media_type=mime_type,
+                    conversation_id=registrar.home(ctx.conversation_id),
+                    then=_sidecar_unless_present,
+                )
 
         return PersistedArtifact(
             workspace_path=relative,

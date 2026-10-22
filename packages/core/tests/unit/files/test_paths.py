@@ -7,6 +7,7 @@ from persona.files.paths import (
     PROTECTED_PATH_SENTENCE,
     NonCanonicalRefError,
     canonical_ref,
+    protected_name_reason,
     protected_path_reason,
 )
 
@@ -24,6 +25,10 @@ _HASH = "0123456789abcdef0123456789abcdef"
         "uploads/r%C3%A9sum%C3%A9.pdf",  # a percent sign naming no dot, slash or backslash
         "...hidden",
         "a..b/c.d",
+        f"files/{_HASH}/Report.DOCX",  # the name in a version path is the user's
+        "uploads/Report.TXT",  # a by-name path: not the product's own name
+        f"uploads/sub/{_HASH.upper()}.png",
+        "Charts/plot.png",
     ],
 )
 def test_a_canonical_ref_is_returned_as_is(ref: str) -> None:
@@ -50,6 +55,13 @@ def test_a_canonical_ref_is_returned_as_is(ref: str) -> None:
         ("files/./x/a.txt", "segment"),
         ("files/y/../x/a.txt", "segment"),
         ("..", "segment"),
+        (f"Files/{_HASH}/report.docx", "letter_case"),
+        ("FILES/anything", "letter_case"),
+        ("\ufb01les/x.txt", "letter_case"),  # a ligature that case-folds to "files"
+        (f"files/{_HASH.upper()}/report.docx", "letter_case"),
+        (f"Uploads/{_HASH}.png", "letter_case"),
+        (f"uploads/{_HASH.upper()}.png", "letter_case"),
+        (f"uploads/{_HASH}.PNG", "letter_case"),
     ],
 )
 def test_every_other_spelling_is_refused_not_normalised(ref: str, reason: str) -> None:
@@ -67,19 +79,19 @@ def test_a_ref_of_exactly_the_limit_is_canonical() -> None:
     ("ref", "reason"),
     [
         (f"files/{_HASH}/report.docx", "version"),
-        (f"Files/{_HASH}/report.docx", "version"),
-        ("FILES/anything", "version"),
         ("files", "version"),
         ("conversations/conv_1/documents/notes-ab12.txt", "document"),
         ("conversations/conv_1/Documents/notes-ab12.txt.page-0001.png", "document"),
         ("Conversations/conv_1/documents/new.txt", "document"),
         (f"uploads/{_HASH}.png", "content_addressed"),
         (f"uploads/{_HASH}", "content_addressed"),
-        (f"Uploads/{_HASH.upper()}.PNG", "content_addressed"),
         ("uploads/budget.txt.f5.json", "sidecar"),
         ("out/x.META.json", "sidecar"),
         ("notes.text.json", "sidecar"),
         ("deep/a/b.index.json", "sidecar"),
+        ("uploads/budget.txt.f5.json.", "sidecar"),  # Windows drops the trailing dot
+        ("uploads/budget.txt.F5.JSON ", "sidecar"),
+        ("files. /x.txt", "version"),
     ],
 )
 def test_the_file_models_paths_are_protected(ref: str, reason: str) -> None:
@@ -105,6 +117,26 @@ def test_the_file_models_paths_are_protected(ref: str, reason: str) -> None:
 )
 def test_the_personas_own_paths_are_not(ref: str) -> None:
     assert protected_path_reason(ref) is None
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("report.txt.f5.json", "sidecar"),
+        ("report.txt.F5.Json", "sidecar"),
+        ("report.txt.f5.json.", "sidecar"),
+        ("report.txt.f5.json . ", "sidecar"),
+        ("notes.meta.json", "sidecar"),
+        ("notes.TEXT.json", "sidecar"),
+        ("x.index.json...", "sidecar"),
+        ("report.txt", None),
+        ("report.json", None),
+        ("f5.json", None),
+        ("report.f5.json.txt", None),
+    ],
+)
+def test_a_stored_name_is_judged_as_a_disk_compares_it(name: str, expected: str | None) -> None:
+    assert protected_name_reason(name) == expected
 
 
 def test_a_protected_check_refuses_a_non_canonical_ref() -> None:

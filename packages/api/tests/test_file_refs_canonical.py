@@ -134,7 +134,7 @@ def test_a_mangled_ref_never_removes_bytes_two_files_share(world: _World) -> Non
     data = b"shared content bytes\n"
     ids = [
         registrar.register_new(
-            data, name="a.txt", origin="produced", source="persona_self", actor=world.pid
+            data, name="a.txt", origin="produced", source="system", actor="file_extract"
         ).file.file_id
         for _ in range(2)
     ]

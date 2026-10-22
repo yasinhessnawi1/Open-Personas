@@ -21,8 +21,9 @@ filesystem server's ``write_file``, code execution's copy-out) refuse them:
 - any F5 sidecar (``*.f5.json``) or document sidecar (``*.meta.json``, ``*.text.json``,
   ``*.index.json``): what the Files list and the document pipeline read about a file.
 
-Directory names are compared case-folded, as the artifact routes compare them: on a
-case-insensitive filesystem ``Files/`` is ``files/``.
+Names are compared case-folded and without trailing dots and spaces, as a
+case-insensitive filesystem (and Windows) compares them: there ``Files/`` is ``files/``
+and ``x.f5.json.`` is ``x.f5.json``.
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ __all__ = [
     "PROTECTED_PATH_SENTENCE",
     "NonCanonicalRefError",
     "canonical_ref",
+    "protected_name_reason",
     "protected_path_reason",
 ]
 
@@ -50,6 +52,8 @@ PROTECTED_PATH_SENTENCE = (
 _PERCENT_ALIASES = ("%2e", "%2f", "%5c")
 _SIDECAR_SUFFIXES = (".f5.json", ".meta.json", ".text.json", ".index.json")
 _CONTENT_ADDRESSED_NAME = re.compile(r"^[0-9a-f]{32}(\.[^/]*)?$")
+_HEX = re.compile(r"[0-9a-f]{32}")
+_PRODUCT_DIRS = ("files", "uploads")
 
 
 class NonCanonicalRefError(PersonaError):
@@ -68,7 +72,8 @@ def canonical_ref(ref: str) -> str:
 
     Raises:
         NonCanonicalRefError: With ``reason`` one of ``empty``, ``too_long``,
-            ``control_character``, ``backslash``, ``percent_encoded`` or ``segment``.
+            ``control_character``, ``backslash``, ``percent_encoded``, ``segment`` or
+            ``letter_case``.
     """
     if not ref:
         raise NonCanonicalRefError(ref, "empty")
@@ -81,21 +86,56 @@ def canonical_ref(ref: str) -> str:
     folded = ref.casefold()
     if any(alias in folded for alias in _PERCENT_ALIASES):
         raise NonCanonicalRefError(ref, "percent_encoded")
-    if any(segment in ("", ".", "..") for segment in ref.split("/")):
+    segments = ref.split("/")
+    if any(segment in ("", ".", "..") for segment in segments):
         raise NonCanonicalRefError(ref, "segment")
+    if _another_case(segments):
+        raise NonCanonicalRefError(ref, "letter_case")
     return ref
+
+
+def _another_case(segments: list[str]) -> bool:
+    """Whether a product path is spelled in another letter case (Review B second pass,
+    C-4). The product writes ``files/`` and ``uploads/`` and its 32-hex names in lower
+    case only; on a case-insensitive disk any other case opens the same object."""
+    first = segments[0]
+    if first.casefold() not in _PRODUCT_DIRS:
+        return False
+    if first not in _PRODUCT_DIRS:
+        return True
+    if len(segments) < 2:  # noqa: PLR2004
+        return False
+    second = segments[1]
+    if first == "uploads":
+        if len(segments) != 2:  # noqa: PLR2004 - only uploads/<32 hex><ext> is the product's
+            return False
+        stem = second.split(".", 1)[0]  # the whole name, extension included, is lower case
+    else:
+        stem = second  # files/<32 hex>/<name>: the name is the user's, any case
+    return _HEX.fullmatch(stem.casefold()) is not None and second != second.casefold()
 
 
 def protected_path_reason(ref: str) -> str | None:
     """Why only ``file_edit`` may change the canonical ``ref``, or ``None`` if a byte
     writer may: ``version``, ``document``, ``content_addressed`` or ``sidecar``."""
-    parts = [part.casefold() for part in canonical_ref(ref).split("/")]
+    parts = [_as_stored(part) for part in canonical_ref(ref).split("/")]
     if parts[0] == "files":
         return "version"
     if len(parts) >= 3 and parts[0] == "conversations" and parts[2] == "documents":  # noqa: PLR2004
         return "document"
     if len(parts) == 2 and parts[0] == "uploads" and _CONTENT_ADDRESSED_NAME.match(parts[1]):  # noqa: PLR2004
         return "content_addressed"
-    if parts[-1].endswith(_SIDECAR_SUFFIXES):
-        return "sidecar"
-    return None
+    return protected_name_reason(parts[-1])
+
+
+def protected_name_reason(name: str) -> str | None:
+    """``sidecar`` when the one file name ``name`` is an F5 or document sidecar's as a disk
+    may store it, else ``None``. Judged case-folded and without trailing dots and spaces,
+    which Windows drops (Review B second pass, C-2)."""
+    return "sidecar" if _as_stored(name).endswith(_SIDECAR_SUFFIXES) else None
+
+
+def _as_stored(part: str) -> str:
+    """A path segment as a case-insensitive disk that drops trailing dots and spaces
+    compares it."""
+    return part.rstrip(" .").casefold()
