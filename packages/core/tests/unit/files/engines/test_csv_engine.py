@@ -370,7 +370,9 @@ def test_a_formula_behind_another_delimiter_is_refused(
     assert (caught.value.reason, caught.value.operation_number) == ("formula_injection", 2)
 
 
-@pytest.mark.parametrize("value", ["a\n=1", "x, =1", "1;+A3|ok", "ok|@cmd", "a\t-b", "a,b;-c+d"])
+@pytest.mark.parametrize(
+    "value", ["a\n=1", "a\r=1", "x, =1", "1;+A3|ok", "ok|@cmd", "a\t-b", "a,b;-c+d"]
+)
 @pytest.mark.parametrize("write", WRITES)
 def test_every_segment_is_held_to_the_rule(value: str, write: object) -> None:
     with pytest.raises(UnsupportedFileOperationError) as caught:

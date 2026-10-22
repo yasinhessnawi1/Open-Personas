@@ -467,7 +467,8 @@ class TextGuard:
     written must read back, through the engine's own parser, as the tree the edit holds.
 
     ``snapshot`` is taken when a part is parsed, before any edit; the engine adds every
-    run it changes to ``touched``.
+    run it changes or adds to ``touched``. A paragraph is read again through its current
+    runs, so a run removed from or added to a paragraph the edit did not name is caught.
     """
 
     def __init__(self, kind: str) -> None:
@@ -491,9 +492,10 @@ class TextGuard:
                     continue
                 now = text_of(element)
             else:
-                if any(r in self.touched for r in runs) or tuple(runs_of(element)) != runs:
-                    continue  # a paragraph the edit changed (its runs, or new runs in it)
-                now = "".join(text_of(r) for r in runs)
+                current = tuple(runs_of(element))
+                if any(r in self.touched for r in (*runs, *current)):
+                    continue  # a paragraph the edit named (a run it changed or added)
+                now = "".join(text_of(r) for r in current)  # a run removed or added counts
             if now != text:
                 raise CorruptDocumentError(
                     f"an edit would have changed {self.kind} text it did not name",

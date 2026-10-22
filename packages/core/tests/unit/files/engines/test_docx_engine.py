@@ -8,12 +8,13 @@ edited run); its XML declaration is kept byte for byte.
 from __future__ import annotations
 
 import ast
+import copy
 import io
 import random
 import re
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from lxml import etree
@@ -27,6 +28,9 @@ from persona.files.windows import ParagraphWindow
 
 from ._docx import DECLARATION, STRICT_W, Docx, W, paragraph
 from ._helpers import edit, no_ops
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 DOCX = engine_for("docx")
 FIXTURES = Path(__file__).resolve().parents[3] / "fixtures" / "docx"
@@ -742,16 +746,32 @@ def test_a_part_that_would_not_read_back_as_edited_is_never_written(
     assert caught.value.context["reason"] == "written_text_changed"
 
 
-def test_text_the_edit_did_not_name_must_read_as_before(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An edit that changed another run in memory is refused before anything is written."""
+def _change_text(runs: list[Any]) -> None:
+    runs[0].text = "collateral"
+
+
+def _remove_run(runs: list[Any]) -> None:
+    runs[1].getparent().remove(runs[1])
+
+
+def _add_run(runs: list[Any]) -> None:
+    runs[1].addnext(copy.deepcopy(runs[1]))
+
+
+@pytest.mark.parametrize("collateral", [_change_text, _remove_run, _add_run])
+def test_text_the_edit_did_not_name_must_read_as_before(
+    monkeypatch: pytest.MonkeyPatch, collateral: Callable[[list[Any]], None]
+) -> None:
+    """An edit that changed another paragraph in memory (a run's text, a run removed or a
+    run added) is refused before anything is written."""
     original = docxfile._replace_text  # noqa: SLF001
 
     def _also_elsewhere(doc: Any, op: Any, fields: Any, operation: int) -> None:  # noqa: ANN401
         original(doc, op, fields, operation)
-        doc.runs(doc.paragraphs()[1])[0].text = "collateral"
+        collateral(doc.runs(doc.paragraphs()[1]))
 
     monkeypatch.setattr(docxfile, "_replace_text", _also_elsewhere)
-    data = Docx(paragraph("one") + paragraph("two")).build()
+    data = Docx(paragraph("one") + paragraph("two", "three")).build()
     with pytest.raises(CorruptDocumentError) as caught:
         DOCX.apply(data, edit("docx", _find_op(1, "one", "uno")))
     assert caught.value.context["reason"] == "untouched_text_changed"

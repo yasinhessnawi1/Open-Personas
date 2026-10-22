@@ -244,6 +244,7 @@ def test_a_render_is_at_most_64_kib() -> None:
         ("10|=1+1", True),
         ("a\n=1", True),
         ("a\r\n@x", True),
+        ("a\r=1", True),  # a carriage return alone cuts too
         ("x, =1", True),  # leading spaces dropped from a segment
         ("1;+A3|ok", True),
         ("1,-2", False),  # the plain-number exception holds per segment

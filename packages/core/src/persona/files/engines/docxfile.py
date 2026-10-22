@@ -695,6 +695,7 @@ def _new_run(doc: _Doc, parent: Any, properties: Any | None, text: str) -> None:
         run.append(properties)
     parent.append(run)
     run.text = text  # python-docx's run setter: w:t, w:tab, xml:space
+    doc.guard.touched.add(run)
 
 
 def _new_paragraph(doc: _Doc, holder: Any, properties: Any | None) -> Any:  # noqa: ANN401

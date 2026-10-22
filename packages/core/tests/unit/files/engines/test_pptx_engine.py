@@ -8,11 +8,12 @@ byte for byte.
 from __future__ import annotations
 
 import ast
+import copy
 import io
 import random
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from lxml import etree
@@ -26,6 +27,9 @@ from persona.files.windows import SlideWindow
 
 from ._helpers import edit, no_ops
 from ._pptx import P14, A, Deck, P, group, para, run, sp, table
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 PPTX = engine_for("pptx")
 FIXTURES = Path(__file__).resolve().parents[3] / "fixtures" / "pptx"
@@ -694,15 +698,28 @@ def test_a_slide_that_would_not_read_back_as_edited_is_never_written(
     assert caught.value.context["reason"] == "written_text_changed"
 
 
+def _change_text(run: Any) -> None:  # noqa: ANN401
+    run.text = "collateral"
+
+
+def _remove_run(run: Any) -> None:  # noqa: ANN401
+    run.getparent().remove(run)
+
+
+def _add_run(run: Any) -> None:  # noqa: ANN401
+    run.addnext(copy.deepcopy(run))
+
+
+@pytest.mark.parametrize("collateral", [_change_text, _remove_run, _add_run])
 def test_slide_text_the_edit_did_not_name_must_read_as_before(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, collateral: Callable[[Any], None]
 ) -> None:
     original = pptxfile._replace_run_text  # noqa: SLF001
 
     def _also_elsewhere(deck: Any, op: Any, operation: int) -> str:  # noqa: ANN401
         part = original(deck, op, operation)
         other = deck.paragraphs(deck.shapes(deck.tree(part))[1])[0]
-        deck.runs(other)[0].text = "collateral"
+        collateral(deck.runs(other)[0])
         return part
 
     monkeypatch.setattr(pptxfile, "_replace_run_text", _also_elsewhere)
