@@ -30,6 +30,7 @@ ENGINE_MODULES: dict[str, str] = {
     "xlsx": "persona.files.engines.xlsxfile",
     "docx": "persona.files.engines.docxfile",
     "pptx": "persona.files.engines.pptxfile",
+    "pdf": "persona.files.engines.pdffile",
 }
 
 

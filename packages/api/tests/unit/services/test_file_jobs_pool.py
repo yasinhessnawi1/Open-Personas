@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from persona.documents.errors import CorruptDocumentError, UnsupportedFormatError
+from persona.documents.errors import CorruptDocumentError
 from persona.files.errors import FileTooLargeError, UnsupportedFileOperationError
 from persona.files.limits import MAX_EDIT_BYTES_TEXT
 from persona.files.operations import AppendText, FieldFill, FillFields, PdfEdit, TextEdit
@@ -63,23 +63,23 @@ async def _with(pool: ProcessDocumentParser, coro: Any) -> Any:  # noqa: ANN401
 
 
 class TestTheRealWorker:
-    # pdf has no engine yet (and, unlike the Office kinds, no archive check before it).
+    # Every editable kind has an engine since T7 (pdf last); the worker's no-engine answer
+    # is tested in-process in test_file_jobs_worker.py.
 
-    def test_a_kind_with_no_engine_yet_is_refused_over_the_pipe(self) -> None:
+    def test_a_pdf_reaches_its_engine_over_the_pipe(self) -> None:
         pool = _pool()
-        with pytest.raises(UnsupportedFormatError) as caught:
+        with pytest.raises(CorruptDocumentError):
             _run(
                 _with(pool, pool.inspect_file(b"%PDF-1.7", kind="pdf", window=None, owner_id="u1"))
             )
-        assert caught.value.context["reason"] == "no_engine"
 
-    def test_an_edit_of_a_kind_with_no_engine_is_refused_too(self) -> None:
+    def test_a_pdf_edit_reaches_its_engine_too(self) -> None:
         pool = _pool()
         fill = PdfEdit(
             base_version=1,
             operations=(FillFields(fields=(FieldFill(name="name", value="Ada"),)),),
         )
-        with pytest.raises(UnsupportedFormatError):
+        with pytest.raises(CorruptDocumentError):
             _run(_with(pool, pool.edit_file(b"%PDF-1.7", edit=fill, owner_id="u1")))
 
     def test_a_file_past_its_edit_size_never_reaches_a_worker(self) -> None:

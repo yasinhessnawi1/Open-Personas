@@ -224,9 +224,12 @@ def test_a_read_past_the_contracts_bounds_is_never_sent(tmp_path: Path, engine: 
     assert (reply["error"], leave) == ("internal", True)
 
 
-def test_a_kind_with_no_engine_is_unsupported(tmp_path: Path) -> None:
+def test_a_kind_with_no_engine_is_unsupported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every editable kind has an engine since T7; the path stays for a kind without one."""
     path, _ = _scratch(tmp_path, b"%PDF-1.7")
-    assert "pdf" not in engines.ENGINE_MODULES
+    monkeypatch.delitem(engines.ENGINE_MODULES, "pdf")
     reply, leave = file_jobs.run_file_job(_job("pdf", path, "inspect"))
     assert (reply["error"], reply["context"]["reason"], leave) == (
         "unsupported",
