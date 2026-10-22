@@ -120,8 +120,9 @@ class FileEditConsentRequiredError(PersonaError):
 
     def __init__(self, *, persona_id: str, file_id: str) -> None:
         super().__init__(
-            "This file was uploaded by the user, and this persona may not edit uploaded files "
-            f"until the user grants it '{FILE_EDIT_UPLOADS_CAPABILITY}'.",
+            "This file was uploaded by the user, so the persona may edit it only once the "
+            f"user allows that, by granting the persona '{FILE_EDIT_UPLOADS_CAPABILITY}' "
+            "(edit uploaded files) in its tools.",
             context={
                 "persona_id": persona_id,
                 "file_id": file_id,

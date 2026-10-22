@@ -117,6 +117,10 @@ _TOOL_CATEGORIES: dict[str, frozenset[ActionCategory]] = {
     "json_query": frozenset({ActionCategory.COMPUTE}),
     # draft — an artifact only the user sees / sends, written to the workspace.
     "file_write": frozenset({ActionCategory.DRAFT}),
+    # A permission, never dispatched (Spec FV0 D-FV0-24): mapped only because every catalog
+    # name must be. Its effect, edits to the user's uploaded files that only the user sees,
+    # is a draft's; the ``file_edit`` tool that uses it carries its own mapping.
+    "file_edit_uploads": frozenset({ActionCategory.DRAFT}),
     "generate_image": frozenset({ActionCategory.DRAFT}),
     "render_diagram": frozenset({ActionCategory.DRAFT}),
     # skill activation — loads instructions into context; the skill's constituent tools are

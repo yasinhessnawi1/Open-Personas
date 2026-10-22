@@ -303,6 +303,11 @@ def test_an_edit_that_changes_nothing_records_nothing(world: _World) -> None:
 def test_a_user_edit_is_audited_and_a_persona_edit_is_left_to_its_tool(world: _World) -> None:
     ref = world.upload("notes.txt", b"a\n", "text/plain")
     first = world.edit(ref, _edit("txt", {"op": "append_text", "text": "b\n"}))
+    # An uploaded file: the persona edits it once granted (T12, D-FV0-24).
+    granted = world.client.post(
+        f"/v1/personas/{world.pid}/tools", json={"tool_name": "file_edit_uploads"}
+    )
+    assert granted.status_code == 200, granted.text
     world.edit(
         ref, _edit("txt", {"op": "append_text", "text": "c\n"}, base=2), source="persona_self"
     )
@@ -387,8 +392,8 @@ def test_the_consent_seam_runs_before_any_worker_and_refuses_with_nothing_record
     class _RefusedError(Exception):
         pass
 
-    def _gate(file: Any, actor: FileActor) -> None:  # noqa: ANN401
-        seen.append(f"{file.origin}:{actor.source}")
+    def _gate(owner_id: str, file: Any, actor: FileActor) -> None:  # noqa: ANN401
+        seen.append(f"{owner_id == world.owner}:{file.origin}:{actor.source}")
         raise _RefusedError
 
     calls: list[str] = []
@@ -406,7 +411,7 @@ def test_the_consent_seam_runs_before_any_worker_and_refuses_with_nothing_record
             consent_gate=_gate,
             editor=_Spy(),
         )
-    assert seen == ["uploaded:user"]
+    assert seen == ["True:uploaded:user"]
     assert calls == []
     (row,) = world.rows()
     assert [v["version"] for v in row["versions"]] == [1]

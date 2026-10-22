@@ -64,6 +64,10 @@ class ToolCatalogEntry(BaseModel):
             this tool (spec 26 T10 gap-detection vocabulary). Lower-cased
             substrings matched against the model's output; empty disables
             gap-mapping for the tool.
+        capability: True for a permission a service reads from the allow-list, granted
+            like a tool (``grant_tool_consent``) but never composed or advertised as
+            one (Spec FV0 D-FV0-24: ``file_edit_uploads``). No tool registers under
+            its name, so naming it in an allow-list adds nothing a model can call.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -74,6 +78,7 @@ class ToolCatalogEntry(BaseModel):
     provider: Literal["builtin"] = "builtin"
     runtime_wired: bool = False
     keywords: tuple[str, ...] = ()
+    capability: bool = False
 
 
 #: The authoritative platform tool list. Ordered roughly by category for
@@ -104,6 +109,15 @@ TOOL_CATALOG: tuple[ToolCatalogEntry, ...] = (
         description="Write a file into the persona's sandboxed working directory.",
         category="files",
         keywords=("write a file", "save to a file", "save the file"),
+    ),
+    # A permission, not a tool (Spec FV0 D-FV0-24): the file edit service reads it to let
+    # the persona edit files the user uploaded. Granted through the same consent path; no
+    # gap keywords, so it is offered only when the user chooses to grant it.
+    ToolCatalogEntry(
+        name="file_edit_uploads",
+        description="Let the persona edit files the user uploaded (a permission, not a tool).",
+        category="files",
+        capability=True,
     ),
     # -- compute --
     ToolCatalogEntry(

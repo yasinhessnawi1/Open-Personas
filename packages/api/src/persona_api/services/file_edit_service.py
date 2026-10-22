@@ -8,7 +8,8 @@ The persona's ``file_edit`` tool (T15) and the REST edit and rollback routes (T1
    pre-FV0 document with its bytes copied to ``files/`` first.
 2. **Refuse before any worker starts** (D-FV0-08): a kind with no engine, an edit of another
    kind, a head larger than the kind's edit cap (from the row, before its bytes are read),
-   a base that is not the head (D-FV0-19), and then the consent gate (T12's seam).
+   a base that is not the head (D-FV0-19), and then the consent gate (T12, D-FV0-24:
+   a persona's edit of an uploaded file needs the ``file_edit_uploads`` grant).
 3. **Read** the head's bytes through ``FileStorage`` (D-FV0-18).
 4. **Edit** in the worker pool, under the owner's admission and budget (T2's job contract,
    which also validates the reply). A refusal comes back as the contract's error, untouched.
@@ -58,6 +59,7 @@ from persona_api.services import audit_service, document_service
 from persona_api.services.artifact_metadata import is_any_sidecar
 from persona_api.services.artifact_storage import artifact_key, read_sidecar, write_sidecar
 from persona_api.services.document_index import run_fenced
+from persona_api.services.file_edit_consent import UploadEditConsent
 from persona_api.services.file_registry import VERSIONS_PREFIX, FileRegistrar, version_path
 from persona_api.services.file_version_store import PostgresFileVersionStore
 
@@ -141,12 +143,6 @@ class _NoChunks:
         _ = (conversation_id, doc_ref)
 
 
-def _no_consent_gate(file: FileRef, actor: FileActor) -> None:
-    """Until T12: every actor may edit. T12 refuses a persona's edit of an uploaded file
-    without the ``file_edit_uploads`` grant (D-FV0-24) by passing its gate here."""
-    _ = (file, actor)
-
-
 class FileEditService:
     """Edits and rollbacks of a persona's files, for any owner (passed per call)."""
 
@@ -156,7 +152,7 @@ class FileEditService:
         rls_engine: Engine,
         file_storage: FileStorage,
         editor: FileEditor,
-        consent_gate: Callable[[FileRef, FileActor], None] = _no_consent_gate,
+        consent_gate: Callable[[str, FileRef, FileActor], None] | None = None,
         on_version: Callable[[FileVersionNotice], None] | None = None,
         document_store: Callable[[], DocumentStore] | None = None,
         index_scheduler: DocumentIndexScheduler | None = None,
@@ -164,7 +160,9 @@ class FileEditService:
         self._engine = rls_engine
         self._storage = file_storage
         self._editor = editor
-        self._consent_gate = consent_gate
+        # The consent gate (T12, D-FV0-24): always the real one in the app
+        # (:func:`file_edit_service_for` takes no other); a test may pass its own.
+        self._consent_gate = consent_gate or UploadEditConsent(rls_engine)
         self._on_version = on_version
         self._document_store = document_store
         self._index_scheduler = index_scheduler
@@ -201,7 +199,7 @@ class FileEditService:
                 base_version=edit.base_version,
                 head_version=target.head_version,
             )
-        self._consent_gate(target, actor)
+        await asyncio.to_thread(self._consent_gate, owner_id, target, actor)
         data = await asyncio.to_thread(
             self._storage.get, artifact_key(owner_id, persona_id, head.workspace_path)
         )
@@ -239,7 +237,7 @@ class FileEditService:
             FileEditConsentRequiredError: Refused by the consent gate (T12).
         """
         target, _ = await asyncio.to_thread(self._prepare, owner_id, persona_id, file, actor)
-        self._consent_gate(target, actor)
+        await asyncio.to_thread(self._consent_gate, owner_id, target, actor)
         data: bytes | None = None
         parse_result: ParseResult | None = None
         if target.document_ref is not None:
@@ -626,7 +624,6 @@ class FileEditService:
 def file_edit_service_for(
     state: object,
     *,
-    consent_gate: Callable[[FileRef, FileActor], None] = _no_consent_gate,
     on_version: Callable[[FileVersionNotice], None] | None = None,
 ) -> FileEditService | None:
     """The edit service over an app's ``state`` (its owner-scoped engine, storage and
@@ -640,7 +637,6 @@ def file_edit_service_for(
         rls_engine=engine,
         file_storage=storage,
         editor=editor,
-        consent_gate=consent_gate,
         on_version=on_version,
         document_store=getattr(state, "build_document_store", None),
         index_scheduler=getattr(state, "document_index_scheduler", None),
