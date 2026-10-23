@@ -118,6 +118,7 @@ from persona_api.services.document_index import DocumentIndexer
 from persona_api.services.flag_report import log_effective_flags
 from persona_api.services.free_model_usage import FreeModelDailyCounter
 from persona_api.services.model_tiers import build_free_tier_registry
+from persona_api.services.notifications_service import file_version_publisher
 from persona_api.services.origination_delivery import ChannelDeliverers
 from persona_api.services.runtime_factory import RuntimeFactory
 from persona_api.services.turn_log_writer import PostgresTurnLogWriter
@@ -419,6 +420,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # committed notification pings the bell (notification.created) — both live.
     event_channel = UserEventChannel()
     app.state.event_channel = event_channel
+    # Spec FV0 T14 (D-FV0-21): every committed file version becomes one ``file.version``
+    # event on this channel, through the edit service's ``on_version`` hook.
+    app.state.on_file_version = file_version_publisher(event_channel)
     live_sessions = ChannelLiveSessions(event_channel)
 
     # Spec K2 (T8d): thread the durable ``job_queue`` so a completed agentic run

@@ -134,6 +134,8 @@ class FileVersionNotice:
     version: int
     persona_id: str
     conversation_id: str | None
+    #: Whose channel the event goes to (T14); not part of the event.
+    owner_id: str = ""
 
 
 class FileEditor(Protocol):
@@ -236,7 +238,7 @@ class FileEditService:
             self._after_commit, owner_id, result, new_data, outcome.parse_result, actor, edit.kind
         )
         await self._requeue(owner_id, result, rewritten)
-        self._publish(result)
+        self._publish(owner_id, result)
         return result
 
     async def rollback(
@@ -278,7 +280,7 @@ class FileEditService:
             self._after_commit, owner_id, result, data, parse_result, actor, "rollback"
         )
         await self._requeue(owner_id, result, rewritten)
-        self._publish(result)
+        self._publish(owner_id, result)
         return result
 
     def resolve(
@@ -577,7 +579,7 @@ class FileEditService:
         if not queued:
             _log.info("index backlog full; {} stays pending for a later pick-up", rewritten.doc_ref)
 
-    def _publish(self, result: EditResult) -> None:
+    def _publish(self, owner_id: str, result: EditResult) -> None:
         """After commit only. A failing hook never undoes or fails the edit."""
         if self._on_version is None:
             return
@@ -586,6 +588,7 @@ class FileEditService:
             version=result.version.version,
             persona_id=result.file.persona_id,
             conversation_id=result.file.conversation_id,
+            owner_id=owner_id,
         )
         try:
             self._on_version(notice)
@@ -726,7 +729,9 @@ def file_edit_service_for(
         rls_engine=engine,
         file_storage=storage,
         editor=editor,
-        on_version=on_version,
+        # T14 (D-FV0-21): the app composes the ``file.version`` publisher over its
+        # channel; every service it builds publishes through it.
+        on_version=on_version or getattr(state, "on_file_version", None),
         document_store=getattr(state, "build_document_store", None),
         index_scheduler=getattr(state, "document_index_scheduler", None),
     )

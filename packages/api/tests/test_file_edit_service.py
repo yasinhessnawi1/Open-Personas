@@ -333,6 +333,7 @@ def test_the_publish_hook_runs_once_per_version_after_commit_and_never_otherwise
                 version=2,
                 persona_id=world.pid,
                 conversation_id=world.conv,
+                owner_id=world.owner,
             ),
             2,
         )

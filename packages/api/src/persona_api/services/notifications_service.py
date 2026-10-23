@@ -19,15 +19,19 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from persona_api.db.models import notifications as notifications_t
 from persona_api.realtime.events import (
+    FileVersionEvent,
     NotificationCreatedEvent,
     SidebarChangedEvent,
     TaskUpdatedEvent,
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from sqlalchemy import Connection, Engine
 
     from persona_api.realtime.channel import UserEventChannel
+    from persona_api.services.file_edit_service import FileVersionNotice
 
 
 def list_notifications(*, rls_engine: Engine, limit: int, offset: int) -> list[dict[str, object]]:
@@ -214,3 +218,50 @@ def publish_sidebar_changed(
     if channel is None:
         return
     channel.publish(owner_id, SidebarChangedEvent(reason=reason))
+
+
+def publish_file_version(  # noqa: PLR0913 - the event's fields
+    channel: UserEventChannel | None,
+    *,
+    owner_id: str,
+    file_id: str,
+    version: int,
+    persona_id: str,
+    conversation_id: str | None,
+) -> None:
+    """Ping the owner's open tabs that a file has a new version (Spec FV0, D-FV0-21).
+
+    Call it AFTER the version has committed, as the sibling publishers. Data-only: the web
+    refetches its Files panel and never trusts the payload. Best-effort: no channel or no
+    open tab is a no-op, and a publish never fails the edit (the caller also guards it).
+    """
+    if channel is None:
+        return
+    channel.publish(
+        owner_id,
+        FileVersionEvent(
+            file_id=file_id,
+            version=version,
+            persona_id=persona_id,
+            conversation_id=conversation_id,
+        ),
+    )
+
+
+def file_version_publisher(
+    channel: UserEventChannel | None,
+) -> Callable[[FileVersionNotice], None]:
+    """The ``on_version`` hook the app composes into every ``FileEditService`` (T14):
+    each committed version, by either actor, becomes one ``file.version`` event."""
+
+    def _publish(notice: FileVersionNotice) -> None:
+        publish_file_version(
+            channel,
+            owner_id=notice.owner_id,
+            file_id=notice.file_id,
+            version=notice.version,
+            persona_id=notice.persona_id,
+            conversation_id=notice.conversation_id,
+        )
+
+    return _publish
