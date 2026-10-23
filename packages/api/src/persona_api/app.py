@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from contextlib import asynccontextmanager
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -120,6 +121,10 @@ from persona_api.services.free_model_usage import FreeModelDailyCounter
 from persona_api.services.model_tiers import build_free_tier_registry
 from persona_api.services.notifications_service import file_version_publisher
 from persona_api.services.origination_delivery import ChannelDeliverers
+from persona_api.services.persona_file_gateway import (
+    PersonaFileGateway,
+    build_persona_file_gateway,
+)
 from persona_api.services.runtime_factory import RuntimeFactory
 from persona_api.services.turn_log_writer import PostgresTurnLogWriter
 from persona_api.services.verb_service_composition import build_conversational_verb_services
@@ -186,6 +191,15 @@ def _compose_image_backend(
             reason=str(exc),
         )
         return None
+
+
+def _file_gateway_for(
+    state: object, owner_id: str, persona_id: str, conversation_id: str | None
+) -> PersonaFileGateway | None:
+    """The persona's file gateway over this app's state (Spec FV0 T15)."""
+    return build_persona_file_gateway(
+        state, owner_id=owner_id, persona_id=persona_id, conversation_id=conversation_id
+    )
 
 
 def _e2b_api_key_present() -> bool:
@@ -749,6 +763,13 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 # Fly configured + ack). The factory resolves a persona's assigned
                 # image-runtime servers through it to per-tenant /mcp URLs (acceptance #4).
                 mcp_runtime=mcp_runtime,
+                # Spec FV0 T15 (D-FV0-26): the persona's file tools, over this app's file edit
+                # service (its ``file.version`` publisher included) and worker pool, read from
+                # ``app.state`` at dispatch so the pool composed later in the lifespan is the
+                # one used.
+                file_gateway_builder=partial(_file_gateway_for, app.state),
+                # D-FV0-20: ``file_edit``'s ``ToolAuditEvent(action="edit")``.
+                tool_audit_logger=app.state.tool_audit_logger,
             )
             app.state.tier_registry = tier_registry
             # R9-096: the free-plan registry travels WITH the paid one everywhere the paid

@@ -150,6 +150,23 @@ class PostgresFileVersionStore:
         }
         return hidden - shown
 
+    def list_files(
+        self, persona_id: str, conversation_id: str | None, *, limit: int
+    ) -> tuple[list[FileRef], bool]:
+        """The persona's files, most recently changed first, at most ``limit`` of them, and
+        whether there were more (``file_inspect``'s listing, D-FV0-13). With a
+        ``conversation_id`` only the files whose home is that conversation."""
+        query = select(files_t.c.id).where(
+            files_t.c.owner_id == self._owner, files_t.c.persona_id == persona_id
+        )
+        if conversation_id is not None:
+            query = query.where(files_t.c.conversation_id == conversation_id)
+        query = query.order_by(files_t.c.updated_at.desc(), files_t.c.id.desc()).limit(limit + 1)
+        with rls_connection(self._engine, self._owner) as conn:
+            ids = [str(r) for r in conn.execute(query).scalars()]
+            files = [self._file(conn, file_id) for file_id in ids[:limit]]
+        return files, len(ids) > limit
+
     def listing_facts(self, persona_id: str) -> dict[str, tuple[set[str], set[str]]]:
         """For each path that is the head of a file that is no conversation document: the
         origins and home conversations of every such file there, in one query (Review B

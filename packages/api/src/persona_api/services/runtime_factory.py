@@ -84,6 +84,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from persona.backends import ChatBackend
+    from persona.files.ports import FileEditGateway
     from persona.graph.fusion import HybridResult
     from persona.graph.protocol import GraphStore
     from persona.imagegen import ImageBackend
@@ -99,6 +100,7 @@ if TYPE_CHECKING:
     from persona.stores.embedder import Embedder
     from persona.stores.protocol import MemoryStore
     from persona.tasks.reader import TaskStateReader
+    from persona.tools.audit import ToolAuditLogger
     from persona.tools.builtin.schedule_write import ScheduleBookingPort, ScheduleRemovalPort
     from persona.tools.builtin.task_pickup import TaskPickupPort
     from persona.tools.mcp.catalog import MCPCatalog, MCPServerCatalogEntry
@@ -124,6 +126,10 @@ if TYPE_CHECKING:
     from persona_api.mcp.runtime import PerTenantMCPRuntime
     from persona_api.sandbox.pool import SandboxPool
     from persona_api.storage import FileStorage
+
+    #: Builds the persona's file gateway for ``(owner_id, persona_id, conversation_id)``, or
+    #: ``None`` when the composition has no file model (Spec FV0 T15).
+    FileGatewayBuilder = Callable[[str, str, str | None], FileEditGateway | None]
 
 __all__ = ["RuntimeFactory"]
 
@@ -159,6 +165,8 @@ class RuntimeFactory:
         docgen_full_fidelity: bool = False,
         crisis_encoder: CrisisScorer | None = None,
         mcp_runtime: PerTenantMCPRuntime | None = None,
+        file_gateway_builder: FileGatewayBuilder | None = None,
+        tool_audit_logger: ToolAuditLogger | None = None,
     ) -> None:
         """Composition root for per-request loops.
 
@@ -271,6 +279,13 @@ class RuntimeFactory:
         # resolved THROUGH it to a per-tenant ``/mcp`` URL and connected via the
         # existing N4 client path UNCHANGED (acceptance #4).
         self._mcp_runtime = mcp_runtime
+        # Spec FV0 T15 (D-FV0-26): builds the persona's file gateway for the request's owner,
+        # persona and conversation; the app composes it over its file edit service (with the
+        # ``file.version`` publisher) and its worker pool. ``None`` (a root with no file model,
+        # e.g. the connector service) composes no file tools.
+        self._file_gateway_builder = file_gateway_builder
+        # D-FV0-20: ``file_edit``'s one ``ToolAuditEvent(action="edit")`` per committed edit.
+        self._tool_audit_logger = tool_audit_logger
         # MCP clients accumulated across requests, closed on shutdown.
         self._mcp_clients: list[MCPClient] = []
         # Issue 13: what this process has actually shown each user about their calendar.
@@ -1097,6 +1112,29 @@ class RuntimeFactory:
                 disclosure_provider=self._build_schedule_disclosure_provider(),
             )
         )
+        # Spec FV0 T15 (D-FV0-13, D-FV0-26): the persona's file tools, over the gateway the
+        # app composes. ``file_inspect`` and ``file_render`` are self-knowledge (admitted
+        # whenever composed); ``file_edit`` is admitted exactly when ``file_write`` is, by the
+        # one rule in ``build_default_toolbox``. The gateway is built per dispatch from the
+        # request's sandbox context, so a cached toolbox stays scoped and an off-request call
+        # fails closed.
+        gateway_provider = self._build_file_gateway_provider(persona.persona_id)
+        if gateway_provider is not None:
+            from persona.tools.builtin.file_tools import (
+                make_file_edit_tool,
+                make_file_inspect_tool,
+                make_file_render_tool,
+            )
+
+            extra.append(make_file_inspect_tool(gateway_provider=gateway_provider))
+            extra.append(make_file_render_tool(gateway_provider=gateway_provider))
+            extra.append(
+                make_file_edit_tool(
+                    gateway_provider=gateway_provider,
+                    audit_logger=self._tool_audit_logger,
+                    persona_id=persona.persona_id,
+                )
+            )
         # Spec 27 (D-27-3) — lazily spawn the built-in MCP servers THIS persona
         # references (mcp:<server>:) and hand their loopback URLs to the factory.
         # A persona that uses no built-in MCP spawns nothing.
@@ -1701,6 +1739,29 @@ class RuntimeFactory:
                 return QuietHours(start_minute=start, end_minute=end)
             except ValueError:
                 return None  # an empty/corrupt window → off
+
+        return _provider
+
+    def _build_file_gateway_provider(
+        self, persona_id: str | None
+    ) -> Callable[[], FileEditGateway | None] | None:
+        """The per-dispatch file gateway provider for the file tools (Spec FV0 T15).
+
+        Resolved at dispatch from the bound :class:`SandboxRequestContext` (the owner and
+        the conversation of the request that triggered the call), as the file tools' sandbox
+        root is. ``None`` off-request, so the tools fail closed. ``None`` (no provider, no
+        tools) when no gateway builder is composed or there is no persona.
+        """
+        builder = self._file_gateway_builder
+        if builder is None or persona_id is None:
+            return None
+        from persona_api.sandbox import get_sandbox_request_context
+
+        def _provider() -> FileEditGateway | None:
+            ctx = get_sandbox_request_context()
+            if ctx is None or not ctx.owner_id:
+                return None
+            return builder(ctx.owner_id, persona_id, ctx.conversation_id)
 
         return _provider
 

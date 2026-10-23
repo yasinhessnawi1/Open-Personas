@@ -238,6 +238,9 @@ def _fully_composed_factory(tmp_path: Path) -> RuntimeFactory:
         sandbox_pool=_StubPool(),  # type: ignore[arg-type]
         workspace_root=tmp_path / "workspaces",
         image_backend=_StubBackend(),  # type: ignore[arg-type]
+        # Spec FV0 T15: any builder composes the three file tools (they resolve their
+        # gateway per dispatch, so this one is never called here).
+        file_gateway_builder=lambda *_: None,
     )
     # ``enable_graph_writes`` needs a live Postgres engine to build the real store, and the
     # guard is a unit test; the composition branch it feeds is what matters here.
@@ -438,3 +441,36 @@ async def test_a_granted_capability_is_never_composed_or_advertised(
     assert "file_edit_uploads" not in {t.name for t in composed}
     assert "file_edit_uploads" not in toolbox.names()
     assert "file_read" in toolbox.names()
+
+
+# --------------------------------------------------------------------------------------
+# Spec FV0 T15 (D-FV0-26): the file tools' admission, against the real toolbox.
+# --------------------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_the_file_reads_are_admitted_though_no_yaml_names_them(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _, toolbox = await _compose(monkeypatch, tmp_path, tools=["file_read"])
+    assert {"file_inspect", "file_render"} <= set(toolbox.names())
+    assert {"file_inspect", "file_render"} <= {s.name for s in toolbox.get_specs()}
+    assert "file_edit" not in toolbox.names()
+
+
+@pytest.mark.asyncio
+async def test_file_edit_is_not_admitted_without_file_write_even_when_named(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _, toolbox = await _compose(monkeypatch, tmp_path, tools=["file_read", "file_edit"])
+    assert "file_edit" not in toolbox.names()
+    assert not toolbox.is_allowed("file_edit")
+
+
+@pytest.mark.asyncio
+async def test_file_edit_is_admitted_exactly_with_file_write(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _, toolbox = await _compose(monkeypatch, tmp_path, tools=["file_write"])
+    assert {"file_write", "file_edit", "file_inspect", "file_render"} <= set(toolbox.names())
+    assert "file_edit" in {s.name for s in toolbox.get_specs()}
