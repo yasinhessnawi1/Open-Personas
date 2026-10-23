@@ -1220,7 +1220,7 @@ export interface paths {
     };
     /**
      * Healthz
-     * @description Readiness: DB connectivity + background-worker liveness.
+     * @description Readiness: DB connectivity, background-worker liveness, the document indexer.
      */
     get: operations["healthz_healthz_get"];
     put?: never;
@@ -1557,6 +1557,126 @@ export interface paths {
      *     Cross-tenant persona ids return 404 via the pre-flight RLS check.
      */
     delete: operations["delete_artifact_v1_personas__persona_id__artifacts__ref__delete"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/personas/{persona_id}/files/resolve": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * Resolve File
+     * @description The file and version ``ref`` names; registers a file from before FV0 the first time.
+     */
+    get: operations["resolve_file_v1_personas__persona_id__files_resolve_get"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/personas/{persona_id}/files/{file_id}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * Get File
+     * @description The file and its head version.
+     */
+    get: operations["get_file_v1_personas__persona_id__files__file_id__get"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/personas/{persona_id}/files/{file_id}/versions": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * List File Versions
+     * @description Every version of the file, oldest first.
+     */
+    get: operations["list_file_versions_v1_personas__persona_id__files__file_id__versions_get"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/personas/{persona_id}/files/{file_id}/versions/{version}/content": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * Get File Version Content
+     * @description Version ``version``'s bytes, by the uploads serve route's rules.
+     */
+    get: operations["get_file_version_content_v1_personas__persona_id__files__file_id__versions__version__content_get"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/personas/{persona_id}/files/{file_id}/edits": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Edit File
+     * @description Apply the kind's ``FileEdit`` to the head, as the user.
+     */
+    post: operations["edit_file_v1_personas__persona_id__files__file_id__edits_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/personas/{persona_id}/files/{file_id}/rollback": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Rollback File
+     * @description Make a new head with version ``to_version``'s bytes, as the user.
+     */
+    post: operations["rollback_file_v1_personas__persona_id__files__file_id__rollback_post"];
+    delete?: never;
     options?: never;
     head?: never;
     patch?: never;
@@ -2814,6 +2934,51 @@ export interface components {
       }[];
     };
     /**
+     * AddSheet
+     * @description Add a sheet called ``name``, as sheet number ``position`` (the last if unset).
+     */
+    AddSheet: {
+      /**
+       * @description discriminator enum property added by openapi-typescript
+       * @enum {string}
+       */
+      op: "add_sheet";
+      /** Name */
+      name: string;
+      /** Position */
+      position?: number | null;
+    };
+    /**
+     * AddSlide
+     * @description Add a slide at the end, from layout number ``layout``, with an optional title.
+     */
+    AddSlide: {
+      /**
+       * @description discriminator enum property added by openapi-typescript
+       * @enum {string}
+       */
+      op: "add_slide";
+      /** Layout */
+      layout: number;
+      /** Title */
+      title?: string | null;
+    };
+    /**
+     * AddTableRow
+     * @description Add a row at the end of a table, shaped like its last row. Rows are never removed.
+     */
+    AddTableRow: {
+      /**
+       * @description discriminator enum property added by openapi-typescript
+       * @enum {string}
+       */
+      op: "add_table_row";
+      /** Table */
+      table: number;
+      /** Cells */
+      cells: string[];
+    };
+    /**
      * AdoptCatalogAppRequest
      * @description Self-adopt a catalog app for a persona (Spec N4, the B2-③ setup-form target).
      *
@@ -2827,6 +2992,29 @@ export interface components {
       catalog_name: string;
       /** Credential */
       credential?: string | null;
+    };
+    /** AppendRow */
+    AppendRow: {
+      /**
+       * @description discriminator enum property added by openapi-typescript
+       * @enum {string}
+       */
+      op: "append_row";
+      /** Cells */
+      cells: string[];
+    };
+    /**
+     * AppendText
+     * @description Append ``text`` at the end, as written (it may hold line breaks; the file's ending is used).
+     */
+    AppendText: {
+      /**
+       * @description discriminator enum property added by openapi-typescript
+       * @enum {string}
+       */
+      op: "append_text";
+      /** Text */
+      text: string;
     };
     /**
      * ApprovalDecisionRequest
@@ -3242,6 +3430,20 @@ export interface components {
         | null;
     };
     /**
+     * CellWrite
+     * @description One cell: a value (text, a number, true or false; None empties it) or a formula.
+     *
+     *     A formula starts with ``=`` and is stored as text; nothing evaluates it (D-FV0-12).
+     */
+    CellWrite: {
+      /** Ref */
+      ref: string;
+      /** Value */
+      value?: string | boolean | number | null;
+      /** Formula */
+      formula?: string | null;
+    };
+    /**
      * ChannelContext
      * @description Opaque connector context passed through the chat endpoint (D-08-3).
      *
@@ -3542,6 +3744,33 @@ export interface components {
        */
       low_balance: boolean;
     };
+    /** CsvEdit */
+    CsvEdit: {
+      /** Base Version */
+      base_version: number;
+      /**
+       * @description discriminator enum property added by openapi-typescript
+       * @enum {string}
+       */
+      kind: "csv";
+      /** Operations */
+      operations: (
+        | components["schemas"]["SetCell"]
+        | components["schemas"]["InsertRow"]
+        | components["schemas"]["AppendRow"]
+        | components["schemas"]["DeleteRow"]
+      )[];
+    };
+    /** DeleteRow */
+    DeleteRow: {
+      /**
+       * @description discriminator enum property added by openapi-typescript
+       * @enum {string}
+       */
+      op: "delete_row";
+      /** Row */
+      row: number;
+    };
     /**
      * DigestItem
      * @description One line in a section — persona-voiced where the persona speaks; verbatim-safe as text.
@@ -3654,6 +3883,47 @@ export interface components {
         | "failed";
       /** Chunks Indexed */
       chunks_indexed?: number | null;
+      /** File Id */
+      file_id?: string | null;
+      /** File Version */
+      file_version?: number | null;
+      /** Chunks Total */
+      chunks_total?: number | null;
+    };
+    /** DocxEdit */
+    DocxEdit: {
+      /** Base Version */
+      base_version: number;
+      /**
+       * @description discriminator enum property added by openapi-typescript
+       * @enum {string}
+       */
+      kind: "docx";
+      /** Operations */
+      operations: (
+        | components["schemas"]["DocxReplaceRunText"]
+        | components["schemas"]["ReplaceText"]
+        | components["schemas"]["InsertParagraphAfter"]
+        | components["schemas"]["SetTableCell"]
+        | components["schemas"]["AddTableRow"]
+      )[];
+    };
+    /**
+     * DocxReplaceRunText
+     * @description Replace one run's text; the run keeps its formatting.
+     */
+    DocxReplaceRunText: {
+      /**
+       * @description discriminator enum property added by openapi-typescript
+       * @enum {string}
+       */
+      op: "replace_run_text";
+      /** Paragraph */
+      paragraph: number;
+      /** Run */
+      run: number;
+      /** Text */
+      text: string;
     };
     /**
      * EditMessageRequest
@@ -3669,6 +3939,19 @@ export interface components {
     EditMessageRequest: {
       /** Content */
       content: string;
+    };
+    /**
+     * EditResult
+     * @description The outcome of an edit or a rollback: the file at its new head, and that version.
+     *
+     *     ``changed`` is false when the operations left the bytes as they were; no version is
+     *     made then, and ``version`` is the unchanged head.
+     */
+    EditResult: {
+      file: components["schemas"]["FileRef"];
+      version: components["schemas"]["FileVersion"];
+      /** Changed */
+      changed: boolean;
     };
     /**
      * EpisodicGistView
@@ -3733,6 +4016,142 @@ export interface components {
       available: boolean;
       /** Gists */
       gists: components["schemas"]["EpisodicGistView"][];
+    };
+    /**
+     * FieldFill
+     * @description One field: text for a text field, true or false for a checkbox.
+     */
+    FieldFill: {
+      /** Name */
+      name: string;
+      /** Value */
+      value: string | boolean;
+    };
+    /**
+     * FileDetail
+     * @description A file and its head version.
+     */
+    FileDetail: {
+      file: components["schemas"]["FileRef"];
+      head: components["schemas"]["FileVersion"];
+    };
+    /**
+     * FileRef
+     * @description A file, at its head.
+     *
+     *     ``conversation_id`` is the conversation the file came from, if any. ``document_ref`` is
+     *     set for a conversation document: one the user uploaded, or one made for the
+     *     conversation (Turn-into-file, ruling U3 of 2026-10-22). It is that document's doc
+     *     ref, which its chunks, its index and the turn know it by.
+     */
+    FileRef: {
+      /** File Id */
+      file_id: string;
+      /** Persona Id */
+      persona_id: string;
+      /** Conversation Id */
+      conversation_id?: string | null;
+      /**
+       * Origin
+       * @enum {string}
+       */
+      origin: "produced" | "uploaded";
+      /**
+       * Kind
+       * @enum {string}
+       */
+      kind:
+        | "txt"
+        | "md"
+        | "csv"
+        | "json"
+        | "xlsx"
+        | "docx"
+        | "pptx"
+        | "pdf"
+        | "other";
+      /** Display Name */
+      display_name: string;
+      /** Media Type */
+      media_type: string;
+      /** Head Version */
+      head_version: number;
+      /** Document Ref */
+      document_ref?: string | null;
+      /**
+       * Created At
+       * Format: date-time
+       */
+      created_at: string;
+      /**
+       * Updated At
+       * Format: date-time
+       */
+      updated_at: string;
+    };
+    /**
+     * FileVersion
+     * @description One version of a file: where its bytes are, who made it, and how.
+     *
+     *     ``operations`` is the edit that made it, as the operations' JSON (empty for version 1).
+     *     ``restored_from`` is set when the version is a rollback to an earlier one.
+     */
+    FileVersion: {
+      /** File Id */
+      file_id: string;
+      /** Version */
+      version: number;
+      /** Workspace Path */
+      workspace_path: string;
+      /** Content Hash */
+      content_hash: string;
+      /** Size Bytes */
+      size_bytes: number;
+      /**
+       * Source
+       * @enum {string}
+       */
+      source: "persona_self" | "user" | "system";
+      /** Actor */
+      actor: string;
+      /** Conversation Id */
+      conversation_id?: string | null;
+      /**
+       * Operations
+       * @default []
+       */
+      operations: {
+        [key: string]: unknown;
+      }[];
+      /** Restored From */
+      restored_from?: number | null;
+      /**
+       * Created At
+       * Format: date-time
+       */
+      created_at: string;
+    };
+    /**
+     * FileVersions
+     * @description Every version of a file, oldest first.
+     */
+    FileVersions: {
+      file: components["schemas"]["FileRef"];
+      /** Versions */
+      versions: components["schemas"]["FileVersion"][];
+    };
+    /**
+     * FillFields
+     * @description Fill form fields, saved incrementally so the original bytes are kept (D-FV0-14).
+     */
+    FillFields: {
+      /**
+       * @description discriminator enum property added by openapi-typescript
+       * @enum {string}
+       */
+      op: "fill_fields";
+      /** Fields */
+      fields: components["schemas"]["FieldFill"][];
     };
     /**
      * FireEvent
@@ -4048,6 +4467,111 @@ export interface components {
        * @enum {string}
        */
       dial: "off" | "propose_only" | "act_within_envelope";
+    };
+    /**
+     * InsertLines
+     * @description Insert ``lines`` before line ``before_line`` (one past the last line appends).
+     */
+    InsertLines: {
+      /**
+       * @description discriminator enum property added by openapi-typescript
+       * @enum {string}
+       */
+      op: "insert_lines";
+      /** Before Line */
+      before_line: number;
+      /** Lines */
+      lines: string[];
+    };
+    /**
+     * InsertParagraphAfter
+     * @description Insert a paragraph after ``paragraph``, in that paragraph's style.
+     */
+    InsertParagraphAfter: {
+      /**
+       * @description discriminator enum property added by openapi-typescript
+       * @enum {string}
+       */
+      op: "insert_paragraph_after";
+      /** Paragraph */
+      paragraph: number;
+      /** Text */
+      text: string;
+    };
+    /**
+     * InsertRow
+     * @description Insert a row before row ``before_row``.
+     */
+    InsertRow: {
+      /**
+       * @description discriminator enum property added by openapi-typescript
+       * @enum {string}
+       */
+      op: "insert_row";
+      /** Before Row */
+      before_row: number;
+      /** Cells */
+      cells: string[];
+    };
+    /** JsonDelete */
+    JsonDelete: {
+      /**
+       * @description discriminator enum property added by openapi-typescript
+       * @enum {string}
+       */
+      op: "delete";
+      /** Pointer */
+      pointer: string;
+    };
+    /** JsonEdit */
+    JsonEdit: {
+      /** Base Version */
+      base_version: number;
+      /**
+       * @description discriminator enum property added by openapi-typescript
+       * @enum {string}
+       */
+      kind: "json";
+      /** Operations */
+      operations: (
+        | components["schemas"]["JsonSet"]
+        | components["schemas"]["JsonDelete"]
+        | components["schemas"]["JsonInsert"]
+      )[];
+    };
+    /**
+     * JsonInsert
+     * @description Insert into an array at ``pointer``: its last token is an index, or ``-`` for the end.
+     *
+     *     The index counts from 0, as RFC 6901 defines it: the only 0-based position here.
+     */
+    JsonInsert: {
+      /**
+       * @description discriminator enum property added by openapi-typescript
+       * @enum {string}
+       */
+      op: "insert";
+      /** Pointer */
+      pointer: string;
+      /** Value */
+      value: string;
+    };
+    /**
+     * JsonSet
+     * @description Set the value at ``pointer`` (an existing member, or a new key of an object).
+     *
+     *     ``value`` is JSON text, so a number keeps exactly the digits it is sent with.
+     */
+    JsonSet: {
+      /**
+       * @description discriminator enum property added by openapi-typescript
+       * @enum {string}
+       */
+      op: "set";
+      /** Pointer */
+      pointer: string;
+      /** Value */
+      value: string;
     };
     JsonValue: unknown;
     /**
@@ -4386,6 +4910,22 @@ export interface components {
       /** Error */
       error?: string | null;
     };
+    /** MarkdownEdit */
+    MarkdownEdit: {
+      /** Base Version */
+      base_version: number;
+      /**
+       * @description discriminator enum property added by openapi-typescript
+       * @enum {string}
+       */
+      kind: "md";
+      /** Operations */
+      operations: (
+        | components["schemas"]["ReplaceLines"]
+        | components["schemas"]["InsertLines"]
+        | components["schemas"]["AppendText"]
+      )[];
+    };
     /**
      * MemoryCorrectionRequest
      * @description Correct a Memory node's content (Spec K5, K5-D-7 / K5-D-5).
@@ -4691,6 +5231,21 @@ export interface components {
       };
     };
     /**
+     * MoveSlide
+     * @description Move slide ``slide`` so it becomes slide ``to_position``. Slides are never deleted.
+     */
+    MoveSlide: {
+      /**
+       * @description discriminator enum property added by openapi-typescript
+       * @enum {string}
+       */
+      op: "move_slide";
+      /** Slide */
+      slide: number;
+      /** To Position */
+      to_position: number;
+    };
+    /**
      * NavCountsResponse
      * @description The owner-scoped totals behind the sidebar nav badges (R9-010).
      *
@@ -4868,6 +5423,18 @@ export interface components {
       granted_credits: number;
       /** Expiry Months */
       expiry_months: number;
+    };
+    /** PdfEdit */
+    PdfEdit: {
+      /** Base Version */
+      base_version: number;
+      /**
+       * @description discriminator enum property added by openapi-typescript
+       * @enum {string}
+       */
+      kind: "pdf";
+      /** Operations */
+      operations: components["schemas"]["FillFields"][];
     };
     /**
      * PersonaCapabilities
@@ -5231,6 +5798,40 @@ export interface components {
       /** Images */
       images?: components["schemas"]["ImageRef"][] | null;
     };
+    /** PptxEdit */
+    PptxEdit: {
+      /** Base Version */
+      base_version: number;
+      /**
+       * @description discriminator enum property added by openapi-typescript
+       * @enum {string}
+       */
+      kind: "pptx";
+      /** Operations */
+      operations: (
+        | components["schemas"]["PptxReplaceRunText"]
+        | components["schemas"]["AddSlide"]
+        | components["schemas"]["MoveSlide"]
+      )[];
+    };
+    /** PptxReplaceRunText */
+    PptxReplaceRunText: {
+      /**
+       * @description discriminator enum property added by openapi-typescript
+       * @enum {string}
+       */
+      op: "replace_run_text";
+      /** Slide */
+      slide: number;
+      /** Shape Id */
+      shape_id: number;
+      /** Paragraph */
+      paragraph: number;
+      /** Run */
+      run: number;
+      /** Text */
+      text: string;
+    };
     /**
      * RecurrenceKind
      * @description The picker's top-level recurrence categories (the humane vocabulary, A8-D-1).
@@ -5324,6 +5925,55 @@ export interface components {
        */
       round: number;
     };
+    /** RenameSheet */
+    RenameSheet: {
+      /**
+       * @description discriminator enum property added by openapi-typescript
+       * @enum {string}
+       */
+      op: "rename_sheet";
+      /** Sheet */
+      sheet: string;
+      /** New Name */
+      new_name: string;
+    };
+    /**
+     * ReplaceLines
+     * @description Replace lines ``start_line`` to ``end_line`` (inclusive) with ``lines`` (none deletes).
+     */
+    ReplaceLines: {
+      /**
+       * @description discriminator enum property added by openapi-typescript
+       * @enum {string}
+       */
+      op: "replace_lines";
+      /** Start Line */
+      start_line: number;
+      /** End Line */
+      end_line: number;
+      /**
+       * Lines
+       * @default []
+       */
+      lines: string[];
+    };
+    /**
+     * ReplaceText
+     * @description Replace ``find`` with ``replace`` in a paragraph, only if the match lies in one run.
+     */
+    ReplaceText: {
+      /**
+       * @description discriminator enum property added by openapi-typescript
+       * @enum {string}
+       */
+      op: "replace_text";
+      /** Paragraph */
+      paragraph: number;
+      /** Find */
+      find: string;
+      /** Replace */
+      replace: string;
+    };
     /**
      * ReschedulePreview
      * @description The engine's preview of a proposed calendar reschedule (no write).
@@ -5339,12 +5989,34 @@ export interface components {
       quiet_hours_offer: string | null;
     };
     /**
+     * ResolvedRef
+     * @description What a workspace ref names (D-FV0-03): the file, the version it is, and the head.
+     *
+     *     A card in chat history keeps the ref it was given, so it opens the version it showed;
+     *     ``file.head_version`` says whether a newer one exists.
+     */
+    ResolvedRef: {
+      file: components["schemas"]["FileRef"];
+      /** Version */
+      version: number;
+    };
+    /**
      * RespondToRunRequest
      * @description Answer an ask-user question raised by a running agentic loop (§5.3).
      */
     RespondToRunRequest: {
       /** Answer */
       answer: string;
+    };
+    /**
+     * Rollback
+     * @description Make a new head whose bytes are version ``to_version``'s (D-FV0-19).
+     */
+    Rollback: {
+      /** Base Version */
+      base_version: number;
+      /** To Version */
+      to_version: number;
     };
     /**
      * RunListResponse
@@ -5512,6 +6184,35 @@ export interface components {
       timezone: string;
     };
     /**
+     * SetCell
+     * @description Set the cell at ``row`` and ``column`` (both from 1). Other cells keep their bytes.
+     */
+    SetCell: {
+      /**
+       * @description discriminator enum property added by openapi-typescript
+       * @enum {string}
+       */
+      op: "set_cell";
+      /** Row */
+      row: number;
+      /** Column */
+      column: number;
+      /** Value */
+      value: string;
+    };
+    /** SetCells */
+    SetCells: {
+      /**
+       * @description discriminator enum property added by openapi-typescript
+       * @enum {string}
+       */
+      op: "set_cells";
+      /** Sheet */
+      sheet: string;
+      /** Cells */
+      cells: components["schemas"]["CellWrite"][];
+    };
+    /**
      * SetConsentRequest
      * @description Set a persona's auto-dispatch consent (spec 21 T09, D-21-7/2).
      *
@@ -5537,6 +6238,22 @@ export interface components {
     SetSkillConsentRequest: {
       /** Granted */
       granted: boolean;
+    };
+    /** SetTableCell */
+    SetTableCell: {
+      /**
+       * @description discriminator enum property added by openapi-typescript
+       * @enum {string}
+       */
+      op: "set_table_cell";
+      /** Table */
+      table: number;
+      /** Row */
+      row: number;
+      /** Column */
+      column: number;
+      /** Text */
+      text: string;
     };
     /**
      * SpecialitySummary
@@ -5816,6 +6533,22 @@ export interface components {
       updated_at: string;
       /** Stuck Cause */
       stuck_cause?: string | null;
+    };
+    /** TextEdit */
+    TextEdit: {
+      /** Base Version */
+      base_version: number;
+      /**
+       * @description discriminator enum property added by openapi-typescript
+       * @enum {string}
+       */
+      kind: "txt";
+      /** Operations */
+      operations: (
+        | components["schemas"]["ReplaceLines"]
+        | components["schemas"]["InsertLines"]
+        | components["schemas"]["AppendText"]
+      )[];
     };
     /**
      * ToolRecommendation
@@ -6142,6 +6875,22 @@ export interface components {
       kind: string;
       /** State */
       state: string;
+    };
+    /** XlsxEdit */
+    XlsxEdit: {
+      /** Base Version */
+      base_version: number;
+      /**
+       * @description discriminator enum property added by openapi-typescript
+       * @enum {string}
+       */
+      kind: "xlsx";
+      /** Operations */
+      operations: (
+        | components["schemas"]["SetCells"]
+        | components["schemas"]["AddSheet"]
+        | components["schemas"]["RenameSheet"]
+      )[];
     };
   };
   responses: never;
@@ -8062,7 +8811,9 @@ export interface operations {
   };
   delete_artifact_v1_personas__persona_id__artifacts__ref__delete: {
     parameters: {
-      query?: never;
+      query?: {
+        conversation_id?: string | null;
+      };
       header?: never;
       path: {
         persona_id: string;
@@ -8074,6 +8825,252 @@ export interface operations {
     responses: {
       /** @description Successful Response */
       204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  resolve_file_v1_personas__persona_id__files_resolve_get: {
+    parameters: {
+      query: {
+        ref: string;
+        conversation_id?: string | null;
+      };
+      header?: never;
+      path: {
+        persona_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ResolvedRef"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  get_file_v1_personas__persona_id__files__file_id__get: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        persona_id: string;
+        file_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["FileDetail"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  list_file_versions_v1_personas__persona_id__files__file_id__versions_get: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        persona_id: string;
+        file_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["FileVersions"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  get_file_version_content_v1_personas__persona_id__files__file_id__versions__version__content_get: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        persona_id: string;
+        file_id: string;
+        version: number;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description The version's bytes, typed by its name's extension. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/octet-stream": unknown;
+        };
+      };
+      /** @description An office file that fails its structure check; nothing sent. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+    };
+  };
+  edit_file_v1_personas__persona_id__files__file_id__edits_post: {
+    parameters: {
+      query?: {
+        conversation_id?: string | null;
+      };
+      header?: never;
+      path: {
+        persona_id: string;
+        file_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json":
+          | components["schemas"]["TextEdit"]
+          | components["schemas"]["MarkdownEdit"]
+          | components["schemas"]["CsvEdit"]
+          | components["schemas"]["JsonEdit"]
+          | components["schemas"]["XlsxEdit"]
+          | components["schemas"]["DocxEdit"]
+          | components["schemas"]["PptxEdit"]
+          | components["schemas"]["PdfEdit"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EditResult"];
+        };
+      };
+      /** @description Refused by the consent gate (never for the user's own edit). */
+      403: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description ``base_version`` is not the head; the context carries it. */
+      409: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description The file, or the edit, is too large. */
+      413: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description The edit is refused, with its reason and sentence. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+    };
+  };
+  rollback_file_v1_personas__persona_id__files__file_id__rollback_post: {
+    parameters: {
+      query?: {
+        conversation_id?: string | null;
+      };
+      header?: never;
+      path: {
+        persona_id: string;
+        file_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["Rollback"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EditResult"];
+        };
+      };
+      /** @description No such file, or no such earlier version. */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description ``base_version`` is not the head; the context carries it. */
+      409: {
         headers: {
           [name: string]: unknown;
         };

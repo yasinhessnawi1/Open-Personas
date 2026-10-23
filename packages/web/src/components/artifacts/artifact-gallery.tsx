@@ -23,6 +23,7 @@ import { useNotify } from "@/components/providers/notification-provider";
 import { AuthedImage } from "@/components/ui/authed-image";
 import { Button } from "@/components/ui/button";
 import { useApi } from "@/lib/api/use-api";
+import { deleteArtifact } from "@/lib/artifact-delete";
 import { cn } from "@/lib/utils";
 
 interface ArtifactMetadataView {
@@ -224,9 +225,7 @@ export function ArtifactGallery({ personaId, initial }: ArtifactGalleryProps) {
     if (!ok) return;
     setDeleting(item.ref);
     try {
-      await api.DELETE("/v1/personas/{persona_id}/artifacts/{ref}", {
-        params: { path: { persona_id: personaId, ref: item.ref } },
-      });
+      await deleteArtifact(api, personaId, item);
       notify({ level: "success", title: tn("deleted", { name }) });
       // Reflect immediately (the sheet has no server re-render cycle).
       setRemoved((prev) => new Set(prev).add(item.ref));

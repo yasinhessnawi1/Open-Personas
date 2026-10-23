@@ -14,6 +14,7 @@ import type { ReactNode } from "react";
 import { ToastProvider } from "@/components/patterns/toast";
 import { NameNudge } from "@/components/profile/name-nudge";
 import { ConfirmProvider } from "@/components/providers/confirm-provider";
+import { FileVersionRefresh } from "@/components/providers/file-version-refresh";
 import { MeEventsProvider } from "@/components/providers/me-events-provider";
 import { MeLiveRefresh } from "@/components/providers/me-live-refresh";
 import { NotificationProvider } from "@/components/providers/notification-provider";
@@ -72,6 +73,8 @@ export async function AppShell({
         {/* Spec A11: a background message.delivered re-orders the sidebar list (soft
             refresh; client chat state preserved). */}
         <MeLiveRefresh />
+        {/* Spec FV0 T14: a committed file version refetches the Files panel. */}
+        <FileVersionRefresh />
         {/* Spec P6 (D4-e): the durable cross-device feed, polled once for the app;
             the bell renders it unioned with the client useNotify() feed. A11 makes
             this feed LIVE (the bell updates without waiting for the poll). */}

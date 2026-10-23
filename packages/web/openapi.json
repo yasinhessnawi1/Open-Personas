@@ -2194,7 +2194,7 @@
       "get": {
         "tags": ["health"],
         "summary": "Healthz",
-        "description": "Readiness: DB connectivity + background-worker liveness.",
+        "description": "Readiness: DB connectivity, background-worker liveness, the document indexer.",
         "operationId": "healthz_healthz_get",
         "responses": {
           "200": {
@@ -2716,11 +2716,446 @@
               "type": "string",
               "title": "Ref"
             }
+          },
+          {
+            "name": "conversation_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 200
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Conversation Id"
+            }
           }
         ],
         "responses": {
           "204": {
             "description": "Successful Response"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/personas/{persona_id}/files/resolve": {
+      "get": {
+        "tags": ["files"],
+        "summary": "Resolve File",
+        "description": "The file and version ``ref`` names; registers a file from before FV0 the first time.",
+        "operationId": "resolve_file_v1_personas__persona_id__files_resolve_get",
+        "parameters": [
+          {
+            "name": "persona_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Persona Id"
+            }
+          },
+          {
+            "name": "ref",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024,
+              "title": "Ref"
+            }
+          },
+          {
+            "name": "conversation_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 128
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Conversation Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResolvedRef"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/personas/{persona_id}/files/{file_id}": {
+      "get": {
+        "tags": ["files"],
+        "summary": "Get File",
+        "description": "The file and its head version.",
+        "operationId": "get_file_v1_personas__persona_id__files__file_id__get",
+        "parameters": [
+          {
+            "name": "persona_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Persona Id"
+            }
+          },
+          {
+            "name": "file_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "File Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FileDetail"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/personas/{persona_id}/files/{file_id}/versions": {
+      "get": {
+        "tags": ["files"],
+        "summary": "List File Versions",
+        "description": "Every version of the file, oldest first.",
+        "operationId": "list_file_versions_v1_personas__persona_id__files__file_id__versions_get",
+        "parameters": [
+          {
+            "name": "persona_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Persona Id"
+            }
+          },
+          {
+            "name": "file_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "File Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FileVersions"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/personas/{persona_id}/files/{file_id}/versions/{version}/content": {
+      "get": {
+        "tags": ["files"],
+        "summary": "Get File Version Content",
+        "description": "Version ``version``'s bytes, by the uploads serve route's rules.",
+        "operationId": "get_file_version_content_v1_personas__persona_id__files__file_id__versions__version__content_get",
+        "parameters": [
+          {
+            "name": "persona_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Persona Id"
+            }
+          },
+          {
+            "name": "file_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "File Id"
+            }
+          },
+          {
+            "name": "version",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Version"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The version's bytes, typed by its name's extension.",
+            "content": {
+              "application/octet-stream": {}
+            }
+          },
+          "422": {
+            "description": "An office file that fails its structure check; nothing sent."
+          }
+        }
+      }
+    },
+    "/v1/personas/{persona_id}/files/{file_id}/edits": {
+      "post": {
+        "tags": ["files"],
+        "summary": "Edit File",
+        "description": "Apply the kind's ``FileEdit`` to the head, as the user.",
+        "operationId": "edit_file_v1_personas__persona_id__files__file_id__edits_post",
+        "parameters": [
+          {
+            "name": "persona_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Persona Id"
+            }
+          },
+          {
+            "name": "file_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "File Id"
+            }
+          },
+          {
+            "name": "conversation_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 128
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Conversation Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/TextEdit"
+                  },
+                  {
+                    "$ref": "#/components/schemas/MarkdownEdit"
+                  },
+                  {
+                    "$ref": "#/components/schemas/CsvEdit"
+                  },
+                  {
+                    "$ref": "#/components/schemas/JsonEdit"
+                  },
+                  {
+                    "$ref": "#/components/schemas/XlsxEdit"
+                  },
+                  {
+                    "$ref": "#/components/schemas/DocxEdit"
+                  },
+                  {
+                    "$ref": "#/components/schemas/PptxEdit"
+                  },
+                  {
+                    "$ref": "#/components/schemas/PdfEdit"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "kind",
+                  "mapping": {
+                    "txt": "#/components/schemas/TextEdit",
+                    "md": "#/components/schemas/MarkdownEdit",
+                    "csv": "#/components/schemas/CsvEdit",
+                    "json": "#/components/schemas/JsonEdit",
+                    "xlsx": "#/components/schemas/XlsxEdit",
+                    "docx": "#/components/schemas/DocxEdit",
+                    "pptx": "#/components/schemas/PptxEdit",
+                    "pdf": "#/components/schemas/PdfEdit"
+                  }
+                },
+                "title": "Edit"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EditResult"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "``base_version`` is not the head; the context carries it."
+          },
+          "403": {
+            "description": "Refused by the consent gate (never for the user's own edit)."
+          },
+          "413": {
+            "description": "The file, or the edit, is too large."
+          },
+          "422": {
+            "description": "The edit is refused, with its reason and sentence."
+          }
+        }
+      }
+    },
+    "/v1/personas/{persona_id}/files/{file_id}/rollback": {
+      "post": {
+        "tags": ["files"],
+        "summary": "Rollback File",
+        "description": "Make a new head with version ``to_version``'s bytes, as the user.",
+        "operationId": "rollback_file_v1_personas__persona_id__files__file_id__rollback_post",
+        "parameters": [
+          {
+            "name": "persona_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Persona Id"
+            }
+          },
+          {
+            "name": "file_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "File Id"
+            }
+          },
+          {
+            "name": "conversation_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 128
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Conversation Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Rollback"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EditResult"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "``base_version`` is not the head; the context carries it."
+          },
+          "404": {
+            "description": "No such file, or no such earlier version."
           },
           "422": {
             "description": "Validation Error",
@@ -5116,6 +5551,98 @@
         "title": "ActiveTurnResponse",
         "description": "The in-progress assistant turn for a conversation (Spec P1 reattach surface).\n\nReturned by ``GET /conversations/{id}/active-turn`` so the web client detects\na live turn on return and seeds the partial \u2014 the accumulated ``content`` plus\nthe tool/text interleave in ``stream_events`` (the persisted checkpoint shape)\n\u2014 before resubscribing to the live tail at ``\u2026/active-turn/events``. A 404\nmeans there is no active turn (all messages are terminal). ``stream_events``\nis the DB checkpoint shape, NOT the core ``ConversationMessage`` model (the\nbyte-for-byte dump corpus is untouched)."
       },
+      "AddSheet": {
+        "properties": {
+          "op": {
+            "type": "string",
+            "const": "add_sheet",
+            "title": "Op",
+            "default": "add_sheet"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "position": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Position"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["name"],
+        "title": "AddSheet",
+        "description": "Add a sheet called ``name``, as sheet number ``position`` (the last if unset)."
+      },
+      "AddSlide": {
+        "properties": {
+          "op": {
+            "type": "string",
+            "const": "add_slide",
+            "title": "Op",
+            "default": "add_slide"
+          },
+          "layout": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Layout"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 32767
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["layout"],
+        "title": "AddSlide",
+        "description": "Add a slide at the end, from layout number ``layout``, with an optional title."
+      },
+      "AddTableRow": {
+        "properties": {
+          "op": {
+            "type": "string",
+            "const": "add_table_row",
+            "title": "Op",
+            "default": "add_table_row"
+          },
+          "table": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Table"
+          },
+          "cells": {
+            "items": {
+              "type": "string",
+              "maxLength": 32767
+            },
+            "type": "array",
+            "minItems": 1,
+            "title": "Cells"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["table", "cells"],
+        "title": "AddTableRow",
+        "description": "Add a row at the end of a table, shaped like its last row. Rows are never removed."
+      },
       "AdoptCatalogAppRequest": {
         "properties": {
           "catalog_name": {
@@ -5142,6 +5669,50 @@
         "required": ["catalog_name"],
         "title": "AdoptCatalogAppRequest",
         "description": "Self-adopt a catalog app for a persona (Spec N4, the B2-\u2462 setup-form target).\n\nThe connection ``url`` and ``auth_method`` are derived from the catalog entry\nserver-side (N4-D-10 \u2014 the catalog is the trust anchor for *where* it connects); the\ncaller supplies ONLY ``credential`` (when the app declares a secret). ``credential`` is\n``repr=False`` (redacted in logs), encrypted at rest via the store, and NEVER returned."
+      },
+      "AppendRow": {
+        "properties": {
+          "op": {
+            "type": "string",
+            "const": "append_row",
+            "title": "Op",
+            "default": "append_row"
+          },
+          "cells": {
+            "items": {
+              "type": "string",
+              "maxLength": 32767
+            },
+            "type": "array",
+            "minItems": 1,
+            "title": "Cells"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["cells"],
+        "title": "AppendRow"
+      },
+      "AppendText": {
+        "properties": {
+          "op": {
+            "type": "string",
+            "const": "append_text",
+            "title": "Op",
+            "default": "append_text"
+          },
+          "text": {
+            "type": "string",
+            "maxLength": 32767,
+            "minLength": 1,
+            "title": "Text"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["text"],
+        "title": "AppendText",
+        "description": "Append ``text`` at the end, as written (it may hold line breaks; the file's ending is used)."
       },
       "ApprovalDecisionRequest": {
         "properties": {
@@ -5774,6 +6345,53 @@
         "title": "CallSummary",
         "description": "A finished (or in-progress) voice call in the Calls history (Spec V9, V9-D-5).\n\nThe durable call envelope read from the ``calls`` table (V9-D-3: the\ncall-record is the Calls-membership key, NOT ``origin``). ``conversation_id``\nwires each call to its saved transcript \u2014 the spoken turns now persist as\n``messages`` (V9-D-1/D-2), so ``GET /v1/conversations/{conversation_id}``\nrenders them under the same thread UI as a text chat.\n\nAttributes:\n    call_id: The call-record id.\n    conversation_id: The conversation this call ran on \u2014 the transcript link.\n    persona_id: The persona on the call (the web resolves the display name /\n        avatar, as it does for ``ConversationSummary``).\n    title: The call's transcript-derived title (R9-028) \u2014 the SAME\n        ``conversations.title`` column ``ConversationSummary`` carries\n        (joined in, the ``calls`` table has no title column of its own).\n        ``''`` until R9-020's title machinery (turn-end threshold or the\n        R9-028 voice session-end leg) has run at least once.\n    started_at: When the call went active (UTC-aware); list order is by this\n        field descending.\n    ended_at: When the session was torn down; ``None`` while live / on a\n        crash. This can be later than the conversation's own end when a room\n        lingers or a worker drains, so it is NOT the call's length.\n    duration_s: Stored whole-second duration of the CONVERSATION (R9-202),\n        measured to the caller leaving the room or, failing that, the last\n        committed turn. ``None`` until the call ends. The room's full\n        lifetime stays available as ``ended_at - started_at``.\n    end_reason: Why the call ended; ``None`` while live. ``user_hangup`` the\n        caller left, ``exhausted`` the credit cutoff ended it, ``shutdown``\n        the worker was drained or redeployed, ``error`` it crashed,\n        ``disconnect`` the room ended with no departure seen."
       },
+      "CellWrite": {
+        "properties": {
+          "ref": {
+            "type": "string",
+            "pattern": "^[A-Z]{1,3}[1-9][0-9]{0,6}$",
+            "title": "Ref"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 32767
+              },
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "integer"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Value"
+          },
+          "formula": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 32767
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Formula"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["ref"],
+        "title": "CellWrite",
+        "description": "One cell: a value (text, a number, true or false; None empties it) or a formula.\n\nA formula starts with ``=`` and is stored as text; nothing evaluates it (D-FV0-12)."
+      },
       "ChannelContext": {
         "properties": {
           "platform": {
@@ -6182,6 +6800,75 @@
         "title": "CreditsResponse",
         "description": "The user's current credit balance.\n\n``low_balance`` is True when the balance is below the caller's PER-PLAN warning\nline (Spec M4 T8 \u2014 20% of the plan's included allowance: Free 60, Plus 400,\nPro 1200; the flat 10 000 threshold is retired). The web app uses it to surface\nthe under-limit warning (D-11-12)."
       },
+      "CsvEdit": {
+        "properties": {
+          "base_version": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Base Version"
+          },
+          "kind": {
+            "type": "string",
+            "const": "csv",
+            "title": "Kind",
+            "default": "csv"
+          },
+          "operations": {
+            "items": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/SetCell"
+                },
+                {
+                  "$ref": "#/components/schemas/InsertRow"
+                },
+                {
+                  "$ref": "#/components/schemas/AppendRow"
+                },
+                {
+                  "$ref": "#/components/schemas/DeleteRow"
+                }
+              ],
+              "discriminator": {
+                "propertyName": "op",
+                "mapping": {
+                  "append_row": "#/components/schemas/AppendRow",
+                  "delete_row": "#/components/schemas/DeleteRow",
+                  "insert_row": "#/components/schemas/InsertRow",
+                  "set_cell": "#/components/schemas/SetCell"
+                }
+              }
+            },
+            "type": "array",
+            "maxItems": 200,
+            "minItems": 1,
+            "title": "Operations"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["base_version", "operations"],
+        "title": "CsvEdit"
+      },
+      "DeleteRow": {
+        "properties": {
+          "op": {
+            "type": "string",
+            "const": "delete_row",
+            "title": "Op",
+            "default": "delete_row"
+          },
+          "row": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Row"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["row"],
+        "title": "DeleteRow"
+      },
       "DigestItem": {
         "properties": {
           "persona_id": {
@@ -6390,6 +7077,41 @@
               }
             ],
             "title": "Chunks Indexed"
+          },
+          "file_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "File Id"
+          },
+          "file_version": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "File Version"
+          },
+          "chunks_total": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chunks Total"
           }
         },
         "additionalProperties": false,
@@ -6407,6 +7129,90 @@
         "title": "DocumentRef",
         "description": "Reference to an attached document \u2014 the API-boundary type.\n\nPersisted alongside the original file as a ``{doc_ref}.meta.json``\nsidecar in the workspace. Returned by :func:`upload`,\n:func:`list_for_conversation`, and (via JSON) the API GET endpoint\n(T18). Carries the metadata T14/T15/T16 need to render the prompt\nsections + the synopsis."
       },
+      "DocxEdit": {
+        "properties": {
+          "base_version": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Base Version"
+          },
+          "kind": {
+            "type": "string",
+            "const": "docx",
+            "title": "Kind",
+            "default": "docx"
+          },
+          "operations": {
+            "items": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/DocxReplaceRunText"
+                },
+                {
+                  "$ref": "#/components/schemas/ReplaceText"
+                },
+                {
+                  "$ref": "#/components/schemas/InsertParagraphAfter"
+                },
+                {
+                  "$ref": "#/components/schemas/SetTableCell"
+                },
+                {
+                  "$ref": "#/components/schemas/AddTableRow"
+                }
+              ],
+              "discriminator": {
+                "propertyName": "op",
+                "mapping": {
+                  "add_table_row": "#/components/schemas/AddTableRow",
+                  "insert_paragraph_after": "#/components/schemas/InsertParagraphAfter",
+                  "replace_run_text": "#/components/schemas/DocxReplaceRunText",
+                  "replace_text": "#/components/schemas/ReplaceText",
+                  "set_table_cell": "#/components/schemas/SetTableCell"
+                }
+              }
+            },
+            "type": "array",
+            "maxItems": 200,
+            "minItems": 1,
+            "title": "Operations"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["base_version", "operations"],
+        "title": "DocxEdit"
+      },
+      "DocxReplaceRunText": {
+        "properties": {
+          "op": {
+            "type": "string",
+            "const": "replace_run_text",
+            "title": "Op",
+            "default": "replace_run_text"
+          },
+          "paragraph": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Paragraph"
+          },
+          "run": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Run"
+          },
+          "text": {
+            "type": "string",
+            "maxLength": 32767,
+            "title": "Text"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["paragraph", "run", "text"],
+        "title": "DocxReplaceRunText",
+        "description": "Replace one run's text; the run keeps its formatting."
+      },
       "EditMessageRequest": {
         "properties": {
           "content": {
@@ -6420,6 +7226,25 @@
         "required": ["content"],
         "title": "EditMessageRequest",
         "description": "Edit the LAST user message's content + immediately re-run (R9-025 leg C).\n\n``content`` is bounded the same way :class:`PostMessageRequest`'s is\n(non-blank; ``min_length=1`` is the whole bound \u2014 the API has never capped a\nmessage's max length beyond that). v1 is text-only: no ``images`` /\n``channel`` fields \u2014 editing only ever changes the wording, never the\nattachments (see ``chat_service.edit_and_rerun_turn``'s module docstring for\nthe supersede+new-row representation decision)."
+      },
+      "EditResult": {
+        "properties": {
+          "file": {
+            "$ref": "#/components/schemas/FileRef"
+          },
+          "version": {
+            "$ref": "#/components/schemas/FileVersion"
+          },
+          "changed": {
+            "type": "boolean",
+            "title": "Changed"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["file", "version", "changed"],
+        "title": "EditResult",
+        "description": "The outcome of an edit or a rollback: the file at its new head, and that version.\n\n``changed`` is false when the operations left the bytes as they were; no version is\nmade then, and ``version`` is the unchanged head."
       },
       "EpisodicGistView": {
         "properties": {
@@ -6508,6 +7333,276 @@
         "required": ["gists"],
         "title": "EpisodicWindowResponse",
         "description": "The episodic browser's gist-layer window for one persona (Spec K11, D-K11-5).\n\n``available`` mirrors :class:`MemoryWindowResponse` (Spec K5): distinguishes *no\nusable episodic backend* (community/off edition) from *no memories yet*. Newest-\nfirst when ``q`` is omitted; a ``q`` search runs ``episodic.query`` (the exact\nrecall method the chat/voice loop calls) and reports each hit's COVERING gist\n(deduplicated, in hit order) \u2014 the browser stays gist-granular even under search."
+      },
+      "FieldFill": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Name"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 32767
+              },
+              {
+                "type": "boolean"
+              }
+            ],
+            "title": "Value"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["name", "value"],
+        "title": "FieldFill",
+        "description": "One field: text for a text field, true or false for a checkbox."
+      },
+      "FileDetail": {
+        "properties": {
+          "file": {
+            "$ref": "#/components/schemas/FileRef"
+          },
+          "head": {
+            "$ref": "#/components/schemas/FileVersion"
+          }
+        },
+        "type": "object",
+        "required": ["file", "head"],
+        "title": "FileDetail",
+        "description": "A file and its head version."
+      },
+      "FileRef": {
+        "properties": {
+          "file_id": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "File Id"
+          },
+          "persona_id": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Persona Id"
+          },
+          "conversation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Conversation Id"
+          },
+          "origin": {
+            "type": "string",
+            "enum": ["produced", "uploaded"],
+            "title": "Origin"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "txt",
+              "md",
+              "csv",
+              "json",
+              "xlsx",
+              "docx",
+              "pptx",
+              "pdf",
+              "other"
+            ],
+            "title": "Kind"
+          },
+          "display_name": {
+            "type": "string",
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Display Name"
+          },
+          "media_type": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Media Type"
+          },
+          "head_version": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Head Version"
+          },
+          "document_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Document Ref"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Updated At"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "file_id",
+          "persona_id",
+          "origin",
+          "kind",
+          "display_name",
+          "media_type",
+          "head_version",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "FileRef",
+        "description": "A file, at its head.\n\n``conversation_id`` is the conversation the file came from, if any. ``document_ref`` is\nset for a conversation document: one the user uploaded, or one made for the\nconversation (Turn-into-file, ruling U3 of 2026-10-22). It is that document's doc\nref, which its chunks, its index and the turn know it by."
+      },
+      "FileVersion": {
+        "properties": {
+          "file_id": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "File Id"
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Version"
+          },
+          "workspace_path": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Workspace Path"
+          },
+          "content_hash": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$",
+            "title": "Content Hash"
+          },
+          "size_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Size Bytes"
+          },
+          "source": {
+            "type": "string",
+            "enum": ["persona_self", "user", "system"],
+            "title": "Source"
+          },
+          "actor": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Actor"
+          },
+          "conversation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Conversation Id"
+          },
+          "operations": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Operations",
+            "default": []
+          },
+          "restored_from": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Restored From"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "file_id",
+          "version",
+          "workspace_path",
+          "content_hash",
+          "size_bytes",
+          "source",
+          "actor",
+          "created_at"
+        ],
+        "title": "FileVersion",
+        "description": "One version of a file: where its bytes are, who made it, and how.\n\n``operations`` is the edit that made it, as the operations' JSON (empty for version 1).\n``restored_from`` is set when the version is a rollback to an earlier one."
+      },
+      "FileVersions": {
+        "properties": {
+          "file": {
+            "$ref": "#/components/schemas/FileRef"
+          },
+          "versions": {
+            "items": {
+              "$ref": "#/components/schemas/FileVersion"
+            },
+            "type": "array",
+            "title": "Versions"
+          }
+        },
+        "type": "object",
+        "required": ["file", "versions"],
+        "title": "FileVersions",
+        "description": "Every version of a file, oldest first."
+      },
+      "FillFields": {
+        "properties": {
+          "op": {
+            "type": "string",
+            "const": "fill_fields",
+            "title": "Op",
+            "default": "fill_fields"
+          },
+          "fields": {
+            "items": {
+              "$ref": "#/components/schemas/FieldFill"
+            },
+            "type": "array",
+            "minItems": 1,
+            "title": "Fields"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["fields"],
+        "title": "FillFields",
+        "description": "Fill form fields, saved incrementally so the original bytes are kept (D-FV0-14)."
       },
       "FireEvent": {
         "properties": {
@@ -6841,6 +7936,203 @@
         "required": ["dial"],
         "title": "InitiativeDialRequest",
         "description": "Set a persona's initiative restraint level (Spec A6, B4 \u2014 the dial switch).\n\n``off`` silences the scan, ``propose_only`` converts acts to proposals, ``act_within_envelope``\nlets all-safe plans execute. The level persists regardless of the platform initiative flag; the\nroute reflects whether initiative is globally enabled so the UX is honest about when it acts."
+      },
+      "InsertLines": {
+        "properties": {
+          "op": {
+            "type": "string",
+            "const": "insert_lines",
+            "title": "Op",
+            "default": "insert_lines"
+          },
+          "before_line": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Before Line"
+          },
+          "lines": {
+            "items": {
+              "type": "string",
+              "maxLength": 32767
+            },
+            "type": "array",
+            "minItems": 1,
+            "title": "Lines"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["before_line", "lines"],
+        "title": "InsertLines",
+        "description": "Insert ``lines`` before line ``before_line`` (one past the last line appends)."
+      },
+      "InsertParagraphAfter": {
+        "properties": {
+          "op": {
+            "type": "string",
+            "const": "insert_paragraph_after",
+            "title": "Op",
+            "default": "insert_paragraph_after"
+          },
+          "paragraph": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Paragraph"
+          },
+          "text": {
+            "type": "string",
+            "maxLength": 32767,
+            "title": "Text"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["paragraph", "text"],
+        "title": "InsertParagraphAfter",
+        "description": "Insert a paragraph after ``paragraph``, in that paragraph's style."
+      },
+      "InsertRow": {
+        "properties": {
+          "op": {
+            "type": "string",
+            "const": "insert_row",
+            "title": "Op",
+            "default": "insert_row"
+          },
+          "before_row": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Before Row"
+          },
+          "cells": {
+            "items": {
+              "type": "string",
+              "maxLength": 32767
+            },
+            "type": "array",
+            "minItems": 1,
+            "title": "Cells"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["before_row", "cells"],
+        "title": "InsertRow",
+        "description": "Insert a row before row ``before_row``."
+      },
+      "JsonDelete": {
+        "properties": {
+          "op": {
+            "type": "string",
+            "const": "delete",
+            "title": "Op",
+            "default": "delete"
+          },
+          "pointer": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Pointer"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["pointer"],
+        "title": "JsonDelete"
+      },
+      "JsonEdit": {
+        "properties": {
+          "base_version": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Base Version"
+          },
+          "kind": {
+            "type": "string",
+            "const": "json",
+            "title": "Kind",
+            "default": "json"
+          },
+          "operations": {
+            "items": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/JsonSet"
+                },
+                {
+                  "$ref": "#/components/schemas/JsonDelete"
+                },
+                {
+                  "$ref": "#/components/schemas/JsonInsert"
+                }
+              ],
+              "discriminator": {
+                "propertyName": "op",
+                "mapping": {
+                  "delete": "#/components/schemas/JsonDelete",
+                  "insert": "#/components/schemas/JsonInsert",
+                  "set": "#/components/schemas/JsonSet"
+                }
+              }
+            },
+            "type": "array",
+            "maxItems": 200,
+            "minItems": 1,
+            "title": "Operations"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["base_version", "operations"],
+        "title": "JsonEdit"
+      },
+      "JsonInsert": {
+        "properties": {
+          "op": {
+            "type": "string",
+            "const": "insert",
+            "title": "Op",
+            "default": "insert"
+          },
+          "pointer": {
+            "type": "string",
+            "minLength": 2,
+            "title": "Pointer"
+          },
+          "value": {
+            "type": "string",
+            "maxLength": 32767,
+            "title": "Value"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["pointer", "value"],
+        "title": "JsonInsert",
+        "description": "Insert into an array at ``pointer``: its last token is an index, or ``-`` for the end.\n\nThe index counts from 0, as RFC 6901 defines it: the only 0-based position here."
+      },
+      "JsonSet": {
+        "properties": {
+          "op": {
+            "type": "string",
+            "const": "set",
+            "title": "Op",
+            "default": "set"
+          },
+          "pointer": {
+            "type": "string",
+            "title": "Pointer"
+          },
+          "value": {
+            "type": "string",
+            "maxLength": 32767,
+            "title": "Value"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["pointer", "value"],
+        "title": "JsonSet",
+        "description": "Set the value at ``pointer`` (an existing member, or a new key of an object).\n\n``value`` is JSON text, so a number keeps exactly the digits it is sent with."
       },
       "JsonValue": {},
       "LedgerEntry": {
@@ -7306,6 +8598,52 @@
         "required": ["ok"],
         "title": "MCPServerTestResult",
         "description": "Outcome of a BYO-MCP test-connection (spec 30, D-30-5).\n\n``ok`` true \u2192 ``tools`` lists the discovered tool names (cached on the row).\n``ok`` false \u2192 ``error`` is a short, non-sensitive reason category."
+      },
+      "MarkdownEdit": {
+        "properties": {
+          "base_version": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Base Version"
+          },
+          "kind": {
+            "type": "string",
+            "const": "md",
+            "title": "Kind",
+            "default": "md"
+          },
+          "operations": {
+            "items": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/ReplaceLines"
+                },
+                {
+                  "$ref": "#/components/schemas/InsertLines"
+                },
+                {
+                  "$ref": "#/components/schemas/AppendText"
+                }
+              ],
+              "discriminator": {
+                "propertyName": "op",
+                "mapping": {
+                  "append_text": "#/components/schemas/AppendText",
+                  "insert_lines": "#/components/schemas/InsertLines",
+                  "replace_lines": "#/components/schemas/ReplaceLines"
+                }
+              }
+            },
+            "type": "array",
+            "maxItems": 200,
+            "minItems": 1,
+            "title": "Operations"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["base_version", "operations"],
+        "title": "MarkdownEdit"
       },
       "MemoryCorrectionRequest": {
         "properties": {
@@ -7912,6 +9250,31 @@
         "title": "MorningDigest",
         "description": "The render-agnostic morning review \u2014 the same content the web surface and C0 both render."
       },
+      "MoveSlide": {
+        "properties": {
+          "op": {
+            "type": "string",
+            "const": "move_slide",
+            "title": "Op",
+            "default": "move_slide"
+          },
+          "slide": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Slide"
+          },
+          "to_position": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "To Position"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["slide", "to_position"],
+        "title": "MoveSlide",
+        "description": "Move slide ``slide`` so it becomes slide ``to_position``. Slides are never deleted."
+      },
       "NavCountsResponse": {
         "properties": {
           "personas": {
@@ -8212,6 +9575,44 @@
         ],
         "title": "PaygPackOut",
         "description": "One PAYG credit pack (Spec M5, B3).\n\n``expiry_months`` is exposed deliberately (D-M5-13): a purchased lot really does\nexpire, and the term belongs on screen at the moment of purchase rather than being\ndiscovered after the credits vanish."
+      },
+      "PdfEdit": {
+        "properties": {
+          "base_version": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Base Version"
+          },
+          "kind": {
+            "type": "string",
+            "const": "pdf",
+            "title": "Kind",
+            "default": "pdf"
+          },
+          "operations": {
+            "items": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/FillFields"
+                }
+              ],
+              "discriminator": {
+                "propertyName": "op",
+                "mapping": {
+                  "fill_fields": "#/components/schemas/FillFields"
+                }
+              }
+            },
+            "type": "array",
+            "maxItems": 200,
+            "minItems": 1,
+            "title": "Operations"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["base_version", "operations"],
+        "title": "PdfEdit"
       },
       "PersonaCapabilities": {
         "properties": {
@@ -8769,6 +10170,91 @@
         "title": "PostMessageRequest",
         "description": "Send a user message; the response streams over SSE (\u00a75.2).\n\n``channel`` is the optional connector passthrough (D-08-3) \u2014 null for the\nweb UI. The runtime ignores it in v0.1; the API just stores it on the\nmessage row and echoes ``format_hints`` on the ``done`` event.\n\n``images`` is the optional spec-13 multimodal extension (D-13-X-now option\nc, D-13-5): up to 4 :class:`ImageRef` per message. ``None`` (the default)\nkeeps the text-only path byte-for-byte unchanged. An empty list is\nequivalent to ``None`` semantically but rejected as a validation error so\ncallers don't accidentally send ``images=[]`` and skip the cap check; pass\n``None`` or omit the field.\n\nThe cap is enforced via :class:`Field`'s built-in ``min_length`` /\n``max_length`` (D-13-5) so the failure surfaces as a structured\n``too_long`` / ``too_short`` Pydantic v2 error \u2014 JSON-serialisable through\nthe API's ``_request_422`` handler in :mod:`persona_api.errors` (a custom\n``field_validator`` would attach a raw :class:`ValueError` to ``ctx`` and\nbreak the response body's ``json.dumps``)."
       },
+      "PptxEdit": {
+        "properties": {
+          "base_version": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Base Version"
+          },
+          "kind": {
+            "type": "string",
+            "const": "pptx",
+            "title": "Kind",
+            "default": "pptx"
+          },
+          "operations": {
+            "items": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/PptxReplaceRunText"
+                },
+                {
+                  "$ref": "#/components/schemas/AddSlide"
+                },
+                {
+                  "$ref": "#/components/schemas/MoveSlide"
+                }
+              ],
+              "discriminator": {
+                "propertyName": "op",
+                "mapping": {
+                  "add_slide": "#/components/schemas/AddSlide",
+                  "move_slide": "#/components/schemas/MoveSlide",
+                  "replace_run_text": "#/components/schemas/PptxReplaceRunText"
+                }
+              }
+            },
+            "type": "array",
+            "maxItems": 200,
+            "minItems": 1,
+            "title": "Operations"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["base_version", "operations"],
+        "title": "PptxEdit"
+      },
+      "PptxReplaceRunText": {
+        "properties": {
+          "op": {
+            "type": "string",
+            "const": "replace_run_text",
+            "title": "Op",
+            "default": "replace_run_text"
+          },
+          "slide": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Slide"
+          },
+          "shape_id": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Shape Id"
+          },
+          "paragraph": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Paragraph"
+          },
+          "run": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Run"
+          },
+          "text": {
+            "type": "string",
+            "maxLength": 32767,
+            "title": "Text"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["slide", "shape_id", "paragraph", "run", "text"],
+        "title": "PptxReplaceRunText"
+      },
       "RecurrenceKind": {
         "type": "string",
         "enum": [
@@ -8937,6 +10423,95 @@
         "title": "RefinePersonaRequest",
         "description": "Refine a draft persona by answering a clarifying question (spec 10, \u00a74 / D-10-2).\n\nStateless: ``round`` is the count of refinements already applied (the UI owns\nthe counter); the server rejects ``round > 3`` as the backstop on the\n3-round cap (D-10-5)."
       },
+      "RenameSheet": {
+        "properties": {
+          "op": {
+            "type": "string",
+            "const": "rename_sheet",
+            "title": "Op",
+            "default": "rename_sheet"
+          },
+          "sheet": {
+            "type": "string",
+            "maxLength": 31,
+            "minLength": 1,
+            "title": "Sheet"
+          },
+          "new_name": {
+            "type": "string",
+            "title": "New Name"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["sheet", "new_name"],
+        "title": "RenameSheet"
+      },
+      "ReplaceLines": {
+        "properties": {
+          "op": {
+            "type": "string",
+            "const": "replace_lines",
+            "title": "Op",
+            "default": "replace_lines"
+          },
+          "start_line": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Start Line"
+          },
+          "end_line": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "End Line"
+          },
+          "lines": {
+            "items": {
+              "type": "string",
+              "maxLength": 32767
+            },
+            "type": "array",
+            "title": "Lines",
+            "default": []
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["start_line", "end_line"],
+        "title": "ReplaceLines",
+        "description": "Replace lines ``start_line`` to ``end_line`` (inclusive) with ``lines`` (none deletes)."
+      },
+      "ReplaceText": {
+        "properties": {
+          "op": {
+            "type": "string",
+            "const": "replace_text",
+            "title": "Op",
+            "default": "replace_text"
+          },
+          "paragraph": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Paragraph"
+          },
+          "find": {
+            "type": "string",
+            "maxLength": 32767,
+            "minLength": 1,
+            "title": "Find"
+          },
+          "replace": {
+            "type": "string",
+            "maxLength": 32767,
+            "title": "Replace"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["paragraph", "find", "replace"],
+        "title": "ReplaceText",
+        "description": "Replace ``find`` with ``replace`` in a paragraph, only if the match lies in one run."
+      },
       "ReschedulePreview": {
         "properties": {
           "human_terms": {
@@ -8982,6 +10557,23 @@
         "title": "ReschedulePreview",
         "description": "The engine's preview of a proposed calendar reschedule (no write)."
       },
+      "ResolvedRef": {
+        "properties": {
+          "file": {
+            "$ref": "#/components/schemas/FileRef"
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Version"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["file", "version"],
+        "title": "ResolvedRef",
+        "description": "What a workspace ref names (D-FV0-03): the file, the version it is, and the head.\n\nA card in chat history keeps the ref it was given, so it opens the version it showed;\n``file.head_version`` says whether a newer one exists."
+      },
       "RespondToRunRequest": {
         "properties": {
           "answer": {
@@ -8994,6 +10586,25 @@
         "required": ["answer"],
         "title": "RespondToRunRequest",
         "description": "Answer an ask-user question raised by a running agentic loop (\u00a75.3)."
+      },
+      "Rollback": {
+        "properties": {
+          "base_version": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Base Version"
+          },
+          "to_version": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "To Version"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["base_version", "to_version"],
+        "title": "Rollback",
+        "description": "Make a new head whose bytes are version ``to_version``'s (D-FV0-19)."
       },
       "RunListResponse": {
         "properties": {
@@ -9363,6 +10974,64 @@
         "title": "ScheduleRescheduleRequest",
         "description": "A calendar-initiated reschedule (Spec A8, T9 \u2014 the twin of the chat verb).\n\n**Picker-state in \u2014 NO raw RRULE from the client** (bar 1): the web sends a structured\n:class:`~persona.schedules.RecurrencePattern` (or a one-time instant) and the SERVER maps it to\nthe rule, so there is no client-side recurrence math. Exactly one of ``pattern`` /\n``one_time_at`` (XOR, checked in the route). Applied through the SAME CAS door as chat."
       },
+      "SetCell": {
+        "properties": {
+          "op": {
+            "type": "string",
+            "const": "set_cell",
+            "title": "Op",
+            "default": "set_cell"
+          },
+          "row": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Row"
+          },
+          "column": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Column"
+          },
+          "value": {
+            "type": "string",
+            "maxLength": 32767,
+            "title": "Value"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["row", "column", "value"],
+        "title": "SetCell",
+        "description": "Set the cell at ``row`` and ``column`` (both from 1). Other cells keep their bytes."
+      },
+      "SetCells": {
+        "properties": {
+          "op": {
+            "type": "string",
+            "const": "set_cells",
+            "title": "Op",
+            "default": "set_cells"
+          },
+          "sheet": {
+            "type": "string",
+            "maxLength": 31,
+            "minLength": 1,
+            "title": "Sheet"
+          },
+          "cells": {
+            "items": {
+              "$ref": "#/components/schemas/CellWrite"
+            },
+            "type": "array",
+            "minItems": 1,
+            "title": "Cells"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["sheet", "cells"],
+        "title": "SetCells"
+      },
       "SetConsentRequest": {
         "properties": {
           "granted": {
@@ -9394,6 +11063,40 @@
         "required": ["granted"],
         "title": "SetSkillConsentRequest",
         "description": "Record consent for a community/third-party speciality (Spec S3, S3-D-2).\n\n``granted``: ``True`` = grant (the skill may inject at its current body hash),\n``False`` = revoke. That is the ONLY field a client may send \u2014 the\n``content_hash`` consent binds to and the trust ``tier`` are **server-derived**\nfrom the catalog on every request, never accepted from the client (the\nforge-prevention invariant, S3-D-2). ``extra=\"forbid\"`` (inherited from\n``_Input``) rejects a client that tries to supply either \u2192 422."
+      },
+      "SetTableCell": {
+        "properties": {
+          "op": {
+            "type": "string",
+            "const": "set_table_cell",
+            "title": "Op",
+            "default": "set_table_cell"
+          },
+          "table": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Table"
+          },
+          "row": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Row"
+          },
+          "column": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Column"
+          },
+          "text": {
+            "type": "string",
+            "maxLength": 32767,
+            "title": "Text"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["table", "row", "column", "text"],
+        "title": "SetTableCell"
       },
       "SpecialitySummary": {
         "properties": {
@@ -10015,6 +11718,52 @@
         "title": "TaskSummaryOut",
         "description": "One task in the cross-persona list \u2014 state, spend, and whether it's paused (the matrix)."
       },
+      "TextEdit": {
+        "properties": {
+          "base_version": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Base Version"
+          },
+          "kind": {
+            "type": "string",
+            "const": "txt",
+            "title": "Kind",
+            "default": "txt"
+          },
+          "operations": {
+            "items": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/ReplaceLines"
+                },
+                {
+                  "$ref": "#/components/schemas/InsertLines"
+                },
+                {
+                  "$ref": "#/components/schemas/AppendText"
+                }
+              ],
+              "discriminator": {
+                "propertyName": "op",
+                "mapping": {
+                  "append_text": "#/components/schemas/AppendText",
+                  "insert_lines": "#/components/schemas/InsertLines",
+                  "replace_lines": "#/components/schemas/ReplaceLines"
+                }
+              }
+            },
+            "type": "array",
+            "maxItems": 200,
+            "minItems": 1,
+            "title": "Operations"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["base_version", "operations"],
+        "title": "TextEdit"
+      },
       "ToolRecommendation": {
         "properties": {
           "tool_name": {
@@ -10630,6 +12379,52 @@
         "required": ["task_id", "persona_id", "kind", "state"],
         "title": "WorkDispatchResponse",
         "description": "A one-off dispatch: the task that now carries the work (Spec W1, D-W1-1 / D-W1-3).\n\nA bare run used to answer with a run id. Under \"a run is an execution of a task\" the\ndurable identity is the task: the worker opens the run row when it claims the first leg,\nand the task detail lists every run as they land. ``state`` is the task state at dispatch\n(``active``); ``kind`` is ``ad_hoc``."
+      },
+      "XlsxEdit": {
+        "properties": {
+          "base_version": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Base Version"
+          },
+          "kind": {
+            "type": "string",
+            "const": "xlsx",
+            "title": "Kind",
+            "default": "xlsx"
+          },
+          "operations": {
+            "items": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/SetCells"
+                },
+                {
+                  "$ref": "#/components/schemas/AddSheet"
+                },
+                {
+                  "$ref": "#/components/schemas/RenameSheet"
+                }
+              ],
+              "discriminator": {
+                "propertyName": "op",
+                "mapping": {
+                  "add_sheet": "#/components/schemas/AddSheet",
+                  "rename_sheet": "#/components/schemas/RenameSheet",
+                  "set_cells": "#/components/schemas/SetCells"
+                }
+              }
+            },
+            "type": "array",
+            "maxItems": 200,
+            "minItems": 1,
+            "title": "Operations"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["base_version", "operations"],
+        "title": "XlsxEdit"
       }
     }
   }
