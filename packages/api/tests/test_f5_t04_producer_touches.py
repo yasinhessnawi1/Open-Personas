@@ -140,13 +140,12 @@ def test_image_upload_sidecar_write_failure_does_not_abort_upload(
     assert not sidecar.is_file()  # no sidecar — graceful degradation
 
 
-def test_image_upload_sidecar_idempotent_on_re_upload(
+def test_image_upload_sidecar_is_written_once_on_re_upload(
     workspace_root: Path,
     png_bytes: bytes,
 ) -> None:
-    """blake2b ref → re-uploading identical bytes overwrites the sidecar
-    with the new metadata (last-writer-wins per D-F5-X-artifact-metadata-
-    convention)."""
+    """blake2b ref: re-uploading identical bytes keeps the first sidecar (Review B third
+    pass, D-1: sidecars are write-once; it was last-writer-wins)."""
     ref1 = image_service.upload(
         file_storage=LocalFileStorage(workspace_root),
         owner_id="u1",
@@ -169,4 +168,4 @@ def test_image_upload_sidecar_idempotent_on_re_upload(
     bytes_path = workspace_root / "u1" / "astrid" / ref2.workspace_path
     meta = read_artifact_sidecar(bytes_path, root=workspace_root)
     assert meta is not None
-    assert meta.original_name == "second.png"  # last-writer-wins
+    assert meta.original_name == "first.png"  # written once, by the first upload
