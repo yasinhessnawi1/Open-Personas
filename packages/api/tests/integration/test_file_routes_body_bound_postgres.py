@@ -20,7 +20,7 @@ import uuid
 from typing import Any
 
 import pytest
-from persona_api.middleware.rate_limit import InMemoryRateLimitStore, RateLimiter
+from _rate_limit import frozen_rate_limiter
 from persona_api.routes.files import (
     MAX_EDIT_BODY_BYTES,
     MAX_EDIT_JSON_VALUES,
@@ -63,9 +63,7 @@ def test_no_authorization_is_refused_before_a_byte_of_the_body(world: _World, ro
 
 
 def test_a_caller_over_the_rate_limit_is_refused_before_the_body(world: _World) -> None:
-    world.client.app.state.rate_limiter = RateLimiter(  # type: ignore[attr-defined]
-        InMemoryRateLimitStore(), default_limit=2, per_endpoint={}
-    )
+    world.client.app.state.rate_limiter = frozen_rate_limiter(default_limit=2)  # type: ignore[attr-defined]
     for _ in range(2):
         assert _send(world, "edits", b"{}", _auth(_A))[0].status_code == 422
     r, peak = _send(world, "edits", _empty_objects(MAX_EDIT_BODY_BYTES), _auth(_A))

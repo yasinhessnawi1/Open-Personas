@@ -21,11 +21,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
+from _rate_limit import frozen_rate_limiter
 from fastapi.testclient import TestClient
 from persona_api.app import create_app
 from persona_api.auth import AuthenticatedUser
 from persona_api.config import APIConfig
-from persona_api.middleware.rate_limit import InMemoryRateLimitStore, RateLimiter
 from persona_api.middleware.rls_context import make_rls_engine
 from sqlalchemy import text
 
@@ -252,9 +252,7 @@ def test_rate_limit_returns_429(client: tuple[TestClient, str, str, Path]) -> No
     c, uid_a, _uid_b, _ws = client
     pid = _create_persona(c, uid_a)
     # Override the limiter to a tiny limit so the 4th call trips it.
-    c.app.state.rate_limiter = RateLimiter(
-        InMemoryRateLimitStore(), default_limit=3, per_endpoint={}
-    )
+    c.app.state.rate_limiter = frozen_rate_limiter(default_limit=3)
     for _ in range(3):
         resp = c.post(
             f"/v1/personas/{pid}/uploads",

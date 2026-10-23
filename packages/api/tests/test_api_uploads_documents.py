@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import pytest
+from _rate_limit import frozen_rate_limiter
 from fastapi.testclient import TestClient
 from persona.stores.document_store import DocumentStore
 from persona_api.app import create_app
@@ -104,16 +105,12 @@ def client(
     async def _verify(token: str) -> AuthenticatedUser:
         return AuthenticatedUser(id=token, email=None)
 
-    from persona_api.middleware.rate_limit import InMemoryRateLimitStore, RateLimiter
-
     app.state.verify_token = _verify
     app.state.rls_engine = None
     app.state.workspace_root = workspace_root
     app.state.build_document_store = lambda: document_store
     # Rate limiter (in-memory; never hits the limit in these tests).
-    app.state.rate_limiter = RateLimiter(
-        InMemoryRateLimitStore(), default_limit=1000, per_endpoint={}
-    )
+    app.state.rate_limiter = frozen_rate_limiter(default_limit=1000)
 
     # Mock persona pre-flight (Spec 13's _ensure_persona_visible path).
     def _fake_get_persona(*, rls_engine: Any, persona_id: str) -> dict[str, Any]:  # noqa: ANN401, ARG001
@@ -1446,14 +1443,7 @@ class TestTheUploadSchedulesTheIndex:
         assert scheduler.admitted == []  # only a document that will be indexed asks
 
     def test_listing_the_documents_is_rate_limited(self, client: TestClient) -> None:
-        from persona_api.middleware.rate_limit import (  # noqa: PLC0415
-            InMemoryRateLimitStore,
-            RateLimiter,
-        )
-
-        client.app.state.rate_limiter = RateLimiter(  # type: ignore[attr-defined]
-            InMemoryRateLimitStore(), default_limit=1, per_endpoint={}
-        )
+        client.app.state.rate_limiter = frozen_rate_limiter(default_limit=1)  # type: ignore[attr-defined]
         assert client.get("/v1/conversations/conv_u1/documents", headers=_auth()).status_code == 200
         assert client.get("/v1/conversations/conv_u1/documents", headers=_auth()).status_code == 429
 
@@ -1630,14 +1620,7 @@ class TestUploadsAreBoundedBeforeTheBody:
     def test_the_rate_limit_refuses_before_any_of_the_body_is_read(
         self, client: TestClient
     ) -> None:
-        from persona_api.middleware.rate_limit import (  # noqa: PLC0415
-            InMemoryRateLimitStore,
-            RateLimiter,
-        )
-
-        client.app.state.rate_limiter = RateLimiter(  # type: ignore[attr-defined]
-            InMemoryRateLimitStore(), default_limit=1, per_endpoint={}
-        )
+        client.app.state.rate_limiter = frozen_rate_limiter(default_limit=1)  # type: ignore[attr-defined]
         first = asyncio.run(_asgi_upload(client.app, _memo_body()))
         # One upload is counted once: the route's dependency reuses the early decision.
         assert first["status"] == 201, first["body"]

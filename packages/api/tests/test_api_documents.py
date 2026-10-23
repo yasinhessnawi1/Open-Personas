@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 import _document_upload
 import pytest
+from _rate_limit import frozen_rate_limiter
 from fastapi.testclient import TestClient
 from persona.stores.document_store import DocumentStore
 from persona_api.app import create_app
@@ -102,13 +103,9 @@ def client(
     app.state.sandbox_root = sandbox_root
     app.state.file_storage = LocalFileStorage(sandbox_root)  # R5-D-4: routes read this
     app.state.build_document_store = lambda: document_store
-    from persona_api.middleware.rate_limit import (  # noqa: PLC0415
-        InMemoryRateLimitStore,
-        RateLimiter,
-    )
 
     # The listing is rate limited (fourth review finding 1); generous here.
-    app.state.rate_limiter = RateLimiter(InMemoryRateLimitStore(), default_limit=1000)
+    app.state.rate_limiter = frozen_rate_limiter(default_limit=1000)
 
     # Mock chat_service.get_conversation to return a synthetic row for the
     # "u1's conv" only; raise ConversationNotFoundError otherwise (mimics

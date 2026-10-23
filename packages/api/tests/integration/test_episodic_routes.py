@@ -22,13 +22,13 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import pytest
+from _rate_limit import frozen_rate_limiter
 from fastapi.testclient import TestClient
 from persona.schema.chunks import ChunkProvenance, PersonaChunk, WriteSource, mint_chunk_id
 from persona.stores.pyramid import EpisodicPyramid
 from persona_api.app import create_app
 from persona_api.auth import AuthenticatedUser
 from persona_api.config import APIConfig
-from persona_api.middleware.rate_limit import InMemoryRateLimitStore, RateLimiter
 from persona_api.middleware.rls_context import current_user_id
 from sqlalchemy import text
 
@@ -251,9 +251,7 @@ def test_episodic_window_reports_unavailable_when_no_backend() -> None:
     app.state.verify_token = _verify
     app.state.rls_engine = None
     app.state.memory_backend = None
-    app.state.rate_limiter = RateLimiter(
-        InMemoryRateLimitStore(), default_limit=1000, per_endpoint={}
-    )
+    app.state.rate_limiter = frozen_rate_limiter(default_limit=1000)
     resp = TestClient(app).get("/v1/memory/episodic", params={"persona_id": "p"}, headers=_auth())
     assert resp.status_code == 200
     body = resp.json()

@@ -40,6 +40,10 @@ __all__ = [
 _WINDOW_SECONDS = 60
 
 
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
 @runtime_checkable
 class RateLimitStore(Protocol):
     """Port for the fixed-window counter (CQS-bending: increments AND returns)."""
@@ -112,10 +116,20 @@ class RateLimiter:
         *,
         default_limit: int = 60,
         per_endpoint: dict[str, int] | None = None,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._store = store
         self._default = default_limit
         self._limits = per_endpoint or {}
+        # The wall clock by default. A test injects a fixed instant, so requests that
+        # straddle a minute boundary still count against one window (R9-282).
+        self._clock = clock or _utc_now
+
+    def with_clock(self, clock: Callable[[], datetime]) -> RateLimiter:
+        """The same store and limits, reading time from ``clock``."""
+        return RateLimiter(
+            self._store, default_limit=self._default, per_endpoint=self._limits, clock=clock
+        )
 
     def limit_for(self, endpoint: str) -> int:
         return self._limits.get(endpoint, self._default)
@@ -127,7 +141,7 @@ class RateLimiter:
 
         Returns the :class:`RateLimitDecision` (headers) when allowed.
         """
-        moment = now or datetime.now(UTC)
+        moment = now or self._clock()
         window_start = moment.replace(second=0, microsecond=0)
         reset_epoch = int(window_start.timestamp()) + _WINDOW_SECONDS
         limit = self.limit_for(endpoint)
