@@ -12,6 +12,31 @@ Per-spec entries are added by the close-out phase of each spec.
 ## [Unreleased]
 
 ### Added
+- **Your personas can change a file instead of writing a new one.** A spreadsheet,
+  a Word document, a slide deck, a pdf form, a csv, a json file, markdown or plain
+  text, whether the persona made it or you uploaded it, can now be read and edited
+  in place: a cell set, a paragraph reworded, a field filled, lines replaced. What
+  the edit does not touch is kept as it was, and a file that cannot be changed
+  safely (tracked changes, macros, a signature, a protected sheet) is refused with
+  the reason instead of being damaged. Every change is a new version you can see,
+  with who made it and what it did, and any earlier version can be brought back.
+  Nothing is overwritten.
+- **A file you uploaded is yours until you say otherwise.** A persona edits it
+  only once you grant it `file_edit_uploads` in its tools. Without that it says so
+  plainly and changes nothing.
+- **Two edits of the same file never silently overwrite each other.** An edit names
+  the version it was made from. If the file has changed since, the edit is refused
+  with the current version, so the persona reads it again and redoes its change.
+- **The Files panel refreshes the moment a file changes,** whoever changed it, on
+  every tab you have open.
+- **Office files are checked before they are served.** A spreadsheet, Word
+  document or slide deck, and every saved version of one, is sent only after a
+  check of its package structure; a malformed one answers `unsafe_document` and no
+  bytes are sent (R9-149).
+- **New in the api: the files routes** (`/v1/personas/{id}/files/...`): resolve a
+  workspace ref, a file and its versions, a version's content, an edit (the kind's
+  operations, at most 8 MiB) and a rollback. The artifact delete takes an optional
+  `conversation_id`. No new setting.
 - **Your personas can start a conversation on Telegram, Slack, Discord, WhatsApp,
   SMS and email, not just answer one.** Until now a persona could reply anywhere
   you wrote to it and could only ever speak first in the web app. So if you handed
