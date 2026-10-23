@@ -29,6 +29,7 @@ from persona_api.sandbox import (
     reset_sandbox_request_context,
     set_sandbox_request_context,
 )
+from persona_api.services.file_registry import FileRegistrar
 from test_file_edit_consent import _grant
 from test_file_edit_service import _app, _World
 
@@ -323,3 +324,46 @@ def test_an_agentic_run_composes_the_same_tools(turns: _Turns) -> None:
     assert turns.versions(ref) == [1, 2]
     assert [e["version"] for e in turns.events()] == [2]
     assert [a["action"] for a in turns.audit() if a["tool_name"] == "file_edit"] == ["edit"]
+
+
+def test_a_shared_path_resolves_to_this_conversations_file(turns: _Turns) -> None:
+    """The same bytes and name in two conversations are one path and two files; the turn's
+    own conversation's file wins over the newer one (the T13 rule)."""
+    here = turns.produce("notes.txt", b"one\n")
+    other = turns.world.client.post(
+        f"/v1/personas/{turns.pid}/conversations", json={"title": ""}
+    ).json()["id"]
+    registrar = FileRegistrar(
+        rls_engine=turns.world.state.rls_engine,
+        file_storage=turns.world.state.file_storage,
+        owner_id=turns.world.owner,
+        persona_id=turns.pid,
+    )
+    newer = registrar.register_new(
+        b"one\n",
+        name="notes.txt",
+        origin="produced",
+        source="persona_self",
+        actor=turns.pid,
+        conversation_id=other,
+    )
+    (path,) = {v["workspace_path"] for r in turns.world.rows() for v in r["versions"]}
+    assert newer.file.file_id != here
+
+    seen = turns.turn([("file_inspect", {"file": path})])
+
+    assert f'"file_id":"{here}"' in seen["file_inspect"]
+
+
+def test_a_ref_no_file_names_yet_is_registered_on_first_read(turns: _Turns) -> None:
+    legacy = turns.world.workspace / turns.world.owner / turns.pid / "outputs" / "old.txt"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_bytes(b"from before\n")
+    assert turns.world.rows() == []
+
+    seen = turns.turn([("file_render", {"file": "outputs/old.txt"})])
+
+    assert "from before" in seen["file_render"]
+    (row,) = turns.world.rows()
+    assert row["legacy_ref"] == "outputs/old.txt"
+    assert [v["version"] for v in row["versions"]] == [1]
