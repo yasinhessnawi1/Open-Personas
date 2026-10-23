@@ -474,3 +474,39 @@ async def test_file_edit_is_admitted_exactly_with_file_write(
     _, toolbox = await _compose(monkeypatch, tmp_path, tools=["file_write"])
     assert {"file_write", "file_edit", "file_inspect", "file_render"} <= set(toolbox.names())
     assert "file_edit" in {s.name for s in toolbox.get_specs()}
+
+
+def test_the_file_gateway_is_built_only_inside_a_request_and_for_its_scope(
+    tmp_path: Path,
+) -> None:
+    """Off-request (no sandbox context, or one with no owner) the provider builds nothing,
+    so the file tools fail closed; inside a request it builds the gateway for that
+    request's owner and conversation and the tool's persona."""
+    from persona_api.sandbox import (
+        SandboxRequestContext,
+        reset_sandbox_request_context,
+        set_sandbox_request_context,
+    )
+
+    built: list[tuple[str, str, str | None]] = []
+    factory = _fully_composed_factory(tmp_path)
+    factory._file_gateway_builder = lambda *scope: built.append(scope)  # type: ignore[assignment,func-returns-value]  # noqa: SLF001
+    provider = factory._build_file_gateway_provider("astrid")  # noqa: SLF001
+    assert provider is not None
+
+    assert provider() is None
+    token = set_sandbox_request_context(SandboxRequestContext(owner_id="", conversation_id="c"))
+    try:
+        assert provider() is None
+    finally:
+        reset_sandbox_request_context(token)
+    assert built == []
+
+    token = set_sandbox_request_context(
+        SandboxRequestContext(owner_id="alice", conversation_id="c")
+    )
+    try:
+        provider()
+    finally:
+        reset_sandbox_request_context(token)
+    assert built == [("alice", "astrid", "c")]
