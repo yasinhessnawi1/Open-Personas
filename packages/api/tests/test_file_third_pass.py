@@ -467,3 +467,24 @@ def test_a_persona_write_never_shares_a_path_with_another_producers_file(world: 
         reset_sandbox_request_context(token)
     assert persisted.workspace_path == path
     assert [row["id"] for row in world.rows()] == [generated.file.file_id]
+
+
+def test_a_granted_persona_may_edit_an_upload_back_to_its_first_bytes(world: _World) -> None:
+    """The exclusive check sets the edited file aside: an upload's version 1 is the file's
+    own path, so a persona granted ``file_edit_uploads`` may edit the upload back to it."""
+    from test_file_edit_consent import _grant
+
+    ref = world.upload("notes.txt", b"one\n", "text/plain")
+    (row,) = world.rows()
+    v1 = row["versions"][0]["workspace_path"]
+    assert v1 == version_path(b"one\n", "notes.txt")
+    _grant(world)
+    world.edit(ref, _edit("txt", {"op": "append_text", "text": "two\n"}), source="persona_self")
+
+    back = world.edit(
+        ref,
+        _edit("txt", {"op": "replace_lines", "start_line": 2, "end_line": 2, "lines": []}, base=2),
+        source="persona_self",
+    )
+
+    assert (back.version.version, back.version.workspace_path) == (3, v1)
