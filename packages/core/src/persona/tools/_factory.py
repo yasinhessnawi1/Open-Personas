@@ -18,6 +18,11 @@ from persona.tools.builtin.calculator import make_calculator_tool
 from persona.tools.builtin.currency_convert import make_currency_convert_tool
 from persona.tools.builtin.datetime import make_datetime_tool
 from persona.tools.builtin.file_read import make_file_read_tool
+from persona.tools.builtin.file_tools import (
+    FILE_EDIT_TOOL_NAME,
+    FILE_INSPECT_TOOL_NAME,
+    FILE_RENDER_TOOL_NAME,
+)
 from persona.tools.builtin.file_write import make_file_write_tool
 from persona.tools.builtin.json_query import make_json_query_tool
 from persona.tools.builtin.mcp_search import make_mcp_search_tool
@@ -46,7 +51,7 @@ if TYPE_CHECKING:
     from persona.tools.protocol import AsyncTool
     from persona.tools.workspace_persister import WorkspacePersister
 
-__all__ = ["SELF_KNOWLEDGE_TOOLS", "build_default_toolbox"]
+__all__ = ["SELF_KNOWLEDGE_TOOLS", "admitted_by_rule", "build_default_toolbox"]
 
 _logger = get_logger("tools.factory")
 
@@ -105,8 +110,27 @@ SELF_KNOWLEDGE_TOOLS: frozenset[str] = frozenset(
         TASK_INTROSPECT_TOOL_NAME,
         TASK_PICKUP_TOOL_NAME,
         "record_user_fact",
+        # Spec FV0 (D-FV0-26): the persona's read-only window onto its files. Scoped by the
+        # injected gateway to this owner, persona and conversation, so presence is the
+        # authorization; neither can change anything.
+        FILE_INSPECT_TOOL_NAME,
+        FILE_RENDER_TOOL_NAME,
     }
 )
+
+
+def admitted_by_rule(name: str, declared: list[str] | tuple[str, ...]) -> bool | None:
+    """The one admission rule beside the allow-list (Spec FV0, D-FV0-26).
+
+    ``file_edit`` is admitted exactly when ``file_write`` is declared for the persona, and
+    never otherwise, even when its own name is declared: it changes files the user sees, so
+    a persona whose YAML leaves ``file_write`` out never gains a write tool. Returns
+    ``None`` for every other name (the allow-list decides).
+    """
+    if name == FILE_EDIT_TOOL_NAME:
+        return "file_write" in declared
+    return None
+
 
 #: The server name the Docker MCP Gateway registers under (Spec N1, D-N1-6); its
 #: aggregated tools are prefixed ``mcp:docker:<tool>``.
@@ -361,8 +385,14 @@ async def build_default_toolbox(
     # the documented grant form; no tool registers under a bare name, so they are
     # never advertised. When the persona declares nothing (dev-permissive None
     # path) every tool is allowed anyway (all-allowed), preserving prior behaviour.
+    # The one rule beside the list (D-FV0-26): a name the rule decides is admitted only by
+    # it, whether or not the YAML names it.
+    declared = [t for t in persona.tools if admitted_by_rule(t, persona.tools) is None]
+    ruled_allow = [t.name for t in all_tools if admitted_by_rule(t.name, persona.tools) is True]
     allow_list = (
-        [*persona.tools, *grant_allow, *byo_allow, *injected_allow] if persona.tools else None
+        [*declared, *grant_allow, *byo_allow, *injected_allow, *ruled_allow]
+        if persona.tools
+        else None
     )
     # Spec W1 (D-W1-1): the composition root may substitute the toolbox CLASS (the
     # task-leg runner passes the policy-gated one); the tools and the allow-list are

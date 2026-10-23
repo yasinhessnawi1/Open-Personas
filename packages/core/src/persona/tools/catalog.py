@@ -110,6 +110,28 @@ TOOL_CATALOG: tuple[ToolCatalogEntry, ...] = (
         category="files",
         keywords=("write a file", "save to a file", "save the file"),
     ),
+    # Spec FV0 (D-FV0-26): the file model's three tools. Runtime-wired (the api composes
+    # them over its file edit service). The two reads are self-knowledge, admitted whenever
+    # composed; ``file_edit`` is admitted exactly when ``file_write`` is, so it has no gap
+    # keywords of its own (the recommender offers ``file_write``).
+    ToolCatalogEntry(
+        name="file_inspect",
+        description="Read a file's content and version, through a window, before editing it.",
+        category="files",
+        runtime_wired=True,
+    ),
+    ToolCatalogEntry(
+        name="file_render",
+        description="Read a file as bounded plain text (a table, an outline, numbered lines).",
+        category="files",
+        runtime_wired=True,
+    ),
+    ToolCatalogEntry(
+        name="file_edit",
+        description="Change an existing file as a new version (it follows file_write).",
+        category="files",
+        runtime_wired=True,
+    ),
     # A permission, not a tool (Spec FV0 D-FV0-24): the file edit service reads it to let
     # the persona edit files the user uploaded. Granted through the same consent path; no
     # gap keywords, so it is offered only when the user chooses to grant it.

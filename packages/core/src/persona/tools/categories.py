@@ -102,6 +102,9 @@ _TOOL_CATEGORIES: dict[str, frozenset[ActionCategory]] = {
     "web_search": frozenset({ActionCategory.OBSERVE}),
     "web_fetch": frozenset({ActionCategory.OBSERVE}),
     "file_read": frozenset({ActionCategory.OBSERVE}),
+    # Spec FV0: the file model's reads change nothing.
+    "file_inspect": frozenset({ActionCategory.OBSERVE}),
+    "file_render": frozenset({ActionCategory.OBSERVE}),
     "datetime": frozenset({ActionCategory.OBSERVE}),
     "currency_convert": frozenset({ActionCategory.OBSERVE}),
     # mcp_search (Spec N4) — reads the catalog's display metadata to find candidate
@@ -117,6 +120,8 @@ _TOOL_CATEGORIES: dict[str, frozenset[ActionCategory]] = {
     "json_query": frozenset({ActionCategory.COMPUTE}),
     # draft — an artifact only the user sees / sends, written to the workspace.
     "file_write": frozenset({ActionCategory.DRAFT}),
+    # Spec FV0: an edit makes a new version of a file only the user sees (D-FV0-19).
+    "file_edit": frozenset({ActionCategory.DRAFT}),
     # A permission, never dispatched (Spec FV0 D-FV0-24): mapped only because every catalog
     # name must be. Its effect, edits to the user's uploaded files that only the user sees,
     # is a draft's; the ``file_edit`` tool that uses it carries its own mapping.
