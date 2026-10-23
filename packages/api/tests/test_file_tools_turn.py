@@ -20,10 +20,8 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 import yaml
+from _file_chain import ScriptedModel, ScriptedTiers
 from fastapi.testclient import TestClient
-from persona.backends import ChatResponse
-from persona.backends.types import StreamChunk, TokenUsage, ToolCallDelta
-from persona.schema.tools import ToolCall
 from persona_api.sandbox import (
     SandboxRequestContext,
     reset_sandbox_request_context,
@@ -34,104 +32,10 @@ from test_file_edit_consent import _grant
 from test_file_edit_service import _app, _World
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator
+    from collections.abc import Iterator
     from pathlib import Path
 
     from persona.stores.embedder import Embedder
-
-_USAGE = TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
-
-
-class _Backend:
-    """A scripted model: each round is one tool call (name, args), then a final reply. It
-    records the tool results it is shown, so the test reads what the persona saw."""
-
-    provider_name = "anthropic"
-    model_name = "scripted"
-    max_tokens = 4096
-
-    def __init__(self, rounds: list[tuple[str, dict[str, Any]]]) -> None:
-        self.rounds = list(rounds)
-        self.offered: list[str] = []
-
-    @property
-    def supports_native_tools(self) -> bool:
-        return True
-
-    @property
-    def supports_vision(self) -> bool:
-        return False
-
-    async def chat(self, messages: Any, *, tools: Any = None, **_: Any) -> ChatResponse:  # noqa: ANN401, ARG002
-        if tools is not None:
-            self.offered = [t.name for t in tools]
-        if tools is not None and self.rounds:
-            name, args = self.rounds.pop(0)
-            return ChatResponse(
-                content="",
-                tool_calls=[ToolCall(name=name, args=args, call_id=f"c{len(self.rounds)}")],
-                usage=_USAGE,
-                model=self.model_name,
-                provider=self.provider_name,
-                latency_ms=0.0,
-            )
-        return ChatResponse(
-            content="Done.",
-            tool_calls=[],
-            usage=_USAGE,
-            model=self.model_name,
-            provider=self.provider_name,
-            latency_ms=0.0,
-        )
-
-    async def chat_stream(
-        self,
-        messages: Any,  # noqa: ANN401, ARG002
-        *,
-        tools: Any = None,  # noqa: ANN401
-        **_: Any,  # noqa: ANN401
-    ) -> AsyncIterator[StreamChunk]:
-        if tools is not None:
-            self.offered = [t.name for t in tools]
-        if self.rounds:
-            name, args = self.rounds.pop(0)
-            yield StreamChunk(
-                delta="",
-                tool_call_delta=ToolCallDelta(
-                    call_id=f"c{len(self.rounds)}",
-                    name_delta=name,
-                    arguments_delta=json.dumps(args),
-                ),
-            )
-            yield StreamChunk(delta="", is_final=True, usage=_USAGE)
-            return
-        yield StreamChunk(delta="Done.", is_final=True, usage=_USAGE)
-
-
-class _Registry:
-    """The tier registry the router calls, every tier the scripted model."""
-
-    def __init__(self, backend: _Backend) -> None:
-        self._b = backend
-
-    def get(self, _tier: str) -> _Backend:
-        return self._b
-
-    @property
-    def configured_tier_names(self) -> tuple[str, ...]:
-        return ("frontier", "mid", "small")
-
-    def supports_vision_for(self, _tier: str) -> bool:
-        return False
-
-    def metadata_for(self, _tier: str) -> None:
-        return None
-
-    def model_name_for(self, _tier: str) -> str:
-        return "scripted"
-
-    async def aclose(self) -> None:
-        return None
 
 
 class _Turns:
@@ -162,8 +66,8 @@ class _Turns:
     def turn(self, rounds: list[tuple[str, dict[str, Any]]]) -> dict[str, str]:
         """One chat turn through the real route; the tool results the persona saw, by
         tool name (the last of each)."""
-        backend = _Backend(rounds)
-        self.factory._tier_registry = _Registry(backend)  # noqa: SLF001
+        backend = ScriptedModel(rounds)
+        self.factory._tier_registry = ScriptedTiers(backend)  # noqa: SLF001
         r = self.world.client.post(
             f"/v1/conversations/{self.conv}/messages", json={"content": "please update it"}
         )
@@ -298,8 +202,8 @@ def test_an_upload_is_refused_without_the_grant_and_edited_with_it(turns: _Turns
 def test_an_agentic_run_composes_the_same_tools(turns: _Turns) -> None:
     ref = turns.produce("notes.txt", b"one\n")
     turns.events()
-    backend = _Backend(_inspect_edit_render(ref, base=1))
-    turns.factory._tier_registry = _Registry(backend)  # noqa: SLF001
+    backend = ScriptedModel(_inspect_edit_render(ref, base=1))
+    turns.factory._tier_registry = ScriptedTiers(backend)  # noqa: SLF001
 
     async def _run() -> Any:  # noqa: ANN401
         loop = await turns.factory.build_agentic_loop(turns.pid)
