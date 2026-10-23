@@ -50,6 +50,11 @@ identical across editions. Community just feeds them a constant.
   an in process event bus (catch up plus reconcile on drop).
 - **Documents and uploads.** Ingestion of txt, md, code, csv, docx, xlsx, and pdf,
   plus image upload for vision (Pillow downscale, EXIF strip).
+- **Files with versions.** Every file a persona makes or a user uploads has a stable
+  id and append only versions (source, actor, operations). Edits and rollbacks, by
+  the user through the routes or by the persona through its file tools, run in the
+  document worker pool, compare and set on the head, and publish one `file.version`
+  event on the user's live channel.
 - **Image generation.** Pre deduct credits plus a per user advisory lock cap;
   artifacts are served back through the API.
 - **Tools and MCP.** Toolbox introspection, bring your own MCP servers with
@@ -215,6 +220,7 @@ All routes are under `/v1`:
 | `calls` | voice call history. `GET /v1/calls` lists the durable call records (persona, time, duration), owner scoped and paginated, each linking to its saved transcript |
 | `runs` | agentic run create, **SSE stream**, cancel, ask user reply |
 | `documents`, `uploads` | document ingestion plus image upload for vision |
+| `files` | a persona's files: resolve a ref, a file and its versions, a version's content, edit (the kind's operations, body at most 8 MiB) and rollback |
 | `imagegen`, `artifacts` | image generation (credit gated) plus chart and image serve |
 | `tools`, `mcp_servers` | toolbox introspection; bring your own MCP servers |
 | `me` | credit balance and per turn usage; the durable cross device notification feed (`GET /v1/me/notifications` plus mark read), owner scoped and RLS |
