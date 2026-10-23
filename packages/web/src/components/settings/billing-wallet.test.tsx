@@ -17,10 +17,17 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import messages from "@/i18n/messages/en.json";
 import { BillingWallet } from "./billing-wallet";
 
-const walletGet = vi.fn();
+// R9-274: one client for every render, as the real `useApi` memoizes it. A fresh object
+// per render changed `load`'s identity after the first response, so the mount effect
+// fetched a second time, and whether that second fetch landed before or after a test
+// read the call count depended on scheduling.
+const { walletGet, api } = vi.hoisted(() => {
+  const get = vi.fn();
+  return { walletGet: get, api: { GET: get } };
+});
 
 vi.mock("@/lib/api/use-api", () => ({
-  useApi: () => ({ GET: walletGet }),
+  useApi: () => api,
 }));
 
 /** An openapi-fetch success result, the shape `unwrap` actually consumes. */
@@ -195,8 +202,8 @@ describe("billing wallet", () => {
         document.querySelector('[data-slot="billing-wallet"]'),
       ).not.toBeNull(),
     );
-    const afterLoad = walletGet.mock.calls.length;
+    // Exactly the one load: no poll, and no second fetch from a re-run mount effect.
     await new Promise((r) => setTimeout(r, 60));
-    expect(walletGet.mock.calls.length).toBe(afterLoad);
+    expect(walletGet).toHaveBeenCalledTimes(1);
   });
 });
