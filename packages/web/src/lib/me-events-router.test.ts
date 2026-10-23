@@ -140,3 +140,46 @@ describe("createChannelRouter", () => {
     expect(r.lastEventId()).toBe("e1:1");
   });
 });
+
+describe("file.version (Spec FV0 T14)", () => {
+  function fileVersion(id: string, version = 2): RawSSEEvent {
+    return {
+      event: "file.version",
+      id,
+      data: JSON.stringify({
+        v: 1,
+        type: "file.version",
+        file_id: "f1",
+        version,
+        persona_id: "p1",
+        conversation_id: "c1",
+      }),
+    };
+  }
+
+  it("is admitted as a data event and dispatched with its payload", () => {
+    const dispatch = vi.fn();
+    const r = createChannelRouter(dispatch);
+    r.handle(ready("e1", 0));
+    r.handle(fileVersion("e1:1"));
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect(dispatch).toHaveBeenCalledWith("file.version", {
+      v: 1,
+      type: "file.version",
+      file_id: "f1",
+      version: 2,
+      persona_id: "p1",
+      conversation_id: "c1",
+    });
+    expect(r.lastEventId()).toBe("e1:1");
+  });
+
+  it("is deduped by id like every data event", () => {
+    const dispatch = vi.fn();
+    const r = createChannelRouter(dispatch);
+    r.handle(ready("e1", 0));
+    r.handle(fileVersion("e1:1"));
+    r.handle(fileVersion("e1:1")); // a replay of the same frame
+    expect(dispatch).toHaveBeenCalledOnce();
+  });
+});
