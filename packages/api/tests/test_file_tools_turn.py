@@ -22,6 +22,7 @@ import pytest
 import yaml
 from _file_chain import ScriptedModel, ScriptedTiers
 from fastapi.testclient import TestClient
+from persona.files.limits import MAX_LISTED_FILES
 from persona_api.sandbox import (
     SandboxRequestContext,
     reset_sandbox_request_context,
@@ -271,3 +272,19 @@ def test_a_ref_no_file_names_yet_is_registered_on_first_read(turns: _Turns) -> N
     (row,) = turns.world.rows()
     assert row["legacy_ref"] == "outputs/old.txt"
     assert [v["version"] for v in row["versions"]] == [1]
+
+
+def test_the_listing_stops_at_its_bound_and_says_so(turns: _Turns) -> None:
+    """``file_inspect`` with no file lists at most ``MAX_LISTED_FILES`` and marks the rest
+    as left out."""
+    for n in range(MAX_LISTED_FILES + 1):
+        turns.produce(f"note-{n:02d}.txt", f"note {n}\n".encode())
+
+    seen = turns.turn([("file_inspect", {})])
+
+    listing = json.loads(seen["file_inspect"])
+    assert len(listing["files"]) == MAX_LISTED_FILES
+    assert listing["truncated"] is True
+    names = {f["name"] for f in listing["files"]}
+    assert len(names) == MAX_LISTED_FILES
+    assert names <= {f"note-{n:02d}.txt" for n in range(MAX_LISTED_FILES + 1)}
