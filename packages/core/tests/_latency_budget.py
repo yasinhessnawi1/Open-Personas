@@ -11,8 +11,12 @@ A spec budget (the K9 rerank deadlines: voice top-12 within 120 ms, chat top-20 
   generation and neighbours change run to run; on 2026-11-24 it measured voice top-12 at
   p50 100.4 ms / p95 120.4 ms (CI run 45316169850), about three times the K9 reference
   (p50 32 ms / p95 51 ms) and right on the 120 ms target, so a strict gate there flips red
-  at random on PRs that never touched recall. The margin absorbs that runner spread while
-  still failing a real regression of 50% or more.
+  at random on PRs that never touched recall. The margin absorbs that runner spread. The
+  gate is fixed at 1.5x the TARGET, not 1.5x the runner's own baseline, so it fails a 50%
+  regression only relative to the recorded runner baseline (p95 about 120 ms, run
+  45316169850). On a faster runner (p95 about 70 ms) even a doubling (about 140 ms) passes
+  the gate and shows up only as the warning annotation below. The job-summary rows are the
+  history needed to revisit the margin once more runner measurements exist.
 
 A shared runner never hides a breach of the target: the test writes every measurement
 into the CI log and the job summary, and raises a warning annotation whenever the p95 is
@@ -24,26 +28,29 @@ gate, so a self-hosted runner on the reference hardware keeps the strict one.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
 
 __all__ = [
     "SHARED_RUNNER_ENV",
     "SHARED_RUNNER_MARGIN",
     "BudgetVerdict",
     "judge",
+    "nearest_rank_p95",
     "on_shared_runner",
     "write_step_summary",
 ]
 
 SHARED_RUNNER_ENV = "PERSONA_LATENCY_SHARED_RUNNER"
 # 1.5x: the one recorded ubuntu-latest measurement sits at the target (p95 120.4 ms vs
-# 120 ms, max 128.5 ms), so 180 ms leaves room for a slower runner generation without
-# letting a doubling of the rerank cost through. Changing this is a reviewed decision.
+# 120 ms, max 128.5 ms), so 180 ms leaves room for a slower runner generation while a
+# 50% regression from THAT baseline still fails (a faster runner hides more; see the
+# module docstring). Changing this is a reviewed decision.
 SHARED_RUNNER_MARGIN = 1.5
 
 _SUMMARY_HEADER = (
@@ -91,6 +98,14 @@ class BudgetVerdict:
             f"target on a shared runner (gate {self.gate_ms:.0f}ms = target x "
             f"{SHARED_RUNNER_MARGIN}); the strict target is asserted on the reference machine"
         )
+
+
+def nearest_rank_p95(samples: Sequence[float]) -> float:
+    """The nearest-rank p95: the ``ceil(0.95 * n)``-th smallest sample (48th of 50)."""
+    if not samples:
+        raise ValueError("a p95 needs at least one sample")
+    ordered = sorted(samples)
+    return ordered[math.ceil(0.95 * len(ordered)) - 1]
 
 
 def on_shared_runner(environ: Mapping[str, str]) -> bool:

@@ -27,7 +27,12 @@ from persona.recall.models import RecallCandidate, RecallSource
 from persona.recall.rerank import build_reranker
 from persona.recall.scorer import CrossEncoderScorer
 
-from tests._latency_budget import judge, on_shared_runner, write_step_summary
+from tests._latency_budget import (
+    judge,
+    nearest_rank_p95,
+    on_shared_runner,
+    write_step_summary,
+)
 from tests.unit.recall._fixtures import chunk
 
 pytestmark = [pytest.mark.integration, pytest.mark.timeout(600)]
@@ -150,7 +155,7 @@ def test_composed_rerank_p95_stays_inside_the_path_budget(
 
     samples_ms.sort()
     p50 = statistics.median(samples_ms)
-    p95 = samples_ms[int(len(samples_ms) * 0.95) - 1]
+    p95 = nearest_rank_p95(samples_ms)
     shared_runner = on_shared_runner(os.environ)
     verdict = judge(p95, budget_ms, shared_runner=shared_runner)
     leg = f"{path} top-{top_k}"
@@ -159,18 +164,19 @@ def test_composed_rerank_p95_stays_inside_the_path_budget(
         f"max={samples_ms[-1]:.1f}ms budget={budget_ms:.0f}ms gate={verdict.gate_ms:.0f}ms "
         f"fallbacks={len(fallbacks)} (n=50, composed, CPU)"
     )
+    print(f"\n{line}")  # captured: shown alongside any failure below
+    assert fallbacks == [], (
+        f"{len(fallbacks)} fused fallbacks during the {path} measurement: these "
+        "timings measured the FALLBACK path, not a real rerank; the platform is broken"
+    )
     if shared_runner:
-        # Past pytest's capture, so the number is in the CI log on a green run too, and a
-        # breach of the target is an annotation on the PR rather than a silent pass.
+        # Only after the fallback guard: a fused-order fallback is fast, and its timing
+        # must never land in the job summary as "within target". Past pytest's capture,
+        # so the number is in the CI log on a green run too, and a breach of the target
+        # is an annotation on the PR rather than a silent pass.
         with capsys.disabled():
             print(f"\n{line}")
             if verdict.over_target:
                 print(f"::warning title=K9 latency budget::{verdict.describe(leg)}")
         write_step_summary(os.environ.get("GITHUB_STEP_SUMMARY"), leg, p50, verdict)
-    else:
-        print(f"\n{line}")
-    assert fallbacks == [], (
-        f"{len(fallbacks)} fused fallbacks during the {path} measurement — these "
-        "timings measured the FALLBACK path, not a real rerank; the platform is broken"
-    )
     assert verdict.passed, verdict.describe(leg)

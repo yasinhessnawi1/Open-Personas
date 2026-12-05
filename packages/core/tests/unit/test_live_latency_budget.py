@@ -16,12 +16,35 @@ from tests._latency_budget import (
     SHARED_RUNNER_ENV,
     SHARED_RUNNER_MARGIN,
     judge,
+    nearest_rank_p95,
     on_shared_runner,
     write_step_summary,
 )
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+
+class TestNearestRankP95:
+    def test_of_fifty_samples_it_is_the_48th_smallest(self) -> None:
+        # ceil(0.95 * 50) = 48: index 47. The pre-R9-327 test took index 46 (the 47th),
+        # one sample more lenient than the nearest-rank definition.
+        samples = [float(i) for i in range(1, 51)]
+        assert nearest_rank_p95(samples) == 48.0
+
+    def test_the_input_order_does_not_matter(self) -> None:
+        samples = [float(i) for i in range(50, 0, -1)]
+        assert nearest_rank_p95(samples) == 48.0
+
+    def test_of_twenty_samples_it_is_the_19th(self) -> None:
+        assert nearest_rank_p95([float(i) for i in range(1, 21)]) == 19.0
+
+    def test_one_sample_is_its_own_p95(self) -> None:
+        assert nearest_rank_p95([7.0]) == 7.0
+
+    def test_no_samples_is_an_error(self) -> None:
+        with pytest.raises(ValueError, match="at least one sample"):
+            nearest_rank_p95([])
 
 
 class TestOnSharedRunner:
@@ -108,13 +131,19 @@ class TestStepSummary:
         summary.write_text("earlier step output\n", encoding="utf-8")
         voice = judge(120.4, 120.0, shared_runner=True)
         chat = judge(300.0, 800.0, shared_runner=True)
+        broken = judge(180.0, 120.0, shared_runner=True)  # exactly at the gate fails it
         write_step_summary(str(summary), "voice top-12", 100.4, voice)
         write_step_summary(str(summary), "chat top-20", 250.0, chat)
+        write_step_summary(str(summary), "voice top-12", 170.0, broken)
 
         text = summary.read_text(encoding="utf-8")
         assert text.startswith("earlier step output\n")
+        # One table: the header is written once, however many legs report into it.
+        assert text.count("### Live latency budgets (shared runner)") == 1
+        assert text.count("| leg | p50 ms | p95 ms |") == 1
         assert "| voice top-12 | 100.4 | 120.4 | 120 | 180 | over target |" in text
         assert "| chat top-20 | 250.0 | 300.0 | 800 | 1200 | within target |" in text
+        assert "| voice top-12 | 170.0 | 180.0 | 120 | 180 | FAILED gate |" in text
 
     def test_no_summary_file_is_a_no_op(self) -> None:
         write_step_summary(None, "voice top-12", 1.0, judge(2.0, 120.0, shared_runner=True))
