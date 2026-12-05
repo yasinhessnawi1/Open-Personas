@@ -149,13 +149,17 @@ class NodeProvenance(BaseModel):
             for a persona's direct write (K2), ``system`` for synthesis, ``user``
             for a K5 edit.
         persona_id: Which persona contributed it (``None`` for user/system edits).
-        interaction_id: The source interaction (conversation / run) id, if any.
-        interaction_kind: Which kind of interaction the ``interaction_id`` names
-            (``conversation`` / ``agentic_run`` / ``voice``, mirroring
-            :class:`persona.extraction.InteractionKind`). Disambiguates the id so a
-            reader knows whether ``interaction_id`` is a conversation id (linkable at
-            ``/chat/{id}``) or a run id (not). ``None`` for pre-existing/non-synthesis
-            writes — treated as conversation-sourced (the only persisted source today).
+        interaction_id: The source interaction (conversation, run or task) id, if any.
+        interaction_kind: Which kind of interaction the ``interaction_id`` names.
+            Synthesis writes ``conversation`` (web and voice chats both persist as
+            conversations). A direct write names the interaction bound around it
+            (``persona_runtime.interaction_scope``, R9-253): ``conversation`` for a chat
+            turn (the id is a conversation id), ``agentic_run`` for a run (a run id) or
+            ``task`` for a task leg (a task id). A user correction made in a conversation
+            stamps ``conversation``. ``voice`` is a valid
+            :class:`persona.extraction.InteractionKind` value but nothing writes it today.
+            ``None`` when no interaction was known (an older entry, or a write with no
+            bound interaction); readers treat it as conversation-sourced.
         written_at: UTC timestamp of the contribution. Naive datetimes rejected.
         grounding: The supporting basis the contribution rests on — K2's
             grounded-extraction discipline records *why* this is believed.

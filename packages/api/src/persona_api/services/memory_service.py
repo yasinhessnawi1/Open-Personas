@@ -93,10 +93,11 @@ def _conversation_id(origin: NodeProvenance) -> str | None:
     ``interaction_id`` is a conversation id for chat/voice-sourced memories but a run id
     for agentic-run-sourced ones (R-K5-OPEN-CONV) — routing to ``/chat/{run_id}`` would
     404. We expose the id as ``conversation_id`` ONLY when the source is a conversation.
-    A legacy/absent ``interaction_kind`` is treated as a conversation (every persisted
-    memory today is conversation-sourced; the run source is not yet wired). R9-253: a
-    direct write now names its run or its task leg too, so only a conversation (or a
-    legacy unnamed kind) is linkable; any other kind is not a chat.
+    Synthesis stamps ``conversation``; a direct write stamps the interaction bound around
+    it (R9-253): ``conversation``, ``agentic_run`` (a run id) or ``task`` (a task id). An
+    absent ``interaction_kind`` (an older entry) is treated as a conversation. So only a
+    conversation, or an entry with no kind, is linkable here; any other kind is not a chat
+    (the panel routes a run or a task leg by ``interaction_kind`` instead, R9-328).
     """
     if origin.interaction_id is None:
         return None
