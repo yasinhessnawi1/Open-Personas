@@ -135,7 +135,10 @@ def test_engine_is_idempotent_against_the_real_merge(env: dict[str, object]) -> 
     # accumulate is a no-op when the content is already present (contract §3).
     gists = backend.get_all(persona_id="p1", store_kind="episodic_gist")
     candidate = engine._candidate_for(  # noqa: SLF001 — driving the exact emitted shape
-        "p1", gists[0].text, max(c.created_at for c in raw)
+        "p1",
+        gists[0].text,
+        max(c.created_at for c in raw),
+        None,  # the seeded chunks carry no conversation id, so the engine emitted none
     )
     graph.merge("u1", candidate)  # type: ignore[attr-defined]
     graph.merge("u1", candidate)  # type: ignore[attr-defined]
