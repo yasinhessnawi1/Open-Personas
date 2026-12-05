@@ -4,9 +4,12 @@ Marked ``integration`` (network: first run downloads the ~90 MB default model in
 cache). Re-verifies K9's measured reference numbers AT THE COMPOSED LEVEL — through
 ``build_reranker`` (FailSoft → Deadline → CrossEncoderReranker → CrossEncoderScorer), not a
 bare ``predict`` — against the production deadlines: voice top-12 within 120 ms, chat
-top-20 within 800 ms (p95 over 50 warm iterations). A budget breach FAILS the test — it
-must be reported, never hidden. Every leg counts FailSoft fallbacks and requires ZERO:
-a fused-order fallback (e.g. the scorer refusing non-finite kernels — the measured
+top-20 within 800 ms (p95 over 50 warm iterations). On the reference machine a budget
+breach FAILS the test: it must be reported, never hidden. A declared shared CI runner
+(``PERSONA_LATENCY_SHARED_RUNNER=1``) keeps the same target but gates at a documented
+margin above it and reports every breach as a warning annotation plus a job-summary row
+(R9-327, see ``tests/_latency_budget.py``). Every leg counts FailSoft fallbacks and
+requires ZERO: a fused-order fallback (e.g. the scorer refusing non-finite kernels, the measured
 dev-box GEMM fault) must fail this suite loudly, never false-green it.
 
 Run: ``uv run pytest packages/core/tests/integration/test_recall_scorer_live.py -m integration -s``
@@ -14,6 +17,7 @@ Run: ``uv run pytest packages/core/tests/integration/test_recall_scorer_live.py 
 
 from __future__ import annotations
 
+import os
 import statistics
 import time
 
@@ -23,6 +27,7 @@ from persona.recall.models import RecallCandidate, RecallSource
 from persona.recall.rerank import build_reranker
 from persona.recall.scorer import CrossEncoderScorer
 
+from tests._latency_budget import judge, on_shared_runner, write_step_summary
 from tests.unit.recall._fixtures import chunk
 
 pytestmark = [pytest.mark.integration, pytest.mark.timeout(600)]
@@ -118,7 +123,11 @@ def test_real_model_ranks_relevant_above_distractors(scorer: CrossEncoderScorer)
     [(12, 120.0, "voice"), (20, 800.0, "chat")],
 )
 def test_composed_rerank_p95_stays_inside_the_path_budget(
-    scorer: CrossEncoderScorer, top_k: int, budget_ms: float, path: str
+    scorer: CrossEncoderScorer,
+    top_k: int,
+    budget_ms: float,
+    path: str,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     settings = RecallSettings(rerank_enabled=True)
     # timeout_s=None: measure the true composed latency — a DeadlineReranker would
@@ -142,16 +151,26 @@ def test_composed_rerank_p95_stays_inside_the_path_budget(
     samples_ms.sort()
     p50 = statistics.median(samples_ms)
     p95 = samples_ms[int(len(samples_ms) * 0.95) - 1]
-    print(
-        f"\n[recall-scorer] {path} top-{top_k}: p50={p50:.1f}ms p95={p95:.1f}ms "
-        f"max={samples_ms[-1]:.1f}ms budget={budget_ms:.0f}ms "
+    shared_runner = on_shared_runner(os.environ)
+    verdict = judge(p95, budget_ms, shared_runner=shared_runner)
+    leg = f"{path} top-{top_k}"
+    line = (
+        f"[recall-scorer] {leg}: p50={p50:.1f}ms p95={p95:.1f}ms "
+        f"max={samples_ms[-1]:.1f}ms budget={budget_ms:.0f}ms gate={verdict.gate_ms:.0f}ms "
         f"fallbacks={len(fallbacks)} (n=50, composed, CPU)"
     )
+    if shared_runner:
+        # Past pytest's capture, so the number is in the CI log on a green run too, and a
+        # breach of the target is an annotation on the PR rather than a silent pass.
+        with capsys.disabled():
+            print(f"\n{line}")
+            if verdict.over_target:
+                print(f"::warning title=K9 latency budget::{verdict.describe(leg)}")
+        write_step_summary(os.environ.get("GITHUB_STEP_SUMMARY"), leg, p50, verdict)
+    else:
+        print(f"\n{line}")
     assert fallbacks == [], (
         f"{len(fallbacks)} fused fallbacks during the {path} measurement — these "
         "timings measured the FALLBACK path, not a real rerank; the platform is broken"
     )
-    assert p95 < budget_ms, (
-        f"{path} top-{top_k} p95 {p95:.1f}ms breaches the {budget_ms:.0f}ms budget — "
-        "the K9 reference numbers do NOT hold on this machine; report, don't hide"
-    )
+    assert verdict.passed, verdict.describe(leg)
