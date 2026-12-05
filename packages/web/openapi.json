@@ -7926,6 +7926,17 @@
             ],
             "title": "Interaction Id"
           },
+          "interaction_kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Interaction Kind"
+          },
           "conversation_id": {
             "anyOf": [
               {

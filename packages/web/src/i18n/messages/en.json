@@ -1539,6 +1539,8 @@
     "whatsKnown": "What's known",
     "whatsKnownHint": "Edit to correct. It's re-indexed across your personas",
     "openConversation": "Open conversation",
+    "openRun": "Open run",
+    "openTask": "Open task",
     "editing": "You're editing this memory.",
     "saveCorrection": "Save correction",
     "saved": "Saved",

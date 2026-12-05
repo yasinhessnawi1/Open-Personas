@@ -416,6 +416,7 @@ def node_detail(
             persona_id=origin.persona_id,
             persona_name=persona_name,
             interaction_id=origin.interaction_id,
+            interaction_kind=origin.interaction_kind,
             conversation_id=_conversation_id(origin),
             written_at=origin.written_at,
             reason=origin.reason,

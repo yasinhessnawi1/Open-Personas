@@ -4658,6 +4658,8 @@ export interface components {
       persona_name?: string | null;
       /** Interaction Id */
       interaction_id?: string | null;
+      /** Interaction Kind */
+      interaction_kind?: string | null;
       /** Conversation Id */
       conversation_id?: string | null;
       /**
