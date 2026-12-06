@@ -3,8 +3,8 @@
  * turn's stream ended with an `error` frame.
  *
  * A delivered-but-unsaved turn shows the server's own sentence (the answer was
- * delivered and charged once, so do not send it again), in a calm tone, not the
- * generic "something went wrong" line. Every other failure keeps that line.
+ * delivered, so do not send it again), in a calm tone, not the generic
+ * "something went wrong" line. Every other failure keeps that line.
  */
 import { render, screen } from "@testing-library/react";
 import { NextIntlClientProvider } from "next-intl";
@@ -14,7 +14,7 @@ import type { TurnError } from "@/lib/chat/turn-error";
 import { TurnErrorNotice } from "./turn-error-notice";
 
 const UNSAVED_MESSAGE =
-  "Your answer above was delivered, but it could not be saved to this conversation. You were charged once for it, so there is no need to send it again.";
+  "Your answer above was delivered, but it could not be saved to this conversation, so there is no need to send it again.";
 
 function renderNotice(turnError: TurnError | null) {
   return render(
@@ -55,6 +55,11 @@ describe("TurnErrorNotice", () => {
 });
 
 describe("turnUnsaved copy", () => {
+  it("matches the server sentence and never claims a charge", () => {
+    expect(messages.chat.turnUnsaved).toBe(UNSAVED_MESSAGE);
+    expect(messages.chat.turnUnsaved.toLowerCase()).not.toContain("charged");
+  });
+
   it("uses no long dashes", () => {
     expect(messages.chat.turnUnsaved).not.toMatch(/[\u2013\u2014]/);
   });

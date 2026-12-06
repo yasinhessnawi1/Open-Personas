@@ -29,10 +29,7 @@ from persona_api.background.chat_turn_worker import (
     ChatTurnRegistry,
     served_turn_billing_key,
 )
-from persona_api.services.user_facing_errors import (
-    TURN_UNSAVED_MESSAGE,
-    TURN_UNSAVED_UNMETERED_MESSAGE,
-)
+from persona_api.services.user_facing_errors import TURN_UNSAVED_MESSAGE
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
@@ -478,8 +475,9 @@ async def test_a_refused_episodic_write_gets_the_same_delivered_frame() -> None:
 
 
 @pytest.mark.asyncio
-async def test_an_unmetered_deployment_does_not_claim_a_charge() -> None:
-    """With no credits policy nothing is charged, so the frame must not say it was."""
+async def test_an_unmetered_deployment_gets_the_same_frame() -> None:
+    """One message for every deployment: it never claims a charge, so it holds with no
+    credits policy as well as when the charge was refused (a daily cap, an erased account)."""
     registry = ChatTurnRegistry(
         sink=_Sink(),  # type: ignore[arg-type]
         delivers_streamed_text_on_error=True,
@@ -488,7 +486,7 @@ async def test_an_unmetered_deployment_does_not_claim_a_charge() -> None:
 
     assert _error_frame(items) == {
         "error": "turn_unsaved",
-        "message": TURN_UNSAVED_UNMETERED_MESSAGE,
+        "message": TURN_UNSAVED_MESSAGE,
         "user_facing": True,
     }
 
@@ -516,9 +514,12 @@ async def test_a_failure_before_serving_keeps_the_old_frame_on_the_web() -> None
     }
 
 
-def test_the_delivered_messages_use_no_long_dashes() -> None:
-    for message in (TURN_UNSAVED_MESSAGE, TURN_UNSAVED_UNMETERED_MESSAGE):
-        assert "\u2014" not in message
-        assert "\u2013" not in message
-        assert "delivered" in message
-        assert "no need to send it again" in message
+def test_the_delivered_message_never_claims_a_charge() -> None:
+    """The charge can be refused (a daily cap) or fail, so the wording does not claim it."""
+    assert TURN_UNSAVED_MESSAGE == (
+        "Your answer above was delivered, but it could not be saved to this conversation, "
+        "so there is no need to send it again."
+    )
+    assert "charged" not in TURN_UNSAVED_MESSAGE.lower()
+    assert "\u2014" not in TURN_UNSAVED_MESSAGE
+    assert "\u2013" not in TURN_UNSAVED_MESSAGE

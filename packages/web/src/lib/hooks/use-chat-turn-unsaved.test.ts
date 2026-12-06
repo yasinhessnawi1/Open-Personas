@@ -16,7 +16,7 @@ vi.mock("@clerk/nextjs", () => ({
 }));
 
 const UNSAVED_MESSAGE =
-  "Your answer above was delivered, but it could not be saved to this conversation. You were charged once for it, so there is no need to send it again.";
+  "Your answer above was delivered, but it could not be saved to this conversation, so there is no need to send it again.";
 
 function sse(frames: string[]): Response {
   return new Response(

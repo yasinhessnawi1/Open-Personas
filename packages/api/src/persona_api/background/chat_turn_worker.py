@@ -62,7 +62,6 @@ from persona_api.sandbox import (
 from persona_api.services.user_facing_errors import (
     TURN_UNSAVED_CODE,
     TURN_UNSAVED_MESSAGE,
-    TURN_UNSAVED_UNMETERED_MESSAGE,
     owner_on_free_plan,
     user_facing_error_message,
 )
@@ -835,15 +834,15 @@ class ChatTurnRegistry:
         (:meth:`_bill_served_failure`). The owner approved that charge on the condition
         that the user is told the answer was delivered, so they do not send it again
         and pay twice. That turn gets its own code (``turn_unsaved``) for the web
-        client to branch on, and a plain sentence that is safe to show. Where no
-        credits policy runs, the sentence claims no charge. Every other failure keeps
-        the ``turn_failed`` frame unchanged, and so does every connector.
+        client to branch on, and a plain sentence that is safe to show. The sentence
+        never claims a charge, so it holds in every deployment and when the charge is
+        refused or fails. Every other failure keeps the ``turn_failed`` frame
+        unchanged, and so does every connector.
         """
         if served_before_failure and self._delivers_streamed_text_on_error:
-            metered = self._credits_policy is not None and self._engine is not None
             return {
                 "error": TURN_UNSAVED_CODE,
-                "message": TURN_UNSAVED_MESSAGE if metered else TURN_UNSAVED_UNMETERED_MESSAGE,
+                "message": TURN_UNSAVED_MESSAGE,
                 "user_facing": True,
             }
         return {

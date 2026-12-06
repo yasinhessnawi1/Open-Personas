@@ -15,7 +15,7 @@ import {
  */
 
 const UNSAVED_MESSAGE =
-  "Your answer above was delivered, but it could not be saved to this conversation. You were charged once for it, so there is no need to send it again.";
+  "Your answer above was delivered, but it could not be saved to this conversation, so there is no need to send it again.";
 
 describe("parseTurnError", () => {
   it("reads the delivered-but-unsaved frame", () => {
