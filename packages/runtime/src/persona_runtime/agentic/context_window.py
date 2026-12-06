@@ -1,26 +1,34 @@
-"""The budget the agentic loop compacts against (R9-314).
+"""The budget the agentic loop compacts against (R9-314, R9-335).
 
 The :class:`~persona_runtime.agentic.compactor.StepHistoryCompactor` fires at 80% of a
 token budget. That budget used to be ``getattr(backend, "max_tokens", 4096)``, and no
 production backend exposes ``max_tokens``, so every run compacted against 4,096 tokens.
+R9-314 made it ``min(cost budget, window bound)`` with the cost budget still defaulting to
+4,096. A paid eval (R9-335) then found that compacting on almost every step costs the task
+itself (1/6 tasks at 4,096, 3/6 at 8,192, 4/6 at 16,384), so the owner raised it, following
+Anthropic's practice of compacting at about 40% of the window (400k on a 1M window).
 
-Sizing it from the model's real window instead is NOT free: a wider budget means every
-frontier step carries the whole uncompacted context, and that costs more than the
-small-tier compactions it saves (a 19-step run with 4,000 character tool results sends
-about 149k frontier input tokens instead of 67k, to save about 25k compaction tokens).
-What it buys is fidelity. So the budget is two numbers:
+The rule::
 
-``budget = min(cost budget, window bound)``
+    window bound = usable(smallest known window)   or the fallback when any is unknown
+    budget       = override if set, else DEFAULT_WINDOW_SHARE x smallest known window
+                   (the fallback when any window is unknown)
+    result       = min(budget, window bound)
 
 (A backend that states its own ``max_tokens`` is the one exception: that number is the
 budget, exactly as before. No production backend states one; test fakes and local
 backends may.)
 
-- **The cost budget** is the owner's knob (``PERSONA_API_AGENTIC_COMPACTION_BUDGET_TOKENS``
-  in the api). Its default, :data:`DEFAULT_COMPACTION_BUDGET_TOKENS`, is today's 4,096, so
-  a default deploy pays exactly what it paid before.
-- **The window bound** is a hard upper limit, so a raised budget can never exceed what
-  every model that may read the context accepts:
+- **The default** is :data:`DEFAULT_WINDOW_SHARE` (half) of the smallest known window, so
+  the compactor, firing at 80% of the budget, starts at 40% of the window: 51,200 tokens on
+  a 128k window, 80,000 on 200k, 400,000 on 1M. This costs more per run than the old 4,096
+  (every frontier step carries the larger context; the eval measured about 40% more at
+  16k), and it is what buys the task success back.
+- **The override** is the owner's knob (``PERSONA_API_AGENTIC_COMPACTION_BUDGET_TOKENS`` in
+  the api), an absolute token count. Unset means window-relative; set means
+  ``min(knob, window bound)``, so an env file that still says 4096 keeps meaning 4,096.
+- **The window bound** is a hard upper limit, so neither can exceed what every model that
+  may read the context accepts:
 
   1. Every member of the step tier's chain (the next step can land on any of
      them) and of the background tier (a compaction hands the middle of the context to
@@ -28,22 +36,21 @@ backends may.)
      (:func:`persona_runtime.cost.served_model_metadata`: static tables first, the
      OpenRouter catalog for coverage, never a network fetch on the run path). The bound
      is the smallest window, minus :data:`REPLY_RESERVE_TOKENS` for the reply, the tool
-     schemas and tokenizer drift.
-  2. If ANY member's window is unknown, or the background tier cannot be read, the bound
-     is the conservative :data:`FALLBACK_CONTEXT_WINDOW`: an unknown fallback may be the
-     small one. One WARNING per model set per process, naming whether the catalog is
-     still cold (wait), its fetch failed (check the catalog), or the model is in no
-     table (add it).
+     schemas and tokenizer drift (never below half the window).
+  2. If ANY member's window is unknown, or the background tier cannot be read, both the
+     bound and the default are the conservative :data:`FALLBACK_CONTEXT_WINDOW`: an
+     unknown fallback may be the small one. One WARNING per model set per process,
+     naming whether the catalog is still cold (wait), its fetch failed (check the
+     catalog), or the model is in no table (add it).
 
-**The one case the default is not strictly cost-neutral:** the reserve is held back
-from a known window, never below half of it, so a model whose window is under 8,192
-tokens bounds the default 4,096 budget lower (a 6,000 window compacts against 3,000).
-Such a run compacts somewhat more often than before. That is kept on purpose: it is the
-safe direction, because at the old 4,096 such a model's context could reach its whole
-window. From 8,192 up the default is exactly 4,096.
+Small windows compact as they did under R9-314: the reserve was never allowed below half
+the window, so a window up to 8,192 already compacted against half of it (a 6,000 window
+against 3,000, an 8,192 window against 4,096). Only windows above 8,192 move.
 
-The pruner (Spec W1, D-W1-13) trims old tool results on cost, separately. With its
-ceiling at 0 (pruning off) the context is still bounded here, by the window bound.
+The pruner (Spec W1, D-W1-13) trims old tool results on cost. Since R9-335 its default
+ceiling IS this budget, so it never trims before compaction would fire; it remains the
+safety net that bounds a step's cost above it. With its ceiling at 0 (pruning off) the
+context is still bounded here, by the window bound.
 """
 
 from __future__ import annotations
@@ -60,7 +67,7 @@ if TYPE_CHECKING:
     from persona_runtime.cost import CostSource
 
 __all__ = [
-    "DEFAULT_COMPACTION_BUDGET_TOKENS",
+    "DEFAULT_WINDOW_SHARE",
     "FALLBACK_CONTEXT_WINDOW",
     "REPLY_RESERVE_TOKENS",
     "compaction_budget",
@@ -69,10 +76,13 @@ __all__ = [
 
 _logger = get_logger("agentic.context_window")
 
-#: The conservative window bound when any model's window is unknown: the old default.
+#: The conservative budget and window bound when any model's window is unknown. Kept at
+#: the pre-R9-335 4,096 on purpose: an unknown model may have a small window, and a guess
+#: that is too large overflows it, which fails the step rather than costing a compaction.
 FALLBACK_CONTEXT_WINDOW: Final[int] = 4096
-#: The default cost budget. Today's 4,096, so the default per-run cost is unchanged.
-DEFAULT_COMPACTION_BUDGET_TOKENS: Final[int] = 4096
+#: The default budget as a share of the smallest known window (R9-335). The compactor
+#: fires at 80% of the budget, so half the window starts compaction at 40% of it.
+DEFAULT_WINDOW_SHARE: Final[float] = 0.5
 #: Held back from a known window for the reply, the tool schemas and tokenizer drift.
 REPLY_RESERVE_TOKENS: Final[int] = 4096
 
@@ -172,17 +182,18 @@ def _usable(window: int) -> int:
     return max(window - REPLY_RESERVE_TOKENS, window // 2)
 
 
-def _window_bound(
+def _smallest_window(
     step_backend: ChatBackend, summariser: ChatBackend | None, source: CostSource | None
-) -> int:
-    """The most context every model that may read it accepts (see the module rule)."""
+) -> int | None:
+    """The smallest window of every model that may read the context, or ``None`` if any is
+    unknown (then logged once per model set and reason)."""
     members = tuple(dict.fromkeys((*_members(step_backend), *_members(summariser))))
     windows = {pair: _window_of(pair, source) for pair in members}
     unknown = tuple(pair for pair, window in windows.items() if window is None)
     if unknown:
         _warn_unknown(unknown, _miss_reason(source))
-        return FALLBACK_CONTEXT_WINDOW
-    return _usable(min(window for window in windows.values() if window is not None))
+        return None
+    return min(window for window in windows.values() if window is not None)
 
 
 def compaction_budget(
@@ -190,7 +201,7 @@ def compaction_budget(
     summariser: ChatBackend | None,
     *,
     source: CostSource | None = None,
-    cost_budget: int = DEFAULT_COMPACTION_BUDGET_TOKENS,
+    cost_budget: int | None = None,
 ) -> int:
     """The token budget the step-history compactor sizes its threshold from.
 
@@ -199,19 +210,31 @@ def compaction_budget(
         summariser: The background-tier backend a compaction is summarised on, or
             ``None`` when it could not be read (an unknown window).
         source: The metadata chain, or ``None`` for the zero-network static tables.
-        cost_budget: The owner's cost knob, in tokens.
+        cost_budget: The owner's absolute override, in tokens, or ``None`` (the default)
+            for the window-relative budget.
 
     Returns:
-        ``min(cost_budget, window bound)``, or the backend's own stated ``max_tokens``
-        when it has one (the behaviour before R9-314); the compactor fires at 80% of it.
+        The backend's own stated ``max_tokens`` when it has one (the behaviour before
+        R9-314). Otherwise ``min(cost_budget, usable window)`` when an override is set,
+        else ``DEFAULT_WINDOW_SHARE`` of the smallest window (bounded by the usable
+        window); :data:`FALLBACK_CONTEXT_WINDOW` stands in for both when any window is
+        unknown. The compactor fires at 80% of it.
 
     Raises:
-        ValueError: ``cost_budget`` is not positive.
+        ValueError: ``cost_budget`` is set and not positive.
     """
-    if cost_budget <= 0:
+    if cost_budget is not None and cost_budget <= 0:
         msg = f"the compaction budget must be positive, got {cost_budget}"
         raise ValueError(msg)
     explicit = getattr(step_backend, "max_tokens", None)
     if isinstance(explicit, int) and not isinstance(explicit, bool) and explicit > 0:
         return explicit
-    return min(cost_budget, _window_bound(step_backend, summariser, source))
+    window = _smallest_window(step_backend, summariser, source)
+    if window is None:
+        bound = FALLBACK_CONTEXT_WINDOW
+        default = FALLBACK_CONTEXT_WINDOW
+    else:
+        bound = _usable(window)
+        default = max(1, int(window * DEFAULT_WINDOW_SHARE))
+    budget = default if cost_budget is None else cost_budget
+    return min(budget, bound)

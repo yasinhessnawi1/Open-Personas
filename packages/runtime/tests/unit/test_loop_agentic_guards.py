@@ -37,13 +37,20 @@ from persona.tools import Toolbox
 from persona.tools.protocol import tool
 from persona_runtime.agentic.call_ledger import CACHED_RESULT_NOTE, REPEAT_ERROR_HINT
 from persona_runtime.agentic.loop import AgenticLoop
-from persona_runtime.agentic.pruner import PRUNED_MARKER, ToolResultPruner
+from persona_runtime.agentic.pruner import (
+    DEFAULT_COST_CEILING_TOKENS,
+    PRUNED_MARKER,
+    ToolResultPruner,
+)
 from persona_runtime.agentic.step import Step
 from persona_runtime.prompt import PromptBuilder
 from persona_runtime.router import Router
 from persona_runtime.tier import TierConfig, TierRegistry
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from persona.schema.conversation import ConversationMessage
     from persona_runtime.agentic.events import RunEvent
     from persona_runtime.agentic.run import Run
 
@@ -414,6 +421,56 @@ async def test_a_zero_ceiling_leaves_every_result_whole() -> None:
     assert not [e for e in events if e.type == "context_pruned"]
     sizes = _step_sizes(backend)
     assert sizes[-1] > sizes[2]  # unguarded, the climb is exactly what it always was
+
+
+@pytest.mark.asyncio
+async def test_by_default_pruning_waits_for_the_compaction_budget() -> None:
+    """R9-335: the default pruner follows the compaction budget, so a run that grows past
+    the old fixed 12,000 ceiling but stays under its budget keeps every result whole. The
+    eval found the old ceiling trimming before compaction could ever fire."""
+    calls = _Calls()
+    script = [
+        *[_search(f"query {n}", f"c{n}") for n in range(12)],
+        _resp("[FINAL] done"),
+    ]
+    loop, backend = _make_loop(script, tools=_tools(calls, body_words=300))
+
+    _run_result, events = await _run(loop)
+
+    assert max(_step_sizes(backend)) > DEFAULT_COST_CEILING_TOKENS  # the old ceiling fired
+    assert max(_step_sizes(backend)) < _REAL_WINDOW  # under the budget it follows now
+    assert not [m for m in backend.chat_contexts[-1] if PRUNED_MARKER in str(m.content)]
+    assert not [e for e in events if e.type == "context_pruned"]
+
+
+class _BudgetSpyPruner(ToolResultPruner):
+    """A default pruner that records the budget the loop asks it to follow."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.budgets: list[int | None] = []
+
+    def should_prune(
+        self, context: Sequence[ConversationMessage], *, budget: int | None = None
+    ) -> bool:
+        self.budgets.append(budget)
+        return super().should_prune(context, budget=budget)
+
+
+@pytest.mark.asyncio
+async def test_the_loop_hands_the_pruner_its_compaction_budget() -> None:
+    """The same budget the compactor sizes from, every step: here the backend's stated
+    window, so the ceiling the pruner follows is exactly the compaction budget."""
+    calls = _Calls()
+    script = [*[_search(f"query {n}", f"c{n}") for n in range(3)], _resp("[FINAL] done")]
+    loop, _backend = _make_loop(script, tools=_tools(calls))
+    spy = _BudgetSpyPruner()
+    loop._pruner = spy
+
+    await _run(loop)
+
+    assert spy.budgets
+    assert set(spy.budgets) == {_REAL_WINDOW}
 
 
 @pytest.mark.asyncio

@@ -57,6 +57,17 @@ Per-spec entries are added by the close-out phase of each spec.
   never printed: the line says `withheld` or `malformed` instead.
 
 ### Changed
+- **Long agentic runs keep more of their own work in view, and cost more (R9-335).** A run
+  used to summarise its earlier steps once its context passed about 3,300 tokens, which on
+  a real task meant almost every step, and it lost the details it needed: in a paid eval
+  only 1 task in 6 succeeded. It now summarises at 40% of the smallest context window of
+  the models it may run on (51,200 tokens on a 128k model, 400,000 on a 1M one), and the
+  trimming of old tool results waits until that point instead of starting at 12,000
+  tokens. Every step then carries the larger context, so agentic runs send more input to
+  the model and cost more (the eval measured about 40% more at a 16k budget). Self-hosters
+  can pin the old behaviour with `PERSONA_API_AGENTIC_COMPACTION_BUDGET_TOKENS=4096` and
+  `PERSONA_API_AGENTIC_CONTEXT_COST_CEILING_TOKENS=12000`; an env file that already sets
+  either keeps its value.
 - **You are now charged for a failed model attempt that still cost tokens.** When a
   model returns an empty or garbled reply, the provider still bills us for the tokens
   it read and wrote, and your persona then asks another model for the answer. Until

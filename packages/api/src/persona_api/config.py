@@ -700,22 +700,23 @@ class APIConfig(BaseSettings):
     # D-M3-4 amendment), mirroring the chat per-turn floor.
     agentic_credit_floor: int = 1
     # Spec W1 (D-W1-13): the per-step context cost above which an agentic run trims old
-    # tool results to a bounded head. A COST ceiling, not a model-window one: the window
-    # compactor keys off the tier's context size and never fires in a real leg (24.5k
-    # tokens per step against a 128k window), while the same leg's cost climbed with every
-    # step. 0 disables pruning entirely, which is the whole rollback.
+    # tool results to a bounded head. Unset (the default since R9-335) the ceiling follows
+    # the compaction budget below, step by step, so pruning never trims before compaction
+    # would fire and stays the safety net that bounds a step's cost above it. A number is
+    # a fixed ceiling whatever the budget (an env file that still says 12000 keeps a fixed
+    # 12,000). 0 disables pruning entirely, which is the whole rollback.
     #   PERSONA_API_AGENTIC_CONTEXT_COST_CEILING_TOKENS
-    agentic_context_cost_ceiling_tokens: int = 12_000
-    # R9-314: the token budget the agentic step-history compactor fires at 80% of. The
-    # owner's cost knob: a larger budget keeps more of the run verbatim (fidelity) but
-    # every frontier step then carries the larger context, which costs more per run than
-    # the small-tier compactions it saves. The default is the 4,096 every run compacted
-    # against before, so the default per-run cost is unchanged. Whatever it is set to,
-    # the loop caps it at the smallest context window of the models that may read the
-    # context (the conservative 4,096 when any of them is unknown), so a raised budget
-    # can never exceed what the chain accepts. Must be positive.
+    agentic_context_cost_ceiling_tokens: int | None = None
+    # R9-314, R9-335: the token budget the agentic step-history compactor fires at 80% of.
+    # Unset (the default since R9-335) the loop uses half the smallest known context
+    # window of the models that may read the context, so compaction starts at 40% of the
+    # window (the conservative 4,096 when any window is unknown). A number is an absolute
+    # override, capped at that usable window: an env file that still says 4096 keeps
+    # 4,096. A larger budget keeps more of the run verbatim (task success) but every
+    # frontier step then carries the larger context, so agentic runs cost more. Must be
+    # positive when set.
     #   PERSONA_API_AGENTIC_COMPACTION_BUDGET_TOKENS
-    agentic_compaction_budget_tokens: int = Field(default=4096, gt=0)
+    agentic_compaction_budget_tokens: int | None = Field(default=None, gt=0)
     # Spec W1 (T12): how many earlier legs a task leg's reconstruction carries as its
     # continuity window. Documented in .env.example since A2 under its own name (no
     # PERSONA_API_ prefix) and never read by anything until now, so the alias keeps the

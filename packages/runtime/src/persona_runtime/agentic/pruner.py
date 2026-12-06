@@ -5,17 +5,28 @@ the first search's output six times, and the bill grows quadratically while the 
 does not improve: it needed that 4,000-character fetch on the step it arrived, and needs a line
 about it thereafter.
 
-The existing :class:`~persona_runtime.agentic.compactor.StepHistoryCompactor` does not help
-here, and is deliberately left exactly as it is. It keys off the MODEL'S WINDOW, firing at 80
-percent of it, which in a real leg never happens: a 200-second leg measured 24.5k tokens per
-step against a 128k window. The window was never the binding constraint. Cost was.
+When this was ruled, the :class:`~persona_runtime.agentic.compactor.StepHistoryCompactor`
+did not help here: it was meant to key off the model's window, and a 200-second leg measured
+24.5k tokens per step against a 128k window. Cost, not the window, was the binding constraint.
 
-So this prunes on cost. Once a step's context crosses a ceiling (default
-:data:`DEFAULT_COST_CEILING_TOKENS`, one env var away from any other value, and zero disables
-it), tool results older than the most recent steps are cut to a bounded head with a marker
-saying what happened. What is never touched: the first message (the persona block and the
-task, the run's floor), anything that is not a tool result, and everything from the last two
-STEPS, which the model either has not been sent yet or has seen exactly once.
+So this prunes on cost. Once a step's context crosses a ceiling, tool results older than the
+most recent steps are cut to a bounded head with a marker saying what happened. The ceiling:
+
+- **By default it follows the compaction budget (R9-335).** The loop passes the budget its
+  compactor sizes from (half the model window since R9-335, so compaction starts at 40% of
+  it), and the ceiling IS that budget. A paid eval found the old fixed 12,000 ceiling
+  firing before compaction once the budget passed about 15k, keeping a 400-character head
+  of results the model still needed; following the budget means pruning never trims before
+  compaction would fire. It is still the cost guard D-W1-13 asked for: the safety net that
+  stops a step's context compounding past the budget when compaction cannot bring it down.
+- **A fixed number is one env var away** and wins over the budget, whatever it is.
+- **Zero disables it**, which is the whole rollback.
+- **A pruner asked without a budget** (no loop around it) falls back to the ruled
+  :data:`DEFAULT_COST_CEILING_TOKENS`.
+
+What is never touched: the first message (the persona block and the task, the run's floor),
+anything that is not a tool result, and everything from the last two STEPS, which the model
+either has not been sent yet or has seen exactly once.
 
 Steps, not messages (D-W1-41). A step is one model call and every tool call it asked for, so
 a step that batches six lookups is six or seven messages, and a tail measured in messages
@@ -46,8 +57,10 @@ __all__ = [
     "ToolResultPruner",
 ]
 
-#: The per-step context size above which pruning fires, in tokens (D-W1-13). Not a model limit:
-#: a cost limit, chosen so an ordinary leg never trips it and a runaway one stops compounding.
+#: The per-step context size above which pruning fires, in tokens, when no compaction budget
+#: is passed to follow (D-W1-13). Not a model limit: a cost limit, chosen so an ordinary leg
+#: never trips it and a runaway one stops compounding. The loop always passes its budget,
+#: so in a run the default ceiling is that budget instead (R9-335).
 DEFAULT_COST_CEILING_TOKENS: Final = 12_000
 
 #: How much of a pruned tool result survives, in characters. Enough to keep what the result WAS
@@ -72,24 +85,44 @@ class ToolResultPruner:
     """Trims old tool results once a step's context gets expensive (D-W1-13).
 
     Args:
-        ceiling_tokens: Prune when the context exceeds this. ``0`` disables pruning entirely.
+        ceiling_tokens: Prune when the context exceeds this. ``None`` (the default) follows
+            the compaction budget the caller passes (R9-335). ``0`` (or below) disables
+            pruning entirely. A positive number is a fixed ceiling, whatever the budget.
         head_chars: How much of each pruned result is kept.
     """
 
     def __init__(
         self,
         *,
-        ceiling_tokens: int = DEFAULT_COST_CEILING_TOKENS,
+        ceiling_tokens: int | None = None,
         head_chars: int = DEFAULT_HEAD_CHARS,
     ) -> None:
-        self._ceiling = max(0, ceiling_tokens)
+        self._ceiling = None if ceiling_tokens is None else max(0, ceiling_tokens)
         self._head = max(0, head_chars)
 
-    def should_prune(self, context: Sequence[ConversationMessage]) -> bool:
-        """Is this context expensive enough to be worth trimming?"""
-        if self._ceiling <= 0:
+    def ceiling(self, budget: int | None = None) -> int:
+        """The ceiling in force: the fixed one if set, else ``budget``, else the ruled default.
+
+        Args:
+            budget: The compaction budget the loop is compacting against this step.
+        """
+        if self._ceiling is not None:
+            return self._ceiling
+        return DEFAULT_COST_CEILING_TOKENS if budget is None else budget
+
+    def should_prune(
+        self, context: Sequence[ConversationMessage], *, budget: int | None = None
+    ) -> bool:
+        """Is this context expensive enough to be worth trimming?
+
+        Args:
+            context: The run's working context.
+            budget: The compaction budget to follow when no fixed ceiling is set.
+        """
+        ceiling = self.ceiling(budget)
+        if ceiling <= 0:
             return False
-        return self.size(context) > self._ceiling
+        return self.size(context) > ceiling
 
     @staticmethod
     def size(context: Sequence[ConversationMessage]) -> int:
@@ -101,7 +134,7 @@ class ToolResultPruner:
         return count_tokens("\n".join(f"{message.role}: {message.content}" for message in context))
 
     def prune(
-        self, context: list[ConversationMessage], *, protect_from: int
+        self, context: list[ConversationMessage], *, protect_from: int, budget: int | None = None
     ) -> list[ConversationMessage]:
         """Return the context with old tool results trimmed, or unchanged if under the ceiling.
 
@@ -111,11 +144,12 @@ class ToolResultPruner:
                 touched, whatever it is, because the model has not finished reading it.
                 Required, and required from the CALLER: the loop knows where a step starts
                 and this class would have to guess (D-W1-41).
+            budget: The compaction budget to follow when no fixed ceiling is set.
 
         Idempotent: an already-pruned result carries the marker and is left alone, so repeated
         passes over a long run neither re-trim nor stack markers.
         """
-        if not self.should_prune(context):
+        if not self.should_prune(context, budget=budget):
             return context
         limit = max(1, protect_from)
         pruned: list[ConversationMessage] = []
