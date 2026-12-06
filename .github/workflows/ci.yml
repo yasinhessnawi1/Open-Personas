@@ -157,6 +157,11 @@ jobs:
           # DROP SCHEMA. The conftest safety gate skips without this opt-in so a
           # dev shell can't wipe its dev DB by accident.
           PERSONA_TEST_DB: "1"
+          # A GitHub-hosted runner is a shared VM, not the K9 reference machine: the live
+          # latency tests keep the K9 target, gate at a documented margin above it, and
+          # report every breach of the target as a warning annotation and a job-summary
+          # row instead of failing at random (R9-327, packages/core/tests/_latency_budget.py).
+          PERSONA_LATENCY_SHARED_RUNNER: "1"
         run: uv run pytest -m integration
 
   web:
