@@ -39,6 +39,7 @@ from persona.backends import BackendConfig
 from persona_runtime.agentic.pruner import DEFAULT_COST_CEILING_TOKENS
 from persona_runtime.tier import TierConfig, TierRegistry
 
+from tools.compaction_eval.failures import DEFAULT_RETRY_DELAYS_S, RetryPolicy
 from tools.compaction_eval.fake_backends import (
     FAKE_FRONTIER_IDENTITY,
     FAKE_SMALL_IDENTITY,
@@ -60,6 +61,7 @@ from tools.compaction_eval.prices import (
     tier_prices,
 )
 from tools.compaction_eval.real import runtime_logs_silenced
+from tools.compaction_eval.resume import Prior, ResumeError, load_prior
 from tools.compaction_eval.spend import (
     TRIP_FRACTION,
     SpendCapExceededError,
@@ -123,6 +125,21 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--from-results", type=Path, default=None, help="plan: a results.jsonl")
     parser.add_argument("--allow-clamped-budget", action="store_true")
     parser.add_argument("--allow-unpriced", action="store_true")
+    parser.add_argument(
+        "--leaf-retries",
+        type=int,
+        default=len(DEFAULT_RETRY_DELAYS_S),
+        help="retries of a transient provider error at the leaf (waits 2s, 8s, 20s)",
+    )
+    parser.add_argument("--pause-s", type=float, default=0.0, help="wait between two runs")
+    parser.add_argument(
+        "--resume",
+        type=Path,
+        nargs="+",
+        default=None,
+        metavar="DIR",
+        help="reuse finished runs from these results directories; run only the rest",
+    )
     parser.add_argument("--verbose", action="store_true", help="fake: keep runtime log lines")
     args = parser.parse_args(argv)
     if args.real and args.max_usd is None:
@@ -131,7 +148,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error("--max-usd must be a positive, finite number")
     if args.repeats <= 0 or args.max_steps <= 0:
         parser.error("--repeats and --max-steps must be positive")
-    for name in ("prune_ceiling", "floor_tokens", "schema_tokens"):
+    if not (math.isfinite(args.pause_s) and args.pause_s >= 0):
+        parser.error("--pause-s must be a non-negative number")
+    if args.resume is not None and args.plan:
+        parser.error("--resume is a --fake / --real option")
+    for name in ("prune_ceiling", "floor_tokens", "schema_tokens", "leaf_retries"):
         value = getattr(args, name)
         if value is not None and value < 0:
             parser.error(f"--{name.replace('_', '-')} must not be negative")
@@ -264,12 +285,34 @@ class _Plan:
     header: str
 
 
+def _prior(args: argparse.Namespace, plan: _Plan) -> Prior:
+    if args.resume is None:
+        return Prior(records=(), read=0, cost_usd=0.0)
+    return load_prior(
+        args.resume,
+        task_ids=[t.task_id for t in plan.tasks],
+        arm_labels=[a.label for a in plan.config.arms],
+        repeats=plan.config.repeats,
+    )
+
+
 def _execute(args: argparse.Namespace, plan: _Plan) -> int:
     config = plan.config
+    try:
+        prior = _prior(args, plan)
+    except ResumeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return EXIT_USAGE
     guard = SpendGuard(args.max_usd) if args.max_usd is not None else None
     frontier, small = plan.prices
     out_dir = _out_dir(args, config.mode)
-    total = len(plan.tasks) * len(config.arms) * config.repeats
+    total = len(plan.tasks) * len(config.arms) * config.repeats - len(prior.records)
+    if args.resume is not None:
+        print(
+            f"resuming: {len(prior.records)} finished run(s) reused from {prior.read} record(s) "
+            f"(their spend ${prior.cost_usd:.4f}, not counted against --max-usd); "
+            f"{total} to run"
+        )
     records, on_record = _recorder(out_dir, total)
     fixed = (config.floor_tokens or 0) + (config.schema_tokens or 0)
 
@@ -295,6 +338,9 @@ def _execute(args: argparse.Namespace, plan: _Plan) -> int:
                 guard=guard,
                 estimate_run_usd=estimate,
                 on_record=on_record,
+                skip=prior.keys,
+                pause_s=args.pause_s,
+                retry=RetryPolicy.with_retries(args.leaf_retries),
             )
         )
     except (SpendCapRefusedError, SpendCapExceededError) as exc:
@@ -303,7 +349,18 @@ def _execute(args: argparse.Namespace, plan: _Plan) -> int:
     except RunErroredError as exc:
         print(f"STOPPED: a run ended in error ({exc.error_class})", file=sys.stderr)
         code = EXIT_RUN_ERROR
-    text = _write_summary(out_dir, records, plan.header)
+    combined = [*prior.records, *records]
+    header = plan.header
+    if args.resume is not None:
+        (out_dir / "combined.jsonl").write_text(
+            "".join(r.to_json() + "\n" for r in combined), encoding="utf-8"
+        )
+        resumed = ", ".join(str(d) for d in args.resume)
+        header += (
+            f"\n\nCombined over this run and {len(prior.records)} finished run(s) resumed "
+            f"from: {resumed}. Spend of the reused runs ${prior.cost_usd:.4f}."
+        )
+    text = _write_summary(out_dir, combined, header)
     print("\n" + text)
     print(f"\nresults: {out_dir}")
     return code

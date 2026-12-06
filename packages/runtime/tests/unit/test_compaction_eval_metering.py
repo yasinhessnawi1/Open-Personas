@@ -19,16 +19,20 @@ from persona.backends.multi_model import MultiModelChatBackend
 from persona.backends.types import TokenUsage
 from persona.schema.conversation import ConversationMessage
 
+from tools.compaction_eval.failures import RetryPolicy
 from tools.compaction_eval.metering import (
     SDK_DEFAULT_RETRIES,
     LeafMeter,
     MeteredBackend,
+    TierRecorder,
     disable_sdk_retries,
     prompt_tokens,
     wrap_registry,
 )
 from tools.compaction_eval.spend import SpendCapExceededError, SpendGuard, guard_price
 from tools.compaction_eval.tasks import all_tasks
+
+_NO_RETRY = RetryPolicy(delays_s=())
 
 
 class _Leaf:
@@ -104,7 +108,7 @@ class TestMeteredBackend:
     @pytest.mark.asyncio
     async def test_a_failure_is_charged_once_per_possible_sdk_attempt(self) -> None:
         meter = LeafMeter(guard=None, source=None)
-        backend = MeteredBackend(_Leaf("timeout"), meter=meter, tier="frontier")  # type: ignore[arg-type]
+        backend = MeteredBackend(_Leaf("timeout"), meter=meter, tier="frontier", retry=_NO_RETRY)  # type: ignore[arg-type]
         assert backend.attempts_per_call == 1 + SDK_DEFAULT_RETRIES  # no SDK client found
         with pytest.raises(BackendTimeoutError):
             await backend.chat(_messages())
@@ -119,7 +123,7 @@ class TestMeteredBackend:
         leaf = _Leaf("timeout")
         leaf._openai = _Options()  # type: ignore[attr-defined]
         meter = LeafMeter(guard=None, source=None)
-        backend = MeteredBackend(leaf, meter=meter, tier="frontier")  # type: ignore[arg-type]
+        backend = MeteredBackend(leaf, meter=meter, tier="frontier", retry=_NO_RETRY)  # type: ignore[arg-type]
         assert leaf._openai.max_retries == 0  # type: ignore[attr-defined]
         assert backend.attempts_per_call == 1
         with pytest.raises(BackendTimeoutError):
@@ -149,7 +153,10 @@ class TestChainSpend:
         meter = LeafMeter(guard=None, source=None)
         leaves = [_Leaf("timeout"), _Leaf("timeout")]
         chain = MultiModelChatBackend(
-            [MeteredBackend(leaf, meter=meter, tier="frontier") for leaf in leaves],  # type: ignore[arg-type]
+            [
+                MeteredBackend(leaf, meter=meter, tier="frontier", retry=_NO_RETRY)  # type: ignore[arg-type]
+                for leaf in leaves
+            ],
             max_retries_per_backend=0,
         )
         with pytest.raises(AllModelsFailedError):
@@ -178,7 +185,10 @@ class TestChainSpend:
         meter = LeafMeter(guard=guard, source=None)
         leaves = [_Leaf("ok"), _Leaf("ok")]
         chain = MultiModelChatBackend(
-            [MeteredBackend(leaf, meter=meter, tier="frontier") for leaf in leaves],  # type: ignore[arg-type]
+            [
+                MeteredBackend(leaf, meter=meter, tier="frontier", retry=_NO_RETRY)  # type: ignore[arg-type]
+                for leaf in leaves
+            ],
             max_retries_per_backend=0,
         )
         with pytest.raises(Exception):  # noqa: B017, PT011 - surfaced or exhausted, either way
@@ -192,7 +202,9 @@ def test_wrap_registry_meters_every_chain_member_and_keeps_shared_tiers() -> Non
     (task,) = all_tasks(("ledger_sum_07",))
     raw = fake_registry(task)
     wrapped = wrap_registry(raw, LeafMeter(guard=None, source=None))
-    assert isinstance(wrapped.get("frontier"), MeteredBackend)
-    assert isinstance(wrapped.get("small"), MeteredBackend)
+    for tier in ("frontier", "small"):
+        recorder = wrapped.get(tier)
+        assert isinstance(recorder, TierRecorder)
+        assert isinstance(recorder.inner, MeteredBackend)
     assert wrapped.get("frontier") is wrapped.get("mid")  # one fake served both in the raw
     assert wrapped.get("frontier").model_name == raw.get("frontier").model_name

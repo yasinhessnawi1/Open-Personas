@@ -173,7 +173,9 @@ def _failing_registry(task: EvalTask) -> TierRegistry:
     registry = fake_registry(task)
 
     async def explode(*_a: Any, **_kw: Any) -> Any:  # noqa: ANN401
-        msg = "provider rejected sentinel-model-name"
+        msg = (
+            "provider rejected claude-sonnet-4-6 at https://example.invalid/v1 (vendor/sentinel-x)"
+        )
         raise RuntimeError(msg)
 
     backend = registry.get("frontier")
@@ -199,7 +201,9 @@ async def test_an_errored_run_stops_the_matrix_with_its_class_only() -> None:
     assert "sentinel" not in str(raised.value)
     (record,) = seen
     assert record.error_class == "RuntimeError"
-    assert "sentinel" not in record.to_json()
+    for leaked in ("sentinel", "claude-sonnet-4-6", "example.invalid"):
+        assert leaked not in record.to_json()
+    assert record.failures[0].error_class == "RuntimeError"
     assert record.failed_leaf_calls == 1  # the failed call was still charged
 
 

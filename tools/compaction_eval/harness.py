@@ -18,6 +18,7 @@ means something is wrong, and repeating it costs money.
 
 from __future__ import annotations
 
+import asyncio
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -34,16 +35,17 @@ from tools.compaction_eval.composition import (
 )
 from tools.compaction_eval.metering import LeafMeter, wrap_registry
 from tools.compaction_eval.spend import SpendCapExceededError, price_usage
-from tools.compaction_eval.summary import CallRecord, RunRecord
+from tools.compaction_eval.summary import SUMMARY_FAILED, CallRecord, RunRecord
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Awaitable, Callable, Sequence
 
     from persona_runtime.agentic.run import Run
     from persona_runtime.cost import CostSource
     from persona_runtime.tier import TierRegistry
 
-    from tools.compaction_eval.metering import LeafCall
+    from tools.compaction_eval.failures import RetryPolicy
+    from tools.compaction_eval.metering import FailureRecord, LeafCall
     from tools.compaction_eval.spend import SpendGuard
     from tools.compaction_eval.tasks import EvalTask
 
@@ -152,6 +154,24 @@ class _RunContext:
     mode: str
 
 
+def _status(run: Run, failures: Sequence[FailureRecord]) -> str:
+    """The run's status, with a failed step-cap summary told apart from a broken run.
+
+    A run that used every step and then failed only on the summary that closes it at the
+    cap has done its work: the task was not finished, which is an outcome, not a provider
+    outage. It is recorded as :data:`SUMMARY_FAILED` and the matrix carries on.
+    """
+    tier_failures = [f for f in failures if f.level == "tier"]
+    if (
+        run.status is RunStatus.ERROR
+        and tier_failures
+        and tier_failures[-1].call == "summary"
+        and run.error_class != SpendCapExceededError.__name__
+    ):
+        return SUMMARY_FAILED
+    return str(run.status)
+
+
 def _record(
     task: EvalTask,
     run: Run,
@@ -159,6 +179,7 @@ def _record(
     leaf_calls: Sequence[LeafCall],
     ctx: _RunContext,
     wall_time_s: float,
+    failures: Sequence[FailureRecord] = (),
 ) -> RunRecord:
     frontier = [c for c in calls if c.tier == "frontier"]
     small = [c for c in calls if c.tier == "small"]
@@ -177,7 +198,7 @@ def _record(
         repeat=ctx.repeat,
         success=success,
         answer_marker=marker,
-        status=str(run.status),
+        status=_status(run, failures),
         steps=len(run.steps),
         compactions=sum(1 for c in calls if c.call == "compaction"),
         prunes=_prunes(run),
@@ -200,6 +221,8 @@ def _record(
         # Only the class: a provider's error text can name the configured model.
         error_class=run.error_class,
         calls=tuple(calls),
+        empty_leaf_calls=sum(1 for c in leaf_calls if c.outcome == "empty"),
+        failures=tuple(failures),
     )
 
 
@@ -257,7 +280,8 @@ async def run_task(
     meter.begin_run()
     started = time.perf_counter()
     run = await loop.run(task.prompt, on_step_usage=on_step_usage)
-    return _record(task, run, calls, meter.calls, ctx, time.perf_counter() - started)
+    elapsed = time.perf_counter() - started
+    return _record(task, run, calls, meter.calls, ctx, elapsed, meter.failures)
 
 
 async def run_matrix(
@@ -269,8 +293,16 @@ async def run_matrix(
     guard: SpendGuard | None,
     estimate_run_usd: Callable[[EvalTask, Arm], float],
     on_record: Callable[[RunRecord], None],
+    skip: frozenset[tuple[str, str, int]] = frozenset(),
+    pause_s: float = 0.0,
+    retry: RetryPolicy | None = None,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> list[RunRecord]:
     """Every task on every arm, ``repeats`` times; each task's arms back to back.
+
+    ``skip`` holds the (task, arm, repeat) keys already done (``--resume``); they are not
+    run again. ``pause_s`` is waited between two runs. ``retry`` is the leaf retry policy
+    for transient provider errors; ``sleep`` is injectable for tests.
 
     Raises:
         SpendCapRefusedError: the guard refused to start the next run.
@@ -284,12 +316,19 @@ async def run_matrix(
     for repeat in range(config.repeats):
         for task in tasks:
             for arm in config.arms:
+                if (task.task_id, arm.label, repeat) in skip:
+                    continue
+                if records and pause_s > 0:
+                    await sleep(pause_s)
                 if guard is not None:
                     guard.check_can_start(estimate_run_usd(task, arm))
                     guard.begin_run()
                 raw = registry_for(task)
                 if id(raw) not in wrapped:
-                    wrapped[id(raw)] = (raw, wrap_registry(raw, meter))
+                    wrapped[id(raw)] = (
+                        raw,
+                        wrap_registry(raw, meter, retry=retry, sleep=sleep),
+                    )
                 record = await run_task(
                     task,
                     wrapped[id(raw)][1],
@@ -307,6 +346,6 @@ async def run_matrix(
                 if guard is not None and guard.tripped:
                     msg = "the spend limit was passed during the last run; the eval stops"
                     raise SpendCapExceededError(msg)
-                if record.error_class is not None:
-                    raise RunErroredError(record.error_class)
+                if record.status == "error":
+                    raise RunErroredError(record.error_class or "unknown")
     return records

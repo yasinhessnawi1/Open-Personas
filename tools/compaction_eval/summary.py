@@ -23,11 +23,14 @@ import json
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 
+from tools.compaction_eval.metering import FailureRecord
+
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
 
 __all__ = [
+    "SUMMARY_FAILED",
     "ArmSummary",
     "CallRecord",
     "RunRecord",
@@ -36,6 +39,10 @@ __all__ = [
     "load_records",
     "summarise",
 ]
+
+
+#: A run that used every step and then failed only on the step-cap summary call.
+SUMMARY_FAILED = "summary_failed"
 
 
 @dataclass(frozen=True)
@@ -98,6 +105,15 @@ class RunRecord:
     answer: str | None
     error_class: str | None
     calls: tuple[CallRecord, ...]
+    #: Attempts that returned a billed completion with no text and no tool call.
+    empty_leaf_calls: int = 0
+    #: Every failure in the run, printable (no model id, URL or key).
+    failures: tuple[FailureRecord, ...] = ()
+
+    @property
+    def key(self) -> tuple[str, str, int]:
+        """What identifies a run in a matrix: task, arm, repeat."""
+        return (self.task_id, self.arm, self.repeat)
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), sort_keys=True)
@@ -105,8 +121,9 @@ class RunRecord:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> RunRecord:
         calls = tuple(CallRecord(**call) for call in data.get("calls", []))
-        fields = {key: value for key, value in data.items() if key != "calls"}
-        return cls(**fields, calls=calls)
+        failures = tuple(FailureRecord(**f) for f in data.get("failures", []))
+        fields = {k: v for k, v in data.items() if k not in ("calls", "failures")}
+        return cls(**fields, calls=calls, failures=failures)
 
 
 def load_records(path: Path) -> list[RunRecord]:
@@ -129,6 +146,7 @@ class ArmSummary:
     successes: int
     no_marker: int
     errors: int
+    summary_failures: int
     mean_steps: float
     mean_compactions: float
     mean_prunes: float
@@ -163,7 +181,8 @@ def summarise(records: Sequence[RunRecord]) -> list[ArmSummary]:
                 runs=len(group),
                 successes=sum(1 for r in group if r.success),
                 no_marker=sum(1 for r in group if not r.answer_marker),
-                errors=sum(1 for r in group if r.error_class is not None),
+                errors=sum(1 for r in group if r.status == "error"),
+                summary_failures=sum(1 for r in group if r.status == SUMMARY_FAILED),
                 mean_steps=_mean([r.steps for r in group]),
                 mean_compactions=_mean([r.compactions for r in group]),
                 mean_prunes=_mean([r.prunes for r in group]),
@@ -181,15 +200,17 @@ def summarise(records: Sequence[RunRecord]) -> list[ArmSummary]:
 def format_summary(rows: Sequence[ArmSummary]) -> str:
     """The per-arm table, Markdown."""
     lines = [
-        "| arm | budget | prune ceiling | runs | success | no ANSWER | errors | mean steps "
+        "| arm | budget | prune ceiling | runs | success | no ANSWER | errors "
+        "| step-cap summary failed | mean steps "
         "| mean compactions | mean prunes | mean frontier input tok | mean compaction tok "
         "| mean cost USD | total cost USD |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     lines.extend(
         f"| {row.arm} | {row.budget} | {row.prune_ceiling} | {row.runs} "
         f"| {row.successes}/{row.runs} ({row.success_rate:.0%}) | {row.no_marker} "
-        f"| {row.errors} | {row.mean_steps:.1f} | {row.mean_compactions:.1f} "
+        f"| {row.errors} | {row.summary_failures} | {row.mean_steps:.1f} "
+        f"| {row.mean_compactions:.1f} "
         f"| {row.mean_prunes:.1f} | {row.mean_frontier_input_tokens:,.0f} "
         f"| {row.mean_compaction_tokens:,.0f} | {row.mean_cost_usd:.4f} "
         f"| {row.total_cost_usd:.4f} |"
