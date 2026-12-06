@@ -928,6 +928,7 @@
     "toolUsingNow": "Using {tool}…",
     "toolError": "Tool error",
     "error": "Something went wrong while streaming. The conversation was reloaded.",
+    "turnUnsaved": "The answer above was delivered, but it could not be saved to this conversation, so there is no need to send it again.",
     "empty": "Send a message to start.",
     "tierLabel": "Model tier: {tier}",
     "originatedBadge": "Started this",
