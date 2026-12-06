@@ -95,3 +95,6 @@ CLAUDE.md
 
 # secrets live outside the tree everywhere (the api symlink included)
 .secrets
+
+# Compaction eval results (R9-335): local runs, never committed
+tools/compaction_eval/results/
