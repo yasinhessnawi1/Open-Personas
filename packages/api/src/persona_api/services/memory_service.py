@@ -44,7 +44,7 @@ from persona_api.services import persona_service
 from persona_api.services.persona_service import persona_name_from_yaml
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     from persona.audit import AuditLogger
     from persona.graph.models import ConceptNode, NodeProvenance
@@ -93,16 +93,28 @@ def _conversation_id(origin: NodeProvenance) -> str | None:
     ``interaction_id`` is a conversation id for chat/voice-sourced memories but a run id
     for agentic-run-sourced ones (R-K5-OPEN-CONV) — routing to ``/chat/{run_id}`` would
     404. We expose the id as ``conversation_id`` ONLY when the source is a conversation.
-    A legacy/absent ``interaction_kind`` is treated as a conversation (every persisted
-    memory today is conversation-sourced; the run source is not yet wired). R9-253: a
-    direct write now names its run or its task leg too, so only a conversation (or a
-    legacy unnamed kind) is linkable; any other kind is not a chat.
+    Synthesis stamps ``conversation``; a direct write stamps the interaction bound around
+    it (R9-253): ``conversation``, ``agentic_run`` (a run id) or ``task`` (a task id). An
+    absent ``interaction_kind`` (an older entry) is treated as a conversation. So only a
+    conversation, or an entry with no kind, is linkable here; any other kind is not a chat
+    (the panel routes a run or a task leg by ``interaction_kind`` instead, R9-328).
     """
     if origin.interaction_id is None:
         return None
     if origin.interaction_kind not in (None, InteractionKind.CONVERSATION.value):
         return None
     return origin.interaction_id
+
+
+def _origin(trail: Sequence[NodeProvenance]) -> NodeProvenance:
+    """The entry Memory shows as where a fact came from: the first one with grounding.
+
+    Usually the first entry. A conversation forget can strip the entry that created the fact
+    and leave a slim restatement (no grounding, so none of its words are stored) first; showing
+    that would show no reason the fact is believed (R9-311). With no grounded entry at all (the
+    SELF node's bookkeeping, say), the first entry.
+    """
+    return next((p for p in trail if p.grounding), trail[0])
 
 
 def _summary(node: ConceptNode, *, degree: int = 0) -> MemoryNodeSummary:
@@ -361,9 +373,10 @@ def node_detail(
     """The node's full detail — content, provenance-as-story, evolution, typed links.
 
     Returns ``None`` when the node is not the owner's (the route 404s). The evolution
-    is the node's full accumulation trail (D-K0-4); ``origin`` is its first
-    contribution (where it came from). Typed links come from ``neighbors`` so the four
-    relationships — including on-the-fly ENTITY threads — are all traversable.
+    is the node's full accumulation trail (D-K0-4); ``origin`` is its first grounded
+    contribution (where it came from, :func:`_origin`). Typed links come from
+    ``neighbors`` so the four relationships, including on-the-fly ENTITY threads, are all
+    traversable.
 
     ``persona_name_resolver`` resolves the origin's ``persona_id`` to a display name so
     the panel reads "learned by <persona>" instead of a bare "system" (R-K5-PROV-PERSONA);
@@ -375,7 +388,7 @@ def node_detail(
     if node is None:
         return None
     trail = node.provenance  # at least one entry (ConceptNode invariant)
-    origin = trail[0]
+    origin = _origin(trail)
     persona_name = (
         persona_name_resolver(origin.persona_id)
         if persona_name_resolver is not None and origin.persona_id is not None
@@ -404,6 +417,7 @@ def node_detail(
             persona_id=origin.persona_id,
             persona_name=persona_name,
             interaction_id=origin.interaction_id,
+            interaction_kind=origin.interaction_kind,
             conversation_id=_conversation_id(origin),
             written_at=origin.written_at,
             reason=origin.reason,

@@ -7,9 +7,11 @@ import {
   Heart,
   Lightbulb,
   Link2,
+  ListChecks,
   type LucideIcon,
   MapPin,
   MessageSquare,
+  Play,
   Quote,
   Shield,
   Sparkles,
@@ -32,6 +34,7 @@ import {
   linkRelationKey,
   linkSortRank,
 } from "@/lib/memory/encoding";
+import { type OriginLinkKind, originLink } from "@/lib/memory/origin-link";
 import { ForgetConfirmDialog } from "./forget-confirm-dialog";
 
 /** NodeKind → a glyph for the panel header's colour-square (design-match). */
@@ -43,6 +46,19 @@ const KIND_ICON: Record<string, LucideIcon> = {
   goal: Target,
   circumstance: Quote,
   entity: MapPin,
+};
+
+/** The source link's glyph and its `memory.*` label key, per the page it opens (R9-328). */
+const ORIGIN_LINK: Record<
+  OriginLinkKind,
+  {
+    icon: LucideIcon;
+    label: "openConversation" | "openRun" | "openTask";
+  }
+> = {
+  conversation: { icon: MessageSquare, label: "openConversation" },
+  run: { icon: Play, label: "openRun" },
+  task: { icon: ListChecks, label: "openTask" },
 };
 
 /** Up-to-two-letter initials for the provenance avatar ("Astrid" → "AS"). */
@@ -267,11 +283,15 @@ export function MemoryDetailPanel({
     }
   };
 
-  // The source conversation this memory was learned in (provenance-as-story lets
-  // the user trace it back). Enabled only when the provenance carries a reference.
-  const conversationRef = detail?.origin.interaction_id ?? null;
-  const openConversation = () => {
-    if (conversationRef) router.push(`/chat/${conversationRef}`);
+  // Where this memory was learned (provenance-as-story lets the user trace it
+  // back), routed by source: a conversation to its chat by `conversation_id`
+  // (R-K5-OPEN-CONV), a run to its run and a task leg to its task by
+  // `interaction_id` and `interaction_kind` (R9-328). A source with no page
+  // shows no link.
+  const source = detail ? originLink(detail.origin) : null;
+  const sourceLink = source ? ORIGIN_LINK[source.kind] : null;
+  const openSource = () => {
+    if (source) router.push(source.href);
   };
 
   const sortedLinks = detail
@@ -495,15 +515,17 @@ export function MemoryDetailPanel({
             </div>
 
             {/* footer — trace back to the source, and the deletion lever */}
-            <div className="flex gap-2.5 border-t px-5 py-4">
-              <Button
-                variant="outline"
-                className="flex-1"
-                onClick={openConversation}
-                disabled={!conversationRef || busy}
-              >
-                <MessageSquare className="size-4" /> {t("openConversation")}
-              </Button>
+            <div className="flex justify-end gap-2.5 border-t px-5 py-4">
+              {sourceLink ? (
+                <Button
+                  variant="outline"
+                  className="flex-1"
+                  onClick={openSource}
+                  disabled={busy}
+                >
+                  <sourceLink.icon className="size-4" /> {t(sourceLink.label)}
+                </Button>
+              ) : null}
               <Button
                 variant="ghost"
                 onClick={remove}
