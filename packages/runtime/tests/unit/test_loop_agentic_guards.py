@@ -451,10 +451,14 @@ class _BudgetSpyPruner(ToolResultPruner):
         self.budgets: list[int | None] = []
 
     def should_prune(
-        self, context: Sequence[ConversationMessage], *, budget: int | None = None
+        self,
+        context: Sequence[ConversationMessage],
+        *,
+        budget: int | None = None,
+        at_most: int | None = None,
     ) -> bool:
         self.budgets.append(budget)
-        return super().should_prune(context, budget=budget)
+        return super().should_prune(context, budget=budget, at_most=at_most)
 
 
 @pytest.mark.asyncio

@@ -52,6 +52,11 @@ class StepHistoryCompactor:
     recent messages are never summarised; only the middle step history is.
     """
 
+    @staticmethod
+    def trigger(budget: int) -> int:
+        """The context size, in tokens, above which compaction fires: 80% of ``budget``."""
+        return int(budget * _COMPACT_THRESHOLD)
+
     def should_compact(self, context: Sequence[ConversationMessage], budget: int) -> bool:
         """True if ``context`` exceeds 80% of ``budget`` and has a compactable middle.
 
@@ -64,7 +69,7 @@ class StepHistoryCompactor:
             return False
         if len(context) <= 1 + _KEEP_RECENT_MESSAGES:
             return False
-        return count_tokens(_render(context)) > int(budget * _COMPACT_THRESHOLD)
+        return count_tokens(_render(context)) > self.trigger(budget)
 
     def compact_if_needed(
         self,

@@ -17,10 +17,15 @@ most recent steps are cut to a bounded head with a marker saying what happened. 
   it), and the ceiling IS that budget. A paid eval found the old fixed 12,000 ceiling
   firing before compaction once the budget passed about 15k, keeping a 400-character head
   of results the model still needed; following the budget means pruning never trims before
-  compaction would fire. It is still the cost guard D-W1-13 asked for: the safety net that
-  stops a step's context compounding past the budget when compaction cannot bring it down.
-- **A fixed number is one env var away** and wins over the budget, whatever it is.
-- **Zero disables it**, which is the whole rollback.
+  compaction would fire. In this mode the per-step cost bound is the compaction budget
+  itself, and the pruner is a BACKSTOP for the steps where compaction does not run: a step
+  whose compaction summary failed (the loop then passes the compaction trigger as
+  ``at_most``, so the context still shrinks), a cancelling step, or a context compaction
+  could not bring under the budget.
+- **A fixed number is one env var away** and wins over the budget, whatever it is. That is
+  the D-W1-13 per-step cost bound. Below the compaction trigger it pre-empts compaction (the
+  failure mode the eval measured), which is logged once per process.
+- **Zero disables it**, which is the whole rollback, also after a failed compaction.
 - **A pruner asked without a budget** (no loop around it) falls back to the ruled
   :data:`DEFAULT_COST_CEILING_TOKENS`.
 
@@ -43,6 +48,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Final
 
+from persona.logging import get_logger
 from persona.skills import count_tokens
 
 if TYPE_CHECKING:
@@ -80,6 +86,16 @@ PRUNED_MARKER: Final = (
     "Call the tool again if you need the rest.]"
 )
 
+_logger = get_logger("agentic.pruner")
+
+#: Whether the pre-emption warning has been logged, so it is logged once per process.
+_warned_preempting: set[bool] = set()
+
+
+def _reset_warnings() -> None:
+    """Forget what has been logged (tests)."""
+    _warned_preempting.clear()
+
 
 class ToolResultPruner:
     """Trims old tool results once a step's context gets expensive (D-W1-13).
@@ -100,29 +116,63 @@ class ToolResultPruner:
         self._ceiling = None if ceiling_tokens is None else max(0, ceiling_tokens)
         self._head = max(0, head_chars)
 
-    def ceiling(self, budget: int | None = None) -> int:
+    def ceiling(self, budget: int | None = None, *, at_most: int | None = None) -> int:
         """The ceiling in force: the fixed one if set, else ``budget``, else the ruled default.
 
         Args:
             budget: The compaction budget the loop is compacting against this step.
+            at_most: A lower cap for this step only: the compaction trigger, passed when the
+                step's compaction failed so the context still shrinks. A disabled pruner
+                (``0``) stays disabled.
         """
         if self._ceiling is not None:
-            return self._ceiling
-        return DEFAULT_COST_CEILING_TOKENS if budget is None else budget
+            base = self._ceiling
+        else:
+            base = DEFAULT_COST_CEILING_TOKENS if budget is None else budget
+        if base <= 0 or at_most is None:
+            return base
+        return min(base, at_most)
 
     def should_prune(
-        self, context: Sequence[ConversationMessage], *, budget: int | None = None
+        self,
+        context: Sequence[ConversationMessage],
+        *,
+        budget: int | None = None,
+        at_most: int | None = None,
     ) -> bool:
         """Is this context expensive enough to be worth trimming?
 
         Args:
             context: The run's working context.
             budget: The compaction budget to follow when no fixed ceiling is set.
+            at_most: This step's lower cap (see :meth:`ceiling`).
         """
-        ceiling = self.ceiling(budget)
+        ceiling = self.ceiling(budget, at_most=at_most)
         if ceiling <= 0:
             return False
         return self.size(context) > ceiling
+
+    def warn_if_preempting(self, trigger: int) -> None:
+        """Log once per process when a fixed ceiling sits below the compaction trigger.
+
+        Pruning then trims before compaction ever fires, which is the failure mode the
+        R9-335 eval measured. Following the budget (the default) never does this.
+
+        Args:
+            trigger: The context size above which the loop's compaction fires this step.
+        """
+        fixed = self._ceiling
+        if fixed is None or fixed <= 0 or fixed >= trigger or _warned_preempting:
+            return
+        _warned_preempting.add(True)
+        _logger.warning(
+            "fixed agentic pruning ceiling {ceiling} is below the compaction trigger "
+            "{trigger}; pruning pre-empts compaction and trims tool results the run may "
+            "still need. Unset PERSONA_API_AGENTIC_CONTEXT_COST_CEILING_TOKENS to follow "
+            "the compaction budget",
+            ceiling=fixed,
+            trigger=trigger,
+        )
 
     @staticmethod
     def size(context: Sequence[ConversationMessage]) -> int:
@@ -134,7 +184,12 @@ class ToolResultPruner:
         return count_tokens("\n".join(f"{message.role}: {message.content}" for message in context))
 
     def prune(
-        self, context: list[ConversationMessage], *, protect_from: int, budget: int | None = None
+        self,
+        context: list[ConversationMessage],
+        *,
+        protect_from: int,
+        budget: int | None = None,
+        at_most: int | None = None,
     ) -> list[ConversationMessage]:
         """Return the context with old tool results trimmed, or unchanged if under the ceiling.
 
@@ -145,11 +200,12 @@ class ToolResultPruner:
                 Required, and required from the CALLER: the loop knows where a step starts
                 and this class would have to guess (D-W1-41).
             budget: The compaction budget to follow when no fixed ceiling is set.
+            at_most: This step's lower cap (see :meth:`ceiling`).
 
         Idempotent: an already-pruned result carries the marker and is left alone, so repeated
         passes over a long run neither re-trim nor stack markers.
         """
-        if not self.should_prune(context, budget=budget):
+        if not self.should_prune(context, budget=budget, at_most=at_most):
             return context
         limit = max(1, protect_from)
         pruned: list[ConversationMessage] = []

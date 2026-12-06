@@ -48,9 +48,11 @@ the window, so a window up to 8,192 already compacted against half of it (a 6,00
 against 3,000, an 8,192 window against 4,096). Only windows above 8,192 move.
 
 The pruner (Spec W1, D-W1-13) trims old tool results on cost. Since R9-335 its default
-ceiling IS this budget, so it never trims before compaction would fire; it remains the
-safety net that bounds a step's cost above it. With its ceiling at 0 (pruning off) the
-context is still bounded here, by the window bound.
+ceiling IS this budget, so it never trims before compaction would fire. The per-step cost
+bound is then this budget itself; the pruner is a backstop for the steps where compaction
+does not run, chiefly a step whose compaction summary failed, where the loop has it trim
+at the compaction trigger instead so the context still shrinks. With its ceiling at 0
+(pruning off) the context is still bounded here, by the window bound.
 """
 
 from __future__ import annotations

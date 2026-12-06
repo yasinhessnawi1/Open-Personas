@@ -702,9 +702,11 @@ class APIConfig(BaseSettings):
     # Spec W1 (D-W1-13): the per-step context cost above which an agentic run trims old
     # tool results to a bounded head. Unset (the default since R9-335) the ceiling follows
     # the compaction budget below, step by step, so pruning never trims before compaction
-    # would fire and stays the safety net that bounds a step's cost above it. A number is
-    # a fixed ceiling whatever the budget (an env file that still says 12000 keeps a fixed
-    # 12,000). 0 disables pruning entirely, which is the whole rollback.
+    # would fire: it is a backstop for steps where compaction is skipped or its summary
+    # fails (then it trims at the compaction trigger), and the per-step cost bound is the
+    # compaction budget itself. A number is a fixed ceiling whatever the budget (an env
+    # file that still says 12000 keeps a fixed 12,000). 0 disables pruning entirely,
+    # which is the whole rollback.
     #   PERSONA_API_AGENTIC_CONTEXT_COST_CEILING_TOKENS
     agentic_context_cost_ceiling_tokens: int | None = None
     # R9-314, R9-335: the token budget the agentic step-history compactor fires at 80% of.

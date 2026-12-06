@@ -43,13 +43,14 @@ from persona_runtime.agentic.context_window import (
     compaction_budget,
 )
 from persona_runtime.agentic.loop import AgenticLoop
+from persona_runtime.agentic.pruner import ToolResultPruner
 from persona_runtime.agentic.run import RunStatus
 from persona_runtime.prompt import PromptBuilder
 from persona_runtime.router import Router
 from persona_runtime.tier import TierConfig, TierRegistry
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Sequence
 
     from persona.schema.conversation import ConversationMessage
 
@@ -348,6 +349,26 @@ def test_an_unresolvable_summariser_is_an_unknown_window() -> None:
     assert budget == FALLBACK_CONTEXT_WINDOW
 
 
+def test_by_default_an_unresolvable_summariser_falls_back_to_4096() -> None:
+    """The default path too: a background tier that cannot be read is an unknown window."""
+    source = _FakeWindows({"acme/huge-model": 1_000_000})
+
+    budget = compaction_budget(_backend("acme", "huge-model"), None, source=source)
+
+    assert budget == FALLBACK_CONTEXT_WINDOW
+
+
+def test_by_default_an_unknown_summariser_falls_back_to_4096(warnings_seen: list[str]) -> None:
+    source = _FakeWindows({"acme/huge-model": 1_000_000})
+
+    budget = compaction_budget(
+        _backend("acme", "huge-model"), _backend("acme", "mystery-small"), source=source
+    )
+
+    assert budget == FALLBACK_CONTEXT_WINDOW
+    assert any("acme/mystery-small" in line for line in _fallback_lines(warnings_seen))
+
+
 def test_a_cold_catalog_is_named_as_the_reason(warnings_seen: list[str]) -> None:
     """While the OpenRouter index is cold, a miss says so: the operator waits, not edits."""
     source = _FakeWindows({}, catalog_warm=False)
@@ -572,6 +593,41 @@ async def test_a_raised_budget_with_an_unknown_model_keeps_the_4096_fallback() -
     default = await _sizes_and_compactions("mystery-model", source)
 
     assert raised == default
+
+
+class _BudgetSpyPruner(ToolResultPruner):
+    """A default (following) pruner that records the budget the loop hands it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.budgets: list[int | None] = []
+
+    def should_prune(
+        self,
+        context: Sequence[ConversationMessage],
+        *,
+        budget: int | None = None,
+        at_most: int | None = None,
+    ) -> bool:
+        self.budgets.append(budget)
+        return super().should_prune(context, budget=budget, at_most=at_most)
+
+
+@pytest.mark.asyncio
+async def test_the_pruner_follows_a_metadata_sized_budget_in_a_run() -> None:
+    """No backend states ``max_tokens`` here: the budget the pruner follows is the one the
+    metadata sizes, half the smallest window of the step and summariser chains."""
+    source = _FakeWindows({"acme/wide-model": _WIDE, "acme/small-model": 40_000})
+    step = _backend("acme", "wide-model", _reasoning_then_final(steps=3, tokens_per_step=200))
+    loop = _loop(step, _backend("acme", "small-model"), source=source)
+    spy = _BudgetSpyPruner()
+    loop._pruner = spy
+
+    run = await loop.run("research it")
+
+    assert run.status is RunStatus.COMPLETED
+    assert spy.budgets
+    assert set(spy.budgets) == {20_000}
 
 
 class _RaisingRegistryCache(dict[str, object]):
