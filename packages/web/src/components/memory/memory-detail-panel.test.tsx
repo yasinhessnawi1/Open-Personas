@@ -247,3 +247,87 @@ describe("MemoryDetailPanel: open the source conversation (R-K5-OPEN-CONV)", () 
     ).not.toBeInTheDocument();
   });
 });
+
+describe("MemoryDetailPanel: open the source by its kind (R9-328)", () => {
+  it("a run origin opens its run at /runs/{interaction_id}", () => {
+    renderPanel(
+      withOrigin({
+        interaction_id: "run-1",
+        interaction_kind: "agentic_run",
+        conversation_id: null,
+      }),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Open run/ }));
+
+    expect(h.push).toHaveBeenCalledWith("/runs/run-1");
+    expect(
+      screen.queryByRole("button", { name: /Open conversation/ }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("a task leg origin opens its task at /activity/tasks/{interaction_id}", () => {
+    renderPanel(
+      withOrigin({
+        interaction_id: "task-9",
+        interaction_kind: "task",
+        conversation_id: null,
+      }),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Open task/ }));
+
+    expect(h.push).toHaveBeenCalledWith("/activity/tasks/task-9");
+  });
+
+  it("a conversation origin still opens /chat/{conversation_id}", () => {
+    renderPanel(
+      withOrigin({
+        interaction_id: "conv-1",
+        interaction_kind: "conversation",
+        conversation_id: "conv-1",
+      }),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Open conversation/ }));
+
+    expect(h.push).toHaveBeenCalledWith("/chat/conv-1");
+    expect(
+      screen.queryByRole("button", { name: /Open run/ }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("an id that is not a path segment is encoded, never spliced raw", () => {
+    renderPanel(
+      withOrigin({
+        interaction_id: "run/../x?y",
+        interaction_kind: "agentic_run",
+        conversation_id: null,
+      }),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Open run/ }));
+
+    expect(h.push).toHaveBeenCalledWith("/runs/run%2F..%2Fx%3Fy");
+  });
+
+  it.each([
+    ["an unknown kind", { interaction_id: "x-1", interaction_kind: "voice" }],
+    [
+      "a run with no id",
+      { interaction_id: null, interaction_kind: "agentic_run" },
+    ],
+    ["a task with no id", { interaction_id: null, interaction_kind: "task" }],
+    [
+      "a legacy entry with no kind",
+      { interaction_id: "x-2", interaction_kind: null },
+    ],
+  ])("%s shows no source link", (_label, origin) => {
+    renderPanel(withOrigin({ ...origin, conversation_id: null }));
+
+    for (const name of [/Open conversation/, /Open run/, /Open task/]) {
+      expect(screen.queryByRole("button", { name })).not.toBeInTheDocument();
+    }
+    expect(h.push).not.toHaveBeenCalled();
+  });
+});

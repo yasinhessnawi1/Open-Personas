@@ -1267,6 +1267,12 @@ class MemoryProvenanceView(_Output):
     # UI falls back to a source-based avatar when absent.
     persona_name: str | None = None
     interaction_id: str | None = None
+    # Which kind of interaction ``interaction_id`` names: ``conversation``, ``agentic_run``
+    # (the id is a run id, opened at ``/runs/{id}``) or ``task`` (the id is a task id, opened
+    # at ``/activity/tasks/{id}``). ``None`` for a legacy entry that never recorded one.
+    # ``voice`` is a valid kind that nothing writes today; like any other kind it gets no
+    # link. A string, not a Literal, so a new kind never breaks the contract (R9-328).
+    interaction_kind: str | None = None
     # The conversation this memory can be opened at (``/chat/{conversation_id}``).
     # Set ONLY when the source interaction IS a conversation (chat/voice); ``None`` for
     # a run-sourced memory, whose ``interaction_id`` is a run id and would 404 the link

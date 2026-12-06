@@ -517,3 +517,47 @@ def test_node_detail_no_conversation_link_for_a_task_leg_source() -> None:
     assert detail is not None
     assert detail.origin.conversation_id is None
     assert detail.origin.interaction_id == "task-9"
+
+
+def test_node_detail_exposes_the_origin_kind_for_a_run_source() -> None:
+    """R9-328: the panel routes a run-learned memory back to its run, so the view says it is one."""
+    prov = [
+        NodeProvenance(
+            source=WriteSource.PERSONA_SELF,
+            interaction_id="run-7",
+            interaction_kind="agentic_run",
+            written_at=NOW,
+        )
+    ]
+    store = _FakeStore([_node("hub", provenance=prov)], [])
+    detail = memory_service.node_detail(store, "u1", "hub")  # type: ignore[arg-type]
+    assert detail is not None
+    assert detail.origin.interaction_kind == "agentic_run"
+    assert detail.origin.interaction_id == "run-7"
+
+
+def test_node_detail_exposes_the_origin_kind_for_a_task_leg_and_a_conversation() -> None:
+    """R9-328: a task leg and a conversation name their kind too."""
+    for kind, iid in (("task", "task-9"), ("conversation", "conv-1")):
+        prov = [
+            NodeProvenance(
+                source=WriteSource.PERSONA_SELF,
+                interaction_id=iid,
+                interaction_kind=kind,
+                written_at=NOW,
+            )
+        ]
+        store = _FakeStore([_node("hub", provenance=prov)], [])
+        detail = memory_service.node_detail(store, "u1", "hub")  # type: ignore[arg-type]
+        assert detail is not None
+        assert detail.origin.interaction_kind == kind
+
+
+def test_node_detail_origin_kind_is_none_when_unrecorded() -> None:
+    """A legacy entry with no kind stays ``None`` (the panel then links only a conversation id)."""
+    prov = [NodeProvenance(source=WriteSource.SYSTEM, interaction_id="conv-3", written_at=NOW)]
+    store = _FakeStore([_node("hub", provenance=prov)], [])
+    detail = memory_service.node_detail(store, "u1", "hub")  # type: ignore[arg-type]
+    assert detail is not None
+    assert detail.origin.interaction_kind is None
+    assert detail.origin.conversation_id == "conv-3"
