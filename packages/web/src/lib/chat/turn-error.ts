@@ -1,0 +1,66 @@
+/**
+ * The terminal `error` frame of a chat turn's stream (Spec P1), read once.
+ *
+ * The detached worker ends a failed turn with
+ * `event: error` / `data: {"error", "message", "user_facing"}`. Most failures
+ * carry `turn_failed`. R9-316 / ASK-50 adds `turn_unsaved`: the answer streamed
+ * to the user in full and only saving it to the conversation failed. That turn
+ * is charged once (the owner's ruling), so the client keeps the streamed text,
+ * shows the server's sentence saying the answer was delivered, and offers no
+ * retry, because a retry is a new turn and would be charged again.
+ */
+
+/** The code of a turn whose answer was delivered but could not be saved. */
+export const TURN_UNSAVED = "turn_unsaved";
+
+const TURN_FAILED = "turn_failed";
+
+export interface TurnError {
+  /** The frame's `error` code (`turn_failed`, `turn_unsaved`, ...). */
+  code: string;
+  /** The frame's `message`, when it is a string. */
+  message: string | null;
+  /** Whether the server marked `message` as safe to show a person. */
+  userFacing: boolean;
+}
+
+const MALFORMED: TurnError = {
+  code: TURN_FAILED,
+  message: null,
+  userFacing: false,
+};
+
+/**
+ * Parse an `error` frame's `data`. Never throws: a malformed frame is an
+ * ordinary failure, so an unreadable frame can never hide the retry.
+ */
+export function parseTurnError(data: string): TurnError {
+  let value: unknown;
+  try {
+    value = JSON.parse(data);
+  } catch {
+    return MALFORMED;
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return MALFORMED;
+  }
+  const frame = value as Record<string, unknown>;
+  return {
+    code: typeof frame.error === "string" ? frame.error : TURN_FAILED,
+    message: typeof frame.message === "string" ? frame.message : null,
+    userFacing: frame.user_facing === true,
+  };
+}
+
+/** Whether the failed turn's answer was delivered (and charged once). */
+export function isAnswerDelivered(turnError: TurnError | null): boolean {
+  return turnError?.code === TURN_UNSAVED;
+}
+
+/**
+ * Whether the tail reply may offer "Retry". Not after a delivered answer: the
+ * user has it, and a retry would run (and charge) a new turn.
+ */
+export function turnRetryAllowed(turnError: TurnError | null): boolean {
+  return !isAnswerDelivered(turnError);
+}

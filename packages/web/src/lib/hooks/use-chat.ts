@@ -6,6 +6,7 @@ import type { ChatMessageView } from "@/components/chat/message-element";
 import { ApiError, createApiClient, unwrap } from "@/lib/api/client";
 import type { components } from "@/lib/api/schema";
 import { persistedToView, reduceChatEvent } from "@/lib/chat/reduce-chat-event";
+import { parseTurnError, type TurnError } from "@/lib/chat/turn-error";
 import { consumeSSE, type RawSSEEvent } from "@/lib/sse";
 import type { ProactiveProposal } from "@/lib/sse-types";
 import { parseChatEvent } from "@/lib/sse-types";
@@ -42,22 +43,23 @@ type Patch = (fn: (a: ChatMessageView) => ChatMessageView) => void;
  *
  * Extracted so the originating POST stream (`send`) AND the reattach tail
  * (`reattach` → `…/active-turn/events`) share the exact same frame handling —
- * the reattach is the same proven streaming code, not a fork. Returns `"error"`
- * when the worker emitted an `error` frame (a turn that failed server-side) so
- * the caller can surface it and stop; `"ok"` otherwise.
+ * the reattach is the same proven streaming code, not a fork. Returns the parsed
+ * {@link TurnError} when the worker emitted an `error` frame (a turn that failed
+ * server-side) so the caller can surface it and stop; `null` otherwise.
  */
-function applyTurnFrame(raw: RawSSEEvent, patch: Patch): "ok" | "error" {
+function applyTurnFrame(raw: RawSSEEvent, patch: Patch): TurnError | null {
   // The detached worker emits an `error` frame on a server-side turn failure
   // (Spec P1) before ending the stream; surface it rather than silently stopping.
-  if (raw.event === "error") return "error";
+  // R9-316 / ASK-50: its code tells a delivered-but-unsaved answer apart.
+  if (raw.event === "error") return parseTurnError(raw.data);
   const ev = parseChatEvent(raw);
-  if (!ev) return "ok";
+  if (!ev) return null;
   // Spec P3 (P3-D-3): the live path folds through the SAME pure `reduceChatEvent`
   // the persisted-log reconstruction uses — one reducer, so the live union and the
   // persisted shape cannot drift. The reduction logic is unchanged from the old
   // inline body (verified byte-identical render).
   patch((a) => reduceChatEvent(a, ev));
-  return "ok";
+  return null;
 }
 
 /**
@@ -85,6 +87,9 @@ export function useChat(
   const [messages, setMessages] = useState<ChatMessageView[]>(initial);
   const [streaming, setStreaming] = useState(false);
   const [error, setError] = useState(false);
+  // R9-316 / ASK-50: the failed turn's `error` frame, when one arrived (null for
+  // a transport failure). Cleared with `error` when the next turn starts.
+  const [turnError, setTurnError] = useState<TurnError | null>(null);
   // Spec 30 (D-30-2): the last user message, so an in-chat consent accept can
   // re-send it (surface-and-retry) once the capability is granted.
   const lastUserMessage = useRef<string>("");
@@ -181,6 +186,7 @@ export function useChat(
     ) => {
       if (!content.trim() || streaming) return;
       setError(false);
+      setTurnError(null);
       lastUserMessage.current = content;
       const userId = crypto.randomUUID();
       const asstId = crypto.randomUUID();
@@ -235,7 +241,9 @@ export function useChat(
             signal: ctrl.signal,
           },
         )) {
-          if (applyTurnFrame(raw, patch) === "error") {
+          const failure = applyTurnFrame(raw, patch);
+          if (failure) {
+            setTurnError(failure);
             setError(true);
             break;
           }
@@ -305,6 +313,7 @@ export function useChat(
     async (assistantMessageId: string) => {
       if (streaming) return;
       setError(false);
+      setTurnError(null);
       const fresh = await reload().catch(() => null);
       if (!fresh) {
         setError(true);
@@ -350,7 +359,9 @@ export function useChat(
             signal: ctrl.signal,
           },
         )) {
-          if (applyTurnFrame(raw, patch) === "error") {
+          const failure = applyTurnFrame(raw, patch);
+          if (failure) {
+            setTurnError(failure);
             setError(true);
             break;
           }
@@ -403,6 +414,7 @@ export function useChat(
       const trimmed = newContent.trim();
       if (!trimmed || streaming) return;
       setError(false);
+      setTurnError(null);
       const fresh = await reload().catch(() => null);
       if (!fresh) {
         setError(true);
@@ -484,7 +496,9 @@ export function useChat(
             signal: ctrl.signal,
           },
         )) {
-          if (applyTurnFrame(raw, patch) === "error") {
+          const failure = applyTurnFrame(raw, patch);
+          if (failure) {
+            setTurnError(failure);
             setError(true);
             break;
           }
@@ -577,7 +591,9 @@ export function useChat(
         `${API}/v1/conversations/${conversationId}/active-turn/events`,
         { headers: { Authorization: `Bearer ${jwt}` }, signal: ctrl.signal },
       )) {
-        if (applyTurnFrame(raw, patch) === "error") {
+        const failure = applyTurnFrame(raw, patch);
+        if (failure) {
+          setTurnError(failure);
           setError(true);
           break;
         }
@@ -667,6 +683,7 @@ export function useChat(
     messages,
     streaming,
     error,
+    turnError,
     send,
     reload,
     reattach,
