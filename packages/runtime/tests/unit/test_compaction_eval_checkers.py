@@ -19,6 +19,7 @@ from tools.compaction_eval.checkers import (
     check_int,
     check_pattern_set,
     check_word_set,
+    has_answer_marker,
 )
 from tools.compaction_eval.records import FACT_PATTERN, NEXT_PATTERN
 from tools.compaction_eval.tasks import REGIONS, TASK_SPECS, TaskSpec, all_tasks, build_task
@@ -34,6 +35,15 @@ class TestAnswerSection:
     def test_empty_and_none(self) -> None:
         assert answer_section(None) == ""
         assert answer_section("") == ""
+
+
+class TestAnswerMarker:
+    def test_present(self) -> None:
+        assert has_answer_marker("[FINAL] Answer: 12")
+
+    def test_absent(self) -> None:
+        assert not has_answer_marker("the total is 12")
+        assert not has_answer_marker(None)
 
 
 class TestCheckInt:
@@ -86,8 +96,9 @@ class TestTasks:
         tasks = all_tasks()
         assert len(tasks) == 10
         assert len({t.task_id for t in tasks}) == 10
-        assert any(t.hops + 1 <= 10 for t in tasks)  # short: 6 to 10 steps
-        assert sum(1 for t in tasks if 15 <= t.hops + 1 <= 25) >= 4  # long: 15 to 25 steps
+        assert sum(1 for t in tasks if t.hops + 1 <= 10) >= 3  # short: up to 10 steps
+        assert sum(1 for t in tasks if t.hops + 1 >= 15) >= 4  # long: 15 steps and more
+        assert all(t.hops + 1 <= 17 for t in tasks)  # inside production's 20-step cap
 
     @pytest.mark.parametrize("spec", TASK_SPECS, ids=lambda s: s.task_id)
     def test_ground_truth_passes_its_own_checker(self, spec: TaskSpec) -> None:
