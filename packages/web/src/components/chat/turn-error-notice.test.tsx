@@ -14,7 +14,7 @@ import type { TurnError } from "@/lib/chat/turn-error";
 import { TurnErrorNotice } from "./turn-error-notice";
 
 const UNSAVED_MESSAGE =
-  "Your answer above was delivered, but it could not be saved to this conversation, so there is no need to send it again.";
+  "The answer above was delivered, but it could not be saved to this conversation, so there is no need to send it again.";
 
 function renderNotice(turnError: TurnError | null) {
   return render(

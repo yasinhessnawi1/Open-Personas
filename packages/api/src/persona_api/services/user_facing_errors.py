@@ -75,7 +75,7 @@ TURN_UNSAVED_CODE = "turn_unsaved"
 #: charge: none runs without a credits policy, and one can be refused (a daily spend
 #: cap) or fail (an account erased in the same moment).
 TURN_UNSAVED_MESSAGE = (
-    "Your answer above was delivered, but it could not be saved to this conversation, "
+    "The answer above was delivered, but it could not be saved to this conversation, "
     "so there is no need to send it again."
 )
 

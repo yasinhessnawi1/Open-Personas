@@ -632,6 +632,10 @@ export function useChat(
   // ref by design.
   // biome-ignore lint/correctness/useExhaustiveDependencies: see comment above — conversationId is the deliberate re-fire key; reattach is read via ref.
   useEffect(() => {
+    // R9-316 / ASK-50: a failed turn's notice belongs to its own conversation;
+    // the next one opens without it (and with its Retry back).
+    setError(false);
+    setTurnError(null);
     void reattachRef.current();
     return () => {
       abortRef.current?.abort();

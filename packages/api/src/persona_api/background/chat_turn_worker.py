@@ -106,6 +106,15 @@ _CHECKPOINT_INTERVAL_S = 1.0
 _FLAT_CHARGE_REASON = "chat_turn"
 
 
+def _loop_served(loop: object) -> bool:
+    """Whether the loop served (and priced) its answer before it failed (R9-316).
+
+    ``is True``: a loop shape without the R9-316 surface (or a mock whose attribute is
+    merely truthy) keeps the old uncharged error.
+    """
+    return getattr(loop, "last_turn_served", False) is True
+
+
 def served_turn_billing_key(assistant_message_id: str) -> str:
     """The idempotency key for a turn charged after its write-back failed (R9-316).
 
@@ -455,9 +464,7 @@ class ChatTurnRegistry:
                     "chat turn {cid} failed: {err}", cid=handle.conversation_id, err=str(exc)
                 )
                 status = "error"
-                # ``is True``: a loop shape without the R9-316 surface (or a mock whose
-                # attribute is merely truthy) keeps the old uncharged error.
-                served_before_failure = getattr(loop, "last_turn_served", False) is True
+                served_before_failure = _loop_served(loop)
                 # R9-097: the FULL exception is logged above and stays the
                 # diagnostic record; what reaches the user is sanitised. A tier
                 # exhaustion stringifies to the provider names, model ids, tier
@@ -824,6 +831,17 @@ class ChatTurnRegistry:
                 amount=amount,
             )
 
+    def _served_and_delivered(self, *, served_before_failure: bool) -> bool:
+        """Whether a failed turn's answer reached the user: the one R9-316 condition.
+
+        True when the loop served the answer before it failed AND this surface keeps
+        the streamed text on screen after an error frame (the web chat). Both the
+        charge (:meth:`_bill_served_failure`) and the ``turn_unsaved`` frame
+        (:meth:`_error_frame`) read it, so a turn is charged exactly when it is told
+        its answer was delivered.
+        """
+        return served_before_failure and self._delivers_streamed_text_on_error
+
     def _error_frame(
         self, *, served_before_failure: bool, message: str | None, user_facing: bool
     ) -> dict[str, object]:
@@ -839,7 +857,7 @@ class ChatTurnRegistry:
         refused or fails. Every other failure keeps the ``turn_failed`` frame
         unchanged, and so does every connector.
         """
-        if served_before_failure and self._delivers_streamed_text_on_error:
+        if self._served_and_delivered(served_before_failure=served_before_failure):
             return {
                 "error": TURN_UNSAVED_CODE,
                 "message": TURN_UNSAVED_MESSAGE,
@@ -873,11 +891,11 @@ class ChatTurnRegistry:
         erased in the same moment, the database unreachable) is logged and never
         stops the error event reaching the stream.
         """
-        if not self._delivers_streamed_text_on_error:
+        if not self._served_and_delivered(served_before_failure=_loop_served(loop)):
             _log.info(
-                "chat turn failed after its answer was served, but this surface drops the "
-                "text on an error, so it is not charged; owner={owner} conversation={conv} "
-                "message={mid}",
+                "chat turn failed, but its answer was not both served and kept on screen "
+                "(this surface drops the text on an error), so it is not charged; "
+                "owner={owner} conversation={conv} message={mid}",
                 owner=handle.owner_id,
                 conv=handle.conversation_id,
                 mid=handle.assistant_message_id,

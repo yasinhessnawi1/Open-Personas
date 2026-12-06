@@ -351,7 +351,7 @@ async def test_a_turn_whose_conversation_is_deleted_mid_stream_is_charged_once(
     # The user saw the answer; the turn still ends as an error (nothing to keep it in).
     assert any(kind == "chunk" for kind, _payload in items)
     assert items[-1][0] == "error"
-    # ASK-50: the error says the answer was delivered and charged, so it is not resent.
+    # ASK-50: the error says the answer was delivered, so the user does not resend it.
     assert items[-1][1] == {
         "error": "turn_unsaved",
         "message": TURN_UNSAVED_MESSAGE,

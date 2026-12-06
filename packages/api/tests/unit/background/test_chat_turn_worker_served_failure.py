@@ -517,9 +517,33 @@ async def test_a_failure_before_serving_keeps_the_old_frame_on_the_web() -> None
 def test_the_delivered_message_never_claims_a_charge() -> None:
     """The charge can be refused (a daily cap) or fail, so the wording does not claim it."""
     assert TURN_UNSAVED_MESSAGE == (
-        "Your answer above was delivered, but it could not be saved to this conversation, "
+        "The answer above was delivered, but it could not be saved to this conversation, "
         "so there is no need to send it again."
     )
     assert "charged" not in TURN_UNSAVED_MESSAGE.lower()
     assert "\u2014" not in TURN_UNSAVED_MESSAGE
     assert "\u2013" not in TURN_UNSAVED_MESSAGE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("served", "delivers", "charged", "code"),
+    [
+        (True, True, True, "turn_unsaved"),
+        (True, False, False, "turn_failed"),
+        (False, True, False, "turn_failed"),
+        (False, False, False, "turn_failed"),
+    ],
+    ids=["served-web", "served-connector", "unserved-web", "unserved-connector"],
+)
+async def test_the_charge_and_the_frame_follow_one_condition(
+    *, served: bool, delivers: bool, charged: bool, code: str
+) -> None:
+    """A turn is charged exactly when its frame says the answer was delivered."""
+    billing = _KeyedCredits()
+    registry = _registry(billing, delivers_streamed_text_on_error=delivers)
+    _handle, items = await _run(registry, _FailingLoop(served=served))
+
+    assert bool(billing.keyed) is charged
+    assert _error_frame(items)["error"] == code
+    assert registry._served_and_delivered(served_before_failure=served) is charged  # noqa: SLF001
