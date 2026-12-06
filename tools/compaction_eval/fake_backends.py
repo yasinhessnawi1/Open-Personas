@@ -34,6 +34,8 @@ from persona.backends.types import TokenUsage
 from persona.schema.tools import ToolCall
 from persona.skills import count_tokens
 
+from tools.compaction_eval.metering import CALL_OVERHEAD_TOKENS
+from tools.compaction_eval.metering import prompt_tokens as count_prompt_tokens
 from tools.compaction_eval.records import FACT_PATTERN, NEXT_PATTERN
 from tools.compaction_eval.tasks import OPEN_RECORD_TOOL
 
@@ -60,17 +62,10 @@ FAKE_FRONTIER_IDENTITY: Final = ("anthropic", "claude-sonnet-4-6")
 FAKE_SMALL_IDENTITY: Final = ("anthropic", "claude-haiku-4-5")
 #: How many field lines the fake summary keeps; everything after is lost.
 SUMMARY_FACT_LIMIT: Final = 8
-#: Tokens a provider adds per call for roles and framing; a small honest constant.
-_CALL_OVERHEAD_TOKENS: Final = 12
 
 
 def _render(messages: Sequence[ConversationMessage]) -> str:
     return "\n".join(f"{m.role}: {m.content}" for m in messages)
-
-
-def _prompt_tokens(messages: Sequence[ConversationMessage], tools: list[ToolSpec] | None) -> int:
-    schema = json.dumps([spec.model_dump(mode="json") for spec in tools]) if tools else ""
-    return count_tokens(_render(messages)) + count_tokens(schema) + _CALL_OVERHEAD_TOKENS
 
 
 def visible_fields(text: str) -> dict[str, dict[str, str]]:
@@ -117,7 +112,7 @@ class _FakeBackend:
     ) -> ChatResponse:
         calls = tool_calls or []
         emitted = content + json.dumps([call.args for call in calls])
-        completion = count_tokens(emitted) + _CALL_OVERHEAD_TOKENS
+        completion = count_tokens(emitted) + CALL_OVERHEAD_TOKENS
         return ChatResponse(
             content=content,
             tool_calls=calls,
@@ -170,24 +165,24 @@ class FakeAgentBackend(_FakeBackend):
         **_kwargs: Any,  # noqa: ANN401 - forward-compatible sampling knobs
     ) -> ChatResponse:
         self.chat_calls += 1
-        prompt_tokens = _prompt_tokens(messages, tools)
+        sent = count_prompt_tokens(messages, tools)
         if not tools:
             # The best-effort summary at the step cap: no tools are offered.
-            return self._response("Partial result: the chain was not finished.", prompt_tokens)
+            return self._response("Partial result: the chain was not finished.", sent)
         latest = _latest_tool_result(messages)
         next_id = self._task.start_id
         if latest is not None:
             match = NEXT_PATTERN.search(latest)
             if match is None or match.group(1) == "none":
                 answer = self._task.solve(visible_fields(_render(messages)))
-                return self._response(f"[FINAL] ANSWER: {answer}", prompt_tokens)
+                return self._response(f"[FINAL] ANSWER: {answer}", sent)
             next_id = match.group(1)
         call = ToolCall(
             name=OPEN_RECORD_TOOL,
             args={"record_id": next_id},
             call_id=f"call-{self.chat_calls}",
         )
-        return self._response("", prompt_tokens, [call])
+        return self._response("", sent, [call])
 
 
 class FakeSummariserBackend(_FakeBackend):
@@ -223,4 +218,4 @@ class FakeSummariserBackend(_FakeBackend):
                 lines.append(line)
         kept = lines[: self._fact_limit]
         summary = "Earlier steps read archive records. Notes: " + " ; ".join(kept)
-        return self._response(summary, _prompt_tokens(messages, tools))
+        return self._response(summary, count_prompt_tokens(messages, tools))

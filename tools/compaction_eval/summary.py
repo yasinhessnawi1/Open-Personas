@@ -1,12 +1,20 @@
-"""Per-run records and the per-budget summary of a compaction eval.
+"""Per-run records and the per-arm summary of a compaction eval.
 
-A :class:`RunRecord` is one task run at one budget: whether it succeeded, how many steps
-and compactions it took, the frontier and compaction tokens and what they cost. A record
-never carries a provider or model name: in the paid run those are configured values, and
-the tier label (``frontier`` / ``small``) is all the analysis needs.
+A :class:`RunRecord` is one task run on one ARM (a compaction budget and a prune ceiling):
+whether it succeeded, how many steps, compactions and prunes it took, the frontier and
+compaction tokens and what everything cost. A record never carries a provider or model
+name: in the paid run those are configured values, and the tier label is all the analysis
+needs.
 
-:func:`summarise` reduces records to one row per budget, and :func:`format_summary` /
-:func:`format_per_task` render them as Markdown tables.
+Two cost views are kept on purpose:
+
+* ``cost_usd`` is what the spend cap counted: every LEAF call the metered backends saw,
+  failed tries and failed calls included (see :mod:`tools.compaction_eval.metering`).
+* ``frontier_cost_usd`` / ``compaction_cost_usd`` split the calls the loop itself reported
+  by kind. ``unattributed_cost_usd`` is the difference: spend the loop never reported (a
+  call that failed inside a fallback chain, retries counted conservatively).
+
+:func:`summarise` reduces records to one row per arm, in the order the arms ran.
 """
 
 from __future__ import annotations
@@ -20,7 +28,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 __all__ = [
-    "BudgetSummary",
+    "ArmSummary",
     "CallRecord",
     "RunRecord",
     "format_per_task",
@@ -32,7 +40,7 @@ __all__ = [
 
 @dataclass(frozen=True)
 class CallRecord:
-    """One model call of a run.
+    """One model call the loop reported.
 
     Attributes:
         call: ``step``, ``compaction`` or ``summary`` (the loop's own label).
@@ -41,8 +49,8 @@ class CallRecord:
         prompt_tokens: Input tokens, as the backend reported them.
         completion_tokens: Output tokens, as the backend reported them.
         reported_cost_usd: The backend's own cost (an OpenRouter actual), or ``None``.
-        cost_usd: The cost counted, priced by the app's pricing path.
-        basis: How ``cost_usd`` was arrived at (see :class:`spend.PricedCall`).
+        cost_usd: The cost counted (see :func:`spend.guard_price`), failed tries included.
+        basis: How ``cost_usd`` was arrived at.
     """
 
     call: str
@@ -57,17 +65,22 @@ class CallRecord:
 
 @dataclass(frozen=True)
 class RunRecord:
-    """One task run at one budget."""
+    """One task run on one arm."""
 
     mode: str
     task_id: str
+    arm: str
     budget: int
     effective_budget: int
+    prune_ceiling: int
     repeat: int
     success: bool
+    answer_marker: bool
     status: str
     steps: int
     compactions: int
+    prunes: int
+    floor_tokens: int
     frontier_input_tokens: int
     frontier_output_tokens: int
     compaction_input_tokens: int
@@ -75,6 +88,10 @@ class RunRecord:
     cost_usd: float
     frontier_cost_usd: float
     compaction_cost_usd: float
+    unattributed_cost_usd: float
+    reported_cost_usd: float
+    leaf_calls: int
+    failed_leaf_calls: int
     conservative_calls: int
     wall_time_s: float
     expected: str
@@ -102,15 +119,19 @@ def load_records(path: Path) -> list[RunRecord]:
 
 
 @dataclass(frozen=True)
-class BudgetSummary:
-    """One budget's row of the summary table."""
+class ArmSummary:
+    """One arm's row of the summary table."""
 
+    arm: str
     budget: int
+    prune_ceiling: int
     runs: int
     successes: int
+    no_marker: int
     errors: int
     mean_steps: float
     mean_compactions: float
+    mean_prunes: float
     mean_frontier_input_tokens: float
     mean_compaction_tokens: float
     mean_cost_usd: float
@@ -125,19 +146,27 @@ def _mean(values: Sequence[float]) -> float:
     return sum(values) / len(values) if values else 0.0
 
 
-def summarise(records: Sequence[RunRecord]) -> list[BudgetSummary]:
-    """One :class:`BudgetSummary` per budget present, in ascending budget order."""
-    rows: list[BudgetSummary] = []
-    for budget in sorted({r.budget for r in records}):
-        group = [r for r in records if r.budget == budget]
+def _arms_in_order(records: Sequence[RunRecord]) -> list[str]:
+    return list(dict.fromkeys(r.arm for r in records))
+
+
+def summarise(records: Sequence[RunRecord]) -> list[ArmSummary]:
+    """One :class:`ArmSummary` per arm present, in the order the arms first ran."""
+    rows: list[ArmSummary] = []
+    for arm in _arms_in_order(records):
+        group = [r for r in records if r.arm == arm]
         rows.append(
-            BudgetSummary(
-                budget=budget,
+            ArmSummary(
+                arm=arm,
+                budget=group[0].budget,
+                prune_ceiling=group[0].prune_ceiling,
                 runs=len(group),
                 successes=sum(1 for r in group if r.success),
+                no_marker=sum(1 for r in group if not r.answer_marker),
                 errors=sum(1 for r in group if r.error_class is not None),
                 mean_steps=_mean([r.steps for r in group]),
                 mean_compactions=_mean([r.compactions for r in group]),
+                mean_prunes=_mean([r.prunes for r in group]),
                 mean_frontier_input_tokens=_mean([r.frontier_input_tokens for r in group]),
                 mean_compaction_tokens=_mean(
                     [r.compaction_input_tokens + r.compaction_output_tokens for r in group]
@@ -149,17 +178,19 @@ def summarise(records: Sequence[RunRecord]) -> list[BudgetSummary]:
     return rows
 
 
-def format_summary(rows: Sequence[BudgetSummary]) -> str:
-    """The per-budget table, Markdown."""
+def format_summary(rows: Sequence[ArmSummary]) -> str:
+    """The per-arm table, Markdown."""
     lines = [
-        "| budget | runs | success | errors | mean steps | mean compactions "
-        "| mean frontier input tok | mean compaction tok | mean cost USD | total cost USD |",
-        "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| arm | budget | prune ceiling | runs | success | no ANSWER | errors | mean steps "
+        "| mean compactions | mean prunes | mean frontier input tok | mean compaction tok "
+        "| mean cost USD | total cost USD |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     lines.extend(
-        f"| {row.budget} | {row.runs} | {row.successes}/{row.runs} "
-        f"({row.success_rate:.0%}) | {row.errors} | {row.mean_steps:.1f} "
-        f"| {row.mean_compactions:.1f} | {row.mean_frontier_input_tokens:,.0f} "
+        f"| {row.arm} | {row.budget} | {row.prune_ceiling} | {row.runs} "
+        f"| {row.successes}/{row.runs} ({row.success_rate:.0%}) | {row.no_marker} "
+        f"| {row.errors} | {row.mean_steps:.1f} | {row.mean_compactions:.1f} "
+        f"| {row.mean_prunes:.1f} | {row.mean_frontier_input_tokens:,.0f} "
         f"| {row.mean_compaction_tokens:,.0f} | {row.mean_cost_usd:.4f} "
         f"| {row.total_cost_usd:.4f} |"
         for row in rows
@@ -168,16 +199,17 @@ def format_summary(rows: Sequence[BudgetSummary]) -> str:
 
 
 def format_per_task(records: Sequence[RunRecord]) -> str:
-    """Successes per task and budget, with mean compactions, Markdown."""
-    budgets = sorted({r.budget for r in records})
-    task_ids = list(dict.fromkeys(r.task_id for r in records))
-    header = "| task | " + " | ".join(f"{b}: ok / compactions" for b in budgets) + " |"
-    lines = [header, "|---|" + "---:|" * len(budgets)]
-    for task_id in task_ids:
+    """Successes per task and arm, with mean compactions and prunes, Markdown."""
+    arms = _arms_in_order(records)
+    header = "| task | " + " | ".join(f"{a}: ok / compactions / prunes" for a in arms) + " |"
+    lines = [header, "|---|" + "---:|" * len(arms)]
+    for task_id in dict.fromkeys(r.task_id for r in records):
         cells: list[str] = []
-        for budget in budgets:
-            group = [r for r in records if r.task_id == task_id and r.budget == budget]
+        for arm in arms:
+            group = [r for r in records if r.task_id == task_id and r.arm == arm]
             ok = sum(1 for r in group if r.success)
-            cells.append(f"{ok}/{len(group)} / {_mean([r.compactions for r in group]):.1f}")
+            compactions = _mean([r.compactions for r in group])
+            prunes = _mean([r.prunes for r in group])
+            cells.append(f"{ok}/{len(group)} / {compactions:.1f} / {prunes:.1f}")
         lines.append(f"| {task_id} | " + " | ".join(cells) + " |")
     return "\n".join(lines)

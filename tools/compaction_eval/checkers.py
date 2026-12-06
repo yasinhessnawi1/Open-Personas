@@ -27,6 +27,7 @@ __all__ = [
     "check_int",
     "check_pattern_set",
     "check_word_set",
+    "has_answer_marker",
 ]
 
 #: Every fixture record id: three capitals, a dash, four digits (``LED-4821``).
@@ -36,6 +37,15 @@ SEAL_CODE_PATTERN: Final[str] = r"\b[A-Z]{2}\d{2}[A-Z]{2}\b"
 
 _ANSWER_MARKER: Final = re.compile(r"answer\s*:", re.IGNORECASE)
 _INTEGER: Final = re.compile(r"-?\d[\d,]*")
+
+
+def has_answer_marker(output: str | None) -> bool:
+    """Whether the output carries the ``ANSWER:`` line the task asked for.
+
+    A run's success requires it: the fallback to the whole output exists so the checkers
+    stay usable on free text, not so an unformatted reply can pass.
+    """
+    return bool(output) and _ANSWER_MARKER.search(output or "") is not None
 
 
 def answer_section(output: str | None) -> str:

@@ -7,4 +7,4 @@ import sys
 from tools.compaction_eval.cli import main
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(silence_logs=True))

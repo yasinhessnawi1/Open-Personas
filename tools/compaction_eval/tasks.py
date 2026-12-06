@@ -3,8 +3,8 @@
 Every task is a CHAIN of records: the model opens the first one, each record names the
 next, and the last says it is the last. A chain cannot be batched (the next id is only
 known once the current record is read), so a task's step count is its chain length plus
-the final answer: 7 to 10 steps for the short tasks, 13 for the medium one, 17 to 25 for
-the long ones.
+the final answer: 7 to 10 steps for the short tasks, 13 for the medium one, 15 to 17 for
+the long ones, all inside production's 20-step cap.
 
 The answer always depends on fields from EARLY records (the first record's seal code, a
 budget cap stated only once, a peak placed in the first quarter, a region seen only at the
@@ -47,6 +47,7 @@ __all__ = [
     "EvalTask",
     "FieldValues",
     "TaskSpec",
+    "UnknownTaskError",
     "all_tasks",
     "build_task",
     "make_open_record_tool",
@@ -70,6 +71,10 @@ REGIONS: Final = (
 )
 _WORDS: Final = ("lanternfish", "quillwort", "marigold", "basaltic", "thimbleberry", "cormorant")
 _CAPITALS: Final = "ABCDEFGHJKLMNPQRSTUVWXYZ"
+
+
+class UnknownTaskError(ValueError):
+    """A task id that is not one of :data:`TASK_SPECS` (safe to print: it names ids only)."""
 
 
 @dataclass(frozen=True)
@@ -297,7 +302,9 @@ _KINDS: Final[dict[str, Callable[[random.Random, tuple[str, ...]], _Kind]]] = {
     "regions": _regions_kind,
 }
 
-#: The ten tasks. Short: 6 to 9 records; medium: 12; long: 16 to 24.
+#: The ten tasks. A task needs its records plus one answer step, and production stops a run
+#: at 20 steps, so no chain is longer than 16 (17 steps). Short: 6 to 9 records (7 to 10
+#: steps); medium: 12 (13); long: 14 to 16 (15 to 17).
 TASK_SPECS: Final[tuple[TaskSpec, ...]] = (
     TaskSpec("ledger_sum_07", "sum", "LED", 7, 101),
     TaskSpec("flagged_ids_06", "flagged", "FLG", 6, 104),
@@ -305,10 +312,10 @@ TASK_SPECS: Final[tuple[TaskSpec, ...]] = (
     TaskSpec("dispute_count_09", "count", "DSP", 9, 106),
     TaskSpec("regions_12", "regions", "RGN", 12, 110),
     TaskSpec("peak_reading_16", "peak", "SNS", 16, 107),
-    TaskSpec("ledger_sum_18", "sum", "LGR", 18, 102),
-    TaskSpec("seal_first_last_19", "first_last", "SEA", 19, 103),
-    TaskSpec("flagged_ids_22", "flagged", "FLX", 22, 105),
-    TaskSpec("verification_24", "verify", "VRF", 24, 109),
+    TaskSpec("ledger_sum_15", "sum", "LGR", 15, 102),
+    TaskSpec("seal_first_last_16", "first_last", "SEA", 16, 103),
+    TaskSpec("flagged_ids_14", "flagged", "FLX", 14, 105),
+    TaskSpec("verification_16", "verify", "VRF", 16, 109),
 )
 
 _PROMPT: Final = (
@@ -363,20 +370,28 @@ def all_tasks(task_ids: tuple[str, ...] | None = None) -> tuple[EvalTask, ...]:
         unknown = sorted(set(task_ids) - known)
         if unknown:
             msg = f"unknown task id(s): {', '.join(unknown)}; known: {', '.join(sorted(known))}"
-            raise ValueError(msg)
+            raise UnknownTaskError(msg)
     return tuple(
         build_task(spec) for spec in TASK_SPECS if task_ids is None or spec.task_id in task_ids
     )
 
 
-def make_open_record_tool(task: EvalTask) -> AsyncTool:
-    """The task's only tool: open one record by id. Deterministic, no I/O."""
+OPEN_RECORD_DESCRIPTION: Final = (
+    "Open one archive record by its id (for example ABC-1234) and return its full text."
+)
 
-    @tool(
-        name=OPEN_RECORD_TOOL,
-        description="Open one archive record by its id (for example ABC-1234) and return "
-        "its full text.",
-    )
+
+def make_open_record_tool(task: EvalTask, *, description_notes: str = "") -> AsyncTool:
+    """The task's only tool: open one record by id. Deterministic, no I/O.
+
+    ``description_notes`` pads the schema to a production toolbox's size (see
+    :mod:`tools.compaction_eval.floor`); it is appended as usage notes.
+    """
+    description = OPEN_RECORD_DESCRIPTION
+    if description_notes:
+        description = f"{description} Usage notes: {description_notes}"
+
+    @tool(name=OPEN_RECORD_TOOL, description=description)
     async def open_record(record_id: str) -> ToolResult:
         text = task.records.get(record_id.strip().upper())
         if text is None:

@@ -44,7 +44,6 @@ __all__ = [
 _CENTS_PER_1K_TO_USD_PER_MTOK: Final = 10.0
 _TOKENS_PER_MTOK: Final = 1_000_000
 #: Margins of the before-a-run estimate (only used to reserve headroom under the cap).
-_ESTIMATE_EXTRA_STEPS: Final = 2
 _ESTIMATE_FLOOR_TOKENS: Final = 2_000
 _ESTIMATE_STEP_OUTPUT_TOKENS: Final = 800
 _ESTIMATE_COMPACTION_OUTPUT_TOKENS: Final = 600
@@ -124,30 +123,33 @@ def estimate_run_usd(
     budget: int,
     *,
     prune_ceiling: int,
+    max_steps: int,
     frontier: TierPrice,
     small: TierPrice,
+    fixed_tokens: int = _ESTIMATE_FLOOR_TOKENS,
 ) -> float:
     """A deliberately high estimate of one run, used only to reserve room under the cap.
 
-    Every step is assumed to carry the larger of the budget and the prune ceiling plus two
-    whole records, and every step is assumed to compact on top.
+    Assumes the run uses every step it may (``max_steps`` plus the step-cap summary), that
+    every call carries the larger of the budget and the prune ceiling plus two whole
+    records plus the fixed prompt, and that every step also compacts.
     """
-    steps = task.hops + _ESTIMATE_EXTRA_STEPS
+    calls = max_steps + 1
     record_tokens = max(count_tokens(text) for text in task.records.values())
-    step_input = max(budget, prune_ceiling) + 2 * record_tokens + _ESTIMATE_FLOOR_TOKENS
-    frontier_usd = frontier.cost_usd(steps * step_input, steps * _ESTIMATE_STEP_OUTPUT_TOKENS)
-    small_usd = small.cost_usd(steps * budget, steps * _ESTIMATE_COMPACTION_OUTPUT_TOKENS)
+    step_input = max(budget, prune_ceiling) + 2 * record_tokens + max(fixed_tokens, 0)
+    frontier_usd = frontier.cost_usd(calls * step_input, calls * _ESTIMATE_STEP_OUTPUT_TOKENS)
+    small_usd = small.cost_usd(calls * budget, calls * _ESTIMATE_COMPACTION_OUTPUT_TOKENS)
     return (frontier_usd + small_usd) * _ESTIMATE_SAFETY
 
 
 def estimate_from_records(
     records: Sequence[RunRecord], frontier: TierPrice, small: TierPrice
-) -> dict[int, float]:
-    """Each budget's total cost if ``records``' token counts were billed at these prices."""
-    totals: dict[int, float] = {}
+) -> dict[str, float]:
+    """Each arm's total cost if ``records``' token counts were billed at these prices."""
+    totals: dict[str, float] = {}
     for record in records:
         cost = frontier.cost_usd(
             record.frontier_input_tokens, record.frontier_output_tokens
         ) + small.cost_usd(record.compaction_input_tokens, record.compaction_output_tokens)
-        totals[record.budget] = totals.get(record.budget, 0.0) + cost
-    return dict(sorted(totals.items()))
+        totals[record.arm] = totals.get(record.arm, 0.0) + cost
+    return totals
