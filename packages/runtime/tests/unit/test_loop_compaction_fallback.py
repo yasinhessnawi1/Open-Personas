@@ -11,7 +11,10 @@ run one step's compaction, never the run:
   treated as failed; a call that raised returned no usage, so there is nothing to meter;
 - that step skips compaction and the pruner trims at the compaction TRIGGER (80% of the
   budget) instead of the budget, so the context still shrinks;
-- the next step that crosses the trigger tries compaction again.
+- the next step that crosses the trigger tries compaction again, at most once a step;
+- after two CONSECUTIVE failed summaries the run stops attempting compaction (logged once,
+  step and count only) and relies on the trigger prune for the rest of it; a successful
+  summary in between resets the count (review delta LOW-2).
 
 Also here (review LOW-2): a fixed pruner ceiling below the compaction trigger means pruning
 pre-empts compaction, the failure mode the R9-335 eval measured, so it is logged once.
@@ -23,6 +26,7 @@ Nothing reaches a provider: every backend is scripted.
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING
 
 import pytest
@@ -58,27 +62,49 @@ _SUMMARISER_MODEL = "summariser-secret-model"
 
 
 class _FlakySummariser(ScriptedBackend):
-    """The background tier: raises for its first ``failures`` calls, then summarises.
+    """The background tier, scripted call by call.
 
-    ``failures=None`` raises on every call. ``empty`` answers with a paid, empty summary
-    instead of raising.
+    ``outcomes`` lists each call's outcome in order (``"raise"``, ``"empty"`` for a paid
+    empty summary, ``"ok"``) and calls past its end succeed. Without it, the first
+    ``failures`` calls fail (``None``: every call), as a raise or, with ``empty``, as a
+    paid empty summary. Each call records the step it was made in: how many step calls
+    the run's step backend had served by then.
     """
 
-    def __init__(self, *, failures: int | None, empty: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        failures: int | None = None,
+        empty: bool = False,
+        outcomes: list[str] | None = None,
+    ) -> None:
         super().__init__([], provider_name="openai", model_name=_SUMMARISER_MODEL)
         self._failures = failures
         self._empty = empty
+        self._outcomes = outcomes
+        self.step_backend: ScriptedBackend | None = None
+        self.call_steps: list[int] = []
+
+    def _outcome(self) -> str:
+        if self._outcomes is not None:
+            index = self.chat_calls - 1
+            return self._outcomes[index] if index < len(self._outcomes) else "ok"
+        if self._failures is not None and self.chat_calls > self._failures:
+            return "ok"
+        return "empty" if self._empty else "raise"
 
     async def chat(  # type: ignore[override]
         self, messages: list[ConversationMessage], **_kwargs: object
     ) -> ChatResponse:
         self.chat_calls += 1
         self.chat_contexts.append(list(messages))
-        failing = self._failures is None or self.chat_calls <= self._failures
-        if failing and not self._empty:
+        if self.step_backend is not None:
+            self.call_steps.append(len(self.step_backend.chat_contexts))
+        outcome = self._outcome()
+        if outcome == "raise":
             raise RuntimeError("request too large: secret middle of the context")
         return ChatResponse(
-            content="" if failing else "earlier searches covered the deposit rules",
+            content="" if outcome == "empty" else "earlier searches covered the deposit rules",
             tool_calls=[],
             usage=TokenUsage(prompt_tokens=900, completion_tokens=40, total_tokens=940),
             model=_SUMMARISER_MODEL,
@@ -125,10 +151,16 @@ def _searches(count: int) -> list[ChatResponse]:
 
 
 def _make_loop(
-    script: list[ChatResponse], summariser: ScriptedBackend, *, pruner: ToolResultPruner | None
+    script: list[ChatResponse],
+    summariser: ScriptedBackend,
+    *,
+    pruner: ToolResultPruner | None,
+    max_steps: int = 20,
 ) -> tuple[AgenticLoop, ScriptedBackend]:
     step = ScriptedBackend([], chat_script=script)
     step.max_tokens = _BUDGET  # type: ignore[attr-defined]
+    if isinstance(summariser, _FlakySummariser):
+        summariser.step_backend = step
     registry = TierRegistry(
         {
             "frontier": TierConfig(name="frontier", backend_config=_DUMMY_CFG),
@@ -153,6 +185,7 @@ def _make_loop(
         router=Router(),
         tier_registry=registry,
         pruner=pruner,
+        max_steps=max_steps,
     )
     return loop, step
 
@@ -181,6 +214,20 @@ def _compacted(step: ScriptedBackend) -> bool:
 
 def _pruned(events: list[RunEvent]) -> list[RunEvent]:
     return [event for event in events if event.type == "context_pruned"]
+
+
+def _failed_steps(seen: list[str]) -> list[int]:
+    """The step of each logged summary failure, in order."""
+    return [
+        int(match.group(1))
+        for line in seen
+        if "compaction summary failed" in line
+        and (match := re.search(r"step=(\d+) error=", line)) is not None
+    ]
+
+
+def _stopped_lines(seen: list[str]) -> list[str]:
+    return [line for line in seen if "compaction stopped for the rest of this run" in line]
 
 
 @pytest.fixture(autouse=True)
@@ -263,16 +310,82 @@ async def test_a_later_step_compacts_again_after_a_failure() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_summariser_that_always_fails_is_tried_at_most_once_a_step() -> None:
-    summariser = _FlakySummariser(failures=None)
-    loop, step = _make_loop(_searches(14), summariser, pruner=None)
+async def test_the_summariser_is_tried_at_most_once_a_step(warnings_seen: list[str]) -> None:
+    """Exact, not a bound: every summariser call lands in a different step, and every failed
+    one is exactly one logged failure. Failures alternate with successes so the run never
+    stops attempting, and many attempts are made."""
+    outcomes = ["raise", "ok"] * 10
+    summariser = _FlakySummariser(outcomes=outcomes)
+    loop, step = _make_loop(_searches(38), summariser, pruner=None, max_steps=40)
 
     run, _events, usages = await _run(loop)
 
     assert run.status is RunStatus.COMPLETED, run.error
-    assert 1 <= summariser.chat_calls <= len(step.chat_contexts)
-    assert not [u for u in usages if u.call == "compaction"]
+    assert summariser.chat_calls >= 4, "too few attempts to measure anything"
+    assert len(set(summariser.call_steps)) == len(summariser.call_steps), summariser.call_steps
+    failed = _failed_steps(warnings_seen)
+    expected_failures = outcomes[: summariser.chat_calls].count("raise")
+    assert len(failed) == expected_failures
+    assert len(set(failed)) == len(failed), failed
+    assert not _stopped_lines(warnings_seen)
+    compaction_usages = [u for u in usages if u.call == "compaction"]
+    assert len(compaction_usages) == summariser.chat_calls - expected_failures
     assert len([u for u in usages if u.call == "step"]) == len(step.chat_contexts)
+
+
+@pytest.mark.asyncio
+async def test_compaction_stops_after_two_consecutive_failures(warnings_seen: list[str]) -> None:
+    summariser = _FlakySummariser(failures=None)
+    loop, step = _make_loop(_searches(24), summariser, pruner=None, max_steps=30)
+
+    run, events, usages = await _run(loop)
+
+    assert run.status is RunStatus.COMPLETED, run.error
+    assert summariser.chat_calls == 2  # no third attempt
+    assert len(set(summariser.call_steps)) == 2
+    (stopped,) = _stopped_lines(warnings_seen)  # once for the run
+    assert "consecutive_failures=2" in stopped
+    assert _SUMMARISER_MODEL not in stopped
+    assert "secret" not in stopped
+    stop_step = _failed_steps(warnings_seen)[-1]
+    assert f"step={stop_step}" in stopped
+    assert not [u for u in usages if u.call == "compaction"]
+    # The trigger prune keeps working on the steps after the stop.
+    later = [e for e in _pruned(events) if e.step > stop_step]
+    assert later, [(e.step, e.data) for e in _pruned(events)]
+    assert any(e.data["before_tokens"] <= _BUDGET for e in later)
+    assert max(ToolResultPruner.size(c) for c in step.chat_contexts[1:]) <= _BUDGET + 1_500
+
+
+@pytest.mark.asyncio
+async def test_compaction_stopping_is_per_run(warnings_seen: list[str]) -> None:
+    """A loop instance runs again from a clean count: the stop never outlives its run."""
+    summariser = _FlakySummariser(failures=None)
+    loop, _step = _make_loop(_searches(24), summariser, pruner=None, max_steps=30)
+    await _run(loop)
+    calls_first = summariser.chat_calls
+    second, _second_step = _make_loop(_searches(24), summariser, pruner=None, max_steps=30)
+    await _run(second)
+
+    assert calls_first == 2
+    assert summariser.chat_calls == 4
+    assert len(_stopped_lines(warnings_seen)) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_success_between_failures_resets_the_count(warnings_seen: list[str]) -> None:
+    """raise, ok, raise, raise: the success resets the count, so the run stops only after
+    the fourth call. Counting failures instead of consecutive ones would stop after three."""
+    summariser = _FlakySummariser(outcomes=["raise", "ok", "raise", "raise"])
+    loop, step = _make_loop(_searches(38), summariser, pruner=None, max_steps=40)
+
+    run, _events, _usages = await _run(loop)
+
+    assert run.status is RunStatus.COMPLETED, run.error
+    assert summariser.chat_calls == 4, summariser.call_steps
+    assert _compacted(step)
+    (stopped,) = _stopped_lines(warnings_seen)
+    assert "consecutive_failures=2" in stopped
 
 
 @pytest.mark.asyncio

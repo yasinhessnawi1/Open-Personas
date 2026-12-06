@@ -155,6 +155,10 @@ _SUMMARISE_INSTRUCTION = (
     "Summarise the following step history from an in-progress task into a short "
     "paragraph, preserving what was searched, fetched, decided, and produced. Be concise."
 )
+#: After this many CONSECUTIVE failed compaction summaries a run stops attempting
+#: compaction and relies on the pruner trimming at the compaction trigger (R9-335 review).
+#: A successful summary resets the count.
+_MAX_CONSECUTIVE_SUMMARY_FAILURES = 2
 # A short, tool-call-free response containing a question mark is treated as an
 # implicit ask-user (the heuristic fallback when the model omits the marker).
 _ASK_USER_HEURISTIC_MAX_CHARS = 300
@@ -313,6 +317,9 @@ class AgenticLoop:
         # Spec W1 (D-W1-11): what this run has already tried. Replaced at each run()
         # entry, like the question registry: a ledger never outlives its run.
         self._ledger = CallLedger()
+        # R9-335 review: consecutive failed compaction summaries in this run. Reset at
+        # each run() entry and by every successful summary.
+        self._summary_failures = 0
         self._max_steps = max_steps
         self._force_frontier = force_frontier_tier
         # M1a per-step deferred input_files (D-16-2, D-16-2-state-location).
@@ -405,6 +412,8 @@ class AgenticLoop:
         # Spec W1 (D-W1-11): a fresh ledger per run. Nothing a previous run learned about
         # a tool is true now, so nothing carries over.
         self._ledger = CallLedger()
+        # R9-335 review: a stopped compaction never outlives its run.
+        self._summary_failures = 0
         level = resolve_autonomy(
             self._persona,
             self._stores["self_facts"].get_all(persona_id, include_superseded=True),
@@ -922,11 +931,19 @@ class AgenticLoop:
         call, so its usage goes to the run's meter like a step's (R9-299).
         ``budget`` is this step's :meth:`_compaction_budget`.
 
+        After :data:`_MAX_CONSECUTIVE_SUMMARY_FAILURES` consecutive failed summaries
+        the run stops attempting compaction (logged once, step and count only), so a
+        summariser that keeps failing is not paid for and waited on every step; a
+        successful summary resets the count.
+
         Returns:
             The context to carry forward, and whether this step's compaction was
-            skipped because its summary failed (R9-335 review): the context is then
-            returned unchanged and the caller prunes at the compaction trigger instead.
+            skipped because its summary failed or compaction is stopped for the run
+            (R9-335 review): the context is then returned unchanged and the caller
+            prunes at the compaction trigger instead.
         """
+        if self._summary_failures >= _MAX_CONSECUTIVE_SUMMARY_FAILURES:
+            return context, True
         if not self._compactor.should_compact(context, budget):
             return context, False
         middle = self._compactor.middle_to_summarise(context)
@@ -934,7 +951,17 @@ class AgenticLoop:
             return context, False
         summary = await self._summarise(middle, step=step, on_step_usage=on_step_usage)
         if summary is None:
+            self._summary_failures += 1
+            if self._summary_failures >= _MAX_CONSECUTIVE_SUMMARY_FAILURES:
+                _logger.warning(
+                    "agentic compaction stopped for the rest of this run; the pruner "
+                    "trims at the compaction trigger instead consecutive_failures={count} "
+                    "step={step}",
+                    count=self._summary_failures,
+                    step=step,
+                )
             return context, True
+        self._summary_failures = 0
         return self._compactor.compact_if_needed(context, budget, summary=summary), False
 
     def _compaction_budget(self, backend: ChatBackend) -> int:
