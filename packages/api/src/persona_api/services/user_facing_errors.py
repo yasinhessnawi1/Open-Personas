@@ -38,6 +38,9 @@ if TYPE_CHECKING:
 __all__ = [
     "CAPACITY_BUSY_FREE_MESSAGE",
     "CAPACITY_BUSY_MESSAGE",
+    "TURN_UNSAVED_CODE",
+    "TURN_UNSAVED_MESSAGE",
+    "TURN_UNSAVED_UNMETERED_MESSAGE",
     "owner_on_free_plan",
     "user_facing_error_message",
     "user_facing_error_message_for",
@@ -59,6 +62,26 @@ CAPACITY_BUSY_MESSAGE = (
 CAPACITY_BUSY_FREE_MESSAGE = (
     "The free models are in heavy demand right now, so this one didn't get through. "
     "Give it a minute and try again, or move to a paid plan for capacity that's yours."
+)
+
+#: R9-316 / ASK-50: the error code of a web chat turn whose answer streamed to the
+#: user in full but could not be saved to the conversation afterwards. The web client
+#: branches on it: it keeps the streamed text and offers no retry, because a retry is
+#: a new turn and would be charged again.
+TURN_UNSAVED_CODE = "turn_unsaved"
+
+#: R9-316 / ASK-50: shown on that turn where the deployment charges for turns. The
+#: owner approved charging it once on the condition that the user is told the answer
+#: was delivered, so they do not send it again and pay twice.
+TURN_UNSAVED_MESSAGE = (
+    "Your answer above was delivered, but it could not be saved to this conversation. "
+    "You were charged once for it, so there is no need to send it again."
+)
+
+#: The same notice where nothing is charged (no credits policy), so it claims no charge.
+TURN_UNSAVED_UNMETERED_MESSAGE = (
+    "Your answer above was delivered, but it could not be saved to this conversation, "
+    "so there is no need to send it again."
 )
 
 

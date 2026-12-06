@@ -59,7 +59,13 @@ from persona_api.sandbox import (
     reset_sandbox_request_context,
     set_sandbox_request_context,
 )
-from persona_api.services.user_facing_errors import owner_on_free_plan, user_facing_error_message
+from persona_api.services.user_facing_errors import (
+    TURN_UNSAVED_CODE,
+    TURN_UNSAVED_MESSAGE,
+    TURN_UNSAVED_UNMETERED_MESSAGE,
+    owner_on_free_plan,
+    user_facing_error_message,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
@@ -531,11 +537,11 @@ class ChatTurnRegistry:
                 await handle.events.put(
                     (
                         "error",
-                        {
-                            "error": "turn_failed",
-                            "message": error_message or "turn failed",
-                            "user_facing": error_is_user_facing,
-                        },
+                        self._error_frame(
+                            served_before_failure=served_before_failure,
+                            message=error_message,
+                            user_facing=error_is_user_facing,
+                        ),
                     )
                 )
         finally:
@@ -818,6 +824,33 @@ class ChatTurnRegistry:
                 conv=handle.conversation_id,
                 amount=amount,
             )
+
+    def _error_frame(
+        self, *, served_before_failure: bool, message: str | None, user_facing: bool
+    ) -> dict[str, object]:
+        """The terminal ``error`` frame of a failed turn.
+
+        R9-316 / ASK-50: a turn whose answer was served before it failed, on a surface
+        that keeps the streamed text on screen, is charged once
+        (:meth:`_bill_served_failure`). The owner approved that charge on the condition
+        that the user is told the answer was delivered, so they do not send it again
+        and pay twice. That turn gets its own code (``turn_unsaved``) for the web
+        client to branch on, and a plain sentence that is safe to show. Where no
+        credits policy runs, the sentence claims no charge. Every other failure keeps
+        the ``turn_failed`` frame unchanged, and so does every connector.
+        """
+        if served_before_failure and self._delivers_streamed_text_on_error:
+            metered = self._credits_policy is not None and self._engine is not None
+            return {
+                "error": TURN_UNSAVED_CODE,
+                "message": TURN_UNSAVED_MESSAGE if metered else TURN_UNSAVED_UNMETERED_MESSAGE,
+                "user_facing": True,
+            }
+        return {
+            "error": "turn_failed",
+            "message": message or "turn failed",
+            "user_facing": user_facing,
+        }
 
     def _bill_served_failure(self, handle: ChatTurnHandle, loop: ConversationLoop) -> None:
         """Charge a turn that failed AFTER its answer was served and priced (R9-316).

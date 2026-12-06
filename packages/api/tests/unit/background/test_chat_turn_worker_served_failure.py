@@ -29,6 +29,10 @@ from persona_api.background.chat_turn_worker import (
     ChatTurnRegistry,
     served_turn_billing_key,
 )
+from persona_api.services.user_facing_errors import (
+    TURN_UNSAVED_MESSAGE,
+    TURN_UNSAVED_UNMETERED_MESSAGE,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
@@ -438,3 +442,83 @@ async def test_the_delete_routes_cancel_ends_a_streaming_turn_cancelled_and_free
     assert sink.statuses == ["cancelled"]
     assert billing.keyed == []
     assert billing.plain == []
+
+
+# ASK-50 (owner approval, 2026-12-06): the served failure that is charged must TELL the
+# user the answer was delivered, so they do not send it again and pay twice.
+
+
+def _error_frame(items: list[tuple[str, object]]) -> dict[str, object]:
+    kind, payload = items[-1]
+    assert kind == "error"
+    assert isinstance(payload, dict)
+    return payload
+
+
+@pytest.mark.asyncio
+async def test_a_charged_served_failure_says_the_answer_was_delivered() -> None:
+    _handle, items = await _run(_registry(_KeyedCredits()), _FailingLoop(served=True))
+
+    assert _error_frame(items) == {
+        "error": "turn_unsaved",
+        "message": TURN_UNSAVED_MESSAGE,
+        "user_facing": True,
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_refused_episodic_write_gets_the_same_delivered_frame() -> None:
+    refused = MemoryOwnerMissingError("forgotten", context={"kind": "episodic"})
+    _handle, items = await _run(
+        _registry(_KeyedCredits()), _FailingLoop(served=True, error=refused)
+    )
+
+    assert _error_frame(items)["error"] == "turn_unsaved"
+    assert _error_frame(items)["user_facing"] is True
+
+
+@pytest.mark.asyncio
+async def test_an_unmetered_deployment_does_not_claim_a_charge() -> None:
+    """With no credits policy nothing is charged, so the frame must not say it was."""
+    registry = ChatTurnRegistry(
+        sink=_Sink(),  # type: ignore[arg-type]
+        delivers_streamed_text_on_error=True,
+    )
+    _handle, items = await _run(registry, _FailingLoop(served=True))
+
+    assert _error_frame(items) == {
+        "error": "turn_unsaved",
+        "message": TURN_UNSAVED_UNMETERED_MESSAGE,
+        "user_facing": True,
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_connector_served_failure_keeps_the_old_frame() -> None:
+    """A connector drops the text and charges nothing: no delivered wording there."""
+    _handle, items = await _run(_connector_registry(_KeyedCredits()), _FailingLoop(served=True))
+
+    assert _error_frame(items) == {
+        "error": "turn_failed",
+        "message": "turn_logs insert refused",
+        "user_facing": False,
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_failure_before_serving_keeps_the_old_frame_on_the_web() -> None:
+    _handle, items = await _run(_registry(_KeyedCredits()), _FailingLoop(served=False, deltas=()))
+
+    assert _error_frame(items) == {
+        "error": "turn_failed",
+        "message": "turn_logs insert refused",
+        "user_facing": False,
+    }
+
+
+def test_the_delivered_messages_use_no_long_dashes() -> None:
+    for message in (TURN_UNSAVED_MESSAGE, TURN_UNSAVED_UNMETERED_MESSAGE):
+        assert "\u2014" not in message
+        assert "\u2013" not in message
+        assert "delivered" in message
+        assert "no need to send it again" in message

@@ -38,6 +38,7 @@ from persona_api.editions.credits_policy import MeteredCreditsPolicy
 from persona_api.middleware.rls_context import current_user_id, make_rls_engine
 from persona_api.services.runtime_factory import RuntimeFactory
 from persona_api.services.turn_log_writer import PostgresTurnLogWriter
+from persona_api.services.user_facing_errors import TURN_UNSAVED_MESSAGE
 from sqlalchemy import text
 
 if TYPE_CHECKING:
@@ -350,6 +351,12 @@ async def test_a_turn_whose_conversation_is_deleted_mid_stream_is_charged_once(
     # The user saw the answer; the turn still ends as an error (nothing to keep it in).
     assert any(kind == "chunk" for kind, _payload in items)
     assert items[-1][0] == "error"
+    # ASK-50: the error says the answer was delivered and charged, so it is not resent.
+    assert items[-1][1] == {
+        "error": "turn_unsaved",
+        "message": TURN_UNSAVED_MESSAGE,
+        "user_facing": True,
+    }
     assert sink.statuses == ["error"]
     assert logs == 0  # the turn could not be logged
     # The two cases fail at different steps: a plain delete keeps memory, so the episodic
