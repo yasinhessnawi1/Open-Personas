@@ -37,6 +37,7 @@ from typing import TYPE_CHECKING
 
 from persona.errors import ChainConflictError
 from persona.logging import get_logger
+from persona.released_rename import rename_when_released
 from persona.stores.versioning import settled_chains
 from sqlalchemy import Table, create_engine, select, text
 from sqlalchemy import inspect as sa_inspect
@@ -298,7 +299,10 @@ class CommunityImporter:
         for path in (self._sqlite_path, self._chroma_path):
             if path.exists():
                 dest = path.with_name(f"{path.name}.migrated-{stamp}")
-                path.rename(dest)
+                # R9-332: the SQLite file and the Chroma folder were closed just before, but
+                # Windows can hold them a moment longer (SQLite, an antivirus or indexing
+                # scan); a refused rename here would fail the boot of a complete import.
+                rename_when_released(path, dest)
                 renamed.append(str(dest))
         return renamed
 
