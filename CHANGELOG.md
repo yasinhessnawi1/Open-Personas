@@ -150,6 +150,40 @@ Per-spec entries are added by the close-out phase of each spec.
   with a clear error instead of being written elsewhere on the machine.
 
 ### Fixed
+- **A model call is one request to the provider, not up to three (R9-336).** The chat
+  backends and the OpenAI, OpenRouter and NVIDIA image backends built their `openai` and
+  `anthropic` SDK clients with the SDK's default of two automatic retries, so a failing
+  call could reach the provider three times before the model chain saw it. The chain is
+  meant to be the only thing that retries (D-20-10): it now is. Every one of those clients
+  is built with `max_retries=0`, and a failed attempt reaches the chain and the meter
+  instead of being hidden inside the SDK. The chain now also retries what the SDKs did: a
+  408 request timeout is retried (and then tries the next model, where before it ended
+  the whole chain), a provider's `x-should-retry: false` stops a retry of the same model
+  (`true` may only add a retry where nothing more specific says not to: never for a bad
+  key, an exhausted quota, a long rate limit or a bad request), and an OpenAI account out
+  of quota moves on instead of retrying.
+  A model used on its own now goes through the same chain, as a chain of one, so it keeps
+  its retries and its failed tries are recorded like any other: a tier of one model
+  (`PERSONA_<TIER>_MODELS` with one entry, the legacy per-tier settings, the default
+  model, a free tier of one model), `PERSONA_IMAGEGEN_MODELS` with one entry or the legacy
+  image settings, the `PERSONA_AUTHORING_MODEL` override and `persona chat`. A chain of
+  one retries its model twice, waiting a little longer each time, and waits out a rate
+  limit that asks for up to 10 seconds (plus at most a second); a longer wait fails at once
+  (the SDK used to wait up to 60). A longer chain still retries each model once and then moves to the next.
+  When that one model fails for good it raises the same error it did before, so error
+  pages and messages do not change, and its log line says no fallback is configured
+  without quoting the provider's reply. Being in a chain brings the chain's other guards
+  to these models: an empty reply is retried and then fails instead of coming back blank,
+  and a reply stuck repeating itself fails (or is cut off mid-stream). An empty reply
+  after the turn has already run tools or shown text no longer fails the turn: it keeps
+  what was shown, so retrying does not run the tools again. In a task run, an empty step
+  after the run has started is taken as a thinking step and the run goes on, and an empty
+  summary at the step limit ends the run at the step limit rather than as an error, so a
+  task does not rerun its tool calls. Two empty steps in a row end the run there, on its
+  best-effort summary, instead of paying for empty answers until the step limit, and the
+  model is shown "(no response)" for an empty step rather than an empty message, which
+  Anthropic rejects. Local models (Ollama, local Hugging Face) and fal image models stay
+  as they were.
 - **A memory links back to where it was learned in the persona Memories list too, and a
   fact made from one conversation's summary links to that conversation (R9-330, R9-331).**
   The persona page's Memories list called a memory's source a conversation when its id

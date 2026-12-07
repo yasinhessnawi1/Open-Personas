@@ -46,6 +46,8 @@ from typing import TYPE_CHECKING
 
 from persona.audit import AuditAction
 from persona.autonomy import policy_for, resolve_autonomy
+from persona.backends.errors import EmptyCompletionError
+from persona.backends.types import ChatResponse, TokenUsage
 from persona.errors import (
     GatedActionProposedError,
     SkillCompositionDepthError,
@@ -96,7 +98,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
 
     from persona.audit import AuditLogger
-    from persona.backends import ChatBackend, ChatResponse
+    from persona.backends import ChatBackend
     from persona.backends.types import BackendAttempt
     from persona.sandbox.result import SandboxFile
     from persona.schema.persona import Persona
@@ -145,6 +147,13 @@ _REASONING_CONTINUE_NUDGE = (
     f"available tools, or if the task is complete, give your final deliverable "
     f"prefixed with {_FINAL_MARKER}."
 )
+# R9-336: what the model is shown in place of an empty step's assistant message.
+# Anthropic rejects a non-final assistant message with empty content (400), and the
+# OpenAI-compatible APIs read it as nothing; the run's own record keeps the step empty.
+_EMPTY_STEP_PLACEHOLDER = "(no response)"
+# R9-336: consecutive empty steps after which the run stops nudging and ends on its
+# best-effort salvage. On a chain of one each empty step is three paid model calls.
+_MAX_CONSECUTIVE_EMPTY_STEPS = 2
 _AGENTIC_INSTRUCTIONS = (
     "You are completing a task end to end. Plan before acting, and use the tools "
     "available to you rather than guessing. When you need information from the user "
@@ -445,6 +454,10 @@ class AgenticLoop:
             # part3 F12: the tier the last frame announced, so the stream carries changes
             # and not restatements. ``None`` until step 0 announces the first one.
             announced_tier: str | None = None
+            # R9-336: empty steps in a row (synthetic, from ``_step_call``), and whether
+            # the run stopped on them.
+            empty_streak = 0
+            stalled = False
 
             for step_num in range(self._max_steps):
                 if cancel_token is not None and cancel_token.is_cancelled:
@@ -489,7 +502,9 @@ class AgenticLoop:
                 await self._emit(on_event, RunEvent.thinking(step_num))
                 context_before_step = len(context)
                 step_started = time.perf_counter()
-                response = await backend.chat(context, tools=self._toolbox.get_specs())
+                response, came_back_empty = await self._step_call(
+                    backend, context, step_num, has_run=bool(steps)
+                )
                 latency_ms = (time.perf_counter() - step_started) * 1000.0
                 tokens = response.usage.total_tokens
                 # Spec M3 (T4a): surface this step's real model-call usage for
@@ -551,9 +566,13 @@ class AgenticLoop:
                     # continuation nudge so the context ends user-role before the
                     # next chat() (Bug fix, no assistant-prefill 400) and the loop
                     # actually progresses toward a tool call or [FINAL].
+                    # R9-336: an empty step shows the model a placeholder, never an empty
+                    # assistant message (Anthropic answers that with a 400). The Step and
+                    # the event below keep the real, empty content.
+                    shown = response.content if response.content.strip() else None
                     context = [
                         *context,
-                        self._assistant(response.content),
+                        self._assistant(shown or _EMPTY_STEP_PLACEHOLDER),
                         self._user(_REASONING_CONTINUE_NUDGE),
                     ]
                     steps.append(
@@ -568,6 +587,17 @@ class AgenticLoop:
                     await self._emit(on_event, RunEvent.reasoning(step_num, response.content))
 
                 step_message_counts.append(max(0, len(context) - context_before_step))
+                # R9-336: a model that has stopped answering is not nudged to the cap.
+                empty_streak = empty_streak + 1 if came_back_empty else 0
+                if empty_streak >= _MAX_CONSECUTIVE_EMPTY_STEPS:
+                    _logger.warning(
+                        "agentic run stopped after {n} empty steps in a row at step {step}; "
+                        "ending on the best-effort summary",
+                        n=empty_streak,
+                        step=step_num,
+                    )
+                    stalled = True
+                    break
                 # R9-299: once the token is set the run is ending, and the next boundary
                 # salvages it. A compaction started now would only feed that salvage, a
                 # paid call for nothing, so it is not started.
@@ -607,12 +637,16 @@ class AgenticLoop:
                     steps[-1] = _with_note(steps[-1], prune_note)
             else:
                 status = RunStatus.MAX_STEPS_REACHED
-                output = self._clean_output(
-                    await self._best_effort_summary(
-                        context, step=len(steps) - 1, on_step_usage=on_step_usage
-                    )
-                )
+                output = await self._end_on_summary(context, steps, on_step_usage)
                 await self._emit(on_event, RunEvent.max_steps(self._max_steps, output))
+            if stalled:
+                # R9-336: the model stopped answering. The run ends as at the step cap:
+                # MAX_STEPS_REACHED keeps a best-effort output and is never read as a
+                # success (COMPLETED) or as a failure a task leg would retry, rerunning
+                # its tool calls (ERROR).
+                status = RunStatus.MAX_STEPS_REACHED
+                output = await self._end_on_summary(context, steps, on_step_usage)
+                await self._emit(on_event, RunEvent.max_steps(len(steps), output))
         except GatedActionProposedError:
             # The A3 approval gate is a control signal, not a failure. The proposal is
             # already recorded durably and the leg parks the task on it, so this one
@@ -1077,6 +1111,60 @@ class AgenticLoop:
             return None
         return summary
 
+    async def _end_on_summary(
+        self,
+        context: list[ConversationMessage],
+        steps: list[Step],
+        on_step_usage: Callable[[StepUsage], Awaitable[None]] | None,
+    ) -> str:
+        """The best-effort summary a run ends on without a final answer, cleaned."""
+        return self._clean_output(
+            await self._best_effort_summary(
+                context, step=len(steps) - 1, on_step_usage=on_step_usage
+            )
+        )
+
+    async def _step_call(
+        self,
+        backend: ChatBackend,
+        context: list[ConversationMessage],
+        step_num: int,
+        *,
+        has_run: bool,
+    ) -> tuple[ChatResponse, bool]:
+        """One step's model call; once the run is under way, nothing back is an empty step.
+
+        A model chain raises :class:`EmptyCompletionError` when its model returns nothing
+        (after its retries), where a bare backend returned an empty response. Since a lone
+        tier backend is a chain of one (R9-336), that raise would end a run that has done
+        work as ERROR, and a task leg would retry it and rerun its tool calls. So once a
+        step has run, the empty answer is given back as the empty response a bare backend
+        returned: the loop takes it as a reasoning step and nudges the model on, bounded
+        by ``max_steps``, as it always did. A first step with nothing done still raises.
+
+        Returns:
+            The step's response, and whether it is such a stand-in for nothing (the run
+            counts those to stop a model that has stopped answering).
+        """
+        try:
+            return await backend.chat(context, tools=self._toolbox.get_specs()), False
+        except EmptyCompletionError as exc:
+            if not has_run:
+                raise
+            _logger.warning(
+                "agentic step {step} came back empty; continuing as a reasoning step",
+                step=step_num,
+            )
+            empty = ChatResponse(
+                content="",
+                tool_calls=[],
+                usage=TokenUsage(prompt_tokens=0, completion_tokens=0, total_tokens=0),
+                model=exc.context.get("model", backend.model_name),
+                provider=exc.context.get("provider", backend.provider_name),
+                latency_ms=0.0,
+            )
+            return empty, True
+
     async def _safe_best_effort_summary(
         self,
         context: list[ConversationMessage],
@@ -1120,8 +1208,17 @@ class AgenticLoop:
         is unguarded (a failure surfaces, as before), but a meter that raises is logged
         and the summary is kept, as on the cancellation path: it is the run's
         deliverable and the model has already been paid for it.
+
+        R9-336: a summary that comes back empty is not a failure. A bare backend returned
+        it as an empty summary and the run ended MAX_STEPS_REACHED; a model chain (which
+        a lone tier backend now is) raises :class:`EmptyCompletionError` instead, and the
+        run keeps ending MAX_STEPS_REACHED, with no summary.
         """
-        backend, response = await self._best_effort_summary_call(context)
+        try:
+            backend, response = await self._best_effort_summary_call(context)
+        except EmptyCompletionError:
+            _logger.warning("best-effort summary came back empty; ending without one")
+            return ""
         await self._report_summary(step, backend, response, on_step_usage)
         return response.content.strip()
 

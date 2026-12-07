@@ -63,6 +63,8 @@ class MockChatBackend:
         temperature: float = 0.0,
         max_tokens: int = 4096,
         stop: list[str] | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
     ) -> ChatResponse:
         content = _echo_text(messages)
         usage = TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
@@ -83,6 +85,8 @@ class MockChatBackend:
         temperature: float = 0.0,
         max_tokens: int = 4096,
         stop: list[str] | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
     ) -> AsyncIterator[StreamChunk]:
         content = _echo_text(messages)
         # Yield in two halves to exercise the streaming path.
