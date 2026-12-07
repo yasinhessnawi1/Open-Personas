@@ -8157,6 +8157,17 @@
             "type": "boolean",
             "title": "Originated",
             "default": false
+          },
+          "streaming_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Streaming Status"
           }
         },
         "additionalProperties": false,

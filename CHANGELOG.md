@@ -150,6 +150,22 @@ Per-spec entries are added by the close-out phase of each spec.
   with a clear error instead of being written elsewhere on the machine.
 
 ### Fixed
+- **"The answer above was delivered" survives a refresh and a dropped stream (R9-333).**
+  When a web turn streams its whole answer and only saving it fails, the chat says the
+  answer was delivered and offers no Retry, because a retry is a new turn and is charged
+  again. That notice used to come only from the stream's last frame, so a page refresh
+  showed the saved reply with a Retry, and a stream that dropped just before that frame
+  showed the generic error line and a Retry. The turn's outcome is now saved on its reply:
+  its saved event log ends with a `turn_outcome` entry, and the chat reads it after a
+  refresh, and after a dropped stream, which now reloads the saved conversation when the
+  turn has already ended. That reload happens only once the stream had delivered
+  something: a request that never reached the server keeps the unsent message on screen
+  instead. A turn that completed cleanly behind a dropped stream no longer shows the
+  error line and a Retry under the full answer. The conversation GET now serves each
+  message's `streaming_status` (how its turn ended) for this. No migration: the entry
+  rides the existing `stream_events` column (served as `events`). When the conversation
+  itself was deleted mid-stream there is no reply left to read, so that case still cannot
+  show the notice. Nothing about what a turn is charged changes.
 - **A voice graph query that fails after its turn dropped it still says why (R9-324).** On a
   voice call the graph query runs beside the turn's store read and is dropped if it is not
   ready in time. A query already running when it was dropped, and that then failed, was

@@ -116,6 +116,31 @@ async def list_conversations(
     return [_summary(r) for r in rows]
 
 
+def _message_view(m: dict[str, Any]) -> MessageView:
+    """Project one saved ``messages`` row onto the conversation GET's message shape."""
+    status_value = m.get("streaming_status")
+    return MessageView(
+        id=str(m["id"]),
+        role=str(m["role"]),
+        content=str(m["content"]),
+        created_at=m["created_at"],
+        channel=m.get("channel"),
+        # Spec 35 D-35-2: persisted routing tier for the per-message chip.
+        tier_used=cast("str | None", m.get("tier_used")),
+        # Spec P3 (P3-D-2): project the persisted ordered rich event log
+        # (P1's ``stream_events`` column) so the frontend reconstructs the
+        # interleaved view. Reuses the existing reattach-surface coercion;
+        # an empty/NULL column collapses to ``None`` → text-only render
+        # (byte-exact back-compat, criterion 5).
+        events=_coerce_stream_events(m.get("stream_events")) or None,
+        # Spec C0: the persona spoke first here; the badge survives a reload.
+        originated=bool(m.get("originated", False)),
+        # R9-333: how a streamed turn ended, so a client that lost the stream can
+        # tell a reply that finished cleanly from one that failed.
+        streaming_status=str(status_value) if status_value is not None else None,
+    )
+
+
 @router.get("/conversations/{conversation_id}", response_model=ConversationDetail)
 async def get_conversation(
     conversation_id: str,
@@ -132,26 +157,7 @@ async def get_conversation(
         persona_id=str(row["persona_id"]),
         title=str(row["title"]),
         origin=cast("Any", row["origin"]),
-        messages=[
-            MessageView(
-                id=str(m["id"]),
-                role=str(m["role"]),
-                content=str(m["content"]),
-                created_at=m["created_at"],
-                channel=m.get("channel"),
-                # Spec 35 D-35-2: persisted routing tier for the per-message chip.
-                tier_used=cast("str | None", m.get("tier_used")),
-                # Spec P3 (P3-D-2): project the persisted ordered rich event log
-                # (P1's ``stream_events`` column) so the frontend reconstructs the
-                # interleaved view. Reuses the existing reattach-surface coercion;
-                # an empty/NULL column collapses to ``None`` → text-only render
-                # (byte-exact back-compat, criterion 5).
-                events=_coerce_stream_events(m.get("stream_events")) or None,
-                # Spec C0: the persona spoke first here; the badge survives a reload.
-                originated=bool(m.get("originated", False)),
-            )
-            for m in messages
-        ],
+        messages=[_message_view(m) for m in messages],
         created_at=cast("datetime", row["created_at"]),
         updated_at=cast("datetime", row["updated_at"]),
     )

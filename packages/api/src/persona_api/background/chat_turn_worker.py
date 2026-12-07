@@ -126,6 +126,19 @@ def served_turn_billing_key(assistant_message_id: str) -> str:
     return f"{_FLAT_CHARGE_REASON}:{assistant_message_id}"
 
 
+#: R9-333: the ``kind`` of the entry that ends a saved turn's event log with its outcome.
+#: The persisted log (``messages.stream_events``, served to the web as ``events``) is
+#: the turn's stream; the live error frame reaches only a client still listening, so a
+#: turn the user must be told about also writes that frame's code here, where a page
+#: refresh or a reattach after a dropped stream reads it.
+TURN_OUTCOME_KIND = "turn_outcome"
+
+
+def turn_outcome_entry(code: str) -> dict[str, object]:
+    """The event-log entry that saves a turn's outcome on its message row (R9-333)."""
+    return {"kind": TURN_OUTCOME_KIND, "code": code}
+
+
 class ChatTurnSink(Protocol):
     """The persistence seam the worker calls (``MessagesTurnSink`` is the impl).
 
@@ -522,7 +535,9 @@ class ChatTurnRegistry:
                 conversation=conversation,
                 status=status,
                 content=handle.content,
-                events=handle.event_log,
+                events=self._saved_event_log(
+                    handle, status=status, served_before_failure=served_before_failure
+                ),
                 tier=tier,
             )
             if status == "complete":
@@ -841,6 +856,24 @@ class ChatTurnRegistry:
         its answer was delivered.
         """
         return served_before_failure and self._delivers_streamed_text_on_error
+
+    def _saved_event_log(
+        self, handle: ChatTurnHandle, *, status: str, served_before_failure: bool
+    ) -> list[dict[str, object]]:
+        """The event log the terminal write saves on the turn's message row.
+
+        R9-333: a turn whose error frame says ``turn_unsaved`` (:meth:`_error_frame`)
+        ends its saved log with that outcome (:func:`turn_outcome_entry`), so a client
+        that missed the frame (a page refresh, or a reattach after the stream dropped
+        just before it) still tells the user the answer was delivered and offers no
+        retry. Every other turn saves its log as streamed. Returns a new list; the
+        handle's own log is never changed.
+        """
+        if status == "error" and self._served_and_delivered(
+            served_before_failure=served_before_failure
+        ):
+            return [*handle.event_log, turn_outcome_entry(TURN_UNSAVED_CODE)]
+        return handle.event_log
 
     def _error_frame(
         self, *, served_before_failure: bool, message: str | None, user_facing: bool

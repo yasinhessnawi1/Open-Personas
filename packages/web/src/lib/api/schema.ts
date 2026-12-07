@@ -4770,6 +4770,8 @@ export interface components {
        * @default false
        */
       originated: boolean;
+      /** Streaming Status */
+      streaming_status?: string | null;
     };
     /**
      * ModelOut
