@@ -782,20 +782,25 @@ def _isolated_env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
 class TestBackwardCompatSingleModelPath:
     """D-20-17 four-case parser precedence + D-20-18 reject."""
 
-    def test_triplet_only_env_constructs_bare_single_backend(
+    def test_triplet_only_env_constructs_a_one_member_chain(
         self, _isolated_env: pytest.MonkeyPatch
     ) -> None:
-        """D-20-17 case (b) — triplet → bare backend (acceptance 5d)."""
+        """D-20-17 case (b): triplet → a chain of one.
+
+        R9-336 supersedes acceptance 5d (triplet → bare backend). With the provider
+        SDKs' own retries off (D-20-10), the chain is the only retry layer, so a lone
+        backend sits behind a one-member chain; it still serves the triplet's model.
+        """
         _isolated_env.setenv("PERSONA_FRONTIER_PROVIDER", "openai")
         _isolated_env.setenv("PERSONA_FRONTIER_MODEL", "gpt-4o")
         _isolated_env.setenv("PERSONA_FRONTIER_API_KEY", "sk-test")
         registry = tier_registry_from_env()
         backend = registry.get("frontier")
-        assert not isinstance(backend, MultiModelChatBackend), (
-            "triplet-only path MUST construct a bare backend (acceptance 5d)"
-        )
-        assert backend.provider_name == "openai"
-        assert backend.model_name == "gpt-4o"
+        assert isinstance(backend, MultiModelChatBackend)
+        (member,) = backend.backends
+        assert member.provider_name == "openai"
+        assert member.model_name == "gpt-4o"
+        assert backend.tier_name == "frontier"
 
     def test_models_only_env_constructs_wrapper(self, _isolated_env: pytest.MonkeyPatch) -> None:
         """D-20-17 case (a) — MODELS list wins; wrapper constructed."""

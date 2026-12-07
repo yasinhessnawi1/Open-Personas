@@ -179,8 +179,11 @@ Per-spec entries are added by the close-out phase of each spec.
   what was shown, so retrying does not run the tools again. In a task run, an empty step
   after the run has started is taken as a thinking step and the run goes on, and an empty
   summary at the step limit ends the run at the step limit rather than as an error, so a
-  task does not rerun its tool calls. Local models (Ollama, local Hugging Face) and fal
-  image models stay as they were.
+  task does not rerun its tool calls. Two empty steps in a row end the run there, on its
+  best-effort summary, instead of paying for empty answers until the step limit, and the
+  model is shown "(no response)" for an empty step rather than an empty message, which
+  Anthropic rejects. Local models (Ollama, local Hugging Face) and fal image models stay
+  as they were.
 - **The conversation forget says what it keeps, and two of its edges are closed (R9-311).**
   The delete dialog said a fact "also learned elsewhere stays", which read as if nothing of
   the forgotten conversation stayed. It now says the fact stays because something else in
