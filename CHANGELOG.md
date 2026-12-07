@@ -150,6 +150,14 @@ Per-spec entries are added by the close-out phase of each spec.
   with a clear error instead of being written elsewhere on the machine.
 
 ### Fixed
+- **A model call is one request to the provider, not up to three (R9-336).** The chat
+  backends and the OpenAI, OpenRouter and NVIDIA image backends built their `openai` and
+  `anthropic` SDK clients with the SDK's default of two automatic retries, so a failing
+  call could reach the provider three times before the model chain saw it. The chain is
+  meant to be the only thing that retries (D-20-10): it now is. Every one of those clients
+  is built with `max_retries=0`, and a failed attempt reaches the chain and the meter
+  instead of being hidden inside the SDK. A failing provider now fails faster. A tier or
+  image setup with a single model has no chain around it, so it no longer retries at all.
 - **The conversation forget says what it keeps, and two of its edges are closed (R9-311).**
   The delete dialog said a fact "also learned elsewhere stays", which read as if nothing of
   the forgotten conversation stayed. It now says the fact stays because something else in

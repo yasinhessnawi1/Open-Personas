@@ -411,15 +411,19 @@ class OpenAICompatibleBackend:
         api_key = config.api_key.get_secret_value()
         base_url = config.base_url or DEFAULT_BASE_URLS.get(self._provider)
 
+        # D-20-10 (R9-336): SDK retries OFF. The model chain is the sole retry
+        # decider; the SDK default (2) would turn one member call into up to
+        # three HTTP attempts, overrun the chain's budget and hide a billed
+        # attempt that then failed from the chain and the meter.
         if self._provider == "anthropic":
             self._anthropic = anthropic.AsyncAnthropic(
-                api_key=api_key, base_url=base_url, timeout=self._timeout
+                api_key=api_key, base_url=base_url, timeout=self._timeout, max_retries=0
             )
             self._openai: openai.AsyncOpenAI | None = None
         else:
             self._anthropic = None  # type: ignore[assignment]
             self._openai = openai.AsyncOpenAI(
-                api_key=api_key, base_url=base_url, timeout=self._timeout
+                api_key=api_key, base_url=base_url, timeout=self._timeout, max_retries=0
             )
 
         _LOG.debug(
