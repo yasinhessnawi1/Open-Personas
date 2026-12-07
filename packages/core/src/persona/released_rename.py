@@ -23,12 +23,12 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-__all__ = ["DEFAULT_ATTEMPTS", "rename_when_released"]
+__all__ = ["WINDOWS_ATTEMPTS", "rename_when_released"]
 
 _LOG = get_logger("released_rename")
 
 #: Tries in all on Windows; with the waits below the last one starts about 3.5 s after the first.
-DEFAULT_ATTEMPTS = 8 if sys.platform == "win32" else 1
+WINDOWS_ATTEMPTS = 8
 _FIRST_DELAY_S = 0.05
 _MAX_DELAY_S = 1.0
 
@@ -37,16 +37,19 @@ def rename_when_released(
     src: Path,
     dest: Path,
     *,
-    attempts: int = DEFAULT_ATTEMPTS,
+    attempts: int | None = None,
     first_delay_s: float = _FIRST_DELAY_S,
     max_delay_s: float = _MAX_DELAY_S,
     sleep: Callable[[float], None] = time.sleep,
 ) -> Path:
     """Rename ``src`` to ``dest``, retrying a ``PermissionError`` up to ``attempts`` tries.
 
+    ``attempts`` defaults to :data:`WINDOWS_ATTEMPTS` on Windows and to one try elsewhere.
     The wait starts at ``first_delay_s`` and doubles up to ``max_delay_s``. Any other error
     is raised at once, and so is the ``PermissionError`` of the last try. Returns ``dest``.
     """
+    if attempts is None:
+        attempts = WINDOWS_ATTEMPTS if sys.platform == "win32" else 1
     if attempts < 1:
         msg = f"attempts must be at least 1, got {attempts}"
         raise ValueError(msg)

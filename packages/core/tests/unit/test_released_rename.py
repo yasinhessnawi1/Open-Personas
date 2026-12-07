@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -66,12 +67,15 @@ def test_a_path_still_held_after_every_try_raises_the_last_refusal(
 ) -> None:
     src = tmp_path / ".persona_chroma"
     src.mkdir()
-    refuses = _RefusesFirst(times=99, error=_denied())
+    last = _denied()
+    refuses = _RefusesFirst(times=99, error=last)
     monkeypatch.setattr(Path, "rename", refuses.rename)
     waits: list[float] = []
 
-    with pytest.raises(PermissionError):
+    with pytest.raises(PermissionError) as info:
         rename_when_released(src, tmp_path / "dest", attempts=3, sleep=waits.append)
+
+    assert info.value is last
 
     assert refuses.calls == 3
     assert len(waits) == 2
@@ -117,3 +121,22 @@ def test_a_free_path_is_renamed_without_waiting(tmp_path: Path) -> None:
 
     assert moved == tmp_path / "moved"
     assert moved.is_dir()
+
+
+@pytest.mark.parametrize(("platform", "tries"), [("win32", 8), ("linux", 1), ("darwin", 1)])
+def test_by_default_only_windows_tries_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str, tries: int
+) -> None:
+    """Review LOW-1: the default is 8 tries on Windows and one try anywhere else."""
+    src = tmp_path / "held"
+    src.mkdir()
+    refuses = _RefusesFirst(times=99, error=_denied())
+    monkeypatch.setattr(Path, "rename", refuses.rename)
+    monkeypatch.setattr(sys, "platform", platform)
+    waits: list[float] = []
+
+    with pytest.raises(PermissionError):
+        rename_when_released(src, tmp_path / "dest", sleep=waits.append)
+
+    assert refuses.calls == tries
+    assert len(waits) == tries - 1

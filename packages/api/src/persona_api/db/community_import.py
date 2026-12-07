@@ -296,7 +296,12 @@ class CommunityImporter:
     def _rename_sources(self) -> list[str]:
         stamp = datetime.now(UTC).strftime("%Y%m%d%H%M%S")
         renamed: list[str] = []
-        for path in (self._sqlite_path, self._chroma_path):
+        # Review MEDIUM-1: the Chroma folder first. The next boot finds the import only by its
+        # SQLite file (``has_legacy_data``), so it must be renamed last: if a rename is still
+        # refused after every try, the SQLite file stays and the next boot resumes (every unit
+        # already journalled, the vector leg returning once its folder is gone) and renames
+        # what is left. Renamed the other way round, a held Chroma folder stayed for good.
+        for path in (self._chroma_path, self._sqlite_path):
             if path.exists():
                 dest = path.with_name(f"{path.name}.migrated-{stamp}")
                 # R9-332: the SQLite file and the Chroma folder were closed just before, but
