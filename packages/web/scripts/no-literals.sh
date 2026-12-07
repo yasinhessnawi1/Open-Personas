@@ -49,7 +49,7 @@ ALLOWLIST=(
   # 11px badge size. Same exact pattern repeats 3x.
   'src/components/connectors/connectors-manager.tsx:185'  # text-[11px] — category item-count badge
   'src/components/activity/review.tsx:145'                # text-[11px] — section item-count badge (same pattern); :141→:145 via the W1 T7 ItemVerbs chooser above it
-  'src/components/persona/persona-memories-modal.tsx:80'  # text-[11px] — memory-count badge (same pattern)
+  'src/components/persona/persona-memories-modal.tsx:88'  # text-[11px]: memory-count badge (same pattern)
   # Sans-serif status pills (connector card): title-case translated copy
   # ("Checking…", "Connected", "Coming soon"). Not mono, not uppercase —
   # .type-caption would force both uppercase AND a Geist Mono family swap.

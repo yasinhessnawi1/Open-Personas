@@ -150,6 +150,14 @@ Per-spec entries are added by the close-out phase of each spec.
   with a clear error instead of being written elsewhere on the machine.
 
 ### Fixed
+- **A memory links back to where it was learned in the persona Memories list too, and a
+  fact made from one conversation's summary links to that conversation (R9-330, R9-331).**
+  The persona page's Memories list called a memory's source a conversation when its id
+  started with "conv", so a memory learned in a run or a task never linked anywhere. It now
+  reads the source the way the Memory panel does: a conversation opens its chat, a run its
+  run and a task its task, and a source with no page shows no link. A fact made from a
+  summary of past conversations now links to the conversation when the summary came from
+  exactly one; from two or more it still shows no link rather than guess.
 - **The conversation forget says what it keeps, and two of its edges are closed (R9-311).**
   The delete dialog said a fact "also learned elsewhere stays", which read as if nothing of
   the forgotten conversation stayed. It now says the fact stays because something else in

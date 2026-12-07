@@ -561,3 +561,66 @@ def test_node_detail_origin_kind_is_none_when_unrecorded() -> None:
     assert detail is not None
     assert detail.origin.interaction_kind is None
     assert detail.origin.conversation_id == "conv-3"
+
+
+# ---- R9-330: a fact made from one conversation's gist links to that conversation ----
+
+
+def _gist_entry(*conversation_ids: str) -> NodeProvenance:
+    """An episodic consolidation entry: no interaction, the window's conversations instead."""
+    return NodeProvenance(
+        source=WriteSource.PERSONA_SELF,
+        persona_id="p1",
+        written_at=NOW,
+        grounding="episodic cluster gist (from originals)",
+        reason="sleep-time episodic consolidation",
+        conversation_ids=conversation_ids,
+    )
+
+
+def test_a_gist_made_from_one_conversation_links_to_it() -> None:
+    """R9-330: the window had exactly one conversation, so that is where the fact came from."""
+    store = _FakeStore([_node("hub", provenance=[_gist_entry("conv_only")])], [])
+
+    detail = memory_service.node_detail(store, "u1", "hub")  # type: ignore[arg-type]
+
+    assert detail is not None
+    assert detail.origin.conversation_id == "conv_only"
+    assert detail.origin.interaction_id is None
+
+
+def test_a_gist_made_from_several_conversations_links_to_none() -> None:
+    """R9-330: a window spanning two conversations has no single source, so no guess."""
+    store = _FakeStore([_node("hub", provenance=[_gist_entry("conv_a", "conv_b")])], [])
+
+    detail = memory_service.node_detail(store, "u1", "hub")  # type: ignore[arg-type]
+
+    assert detail is not None
+    assert detail.origin.conversation_id is None
+
+
+def test_a_gist_with_an_empty_window_links_to_none() -> None:
+    store = _FakeStore([_node("hub", provenance=[_gist_entry()])], [])
+
+    detail = memory_service.node_detail(store, "u1", "hub")  # type: ignore[arg-type]
+
+    assert detail is not None
+    assert detail.origin.conversation_id is None
+
+
+def test_an_interaction_id_still_wins_over_a_window() -> None:
+    """The window is read only when the entry names no interaction of its own."""
+    entry = NodeProvenance(
+        source=WriteSource.PERSONA_SELF,
+        interaction_id="run-7",
+        interaction_kind="agentic_run",
+        written_at=NOW,
+        conversation_ids=("conv_x",),
+    )
+    store = _FakeStore([_node("hub", provenance=[entry])], [])
+
+    detail = memory_service.node_detail(store, "u1", "hub")  # type: ignore[arg-type]
+
+    assert detail is not None
+    assert detail.origin.conversation_id is None
+    assert detail.origin.interaction_id == "run-7"
