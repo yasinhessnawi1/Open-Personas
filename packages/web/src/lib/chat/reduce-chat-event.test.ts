@@ -252,3 +252,52 @@ describe("persistedToView — reconstruction", () => {
     });
   });
 });
+
+/**
+ * R9-333: a delivered-but-unsaved turn's saved log ends with a `turn_outcome`
+ * entry (`{kind: "turn_outcome", code: "turn_unsaved"}`). The reconstruction
+ * carries it as `turnOutcome`, so a refresh still knows the answer was
+ * delivered, and the reply itself reconstructs exactly as before.
+ */
+describe("persistedToView: the saved turn outcome", () => {
+  const delivered = [
+    { kind: "text", delta: "the whole answer" },
+    { kind: "turn_outcome", code: "turn_unsaved" },
+  ];
+
+  it("carries the outcome of a delivered-but-unsaved turn", () => {
+    const v = persistedToView({
+      id: "m1",
+      role: "assistant",
+      content: "the whole answer",
+      events: delivered,
+    });
+    expect(v.turnOutcome).toBe("turn_unsaved");
+    expect(v.content).toBe("the whole answer");
+    expect(v.events).toEqual([{ kind: "text", delta: "the whole answer" }]);
+  });
+
+  it("an ordinary reply carries no outcome", () => {
+    const v = persistedToView({
+      id: "m1",
+      role: "assistant",
+      content: "x",
+      events: [{ kind: "text", delta: "x" }],
+    });
+    expect(v.turnOutcome).toBeUndefined();
+    expect("turnOutcome" in v).toBe(false);
+  });
+
+  it("ignores a malformed outcome entry", () => {
+    const v = persistedToView({
+      id: "m1",
+      role: "assistant",
+      content: "x",
+      events: [
+        { kind: "text", delta: "x" },
+        { kind: "turn_outcome", code: 7 },
+      ],
+    });
+    expect(v.turnOutcome).toBeUndefined();
+  });
+});

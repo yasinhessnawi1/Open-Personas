@@ -64,3 +64,47 @@ export function isAnswerDelivered(turnError: TurnError | null): boolean {
 export function turnRetryAllowed(turnError: TurnError | null): boolean {
   return !isAnswerDelivered(turnError);
 }
+
+/**
+ * R9-333: the `kind` of the entry that ends a saved reply's log with the turn's
+ * outcome (`{kind: "turn_outcome", code}`, mirrored from the API's
+ * `chat_turn_worker.turn_outcome_entry`). The live `error` frame reaches only a
+ * client that is still listening, so a delivered-but-unsaved turn also saves
+ * the frame's code on its reply, where a refresh or a reattach reads it.
+ */
+export const TURN_OUTCOME_KIND = "turn_outcome";
+
+/** The outcome code a saved reply's log ends with, when it carries one. */
+export function persistedTurnOutcome(
+  events: readonly Record<string, unknown>[],
+): string | undefined {
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const entry = events[i];
+    if (entry.kind === TURN_OUTCOME_KIND) {
+      return typeof entry.code === "string" ? entry.code : undefined;
+    }
+  }
+  return undefined;
+}
+
+interface SavedTurnLike {
+  role: string;
+  turnOutcome?: string;
+}
+
+/**
+ * The failure a conversation's saved tail reply still has to show (R9-333):
+ * a delivered-but-unsaved answer read back after a refresh, or after a dropped
+ * stream's reconcile, as if its `turn_unsaved` frame had arrived. The server's
+ * sentence is not saved, so the notice shows its own copy. Only the tail reply
+ * counts (it is the one that would carry the Retry); `null` otherwise.
+ */
+export function savedTurnError(
+  messages: readonly SavedTurnLike[],
+): TurnError | null {
+  const tail = messages.at(-1);
+  if (tail?.role !== "assistant" || tail.turnOutcome !== TURN_UNSAVED) {
+    return null;
+  }
+  return { code: TURN_UNSAVED, message: null, userFacing: false };
+}

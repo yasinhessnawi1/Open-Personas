@@ -6,7 +6,11 @@ import type { ChatMessageView } from "@/components/chat/message-element";
 import { ApiError, createApiClient, unwrap } from "@/lib/api/client";
 import type { components } from "@/lib/api/schema";
 import { persistedToView, reduceChatEvent } from "@/lib/chat/reduce-chat-event";
-import { parseTurnError, type TurnError } from "@/lib/chat/turn-error";
+import {
+  parseTurnError,
+  savedTurnError,
+  type TurnError,
+} from "@/lib/chat/turn-error";
 import { consumeSSE, type RawSSEEvent } from "@/lib/sse";
 import type { ProactiveProposal } from "@/lib/sse-types";
 import { parseChatEvent } from "@/lib/sse-types";
@@ -37,6 +41,18 @@ export type AttachedDoc = {
 };
 
 type Patch = (fn: (a: ChatMessageView) => ChatMessageView) => void;
+
+/** How a reattach behaves when it finds no live turn. */
+interface ReattachOptions {
+  /**
+   * R9-333: reconcile from the saved conversation when no turn is live. Set by
+   * the dropped-stream recovery: the turn may have ended in the gap (its last
+   * frames lost), so the saved reply is the only record of how it ended. A
+   * plain mount leaves it unset, since the page already rendered the saved
+   * conversation.
+   */
+  reconcileWhenIdle?: boolean;
+}
 
 /**
  * Apply ONE SSE frame from a turn's stream to the assistant turn (Spec P1 T7).
@@ -104,7 +120,9 @@ export function useChat(
   const streamingRef = useRef(false);
   // Latest `reattach`, so `send`'s 409 path + the mount effect call it without a
   // dependency cycle / re-running on every `streaming` toggle.
-  const reattachRef = useRef<() => Promise<void>>(async () => {});
+  const reattachRef = useRef<(opts?: ReattachOptions) => Promise<void>>(
+    async () => {},
+  );
 
   // Spec P1 (D-P1-v7-indicator): advertise the in-progress turn to the app-level
   // active-work session so the conversation row / global bar show a "working"
@@ -278,7 +296,9 @@ export function useChat(
         // ApiError (e.g. 429) is NOT a disconnect — keep the optimistic turn so it
         // can retry (no reload, no reattach).
         if (!(e instanceof ApiError))
-          await reattachRef.current().catch(() => {});
+          await reattachRef
+            .current({ reconcileWhenIdle: true })
+            .catch(() => {});
       } finally {
         if (abortRef.current === ctrl) abortRef.current = null;
       }
@@ -335,6 +355,8 @@ export function useChat(
                 events: [],
                 streaming: true,
                 working: false,
+                // R9-333: the rerun replaces the reply, and its saved outcome with it.
+                turnOutcome: undefined,
               }
             : msg,
         ),
@@ -385,7 +407,9 @@ export function useChat(
         }
         setError(true);
         if (!(e instanceof ApiError))
-          await reattachRef.current().catch(() => {});
+          await reattachRef
+            .current({ reconcileWhenIdle: true })
+            .catch(() => {});
       } finally {
         if (abortRef.current === ctrl) abortRef.current = null;
       }
@@ -458,6 +482,8 @@ export function useChat(
                   events: [],
                   streaming: true,
                   working: false,
+                  // R9-333: the rerun replaces the reply and its saved outcome.
+                  turnOutcome: undefined,
                 }
               : msg,
           );
@@ -519,7 +545,9 @@ export function useChat(
         }
         setError(true);
         if (!(e instanceof ApiError))
-          await reattachRef.current().catch(() => {});
+          await reattachRef
+            .current({ reconcileWhenIdle: true })
+            .catch(() => {});
       } finally {
         if (abortRef.current === ctrl) abortRef.current = null;
       }
@@ -530,95 +558,104 @@ export function useChat(
   // Spec P1 — reattach to a live turn on mount/return. Detect via
   // `GET …/active-turn` (404 ⇒ nothing live), mark the assistant turn streaming,
   // resubscribe to the live tail, then reconcile via persisted history on end.
-  const reattach = useCallback(async () => {
-    // P3-D-5b: guard on the ref (not the `streaming` state closure) so a reattach
-    // invoked from `send`'s disconnect catch — right after `setStreaming(false)`,
-    // before the re-render — sees the current value instead of a stale `true`.
-    if (streamingRef.current || abortRef.current) return;
-    const jwt = await token();
-    let active: {
-      message_id: string;
-      streaming_status: string;
-      content: string;
-    } | null = null;
-    try {
-      const res = await fetch(
-        `${API}/v1/conversations/${conversationId}/active-turn`,
-        { headers: { Authorization: `Bearer ${jwt}` } },
-      );
-      if (res.status === 404) return; // no live turn — normal mount
-      if (!res.ok) return;
-      active = await res.json();
-    } catch {
-      return; // detection is best-effort; a failure just means "no reattach"
-    }
-    if (!active) return;
-    const asstId = active.message_id;
-
-    setStreaming(true);
-    streamingRef.current = true;
-    // Seed: mark the in-progress assistant row (already present from the
-    // server-fetched history) as streaming. Its content is the persisted
-    // checkpoint; the live tail APPENDS new deltas, and the reconcile on end
-    // replaces it with the authoritative final — so a completed turn never shows
-    // a gap or a double.
-    setMessages((m) => {
-      const exists = m.some((msg) => msg.id === asstId);
-      const seeded = m.map((msg) =>
-        msg.id === asstId ? { ...msg, streaming: true, working: true } : msg,
-      );
-      return exists
-        ? seeded
-        : [
-            ...seeded,
-            {
-              id: asstId,
-              role: "assistant" as const,
-              content: active?.content ?? "",
-              tools: [],
-              events: [],
-              streaming: true,
-            },
-          ];
-    });
-    const patch: Patch = (fn) =>
-      setMessages((m) => m.map((msg) => (msg.id === asstId ? fn(msg) : msg)));
-
-    const ctrl = new AbortController();
-    abortRef.current = ctrl;
-    try {
-      for await (const raw of consumeSSE(
-        `${API}/v1/conversations/${conversationId}/active-turn/events`,
-        { headers: { Authorization: `Bearer ${jwt}` }, signal: ctrl.signal },
-      )) {
-        const failure = applyTurnFrame(raw, patch);
-        if (failure) {
-          setTurnError(failure);
-          setError(true);
-          break;
+  const reattach = useCallback(
+    async (opts?: ReattachOptions) => {
+      // P3-D-5b: guard on the ref (not the `streaming` state closure) so a reattach
+      // invoked from `send`'s disconnect catch, right after `setStreaming(false)`,
+      // before the re-render, sees the current value instead of a stale `true`.
+      if (streamingRef.current || abortRef.current) return;
+      const jwt = await token();
+      let active: {
+        message_id: string;
+        streaming_status: string;
+        content: string;
+      } | null = null;
+      try {
+        const res = await fetch(
+          `${API}/v1/conversations/${conversationId}/active-turn`,
+          { headers: { Authorization: `Bearer ${jwt}` } },
+        );
+        if (res.status === 404) {
+          // No live turn: a normal mount. After a dropped stream the turn may
+          // have ended in the gap, so reconcile from the saved conversation
+          // (R9-333: its tail reply says whether the answer was delivered).
+          if (opts?.reconcileWhenIdle) await reload().catch(() => {});
+          return;
         }
+        if (!res.ok) return;
+        active = await res.json();
+      } catch {
+        return; // detection is best-effort; a failure just means "no reattach"
       }
-      patch((a) => ({ ...a, streaming: false, working: false }));
-      setStreaming(false);
-      streamingRef.current = false;
-      // Reconcile: the persisted final is authoritative (covers the throttled-
-      // checkpoint seed boundary). Never resume the raw SSE. Spec P3 (P3-D-5a):
-      // `reload` now reconstructs the rich interleaved view via `persistedToView`,
-      // so this reconcile PRESERVES tool cards / artifacts instead of flattening
-      // the just-tailed turn to text — the must-not-regress guard for the P1
-      // reattach reconcile.
-      await reload().catch(() => {});
-    } catch (e) {
-      if ((e as Error)?.name === "AbortError") return; // unmount; turn keeps running
-      setStreaming(false);
-      streamingRef.current = false;
-      patch((a) => ({ ...a, streaming: false, working: false }));
-      // 404 ⇒ the turn finished between detect and tail; reconcile (now rich).
-      await reload().catch(() => {});
-    } finally {
-      if (abortRef.current === ctrl) abortRef.current = null;
-    }
-  }, [conversationId, token, reload]);
+      if (!active) return;
+      const asstId = active.message_id;
+
+      setStreaming(true);
+      streamingRef.current = true;
+      // Seed: mark the in-progress assistant row (already present from the
+      // server-fetched history) as streaming. Its content is the persisted
+      // checkpoint; the live tail APPENDS new deltas, and the reconcile on end
+      // replaces it with the authoritative final, so a completed turn never shows
+      // a gap or a double.
+      setMessages((m) => {
+        const exists = m.some((msg) => msg.id === asstId);
+        const seeded = m.map((msg) =>
+          msg.id === asstId ? { ...msg, streaming: true, working: true } : msg,
+        );
+        return exists
+          ? seeded
+          : [
+              ...seeded,
+              {
+                id: asstId,
+                role: "assistant" as const,
+                content: active?.content ?? "",
+                tools: [],
+                events: [],
+                streaming: true,
+              },
+            ];
+      });
+      const patch: Patch = (fn) =>
+        setMessages((m) => m.map((msg) => (msg.id === asstId ? fn(msg) : msg)));
+
+      const ctrl = new AbortController();
+      abortRef.current = ctrl;
+      try {
+        for await (const raw of consumeSSE(
+          `${API}/v1/conversations/${conversationId}/active-turn/events`,
+          { headers: { Authorization: `Bearer ${jwt}` }, signal: ctrl.signal },
+        )) {
+          const failure = applyTurnFrame(raw, patch);
+          if (failure) {
+            setTurnError(failure);
+            setError(true);
+            break;
+          }
+        }
+        patch((a) => ({ ...a, streaming: false, working: false }));
+        setStreaming(false);
+        streamingRef.current = false;
+        // Reconcile: the persisted final is authoritative (covers the throttled-
+        // checkpoint seed boundary). Never resume the raw SSE. Spec P3 (P3-D-5a):
+        // `reload` now reconstructs the rich interleaved view via `persistedToView`,
+        // so this reconcile PRESERVES tool cards / artifacts instead of flattening
+        // the just-tailed turn to text: the must-not-regress guard for the P1
+        // reattach reconcile.
+        await reload().catch(() => {});
+      } catch (e) {
+        if ((e as Error)?.name === "AbortError") return; // unmount; turn keeps running
+        setStreaming(false);
+        streamingRef.current = false;
+        patch((a) => ({ ...a, streaming: false, working: false }));
+        // 404 ⇒ the turn finished between detect and tail; reconcile (now rich).
+        await reload().catch(() => {});
+      } finally {
+        if (abortRef.current === ctrl) abortRef.current = null;
+      }
+    },
+    [conversationId, token, reload],
+  );
 
   // Keep the ref pointing at the latest `reattach` (closes over current state).
   reattachRef.current = reattach;
@@ -683,11 +720,17 @@ export function useChat(
     [grantCapability, send],
   );
 
+  // R9-333: a delivered-but-unsaved tail reply read back from the saved
+  // conversation (a refresh, or a dropped stream's reconcile) shows as if its
+  // `turn_unsaved` frame had arrived. A live frame wins; the next turn moves the
+  // tail on, which clears it.
+  const savedFailure = savedTurnError(messages);
+
   return {
     messages,
     streaming,
-    error,
-    turnError,
+    error: error || savedFailure !== null,
+    turnError: turnError ?? savedFailure,
     send,
     reload,
     reattach,

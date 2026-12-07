@@ -407,7 +407,9 @@ class MessageView(_Output):
     # timestamp}``) interleaved with text deltas (``{kind, delta}``) — hand-mirrored
     # in the web ``persistedToView`` mapper, the same as the SSE shapes (D-09-1;
     # OpenAPI can't model it, so it is a loose dict-list pinned by the contract
-    # test, mirroring ``ActiveTurnResponse.stream_events``). **Null** on
+    # test, mirroring ``ActiveTurnResponse.stream_events``). R9-333: a delivered but
+    # unsaved turn's log ends with a ``{kind: "turn_outcome", code}`` entry, its
+    # error frame's code, so a refresh still shows the delivered notice. **Null** on
     # user/system/tool rows and on legacy/non-streamed assistant rows (NULL
     # column) → byte-exact text-only render (criterion 5; the ``tier_used``
     # nullable-additive precedent).

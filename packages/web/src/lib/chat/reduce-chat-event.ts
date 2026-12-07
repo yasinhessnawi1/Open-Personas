@@ -20,6 +20,7 @@
 import type { ChatMessageView } from "@/components/chat/message-element";
 import { reduceActivityEnd, reduceActivityStart } from "@/lib/activity";
 import { heldNoteKey } from "@/lib/approvals/held-note";
+import { persistedTurnOutcome } from "@/lib/chat/turn-error";
 import type { ChatEvent } from "@/lib/sse-types";
 
 /**
@@ -264,6 +265,15 @@ export function persistedToView(m: PersistedMessage): ChatMessageView {
     const ev = toChatEvent(entry);
     if (ev) view = reduceChatEvent(view, ev);
   }
+  // R9-333: a delivered-but-unsaved turn's log ends with its outcome, which
+  // `toChatEvent` maps to nothing; carried only when present, so every other
+  // reply reconstructs exactly as before.
+  const turnOutcome = persistedTurnOutcome(events);
   // A reconstructed turn is terminal — never show live indicators.
-  return { ...view, streaming: false, working: false };
+  return {
+    ...view,
+    streaming: false,
+    working: false,
+    ...(turnOutcome ? { turnOutcome } : {}),
+  };
 }

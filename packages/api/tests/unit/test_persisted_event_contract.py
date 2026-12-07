@@ -24,6 +24,8 @@ OpenAPI can't model the SSE/log payloads), the frontend contract in
 from __future__ import annotations
 
 from persona.schema.tools import PersistedArtifact, ToolCall, ToolResult
+from persona_api.background.chat_turn_worker import TURN_OUTCOME_KIND, turn_outcome_entry
+from persona_api.services.user_facing_errors import TURN_UNSAVED_CODE
 from persona_runtime.agentic.events import RunEvent
 from persona_runtime.questions import QuestionOption
 
@@ -192,3 +194,14 @@ def test_tier_is_not_persisted_in_the_log() -> None:
     # RunEvent — so it can never appear in the RunEvent-dump log. (No assertion needed
     # beyond documenting it: there is no RunEvent.done constructor.)
     assert not hasattr(RunEvent, "done")
+
+
+def test_turn_outcome_entry_shape() -> None:
+    """R9-333: a delivered-but-unsaved turn ends its saved log with `{kind, code}` (NOT a
+    RunEvent). The web `persistedTurnOutcome` reads `code` from the `turn_outcome` entry
+    to show the delivered notice and hide the retry after a refresh; `toChatEvent` maps
+    it to nothing, so the reconstructed reply is unchanged."""
+    entry = turn_outcome_entry(TURN_UNSAVED_CODE)
+    assert set(entry) == {"kind", "code"}
+    assert entry == {"kind": "turn_outcome", "code": "turn_unsaved"}
+    assert TURN_OUTCOME_KIND == "turn_outcome"
