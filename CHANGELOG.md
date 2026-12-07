@@ -166,6 +166,26 @@ Per-spec entries are added by the close-out phase of each spec.
   rides the existing `stream_events` column (served as `events`). When the conversation
   itself was deleted mid-stream there is no reply left to read, so that case still cannot
   show the notice. Nothing about what a turn is charged changes.
+- **A voice graph query that fails after its turn dropped it still says why (R9-324).** On a
+  voice call the graph query runs beside the turn's store read and is dropped if it is not
+  ready in time. A query already running when it was dropped, and that then failed, was
+  never logged, so a graph backend that timed out slowly showed only as late drops. The
+  failure line now sits on the worker pool's own future, so every failed query is logged
+  once, late or not, with its error type, the types of its causes (`caused by
+  TimeoutError`, at most three) and how long it ran apart from how long it waited for a
+  worker (`after running 0.0 s (queued 1.5 s)`), so a fast refusal queued behind a slow
+  query no longer looks like a slow backend. It never logs the error messages, which can
+  hold the caller's words. A query the turn no longer wants is cancelled in the pool at
+  once: one dropped as late, where before a worker that freed up before the turn's next
+  await could still run it, and one left behind by a turn that ended before it took the
+  graph (a barge-in), which before still took a worker. The "dropped as late" report comes
+  at most once a minute: a warning the first time in a process, then a warning only when
+  at least 80% of at least 10 queries taken since the last report were late, and INFO
+  otherwise, with the late share in each. So a healthy but slightly slower graph backend
+  no longer warns every minute for ever, and one that becomes slow later still warns.
+  Only a query that answered in time counts as taken in time in that share.
+  `PERSONA_VOICE_GRAPH_QUERY_WORKERS` takes its default from the runtime pool's own, so the
+  documented and the actual default cannot drift apart.
 - **A model call is one request to the provider, not up to three (R9-336).** The chat
   backends and the OpenAI, OpenRouter and NVIDIA image backends built their `openai` and
   `anthropic` SDK clients with the SDK's default of two automatic retries, so a failing
