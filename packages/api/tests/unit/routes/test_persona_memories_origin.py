@@ -34,6 +34,19 @@ def _row(node_id: str, **origin: object) -> dict[str, Any]:
     }
 
 
+def _mixed_row(node_id: str) -> dict[str, Any]:
+    """A node another persona learned first, then this persona (p1) learned in a run."""
+    other = _row(
+        node_id,
+        persona_id="p2",
+        interaction_id="conv_other",
+        interaction_kind="conversation",
+        grounding="g",
+    )
+    mine = _row(node_id, interaction_id="run_mine", interaction_kind="agentic_run", grounding="g")
+    return {**other, "provenance": other["provenance"] + mine["provenance"]}
+
+
 class _Result:
     def __init__(self, rows: list[dict[str, Any]]) -> None:
         self._rows = rows
@@ -64,6 +77,7 @@ async def test_the_route_reports_each_origin_by_its_kind(monkeypatch: pytest.Mon
         _row("task", interaction_id="task_9", interaction_kind="task"),
         _row("lookalike", interaction_id="conv_x", interaction_kind="agentic_run"),
         _row("gist", conversation_ids=["conv_only"], grounding="gist"),
+        _mixed_row("mixed"),
     ]
 
     @contextmanager
@@ -95,3 +109,9 @@ async def test_the_route_reports_each_origin_by_its_kind(monkeypatch: pytest.Mon
     assert (by_id["task"].interaction_id, by_id["task"].interaction_kind) == ("task_9", "task")
     assert by_id["lookalike"].conversation_id is None
     assert by_id["gist"].conversation_id == "conv_only"
+    # The route passes its own persona id: p1's list shows where p1 learned it, not p2's chat.
+    assert by_id["mixed"].conversation_id is None
+    assert (by_id["mixed"].interaction_id, by_id["mixed"].interaction_kind) == (
+        "run_mine",
+        "agentic_run",
+    )
