@@ -65,7 +65,6 @@ from persona_api.schemas import (
     PersonaDetail,
     PersonaErasureAccepted,
     PersonaMemoriesResponse,
-    PersonaMemoryItem,
     PersonaSpecialitySummary,
     PersonaSummary,
     RefinePersonaRequest,
@@ -81,6 +80,7 @@ from persona_api.services import (
     catalog_service,
     consent_service,
     erasure_start,
+    memory_service,
     notifications_service,
     persona_service,
     skill_consent_service,
@@ -1203,24 +1203,10 @@ async def list_persona_memories(
             .mappings()
             .all()
         )
-    items: list[PersonaMemoryItem] = []
-    for r in rows:
-        conversation_id: str | None = None
-        prov_list = r["provenance"] if isinstance(r["provenance"], list) else []
-        for entry in prov_list:
-            iid = entry.get("interaction_id") if isinstance(entry, dict) else None
-            if isinstance(iid, str) and iid.startswith("conv"):
-                conversation_id = iid
-                break
-        items.append(
-            PersonaMemoryItem(
-                id=str(r["id"]),
-                name=str(r["concept_name"]),
-                content=str(r["content"]),
-                created_at=r["created_at"],
-                conversation_id=conversation_id,
-            )
-        )
+    # Each origin is read as the Memory panel reads it (R9-331): the kind decides whether
+    # it is a conversation, a run or a task leg, never the spelling of its id. The source
+    # shown is this persona's own where it has one.
+    items = [memory_service.persona_memory_item(r, persona_id=persona_id) for r in rows]
     return PersonaMemoriesResponse(
         available=True,
         total=int(total_row.n) if total_row is not None else len(items),

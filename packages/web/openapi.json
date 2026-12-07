@@ -860,7 +860,7 @@
       "delete": {
         "tags": ["conversations"],
         "summary": "Delete Conversation",
-        "description": "Delete a conversation + all its messages + workspace artefacts.\n\nCascade reach (T19 + Spec 13 T12 co-landing per D-14-X-cascade-coordination):\n\n1. DB rows (existing): the ``conversations`` row + its ``messages`` /\n   ``turn_logs`` via FK cascade.\n2. **Document workspace + DocumentStore chunks** (T19): every doc\n   attached to the conversation, via\n   :func:`document_service.remove_all_for_conversation` \u2014 the\n   cascade-helper T13 introduced specifically for this reuse.\n3. **Image workspace files** (Spec 13 T12): each image referenced by\n   the conversation's messages. Spec 13 owns this branch; the two\n   cascade extensions coexist additively in this same handler per\n   the D-14-X-cascade-coordination locking decision.\n4. **Episodic memory** (Spec K11, T3, D-K11-9) \u2014 opt-in via\n   ``forget_memory=true``: see :func:`chat_service.delete_conversation`'s\n   docstring for the exact \u222a content-match cascade. A no-op when the\n   memory backend isn't composed (community/no-DB edition) \u2014 the\n   conversation delete itself is unaffected either way. Durable (R9-311,\n   :mod:`persona_api.services.conversation_memory_forget`): with a worker here\n   that runs the forget job, the forget is recorded in the row delete's\n   transaction and retried until done; without one it runs before the row, so\n   a failure leaves the conversation for a retry.\n5. **Knowledge-graph facts** (R9-304), with ``forget_memory=true``: in the\n   row delete's own transaction, before the delete: see\n   :mod:`persona_api.services.forget_conversation_graph`. Atomic with the\n   row: a failure (or a 409 while a consolidation holds the graph) leaves\n   the conversation, its messages and its memory in place, and the delete\n   can be retried. The documents (step 2) run first and are not rolled back.\n\n404 if not the caller's conversation (RLS-scoped).",
+        "description": "Delete a conversation + all its messages + workspace artefacts.\n\nCascade reach (T19 + Spec 13 T12 co-landing per D-14-X-cascade-coordination):\n\n1. DB rows (existing): the ``conversations`` row + its ``messages`` /\n   ``turn_logs`` via FK cascade.\n2. **Document workspace + DocumentStore chunks** (T19): every doc\n   attached to the conversation, via\n   :func:`document_service.remove_all_for_conversation` \u2014 the\n   cascade-helper T13 introduced specifically for this reuse.\n3. **Image workspace files** (Spec 13 T12): each image referenced by\n   the conversation's messages. Spec 13 owns this branch; the two\n   cascade extensions coexist additively in this same handler per\n   the D-14-X-cascade-coordination locking decision.\n4. **Episodic memory** (Spec K11, T3, D-K11-9) \u2014 opt-in via\n   ``forget_memory=true``: see :func:`chat_service.delete_conversation`'s\n   docstring for the exact \u222a content-match cascade. A no-op when the\n   memory backend isn't composed (community/no-DB edition) \u2014 the\n   conversation delete itself is unaffected either way. Durable (R9-311,\n   :mod:`persona_api.services.conversation_memory_forget`): with a worker here\n   that runs the forget job, the forget is recorded in the row delete's\n   transaction and retried until done; without one it runs before the row, so\n   a failure leaves the conversation for a retry.\n5. **Knowledge-graph facts** (R9-304), with ``forget_memory=true``: in the\n   row delete's own transaction, before the delete: see\n   :mod:`persona_api.services.forget_conversation_graph`. Atomic with the\n   row: a failure (or a 409 while a consolidation holds the graph) leaves\n   the conversation, its messages and its memory in place, and the delete\n   can be retried. The documents (step 2) run first and are not rolled back.\n\nA turn still streaming in this conversation is cancelled first (R9-316), the way\npersona erasure cancels its live work: it ends ``cancelled``, stops calling the\nmodel, and is not charged, like any user cancel. Without this it ran on, failed\nat its write-back once the row was gone, and ended as an error.\n\n404 if not the caller's conversation (RLS-scoped).",
         "operationId": "delete_conversation_v1_conversations__conversation_id__delete",
         "parameters": [
           {
@@ -8813,6 +8813,28 @@
               }
             ],
             "title": "Conversation Id"
+          },
+          "interaction_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Interaction Id"
+          },
+          "interaction_kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Interaction Kind"
           }
         },
         "type": "object",
