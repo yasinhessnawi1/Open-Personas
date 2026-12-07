@@ -1,15 +1,16 @@
-"""The agentic compaction budget: a cost knob, bounded by the served models' window (R9-314).
+"""The agentic compaction budget: window-relative by default, an optional override (R9-335).
 
-No production backend exposes ``max_tokens``, so the loop compacted every run against a
-4,096 token window. Simply raising that to the real window turned out to cost MORE per
-run: steps on the frontier tier then carry the whole uncompacted context, which outweighs
-the small-tier compactions it saves. So the budget is now ``min(cost budget, window)``:
+R9-314 made the budget ``min(cost budget, window bound)`` with a fixed 4,096 default, and a
+paid eval (R9-335) found that compacting on almost every step costs task success: 1/6 at
+4,096 against 4/6 at 16,384. So the owner raised it, following Anthropic's practice of
+compacting at about 40% of the window:
 
-- the cost budget is a setting whose default (4,096) reproduces today's behaviour, so a
-  default deploy pays exactly what it paid before;
-- the window, read from the metadata the runtime prices with, is a hard upper bound, so
-  a raised budget can never exceed what every model in the chain accepts;
-- a model whose window is unknown pins that bound to the conservative 4,096, with one
+- by default the budget is half the smallest known window of the step and summariser
+  chains, so the compactor (which fires at 80% of the budget) starts at 40% of it;
+- the setting is now an optional absolute override: ``min(override, window bound)``, so an
+  explicit 4,096 still means 4,096;
+- the window, read from the metadata the runtime prices with, is still a hard upper bound;
+- a model whose window is unknown pins the budget to the conservative 4,096, with one
   WARNING per model set that says whether the catalog is cold or the model is missing.
 
 Nothing here reaches a provider: the backends are scripted and the metadata source is
@@ -32,22 +33,24 @@ from persona.backends.types import TokenUsage
 from persona.schema.persona import Persona, PersonaIdentity
 from persona.skills import SkillInjector, count_tokens
 from persona.tools import Toolbox
+from persona_runtime.agentic import compactor as compactor_module
 from persona_runtime.agentic import context_window
 from persona_runtime.agentic.compactor import StepHistoryCompactor
 from persona_runtime.agentic.context_window import (
-    DEFAULT_COMPACTION_BUDGET_TOKENS,
+    DEFAULT_WINDOW_SHARE,
     FALLBACK_CONTEXT_WINDOW,
     REPLY_RESERVE_TOKENS,
     compaction_budget,
 )
 from persona_runtime.agentic.loop import AgenticLoop
+from persona_runtime.agentic.pruner import ToolResultPruner
 from persona_runtime.agentic.run import RunStatus
 from persona_runtime.prompt import PromptBuilder
 from persona_runtime.router import Router
 from persona_runtime.tier import TierConfig, TierRegistry
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Sequence
 
     from persona.schema.conversation import ConversationMessage
 
@@ -172,16 +175,89 @@ def _fallback_lines(seen: list[str]) -> list[str]:
 # ----- the budget itself ----------------------------------------------------
 
 
-def test_the_default_budget_is_todays_4096() -> None:
-    assert DEFAULT_COMPACTION_BUDGET_TOKENS == FALLBACK_CONTEXT_WINDOW == 4096
+def test_the_default_starts_compaction_at_40_percent_of_the_window() -> None:
+    """The owner's rule, as two numbers: the budget is half the window and the compactor
+    fires at 80% of the budget. If either moves, this says the rule moved with it."""
+    assert DEFAULT_WINDOW_SHARE == 0.5
+    assert pytest.approx(0.4) == DEFAULT_WINDOW_SHARE * compactor_module._COMPACT_THRESHOLD
 
 
-def test_by_default_a_known_wide_window_still_compacts_at_todays_threshold() -> None:
-    """Cost neutrality: the default budget, not the 128k window, is what binds."""
+def test_the_unknown_window_fallback_is_still_4096() -> None:
+    assert FALLBACK_CONTEXT_WINDOW == 4096
+
+
+@pytest.mark.parametrize(
+    ("window", "budget"),
+    [
+        (128_000, 64_000),
+        (131_072, 65_536),
+        (200_000, 100_000),
+        (1_000_000, 500_000),
+        (8_192, 4_096),
+    ],
+)
+def test_by_default_the_budget_is_half_the_window(window: int, budget: int) -> None:
+    """Compaction starts at 40% of the window: 400k on a 1M model, as Anthropic does."""
+    source = _FakeWindows({"acme/the-model": window})
+    step = _backend("acme", "the-model")
+
+    assert compaction_budget(step, step, source=source) == budget
+    assert _threshold(budget) == int(window * 0.4)
+
+
+def test_by_default_a_known_wide_window_no_longer_compacts_at_4096() -> None:
+    """The R9-335 change itself: a context past the old 4,096 trigger is left whole."""
+    source = _FakeWindows({"acme/wide-model": _WIDE})
+    step = _backend("acme", "wide-model")
+    context = _context_of(20_000)
+
+    budget = compaction_budget(step, step, source=source)
+
+    assert _rendered_tokens(context) > _threshold(FALLBACK_CONTEXT_WINDOW)
+    assert StepHistoryCompactor().should_compact(context, budget) is False
+
+
+def test_by_default_a_chain_is_sized_from_its_smallest_member() -> None:
+    source = _FakeWindows({"acme/huge-model": 1_000_000, "acme/wide-model": _WIDE})
+    chain = _chain("huge-model", "wide-model")
+
+    assert compaction_budget(chain, chain, source=source) == _WIDE // 2
+
+
+def test_by_default_a_smaller_summariser_sizes_the_budget() -> None:
+    """A compaction hands the middle to the background tier, so its window counts too."""
+    source = _FakeWindows({"acme/huge-model": 1_000_000, "acme/small-model": _WIDE})
+
+    budget = compaction_budget(
+        _backend("acme", "huge-model"), _backend("acme", "small-model"), source=source
+    )
+
+    assert budget == _WIDE // 2
+
+
+def test_by_default_an_unknown_window_falls_back_to_4096(warnings_seen: list[str]) -> None:
+    source = _FakeWindows({"acme/wide-model": _WIDE})
+    chain = _chain("wide-model", "mystery-model")
+
+    assert compaction_budget(chain, chain, source=source) == FALLBACK_CONTEXT_WINDOW
+    assert any("acme/mystery-model" in line for line in _fallback_lines(warnings_seen))
+
+
+def test_an_explicit_4096_override_still_means_4096() -> None:
+    """A deploy that set the old default explicitly keeps exactly what it had."""
+    source = _FakeWindows({"acme/huge-model": 1_000_000})
+    step = _backend("acme", "huge-model")
+
+    assert compaction_budget(step, step, source=source, cost_budget=4096) == 4096
+
+
+def test_an_override_above_the_default_is_honoured_below_the_window() -> None:
     source = _FakeWindows({"acme/wide-model": _WIDE})
     step = _backend("acme", "wide-model")
 
-    assert compaction_budget(step, step, source=source) == 4096
+    budget = compaction_budget(step, step, source=source, cost_budget=100_000)
+
+    assert budget == 100_000  # above the 64,000 default, under the usable window
 
 
 def test_a_raised_budget_sizes_the_threshold_below_the_window() -> None:
@@ -273,6 +349,26 @@ def test_an_unresolvable_summariser_is_an_unknown_window() -> None:
     assert budget == FALLBACK_CONTEXT_WINDOW
 
 
+def test_by_default_an_unresolvable_summariser_falls_back_to_4096() -> None:
+    """The default path too: a background tier that cannot be read is an unknown window."""
+    source = _FakeWindows({"acme/huge-model": 1_000_000})
+
+    budget = compaction_budget(_backend("acme", "huge-model"), None, source=source)
+
+    assert budget == FALLBACK_CONTEXT_WINDOW
+
+
+def test_by_default_an_unknown_summariser_falls_back_to_4096(warnings_seen: list[str]) -> None:
+    source = _FakeWindows({"acme/huge-model": 1_000_000})
+
+    budget = compaction_budget(
+        _backend("acme", "huge-model"), _backend("acme", "mystery-small"), source=source
+    )
+
+    assert budget == FALLBACK_CONTEXT_WINDOW
+    assert any("acme/mystery-small" in line for line in _fallback_lines(warnings_seen))
+
+
 def test_a_cold_catalog_is_named_as_the_reason(warnings_seen: list[str]) -> None:
     """While the OpenRouter index is cold, a miss says so: the operator waits, not edits."""
     source = _FakeWindows({}, catalog_warm=False)
@@ -312,13 +408,9 @@ def test_a_failed_catalog_fetch_is_named_as_the_reason(warnings_seen: list[str])
     assert "not in any metadata table" not in line
 
 
-def test_below_an_8192_window_the_default_compacts_earlier_than_before() -> None:
-    """The one case where the default is not strictly cost-neutral (review LOW-1).
-
-    The reserve is held back from a known window (never below half of it), so a window
-    under 8,192 bounds the default 4,096 budget below 4,096: a 6,000 window compacts
-    against 3,000. That is the safe direction: at the old 4,096 such a model's context
-    could reach its whole window. From 8,192 up, the default is exactly 4,096."""
+def test_small_windows_keep_their_r9_314_budgets() -> None:
+    """Half the window is what R9-314 already gave a window up to 8,192 (the reserve was
+    never allowed below half of it), so small windows compact exactly as before."""
     for window, expected in ((6_000, 3_000), (4_096, 2_048), (8_192, 4_096), (8_193, 4_096)):
         source = _FakeWindows({"acme/small-window": window})
         step = _backend("acme", "small-window")
@@ -340,12 +432,13 @@ def test_a_failing_source_falls_back_instead_of_failing_the_run(
 
 def test_an_explicit_backend_max_tokens_is_the_budget_as_before() -> None:
     """A backend that states its own window is believed over the tables and the knob,
-    exactly as before R9-314 (budget = ``max_tokens``)."""
+    exactly as before R9-314 (budget = ``max_tokens``), with or without an override."""
     source = _FakeWindows({"acme/wide-model": _WIDE})
     step = _backend("acme", "wide-model")
     step.max_tokens = 30  # type: ignore[attr-defined]
 
     assert compaction_budget(step, step, source=source) == 30
+    assert compaction_budget(step, step, source=source, cost_budget=50_000) == 30
     step.max_tokens = 60_000  # type: ignore[attr-defined]
     assert compaction_budget(step, step, source=source) == 60_000
 
@@ -366,6 +459,7 @@ def test_without_a_source_the_static_tables_answer() -> None:
     budget = compaction_budget(step, step, cost_budget=10_000_000)
 
     assert budget == expected - REPLY_RESERVE_TOKENS
+    assert compaction_budget(step, step) == expected // 2
 
 
 # ----- the loop -------------------------------------------------------------
@@ -434,18 +528,32 @@ async def _sizes_and_compactions(
 
 
 @pytest.mark.asyncio
-async def test_with_the_default_budget_a_128k_run_compacts_exactly_as_today() -> None:
-    """The regression guard that the default is cost-neutral: a known 128k window and
-    the default budget produce the same step contexts and the same compactions as the
-    old 4,096 assumption (an unknown model)."""
+async def test_by_default_a_128k_run_no_longer_compacts_at_4096() -> None:
+    """The R9-335 regression guard: the run that compacted under the old 4,096 default
+    (and still does with 4,096 set explicitly, or with an unknown model) is left whole
+    against a known 128k window, because its context never reaches 40% of it."""
     wide = _FakeWindows({"acme/wide-model": _WIDE, "acme/small-model": _WIDE})
-    today = _FakeWindows({})
 
-    known = await _sizes_and_compactions("wide-model", wide)
-    unknown = await _sizes_and_compactions("mystery-model", today)
+    sizes, compactions = await _sizes_and_compactions("wide-model", wide)
+    old = await _sizes_and_compactions("wide-model", wide, budget=4096)
+    unknown = await _sizes_and_compactions("mystery-model", _FakeWindows({}))
 
-    assert known == unknown
-    assert known[1] >= 1, "never compacted; this guard measures nothing"
+    assert compactions == 0
+    assert old == unknown
+    assert old[1] >= 1, "never compacted at 4,096; this guard measures nothing"
+    assert max(sizes) > max(old[0])  # the context it keeps is the fidelity it buys
+
+
+@pytest.mark.asyncio
+async def test_by_default_a_run_compacts_near_40_percent_of_its_window() -> None:
+    window = 20_000
+    source = _FakeWindows({"acme/twenty-k": window, "acme/small-model": _WIDE})
+
+    sizes, compactions = await _sizes_and_compactions("twenty-k", source, steps=10)
+
+    assert compactions >= 1, "never compacted; the 40% trigger was not reached"
+    assert max(sizes) > _threshold(FALLBACK_CONTEXT_WINDOW) + 1_000  # past the old trigger
+    assert max(sizes) <= int(window * 0.4) + 1_600, sizes  # caught within one step
 
 
 @pytest.mark.asyncio
@@ -454,11 +562,13 @@ async def test_a_raised_budget_compacts_near_the_budget() -> None:
     budget = 9_000
 
     sizes, compactions = await _sizes_and_compactions("wide-model", source, budget=budget, steps=10)
-    _today_sizes, today_compactions = await _sizes_and_compactions("wide-model", source, steps=10)
+    _old_sizes, old_compactions = await _sizes_and_compactions(
+        "wide-model", source, budget=4096, steps=10
+    )
 
     assert compactions >= 1, "never compacted; the budget was not reached"
-    assert compactions < today_compactions  # the knob is what the owner trades cost for
-    assert max(sizes) > _threshold(FALLBACK_CONTEXT_WINDOW) + 2_000  # grew past today
+    assert compactions < old_compactions  # the knob is what the owner trades cost for
+    assert max(sizes) > _threshold(FALLBACK_CONTEXT_WINDOW) + 2_000  # grew past 4,096's
     assert max(sizes) <= _threshold(budget) + 1_600, sizes  # caught within one step
 
 
@@ -476,13 +586,48 @@ async def test_a_raised_budget_is_bounded_by_the_window_in_a_run() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_raised_budget_with_an_unknown_model_keeps_todays_behaviour() -> None:
+async def test_a_raised_budget_with_an_unknown_model_keeps_the_4096_fallback() -> None:
     source = _FakeWindows({"acme/small-model": _WIDE})
 
     raised = await _sizes_and_compactions("mystery-model", source, budget=_RAISED)
     default = await _sizes_and_compactions("mystery-model", source)
 
     assert raised == default
+
+
+class _BudgetSpyPruner(ToolResultPruner):
+    """A default (following) pruner that records the budget the loop hands it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.budgets: list[int | None] = []
+
+    def should_prune(
+        self,
+        context: Sequence[ConversationMessage],
+        *,
+        budget: int | None = None,
+        at_most: int | None = None,
+    ) -> bool:
+        self.budgets.append(budget)
+        return super().should_prune(context, budget=budget, at_most=at_most)
+
+
+@pytest.mark.asyncio
+async def test_the_pruner_follows_a_metadata_sized_budget_in_a_run() -> None:
+    """No backend states ``max_tokens`` here: the budget the pruner follows is the one the
+    metadata sizes, half the smallest window of the step and summariser chains."""
+    source = _FakeWindows({"acme/wide-model": _WIDE, "acme/small-model": 40_000})
+    step = _backend("acme", "wide-model", _reasoning_then_final(steps=3, tokens_per_step=200))
+    loop = _loop(step, _backend("acme", "small-model"), source=source)
+    spy = _BudgetSpyPruner()
+    loop._pruner = spy
+
+    run = await loop.run("research it")
+
+    assert run.status is RunStatus.COMPLETED
+    assert spy.budgets
+    assert set(spy.budgets) == {20_000}
 
 
 class _RaisingRegistryCache(dict[str, object]):

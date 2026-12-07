@@ -56,9 +56,8 @@ from persona.tools import (
     make_text_summarize_tool,
 )
 from persona.tools.mcp.mirror import load_mirror_catalog
-from persona_runtime.agentic.context_window import DEFAULT_COMPACTION_BUDGET_TOKENS
 from persona_runtime.agentic.loop import AgenticLoop
-from persona_runtime.agentic.pruner import DEFAULT_COST_CEILING_TOKENS, ToolResultPruner
+from persona_runtime.agentic.pruner import ToolResultPruner
 from persona_runtime.errors import TierNotConfiguredError as RegistryTierNotConfiguredError
 from persona_runtime.loop import ConversationLoop
 from persona_runtime.prompt import PromptBuilder
@@ -2273,14 +2272,16 @@ class RuntimeFactory:
             crisis_encoder=self._crisis_encoder,
             # Spec W1 (D-W1-34): a leg's user is reachable, just not synchronously.
             park_on_question=park_on_question,
-            # Spec W1 (D-W1-13): the cost-keyed tool-result pruner at the configured
-            # ceiling. Setting the env var to 0 turns pruning off. The context is then
-            # bounded by compaction alone, which never exceeds the window bound below.
+            # Spec W1 (D-W1-13): the cost-keyed tool-result pruner. Unset, its ceiling
+            # follows the compaction budget below (R9-335); a number fixes it; 0 turns
+            # pruning off, and the context is then bounded by compaction alone, which
+            # never exceeds the window bound below.
             pruner=ToolResultPruner(ceiling_tokens=self._context_cost_ceiling()),
-            # R9-314: compaction fires at 80% of min(the configured budget, the window
-            # bound). The budget's default is today's 4,096 (cost-neutral); the window
-            # bound comes from the same metadata chain the turn pricer reads (no fetch on
-            # the run path) and is the conservative 4,096 when any model is unknown.
+            # R9-314, R9-335: compaction fires at 80% of the budget. Unset, the budget is
+            # half the smallest known window (compaction at 40% of it); a number is an
+            # absolute override capped at the usable window. Windows come from the same
+            # metadata chain the turn pricer reads (no fetch on the run path); any unknown
+            # window means the conservative 4,096.
             metadata_source=self._metadata_resolver,
             compaction_budget_tokens=self._compaction_budget_tokens(),
         )
@@ -2315,24 +2316,26 @@ class RuntimeFactory:
             backend=self._memory_backend_for(), audit_logger=self._resolve_audit_logger()
         )
 
-    def _context_cost_ceiling(self) -> int:
+    def _context_cost_ceiling(self) -> int | None:
         """The per-step context cost above which a run trims old tool results (D-W1-13).
 
-        A factory built without an api config (tests, the CLI) gets the ruled default, so
-        the guard is on everywhere rather than only where settings happen to be wired.
+        ``None`` means the ceiling follows the compaction budget (R9-335). A factory built
+        without an api config (tests, the CLI) gets that default too, so the guard is on
+        everywhere rather than only where settings happen to be wired.
         """
         if self._api_config is None:
-            return DEFAULT_COST_CEILING_TOKENS
+            return None
         return self._api_config.agentic_context_cost_ceiling_tokens
 
-    def _compaction_budget_tokens(self) -> int:
-        """The agentic compaction budget, the owner's cost knob (R9-314).
+    def _compaction_budget_tokens(self) -> int | None:
+        """The agentic compaction budget override (R9-314, R9-335).
 
-        A factory built without an api config (tests, the CLI) gets the cost-neutral
-        default, the same 4,096 the loop compacted against before.
+        ``None`` means window-relative: half the smallest known window, so compaction
+        starts at 40% of it. A factory built without an api config (tests, the CLI) gets
+        that default too.
         """
         if self._api_config is None:
-            return DEFAULT_COMPACTION_BUDGET_TOKENS
+            return None
         return self._api_config.agentic_compaction_budget_tokens
 
     def build_action_executor(self, persona_id: str) -> ToolboxActionExecutor:

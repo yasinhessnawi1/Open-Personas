@@ -71,7 +71,6 @@ from persona.tools import format_tool_result
 from persona_runtime.agentic.call_ledger import CallLedger
 from persona_runtime.agentic.compactor import StepHistoryCompactor
 from persona_runtime.agentic.context_window import (
-    DEFAULT_COMPACTION_BUDGET_TOKENS,
     compaction_budget,
     warn_summariser_unavailable,
 )
@@ -156,6 +155,10 @@ _SUMMARISE_INSTRUCTION = (
     "Summarise the following step history from an in-progress task into a short "
     "paragraph, preserving what was searched, fetched, decided, and produced. Be concise."
 )
+#: After this many CONSECUTIVE failed compaction summaries a run stops attempting
+#: compaction and relies on the pruner trimming at the compaction trigger (R9-335 review).
+#: A successful summary resets the count.
+_MAX_CONSECUTIVE_SUMMARY_FAILURES = 2
 # A short, tool-call-free response containing a question mark is treated as an
 # implicit ask-user (the heuristic fallback when the model omits the marker).
 _ASK_USER_HEURISTIC_MAX_CHARS = 300
@@ -258,7 +261,7 @@ class AgenticLoop:
         crisis_encoder: CrisisScorer | None = None,
         park_on_question: bool = False,
         metadata_source: CostSource | None = None,
-        compaction_budget_tokens: int = DEFAULT_COMPACTION_BUDGET_TOKENS,
+        compaction_budget_tokens: int | None = None,
     ) -> None:
         # Spec W1 (D-W1-34): what to do when the model asks and there is nobody here to
         # answer. The default is the long-standing behaviour: proceed with best judgment,
@@ -296,23 +299,27 @@ class AgenticLoop:
         self._router = router  # reserved for chat-style routing; step-tier is _tier_for_step
         self._tiers = tier_registry
         self._compactor = compactor or StepHistoryCompactor()
-        # R9-314: the compactor's budget is min(this cost knob, the window bound). The
-        # knob's default is the 4,096 every run used before, so the default cost is
-        # unchanged; the window bound, read from the same metadata chain the turn pricer
-        # uses (``None``: the zero-network static tables), caps a raised knob at what
-        # every model that may read the context accepts.
-        if compaction_budget_tokens <= 0:
+        # R9-314, R9-335: the compactor's budget. ``None`` (the default) is half the
+        # smallest known window of the step and summariser chains, so compaction starts
+        # at 40% of the window; a number is the owner's absolute override, used as
+        # min(override, window bound). The windows come from the same metadata chain the
+        # turn pricer uses (``None``: the zero-network static tables); an unknown window
+        # pins the budget to the conservative 4,096 fallback.
+        if compaction_budget_tokens is not None and compaction_budget_tokens <= 0:
             msg = f"compaction_budget_tokens must be positive, got {compaction_budget_tokens}"
             raise ValueError(msg)
         self._metadata_source = metadata_source
         self._compaction_budget_tokens = compaction_budget_tokens
-        # Spec W1 (D-W1-13): the cost-keyed pruner, alongside and independent of the
-        # window-keyed compactor above. The composition root passes one carrying the
-        # configured ceiling; the default is the ruled 12,000 tokens.
+        # Spec W1 (D-W1-13): the cost-keyed pruner. The composition root passes one
+        # carrying the configured ceiling; by default (R9-335) its ceiling follows the
+        # compaction budget each step, so it never trims before compaction would fire.
         self._pruner = pruner or ToolResultPruner()
         # Spec W1 (D-W1-11): what this run has already tried. Replaced at each run()
         # entry, like the question registry: a ledger never outlives its run.
         self._ledger = CallLedger()
+        # R9-335 review: consecutive failed compaction summaries in this run. Reset at
+        # each run() entry and by every successful summary.
+        self._summary_failures = 0
         self._max_steps = max_steps
         self._force_frontier = force_frontier_tier
         # M1a per-step deferred input_files (D-16-2, D-16-2-state-location).
@@ -405,6 +412,8 @@ class AgenticLoop:
         # Spec W1 (D-W1-11): a fresh ledger per run. Nothing a previous run learned about
         # a tool is true now, so nothing carries over.
         self._ledger = CallLedger()
+        # R9-335 review: a stopped compaction never outlives its run.
+        self._summary_failures = 0
         level = resolve_autonomy(
             self._persona,
             self._stores["self_facts"].get_all(persona_id, include_superseded=True),
@@ -563,11 +572,14 @@ class AgenticLoop:
                 # salvages it. A compaction started now would only feed that salvage, a
                 # paid call for nothing, so it is not started.
                 cancelling = cancel_token is not None and cancel_token.is_cancelled
-                compacted = (
-                    context
+                # R9-335: one budget per step, for the compactor and for the pruner whose
+                # default ceiling follows it, so the two can never disagree.
+                budget = self._compaction_budget(backend)
+                compacted, summary_failed = (
+                    (context, False)
                     if cancelling
                     else await self._maybe_compact(
-                        context, backend, step=step_num, on_step_usage=on_step_usage
+                        context, budget, step=step_num, on_step_usage=on_step_usage
                     )
                 )
                 if compacted is not context:
@@ -581,6 +593,11 @@ class AgenticLoop:
                     step_num,
                     on_event,
                     protect_from=_protected_boundary(context, step_message_counts),
+                    budget=budget,
+                    # R9-335 review: a failed compaction summary skips this step's
+                    # compaction, so the pruner trims at the compaction trigger instead
+                    # of the budget and the context still shrinks.
+                    at_most=self._compactor.trigger(budget) if summary_failed else None,
                 )
                 if prune_note is not None and steps:
                     # R9-157: the trim belongs to the step that just ran. This iteration
@@ -901,29 +918,57 @@ class AgenticLoop:
     async def _maybe_compact(
         self,
         context: list[ConversationMessage],
-        backend: ChatBackend,
+        budget: int,
         *,
         step: int,
         on_step_usage: Callable[[StepUsage], Awaitable[None]] | None,
-    ) -> list[ConversationMessage]:
+    ) -> tuple[list[ConversationMessage], bool]:
         """Compact the step history if it crosses the tier budget (§6, D-06-4).
 
         The loop predicts compaction, pre-computes the small-tier summary on the
         middle slice (the one ``await``), and hands the compactor the resolved
         string. Never ``asyncio.run()`` in a sync callable. The summary is a paid
         call, so its usage goes to the run's meter like a step's (R9-299).
+        ``budget`` is this step's :meth:`_compaction_budget`.
+
+        After :data:`_MAX_CONSECUTIVE_SUMMARY_FAILURES` consecutive failed summaries
+        the run stops attempting compaction (logged once, step and count only), so a
+        summariser that keeps failing is not paid for and waited on every step; a
+        successful summary resets the count.
+
+        Returns:
+            The context to carry forward, and whether this step's compaction was
+            skipped because its summary failed or compaction is stopped for the run
+            (R9-335 review): the context is then returned unchanged and the caller
+            prunes at the compaction trigger instead.
         """
-        budget = self._compaction_budget(backend)
+        if self._summary_failures >= _MAX_CONSECUTIVE_SUMMARY_FAILURES:
+            return context, True
         if not self._compactor.should_compact(context, budget):
-            return context
+            return context, False
         middle = self._compactor.middle_to_summarise(context)
         if not middle:
-            return context
+            return context, False
         summary = await self._summarise(middle, step=step, on_step_usage=on_step_usage)
-        return self._compactor.compact_if_needed(context, budget, summary=summary)
+        if summary is None:
+            self._summary_failures += 1
+            if self._summary_failures >= _MAX_CONSECUTIVE_SUMMARY_FAILURES:
+                _logger.warning(
+                    "agentic compaction stopped for the rest of this run; the pruner "
+                    "trims at the compaction trigger instead consecutive_failures={count} "
+                    "step={step}",
+                    count=self._summary_failures,
+                    step=step,
+                )
+            return context, True
+        self._summary_failures = 0
+        return self._compactor.compact_if_needed(context, budget, summary=summary), False
 
     def _compaction_budget(self, backend: ChatBackend) -> int:
-        """The budget to compact against: the cost knob, bounded by the windows (R9-314).
+        """The budget to compact against (R9-314, R9-335).
+
+        Half the smallest window by default (compaction at 40% of it), or the owner's
+        override bounded by the usable window; see :mod:`.context_window`.
 
         A compaction summarises the middle of the context on the background tier, so
         that tier's window bounds the budget as much as the step tier's does. Reading
@@ -950,13 +995,18 @@ class AgenticLoop:
         on_event: Callable[[RunEvent], Awaitable[None]] | None,
         *,
         protect_from: int,
+        budget: int,
+        at_most: int | None = None,
     ) -> tuple[list[ConversationMessage], ContextPrunedNote | None]:
         """Trim old tool results once the step's context gets expensive (Spec W1, D-W1-13).
 
-        Separate from :meth:`_maybe_compact` on purpose: that one keys off the model's
-        window and summarises history, this one keys off cost and only shortens tool
-        output. A run can cross the cost ceiling many times over without ever approaching
-        the window, which is exactly the case this exists for.
+        Separate from :meth:`_maybe_compact` on purpose: that one summarises history,
+        this one keys off cost and only shortens tool output. ``budget`` is the same
+        compaction budget; a default pruner's ceiling follows it (R9-335), so it is a
+        backstop for what compaction left above the budget, never a trim before
+        compaction would fire. ``at_most`` caps the ceiling for this step only: the
+        compaction trigger, when this step's compaction summary failed. A pruner given a
+        fixed ceiling ignores the budget, and one below the trigger is logged once.
 
         ``protect_from`` is where the last two steps begin (D-W1-41): a result is never
         trimmed before the model has been sent it whole at least once.
@@ -966,10 +1016,13 @@ class AgenticLoop:
             actually cut (``None`` otherwise): the durable half of the disclosure that
             the ``context_pruned`` event makes live (R9-157).
         """
-        if not self._pruner.should_prune(context):
+        self._pruner.warn_if_preempting(self._compactor.trigger(budget))
+        if not self._pruner.should_prune(context, budget=budget, at_most=at_most):
             return context, None
         before = self._pruner.size(context)
-        pruned = self._pruner.prune(context, protect_from=protect_from)
+        pruned = self._pruner.prune(
+            context, protect_from=protect_from, budget=budget, at_most=at_most
+        )
         after = self._pruner.size(pruned)
         if after == before:
             return context, None  # nothing was long enough to be worth cutting
@@ -985,19 +1038,44 @@ class AgenticLoop:
         *,
         step: int,
         on_step_usage: Callable[[StepUsage], Awaitable[None]] | None,
-    ) -> str:
+    ) -> str | None:
         """Summarise an excerpt on the background tier (the one async summary call).
 
         Spec P9: internal compaction — unread — the background surface (small).
         R9-299: the call is reported to the run's meter as a ``compaction`` usage, so
         the owner is charged for it as for a step (D-M3-1).
+
+        R9-335 review: with the budget at half the window this one call can carry
+        hundreds of thousands of tokens, so it can fail where small summaries did not.
+        A failure costs the step its compaction, never the run: ``None`` is returned
+        and the failure logged by error class only (no model ids, no content). A call
+        that raised returned no usage, so there is nothing to meter; a paid but empty
+        summary is metered, then treated as failed. The meter itself stays outside the
+        guard, so a meter that stops the run (credits exhausted) still stops it.
         """
-        backend = self._tiers.get(tier_for("background"))
         rendered = "\n".join(f"{m.role}: {m.content}" for m in messages)
         prompt = [self._system(_SUMMARISE_INSTRUCTION), self._user(rendered)]
-        response = await backend.chat(prompt)
+        try:
+            backend = self._tiers.get(tier_for("background"))
+            response = await backend.chat(prompt)
+        except Exception as exc:  # noqa: BLE001 - a failed summary must not end the run
+            _logger.warning(
+                "agentic compaction summary failed; skipping compaction this step "
+                "step={step} error={error}",
+                step=step,
+                error=type(exc).__name__,
+            )
+            return None
         await _report(on_step_usage, _usage_of(step, backend, response, call="compaction"))
-        return response.content.strip()
+        summary = response.content.strip()
+        if not summary:
+            _logger.warning(
+                "agentic compaction summary failed; skipping compaction this step "
+                "step={step} error=empty_summary",
+                step=step,
+            )
+            return None
+        return summary
 
     async def _safe_best_effort_summary(
         self,

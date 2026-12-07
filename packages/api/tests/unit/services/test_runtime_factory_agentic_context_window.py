@@ -7,8 +7,10 @@ catalog when a key is configured). Without that wiring a hosted run would fall b
 the static tables and miss every catalog-only model, so this builds the loop through
 ``RuntimeFactory.build_agentic_loop`` and checks what it holds.
 
-The budget is the owner's cost knob, ``PERSONA_API_AGENTIC_COMPACTION_BUDGET_TOKENS``:
-its default must reproduce today's 4,096 so a default deploy pays what it paid before.
+The budget knob, ``PERSONA_API_AGENTIC_COMPACTION_BUDGET_TOKENS``, is an optional absolute
+override since R9-335: unset, the loop sizes the budget from the model window (compaction
+at 40% of it); set, the loop uses min(knob, usable window). An env file that still says
+4096 must keep meaning 4,096.
 """
 
 from __future__ import annotations
@@ -52,13 +54,23 @@ def _budget(loop: AgenticLoop) -> int:
 
 
 @pytest.mark.asyncio
-async def test_without_a_config_the_loop_gets_todays_budget(
+async def test_without_a_config_the_loop_sizes_the_budget_from_the_window(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The default is cost-neutral: the 4,096 every run compacted against before."""
+    """No override: the loop holds ``None`` and compacts at 40% of the model window."""
     loop = await _loop_from(None, monkeypatch)
 
-    assert _budget(loop) == 4096
+    assert _budget(loop) is None
+
+
+@pytest.mark.asyncio
+async def test_an_unset_setting_reaches_the_loop_as_window_relative(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("PERSONA_API_AGENTIC_COMPACTION_BUDGET_TOKENS", raising=False)
+    loop = await _loop_from(APIConfig(), monkeypatch)
+
+    assert _budget(loop) is None
 
 
 @pytest.mark.asyncio
@@ -69,8 +81,22 @@ async def test_the_configured_budget_reaches_the_loop(monkeypatch: pytest.Monkey
     assert _budget(loop) == 50_000
 
 
-def test_the_default_setting_is_todays_budget() -> None:
-    assert APIConfig().agentic_compaction_budget_tokens == 4096
+@pytest.mark.asyncio
+async def test_an_env_file_that_still_says_4096_keeps_4096(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The old default, written out explicitly, is now an override that means what it says."""
+    monkeypatch.setenv("PERSONA_API_AGENTIC_COMPACTION_BUDGET_TOKENS", "4096")
+    config = APIConfig()
+    loop = await _loop_from(config, monkeypatch)
+
+    assert config.agentic_compaction_budget_tokens == 4096
+    assert _budget(loop) == 4096
+
+
+def test_the_default_setting_is_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PERSONA_API_AGENTIC_COMPACTION_BUDGET_TOKENS", raising=False)
+    assert APIConfig().agentic_compaction_budget_tokens is None
 
 
 @pytest.mark.parametrize("value", ["0", "-1"])
