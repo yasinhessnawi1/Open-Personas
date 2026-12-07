@@ -60,7 +60,12 @@ if TYPE_CHECKING:
     from persona.backends.types import ChatResponse, StreamChunk, TokenUsage, ToolSpec
     from persona.schema.conversation import ConversationMessage
 
-__all__ = ["AllModelsFailedError", "AttemptRecord", "MultiModelChatBackend"]
+__all__ = [
+    "AllModelsFailedError",
+    "AttemptRecord",
+    "MultiModelChatBackend",
+    "single_backend_chain",
+]
 
 _LOG = get_logger("backends.multi_model")
 
@@ -73,6 +78,9 @@ _DEGENERATE_CHECK_EVERY = 50
 _DEFAULT_MAX_RETRIES_PER_BACKEND: Final[int] = 1
 # D-20-9 row 3 cutoff — Retry-After above this triggers FALLBACK-NO-RETRY.
 _RATE_LIMIT_RETRY_AFTER_CUTOFF_S: Final[float] = 2.0
+#: Providers that run on the operator's own machine (D-20-18 keeps them out of model
+#: chains). A lone backend for one of these is not a billed provider call and stays bare.
+_LOCAL_PROVIDERS: Final[frozenset[str]] = frozenset({"ollama", "local"})
 # D-20-10 jittered retry sleep — 200ms baseline, ±50% jitter.
 _RETRY_BASE_SLEEP_S: Final[float] = 0.2
 _RETRY_JITTER_FRAC: Final[float] = 0.5
@@ -194,6 +202,10 @@ class MultiModelChatBackend:
             context and WARNING-log records.
         max_retries_per_backend: D-20-10 budget. Default 1; set to 0 to
             disable retries entirely (operator escape hatch, e.g. tests).
+        reraise_member_error: When the walk is exhausted, raise the last
+            member's own exception instead of :class:`AllModelsFailedError`.
+            :func:`single_backend_chain` sets it so a lone backend put behind
+            the chain for its retry (R9-336) fails exactly as it did bare.
     """
 
     def __init__(
@@ -202,6 +214,7 @@ class MultiModelChatBackend:
         *,
         tier_name: str | None = None,
         max_retries_per_backend: int = _DEFAULT_MAX_RETRIES_PER_BACKEND,
+        reraise_member_error: bool = False,
     ) -> None:
         if not backends:
             msg = "MultiModelChatBackend requires at least one backend"
@@ -209,6 +222,7 @@ class MultiModelChatBackend:
         self._backends: list[ChatBackend] = backends
         self._tier_name: str | None = tier_name
         self._max_retries: int = max_retries_per_backend
+        self._reraise_member_error: bool = reraise_member_error
         # R9-223: NO per-call state lives here. One chain serves every conversation
         # on its tier, so an attempt ledger stored on it (removed in R9-223) could be
         # reset by a concurrent call before the first call read it. Each call's
@@ -314,6 +328,8 @@ class MultiModelChatBackend:
         # R9-229: this call's own history of every try, retries included. Local to the
         # call, so a concurrent call on this shared object cannot touch it.
         history: list[BackendAttempt] = []
+        # Each member's final error, in walk order (for ``reraise_member_error``).
+        failures: list[Exception] = []
         for backend in candidates:
             outcome = await self._try_backend_chat(
                 backend,
@@ -326,13 +342,14 @@ class MultiModelChatBackend:
                 top_k=top_k,
                 attempts=attempts,
                 history=history,
+                failures=failures,
             )
             if outcome is not None:
                 # R9-223 / R9-227: the served identity rides the response itself. It
                 # names the sub-backend that answered, so neither a concurrent call on
                 # this shared object nor a vision walk that skipped a backend can move it.
                 return outcome.model_copy(update={"served": self._served_by(backend, history)})
-        raise self._build_exhausted_error(attempts)
+        raise self._exhausted_error(attempts, failures)
 
     # ------------------------------------------------------------------ #
     # ChatBackend Protocol — streaming chat.
@@ -391,6 +408,8 @@ class MultiModelChatBackend:
         candidates = self._vision_aware_candidates(messages)
         # R9-229: this call's own history of every try (see chat()).
         history: list[BackendAttempt] = []
+        # Each member's final error, in walk order (for ``reraise_member_error``).
+        failures: list[Exception] = []
         for backend in candidates:
             index = self._chain_index(backend)
             retries_left = self._max_retries
@@ -502,8 +521,9 @@ class MultiModelChatBackend:
                         continue
                     self._log_fallback(backend, exc, action)
                     self._record_attempt(backend, exc, retried, attempts)
+                    failures.append(exc)
                     break  # advance to next backend
-        raise self._build_exhausted_error(attempts)
+        raise self._exhausted_error(attempts, failures)
 
     @staticmethod
     def _served_by(backend: ChatBackend, history: list[BackendAttempt]) -> ServedCall:
@@ -574,6 +594,7 @@ class MultiModelChatBackend:
         stop: list[str] | None,
         attempts: list[AttemptRecord],
         history: list[BackendAttempt],
+        failures: list[Exception],
         top_p: float | None = None,
         top_k: int | None = None,
     ) -> ChatResponse | None:
@@ -656,6 +677,7 @@ class MultiModelChatBackend:
                 # FALLBACK-NO-RETRY, or RETRY-THEN-FALLBACK with budget gone.
                 self._log_fallback(backend, exc, action)
                 self._record_attempt(backend, exc, retried, attempts)
+                failures.append(exc)
                 return None
 
     # ------------------------------------------------------------------ #
@@ -864,6 +886,19 @@ class MultiModelChatBackend:
             )
         )
 
+    def _exhausted_error(
+        self, attempts: list[AttemptRecord], failures: list[Exception]
+    ) -> Exception:
+        """The error a walk that served nothing raises.
+
+        :class:`AllModelsFailedError` (D-20-16), unless this chain stands in for a lone
+        backend (``reraise_member_error``): then the member's own last error, so callers
+        that handle a provider failure see the error the bare backend raised (R9-336).
+        """
+        if self._reraise_member_error and failures:
+            return failures[-1]
+        return self._build_exhausted_error(attempts)
+
     def _build_exhausted_error(self, attempts: list[AttemptRecord]) -> AllModelsFailedError:
         """Construct the terminal :class:`AllModelsFailedError` (D-20-16)."""
         final_cls = attempts[-1].last_error_class if attempts else ""
@@ -902,3 +937,29 @@ class MultiModelChatBackend:
                     pass
         jitter = base * _RETRY_JITTER_FRAC * (2.0 * random.random() - 1.0)  # noqa: S311 — not crypto
         return max(0.0, base + jitter)
+
+
+def single_backend_chain(backend: ChatBackend, *, tier_name: str | None = None) -> ChatBackend:
+    """Put a lone provider backend behind a one-member chain (R9-336, D-20-10).
+
+    The provider SDK clients are built with ``max_retries=0`` so the chain is the only
+    retry layer. A backend used on its own (a tier of one model, the authoring override,
+    the CLI) would then have no retry at all; behind a one-member chain it gets the
+    chain's N=1 same-model retry, and every try lands in the call's attempt history
+    (``ServedCall.attempts``), so a failed try that reported tokens is charged like one
+    in a longer chain. A failure that exhausts the chain raises the member's own error,
+    as the bare backend did, not :class:`AllModelsFailedError`.
+
+    Left as it is: a chain (never nested, see :meth:`MultiModelChatBackend._served_by`)
+    and a local backend (``ollama`` / ``local``), which D-20-18 keeps out of chains.
+
+    Args:
+        backend: The backend to wrap.
+        tier_name: The tier it serves, for logs and error context; ``None`` off-tier.
+
+    Returns:
+        A one-member :class:`MultiModelChatBackend`, or ``backend`` itself.
+    """
+    if isinstance(backend, MultiModelChatBackend) or backend.provider_name in _LOCAL_PROVIDERS:
+        return backend
+    return MultiModelChatBackend([backend], tier_name=tier_name, reraise_member_error=True)

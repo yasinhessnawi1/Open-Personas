@@ -5,9 +5,9 @@ disposition (≥1 resolves → wrapper-with-remaining; ALL fail →
 :class:`TierNotConfiguredError` with operator-actionable context) + the
 partial-triplet ``IncompleteTierConfigError`` branch.
 
-Backward-compat acceptance 5d preserved: pre-Spec-20 single-backend triplet
-construction continues to produce a bare backend (no wrapper) and remains
-indistinguishable from the legacy ``tier_registry_from_env`` shape.
+R9-336 supersedes acceptance 5d's bare backend: a tier that ends up with one
+backend (a triplet, or a MODELS list resolving to one) is a one-member chain,
+its only retry layer now that the provider SDK clients do not retry.
 """
 
 # ruff: noqa: SLF001, N801, ARG002 — tests reach into _resolve / wrapper
@@ -128,19 +128,20 @@ class TestCaseA_ModelsOnly:
         assert [c.provider for c in patched_load] == ["anthropic", "openai"]
         assert [c.model for c in patched_load] == ["claude-sonnet-4-6", "gpt-4o"]
 
-    def test_models_only_length_one_returns_bare_backend(
+    def test_models_only_length_one_returns_a_one_member_chain(
         self,
         monkeypatch: pytest.MonkeyPatch,
         patched_load: list[BackendConfig],
     ) -> None:
-        """D-20-17 (a) length-1 fast path: no wrapper overhead."""
+        """D-20-17 (a) length one: a chain of one (R9-336), the tier's retry layer."""
         _clear_tier_env(monkeypatch)
         monkeypatch.setenv("PERSONA_MID_MODELS", "anthropic/claude-sonnet-4-6")
         monkeypatch.setenv("PERSONA_ANTHROPIC_API_KEY", "sk-ant-test")
 
         reg = tier_registry_from_env()
         backend = reg.get("mid")
-        assert not isinstance(backend, MultiModelChatBackend)
+        assert isinstance(backend, MultiModelChatBackend)
+        assert len(backend.backends) == 1  # R9-336: a chain of one, its only retry layer
         assert backend.provider_name == "anthropic"
         assert backend.model_name == "claude-sonnet-4-6"
 
@@ -167,7 +168,7 @@ class TestCaseA_ModelsOnly:
 class TestCaseB_TripletOnly:
     """D-20-17 (b): all three triplet vars set, MODELS absent → backward-compat."""
 
-    def test_triplet_only_builds_bare_backend(
+    def test_triplet_only_builds_a_one_member_chain(
         self,
         monkeypatch: pytest.MonkeyPatch,
         patched_load: list[BackendConfig],
@@ -179,7 +180,8 @@ class TestCaseB_TripletOnly:
 
         reg = tier_registry_from_env()
         backend = reg.get("frontier")
-        assert not isinstance(backend, MultiModelChatBackend)
+        assert isinstance(backend, MultiModelChatBackend)
+        assert len(backend.backends) == 1  # R9-336: a chain of one, its only retry layer
         assert backend.provider_name == "anthropic"
         # Legacy lazy path: load_backend called exactly once on `.get()`.
         assert len(patched_load) == 1
@@ -311,8 +313,9 @@ class TestD20_15Disposition:
         reg = tier_registry_from_env()
         backend = reg.get("frontier")
 
-        # Only one slot resolved → bare-single fast path (no wrapper).
-        assert not isinstance(backend, MultiModelChatBackend)
+        # Only one slot resolved → a chain of one (R9-336).
+        assert isinstance(backend, MultiModelChatBackend)
+        assert len(backend.backends) == 1  # R9-336: a chain of one, its only retry layer
         assert backend.provider_name == "deepseek"
 
         warns = [msg for msg in loguru_capture if "credential missing" in msg]
@@ -376,9 +379,10 @@ class TestMixedTiers:
         reg = tier_registry_from_env()
         # Frontier → wrapper.
         assert isinstance(reg.get("frontier"), MultiModelChatBackend)
-        # Mid → bare.
+        # Mid → a chain of one (R9-336).
         mid = reg.get("mid")
-        assert not isinstance(mid, MultiModelChatBackend)
+        assert isinstance(mid, MultiModelChatBackend)
+        assert len(mid.backends) == 1
         assert mid.provider_name == "deepseek"
         # Small → falls back to mid (Spec 05 D-05-3).
         assert reg.get("small") is mid

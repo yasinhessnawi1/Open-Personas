@@ -49,7 +49,7 @@ from persona.backends.errors import (
 from persona.backends.errors import (
     TierNotConfiguredError as ModelsListTierNotConfiguredError,
 )
-from persona.backends.multi_model import MultiModelChatBackend
+from persona.backends.multi_model import MultiModelChatBackend, single_backend_chain
 from persona.backends.retired import filter_retired_models
 from persona.logging import get_logger
 from pydantic import BaseModel, ConfigDict, Field
@@ -204,9 +204,9 @@ class TierRegistry:
         self._tiers = dict(tiers)
         self._cache: dict[str, ChatBackend] = {}
         # Spec 20 T17 (D-20-17): tiers configured via MODELS-list arrive with a
-        # preconstructed wrapper (or bare-single backend post credential
-        # resolution). Seed the cache so `.get()` returns the same instance
-        # without ever calling :func:`load_backend` for that tier.
+        # preconstructed wrapper (one member when credential resolution leaves a
+        # single backend, R9-336). Seed the cache so `.get()` returns the same
+        # instance without ever calling :func:`load_backend` for that tier.
         for tier_name, tier_config in self._tiers.items():
             if tier_config.preconstructed_backend is not None:
                 self._cache[tier_name] = tier_config.preconstructed_backend
@@ -276,11 +276,12 @@ class TierRegistry:
         uses to score the models within a tier (D-23-X-seam-shape).
 
         Returns ``()`` — "nothing to choose, no-op" — when the tier has no
-        preconstructed multi-model wrapper: a single-backend (triplet / lazy)
-        tier, a degenerate length-1 wrapper that was bypassed at build time, or
-        an unconfigured tier with no fallback. The IntelligentRouter treats an
-        empty result as "this is not a multi-model tier" and leaves the
-        rule-based slot-0 selection untouched.
+        preconstructed multi-model wrapper of two or more members: a
+        single-backend (triplet / lazy) tier, a MODELS tier that resolved to one
+        backend (a one-member chain since R9-336: one model is nothing to
+        choose between), or an unconfigured tier with no fallback. The
+        IntelligentRouter treats an empty result as "this is not a multi-model
+        tier" and leaves the rule-based slot-0 selection untouched.
 
         Args:
             tier_name: The tier the router chose.
@@ -297,7 +298,7 @@ class TierRegistry:
         if effective is None:
             return ()
         backend = self._tiers[effective].preconstructed_backend
-        if not isinstance(backend, MultiModelChatBackend):
+        if not isinstance(backend, MultiModelChatBackend) or len(backend.backends) < 2:
             return ()
         return tuple((b.provider_name, b.model_name) for b in backend.backends)
 
@@ -344,7 +345,9 @@ class TierRegistry:
 
         Resolves the effective tier (applying the ``small → mid → frontier``
         fallback when ``tier_name`` is unconfigured), then returns the cached
-        backend or builds it via :func:`load_backend` on first use.
+        backend or builds it via :func:`load_backend` on first use. A backend
+        built here is a lone backend, so it goes behind a one-member chain, its
+        only retry layer now that the SDK clients do not retry (R9-336).
 
         Args:
             tier_name: The tier the router chose.
@@ -358,7 +361,9 @@ class TierRegistry:
         """
         effective = self._resolve(tier_name)
         if effective not in self._cache:
-            self._cache[effective] = load_backend(self._tiers[effective].backend_config)
+            self._cache[effective] = single_backend_chain(
+                load_backend(self._tiers[effective].backend_config), tier_name=effective
+            )
         return self._cache[effective]
 
     def _resolve(self, tier_name: str) -> str:
@@ -392,20 +397,24 @@ class TierRegistry:
         a backend exposing ``aclose`` or ``disconnect`` (e.g.,
         :class:`persona.backends.OllamaBackend`) is awaited; others are
         skipped. Never-``get()``-ed tiers are not instantiated just to close
-        them. Idempotent — the cache is cleared after closing.
+        them. A chain is closed through its members: a lone backend now sits
+        behind a one-member chain (R9-336) and must still be closed as it was
+        when it was cached bare. Idempotent: the cache is cleared after closing.
         """
-        for name, backend in self._cache.items():
-            closer = getattr(backend, "aclose", None) or getattr(backend, "disconnect", None)
-            if closer is None:
-                continue
-            try:
-                await closer()
-            except Exception as exc:  # noqa: BLE001 — shutdown is best-effort; log and continue
-                _logger.warning(
-                    "error closing tier backend tier={tier} error={error}",
-                    tier=name,
-                    error=type(exc).__name__,
-                )
+        for name, cached in self._cache.items():
+            members = cached.backends if isinstance(cached, MultiModelChatBackend) else [cached]
+            for backend in members:
+                closer = getattr(backend, "aclose", None) or getattr(backend, "disconnect", None)
+                if closer is None:
+                    continue
+                try:
+                    await closer()
+                except Exception as exc:  # noqa: BLE001 (shutdown is best-effort: log, go on)
+                    _logger.warning(
+                        "error closing tier backend tier={tier} error={error}",
+                        tier=name,
+                        error=type(exc).__name__,
+                    )
         self._cache.clear()
 
 
@@ -480,11 +489,12 @@ def tier_registry_from_env(
 
     * **(a) MODELS-only set** — ``PERSONA_<TIER>_MODELS`` parses to N slots;
       build a :class:`MultiModelChatBackend` wrapper around the N resolved
-      backends (or return the bare backend when N==1 after credential
-      resolution). No log.
+      backends (a one-member wrapper when N==1 after credential resolution,
+      R9-336). No log.
     * **(b) Triplet-only set** — ``PERSONA_<TIER>_PROVIDER`` +
       ``..._MODEL`` + ``..._API_KEY`` all set; build a single backend via
-      :func:`load_backend` (backward-compat fast path). No log.
+      :func:`load_backend` on first use, behind a one-member wrapper (R9-336).
+      No log.
     * **(c) Both set** — MODELS wins; :func:`resolve_tier_config` emits an
       INFO log naming the ignored triplet vars.
     * **(d) Malformed MODELS** — :class:`MalformedTierModelsError` propagates
@@ -670,9 +680,9 @@ def _tier_config_from_models_list(
     :class:`ModelsListTierNotConfiguredError` when every slot fails (D-20-15
     ALL-fail branch).
 
-    When the resolved chain length is 1 the wrapper is bypassed: the bare
-    single backend is registered directly so callers pay zero wrapper
-    overhead on the degenerate path.
+    When the resolved chain length is 1 the backend still goes behind the
+    wrapper, as a one-member chain (R9-336): the provider SDK clients do not
+    retry (D-20-10), so the chain is the only retry layer it has.
 
     Args:
         tier_name: Tier name (lower-case).
@@ -739,13 +749,13 @@ def _tier_config_from_models_list(
     )
 
     if len(resolved_backends) == 1:
-        # Degenerate: skip the wrapper entirely (D-20-17 case (a) length-1
-        # bare-single fast path).
+        # D-20-17 case (a) length one. R9-336: a one-member chain, not the bare
+        # backend, so the tier keeps a retry with the SDK's own retries off.
         return TierConfig(
             name=tier_name,
             backend_config=primary_config,
             metadata=tier_metadata_from_env(prefix=prefix),
-            preconstructed_backend=resolved_backends[0],
+            preconstructed_backend=single_backend_chain(resolved_backends[0], tier_name=tier_name),
         )
 
     wrapper = MultiModelChatBackend(

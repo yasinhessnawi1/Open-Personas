@@ -58,11 +58,20 @@ if TYPE_CHECKING:
     from persona.imagegen.protocol import ImageBackend
     from persona.imagegen.result import GeneratedImage, GenerationResult, ImageGenOptions
 
-__all__ = ["AllModelsFailedError", "AttemptRecord", "MultiModelImageBackend"]
+__all__ = [
+    "AllModelsFailedError",
+    "AttemptRecord",
+    "MultiModelImageBackend",
+    "single_image_chain",
+]
 
 
 _LOG = get_logger("persona.imagegen.multi_model_image")
 
+#: Providers whose SDK retries on its own with no switch to turn it off (fal_client
+#: retries its HTTP calls up to ten times). A lone backend for one of these stays bare,
+#: so it never runs two retry layers; its own fix is tracked on its own (R9-336).
+_SELF_RETRYING_PROVIDERS: Final[frozenset[str]] = frozenset({"fal"})
 # D-20-10 lock — one bounded same-model retry then fallback.
 _DEFAULT_MAX_RETRIES_PER_BACKEND: Final[int] = 1
 # D-20-9 row 3 — Retry-After > 2s skips N=1 and falls back immediately.
@@ -196,6 +205,7 @@ class MultiModelImageBackend:
         *,
         tier_name: str | None = None,
         max_retries_per_backend: int = _DEFAULT_MAX_RETRIES_PER_BACKEND,
+        reraise_member_error: bool = False,
     ) -> None:
         """Construct the wrapper over N concrete :class:`ImageBackend` instances.
 
@@ -211,6 +221,11 @@ class MultiModelImageBackend:
                 Setting to 0 disables same-model retry entirely (matches
                 OpenRouter/aisuite default); setting >1 doubles
                 worst-case latency on hard failures and is discouraged.
+            reraise_member_error: When every backend is exhausted, raise the
+                last member's own exception instead of
+                :class:`AllModelsFailedError`. :func:`single_image_chain` sets
+                it so a lone backend put behind the chain for its retry
+                (R9-336) fails exactly as it did bare.
 
         Raises:
             ValueError: ``backends`` is empty.
@@ -220,6 +235,7 @@ class MultiModelImageBackend:
         self._backends: list[ImageBackend] = list(backends)
         self._tier_name: str | None = tier_name
         self._max_retries: int = max_retries_per_backend
+        self._reraise_member_error: bool = reraise_member_error
 
     # ------------------------------------------------------------------
     # ImageBackend Protocol — properties
@@ -317,10 +333,15 @@ class MultiModelImageBackend:
                 produced a result.
         """
         attempts: list[AttemptRecord] = []
+        # Each member's final error, in walk order (for ``reraise_member_error``).
+        failures: list[Exception] = []
         for backend in self._backends:
-            outcome = await self._try_backend(backend, prompt, options, attempts)
+            outcome = await self._try_backend(backend, prompt, options, attempts, failures)
             if outcome is not None:
                 return outcome
+        if self._reraise_member_error and failures:
+            # A lone backend behind the chain for its retry (R9-336): fail as it did bare.
+            raise failures[-1]
         # Every backend exhausted — raise structured aggregate. Per R9-015
         # the aggregate MUST carry the per-backend causes (class + redacted
         # message) so the dead-letter ``last_error`` is diagnosable — an
@@ -350,6 +371,7 @@ class MultiModelImageBackend:
         prompt: str,
         options: ImageGenOptions | None,
         attempts: list[AttemptRecord],
+        failures: list[Exception],
     ) -> GenerationResult | None:
         """Try a single backend with bounded same-model retry per D-20-10.
 
@@ -389,6 +411,7 @@ class MultiModelImageBackend:
                 # FALLBACK (with or without exhausted retry) — log, record, advance.
                 self._log_fallback(backend, exc, action)
                 self._record_attempt(backend, exc, retried, attempts)
+                failures.append(exc)
                 return None
 
     # ------------------------------------------------------------------
@@ -527,6 +550,34 @@ class MultiModelImageBackend:
                 return retry_after
         jitter = random.uniform(-_RETRY_JITTER_FRAC, _RETRY_JITTER_FRAC)
         return _RETRY_BASE_SLEEP_S * (1.0 + jitter)
+
+
+def single_image_chain(backend: ImageBackend, *, tier_name: str | None = None) -> ImageBackend:
+    """Put a lone image backend behind a one-member chain (R9-336, D-20-10).
+
+    The image backends build their ``openai`` SDK clients with ``max_retries=0`` so the
+    chain is the only retry layer. A backend used on its own (``PERSONA_IMAGEGEN_MODELS``
+    of one entry, the legacy triplet) would then have no retry at all; behind a
+    one-member chain it gets the chain's N=1 same-model retry. A failure that exhausts
+    the chain raises the member's own error, as the bare backend did, so the API's
+    502 / 503 mapping and the image tool's error result are unchanged.
+
+    Left as it is: a chain (never nested) and a provider whose SDK retries on its own
+    (fal), so no call runs two retry layers.
+
+    Args:
+        backend: The image backend to wrap.
+        tier_name: Label for logs and error context (defaults to ``"imagegen"``).
+
+    Returns:
+        A one-member :class:`MultiModelImageBackend`, or ``backend`` itself.
+    """
+    if (
+        isinstance(backend, MultiModelImageBackend)
+        or backend.provider_name in _SELF_RETRYING_PROVIDERS
+    ):
+        return backend
+    return MultiModelImageBackend([backend], tier_name=tier_name, reraise_member_error=True)
 
 
 def _parse_retry_after_s(value: str | None) -> float | None:

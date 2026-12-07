@@ -24,6 +24,7 @@ from persona.backends import (
     load_backend,
 )
 from persona.backends.errors import ProviderError
+from persona.backends.multi_model import single_backend_chain
 from persona.billing import BillingConfig, credits_charged
 from persona.errors import PersonaError
 from persona.imagegen import (
@@ -673,7 +674,9 @@ def _build_authoring_override_backend(model_str: str) -> ChatBackend | None:
     or a missing/empty API key returns ``None`` (the caller falls back to the
     authoring tier) — the override never 500s persona authoring. The provider is
     split on the FIRST ``/`` so OpenRouter slugs (``openrouter/z-ai/glm-4.6``)
-    keep their embedded slashes in the model.
+    keep their embedded slashes in the model. The backend sits behind a one-member
+    model chain (R9-336): with the provider SDK's own retries off, the chain is its
+    only retry layer.
     """
     provider_str, _, model = model_str.partition("/")
     if not provider_str or not model or provider_str not in _VALID_PROVIDERS:
@@ -691,7 +694,7 @@ def _build_authoring_override_backend(model_str: str) -> ChatBackend | None:
             api_key=creds.api_key,
             base_url=creds.base_url or None,
         )
-        return load_backend(config)
+        return single_backend_chain(load_backend(config))
     except (ProviderError, ProviderCredentialMissingError) as exc:
         _LOG.warning(
             "PERSONA_AUTHORING_MODEL backend unavailable; using the authoring tier: {err}",
