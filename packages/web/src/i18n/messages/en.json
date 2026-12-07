@@ -1819,6 +1819,8 @@
       "unavailable": "Memory isn't available in this deployment.",
       "empty": "No memories yet. They grow from conversations.",
       "openConversation": "Open the conversation",
+      "openRun": "Open the run",
+      "openTask": "Open the task",
       "more": "+{count} more in the graph",
       "close": "Close"
     },

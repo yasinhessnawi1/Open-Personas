@@ -13,15 +13,16 @@ follow-up — YAGNI for the read batch).
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from persona.extraction import InteractionKind
 from persona.graph.config import GraphSettings
 from persona.graph.merge import RESTATED_REASON
-from persona.graph.models import LinkType, TypedLink, make_edge_id
+from persona.graph.models import LinkType, NodeProvenance, TypedLink, make_edge_id
 from persona.graph.retrieval import HybridRetriever
+from persona.logging import get_logger
 from persona.stores.episodic import EpisodicStore
-from pydantic import Field
+from pydantic import Field, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from persona_api.schemas.responses import (
@@ -39,19 +40,22 @@ from persona_api.schemas.responses import (
     MemorySearchResponse,
     MemorySearchResult,
     MemoryWindowResponse,
+    PersonaMemoryItem,
 )
 from persona_api.services import persona_service
 from persona_api.services.persona_service import persona_name_from_yaml
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from persona.audit import AuditLogger
-    from persona.graph.models import ConceptNode, NodeProvenance
+    from persona.graph.models import ConceptNode
     from persona.graph.protocol import GraphStore
     from persona.schema.chunks import PersonaChunk
     from persona.stores.backend import Backend
     from sqlalchemy import Engine
+
+_LOG = get_logger("services.memory")
 
 # Provisional window sizes (K5-D-2 — B1-tuned; config later).
 _SEED_LIMIT = 200
@@ -98,12 +102,20 @@ def _conversation_id(origin: NodeProvenance) -> str | None:
     absent ``interaction_kind`` (an older entry) is treated as a conversation. So only a
     conversation, or an entry with no kind, is linkable here; any other kind is not a chat
     (the panel routes a run or a task leg by ``interaction_kind`` instead, R9-328).
+
+    An episodic consolidation entry names no interaction, only the conversations its window
+    was made from (``conversation_ids``, R9-325). That list counts only the window's chunks
+    stamped with a conversation id: an agentic run's summary chunk and an older unstamped
+    chunk add nothing to it. When it names exactly one conversation, the fact links there
+    (R9-330), even if the window also held such unstamped chunks; with two or more there is no
+    single source, so no link rather than a guess.
     """
-    if origin.interaction_id is None:
-        return None
     if origin.interaction_kind not in (None, InteractionKind.CONVERSATION.value):
         return None
-    return origin.interaction_id
+    if origin.interaction_id is not None:
+        return origin.interaction_id
+    window = origin.conversation_ids or ()
+    return window[0] if len(window) == 1 and window[0] else None
 
 
 def _origin(trail: Sequence[NodeProvenance]) -> NodeProvenance:
@@ -115,6 +127,75 @@ def _origin(trail: Sequence[NodeProvenance]) -> NodeProvenance:
     SELF node's bookkeeping, say), the first entry.
     """
     return next((p for p in trail if p.grounding), trail[0])
+
+
+def _stored_trail(provenance: object, *, node_id: str) -> list[NodeProvenance] | None:
+    """A trail read straight from ``graph_nodes.provenance``, or ``None`` if it can't be read.
+
+    A row whose trail is not a list, is empty, or holds an entry that is not a
+    :class:`NodeProvenance` has no origin to show. The caller then lists the memory without a
+    source link instead of failing the whole list, and the bad row is logged.
+
+    The log names only where each entry failed and why (its location and error type), never
+    the error's message: pydantic repeats the bad input there, and an entry's grounding is the
+    user's own words, which must not outlive a forget or an erasure in a log sink.
+    """
+    if not isinstance(provenance, list) or not provenance:
+        _LOG.warning("memory origin unreadable", node_id=node_id, reason="no provenance entries")
+        return None
+    trail: list[NodeProvenance] = []
+    for index, entry in enumerate(provenance):
+        try:
+            trail.append(NodeProvenance.model_validate(entry))
+        except ValidationError as exc:
+            errors = [
+                {"loc": err["loc"], "type": err["type"]}
+                for err in exc.errors(include_input=False, include_url=False, include_context=False)
+            ]
+            _LOG.warning(
+                "memory origin unreadable",
+                node_id=node_id,
+                reason="invalid entry",
+                entry_index=index,
+                errors=errors,
+            )
+            return None
+    return trail
+
+
+def _persona_origin(trail: Sequence[NodeProvenance], persona_id: str) -> NodeProvenance:
+    """The origin a persona's own Memories list shows: its own first grounded entry.
+
+    A node can carry entries from several personas, and the node's origin (:func:`_origin`)
+    may be another persona's conversation, run or task. In persona X's list the source should
+    be where X learned it, so X's first grounded entry is preferred, and the node's origin is
+    the fallback when X has none (R9-331). The Memory panel keeps the node's origin.
+    """
+    own = next((p for p in trail if p.persona_id == persona_id and p.grounding), None)
+    return own if own is not None else _origin(trail)
+
+
+def persona_memory_item(row: Mapping[Any, Any], *, persona_id: str) -> PersonaMemoryItem:
+    """One row of persona ``persona_id``'s Memories modal, its origin read as Memory reads it.
+
+    The modal used to call an origin a conversation when its id started with ``"conv"``
+    (R9-331). It now picks the persona's own first grounded entry (:func:`_persona_origin`),
+    applies the Memory panel's conversation rule (:func:`_conversation_id`), and passes
+    ``interaction_id`` and ``interaction_kind`` through so the web routes a run or a task leg
+    to its page as the panel does (R9-328).
+    """
+    node_id = str(row["id"])
+    trail = _stored_trail(row["provenance"], node_id=node_id)
+    origin = None if trail is None else _persona_origin(trail, persona_id)
+    return PersonaMemoryItem(
+        id=node_id,
+        name=str(row["concept_name"]),
+        content=str(row["content"]),
+        created_at=row["created_at"],
+        conversation_id=None if origin is None else _conversation_id(origin),
+        interaction_id=None if origin is None else origin.interaction_id,
+        interaction_kind=None if origin is None else origin.interaction_kind,
+    )
 
 
 def _summary(node: ConceptNode, *, degree: int = 0) -> MemoryNodeSummary:

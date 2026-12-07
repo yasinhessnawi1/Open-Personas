@@ -412,6 +412,11 @@ export interface paths {
      *        the conversation, its messages and its memory in place, and the delete
      *        can be retried. The documents (step 2) run first and are not rolled back.
      *
+     *     A turn still streaming in this conversation is cancelled first (R9-316), the way
+     *     persona erasure cancels its live work: it ends ``cancelled``, stops calling the
+     *     model, and is not charged, like any user cancel. Without this it ran on, failed
+     *     at its write-back once the row was gone, and ended as an error.
+     *
      *     404 if not the caller's conversation (RLS-scoped).
      */
     delete: operations["delete_conversation_v1_conversations__conversation_id__delete"];
@@ -5156,6 +5161,10 @@ export interface components {
       created_at: string;
       /** Conversation Id */
       conversation_id?: string | null;
+      /** Interaction Id */
+      interaction_id?: string | null;
+      /** Interaction Kind */
+      interaction_kind?: string | null;
     };
     /**
      * PersonaPresentation

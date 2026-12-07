@@ -161,8 +161,14 @@ class PersonaMemoryItem(BaseModel):
     name: str
     content: str
     created_at: datetime
-    #: The originating conversation when the provenance carries one (deep link).
+    #: The conversation the memory came from, set only when its origin is a conversation
+    #: (the Memory panel's rule, R9-331), or a gist made from exactly one (R9-330).
     conversation_id: str | None = None
+    #: The origin's interaction id: a conversation, run or task id, per ``interaction_kind``.
+    interaction_id: str | None = None
+    #: The origin's source kind (``conversation``, ``agentic_run``, ``task``, or ``None`` for
+    #: an older entry), so the modal routes a run or a task leg to its page (R9-328).
+    interaction_kind: str | None = None
 
 
 class PersonaMemoriesResponse(BaseModel):

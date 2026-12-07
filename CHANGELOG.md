@@ -184,6 +184,29 @@ Per-spec entries are added by the close-out phase of each spec.
   model is shown "(no response)" for an empty step rather than an empty message, which
   Anthropic rejects. Local models (Ollama, local Hugging Face) and fal image models stay
   as they were.
+- **A memory links back to where it was learned in the persona Memories list too, and a
+  fact made from one conversation's summary links to that conversation (R9-330, R9-331).**
+  The persona page's Memories list called a memory's source a conversation when its id
+  started with "conv", so a memory learned in a run or a task never linked anywhere. It now
+  reads the source the way the Memory panel does: a conversation opens its chat, a run its
+  run and a task its task, and a source with no page shows no link. When several personas
+  learned the same memory, each persona's list shows where that persona learned it. A fact
+  made from a summary of past conversations now links to the conversation when the summary
+  names exactly one; from two or more it still shows no link rather than guess. A summary
+  only knows the conversations its memories were tagged with: memories from a run, or older
+  ones saved before that tagging, add no conversation to it.
+- **Moving an old community install to the managed database no longer fails on Windows
+  because a file was still held for a moment (R9-332).** Once everything is imported, the
+  old SQLite file and Chroma folder are renamed to `*.migrated-<time>`. They are closed
+  first, but Windows can keep them held a moment longer (SQLite, or an antivirus or
+  indexing scan), and the refused rename failed the start of an install whose import had
+  already finished. The rename now tries again for up to about 3.5 seconds on Windows
+  before it gives up, and the Chroma folder is renamed before the SQLite file: if the folder
+  is still held after that, the SQLite file stays, and the next start resumes the finished
+  import and renames what is left. The Windows CI test of that rename, which failed now and
+  then, renames the same way. Separately, a test that a new persona's `updated_at` equals its
+  `created_at` now checks they are exactly equal (R9-329): the one failure reported came
+  from a branch commit from before the create stopped moving `updated_at`.
 - **The conversation forget says what it keeps, and two of its edges are closed (R9-311).**
   The delete dialog said a fact "also learned elsewhere stays", which read as if nothing of
   the forgotten conversation stayed. It now says the fact stays because something else in
