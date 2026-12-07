@@ -14,6 +14,7 @@ without persona-voice taking a persona-api dependency.
 
 from __future__ import annotations
 
+from persona_runtime.graph_voice import DEFAULT_GRAPH_QUERY_WORKERS
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -70,9 +71,11 @@ class VoiceConfig(BaseSettings):
     # Workers in the small pool the per-turn graph query runs on, kept apart from
     # the default executor so it never queues ahead of the turn's store read. A
     # query not ready by prompt assembly is dropped and, if still queued,
-    # cancelled; a sustained run of late drops is logged at warning. Raise this
-    # only if those warnings show up with a healthy graph backend.
-    graph_query_workers: int = Field(default=2, ge=1, le=64)
+    # cancelled; the first late drop in a process is logged at warning, then at
+    # most one INFO report a minute with the late share. Raise this only if the
+    # late share stays high with a healthy graph backend. The default is the
+    # runtime pool's own (R9-324), so the two cannot drift apart.
+    graph_query_workers: int = Field(default=DEFAULT_GRAPH_QUERY_WORKERS, ge=1, le=64)
 
     @property
     def is_cloud(self) -> bool:

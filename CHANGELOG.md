@@ -150,6 +150,20 @@ Per-spec entries are added by the close-out phase of each spec.
   with a clear error instead of being written elsewhere on the machine.
 
 ### Fixed
+- **A voice graph query that fails after its turn dropped it still says why (R9-324).** On a
+  voice call the graph query runs beside the turn's store read and is dropped if it is not
+  ready in time. A query already running when it was dropped, and that then failed, was
+  never logged, so a graph backend that timed out slowly showed only as late drops. The
+  failure line now sits on the worker pool's own future, so every failed query is logged
+  once, late or not, with its error type, the types of its causes (`caused by
+  TimeoutError`) and how long it ran; never the error messages, which can hold the caller's
+  words. Dropping a query that is still queued now cancels it in the pool at once, where
+  before a worker that freed up before the turn's next await could still run it. The
+  "dropped as late" report is a warning the first time in a process and then INFO, at most
+  once a minute, with the late share of the queries taken since the last report, so a
+  healthy but slower graph backend no longer warns every minute for ever.
+  `PERSONA_VOICE_GRAPH_QUERY_WORKERS` takes its default from the runtime pool's own, so the
+  documented and the actual default cannot drift apart.
 - **A model call is one request to the provider, not up to three (R9-336).** The chat
   backends and the OpenAI, OpenRouter and NVIDIA image backends built their `openai` and
   `anthropic` SDK clients with the SDK's default of two automatic retries, so a failing

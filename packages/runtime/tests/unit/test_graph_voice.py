@@ -273,13 +273,38 @@ class TestLateDrops:
             c = start_graph_retrieval(query_c, "q")
             assert take_graph_if_ready(c) == GraphContext()
             assert c.cancelled()
-            # The cancel reaches the pool on the next loop pass, which a real turn
-            # gives at its next await; both workers are still held until then.
-            await asyncio.sleep(0)
             d = start_graph_retrieval(query_d, "q")
         finally:
             gate.release.set()
         await asyncio.gather(a, b, d)
+        assert sorted(gate.ran) == ["a", "b", "d"]  # the dropped query never ran
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("fresh_pool")
+    async def test_a_late_query_is_cancelled_in_the_pool_before_the_turn_yields(self) -> None:
+        # R9-324: the cancel reaches the pool at once, not at the turn's next await.
+        # The loop is held (no await) from the drop until a worker has picked up the
+        # query queued behind the dropped one: a worker freed in that window must
+        # skip the dropped query, not run it for a turn that has moved on.
+        gate = _Gate()
+        query_a, started_a = gate.query("a")
+        query_b, started_b = gate.query("b")
+        query_c, _ = gate.query("c")
+        query_d, started_d = gate.query("d")
+        a = start_graph_retrieval(query_a, "q")
+        b = start_graph_retrieval(query_b, "q")
+        try:
+            assert started_a.wait(_GATE_TIMEOUT_S)
+            assert started_b.wait(_GATE_TIMEOUT_S)
+            c = start_graph_retrieval(query_c, "q")
+            d = start_graph_retrieval(query_d, "q")
+            assert take_graph_if_ready(c) == GraphContext()
+            gate.release.set()
+            assert started_d.wait(_GATE_TIMEOUT_S)
+        finally:
+            gate.release.set()
+        await asyncio.gather(a, b, d)
+        assert c.cancelled()
         assert sorted(gate.ran) == ["a", "b", "d"]  # the dropped query never ran
 
     @pytest.mark.asyncio
@@ -302,9 +327,13 @@ class TestLateDrops:
         assert not [message for _, message in graph_log if "query failed" in message]
 
     @pytest.mark.asyncio
-    async def test_late_drops_are_counted_and_warned_at_most_once_a_minute(
+    async def test_late_drops_warn_once_then_report_at_info_at_most_once_a_minute(
         self, monkeypatch: pytest.MonkeyPatch, graph_log: list[tuple[str, str]]
     ) -> None:
+        # R9-324: a graph backend that is healthy but routinely slower than the store
+        # read drops queries every minute for ever. The first report in the process
+        # is a warning; the later ones are INFO with the counts and the late share,
+        # so the trend stays visible without a warning a minute.
         clock = _FakeClock()
         meter = graph_voice.LateDropMeter(clock=clock)
         monkeypatch.setattr(graph_voice, "_LATE_DROPS", meter)
@@ -315,20 +344,33 @@ class TestLateDrops:
             assert take_graph_if_ready(pending) == GraphContext()
             assert pending.cancelled()
 
+        def take_one_in_time() -> None:
+            ready: asyncio.Future[GraphContext] = loop.create_future()
+            ready.set_result(GraphContext())
+            take_graph_if_ready(ready)
+
+        for _ in range(3):
+            take_one_in_time()
         drop_one()  # the first drop in the process is reported at once
         for seconds in (10.0, 30.0, 59.0):
             clock.now = 1000.0 + seconds
             drop_one()  # within the minute: noted at debug only
+            take_one_in_time()
         clock.now = 1000.0 + 61.0
         drop_one()  # a minute on: one report for the drops since the last one
+        clock.now = 1000.0 + 200.0
+        drop_one()  # and the next, still at INFO
 
-        warnings = [message for level, message in graph_log if level == "WARNING"]
+        reports = [
+            (level, message) for level, message in graph_log if "dropped as late:" in message
+        ]
         debugs = [message for level, message in graph_log if level == "DEBUG"]
-        assert len(debugs) == 5  # every drop is noted at debug
-        assert len(warnings) == 2
-        assert "1 since the last report, 1 in this process" in warnings[0]
-        assert "4 since the last report, 5 in this process" in warnings[1]
-        assert meter.total == 5
+        assert len(debugs) == 6  # every drop is noted at debug
+        assert [level for level, _ in reports] == ["WARNING", "INFO", "INFO"]
+        assert "1 of 4 taken since start (25%), 1 in this process" in reports[0][1]
+        assert "4 of 7 taken since the last report (57%), 5 in this process" in reports[1][1]
+        assert "1 of 1 taken since the last report (100%), 6 in this process" in reports[2][1]
+        assert meter.total == 6
 
     @pytest.mark.asyncio
     async def test_a_ready_query_is_not_a_late_drop(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -487,6 +529,85 @@ class TestFailuresAreLogged:
             loop.set_exception_handler(None)
         assert reported == []
         assert len(graph_warnings) == 1
+
+
+class _BackendTimeoutError(Exception):
+    """Stands in for a graph backend's own error type."""
+
+
+async def _wait_for(predicate: Callable[[], bool]) -> None:
+    """Yield to the loop until ``predicate`` holds; the deadline bounds a FAILURE only."""
+    deadline = time.monotonic() + _GATE_TIMEOUT_S
+    while not predicate():
+        assert time.monotonic() < deadline, "timed out waiting"
+        await asyncio.sleep(0.005)
+
+
+class TestLateFailuresAreLogged:
+    """R9-324: a query that fails after the turn dropped it still logs its cause."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("fresh_pool")
+    async def test_a_running_query_that_fails_after_its_drop_logs_its_type(
+        self, graph_warnings: list[str]
+    ) -> None:
+        # A slow backend: the query is already running when the turn drops it as
+        # late, and only then fails. Without this line the operator sees late drops
+        # and never the error behind them.
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_then_boom(query: str) -> GraphContext:  # noqa: ARG001
+            started.set()
+            assert release.wait(_GATE_TIMEOUT_S)
+            try:
+                raise TimeoutError(_USER_TEXT)
+            except TimeoutError as cause:
+                raise _BackendTimeoutError(_USER_TEXT) from cause
+
+        future = start_graph_retrieval(slow_then_boom, "q")
+        try:
+            assert started.wait(_GATE_TIMEOUT_S)
+            assert take_graph_if_ready(future) == GraphContext()
+            assert future.cancelled()
+        finally:
+            release.set()
+        await _wait_for(lambda: any("query failed" in message for message in graph_warnings))
+        failures = [message for message in graph_warnings if "query failed" in message]
+        assert len(failures) == 1
+        assert "_BackendTimeoutError" in failures[0]
+        assert "TimeoutError" in failures[0]  # the cause's type, the short reason
+        assert _USER_TEXT not in failures[0]  # never the messages: they may hold user text
+
+    @pytest.mark.asyncio
+    async def test_a_failure_names_how_long_the_query_ran(
+        self, monkeypatch: pytest.MonkeyPatch, graph_warnings: list[str]
+    ) -> None:
+        # A backend that times out slowly is told apart from one that refuses at once.
+        ticks = iter([100.0, 112.5])
+        monkeypatch.setattr(graph_voice, "_monotonic", lambda: next(ticks))
+        future = start_graph_retrieval(_boom, "q")
+        await asyncio.wait({future})
+        assert len(graph_warnings) == 1
+        assert "after 12.5 s" in graph_warnings[0]
+        assert "RuntimeError" in graph_warnings[0]
+
+    @pytest.mark.asyncio
+    async def test_a_cause_hidden_with_from_none_is_not_named(
+        self, graph_warnings: list[str]
+    ) -> None:
+        def hides_its_cause(query: str) -> GraphContext:  # noqa: ARG001
+            try:
+                raise KeyError(_USER_TEXT)
+            except KeyError:
+                raise _BackendTimeoutError(_USER_TEXT) from None
+
+        future = start_graph_retrieval(hides_its_cause, "q")
+        await asyncio.wait({future})
+        assert len(graph_warnings) == 1
+        assert "_BackendTimeoutError" in graph_warnings[0]
+        assert "caused by" not in graph_warnings[0]
+        assert _USER_TEXT not in graph_warnings[0]
 
 
 class TestZeroSerialAgainstLatencyTracker:
