@@ -26,7 +26,12 @@ from persona.history import ConversationHistoryManager
 from persona.schema.chunks import PersonaChunk
 from persona.schema.conversation import Conversation, ConversationMessage
 from persona.schema.persona import Persona, PersonaIdentity, RoutingConfig
-from persona_runtime.graph_voice import start_graph_retrieval
+from persona_runtime.graph_voice import (
+    DEFAULT_GRAPH_QUERY_WORKERS,
+    configure_graph_executor,
+    shutdown_graph_executor,
+    start_graph_retrieval,
+)
 from persona_runtime.prompt import (
     GraphContext,
     GraphKnowledgeItem,
@@ -254,6 +259,76 @@ class TestProducerUsesOverlappedGraph:
         # dataclasses.replace works (frozen dc) — the field is a real composable.
         replaced = dataclasses.replace(ctx, graph_retrieval=None)
         assert replaced.graph_retrieval is None
+
+
+class _SignallingStore(_FakeStore):
+    """A persona read that says when it starts and finishes only when released."""
+
+    def __init__(self, started: threading.Event, release: threading.Event) -> None:
+        super().__init__(all_chunks=[_chunk("I am Astrid.")])
+        self._started = started
+        self._release = release
+
+    def get_all(self, persona_id: str, *, include_superseded: bool = False) -> list[PersonaChunk]:
+        self._started.set()
+        assert self._release.wait(_GATE_TIMEOUT_S), "the persona read was never released"
+        return list(self._all)
+
+
+class TestBargeInFreesTheGraphSlot:
+    """R9-324: a turn cut off before it takes the graph gives its queued query back."""
+
+    @pytest.mark.asyncio
+    async def test_a_barge_in_with_a_queued_query_never_runs_it(self) -> None:
+        # One worker, held by another call's query, so this turn's query waits in the
+        # queue. The caller barges in while the turn awaits its persona read, before
+        # the graph is taken. The queued query must never run for a turn that is gone.
+        shutdown_graph_executor()
+        configure_graph_executor(1)
+        other_started = threading.Event()
+        other_release = threading.Event()
+        read_started = threading.Event()
+        read_release = threading.Event()
+        ran: list[str] = []
+
+        def other_call(query: str) -> GraphContext:
+            other_started.set()
+            assert other_release.wait(_GATE_TIMEOUT_S), "the other call was never released"
+            return GraphContext()
+
+        def this_turn(query: str) -> GraphContext:
+            ran.append(query)
+            return _known_graph()
+
+        backend = _ScriptedBackend([StreamChunk(delta="ok"), _final()])
+        ctx = _context(backend, graph_retrieval=this_turn)
+        stores = {**ctx.stores, "identity": _SignallingStore(read_started, read_release)}
+        producer = VoiceModelReplyProducer(dataclasses.replace(ctx, stores=stores))  # type: ignore[arg-type]
+
+        async def speak() -> None:
+            stream = await producer(Transcript(is_final=True, text="help me study", confidence=1.0))
+            _ = [tok async for tok in stream]
+
+        try:
+            held = start_graph_retrieval(other_call, "another call")
+            assert other_started.wait(_GATE_TIMEOUT_S)
+            turn = asyncio.create_task(speak())
+            assert await asyncio.to_thread(read_started.wait, _GATE_TIMEOUT_S)
+            turn.cancel()  # the barge-in
+            with pytest.raises(asyncio.CancelledError):
+                await turn
+            other_release.set()
+            await held
+            # The next query queued behind the dropped one runs; the dropped one never does.
+            assert await start_graph_retrieval(lambda _q: GraphContext(), "next turn") == (
+                GraphContext()
+            )
+        finally:
+            other_release.set()
+            read_release.set()
+            configure_graph_executor(DEFAULT_GRAPH_QUERY_WORKERS)
+            shutdown_graph_executor()
+        assert ran == []
 
 
 class TestK4WindowReachesTheGate:

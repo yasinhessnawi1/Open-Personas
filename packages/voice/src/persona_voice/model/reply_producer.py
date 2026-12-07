@@ -55,7 +55,11 @@ from persona.tools import format_tool_result
 from persona_runtime.activity import dispatch_with_activity
 from persona_runtime.agentic.events import RunEvent
 from persona_runtime.emotional import ConvertMode, FeelingTagConverter
-from persona_runtime.graph_voice import start_graph_retrieval, take_graph_if_ready
+from persona_runtime.graph_voice import (
+    drop_graph_retrieval,
+    start_graph_retrieval,
+    take_graph_if_ready,
+)
 from persona_runtime.graph_window import set_recent_window_from_messages
 from persona_runtime.routing import RoutingContext, classifiers
 from persona_runtime.routing.model_selection import (
@@ -413,50 +417,57 @@ class VoiceModelReplyProducer:
             if ctx.graph_retrieval is not None
             else None
         )
-        # Note this turn's user transcript for the unified-memory write that the
-        # recorder performs on commit (T8 correlation key — D-V5-X). ``synthetic``
-        # rides along (R9-001): an internally-originated prompt (greeting nudge /
-        # narration) must not persist as user speech at the commit boundary.
-        if self._turn_recorder is not None:
-            self._turn_recorder.note_user_message(
-                user_message, synthetic=final_transcript.synthetic
+        try:
+            # Note this turn's user transcript for the unified-memory write that the
+            # recorder performs on commit (T8 correlation key, D-V5-X). ``synthetic``
+            # rides along (R9-001): an internally-originated prompt (greeting nudge /
+            # narration) must not persist as user speech at the commit boundary.
+            if self._turn_recorder is not None:
+                self._turn_recorder.note_user_message(
+                    user_message, synthetic=final_transcript.synthetic
+                )
+
+            routing_context = self._routing_context(user_message)
+            tier = self._choose_tier(routing_context)
+            selection = self._routing.select_model(ctx, tier=tier, routing_context=routing_context)
+            backend = ctx.tier_registry.get(tier)
+            if ctx.intelligent_router is not None and ctx.persona.routing.intelligent.enabled:
+                # Make the gated model primary (no-op when it already is; Spec 23 seam).
+                backend = reorder_primary(backend, selection.model)
+
+            max_tokens = self._max_tokens(backend)
+            # The fast, never-blocking history view (D-V5-3); the slow compaction runs
+            # off the critical path in a background inter-turn task (T8).
+            history = self._history.live_history(ctx.conversation)
+            # Persona-store retrieval runs the bge-small embedder's synchronous,
+            # CPU-bound ``.encode()`` (one recall per variable store, per turn). It MUST
+            # run OFF the event loop or it starves the loop: while inference blocks, the
+            # loop cannot service LiveKit heartbeats or the Deepgram/Cartesia WebSocket
+            # handshakes, which is the live voice incident's root cause (three outbound
+            # connections timing out simultaneously). Both the graph-on and graph-off
+            # paths offload this read via ``asyncio.to_thread`` (the codebase's canonical
+            # CPU-offload primitive, D-02-17). The graph query is not on this pool: it
+            # runs on its own (R9-323), carrying the context copy start_graph_retrieval
+            # makes at kick-off, so it never queues ahead of this read.
+            context = await asyncio.to_thread(
+                self._assembler.retrieve, user_message, history_turns=len(history)
             )
-
-        routing_context = self._routing_context(user_message)
-        tier = self._choose_tier(routing_context)
-        selection = self._routing.select_model(ctx, tier=tier, routing_context=routing_context)
-        backend = ctx.tier_registry.get(tier)
-        if ctx.intelligent_router is not None and ctx.persona.routing.intelligent.enabled:
-            # Make the gated model primary (no-op when it already is — Spec 23 seam).
-            backend = reorder_primary(backend, selection.model)
-
-        max_tokens = self._max_tokens(backend)
-        # The fast, never-blocking history view (D-V5-3); the slow compaction runs
-        # off the critical path in a background inter-turn task (T8).
-        history = self._history.live_history(ctx.conversation)
-        # Persona-store retrieval runs the bge-small embedder's synchronous,
-        # CPU-bound ``.encode()`` (one recall per variable store, per turn). It MUST
-        # run OFF the event loop or it starves the loop: while inference blocks, the
-        # loop cannot service LiveKit heartbeats or the Deepgram/Cartesia WebSocket
-        # handshakes, which is the live voice incident's root cause (three outbound
-        # connections timing out simultaneously). Both the graph-on and graph-off
-        # paths offload this read via ``asyncio.to_thread`` (the codebase's canonical
-        # CPU-offload primitive, D-02-17). The graph query is not on this pool: it
-        # runs on its own (R9-323), carrying the context copy start_graph_retrieval
-        # makes at kick-off, so it never queues ahead of this read.
-        context = await asyncio.to_thread(
-            self._assembler.retrieve, user_message, history_turns=len(history)
-        )
-        # The R1-soft override directive for this turn (from the single classify
-        # above). HARD already returned via the bypass, so only SOFT carries a
-        # directive here and NONE is ``None`` — byte-identical, R0 floor intact.
-        safety_directive = safety_verdict.soft_directive
-        if graph_task is not None:
             # K3-D-6 — GENUINE overlap: the off-thread retrieval above gave the
             # concurrently-running graph query a window to finish in. We take the
             # graph only if it is ready by now; otherwise the turn proceeds
             # graph-off (additive). Zero NEW serial work on the TTFT path.
-            graph = take_graph_if_ready(graph_task)
+            graph = take_graph_if_ready(graph_task) if graph_task is not None else None
+        finally:
+            # R9-324: a turn that ends before the take (a barge-in cancels it at the
+            # await above, or an error) gives its query up, so a query still queued
+            # never takes a graph worker for a turn that is gone. A no-op once taken.
+            if graph_task is not None:
+                drop_graph_retrieval(graph_task)
+        # The R1-soft override directive for this turn (from the single classify
+        # above). HARD already returned via the bypass, so only SOFT carries a
+        # directive here and NONE is ``None``: byte-identical, R0 floor intact.
+        safety_directive = safety_verdict.soft_directive
+        if graph is not None:
             prompt = self._assembler.build(
                 user_message,
                 history=history,
