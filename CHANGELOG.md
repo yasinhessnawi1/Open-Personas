@@ -161,6 +161,18 @@ Per-spec entries are added by the close-out phase of each spec.
   names exactly one; from two or more it still shows no link rather than guess. A summary
   only knows the conversations its memories were tagged with: memories from a run, or older
   ones saved before that tagging, add no conversation to it.
+- **Moving an old community install to the managed database no longer fails on Windows
+  because a file was still held for a moment (R9-332).** Once everything is imported, the
+  old SQLite file and Chroma folder are renamed to `*.migrated-<time>`. They are closed
+  first, but Windows can keep them held a moment longer (SQLite, or an antivirus or
+  indexing scan), and the refused rename failed the start of an install whose import had
+  already finished. The rename now tries again for up to about 3.5 seconds on Windows
+  before it gives up, and the Chroma folder is renamed before the SQLite file: if the folder
+  is still held after that, the SQLite file stays, and the next start resumes the finished
+  import and renames what is left. The Windows CI test of that rename, which failed now and
+  then, renames the same way. Separately, a test that a new persona's `updated_at` equals its
+  `created_at` now checks they are exactly equal (R9-329): the one failure reported came
+  from a branch commit from before the create stopped moving `updated_at`.
 - **The conversation forget says what it keeps, and two of its edges are closed (R9-311).**
   The delete dialog said a fact "also learned elsewhere stays", which read as if nothing of
   the forgotten conversation stayed. It now says the fact stays because something else in
