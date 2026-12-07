@@ -104,9 +104,11 @@ def _conversation_id(origin: NodeProvenance) -> str | None:
     (the panel routes a run or a task leg by ``interaction_kind`` instead, R9-328).
 
     An episodic consolidation entry names no interaction, only the conversations its window
-    was made from (``conversation_ids``, R9-325). When the window had exactly one, that is
-    where the fact came from and it links there (R9-330); with two or more there is no single
-    source, so no link rather than a guess.
+    was made from (``conversation_ids``, R9-325). That list counts only the window's chunks
+    stamped with a conversation id: an agentic run's summary chunk and an older unstamped
+    chunk add nothing to it. When it names exactly one conversation, the fact links there
+    (R9-330), even if the window also held such unstamped chunks; with two or more there is no
+    single source, so no link rather than a guess.
     """
     if origin.interaction_kind not in (None, InteractionKind.CONVERSATION.value):
         return None
@@ -127,37 +129,64 @@ def _origin(trail: Sequence[NodeProvenance]) -> NodeProvenance:
     return next((p for p in trail if p.grounding), trail[0])
 
 
-def _stored_origin(provenance: object, *, node_id: str) -> NodeProvenance | None:
-    """The origin of a trail read straight from ``graph_nodes.provenance``, or ``None``.
+def _stored_trail(provenance: object, *, node_id: str) -> list[NodeProvenance] | None:
+    """A trail read straight from ``graph_nodes.provenance``, or ``None`` if it can't be read.
 
-    A row whose trail cannot be read (not a list, empty, or an entry that is not a
-    :class:`NodeProvenance`) has no origin to show. The caller then lists the memory without
-    a source link instead of failing the whole list, and the bad row is logged.
+    A row whose trail is not a list, is empty, or holds an entry that is not a
+    :class:`NodeProvenance` has no origin to show. The caller then lists the memory without a
+    source link instead of failing the whole list, and the bad row is logged.
+
+    The log names only where each entry failed and why (its location and error type), never
+    the error's message: pydantic repeats the bad input there, and an entry's grounding is the
+    user's own words, which must not outlive a forget or an erasure in a log sink.
     """
     if not isinstance(provenance, list) or not provenance:
         _LOG.warning("memory origin unreadable", node_id=node_id, reason="no provenance entries")
         return None
-    try:
-        trail = [NodeProvenance.model_validate(entry) for entry in provenance]
-    except ValidationError as exc:
-        _LOG.warning(
-            "memory origin unreadable", node_id=node_id, reason="invalid entry", error=str(exc)
-        )
-        return None
-    return _origin(trail)
+    trail: list[NodeProvenance] = []
+    for index, entry in enumerate(provenance):
+        try:
+            trail.append(NodeProvenance.model_validate(entry))
+        except ValidationError as exc:
+            errors = [
+                {"loc": err["loc"], "type": err["type"]}
+                for err in exc.errors(include_input=False, include_url=False, include_context=False)
+            ]
+            _LOG.warning(
+                "memory origin unreadable",
+                node_id=node_id,
+                reason="invalid entry",
+                entry_index=index,
+                errors=errors,
+            )
+            return None
+    return trail
 
 
-def persona_memory_item(row: Mapping[Any, Any]) -> PersonaMemoryItem:
-    """One persona Memories modal row, its origin read the way the Memory panel reads it.
+def _persona_origin(trail: Sequence[NodeProvenance], persona_id: str) -> NodeProvenance:
+    """The origin a persona's own Memories list shows: its own first grounded entry.
+
+    A node can carry entries from several personas, and the node's origin (:func:`_origin`)
+    may be another persona's conversation, run or task. In persona X's list the source should
+    be where X learned it, so X's first grounded entry is preferred, and the node's origin is
+    the fallback when X has none (R9-331). The Memory panel keeps the node's origin.
+    """
+    own = next((p for p in trail if p.persona_id == persona_id and p.grounding), None)
+    return own if own is not None else _origin(trail)
+
+
+def persona_memory_item(row: Mapping[Any, Any], *, persona_id: str) -> PersonaMemoryItem:
+    """One row of persona ``persona_id``'s Memories modal, its origin read as Memory reads it.
 
     The modal used to call an origin a conversation when its id started with ``"conv"``
-    (R9-331). It now takes the same origin entry as :func:`node_detail` (the first grounded
-    one) and the same conversation rule (:func:`_conversation_id`), and passes
+    (R9-331). It now picks the persona's own first grounded entry (:func:`_persona_origin`),
+    applies the Memory panel's conversation rule (:func:`_conversation_id`), and passes
     ``interaction_id`` and ``interaction_kind`` through so the web routes a run or a task leg
     to its page as the panel does (R9-328).
     """
     node_id = str(row["id"])
-    origin = _stored_origin(row["provenance"], node_id=node_id)
+    trail = _stored_trail(row["provenance"], node_id=node_id)
+    origin = None if trail is None else _persona_origin(trail, persona_id)
     return PersonaMemoryItem(
         id=node_id,
         name=str(row["concept_name"]),

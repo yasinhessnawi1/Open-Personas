@@ -608,8 +608,25 @@ def test_a_gist_with_an_empty_window_links_to_none() -> None:
     assert detail.origin.conversation_id is None
 
 
-def test_an_interaction_id_still_wins_over_a_window() -> None:
+def test_a_conversation_interaction_id_wins_over_a_window() -> None:
     """The window is read only when the entry names no interaction of its own."""
+    entry = NodeProvenance(
+        source=WriteSource.PERSONA_SELF,
+        interaction_id="conv_1",
+        interaction_kind="conversation",
+        written_at=NOW,
+        conversation_ids=("conv_x",),
+    )
+    store = _FakeStore([_node("hub", provenance=[entry])], [])
+
+    detail = memory_service.node_detail(store, "u1", "hub")  # type: ignore[arg-type]
+
+    assert detail is not None
+    assert detail.origin.conversation_id == "conv_1"
+
+
+def test_a_non_conversation_kind_never_links_through_its_window() -> None:
+    """A run's entry is not a chat, whatever conversations its window lists."""
     entry = NodeProvenance(
         source=WriteSource.PERSONA_SELF,
         interaction_id="run-7",

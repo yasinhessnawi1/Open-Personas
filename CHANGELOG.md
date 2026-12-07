@@ -155,9 +155,12 @@ Per-spec entries are added by the close-out phase of each spec.
   The persona page's Memories list called a memory's source a conversation when its id
   started with "conv", so a memory learned in a run or a task never linked anywhere. It now
   reads the source the way the Memory panel does: a conversation opens its chat, a run its
-  run and a task its task, and a source with no page shows no link. A fact made from a
-  summary of past conversations now links to the conversation when the summary came from
-  exactly one; from two or more it still shows no link rather than guess.
+  run and a task its task, and a source with no page shows no link. When several personas
+  learned the same memory, each persona's list shows where that persona learned it. A fact
+  made from a summary of past conversations now links to the conversation when the summary
+  names exactly one; from two or more it still shows no link rather than guess. A summary
+  only knows the conversations its memories were tagged with: memories from a run, or older
+  ones saved before that tagging, add no conversation to it.
 - **The conversation forget says what it keeps, and two of its edges are closed (R9-311).**
   The delete dialog said a fact "also learned elsewhere stays", which read as if nothing of
   the forgotten conversation stayed. It now says the fact stays because something else in

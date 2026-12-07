@@ -1204,8 +1204,9 @@ async def list_persona_memories(
             .all()
         )
     # Each origin is read as the Memory panel reads it (R9-331): the kind decides whether
-    # it is a conversation, a run or a task leg, never the spelling of its id.
-    items = [memory_service.persona_memory_item(r) for r in rows]
+    # it is a conversation, a run or a task leg, never the spelling of its id. The source
+    # shown is this persona's own where it has one.
+    items = [memory_service.persona_memory_item(r, persona_id=persona_id) for r in rows]
     return PersonaMemoriesResponse(
         available=True,
         total=int(total_row.n) if total_row is not None else len(items),
