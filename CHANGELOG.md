@@ -156,12 +156,18 @@ Per-spec entries are added by the close-out phase of each spec.
   never logged, so a graph backend that timed out slowly showed only as late drops. The
   failure line now sits on the worker pool's own future, so every failed query is logged
   once, late or not, with its error type, the types of its causes (`caused by
-  TimeoutError`) and how long it ran; never the error messages, which can hold the caller's
-  words. Dropping a query that is still queued now cancels it in the pool at once, where
-  before a worker that freed up before the turn's next await could still run it. The
-  "dropped as late" report is a warning the first time in a process and then INFO, at most
-  once a minute, with the late share of the queries taken since the last report, so a
-  healthy but slower graph backend no longer warns every minute for ever.
+  TimeoutError`, at most three) and how long it ran apart from how long it waited for a
+  worker (`after running 0.0 s (queued 1.5 s)`), so a fast refusal queued behind a slow
+  query no longer looks like a slow backend. It never logs the error messages, which can
+  hold the caller's words. A query the turn no longer wants is cancelled in the pool at
+  once: one dropped as late, where before a worker that freed up before the turn's next
+  await could still run it, and one left behind by a turn that ended before it took the
+  graph (a barge-in), which before still took a worker. The "dropped as late" report comes
+  at most once a minute: a warning the first time in a process, then a warning only when
+  at least 80% of at least 10 queries taken since the last report were late, and INFO
+  otherwise, with the late share in each. So a healthy but slightly slower graph backend
+  no longer warns every minute for ever, and one that becomes slow later still warns.
+  Only a query that answered in time counts as taken in time in that share.
   `PERSONA_VOICE_GRAPH_QUERY_WORKERS` takes its default from the runtime pool's own, so the
   documented and the actual default cannot drift apart.
 - **A model call is one request to the provider, not up to three (R9-336).** The chat

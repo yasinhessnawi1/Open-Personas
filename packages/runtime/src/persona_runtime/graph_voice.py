@@ -24,10 +24,14 @@ whose result may be dropped must not queue ahead of it when the shared pool is
 full. A failed query logs its exception type once and is always read, so a
 barge-in never leaves an unread error behind; the log sits on the pool's own
 future (R9-324), so a query that fails after its turn dropped it still names its
-cause. A query dropped as late is cancelled in the pool at once, so a queued one
-never takes a worker for a turn that has moved on, and the drops are counted and
-reported (:class:`LateDropMeter`) so an operator can see graph memory going off
-under a slow graph backend.
+cause and how long it ran apart from how long it waited. A query the turn no
+longer wants is cancelled in the pool at once: one dropped as late at prompt
+assembly (:func:`take_graph_if_ready`), and one left behind by a turn that ended
+before assembly, such as a barge-in (:func:`drop_graph_retrieval`, which the
+caller runs on every exit). So a queued query never takes a worker for a turn
+that has moved on. The late drops are counted and reported
+(:class:`LateDropMeter`) so an operator can see graph memory going off under a
+slow graph backend.
 """
 
 from __future__ import annotations
@@ -38,6 +42,7 @@ import functools
 import math
 import threading
 import time
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
 
@@ -56,6 +61,7 @@ __all__ = [
     "VOICE_NODE_BUDGET",
     "LateDropMeter",
     "configure_graph_executor",
+    "drop_graph_retrieval",
     "shutdown_graph_executor",
     "start_graph_retrieval",
     "take_graph_if_ready",
@@ -81,10 +87,17 @@ DEFAULT_GRAPH_QUERY_WORKERS = 2
 #: The shortest gap between two late-drop reports (:class:`LateDropMeter`).
 _LATE_DROP_REPORT_INTERVAL_S = 60.0
 
+#: A late-drop report after the first is a warning only when at least this share
+#: of the queries taken since the last report were late (:class:`LateDropMeter`)...
+_LATE_SHARE_WARNING = 0.8
+
+#: ...out of at least this many, so a quiet minute with a handful of turns does not warn.
+_LATE_SHARE_MIN_TAKES = 10
+
 #: How many links of a failure's cause chain its log line names (types only).
 _MAX_CAUSES_LOGGED = 3
 
-#: The clock a failed query's run time is measured with; a seam for the tests.
+#: The clock a failed query's queue and run times are measured with; a seam for the tests.
 _monotonic = time.monotonic
 
 # Lazily created so importing this module starts no threads, and replaced after a
@@ -93,10 +106,17 @@ _GRAPH_POOL: ThreadPoolExecutor | None = None
 _GRAPH_POOL_WORKERS = DEFAULT_GRAPH_QUERY_WORKERS
 _GRAPH_POOL_LOCK = threading.Lock()
 
-# The pool's future behind each voice graph future still in flight, so a late
-# drop cancels a queued query in the pool at once (R9-324). Read and written on
-# the event loop's thread only; an entry is removed when its future is done.
-_POOL_FUTURES: dict[asyncio.Future[GraphContext], concurrent.futures.Future[GraphContext]] = {}
+# The pool's future behind each voice graph future still in flight, so a dropped
+# query is cancelled in the pool at once (R9-324). Read and written on the event
+# loop's thread only; an entry is removed when its future is done. Both sides are
+# weak, so an entry also goes once nothing holds the turn's future, as when the
+# loop closes before a running query ends and the done callback never runs. The
+# pool future must be weak too: its own done callbacks hold the turn's future, so
+# a strong value would keep its key alive for ever. While it matters the pool
+# future is alive: the pool holds a queued one, the turn's future a pending one.
+_POOL_FUTURES: weakref.WeakKeyDictionary[
+    asyncio.Future[GraphContext], weakref.ref[concurrent.futures.Future[GraphContext]]
+] = weakref.WeakKeyDictionary()
 
 
 def configure_graph_executor(max_workers: int) -> None:
@@ -144,11 +164,17 @@ class LateDropMeter:
     Every drop is noted at debug. A report goes out at the first drop, then at
     most once per ``interval_s`` while drops keep coming, naming how many of the
     queries taken since the last report were late, their share, and the drops in
-    the whole process. The first report in a process is a warning: graph memory
-    is going off on some calls. The later ones are INFO (R9-324), because a graph
-    backend that is healthy but routinely slower than the turn's store read
-    drops some queries every minute for ever; the share shows whether that is a
-    few turns or most of them. A failing backend still warns on every failure.
+    the whole process. Only a query that answered in time counts as taken in
+    time: a failed or cancelled one gave its turn no graph either.
+
+    The first report in a process is a warning: graph memory is going off on
+    some calls. After that a report is a warning only when at least
+    :data:`_LATE_SHARE_WARNING` of at least :data:`_LATE_SHARE_MIN_TAKES` queries
+    were late, so graph memory was off for most turns, and INFO otherwise
+    (R9-324). A backend that is healthy but routinely a little slower than the
+    turn's store read drops some queries every minute for ever, and does not
+    warn every minute; one that becomes slow later still warns, even if it never
+    fails. A failing backend also warns on every failure.
     """
 
     def __init__(
@@ -172,7 +198,7 @@ class LateDropMeter:
         return self._total
 
     def note_in_time(self) -> None:
-        """Record one query that was done by prompt assembly (the share's denominator)."""
+        """Record one query that answered by prompt assembly (the share's denominator)."""
         with self._lock:
             self._taken_since += 1
 
@@ -198,6 +224,7 @@ class LateDropMeter:
 
     @staticmethod
     def _report(*, late: int, taken: int, total: int, first: bool) -> None:
+        mostly_late = taken >= _LATE_SHARE_MIN_TAKES and late >= _LATE_SHARE_WARNING * taken
         message = (
             "voice graph queries dropped as late: {late} of {taken} taken since {since} "
             "({share}%), {total} in this process; those turns ran graph-off"
@@ -209,7 +236,7 @@ class LateDropMeter:
             "share": round(100 * late / taken),
             "total": total,
         }
-        if first:
+        if first or mostly_late:
             _log.warning(message, **fields)
         else:
             _log.info(message, **fields)
@@ -264,9 +291,9 @@ def start_graph_retrieval(
     """
     loop = asyncio.get_running_loop()
     call = functools.partial(contextvars.copy_context().run, graph_retrieval, query)
-    started = _monotonic()
+    timing = _QueryTiming(submitted=_monotonic())
     try:
-        pool_future = _graph_pool().submit(call)
+        pool_future = _graph_pool().submit(_run_timed, timing, call)
     except RuntimeError:
         # "cannot schedule new futures after shutdown": the process is closing.
         _log.debug("voice graph pool closed at kick-off; the turn runs graph-off")
@@ -276,9 +303,9 @@ def start_graph_retrieval(
     # On the pool's future, so the outcome is read even after the turn has
     # dropped the query (R9-324). Registered before the wrap, so the line is
     # written before the loop's future completes.
-    pool_future.add_done_callback(functools.partial(_log_failure, started=started))
+    pool_future.add_done_callback(functools.partial(_log_failure, timing=timing))
     future = asyncio.wrap_future(pool_future, loop=loop)
-    _POOL_FUTURES[future] = pool_future
+    _POOL_FUTURES[future] = weakref.ref(pool_future)
     future.add_done_callback(_settle)
     return future
 
@@ -300,19 +327,56 @@ def take_graph_if_ready(task: asyncio.Future[GraphContext]) -> GraphContext:
     drop is counted by the process's :class:`LateDropMeter`.
     """
     if task.done():
-        _LATE_DROPS.note_in_time()
         if task.cancelled() or task.exception() is not None:
             return GraphContext()
+        _LATE_DROPS.note_in_time()
         return task.result()
     # Not ready by assembly time: drop the graph for this turn. Cancelling marks
     # the future done (nothing is left unread) and stops a queued query; an
     # owner-scoped read has no side effects, so one already running may finish.
-    pool_future = _POOL_FUTURES.pop(task, None)
+    _cancel(task)
+    _LATE_DROPS.note()
+    return GraphContext()
+
+
+def drop_graph_retrieval(task: asyncio.Future[GraphContext]) -> None:
+    """Give up a query the turn will never take (R9-324). Safe to call on any exit.
+
+    A turn can end before prompt assembly: a barge-in cancels it at an await, or
+    an error ends it. Its query would still take a worker in the small pool once
+    one frees up. The caller runs this in a ``finally`` around the window between
+    :func:`start_graph_retrieval` and :func:`take_graph_if_ready`: a query still
+    queued is cancelled in the pool at once and never runs; one already running
+    finishes and is ignored. It is not a late drop, so it is not counted. A query
+    already finished or taken is left as it is.
+    """
+    if not task.done():
+        _cancel(task)
+
+
+def _cancel(task: asyncio.Future[GraphContext]) -> None:
+    """Cancel the pool's future now, then the turn's, so no worker can pick it up after."""
+    pool_ref = _POOL_FUTURES.pop(task, None)
+    pool_future = pool_ref() if pool_ref is not None else None
     if pool_future is not None:
         pool_future.cancel()
     task.cancel()
-    _LATE_DROPS.note()
-    return GraphContext()
+
+
+class _QueryTiming:
+    """When a query was handed to the pool and when a worker began it."""
+
+    __slots__ = ("started", "submitted")
+
+    def __init__(self, *, submitted: float) -> None:
+        self.submitted = submitted
+        self.started: float | None = None
+
+
+def _run_timed(timing: _QueryTiming, call: Callable[[], GraphContext]) -> GraphContext:
+    """Note when a worker begins the query, then run it (in the worker thread)."""
+    timing.started = _monotonic()
+    return call()
 
 
 def _settle(future: asyncio.Future[GraphContext]) -> None:
@@ -327,22 +391,28 @@ def _settle(future: asyncio.Future[GraphContext]) -> None:
         future.exception()
 
 
-def _log_failure(future: concurrent.futures.Future[GraphContext], *, started: float) -> None:
-    """Log a failed query by its type, its causes' types and its run time. Never raises.
+def _log_failure(future: concurrent.futures.Future[GraphContext], *, timing: _QueryTiming) -> None:
+    """Log a failed query by its type, its causes' types and its times. Never raises.
 
-    Runs on the pool's future, in the worker thread that finished the query, so
-    a query that fails after its turn dropped it as late is logged too. Only
-    types are logged, never a message: it could carry the caller's words.
+    Runs on the pool's future, as a rule in the worker thread that finished the
+    query, so a query that fails after its turn dropped it as late is logged too.
+    The run time starts when a worker began the query, so a fast refusal queued
+    behind a slow query is not mistaken for a slow backend; the queue time is
+    logged beside it. Only types are logged, never a message: it could carry
+    the caller's words.
     """
     try:
         if future.cancelled():
             return
         error = future.exception()
         if error is not None:
+            ended = _monotonic()
+            started = timing.started if timing.started is not None else ended
             _log.warning(
-                "voice graph query failed after {elapsed:.1f} s; the turn runs graph-off "
-                "({error}{causes})",
-                elapsed=_monotonic() - started,
+                "voice graph query failed after running {ran:.1f} s (queued {queued:.1f} s); "
+                "the turn runs graph-off ({error}{causes})",
+                ran=ended - started,
+                queued=started - timing.submitted,
                 error=type(error).__name__,
                 causes="".join(f", caused by {name}" for name in _cause_types(error)),
             )
