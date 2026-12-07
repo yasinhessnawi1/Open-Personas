@@ -158,10 +158,14 @@ Per-spec entries are added by the close-out phase of each spec.
   showed the generic error line and a Retry. The turn's outcome is now saved on its reply:
   its saved event log ends with a `turn_outcome` entry, and the chat reads it after a
   refresh, and after a dropped stream, which now reloads the saved conversation when the
-  turn has already ended. No migration: the entry rides the existing `stream_events`
-  column (served as `events`). When the conversation itself was deleted mid-stream there
-  is no reply left to read, so that case still cannot show the notice. Nothing about what
-  a turn is charged changes.
+  turn has already ended. That reload happens only once the stream had delivered
+  something: a request that never reached the server keeps the unsent message on screen
+  instead. A turn that completed cleanly behind a dropped stream no longer shows the
+  error line and a Retry under the full answer. The conversation GET now serves each
+  message's `streaming_status` (how its turn ended) for this. No migration: the entry
+  rides the existing `stream_events` column (served as `events`). When the conversation
+  itself was deleted mid-stream there is no reply left to read, so that case still cannot
+  show the notice. Nothing about what a turn is charged changes.
 - **A model call is one request to the provider, not up to three (R9-336).** The chat
   backends and the OpenAI, OpenRouter and NVIDIA image backends built their `openai` and
   `anthropic` SDK clients with the SDK's default of two automatic retries, so a failing

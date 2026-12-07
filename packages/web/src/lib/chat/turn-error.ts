@@ -90,6 +90,20 @@ export function persistedTurnOutcome(
 interface SavedTurnLike {
   role: string;
   turnOutcome?: string;
+  streamingStatus?: string;
+}
+
+/**
+ * Whether the conversation's saved tail reply is a turn that finished cleanly
+ * (R9-333 review). A reconcile after a dropped stream uses it to clear the
+ * failure it assumed when the stream broke: the answer is all there, and a
+ * Retry would run (and charge) the turn again.
+ */
+export function savedTurnEndedCleanly(
+  messages: readonly SavedTurnLike[],
+): boolean {
+  const tail = messages.at(-1);
+  return tail?.role === "assistant" && tail.streamingStatus === "complete";
 }
 
 /**

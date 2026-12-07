@@ -301,3 +301,43 @@ describe("persistedToView: the saved turn outcome", () => {
     expect(v.turnOutcome).toBeUndefined();
   });
 });
+
+/**
+ * PR #70 review: the saved row's terminal status rides into the view, so a
+ * reconcile after a dropped stream can tell a turn that finished cleanly from
+ * one that failed.
+ */
+describe("persistedToView: the saved streaming status", () => {
+  it("carries the saved status of a streamed reply", () => {
+    const v = persistedToView({
+      id: "m1",
+      role: "assistant",
+      content: "x",
+      events: [{ kind: "text", delta: "x" }],
+      streaming_status: "complete",
+    });
+    expect(v.streamingStatus).toBe("complete");
+  });
+
+  it("carries it on a text-only row too", () => {
+    const v = persistedToView({
+      id: "m1",
+      role: "assistant",
+      content: "x",
+      events: null,
+      streaming_status: "error",
+    });
+    expect(v.streamingStatus).toBe("error");
+  });
+
+  it("leaves it absent when the row has none", () => {
+    const v = persistedToView({
+      id: "u1",
+      role: "user",
+      content: "hi",
+      events: null,
+      streaming_status: null,
+    });
+    expect("streamingStatus" in v).toBe(false);
+  });
+});

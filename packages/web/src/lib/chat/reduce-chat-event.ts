@@ -231,6 +231,8 @@ export interface PersistedMessage {
   events?: Record<string, unknown>[] | null;
   /** Spec C0: the persona started this message itself (the durable half of the badge). */
   originated?: boolean;
+  /** R9-333: how the saved turn ended (`complete`, `error`, ...); null when it has none. */
+  streaming_status?: string | null;
 }
 
 /**
@@ -248,9 +250,21 @@ export function persistedToView(m: PersistedMessage): ChatMessageView {
   // Spec C0: only ever set on a row the persona started; left absent otherwise so the
   // text-only view stays byte-exact for every ordinary reply (criterion 5).
   const originated = m.originated ? true : undefined;
+  // R9-333: carried only when the row has one, so a status-less row (a user
+  // message, a legacy row) keeps its exact text-only view.
+  const status = m.streaming_status
+    ? { streamingStatus: m.streaming_status }
+    : {};
   const events = m.events;
   if (!events || events.length === 0) {
-    return { id: m.id, role: m.role, content: m.content, tier, originated };
+    return {
+      id: m.id,
+      role: m.role,
+      content: m.content,
+      tier,
+      originated,
+      ...status,
+    };
   }
   let view: ChatMessageView = {
     id: m.id,
@@ -274,6 +288,7 @@ export function persistedToView(m: PersistedMessage): ChatMessageView {
     ...view,
     streaming: false,
     working: false,
+    ...status,
     ...(turnOutcome ? { turnOutcome } : {}),
   };
 }

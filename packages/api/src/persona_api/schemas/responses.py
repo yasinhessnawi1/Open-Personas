@@ -419,6 +419,13 @@ class MessageView(_Output):
     # conversation can badge it the way the live stream does; ``False`` on every reply
     # and on every row written before the column existed (NOT NULL DEFAULT false).
     originated: bool = False
+    # R9-333: how this streamed turn ended (``messages.streaming_status``:
+    # ``complete``, ``error``, ``cancelled`` or ``interrupted``; ``running`` while it
+    # streams). A web client that lost the stream reads it after its reconcile to tell
+    # a reply that finished cleanly from one that failed. Null on user/system/tool
+    # rows and on rows written outside a streamed turn (the nullable-additive
+    # precedent of ``tier_used``).
+    streaming_status: str | None = None
 
 
 class ConversationDetail(_Output):

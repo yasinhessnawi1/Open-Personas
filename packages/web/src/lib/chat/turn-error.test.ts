@@ -3,6 +3,7 @@ import type { ChatMessageView } from "@/components/chat/message-element";
 import {
   isAnswerDelivered,
   parseTurnError,
+  savedTurnEndedCleanly,
   savedTurnError,
   TURN_UNSAVED,
   turnRetryAllowed,
@@ -143,5 +144,26 @@ describe("savedTurnError", () => {
     const other: ChatMessageView = { ...delivered, turnOutcome: "other" };
     expect(savedTurnError(conversation(user, other))).toBeNull();
     expect(savedTurnError(conversation())).toBeNull();
+  });
+});
+
+describe("savedTurnEndedCleanly", () => {
+  const user: ChatMessageView = { id: "u1", role: "user", content: "hello" };
+  const reply = (streamingStatus?: string): ChatMessageView => ({
+    id: "m1",
+    role: "assistant",
+    content: "the whole answer",
+    streamingStatus,
+  });
+
+  it("is true for a tail reply that completed", () => {
+    expect(savedTurnEndedCleanly([user, reply("complete")])).toBe(true);
+  });
+
+  it("is false for a failed, unknown or missing tail reply", () => {
+    expect(savedTurnEndedCleanly([user, reply("error")])).toBe(false);
+    expect(savedTurnEndedCleanly([user, reply()])).toBe(false);
+    expect(savedTurnEndedCleanly([user])).toBe(false);
+    expect(savedTurnEndedCleanly([])).toBe(false);
   });
 });
