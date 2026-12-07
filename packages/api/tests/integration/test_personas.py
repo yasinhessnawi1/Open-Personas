@@ -270,10 +270,16 @@ def test_consent_is_rls_scoped(client: tuple[TestClient, str]) -> None:
 
 
 def test_updated_at_matches_created_at_on_create(client: tuple[TestClient, str]) -> None:
-    """A freshly created row's ``updated_at`` is pinned to ``created_at`` (same INSERT txn).
+    """A freshly created row's ``updated_at`` equals its ``created_at``, to the microsecond.
 
-    Both columns share ``server_default=func.now()``; Postgres' ``now()`` is stable
-    within one transaction, so a single INSERT stamps them identically.
+    Both columns share ``server_default=func.now()``, and Postgres' ``now()`` is stable
+    within one transaction, so the create's INSERT stamps them identically. The create
+    writes the row once more, in a later transaction, after the identity is indexed (it
+    sets ``create_complete``, R9-293); that UPDATE sets ``updated_at`` to itself, so the
+    column's ``onupdate`` cannot move it. R9-329: this test failed once with the two
+    1.45 s apart, on an R9-293 branch commit (154b6cd8) from before that UPDATE kept the
+    stamp. The old tolerance of one second let that regression pass whenever indexing
+    took less, so the test asserts equality.
     """
     c, uid = client
     resp = c.post("/v1/personas", json={"yaml": _VALID_YAML}, headers=_auth(uid))
@@ -281,7 +287,7 @@ def test_updated_at_matches_created_at_on_create(client: tuple[TestClient, str])
     body = resp.json()
     created = _parse_ts(body["created_at"])
     updated = _parse_ts(body["updated_at"])
-    assert abs((updated - created).total_seconds()) < 1.0
+    assert updated == created
 
 
 def test_updated_at_bumps_on_yaml_patch(client: tuple[TestClient, str]) -> None:
