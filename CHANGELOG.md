@@ -156,18 +156,26 @@ Per-spec entries are added by the close-out phase of each spec.
   call could reach the provider three times before the model chain saw it. The chain is
   meant to be the only thing that retries (D-20-10): it now is. Every one of those clients
   is built with `max_retries=0`, and a failed attempt reaches the chain and the meter
-  instead of being hidden inside the SDK. A failing provider now fails faster.
+  instead of being hidden inside the SDK. The chain now also retries what the SDKs did: a
+  408 request timeout is retried (and then tries the next model, where before it ended
+  the whole chain), and a provider's `x-should-retry` header decides whether the same
+  model is tried again.
   A model used on its own now goes through the same chain, as a chain of one, so it keeps
-  one retry and its failed tries are recorded like any other: a tier of one model
+  its retries and its failed tries are recorded like any other: a tier of one model
   (`PERSONA_<TIER>_MODELS` with one entry, the legacy per-tier settings, the default
   model, a free tier of one model), `PERSONA_IMAGEGEN_MODELS` with one entry or the legacy
-  image settings, the `PERSONA_AUTHORING_MODEL` override and `persona chat`. When that one
-  model fails for good it raises the same error it did before, so error pages and messages
-  do not change. Being in a chain does bring the chain's other guards to these models: an
-  empty reply is retried once and then fails instead of coming back blank, a reply stuck
-  repeating itself fails (or is cut off mid-stream), and a streamed reply shows its
-  reasoning only once the answer starts. Local models (Ollama, local Hugging Face) and fal
-  image models stay as they were.
+  image settings, the `PERSONA_AUTHORING_MODEL` override and `persona chat`. A chain of
+  one retries its model twice, waiting a little longer each time, and waits out a rate
+  limit that asks for up to 10 seconds; a longer wait fails at once (the SDK used to wait
+  up to 60). A longer chain still retries each model once and then moves to the next.
+  When that one model fails for good it raises the same error it did before, so error
+  pages and messages do not change, and its log line says no fallback is configured
+  without quoting the provider's reply. Being in a chain brings the chain's other guards
+  to these models: an empty reply is retried and then fails instead of coming back blank,
+  and a reply stuck repeating itself fails (or is cut off mid-stream). An empty reply
+  after the turn has already run tools or shown text no longer fails the turn: it keeps
+  what was shown, so retrying does not run the tools again. Local models (Ollama, local
+  Hugging Face) and fal image models stay as they were.
 - **The conversation forget says what it keeps, and two of its edges are closed (R9-311).**
   The delete dialog said a fact "also learned elsewhere stays", which read as if nothing of
   the forgotten conversation stayed. It now says the fact stays because something else in

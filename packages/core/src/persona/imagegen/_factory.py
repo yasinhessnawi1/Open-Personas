@@ -34,6 +34,7 @@ from typing import TYPE_CHECKING
 
 from pydantic import SecretStr
 
+from persona.backends.config import LOCAL_PROVIDERS
 from persona.backends.credentials import (
     ProviderCredentialResolver,
     filter_openrouter_free_mode,
@@ -77,14 +78,11 @@ failure modes verbatim — same ``reason`` codes, same context shape — so
 operator-facing surfaces stay symmetric across chat and image-gen.
 """
 
-_LOCAL_PROVIDERS_REJECTED: frozenset[str] = frozenset({"local", "ollama"})
-"""D-20-18 — same EXPLICIT REJECT set as the chat-side parser.
-
-``local`` / ``ollama`` have no image-backend implementations either, but
-we keep the explicit reject here so the error class
-(:class:`LocalProviderInModelsListError`) and ``hint`` carry forward
-consistently across surfaces.
-"""
+# D-20-18: the same explicit reject set as the chat-side parser (the one
+# :data:`persona.backends.config.LOCAL_PROVIDERS`). ``local`` / ``ollama`` have no
+# image-backend implementations either, but the explicit reject keeps the error
+# class (:class:`LocalProviderInModelsListError`) and ``hint`` consistent across
+# surfaces.
 
 _LOCAL_REJECT_HINT: str = "use PERSONA_IMAGEGEN_PROVIDER single-backend fast path"
 
@@ -252,7 +250,7 @@ def _parse_image_models_list(raw_value: str) -> list[tuple[str, str]]:
         provider_token = provider_token.strip()
         model_token = model_token.strip()
         is_image_provider = provider_token in _IMAGE_PROVIDERS
-        is_local_reject = provider_token in _LOCAL_PROVIDERS_REJECTED
+        is_local_reject = provider_token in LOCAL_PROVIDERS
         if not is_image_provider and not is_local_reject:
             supported = ", ".join(sorted(_IMAGE_PROVIDERS))
             raise MalformedTierModelsError(
@@ -278,7 +276,7 @@ def _parse_image_models_list(raw_value: str) -> list[tuple[str, str]]:
                     "position": str(position),
                 },
             )
-        if provider_token in _LOCAL_PROVIDERS_REJECTED:
+        if provider_token in LOCAL_PROVIDERS:
             # D-20-18 EXPLICIT REJECT — same shape as T11's chat-side parser.
             raise LocalProviderInModelsListError(
                 f"PERSONA_{_IMAGEGEN_TIER_NAME.upper()}_MODELS rejects "

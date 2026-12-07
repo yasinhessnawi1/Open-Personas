@@ -342,6 +342,26 @@ def _extract_retry_after_s(headers: Any) -> str | None:  # noqa: ANN401 — SDK 
     return str(value)
 
 
+def _should_retry_hint(exc: BaseException) -> dict[str, str]:
+    """The provider's ``x-should-retry`` verdict on a failed call, as error context.
+
+    The SDKs obeyed this header when they retried on their own: ``true`` retried any
+    status, ``false`` retried none. With their retries off (R9-336) the model chain
+    reads it from ``context["should_retry"]`` instead. Empty when the response
+    carried no such header (or there was no response at all).
+    """
+    headers = getattr(getattr(exc, "response", None), "headers", None)
+    if headers is None or not hasattr(headers, "get"):
+        return {}
+    try:
+        value = headers.get("x-should-retry")
+    except (AttributeError, TypeError):
+        return {}
+    if not isinstance(value, str) or value.strip().lower() not in {"true", "false"}:
+        return {}
+    return {"should_retry": value.strip().lower()}
+
+
 class OpenAICompatibleBackend:
     """Async chat backend for every OpenAI-compatible provider.
 
@@ -991,20 +1011,22 @@ class OpenAICompatibleBackend:
         """Map a provider SDK exception to a domain exception and re-raise."""
         provider = self._provider
         model = self._model
+        # R9-336: the provider's own retry verdict, carried for the chain's classifier.
+        hint = _should_retry_hint(exc)
         # Anthropic SDK
         if isinstance(exc, anthropic.AuthenticationError):
-            raise AuthenticationError(str(exc), context={"provider": provider}) from exc
+            raise AuthenticationError(str(exc), context={"provider": provider, **hint}) from exc
         if isinstance(exc, anthropic.RateLimitError):
             retry_after = _extract_retry_after_s(
                 getattr(getattr(exc, "response", None), "headers", None)
             )
-            ctx: dict[str, str] = {"provider": provider}
+            ctx: dict[str, str] = {"provider": provider, **hint}
             if retry_after is not None:
                 ctx["retry_after_s"] = retry_after
             raise RateLimitError(str(exc), context=ctx) from exc
         if isinstance(exc, anthropic.NotFoundError):
             raise ModelNotFoundError(
-                str(exc), context={"provider": provider, "model": model}
+                str(exc), context={"provider": provider, "model": model, **hint}
             ) from exc
         # R9-073a: a 403 from the Anthropic SDK is account/model entitlement
         # denial (e.g. a model requires a plan this key doesn't have) — the
@@ -1014,25 +1036,25 @@ class OpenAICompatibleBackend:
         # without conflating it with a bad/missing key.
         if isinstance(exc, anthropic.PermissionDeniedError):
             raise ModelUnavailableError(
-                str(exc), context={"provider": provider, "model": model}
+                str(exc), context={"provider": provider, "model": model, **hint}
             ) from exc
         if isinstance(exc, anthropic.APITimeoutError | anthropic.APIConnectionError):
-            raise BackendTimeoutError(str(exc), context={"provider": provider}) from exc
+            raise BackendTimeoutError(str(exc), context={"provider": provider, **hint}) from exc
 
         # OpenAI SDK
         if isinstance(exc, openai.AuthenticationError):
-            raise AuthenticationError(str(exc), context={"provider": provider}) from exc
+            raise AuthenticationError(str(exc), context={"provider": provider, **hint}) from exc
         if isinstance(exc, openai.RateLimitError):
             retry_after = _extract_retry_after_s(
                 getattr(getattr(exc, "response", None), "headers", None)
             )
-            openai_ctx: dict[str, str] = {"provider": provider}
+            openai_ctx: dict[str, str] = {"provider": provider, **hint}
             if retry_after is not None:
                 openai_ctx["retry_after_s"] = retry_after
             raise RateLimitError(str(exc), context=openai_ctx) from exc
         if isinstance(exc, openai.NotFoundError):
             raise ModelNotFoundError(
-                str(exc), context={"provider": provider, "model": model}
+                str(exc), context={"provider": provider, "model": model, **hint}
             ) from exc
         # R9-073a: production 403 — Cloudflare Workers AI ("Model ... is not
         # available on the Workers Free plan") surfaces through the openai-py
@@ -1040,10 +1062,10 @@ class OpenAICompatibleBackend:
         # Same rationale as the Anthropic branch above: valid key, wrong plan.
         if isinstance(exc, openai.PermissionDeniedError):
             raise ModelUnavailableError(
-                str(exc), context={"provider": provider, "model": model}
+                str(exc), context={"provider": provider, "model": model, **hint}
             ) from exc
         if isinstance(exc, openai.APITimeoutError | openai.APIConnectionError):
-            raise BackendTimeoutError(str(exc), context={"provider": provider}) from exc
+            raise BackendTimeoutError(str(exc), context={"provider": provider, **hint}) from exc
 
         # Anything else. Keep the HTTP status when the SDK exposes one: the fallback
         # classifier needs it to tell a RETIRED model (404/410, walk the chain) from a
@@ -1053,6 +1075,7 @@ class OpenAICompatibleBackend:
             "provider": provider,
             "model": model,
             "underlying": type(exc).__name__,
+            **hint,
         }
         status_code = getattr(exc, "status_code", None)
         if isinstance(status_code, int):

@@ -17,7 +17,7 @@ from typing import Any, Literal
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-__all__ = ["Provider", "BackendConfig", "DEFAULT_BASE_URLS"]
+__all__ = ["DEFAULT_BASE_URLS", "LOCAL_PROVIDERS", "BackendConfig", "Provider"]
 
 Provider = Literal[
     "anthropic",
@@ -31,6 +31,11 @@ Provider = Literal[
     "ollama",
     "local",
 ]
+
+#: The providers that run on the operator's own machine: no API key (D-20-15), never
+#: inside a MODELS list (D-20-18), and never put behind a model chain (R9-336). The one
+#: copy every check imports.
+LOCAL_PROVIDERS: frozenset[str] = frozenset({"ollama", "local"})
 
 
 # Per-provider OpenAI-compatible base URLs. Lives here so T07 imports it; the

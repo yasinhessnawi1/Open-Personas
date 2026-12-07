@@ -2,8 +2,8 @@
 
 The override builds its own backend outside the tier registry. With the provider
 SDK's retries off (D-20-10) it would have no retry at all, so it now sits behind a
-one-member :class:`MultiModelChatBackend`: one retry on a transient failure, both
-tries in the call's attempt history (so the meter sees a failed try), and a
+one-member :class:`MultiModelChatBackend`: up to two retries on a transient failure,
+every try in the call's attempt history (so the meter sees a failed try), and a
 failure still raises the member's own error, as the bare backend did.
 
 The wire tests answer from an in-process ``httpx`` transport: nothing leaves the
@@ -116,7 +116,7 @@ async def test_a_persistent_503_fails_after_the_budget_with_the_members_own_erro
     with pytest.raises(ProviderError):
         await backend.chat([_user("draft a persona")])
 
-    assert transport.calls == 2
+    assert transport.calls == 3  # a chain of one tries three times
 
 
 @pytest.mark.asyncio

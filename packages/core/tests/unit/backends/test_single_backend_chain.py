@@ -1,9 +1,9 @@
-"""R9-336: a lone chat backend still gets one retry, from our chain, not the SDK.
+"""R9-336: a lone chat backend still retries, through our chain, not the SDK.
 
 The SDK clients carry ``max_retries=0`` (D-20-10), so a backend used on its own
 would have no retry at all. :func:`single_backend_chain` puts it behind a
-one-member :class:`MultiModelChatBackend`, which gives it the chain's N=1
-same-model retry and records every try in the call's attempt history, while a
+one-member :class:`MultiModelChatBackend`, which retries it (twice, as the SDK
+did) and records every try in the call's attempt history, while a
 failure still raises the member's own error, exactly as the bare backend did.
 
 The wire tests answer from an in-process ``httpx`` transport: nothing leaves the
@@ -143,7 +143,7 @@ class TestOneRetryThroughTheChain:
         assert second.retry is True
 
     @pytest.mark.asyncio
-    async def test_a_persistent_503_on_the_stream_fails_after_two_tries(self) -> None:
+    async def test_a_persistent_503_on_the_stream_fails_after_three_tries(self) -> None:
         chain = single_backend_chain(_openai_backend())
         transport = _ScriptedTransport(_OVERLOADED, _OVERLOADED)
         _wire(chain, transport)
@@ -152,7 +152,7 @@ class TestOneRetryThroughTheChain:
             async for _ in chain.chat_stream([_user("hi")]):
                 pass
 
-        assert transport.calls == 2
+        assert transport.calls == 3  # a chain of one tries three times
         assert caught.value.context.get("status_code") == "503"
 
     @pytest.mark.asyncio
@@ -166,7 +166,7 @@ class TestOneRetryThroughTheChain:
         with pytest.raises(ProviderError) as caught:
             await chain.chat([_user("hi")])
 
-        assert transport.calls == 2
+        assert transport.calls == 3  # a chain of one tries three times
         # The bare backend's error, not the chain's AllModelsFailedError: callers that
         # handle a provider failure (the CLI, the API's error handlers) see what they saw.
         assert caught.value.context.get("status_code") == "503"

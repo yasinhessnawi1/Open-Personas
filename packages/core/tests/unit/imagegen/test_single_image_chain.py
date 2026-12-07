@@ -1,9 +1,9 @@
-"""R9-336: a lone image backend still gets one retry, from our chain, not the SDK.
+"""R9-336: a lone image backend still retries, through our chain, not the SDK.
 
 ``PERSONA_IMAGEGEN_MODELS`` with one entry and the legacy image triplet used to
 return the concrete backend bare; with the SDK's retries off that would leave
 them with none. They now sit behind a one-member :class:`MultiModelImageBackend`
-(the same N=1 same-model retry a longer chain gives each member), and a failure
+(two same-model retries, as the SDK gave it), and a failure
 still raises the member's own error, so the API's 502/503 mapping and the image
 tool's error result are what they were.
 
@@ -152,7 +152,7 @@ class TestOneRetryThroughTheChain:
         with pytest.raises(ImageProviderError):
             await backend.generate("a lighthouse at dusk")
 
-        assert transport.calls == 2
+        assert transport.calls == 3  # a chain of one tries three times
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("path", sorted(_PATHS))

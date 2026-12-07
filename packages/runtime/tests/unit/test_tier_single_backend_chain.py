@@ -1,4 +1,4 @@
-"""R9-336: a tier with one model still gets one retry, from our chain, not the SDK.
+"""R9-336: a tier with one model still retries, through our chain, not the SDK.
 
 With the provider SDKs' own retries off (D-20-10), a tier served by a lone backend
 would have no retry at all. Every way the registry can end up with one backend
@@ -11,7 +11,7 @@ now puts it behind a one-member :class:`MultiModelChatBackend`:
 
 Everything that reads the registry sees the tier as it did (no candidates for
 the intelligent router, the same vision answer, the same primary), apart from
-the retry and the attempt history it records.
+the retries (two, as the SDK gave) and the attempt history it records.
 
 The wire tests answer from an in-process ``httpx`` transport: nothing leaves the
 process.
@@ -211,7 +211,7 @@ class TestOneRetryThroughTheChain:
         with pytest.raises(ProviderError) as caught:
             await chain.chat([_user("hi")])
 
-        assert transport.calls == 2
+        assert transport.calls == 3  # a chain of one tries three times
         assert caught.value.context.get("status_code") == "503"
 
     @pytest.mark.asyncio

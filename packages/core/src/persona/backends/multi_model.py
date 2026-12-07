@@ -33,6 +33,7 @@ import time
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Final
 
+from persona.backends.config import LOCAL_PROVIDERS
 from persona.backends.degenerate import is_degenerate_repetition
 from persona.backends.errors import (
     AllModelsFailedError,
@@ -78,9 +79,12 @@ _DEGENERATE_CHECK_EVERY = 50
 _DEFAULT_MAX_RETRIES_PER_BACKEND: Final[int] = 1
 # D-20-9 row 3 cutoff — Retry-After above this triggers FALLBACK-NO-RETRY.
 _RATE_LIMIT_RETRY_AFTER_CUTOFF_S: Final[float] = 2.0
-#: Providers that run on the operator's own machine (D-20-18 keeps them out of model
-#: chains). A lone backend for one of these is not a billed provider call and stays bare.
-_LOCAL_PROVIDERS: Final[frozenset[str]] = frozenset({"ollama", "local"})
+# R9-336: a chain of one (a lone backend behind :func:`single_backend_chain`) has no
+# other model to fall back to, so retrying is its only resilience. It gets the
+# same-model retries the provider SDK used to give it (two), and waits out a
+# Retry-After of up to this many seconds instead of failing at once.
+_LONE_MAX_RETRIES: Final[int] = 2
+_LONE_RETRY_AFTER_CAP_S: Final[float] = 10.0
 # D-20-10 jittered retry sleep — 200ms baseline, ±50% jitter.
 _RETRY_BASE_SLEEP_S: Final[float] = 0.2
 _RETRY_JITTER_FRAC: Final[float] = 0.5
@@ -90,9 +94,10 @@ _RETRY_THEN_FALLBACK: Final[str] = "RETRY-THEN-FALLBACK"
 _FALLBACK_NO_RETRY: Final[str] = "FALLBACK-NO-RETRY"
 _SURFACE: Final[str] = "SURFACE"
 
-# HTTP status codes in the transient bucket (D-20-9). 409 covers concurrent
+# HTTP status codes in the transient bucket (D-20-9). 408 is a request timeout
+# (OpenRouter documents it; the SDKs retried it, R9-336); 409 covers concurrent
 # session/conflict cases observed on Anthropic; 529 is Anthropic's "overloaded".
-_TRANSIENT_STATUS_CODES: Final[frozenset[int]] = frozenset({409, 500, 502, 503, 504, 529})
+_TRANSIENT_STATUS_CODES: Final[frozenset[int]] = frozenset({408, 409, 500, 502, 503, 504, 529})
 
 # A model that no longer exists is a property of the SLOT, not of the moment: a 404 or
 # 410 from the provider, or a body that announces the retirement (NVIDIA: "has reached
@@ -206,6 +211,11 @@ class MultiModelChatBackend:
             member's own exception instead of :class:`AllModelsFailedError`.
             :func:`single_backend_chain` sets it so a lone backend put behind
             the chain for its retry (R9-336) fails exactly as it did bare.
+        retry_after_cap_s: The longest Retry-After a rate limit may ask for and
+            still be waited out with a same-model retry; above it the backend is
+            given up at once. Default: the D-20-9 cutoff (2 s).
+            :func:`single_backend_chain` raises it, since a chain of one has
+            nowhere else to go.
     """
 
     def __init__(
@@ -215,6 +225,7 @@ class MultiModelChatBackend:
         tier_name: str | None = None,
         max_retries_per_backend: int = _DEFAULT_MAX_RETRIES_PER_BACKEND,
         reraise_member_error: bool = False,
+        retry_after_cap_s: float = _RATE_LIMIT_RETRY_AFTER_CUTOFF_S,
     ) -> None:
         if not backends:
             msg = "MultiModelChatBackend requires at least one backend"
@@ -223,6 +234,7 @@ class MultiModelChatBackend:
         self._tier_name: str | None = tier_name
         self._max_retries: int = max_retries_per_backend
         self._reraise_member_error: bool = reraise_member_error
+        self._retry_after_cap_s: float = retry_after_cap_s
         # R9-223: NO per-call state lives here. One chain serves every conversation
         # on its tier, so an attempt ledger stored on it (removed in R9-223) could be
         # reset by a concurrent call before the first call read it. Each call's
@@ -517,7 +529,8 @@ class MultiModelChatBackend:
                     if action == _RETRY_THEN_FALLBACK and retries_left > 0:
                         retries_left -= 1
                         retried = True
-                        await asyncio.sleep(self._compute_retry_sleep(exc))
+                        retry_number = self._max_retries - retries_left
+                        await asyncio.sleep(self._compute_retry_sleep(exc, retry_number))
                         continue
                     self._log_fallback(backend, exc, action)
                     self._record_attempt(backend, exc, retried, attempts)
@@ -672,7 +685,8 @@ class MultiModelChatBackend:
                 if action == _RETRY_THEN_FALLBACK and retries_left > 0:
                     retries_left -= 1
                     retried = True
-                    await asyncio.sleep(self._compute_retry_sleep(exc))
+                    retry_number = self._max_retries - retries_left
+                    await asyncio.sleep(self._compute_retry_sleep(exc, retry_number))
                     continue
                 # FALLBACK-NO-RETRY, or RETRY-THEN-FALLBACK with budget gone.
                 self._log_fallback(backend, exc, action)
@@ -743,6 +757,24 @@ class MultiModelChatBackend:
     # ------------------------------------------------------------------ #
 
     def _classify(self, exc: Exception) -> str:
+        """Bucket an exception: the D-20-9 table, then the provider's own retry verdict.
+
+        A provider that sends ``x-should-retry`` (carried as ``context["should_retry"]``)
+        has the last word on whether the same model is tried again, as it had while the
+        SDKs retried on their own (R9-336): ``true`` retries (a content-policy refusal
+        still surfaces), ``false`` turns a retry into a straight fallback.
+        """
+        action = self._classify_bucket(exc)
+        if not isinstance(exc, PersonaError):
+            return action
+        verdict = exc.context.get("should_retry", "")
+        if verdict == "true" and exc.context.get("reason") != "content_policy_violation":
+            return _RETRY_THEN_FALLBACK
+        if verdict == "false" and action == _RETRY_THEN_FALLBACK:
+            return _FALLBACK_NO_RETRY
+        return action
+
+    def _classify_bucket(self, exc: Exception) -> str:
         """Bucket an exception per the D-20-9 lock table.
 
         Maps to one of ``RETRY-THEN-FALLBACK`` / ``FALLBACK-NO-RETRY`` /
@@ -802,9 +834,11 @@ class MultiModelChatBackend:
         # Anything else (non-PersonaError programmer bug) → surface verbatim.
         return _SURFACE
 
-    @staticmethod
-    def _classify_rate_limit(exc: RateLimitError) -> str:
-        """D-20-9 row 3 — Retry-After > 2s OR monetary reason → FALLBACK-NO-RETRY."""
+    def _classify_rate_limit(self, exc: RateLimitError) -> str:
+        """D-20-9 row 3: Retry-After above the cap OR monetary reason → FALLBACK-NO-RETRY.
+
+        The cap is 2 s for a chain (D-20-9) and 10 s for a chain of one (R9-336).
+        """
         ctx = exc.context
         reason = ctx.get("reason", "")
         if reason in {"insufficient_quota", "credits_expired"}:
@@ -812,7 +846,7 @@ class MultiModelChatBackend:
         retry_after_raw = ctx.get("retry_after_s", "")
         if retry_after_raw:
             try:
-                if float(retry_after_raw) > _RATE_LIMIT_RETRY_AFTER_CUTOFF_S:
+                if float(retry_after_raw) > self._retry_after_cap_s:
                     return _FALLBACK_NO_RETRY
             except ValueError:
                 # Malformed header — treat as missing; default to retry path.
@@ -856,7 +890,21 @@ class MultiModelChatBackend:
 
         All fallback events log at WARNING — the silent-mask risk is the
         whole reason D-20-12 chose SKIP-AND-FALLBACK over surface-immediately.
+
+        A chain of one (R9-336) has nothing to fall back to, so it says so, and logs
+        only the error's class and status: the message can carry the provider's
+        response body.
         """
+        if len(self._backends) == 1:
+            _LOG.warning(
+                "model call failed, no fallback configured",
+                tier=self._tier_name or "",
+                provider=backend.provider_name,
+                model=backend.model_name,
+                error_class=type(exc).__name__,
+                status_code=_status_code(exc),
+            )
+            return
         _LOG.warning(
             "multi_model fallback engaged",
             tier=self._tier_name or "",
@@ -916,27 +964,41 @@ class MultiModelChatBackend:
     # Retry sleep computation (D-20-10).
     # ------------------------------------------------------------------ #
 
-    @staticmethod
-    def _compute_retry_sleep(exc: Exception) -> float:
-        """D-20-10 — 200ms baseline + jittered ±50%; honour short Retry-After.
+    def _compute_retry_sleep(self, exc: Exception, retry_number: int = 1) -> float:
+        """D-20-10: 200ms baseline doubling per retry, jittered ±50%; honour Retry-After.
 
-        If the exception is a :class:`RateLimitError` carrying a
-        ``retry_after_s`` ≤ the cutoff, the provider's hint is honoured
-        verbatim (still jittered ±50% to avoid thundering-herd alignment
-        across colocated workers). Otherwise the baseline applies.
+        ``retry_number`` counts this backend's retries in the call (1 for the first).
+        The first retry waits the D-20-10 baseline, so a chain's single retry is
+        unchanged; a chain of one, which retries twice (R9-336), waits twice as long
+        before its second.
+
+        If the exception is a :class:`RateLimitError` carrying a ``retry_after_s``
+        within the D-20-9 cutoff, the provider's hint replaces the baseline (still
+        jittered ±50% to avoid thundering-herd alignment across colocated workers).
+        A longer hint reaches here only in a chain of one (cap 10 s): it is waited out
+        in full, the jitter only ever adding to it.
         """
-        base = _RETRY_BASE_SLEEP_S
-        if isinstance(exc, RateLimitError):
-            raw = exc.context.get("retry_after_s", "")
-            if raw:
-                try:
-                    hinted = float(raw)
-                    if 0.0 < hinted <= _RATE_LIMIT_RETRY_AFTER_CUTOFF_S:
-                        base = hinted
-                except ValueError:
-                    pass
-        jitter = base * _RETRY_JITTER_FRAC * (2.0 * random.random() - 1.0)  # noqa: S311 — not crypto
+        base = _RETRY_BASE_SLEEP_S * (2.0 ** max(0, retry_number - 1))
+        hinted = _retry_after_s(exc)
+        if hinted is not None and _RATE_LIMIT_RETRY_AFTER_CUTOFF_S < hinted <= (
+            self._retry_after_cap_s
+        ):
+            return hinted * (1.0 + _RETRY_JITTER_FRAC * random.random())  # noqa: S311 (not crypto)
+        if hinted is not None and 0.0 < hinted <= _RATE_LIMIT_RETRY_AFTER_CUTOFF_S:
+            base = hinted
+        jitter = base * _RETRY_JITTER_FRAC * (2.0 * random.random() - 1.0)  # noqa: S311 (not crypto)
         return max(0.0, base + jitter)
+
+
+def _retry_after_s(exc: Exception) -> float | None:
+    """The Retry-After seconds a :class:`RateLimitError` carries, or ``None``."""
+    if not isinstance(exc, RateLimitError):
+        return None
+    raw = exc.context.get("retry_after_s", "")
+    try:
+        return float(raw) if raw else None
+    except ValueError:
+        return None
 
 
 def single_backend_chain(backend: ChatBackend, *, tier_name: str | None = None) -> ChatBackend:
@@ -945,7 +1007,10 @@ def single_backend_chain(backend: ChatBackend, *, tier_name: str | None = None) 
     The provider SDK clients are built with ``max_retries=0`` so the chain is the only
     retry layer. A backend used on its own (a tier of one model, the authoring override,
     the CLI) would then have no retry at all; behind a one-member chain it gets the
-    chain's N=1 same-model retry, and every try lands in the call's attempt history
+    retries the SDK used to give it: two same-model retries with a growing wait, and a
+    rate limit's Retry-After of up to 10 s waited out rather than failed on (a chain of
+    two or more keeps D-20-10's single retry: falling back is its resilience). Every try
+    lands in the call's attempt history
     (``ServedCall.attempts``), so a failed try that reported tokens is charged like one
     in a longer chain. A failure that exhausts the chain raises the member's own error,
     as the bare backend did, not :class:`AllModelsFailedError`.
@@ -960,6 +1025,12 @@ def single_backend_chain(backend: ChatBackend, *, tier_name: str | None = None) 
     Returns:
         A one-member :class:`MultiModelChatBackend`, or ``backend`` itself.
     """
-    if isinstance(backend, MultiModelChatBackend) or backend.provider_name in _LOCAL_PROVIDERS:
+    if isinstance(backend, MultiModelChatBackend) or backend.provider_name in LOCAL_PROVIDERS:
         return backend
-    return MultiModelChatBackend([backend], tier_name=tier_name, reraise_member_error=True)
+    return MultiModelChatBackend(
+        [backend],
+        tier_name=tier_name,
+        max_retries_per_backend=_LONE_MAX_RETRIES,
+        reraise_member_error=True,
+        retry_after_cap_s=_LONE_RETRY_AFTER_CAP_S,
+    )
