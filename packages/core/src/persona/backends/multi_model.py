@@ -85,6 +85,10 @@ _RATE_LIMIT_RETRY_AFTER_CUTOFF_S: Final[float] = 2.0
 # Retry-After of up to this many seconds instead of failing at once.
 _LONE_MAX_RETRIES: Final[int] = 2
 _LONE_RETRY_AFTER_CAP_S: Final[float] = 10.0
+# A Retry-After waited out above the D-20-9 range is a floor; the jitter only adds to
+# it, by at most 10% or 1 s, whichever is smaller (two 10 s hints cost 22 s, not 30).
+_LONG_WAIT_JITTER_FRAC: Final[float] = 0.1
+_LONG_WAIT_JITTER_MAX_S: Final[float] = 1.0
 # D-20-10 jittered retry sleep — 200ms baseline, ±50% jitter.
 _RETRY_BASE_SLEEP_S: Final[float] = 0.2
 _RETRY_JITTER_FRAC: Final[float] = 0.5
@@ -759,19 +763,29 @@ class MultiModelChatBackend:
     def _classify(self, exc: Exception) -> str:
         """Bucket an exception: the D-20-9 table, then the provider's own retry verdict.
 
-        A provider that sends ``x-should-retry`` (carried as ``context["should_retry"]``)
-        has the last word on whether the same model is tried again, as it had while the
-        SDKs retried on their own (R9-336): ``true`` retries (a content-policy refusal
-        still surfaces), ``false`` turns a retry into a straight fallback.
+        A provider may send ``x-should-retry`` (carried as ``context["should_retry"]``,
+        R9-336). It can only make the chain more careful, never bolder than D-20-9:
+
+        * ``false`` always wins: no same-model retry (the walk goes on as the table says).
+        * ``true`` may only turn a FALLBACK-NO-RETRY into a same-model retry, and only
+          for a generic :class:`ProviderError` or a :class:`BackendTimeoutError`. A
+          refused key, a missing or unavailable model, a missing credential, a monetary
+          or quota rate limit and a Retry-After above the cap keep their bucket (their
+          classes are all more specific than a generic ProviderError), and a SURFACE (a
+          bad request, which is how a content filter refusal arrives) is never changed.
         """
         action = self._classify_bucket(exc)
         if not isinstance(exc, PersonaError):
             return action
         verdict = exc.context.get("should_retry", "")
-        if verdict == "true" and exc.context.get("reason") != "content_policy_violation":
+        if verdict == "false":
+            return _FALLBACK_NO_RETRY if action == _RETRY_THEN_FALLBACK else action
+        if (
+            verdict == "true"
+            and action == _FALLBACK_NO_RETRY
+            and (type(exc) is ProviderError or isinstance(exc, BackendTimeoutError))
+        ):
             return _RETRY_THEN_FALLBACK
-        if verdict == "false" and action == _RETRY_THEN_FALLBACK:
-            return _FALLBACK_NO_RETRY
         return action
 
     def _classify_bucket(self, exc: Exception) -> str:
@@ -976,14 +990,15 @@ class MultiModelChatBackend:
         within the D-20-9 cutoff, the provider's hint replaces the baseline (still
         jittered ±50% to avoid thundering-herd alignment across colocated workers).
         A longer hint reaches here only in a chain of one (cap 10 s): it is waited out
-        in full, the jitter only ever adding to it.
+        in full, the jitter only ever adding to it, by at most 10% or 1 s.
         """
         base = _RETRY_BASE_SLEEP_S * (2.0 ** max(0, retry_number - 1))
         hinted = _retry_after_s(exc)
         if hinted is not None and _RATE_LIMIT_RETRY_AFTER_CUTOFF_S < hinted <= (
             self._retry_after_cap_s
         ):
-            return hinted * (1.0 + _RETRY_JITTER_FRAC * random.random())  # noqa: S311 (not crypto)
+            extra = min(hinted * _LONG_WAIT_JITTER_FRAC, _LONG_WAIT_JITTER_MAX_S)
+            return hinted + extra * random.random()  # noqa: S311 (not crypto)
         if hinted is not None and 0.0 < hinted <= _RATE_LIMIT_RETRY_AFTER_CUTOFF_S:
             base = hinted
         jitter = base * _RETRY_JITTER_FRAC * (2.0 * random.random() - 1.0)  # noqa: S311 (not crypto)

@@ -5,10 +5,12 @@ so it has to cover what the SDKs used to:
 
 * a 408 request timeout is transient (the SDKs retried it; OpenRouter documents it),
   on a chain of one and as a reason to walk a longer chain;
-* the provider's ``x-should-retry`` header has the last word, as it did for the SDKs;
+* the provider's ``x-should-retry`` header can only make the chain more careful:
+  ``false`` always stops a same-model retry, and ``true`` never overrides a bad key, a
+  quota or long rate limit, or a bad request (how a content filter refusal arrives);
 * a chain of one (a lone backend) gets two same-model retries with a growing wait and
-  waits out a Retry-After of up to 10 s, where a chain of two or more keeps D-20-10's
-  single retry and 2 s cutoff;
+  waits out a Retry-After of up to 10 s (plus at most 10% or 1 s of jitter), where a
+  chain of two or more keeps D-20-10's single retry and 2 s cutoff;
 * a chain of one logs a failure as having no fallback, without the provider's body.
 
 The wire tests answer from an in-process ``httpx`` transport and record the chain's
@@ -27,7 +29,7 @@ import httpx
 import pytest
 from loguru import logger as _loguru_logger
 from persona.backends.config import BackendConfig
-from persona.backends.errors import ProviderError, RateLimitError
+from persona.backends.errors import AuthenticationError, ProviderError, RateLimitError
 from persona.backends.multi_model import MultiModelChatBackend, single_backend_chain
 from persona.backends.openai_compat import OpenAICompatibleBackend
 from persona.schema.conversation import ConversationMessage
@@ -58,6 +60,14 @@ _ANSWER: _Reply = (200, {}, _ANSWER_BODY)
 
 def _fail(status: int, **headers: str) -> _Reply:
     return (status, headers, _ERROR_BODY)
+
+
+def _fail_coded(status: int, code: str, **headers: str) -> _Reply:
+    """A failure whose body carries a provider error ``code`` (OpenAI's shape)."""
+    return (status, headers, {"error": {"type": code, "code": code, "message": "secret-body-text"}})
+
+
+_RETRY_TRUE = {"x-should-retry": "true"}
 
 
 class _ScriptedTransport(httpx.AsyncBaseTransport):
@@ -150,14 +160,79 @@ class TestRequestTimeout408:
 
 class TestShouldRetryHeader:
     @pytest.mark.asyncio
-    async def test_x_should_retry_true_on_a_400_retries(self, sleeps: list[float]) -> None:
-        transport = _ScriptedTransport(_fail(400, **{"x-should-retry": "true"}), _ANSWER)
+    async def test_x_should_retry_true_on_a_503_still_retries(self, sleeps: list[float]) -> None:
+        transport = _ScriptedTransport(_fail(503, **_RETRY_TRUE), _ANSWER)
         chain = single_backend_chain(_member(transport))
 
         response = await chain.chat([_user("hi")])
 
         assert response.content == "hello there"
         assert transport.calls == 2
+
+    @pytest.mark.asyncio
+    async def test_x_should_retry_true_does_not_change_a_400(self, sleeps: list[float]) -> None:
+        # A bad request surfaces: the header may not turn it into a retry or a fallback.
+        transport = _ScriptedTransport(_fail(400, **_RETRY_TRUE), _ANSWER)
+        chain = single_backend_chain(_member(transport))
+
+        with pytest.raises(ProviderError):
+            await chain.chat([_user("hi")])
+
+        assert transport.calls == 1
+
+    @pytest.mark.asyncio
+    async def test_x_should_retry_true_does_not_retry_a_bad_key(self, sleeps: list[float]) -> None:
+        transport = _ScriptedTransport(_fail(401, **_RETRY_TRUE), _ANSWER)
+        chain = single_backend_chain(_member(transport))
+
+        with pytest.raises(AuthenticationError):
+            await chain.chat([_user("hi")])
+
+        assert transport.calls == 1
+
+    @pytest.mark.asyncio
+    async def test_a_content_filter_400_with_true_never_reaches_the_next_model(
+        self, sleeps: list[float]
+    ) -> None:
+        primary_wire = _ScriptedTransport(_fail_coded(400, "content_filter", **_RETRY_TRUE))
+        second_wire = _ScriptedTransport(_ANSWER)
+        chain = MultiModelChatBackend(
+            [_member(primary_wire, model="a"), _member(second_wire, model="b")]
+        )
+
+        with pytest.raises(ProviderError):
+            await chain.chat([_user("hi")])
+
+        assert primary_wire.calls == 1
+        assert second_wire.calls == 0
+
+    @pytest.mark.asyncio
+    async def test_x_should_retry_true_does_not_override_a_long_retry_after(
+        self, sleeps: list[float]
+    ) -> None:
+        transport = _ScriptedTransport(_fail(429, **{**_RETRY_TRUE, "retry-after": "30"}), _ANSWER)
+        chain = single_backend_chain(_member(transport))
+
+        with pytest.raises(RateLimitError):
+            await chain.chat([_user("hi")])
+
+        assert transport.calls == 1
+        assert sleeps == []
+
+    @pytest.mark.asyncio
+    async def test_an_exhausted_quota_is_not_retried_even_with_true(
+        self, sleeps: list[float]
+    ) -> None:
+        transport = _ScriptedTransport(
+            _fail_coded(429, "insufficient_quota", **_RETRY_TRUE), _ANSWER
+        )
+        chain = single_backend_chain(_member(transport))
+
+        with pytest.raises(RateLimitError) as caught:
+            await chain.chat([_user("hi")])
+
+        assert transport.calls == 1
+        assert caught.value.context.get("reason") == "insufficient_quota"
 
     @pytest.mark.asyncio
     async def test_x_should_retry_false_on_a_503_does_not_retry(self, sleeps: list[float]) -> None:
@@ -171,7 +246,7 @@ class TestShouldRetryHeader:
 
     @pytest.mark.asyncio
     async def test_the_verdict_rides_the_error_context(self) -> None:
-        transport = _ScriptedTransport(_fail(400, **{"x-should-retry": "true"}))
+        transport = _ScriptedTransport(_fail(400, **_RETRY_TRUE))
         backend = _member(transport)
 
         with pytest.raises(ProviderError) as caught:
@@ -225,6 +300,25 @@ class TestChainOfOneRetries:
         assert third.error_class is None
         # The wait grows between tries: the D-20-10 baseline, then double.
         assert sleeps == [pytest.approx(0.2), pytest.approx(0.4)]
+
+    @pytest.mark.asyncio
+    async def test_a_waited_out_retry_after_adds_little_jitter(
+        self, sleeps: list[float], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The largest jitter the chain can draw: a hinted wait above the 2 s range may
+        # grow by 10 % or 1 s at most, so two 10 s hints cost 22 s, never 30.
+        monkeypatch.setattr("persona.backends.multi_model.random.random", lambda: 1.0)
+        transport = _ScriptedTransport(
+            _fail(429, **{"retry-after": "10"}),
+            _fail(429, **{"retry-after": "5"}),
+            _ANSWER,
+        )
+        chain = single_backend_chain(_member(transport))
+
+        await chain.chat([_user("hi")])
+
+        assert transport.calls == 3
+        assert sleeps == [pytest.approx(11.0), pytest.approx(5.5)]
 
     @pytest.mark.asyncio
     async def test_a_503_three_times_fails_after_three_tries(self, sleeps: list[float]) -> None:

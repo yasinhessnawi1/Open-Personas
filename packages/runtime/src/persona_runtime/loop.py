@@ -1505,11 +1505,8 @@ class ConversationLoop:
             # per-step thinking emit; cleared on the round's first chunk/tool event.
             if on_event is not None:
                 await on_event(RunEvent.thinking(-1))
-            async for delta in self._stream_round_after_work(
-                backend,
-                prompt_messages,
-                outcome,
-                work_shown=tool_call_count > 0 or bool(visible_text.strip()),
+            async for delta in self._stream_round_tolerating_empty(
+                backend, prompt_messages, outcome
             ):
                 safe = display_converter.feed(delta)
                 visible_text += safe
@@ -1636,11 +1633,8 @@ class ConversationLoop:
                     *tool_messages,
                 ]
                 final_outcome = _RoundOutcome()
-                async for delta in self._stream_round_after_work(
-                    backend,
-                    final_prompt,
-                    final_outcome,
-                    work_shown=tool_call_count > 0 or bool(visible_text.strip()),
+                async for delta in self._stream_round_tolerating_empty(
+                    backend, final_prompt, final_outcome
                 ):
                     safe = display_converter.feed(delta)
                     visible_text += safe
@@ -1708,11 +1702,8 @@ class ConversationLoop:
                     *tool_messages,
                 ]
                 retry_outcome = _RoundOutcome()
-                async for delta in self._stream_round_after_work(
-                    backend,
-                    retry_prompt,
-                    retry_outcome,
-                    work_shown=tool_call_count > 0 or bool(visible_text.strip()),
+                async for delta in self._stream_round_tolerating_empty(
+                    backend, retry_prompt, retry_outcome
                 ):
                     safe = display_converter.feed(delta)
                     visible_text += safe
@@ -2539,34 +2530,37 @@ class ConversationLoop:
             return backend
         return MultiModelChatBackend([passthrough, *subs], tier_name=tier_name)
 
-    async def _stream_round_after_work(
+    async def _stream_round_tolerating_empty(
         self,
         backend: ChatBackend,
         prompt_messages: list[ConversationMessage],
         outcome: _RoundOutcome,
-        *,
-        work_shown: bool,
     ) -> AsyncIterator[str]:
-        """:meth:`_stream_round`, where an empty round after shown work ends the turn quietly.
+        """:meth:`_stream_round`, where a model that returns nothing makes an empty round.
 
         A model chain raises :class:`EmptyCompletionError` when its model returns
-        nothing, after its retries (R9-033). Once this turn has already run tools or
-        streamed text (``work_shown``), that is not a failed turn: the user has seen the
-        work, and retrying the turn would run the tools again. So the round is taken as
-        empty, and the write-back keeps the text already shown or the honest marker,
-        exactly as it did when a lone backend streamed nothing bare (R9-336: a lone
-        backend is now a chain of one). A round with nothing shown before it still
-        raises, so a turn that produced nothing at all stays a retryable error.
+        nothing, after its retries (R9-033); a bare backend streamed an empty round. A
+        lone backend is now a chain of one (R9-336), so the raise is turned back into
+        the empty round the loop always handled. Every round site goes through here:
+        the main round, the forced final round at the tool cap, and the refusal retry.
+
+        What the empty round then means is decided at write-back, as before. After this
+        turn ran tools or streamed text, the turn keeps the text already shown or the
+        honest marker: the user has seen the work, and failing the turn would make a
+        retry run the tools again. A turn with nothing shown at all is raised there, as
+        :class:`EmptyCompletionError`, by the R9-033 write-back guard, so it stays a
+        retryable error. That guard is what makes an empty first round fail; no
+        separate check is kept here.
         """
         try:
             async for delta in self._stream_round(backend, prompt_messages, outcome):
                 yield delta
         except EmptyCompletionError as exc:
-            if not work_shown or outcome.text or outcome.calls:
+            if outcome.text or outcome.calls:
                 raise
             _logger.warning(
-                "model returned nothing after this turn's work; ending the turn on what "
-                "was shown provider={provider} model={model}",
+                "model returned nothing this round; taking it as an empty round "
+                "provider={provider} model={model}",
                 provider=exc.context.get("provider", backend.provider_name),
                 model=exc.context.get("model", backend.model_name),
             )

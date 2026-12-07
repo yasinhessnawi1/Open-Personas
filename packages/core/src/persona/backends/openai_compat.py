@@ -342,6 +342,10 @@ def _extract_retry_after_s(headers: Any) -> str | None:  # noqa: ANN401 — SDK 
     return str(value)
 
 
+#: The OpenAI error ``code`` / ``type`` of a 429 that means the account is out of quota.
+_INSUFFICIENT_QUOTA = "insufficient_quota"
+
+
 def _should_retry_hint(exc: BaseException) -> dict[str, str]:
     """The provider's ``x-should-retry`` verdict on a failed call, as error context.
 
@@ -1051,6 +1055,10 @@ class OpenAICompatibleBackend:
             openai_ctx: dict[str, str] = {"provider": provider, **hint}
             if retry_after is not None:
                 openai_ctx["retry_after_s"] = retry_after
+            # R9-336: an exhausted quota is not a busy moment. The chain's classifier
+            # keys on this reason to move on rather than retry (D-20-9 row 3).
+            if _INSUFFICIENT_QUOTA in {getattr(exc, "code", None), getattr(exc, "type", None)}:
+                openai_ctx["reason"] = _INSUFFICIENT_QUOTA
             raise RateLimitError(str(exc), context=openai_ctx) from exc
         if isinstance(exc, openai.NotFoundError):
             raise ModelNotFoundError(

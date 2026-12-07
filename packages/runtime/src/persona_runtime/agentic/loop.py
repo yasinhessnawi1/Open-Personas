@@ -46,6 +46,8 @@ from typing import TYPE_CHECKING
 
 from persona.audit import AuditAction
 from persona.autonomy import policy_for, resolve_autonomy
+from persona.backends.errors import EmptyCompletionError
+from persona.backends.types import ChatResponse, TokenUsage
 from persona.errors import (
     GatedActionProposedError,
     SkillCompositionDepthError,
@@ -96,7 +98,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
 
     from persona.audit import AuditLogger
-    from persona.backends import ChatBackend, ChatResponse
+    from persona.backends import ChatBackend
     from persona.backends.types import BackendAttempt
     from persona.sandbox.result import SandboxFile
     from persona.schema.persona import Persona
@@ -489,7 +491,7 @@ class AgenticLoop:
                 await self._emit(on_event, RunEvent.thinking(step_num))
                 context_before_step = len(context)
                 step_started = time.perf_counter()
-                response = await backend.chat(context, tools=self._toolbox.get_specs())
+                response = await self._step_call(backend, context, step_num, has_run=bool(steps))
                 latency_ms = (time.perf_counter() - step_started) * 1000.0
                 tokens = response.usage.total_tokens
                 # Spec M3 (T4a): surface this step's real model-call usage for
@@ -1077,6 +1079,42 @@ class AgenticLoop:
             return None
         return summary
 
+    async def _step_call(
+        self,
+        backend: ChatBackend,
+        context: list[ConversationMessage],
+        step_num: int,
+        *,
+        has_run: bool,
+    ) -> ChatResponse:
+        """One step's model call; once the run is under way, nothing back is an empty step.
+
+        A model chain raises :class:`EmptyCompletionError` when its model returns nothing
+        (after its retries), where a bare backend returned an empty response. Since a lone
+        tier backend is a chain of one (R9-336), that raise would end a run that has done
+        work as ERROR, and a task leg would retry it and rerun its tool calls. So once a
+        step has run, the empty answer is given back as the empty response a bare backend
+        returned: the loop takes it as a reasoning step and nudges the model on, bounded
+        by ``max_steps``, as it always did. A first step with nothing done still raises.
+        """
+        try:
+            return await backend.chat(context, tools=self._toolbox.get_specs())
+        except EmptyCompletionError as exc:
+            if not has_run:
+                raise
+            _logger.warning(
+                "agentic step {step} came back empty; continuing as a reasoning step",
+                step=step_num,
+            )
+            return ChatResponse(
+                content="",
+                tool_calls=[],
+                usage=TokenUsage(prompt_tokens=0, completion_tokens=0, total_tokens=0),
+                model=exc.context.get("model", backend.model_name),
+                provider=exc.context.get("provider", backend.provider_name),
+                latency_ms=0.0,
+            )
+
     async def _safe_best_effort_summary(
         self,
         context: list[ConversationMessage],
@@ -1120,8 +1158,17 @@ class AgenticLoop:
         is unguarded (a failure surfaces, as before), but a meter that raises is logged
         and the summary is kept, as on the cancellation path: it is the run's
         deliverable and the model has already been paid for it.
+
+        R9-336: a summary that comes back empty is not a failure. A bare backend returned
+        it as an empty summary and the run ended MAX_STEPS_REACHED; a model chain (which
+        a lone tier backend now is) raises :class:`EmptyCompletionError` instead, and the
+        run keeps ending MAX_STEPS_REACHED, with no summary.
         """
-        backend, response = await self._best_effort_summary_call(context)
+        try:
+            backend, response = await self._best_effort_summary_call(context)
+        except EmptyCompletionError:
+            _logger.warning("best-effort summary came back empty; ending without one")
+            return ""
         await self._report_summary(step, backend, response, on_step_usage)
         return response.content.strip()
 
