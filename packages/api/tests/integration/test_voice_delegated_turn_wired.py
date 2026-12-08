@@ -232,6 +232,44 @@ def _delegated_charges(engine: Engine) -> list[dict[str, object]]:
     return [dict(r) for r in rows]
 
 
+def _spend_the_last_credit_on(su_url: str, billing_key: str) -> None:
+    """The state a first try leaves when its charge took the last credit (R9-315 review L2).
+
+    The ledger holds the job's charge (kept if the try really wrote one) and the balance is
+    empty, so a re-run passes the credit check only through the already-charged read.
+    """
+    su = make_rls_engine(su_url)
+    with su.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO credit_transactions (id, user_id, delta, reason, billing_key) "
+                "VALUES (:i, :u, -1, :r, :k) "
+                "ON CONFLICT (billing_key) WHERE billing_key IS NOT NULL DO NOTHING"
+            ),
+            {"i": f"ctx_{_OWNER}", "u": _OWNER, "r": DELEGATED_TURN_REASON, "k": billing_key},
+        )
+        conn.execute(text("UPDATE credits SET balance = 0 WHERE user_id = :u"), {"u": _OWNER})
+    su.dispose()
+
+
+def _delegation_audits(engine: Engine) -> list[dict[str, object]]:
+    """This owner's ``delegated_turn.execute`` audit metadata, oldest first (rows outlive a
+    test's cleanup: ``audit_log`` has no user foreign key)."""
+    with engine.begin() as conn:
+        rows = (
+            conn.execute(
+                text(
+                    "SELECT metadata FROM audit_log WHERE action = 'delegated_turn.execute' "
+                    "AND user_id = :o ORDER BY created_at, id"
+                ),
+                {"o": _OWNER},
+            )
+            .scalars()
+            .all()
+        )
+    return [m if isinstance(m, dict) else json.loads(m) for m in rows]
+
+
 def _cleanup(su_url: str) -> None:
     su = make_rls_engine(su_url)
     with su.begin() as conn:
@@ -264,12 +302,15 @@ def _build_worker(
         origination_service=services.origination,
         steering_service=services.steering,
         rls_engine=app_engine,
-        # R9-315: the cloud ledger, so the re-run test proves the charge lands once.
+        # R9-315: the cloud ledger, built as the worker builds it (no floor, D-ORCH-12-08-a),
+        # so the re-run test runs the real credit check and the real already-charged read.
         turn_charger=TurnCharger(
             credits_policy=MeteredCreditsPolicy(),
             rls_engine=app_engine,
             reason=DELEGATED_TURN_REASON,
+            floored=False,
         ),
+        topup_trigger=None,
     )
     return Worker(
         dispatch_engine=dispatch_engine,
@@ -368,7 +409,8 @@ def test_worker_rerun_is_idempotent_one_task_one_outcome(
 ) -> None:
     su_url = os.environ["DATABASE_URL"]
     _seed(su_url, embedder)
-    _seed_paid_owner(su_url, balance=1_000)
+    _seed_paid_owner(su_url, balance=1)
+    audited_before = len(_delegation_audits(migrated_engine))
     # Enqueue + drain, then simulate an A0 at-least-once RE-DELIVERY of the SAME job: the worker
     # died after the side effect but before the success write, so its lease is reclaimed (the row
     # resets to queued) and the SAME job runs again. It must converge — one task, one outcome.
@@ -383,6 +425,9 @@ def test_worker_rerun_is_idempotent_one_task_one_outcome(
         dispatch_engine=migrated_engine, app_engine=app_engine, embedder=embedder
     )
     assert asyncio.run(worker.run_once()) == 1
+    # R9-315 review L2: the first try's charge took the last credit, so the re-run reaches
+    # the real already-charged read (keyed on the job id) instead of being refused.
+    _spend_the_last_credit_on(su_url, delegated_turn_billing_key(str(job_id)))
     # Reclaim the same job (the crash-resume edge) and re-drain it.
     with migrated_engine.begin() as conn:
         conn.execute(
@@ -410,18 +455,12 @@ def test_worker_rerun_is_idempotent_one_task_one_outcome(
             {"c": _CONVO},
         ).scalar_one()
     assert outcomes == 1  # the outcome message is idempotent on the delegation key (no duplicate)
-    # R9-315: the turn ran twice and is charged once, under its delegation key. The ask ends
-    # at the standing-intent echo (no answer round), so the paid owner pays the flat floor, as
-    # chat does.
-    with migrated_engine.begin() as conn:
-        delegation_key = conn.execute(
-            text("SELECT idempotency_key FROM jobs WHERE id = :i"), {"i": job_id}
-        ).scalar_one()
+    # R9-315: the turn ran twice and holds one charge, under its job id; the re-run at an
+    # empty balance was not refused (each run audits its own outcome, and both succeeded).
     charges = _delegated_charges(migrated_engine)
-    assert [(c["delta"], c["billing_key"]) for c in charges] == [
-        (-1, delegated_turn_billing_key(delegation_key))
-    ]
-    assert str(charges[0]["reason"]).startswith(DELEGATED_TURN_REASON)
+    assert [c["billing_key"] for c in charges] == [delegated_turn_billing_key(str(job_id))]
+    outcomes_audited = [m["outcome"] for m in _delegation_audits(migrated_engine)]
+    assert outcomes_audited[audited_before:] == ["succeeded", "succeeded"]
     _cleanup(su_url)
 
 

@@ -747,6 +747,9 @@ def build_worker_registry(
                 edition=edition,
                 audit_root=Path(config.audit_root),
                 config=config,
+                # Spec M5: a crossing charge enqueues the auto-top-up job only where its
+                # tenant is registered (billing active), as the voice writer's jobs are.
+                auto_topup_enabled=_stripe_gateway is not None,
             )
         # Door (b) of A7 — the ``event_candidate`` job feeds this SAME pipeline (A7-D-5). Double-
         # gated: it needs BOTH initiative enabled (there is a pipeline to submit into) AND
@@ -1335,15 +1338,21 @@ def _register_delegated_turn_tenant(
     edition: object | None,
     audit_root: Path,
     config: APIConfig,
+    auto_topup_enabled: bool,
 ) -> None:
     """Register the A9 ``delegated_turn`` handler over the real origination composition (A9-D-5).
 
     R9-315: the handler charges each turn through the chat turn's charge, built from the
-    same ``APIConfig`` knobs as the chat registry and the edition's credits policy. No
-    Stripe gateway is passed: a delegated charge never fires an auto-top-up.
+    same ``APIConfig`` knobs as the chat registry and the edition's credits policy, without
+    the per-turn floor (D-ORCH-12-08-a). A charge that crosses the low-balance line enqueues
+    the auto-top-up job when ``auto_topup_enabled`` (its tenant is registered); the handler
+    never calls Stripe itself.
     """
     from persona_api.config import Edition
-    from persona_api.jobs.handlers.delegated_turn import register_delegated_turn_handler
+    from persona_api.jobs.handlers.delegated_turn import (
+        queue_topup_trigger,
+        register_delegated_turn_handler,
+    )
     from persona_api.services.task_origination_composition import (
         compose_task_origination_services,
     )
@@ -1366,7 +1375,9 @@ def _register_delegated_turn_tenant(
             credits_policy=build_credits_policy(config),
             rls_engine=rls_engine,
             reason=DELEGATED_TURN_REASON,
+            floored=False,
         ),
+        topup_trigger=queue_topup_trigger(JobQueue(rls_engine)) if auto_topup_enabled else None,
     )
 
 

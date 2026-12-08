@@ -6,7 +6,8 @@ the SAME ``ConversationLoop`` and owes the same charge, so the rules live here o
 
 * **the amount** (:meth:`TurnCharger.price`): the ONE credit formula over the loop's
   priced turn (``last_turn_cost_cents`` / ``last_turn_cost_basis``), floored at
-  ``credits_per_turn`` and clamped to ``max_turn_credits``; the flat floor for a turn
+  ``credits_per_turn`` (chat; the delegated turn has no floor, D-ORCH-12-08-a) and
+  clamped to ``max_turn_credits``; the flat floor for a turn
   with no priced record (a gate that ended the turn at an echo or a clarifying
   question, the R1 bypass, an ``unpriced`` basis) and when proportional billing is off;
 * **the deduct** (:meth:`TurnCharger.charge`): plain or idempotent on a billing key,
@@ -59,14 +60,16 @@ CHAT_TURN_REASON = "chat_turn"
 DELEGATED_TURN_REASON = "chat_turn_delegated"
 
 
-def delegated_turn_billing_key(delegation_key: str) -> str:
+def delegated_turn_billing_key(job_id: str) -> str:
     """The idempotency key of a delegated turn's charge (R9-315).
 
-    Rooted on the job's ``delegation_key`` (``delegate:{conversation_id}:{anchor}``),
-    which every retry of the job carries unchanged, so the job's retries charge once.
-    The conversation id makes it unique across the whole ledger (R9-196).
+    Rooted on the durable job's id: every retry and lease reclaim of one job carries it
+    unchanged, so the job's retries charge once, and every enqueue mints a new one, so
+    the same ask made again later (a voice conversation spans calls, and the job's
+    ``delegation_key`` is only the conversation plus a hash of the ask) is a new charge.
+    Job ids are unique across the whole ledger (R9-196).
     """
-    return f"{DELEGATED_TURN_REASON}:{delegation_key}"
+    return f"{DELEGATED_TURN_REASON}:{job_id}"
 
 
 @dataclass(frozen=True)
@@ -110,6 +113,10 @@ class TurnCharger:
         proportional_credits: ``False`` charges the flat floor (the rollback hatch).
         max_turn_credits: The ceiling on a proportional charge; ``<= 0`` disables it.
         billing_config: The shared credit-formula config (markup).
+        floored: ``True`` (chat) charges at least ``credits_per_turn``. ``False`` (the
+            delegated voice turn, D-ORCH-12-08-a: no new minimum charge) charges only the
+            priced cost, rounded up and clamped: a zero-cost or unpriced turn, and every
+            turn while proportional billing is off, charges nothing.
     """
 
     def __init__(
@@ -122,6 +129,7 @@ class TurnCharger:
         proportional_credits: bool = True,
         max_turn_credits: int = 500,
         billing_config: BillingConfig | None = None,
+        floored: bool = True,
     ) -> None:
         self._policy = credits_policy
         self._engine = rls_engine
@@ -130,6 +138,7 @@ class TurnCharger:
         self._proportional_credits = proportional_credits
         self._max_turn_credits = max_turn_credits
         self._billing_config = billing_config or BillingConfig()
+        self._floored = floored
 
     @property
     def credits_policy(self) -> CreditsPolicy | None:
@@ -183,9 +192,10 @@ class TurnCharger:
         ):
             priced_cost = float(cost_raw)
             priced_basis = basis_raw
+        floor = self._credits_per_turn if self._floored else 0
         if not self._proportional_credits or priced_cost is None or priced_basis == "unpriced":
             return TurnCharge(
-                amount=self._credits_per_turn,
+                amount=floor,
                 reason=self._reason,
                 cost_cents=priced_cost,
                 cost_basis=priced_basis,
@@ -195,7 +205,7 @@ class TurnCharger:
             provider_cents=priced_cost,
             infra_flat_cents=0.0,
             markup=self._billing_config.credit_markup,
-            floor=self._credits_per_turn,
+            floor=floor,
         )
         if self._max_turn_credits > 0 and charge > self._max_turn_credits:
             _log.warning(
@@ -239,6 +249,8 @@ class TurnCharger:
         policy = self._policy
         engine = self._engine
         priced = self.price(loop)
+        if priced.amount <= 0 and not self._floored:
+            return None  # nothing to charge (an unfloored zero-cost turn writes no row)
         try:
             if billing_key is None:
                 new_balance = policy.deduct(
@@ -352,6 +364,7 @@ def build_turn_charger(
     credits_policy: CreditsPolicy | None,
     rls_engine: Engine | None,
     reason: str,
+    floored: bool = True,
 ) -> TurnCharger:
     """A charger over the same ``APIConfig`` knobs the chat registry is built from.
 
@@ -368,4 +381,5 @@ def build_turn_charger(
         proportional_credits=config.proportional_credits,
         max_turn_credits=config.max_turn_credits,
         billing_config=BillingConfig(),
+        floored=floored,
     )

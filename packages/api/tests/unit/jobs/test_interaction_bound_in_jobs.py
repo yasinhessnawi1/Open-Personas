@@ -100,7 +100,7 @@ def _payload() -> DelegatedTurnPayload:
 @pytest.mark.asyncio
 async def test_a_delegated_turn_binds_its_conversation_and_resets_it(fail: bool) -> None:
     loop = _ConversationLoop(fail=fail)
-    await _delegated(loop).handle(_payload(), SimpleNamespace(owner_id="user-1"))  # type: ignore[arg-type]
+    await _delegated(loop).handle(_payload(), SimpleNamespace(owner_id="user-1", job_id="job-1"))  # type: ignore[arg-type]
     assert loop.seen == InteractionRef(kind="conversation", id="conv-call")
     assert current_interaction() is None, "the next job must not inherit it"
 
