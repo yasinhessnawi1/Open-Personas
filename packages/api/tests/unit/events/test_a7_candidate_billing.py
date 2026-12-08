@@ -9,8 +9,11 @@ onto this handler:
 * one fire's calls (producer AND judge) are summed and billed ONCE, to the persona owner,
   under ``evtcand:{event_id}:{trigger_id}``, the same identity the job declares, so a
   retried job lands on the same ledger key and is never charged twice;
-* a free-plan owner is charged exactly as the scan charges them (no plan exemption; the
-  plan decides which models run, not whether the owner pays);
+* a PAID owner is charged exactly as the scan would charge them, floor included;
+* a FREE-plan owner is charged nothing (the owner's ruling: their calls run on free models
+  and cost the house nothing, and fires can reach 60 an hour, which would drain a free
+  allowance at the floor). "Free" is the model gate's own plan read, never inferred from
+  cost, so the owners exempted are exactly the owners routed to free models;
 * a fire whose calls fail before any usage charges nothing, and so does a gated fire;
 * a trigger the dispatcher coalesces, pauses or drops never becomes a job, so it never
   reaches the meter.
@@ -21,6 +24,7 @@ The DB-level "a retried key charges once" half runs against the real ledger in
 
 from __future__ import annotations
 
+import sys
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -35,6 +39,8 @@ from persona.events import (
 )
 from persona.initiative import DEFAULT_INITIATIVE_DIAL, InitiativeSettings
 from persona.jobs import JobRegistry
+from persona_api.db.community import create_community_schema, ensure_owner, make_community_engine
+from persona_api.db.models import subscription as subscription_t
 from persona_api.events import (
     EVENT_CANDIDATE_JOB_TYPE,
     DispatchDisposition,
@@ -48,14 +54,19 @@ from persona_api.events import (
 from persona_api.initiative.handler import InitiativeScanHandler, InitiativeScanPayload
 from persona_api.services.llm_usage_collector import UsageCollectingBackend
 from persona_runtime.initiative.grounding import GroundingChecker
+from sqlalchemy import delete, insert
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+    from pathlib import Path
 
     from persona.initiative import InitiativeCandidate
     from persona.schema.conversation import ConversationMessage
+    from sqlalchemy import Engine
 
-_ENGINE: Any = object()
+#: The owner-scoped engine the handlers bill on. Replaced per test by ``plan_engine``: a real
+#: SQLite ``subscription`` table, so the plan is read the way production reads it.
+_ENGINE: Any = None
 _OWNER = "own-1"
 _NOW = datetime(2026, 12, 8, 9, 0, tzinfo=UTC)
 _KEY = "evtcand:evt-1:trg-1"
@@ -84,6 +95,30 @@ _PRODUCER_REPLY = """{"candidate": {
   "value": 0.8, "acceptance": 0.7, "urgency": "interrupt"}}"""
 
 _JUDGE_REPLY = '{"entailed": true, "quote": "please send the signed lease back"}'
+
+
+# --- the owner's plan, read for real -----------------------------------------
+
+
+def _set_plan(engine: Engine, plan_code: str | None, *, status: str = "active") -> None:
+    """Give the owner this subscription row (``None``: no row at all)."""
+    with engine.begin() as conn:
+        conn.execute(delete(subscription_t).where(subscription_t.c.user_id == _OWNER))
+        if plan_code is not None:
+            conn.execute(
+                insert(subscription_t).values(user_id=_OWNER, plan_code=plan_code, status=status)
+            )
+
+
+@pytest.fixture(autouse=True)
+def plan_engine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Engine:
+    """Every test's owner is on a paid plan unless the test says otherwise."""
+    engine = make_community_engine(tmp_path / "plans.db")
+    create_community_schema(engine)
+    ensure_owner(engine, owner_id=_OWNER, email="owner@example.com")
+    _set_plan(engine, "pro")
+    monkeypatch.setattr(sys.modules[__name__], "_ENGINE", engine)
+    return engine
 
 
 # --- fakes ------------------------------------------------------------------
@@ -335,7 +370,7 @@ async def test_unwired_billing_is_a_noop() -> None:
     assert policy.calls == []
 
 
-# --- a free-plan owner pays exactly what the scan charges them --------------
+# --- paid owners pay the scan's rule; free owners pay nothing ---------------
 
 
 class _OneCallScanner:
@@ -347,40 +382,87 @@ class _OneCallScanner:
         return ()
 
 
-@pytest.mark.asyncio
-async def test_a_free_plan_owner_is_charged_exactly_as_the_scan_charges_them() -> None:
-    """No plan exemption on either surface: a free model's call costs the floor, once.
-
-    A free owner's initiative runs on the free registry (R9-096), whose calls report a zero
-    actual. The scan bills that at the floor from the owner's free allowance; the event
-    door must charge the same, not more and not nothing.
-    """
-    free_usage = _usage(400, 500, 0.0)
-
-    scan_policy = _RecordingPolicy()
-    scan_backend = UsageCollectingBackend(_ScriptedBackend([("{}", free_usage)]))  # type: ignore[arg-type]
+async def _scan_charge(usage: TokenUsage) -> list[dict[str, object]]:
+    """What the initiative scan charges this owner for one call of ``usage``."""
+    policy = _RecordingPolicy()
+    backend = UsageCollectingBackend(_ScriptedBackend([("{}", usage)]))  # type: ignore[arg-type]
     scan = InitiativeScanHandler(
-        scanner=_OneCallScanner(scan_backend),  # type: ignore[arg-type]
+        scanner=_OneCallScanner(backend),  # type: ignore[arg-type]
         dial_reader=lambda _o, _p: DEFAULT_INITIATIVE_DIAL,
-        credits_policy=scan_policy,  # type: ignore[arg-type]
+        credits_policy=policy,  # type: ignore[arg-type]
         rls_engine=_ENGINE,
     )
     await scan.handle(
         InitiativeScanPayload(persona_id="pers-1", schedule_id="initsched:pers-1", fire_time=_NOW),
         _ctx(),
     )
+    return policy.calls
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("usage", "amount"),
+    [(_usage(400, 500, 0.021), 3), (_usage(400, 500, 0.0), 1)],
+    ids=["priced", "zero-cost-floor"],
+)
+async def test_a_paid_owner_is_charged_as_the_scan_would_charge_them(
+    usage: TokenUsage, amount: int
+) -> None:
+    """Paid plans keep the scan's rule exactly, the one credit floor included."""
+    scan_calls = await _scan_charge(usage)
     event_policy = _RecordingPolicy()
-    event_backend = UsageCollectingBackend(
-        _ScriptedBackend([('{"candidate": null}', free_usage)])  # type: ignore[arg-type]
+    backend = UsageCollectingBackend(
+        _ScriptedBackend([('{"candidate": null}', usage)])  # type: ignore[arg-type]
     )
-    await _handler(event_backend, event_policy).handle(_PAYLOAD, _ctx())
+    await _handler(backend, event_policy).handle(_PAYLOAD, _ctx())
 
-    assert len(scan_policy.calls) == len(event_policy.calls) == 1
-    scan_kw, event_kw = scan_policy.calls[0], event_policy.calls[0]
+    assert len(scan_calls) == len(event_policy.calls) == 1
+    scan_kw, event_kw = scan_calls[0], event_policy.calls[0]
     for field in ("user_id", "amount", "cost_cents", "cost_basis"):
         assert event_kw[field] == scan_kw[field], field
-    assert event_kw["amount"] == 1  # the floor
+    assert event_kw["amount"] == amount
+
+
+def _free_model_backend() -> tuple[_ScriptedBackend, UsageCollectingBackend]:
+    """Both calls served by a free model: real tokens, a zero actual."""
+    inner = _ScriptedBackend(
+        [(_PRODUCER_REPLY, _usage(100, 400, 0.0)), (_JUDGE_REPLY, _usage(300, 100, 0.0))]
+    )
+    return inner, UsageCollectingBackend(inner)  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("plan_code", "status"),
+    [("free", "active"), (None, "active"), ("pro", "past_due")],
+    ids=["free-plan", "no-subscription-row", "lapsed-paid-plan"],
+)
+async def test_a_free_owner_is_charged_nothing_for_a_fire_that_spent_on_free_models(
+    plan_engine: Engine, plan_code: str | None, status: str
+) -> None:
+    """A free owner's fire really ran both calls, and costs them nothing.
+
+    "Free" is the model gate's own read (no row and a lapsed paid plan are free too, the
+    owners it routes to free models), not inferred from the zero cost: the paid case
+    above charges the floor for that very same zero-cost usage.
+    """
+    _set_plan(plan_engine, plan_code, status=status)
+    policy = _RecordingPolicy()
+    inner, backend = _free_model_backend()
+    sink = _JudgingSink(backend)
+    await _handler(backend, policy, sink=sink).handle(_PAYLOAD, _ctx())
+
+    assert inner.calls == 2, "the fire must really have spent usage on both calls"
+    assert sink.admitted == [True]
+    assert policy.calls == []
+
+
+@pytest.mark.asyncio
+async def test_the_scan_handler_itself_still_charges_a_free_owner(plan_engine: Engine) -> None:
+    """The exemption is the event door's alone: the scan's own rule is unchanged."""
+    _set_plan(plan_engine, "free")
+    calls = await _scan_charge(_usage(400, 500, 0.0))
+    assert [c["amount"] for c in calls] == [1]
 
 
 # --- the dispatcher's no-fire paths never reach the meter -------------------

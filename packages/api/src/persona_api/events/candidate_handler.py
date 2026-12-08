@@ -15,8 +15,10 @@ the producer's score and the grounding judge ``submit`` runs inside the pipeline
 metered initiative backend. The handler opens the usage sink around both and owner-bills the sum
 through :func:`~persona_api.services.background_billing.bill_background_llm` under
 ``evtcand:{event_id}:{trigger_id}``, the job's own idempotency key, so a retried job is never
-charged twice. Same rules as the scan: no plan exemption (the plan picks the models, the owner
-pays), nothing spent is nothing charged, the floor applies, fail-soft.
+charged twice. A paid owner is charged by the scan's rules exactly: nothing spent is nothing
+charged, the floor applies, fail-soft. One divergence, the owner's ruling: a free-plan owner is
+not charged at all (their calls run on free models, and fires can reach 60 an hour, which would
+drain a free allowance at the floor). "Free" is the model gate's own plan read.
 """
 
 from __future__ import annotations
@@ -197,8 +199,13 @@ class EventCandidateHandler:
         """Owner-bill the fire's summed model cost, idempotent + fail-soft (as the scan does).
 
         A fire that made no call that reported usage (a thin grounding, a model that failed
-        outright) charges nothing and leaves the key unconsumed.
+        outright) charges nothing and leaves the key unconsumed. A free-plan owner is never
+        charged for this surface (the owner's R9-317 ruling; the scan keeps its own rule).
         """
+        if self._credits_policy is None or self._rls_engine is None:
+            return  # unwired (community): nothing to bill, so no plan read either
+        if self._owner_on_free_plan(self._rls_engine, owner):
+            return
         totals = usage.totals()
         bill_background_llm(
             credits_policy=self._credits_policy,
@@ -215,6 +222,25 @@ class EventCandidateHandler:
             cost_source=self._cost_source,
             floor=self._floor,
         )
+
+    @staticmethod
+    def _owner_on_free_plan(rls_engine: Engine, owner: str) -> bool:
+        """Whether the owner is entitled only to the free plan, by the model gate's own read.
+
+        The same read that routes a free owner's calls to free models
+        (:func:`~persona_api.services.model_tiers.owner_entitled_plan_code`), never inferred
+        from the cost. An unreadable plan is treated as free: this runs in the billing
+        ``finally`` and must not raise, and a missed charge is the side to err on.
+        """
+        from persona_api.services.model_tiers import owner_entitled_plan_code  # noqa: PLC0415
+
+        try:
+            return owner_entitled_plan_code(rls_engine, owner) == "free"
+        except Exception as exc:  # noqa: BLE001, billing must never break the background op
+            _log.warning(
+                "event candidate plan read failed; not charging (fail-soft): {err}", err=str(exc)
+            )
+            return True
 
 
 def register_event_candidate_handler(

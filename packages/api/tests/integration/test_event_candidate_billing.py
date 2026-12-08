@@ -90,11 +90,18 @@ class _Wellbeing:
 
 @pytest.fixture
 def seeded(migrated_engine: Engine, database_url: str) -> Iterator[tuple[Engine, Engine]]:
-    """An owner row; yields ``(rls_engine, superuser_engine)``."""
+    """A PAID owner (free owners are not charged for this surface); yields
+    ``(rls_engine, superuser_engine)``."""
     with migrated_engine.begin() as conn:
         conn.execute(
             text("INSERT INTO users (id, email) VALUES (:u, :e)"),
             {"u": _OWNER, "e": f"{_OWNER}@example.com"},
+        )
+        conn.execute(
+            text(
+                "INSERT INTO subscription (user_id, plan_code, status) VALUES (:u, 'pro', 'active')"
+            ),
+            {"u": _OWNER},
         )
     rls_engine = make_rls_engine(database_url)
     token = current_user_id.set(_OWNER)
