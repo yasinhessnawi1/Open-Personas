@@ -55,7 +55,7 @@ from persona_api.jobs.handlers.avatar import (
 from persona_api.middleware.rate_limit import rate_limit
 from persona_api.middleware.rls_context import current_user_id
 from persona_api.routes._params import PersonaIdPath
-from persona_api.routes._runtime_guard import require_model_backend
+from persona_api.routes._runtime_guard import require_model_backend, require_plan_model_backend
 from persona_api.schemas import (
     AuthoringDraft,
     AuthorPersonaRequest,
@@ -88,10 +88,12 @@ from persona_api.services import (
     tool_consent_service,
     voice_assignment_service,
 )
+from persona_api.services.llm_usage_collector import UsageCollectingBackend, collect_llm_usage
 from persona_api.services.provenance import avatar_ai_generated_from_source
+from persona_api.services.recommender_billing import recommender_cost
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Awaitable, Callable
 
     from persona.backends import ChatBackend
     from persona.imagegen import GenerationResult
@@ -99,6 +101,7 @@ if TYPE_CHECKING:
     from persona_runtime.tier import TierRegistry
 
     from persona_api.jobs.handlers.avatar import AvatarStatus
+    from persona_api.schemas.responses import ToolRecommendation
 
 # The 3-round refinement cap (D-10-5): the UI owns the counter, the server is
 # the backstop. `round` is the count of refinements already applied.
@@ -852,6 +855,30 @@ async def refine_persona(
     )
 
 
+async def _run_recommender(
+    request: Request,
+    run: Callable[[ChatBackend], Awaitable[list[ToolRecommendation]]],
+) -> tuple[list[ToolRecommendation], authoring_service.AuthoringCost | None]:
+    """Run a recommender on the caller's plan; return its result and what to charge (R9-339).
+
+    The model list comes from the caller's plan like every other call (Spec M4): a free
+    plan reaches only the free models. The authoring tier is kept (Spec P9: the
+    recommenders are an authoring surface, frontier by default). A paid plan pays the
+    call's real cost from its collected usage, retry included, through the authoring
+    deduct's floor rule; a free plan keeps paying the bare floor (``None``), as before.
+    """
+    tier = getattr(request.app.state, "authoring_tier", None) or tier_for("authoring")
+    backend, free_plan = require_plan_model_backend(request, tier)
+    with collect_llm_usage() as usage:
+        recommendations = await run(UsageCollectingBackend(backend))
+    if free_plan:
+        return recommendations, None
+    cost = recommender_cost(
+        usage.totals(), cost_source=getattr(request.app.state, "metadata_resolver", None)
+    )
+    return recommendations, cost
+
+
 @router.post(
     "/recommend-tools",
     response_model=ToolRecommendationResponse,
@@ -865,31 +892,25 @@ async def recommend_tools(
     """Recommend a ranked tool subset for a persona description (spec 26 T09).
 
     Authoring-time assist: given the natural-language description, a single
-    mid-tier call (D-26-2) returns up to 10 catalog-valid tool recommendations,
+    authoring-tier call returns up to 10 catalog-valid tool recommendations,
     highest-confidence first. Reuses the description-only ``AuthorPersonaRequest``
-    body. Deducts the flat authoring credit (a mid-tier LLM call).
+    body. Runs on the caller's plan and charges as :func:`_run_recommender` says
+    (R9-339).
     """
     request.app.state.credits_policy.require_credits(
         rls_engine=request.app.state.rls_engine, user_id=user.id
     )
-    # Spec P9 (Phase 2 gate ruling): the recommenders are authoring surface →
-    # frontier (negligible volume; quality-first), not a hardcoded mid.
-    backend = require_model_backend(
-        request, getattr(request.app.state, "authoring_tier", None) or tier_for("authoring")
+    recommendations, cost = await _run_recommender(
+        request,
+        lambda backend: authoring_service.recommend_tools_for_persona(backend, body.description),
     )
-    recommendations = await authoring_service.recommend_tools_for_persona(backend, body.description)
-    # Spec M3 (T2b): the tool-recommender is a cheap mid-tier call not in the M3
-    # flat-fee audit (§6 lists only authoring/refine); it charges the floor
-    # (``cost=None`` → ``authoring_credit_floor``), which retires the flat 1000
-    # here too. Real per-call cost surfacing for the recommenders (blocking path)
-    # is a small follow-up if wanted.
     _deduct_authoring(
         request,
         user,
         "persona.recommend_tools",
         authoring_service.RECOMMENDER_PROMPT_VERSION,
         reason="persona_tool_recommend",
-        cost=None,
+        cost=cost,
     )
     return ToolRecommendationResponse(
         recommendations=recommendations,
@@ -909,33 +930,31 @@ async def recommend_capabilities(
 ) -> ToolRecommendationResponse:
     """Recommend a unified, provider-tagged capability set (spec 27 T10).
 
-    The D-26-10 generalisation of ``/recommend-tools``: one mid-tier call ranks
-    built-in tools, skills, and MCP servers together (each tagged with its
-    provider), capped at the combined maximum (D-27-13). Deducts the same flat
-    authoring credit (a mid-tier LLM call).
+    The D-26-10 generalisation of ``/recommend-tools``: one authoring-tier call
+    ranks built-in tools, skills, and MCP servers together (each tagged with its
+    provider), capped at the combined maximum (D-27-13). Plan and charge exactly as
+    ``/recommend-tools`` (R9-339).
     """
     from persona.skills.catalog import BUILTIN_CATALOG
 
     request.app.state.credits_policy.require_credits(
         rls_engine=request.app.state.rls_engine, user_id=user.id
     )
-    # Spec P9: authoring surface → frontier (same ruling as recommend-tools).
-    backend = require_model_backend(
-        request, getattr(request.app.state, "authoring_tier", None) or tier_for("authoring")
+    recommendations, cost = await _run_recommender(
+        request,
+        lambda backend: authoring_service.recommend_capabilities_for_persona(
+            backend,
+            body.description,
+            available_skills=tuple(BUILTIN_CATALOG.skills),
+        ),
     )
-    recommendations = await authoring_service.recommend_capabilities_for_persona(
-        backend,
-        body.description,
-        available_skills=tuple(BUILTIN_CATALOG.skills),
-    )
-    # Spec M3 (T2b): floor charge (mid-tier recommender; see recommend-tools note).
     _deduct_authoring(
         request,
         user,
         "persona.recommend_capabilities",
         authoring_service.RECOMMENDER_PROMPT_VERSION,
         reason="persona_capability_recommend",
-        cost=None,
+        cost=cost,
     )
     return ToolRecommendationResponse(
         recommendations=recommendations,

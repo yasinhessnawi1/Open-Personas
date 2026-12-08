@@ -22,6 +22,10 @@ showed it untitled forever. Starting at 2 means the FIRST completed exchange
 names a conversation on every channel, through this one job, and the later
 crossings keep improving it exactly as before. The conversations with nothing in
 them still get nothing: 2 is a real exchange, and ``0 → 1`` does not cross it.
+
+R9-317 removed that web-only hook: it was an unbilled model call duplicating the
+billed threshold-2 job. This trigger now names every new conversation, web
+included; an edit of the first message queues its own edit-keyed job.
 """
 
 from __future__ import annotations

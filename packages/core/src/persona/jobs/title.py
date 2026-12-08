@@ -39,8 +39,19 @@ class TitleRefreshJobPayload(JobPayload):
 
     conversation_id: str
     threshold: int
+    #: Set only for the re-title of an edited FIRST message (R9-317): the id of the
+    #: message the edit replaced. The first exchange already spent its threshold key,
+    #: so an edit is keyed on this instead, one job per edit. ``None`` (every
+    #: threshold, sweep and call job) leaves the payload and key exactly as before.
+    edited_message_id: str | None = None
 
 
 def title_refresh_idempotency_key(payload: TitleRefreshJobPayload) -> str:
-    """``title:{conversation_id}:{threshold}`` — one refresh per threshold crossing."""
+    """``title:{conversation_id}:{threshold}``: one refresh per threshold crossing.
+
+    An edit re-title is ``title:{conversation_id}:edit:{edited_message_id}``, one per
+    edit, never colliding with a threshold, sweep or call key.
+    """
+    if payload.edited_message_id is not None:
+        return f"title:{payload.conversation_id}:edit:{payload.edited_message_id}"
     return f"title:{payload.conversation_id}:{payload.threshold}"

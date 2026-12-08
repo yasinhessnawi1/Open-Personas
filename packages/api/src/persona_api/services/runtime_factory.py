@@ -2357,38 +2357,6 @@ class RuntimeFactory:
 
         return ToolboxActionExecutor(_build)
 
-    async def build_title(self, first_message: str) -> str:
-        """Generate a short (≤5-word) conversation title from the first message,
-        on the TITLE tier (R9-020: mid by default via the ``title`` surface row,
-        env-overridable via ``PERSONA_API_TITLE_TIER`` — the exact recognition
-        precedent). Titles are user-read chrome; the background/small tier
-        echoed the titling instruction, so R4's sanitizer fell back to
-        first-words on ~every conversation. Returns the title text; the caller
-        (chat_service) sanitizes + applies it best-effort."""
-        from datetime import UTC, datetime
-
-        from persona.schema.conversation import ConversationMessage
-
-        title_tier = tier_for(
-            "title",
-            override=(self._api_config.title_tier if self._api_config is not None else None),
-        )
-        backend = self._plan_tier_registry().get(title_tier)
-        now = datetime.now(UTC)
-        prompt = [
-            ConversationMessage(
-                role="system",
-                content=(
-                    "Summarise the user's message as a conversation title of at most "
-                    "5 words. Output ONLY the title — no quotes, no punctuation, no prose."
-                ),
-                created_at=now,
-            ),
-            ConversationMessage(role="user", content=first_message, created_at=now),
-        ]
-        response = await backend.chat(prompt, temperature=0.0, max_tokens=24)
-        return response.content.strip().strip('"').splitlines()[0] if response.content else ""
-
     # -- lifecycle ----------------------------------------------------------
 
     async def aclose(self) -> None:

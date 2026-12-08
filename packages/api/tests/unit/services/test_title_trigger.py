@@ -10,6 +10,7 @@ from __future__ import annotations
 from persona_api.jobs.handlers.title_refresh import (
     TITLE_REFRESH_JOB_TYPE,
     TitleRefreshJobPayload,
+    enqueue_title_refresh,
     title_refresh_idempotency_key,
 )
 from persona_api.services.title_trigger import (
@@ -146,3 +147,44 @@ def test_idempotency_key_shape_is_title_conv_threshold() -> None:
         TitleRefreshJobPayload(conversation_id="conv_9", threshold=50)
     )
     assert key != other  # a later threshold is a NEW refresh, never deduped away
+
+
+# ----- R9-317: an edited first message is re-titled through the same job ------
+
+
+def test_an_edit_retitle_has_its_own_key_per_edited_message() -> None:
+    # The first exchange already spent ``title:{conv}:2``; an edit of the first
+    # message needs a key of its own or A0 would dedup it away. One per edit: each
+    # edit supersedes a different message.
+    payload = TitleRefreshJobPayload(
+        conversation_id="conv_9", threshold=2, edited_message_id="msg_old"
+    )
+    assert title_refresh_idempotency_key(payload) == "title:conv_9:edit:msg_old"
+    assert title_refresh_idempotency_key(payload) != title_refresh_idempotency_key(
+        TitleRefreshJobPayload(conversation_id="conv_9", threshold=2)
+    )
+
+
+def test_enqueue_for_an_edit_carries_the_edited_message() -> None:
+    q = _RecordingQueue()
+    enqueue_title_refresh(
+        q,  # type: ignore[arg-type]
+        owner_id="u1",
+        conversation_id="conv_1",
+        threshold=2,
+        edited_message_id="msg_old",
+    )
+    (call,) = q.calls
+    assert call["idempotency_key"] == "title:conv_1:edit:msg_old"
+    assert call["payload"] == {
+        "conversation_id": "conv_1",
+        "threshold": 2,
+        "edited_message_id": "msg_old",
+    }
+
+
+def test_a_threshold_payload_stored_before_the_edit_field_still_loads() -> None:
+    # Rows already in the jobs table carry only conversation_id + threshold.
+    payload = TitleRefreshJobPayload.model_validate({"conversation_id": "c", "threshold": 4})
+    assert payload.edited_message_id is None
+    assert title_refresh_idempotency_key(payload) == "title:c:4"

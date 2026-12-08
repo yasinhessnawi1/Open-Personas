@@ -526,10 +526,6 @@ async def post_message(
         conversation_id=conversation_id,
         user_message=body.content,
         channel=body.channel,
-        title_builder=getattr(request.app.state, "title_builder", None),
-        # R9-020: the R9-012 live channel — a first-turn title write publishes
-        # sidebar.changed so open tabs pick the new title up without a reload.
-        event_channel=getattr(request.app.state, "event_channel", None),
         images=list(body.images) if body.images else None,
         turn_has_image=turn_has_image,
         document_context=document_context,
@@ -609,8 +605,6 @@ async def regenerate_message(
         owner_id=user.id,
         conversation_id=conversation_id,
         assistant_message_id=assistant_message_id,
-        title_builder=getattr(request.app.state, "title_builder", None),
-        event_channel=getattr(request.app.state, "event_channel", None),
         workspace_root=getattr(request.app.state, "workspace_root", None),
         max_concurrent_long_ops=getattr(request.app.state, "max_concurrent_long_ops", 0),
         # R9-318: always set by the app; no fallback, so a missing name fails loudly.
@@ -664,13 +658,13 @@ async def edit_message(
         conversation_id=conversation_id,
         user_message_id=message_id,
         new_content=body.content,
-        title_builder=getattr(request.app.state, "title_builder", None),
-        event_channel=getattr(request.app.state, "event_channel", None),
         workspace_root=getattr(request.app.state, "workspace_root", None),
         max_concurrent_long_ops=getattr(request.app.state, "max_concurrent_long_ops", 0),
         # R9-318: always set by the app; no fallback, so a missing name fails loudly.
         long_op_instance=request.app.state.long_op_instance,
         file_storage=getattr(request.app.state, "file_storage", None),
+        # R9-317: an edit of the first message is re-titled by the billed title job.
+        job_queue=getattr(request.app.state, "job_queue", None),
     )
     return StreamingResponse(
         chat_service.stream_turn(handle),

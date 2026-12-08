@@ -57,6 +57,19 @@ Per-spec entries are added by the close-out phase of each spec.
   never printed: the line says `withheld` or `malformed` instead.
 
 ### Changed
+- **A new conversation gets its name a few seconds after your first exchange, the same
+  way on every channel (R9-317).** The web chat used to name a conversation with an extra
+  model call at the end of your first message, a call nobody paid for, while the title job
+  that already names every Telegram, Slack, email and call conversation ran for the same
+  exchange anyway. That extra call is gone: the title job names web conversations too.
+  Until it lands, the list shows "Untitled conversation", and the name then appears without
+  a reload. Editing your first message now renames the conversation through the same job,
+  from your new wording.
+- **Tool and capability suggestions use your plan's models, and paid plans pay what they
+  cost (R9-339).** The suggestions on the persona page ran on a paid frontier model for
+  everyone and charged a flat 1 credit. On the free plan they now run on the free models,
+  and you still pay that same 1 credit. On a paid plan you pay the suggestion's real cost,
+  never less than 1 credit (a retry when the first answer was unusable is included).
 - **Long agentic runs keep more of their own work in view, and cost more (R9-335).** A run
   used to summarise its earlier steps once its context passed about 3,300 tokens, which on
   a real task meant almost every step, and it lost the details it needed: in a paid eval

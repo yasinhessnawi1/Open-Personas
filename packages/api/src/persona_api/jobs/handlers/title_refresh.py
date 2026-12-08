@@ -1,18 +1,18 @@
 """The ``title_refresh`` job handler — dynamic self-improving chat titles (R9-020).
 
-The first turn's auto-title only ever sees the FIRST user message; as a
-conversation grows, that title stops describing it. This durable A0 tenant
-re-reads the transcript at message-count thresholds (the producer half lives in
-``persona_api.services.title_trigger``) and regenerates a ≤5-word title over the
-WHOLE conversation on the TITLE tier (P9 surface ``title`` — mid by default,
-``PERSONA_API_TITLE_TIER`` overridable; the backend is resolved ONCE at worker
-composition and closed over, the ``worker_root`` synthesis pattern).
+This durable A0 tenant is the one thing that names a conversation (R9-317 removed
+the web route's unbilled instant first-turn title): it re-reads the transcript at
+message-count thresholds, the first of which is the first completed exchange (the
+producer half lives in ``persona_api.services.title_trigger``), and regenerates a
+≤5-word title over the WHOLE conversation (the messages still in force) on the
+TITLE tier (P9 surface ``title``, mid by default, ``PERSONA_API_TITLE_TIER``
+overridable; the backend is resolved ONCE at worker composition and closed over,
+the ``worker_root`` synthesis pattern).
 
-Refresh semantics differ deliberately from the first-turn hook: on a BAD
-generation (the strict sanitizer — :func:`sanitize_title_candidate` — rejects
-it), the job KEEPS the existing title untouched (a no-op + one WARNING). A
-refresh must never regress an existing good title to a first-6-words fallback;
-only the first-turn path composes a fallback (better than an empty title there).
+On a BAD generation (the strict sanitizer, :func:`sanitize_title_candidate`,
+rejects it), the job KEEPS the existing title untouched (a no-op + one WARNING),
+an empty one included: a later threshold tries again. A refresh never regresses a
+good title to a first-6-words fallback.
 
 Every successful title write publishes ``sidebar.changed``
 (reason=``conversation.title_updated``) post-commit, so open tabs pick the new
@@ -21,7 +21,8 @@ title up live over the R9-012 me-events channel.
 Idempotency: the enqueue key is ``title:{conversation_id}:{threshold}`` (A0's
 ``ON CONFLICT`` dedup — one refresh per conversation per threshold); the handler
 itself is convergent (temperature-0 regeneration + same-title short-circuit), the
-second line behind the key.
+second line behind the key. An edit re-title of the first message (R9-317) is keyed
+``title:{conversation_id}:edit:{edited_message_id}``, one per edit.
 
 R9-028: the payload/type/idempotency-key contract moved to
 ``persona.jobs.title`` (the ``persona.jobs.synthesis`` V13 D-4-amended
@@ -119,9 +120,15 @@ class PgTitleRepository:
         ).one_or_none()
         if row is None:
             return None
+        # Only the messages still in force: an edit or a regenerate supersedes rows
+        # without deleting them (R9-025), and a title must describe what the user now
+        # sees, not the wording they replaced (R9-317).
         rows = conn.execute(
             select(messages.c.role, messages.c.content)
-            .where(messages.c.conversation_id == conversation_id)
+            .where(
+                messages.c.conversation_id == conversation_id,
+                messages.c.superseded_at.is_(None),
+            )
             .order_by(messages.c.created_at, messages.c.id)
         ).all()
         transcript = tuple(
@@ -327,16 +334,25 @@ def enqueue_title_refresh(
     owner_id: str,
     conversation_id: str,
     threshold: int,
+    edited_message_id: str | None = None,
 ) -> JobRecord | None:
     """Enqueue one threshold-keyed refresh; a duplicate is A0's ``ON CONFLICT`` no-op.
+
+    ``edited_message_id`` marks the re-title of an edited first message (R9-317) and
+    keys the job on that message instead of the threshold. The payload omits it when
+    unset, so a threshold job's stored payload is byte-identical to before.
 
     Returns the inserted record, or ``None`` when the key already exists (the
     dedup outcome — observable, so tests prove it rather than assume it).
     """
-    payload = TitleRefreshJobPayload(conversation_id=conversation_id, threshold=threshold)
+    payload = TitleRefreshJobPayload(
+        conversation_id=conversation_id,
+        threshold=threshold,
+        edited_message_id=edited_message_id,
+    )
     return queue.enqueue(
         type=TITLE_REFRESH_JOB_TYPE,
         owner_id=owner_id,
-        payload=payload.model_dump(),
+        payload=payload.model_dump(exclude_none=True),
         idempotency_key=title_refresh_idempotency_key(payload),
     )
