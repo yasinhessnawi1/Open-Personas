@@ -223,13 +223,18 @@ describe("MessageActionBar", () => {
       renderBar({ messageRole: "persona", personaId: "persona_astrid" });
       fireEvent.click(screen.getByRole("button", { name: "Read aloud" }));
 
-      await waitFor(() =>
-        expect(screen.queryByRole("button", { name: "Read aloud" })).toBeNull(),
-      );
-      expect(
-        screen.queryByRole("button", { name: "Loading audio…" }),
-      ).toBeNull();
-      expect(screen.queryByRole("button", { name: "Stop reading" })).toBeNull();
+      // The click first swaps "Read aloud" for "Loading audio…", so waiting for
+      // "Read aloud" alone can end while the button is still loading. Wait until
+      // the rejected fetch has hidden the button in every state (R9-341).
+      await waitFor(() => {
+        expect(screen.queryByRole("button", { name: "Read aloud" })).toBeNull();
+        expect(
+          screen.queryByRole("button", { name: "Loading audio…" }),
+        ).toBeNull();
+        expect(
+          screen.queryByRole("button", { name: "Stop reading" }),
+        ).toBeNull();
+      });
     });
 
     it("returns to idle (stays visible) on a non-503 error", async () => {
