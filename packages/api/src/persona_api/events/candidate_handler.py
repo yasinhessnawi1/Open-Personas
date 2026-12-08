@@ -37,6 +37,10 @@ from persona.initiative import InitiativeDial
 from persona.jobs import MEDIUM_LEASE, JobPayload, JobTypeSpec, RetryPolicy
 from persona.logging import get_logger
 
+from persona_api.events.provenance import (
+    EVENT_TRIGGER_CANDIDATE_DIAL_OFF_DROPPED,
+    EVENT_TRIGGER_CANDIDATE_PAUSED_DROPPED,
+)
 from persona_api.services.background_billing import (
     bill_background_llm,
     meter_background_free_model,
@@ -217,25 +221,26 @@ class EventCandidateHandler:
         Checked per run, not at enqueue, so a job queued (or retrying) before the owner
         paused, or before the dial went OFF, still spends nothing. Audited, never silent.
         """
-        reason = None
+        action = None
         if self._pause_check(owner):
-            reason = "paused"
+            action = EVENT_TRIGGER_CANDIDATE_PAUSED_DROPPED
         elif (
             self._dial_reader is not None
             and self._dial_reader(owner, payload.persona_id) is InitiativeDial.OFF
         ):
-            reason = "dial_off"
-        if reason is None:
+            action = EVENT_TRIGGER_CANDIDATE_DIAL_OFF_DROPPED
+        if action is None:
             return False
+        # The closed A7 vocabulary; metadata is CANDIDATE_INITIATIVE_OFF_METADATA_KEYS.
         self._audit(
             owner,
-            f"event_trigger.candidate_{reason}_dropped",
+            action,
             payload.trigger_id,
             {"event_id": payload.event_id, "persona_id": payload.persona_id},
         )
         _log.info(
-            "door-b candidate dropped before any model call: {reason}",
-            reason=reason,
+            "door-b candidate dropped before any model call: {action}",
+            action=action,
             event_id=payload.event_id,
             trigger_id=payload.trigger_id,
         )
