@@ -32,8 +32,10 @@ __all__ = ["CancelToken", "Run", "RunStatus", "StepUsage", "UsageCall"]
 #: step's own call; ``compaction`` is the step-history summary the loop makes when the
 #: context nears the window; ``summary`` is the best-effort summary that ends a run at
 #: the step cap or salvages a cancelled one. All three are paid provider calls, priced
-#: and charged the same way (D-M3-1).
-UsageCall = Literal["step", "compaction", "summary"]
+#: and charged the same way (D-M3-1). ``tool`` (R9-317) is a model call a tool made when
+#: the step's tool call was dispatched (``text_summarize``); like a compaction it belongs
+#: to no step of its own and pays no floor of its own (D-OWNER-12-08-b).
+UsageCall = Literal["step", "compaction", "summary", "tool"]
 
 
 class RunStatus(StrEnum):
@@ -149,10 +151,11 @@ class StepUsage(BaseModel):
             each at the model that made it (D-ORCH-11-18-s).
         call: Which model call this is (R9-299): the step's own (``step``), or one of
             the two calls the loop makes between or after steps, the step-history
-            ``compaction`` summary or the best-effort ``summary``. Those two belong
-            to no step of their own, so ``step`` is the index of the step they
-            follow. Callers price every kind identically; the label is for the log
-            and the tests.
+            ``compaction`` summary or the best-effort ``summary``, or a model call a
+            dispatched tool made (``tool``, R9-317). Those belong to no step of their
+            own, so ``step`` is the index of the step they follow. Callers price
+            every kind identically; the run watcher holds ``compaction`` and ``tool``
+            for the next charge, so neither pays a floor of its own.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")

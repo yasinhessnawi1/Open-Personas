@@ -140,6 +140,9 @@ class _RunBillingWatcher:
     of its own: it is held and priced with the NEXT usage, in one ``price_rounds`` call
     with one ceil and one floor. :meth:`flush` charges whatever is still held when the
     run ends, so a run that stops straight after a compaction still pays for it once.
+
+    R9-317: a ``tool`` usage (a model call a dispatched tool made, ``text_summarize``) is
+    held the same way: it is not a step, so it pays no floor of its own (D-OWNER-12-08-b).
     """
 
     def __init__(
@@ -165,8 +168,9 @@ class _RunBillingWatcher:
         # CROSSES below $2. None → community/flag-off (no auto-top-up).
         self._gateway = gateway
         self._topup_tasks: set[asyncio.Task[None]] = set()
-        #: Compactions reported since the last charge, waiting for the next usage to
-        #: share its floor (R9-299). Replaced, never mutated in place.
+        #: Compactions (R9-299) and tools' own model calls (R9-317) reported since the
+        #: last charge, waiting for the next usage to share its floor. Replaced, never
+        #: mutated in place.
         self._held: tuple[PricedRound, ...] = ()
 
     async def on_step_usage(self, usage: StepUsage) -> None:
@@ -180,7 +184,9 @@ class _RunBillingWatcher:
             model=usage.model,
             failed_tries=usage.failed_tries,
         )
-        if usage.call == "compaction":
+        # A compaction and a tool's own model call (R9-317) are not steps: no floor of
+        # their own, priced with the next usage (D-OWNER-12-08-b).
+        if usage.call in ("compaction", "tool"):
             self._held = (*self._held, priced)
             return
         rounds = (*self._held, priced)
