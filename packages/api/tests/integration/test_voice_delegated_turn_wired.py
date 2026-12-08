@@ -36,11 +36,17 @@ from persona.backends import StreamChunk, TokenUsage
 from persona.backends.types import ChatResponse
 from persona.jobs import JobRegistry
 from persona.stores.postgres import PostgresBackend
+from persona_api.editions.credits_policy import MeteredCreditsPolicy
 from persona_api.jobs import Worker
 from persona_api.jobs.handlers.delegated_turn import register_delegated_turn_handler
 from persona_api.middleware.rls_context import current_user_id, make_rls_engine
 from persona_api.services.runtime_factory import RuntimeFactory
 from persona_api.services.task_origination_composition import compose_task_origination_services
+from persona_api.services.turn_charge import (
+    DELEGATED_TURN_REASON,
+    TurnCharger,
+    delegated_turn_billing_key,
+)
 from persona_api.tasks.store import TaskStore
 from persona_voice.session.delegation_enqueue import enqueue_delegated_turn
 from sqlalchemy import text
@@ -188,6 +194,44 @@ def _seed(su_url: str, embedder: HashEmbedder384) -> None:
     su.dispose()
 
 
+def _seed_paid_owner(su_url: str, *, balance: int) -> None:
+    """R9-315: a paid (plus, active) owner with credits; a free owner is never charged."""
+    su = make_rls_engine(su_url)
+    with su.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO subscription (user_id, plan_code, status) "
+                "VALUES (:u, 'plus', 'active') "
+                "ON CONFLICT (user_id) DO UPDATE SET plan_code = 'plus', status = 'active'"
+            ),
+            {"u": _OWNER},
+        )
+        conn.execute(
+            text(
+                "INSERT INTO credits (user_id, balance) VALUES (:u, :b) "
+                "ON CONFLICT (user_id) DO UPDATE SET balance = :b"
+            ),
+            {"u": _OWNER, "b": balance},
+        )
+    su.dispose()
+
+
+def _delegated_charges(engine: Engine) -> list[dict[str, object]]:
+    with engine.begin() as conn:
+        rows = (
+            conn.execute(
+                text(
+                    "SELECT delta, reason, billing_key FROM credit_transactions "
+                    "WHERE user_id = :o AND reason LIKE :r"
+                ),
+                {"o": _OWNER, "r": f"{DELEGATED_TURN_REASON}%"},
+            )
+            .mappings()
+            .all()
+        )
+    return [dict(r) for r in rows]
+
+
 def _cleanup(su_url: str) -> None:
     su = make_rls_engine(su_url)
     with su.begin() as conn:
@@ -220,6 +264,12 @@ def _build_worker(
         origination_service=services.origination,
         steering_service=services.steering,
         rls_engine=app_engine,
+        # R9-315: the cloud ledger, so the re-run test proves the charge lands once.
+        turn_charger=TurnCharger(
+            credits_policy=MeteredCreditsPolicy(),
+            rls_engine=app_engine,
+            reason=DELEGATED_TURN_REASON,
+        ),
     )
     return Worker(
         dispatch_engine=dispatch_engine,
@@ -307,6 +357,8 @@ def test_voice_delegated_turn_drains_runs_loopturn_and_creates(
     assert audit_meta["actor"] == "voice_delegated"
     assert audit_meta["provenance"] == "voice"
     assert state == "succeeded"
+    # R9-315: this owner has no subscription row, so is on the free plan: never charged.
+    assert _delegated_charges(migrated_engine) == []
 
     _cleanup(su_url)
 
@@ -316,6 +368,7 @@ def test_worker_rerun_is_idempotent_one_task_one_outcome(
 ) -> None:
     su_url = os.environ["DATABASE_URL"]
     _seed(su_url, embedder)
+    _seed_paid_owner(su_url, balance=1_000)
     # Enqueue + drain, then simulate an A0 at-least-once RE-DELIVERY of the SAME job: the worker
     # died after the side effect but before the success write, so its lease is reclaimed (the row
     # resets to queued) and the SAME job runs again. It must converge — one task, one outcome.
@@ -357,6 +410,18 @@ def test_worker_rerun_is_idempotent_one_task_one_outcome(
             {"c": _CONVO},
         ).scalar_one()
     assert outcomes == 1  # the outcome message is idempotent on the delegation key (no duplicate)
+    # R9-315: the turn ran twice and is charged once, under its delegation key. The ask ends
+    # at the standing-intent echo (no answer round), so the paid owner pays the flat floor, as
+    # chat does.
+    with migrated_engine.begin() as conn:
+        delegation_key = conn.execute(
+            text("SELECT idempotency_key FROM jobs WHERE id = :i"), {"i": job_id}
+        ).scalar_one()
+    charges = _delegated_charges(migrated_engine)
+    assert [(c["delta"], c["billing_key"]) for c in charges] == [
+        (-1, delegated_turn_billing_key(delegation_key))
+    ]
+    assert str(charges[0]["reason"]).startswith(DELEGATED_TURN_REASON)
     _cleanup(su_url)
 
 

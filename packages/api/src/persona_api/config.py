@@ -894,7 +894,7 @@ class APIConfig(BaseSettings):
 
     # Spec M2 review (reviewer defense-in-depth, adjudicated TAKE): a hard
     # ceiling on the per-turn PROPORTIONAL charge computed in
-    # ``ChatTurnRegistry._turn_charge``. A pricing/unit-scale bug (e.g. a
+    # ``TurnCharger.price`` (services/turn_charge.py). A pricing/unit-scale bug (e.g. a
     # resolver returning $/Mtok where cents/1k-tokens was expected — a 10_000x
     # blowup) must never bill a single turn thousands of credits; the clamp
     # applies ONLY to the charged amount — the persisted TurnLog/UsageEntry

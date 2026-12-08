@@ -34,11 +34,9 @@ to ``interrupted`` by the startup sweep (D-P1-restart-sweep).
 from __future__ import annotations
 
 import asyncio
-import math
 import time
 from typing import TYPE_CHECKING, Protocol
 
-from persona.billing import BillingConfig, credits_charged
 from persona.logging import get_logger
 from persona_runtime.interaction_scope import (
     InteractionRef,
@@ -48,17 +46,14 @@ from persona_runtime.interaction_scope import (
 
 from persona_api.background.shutdown import cancel_and_wait
 from persona_api.config import DEFAULT_CHAT_TURN_SHUTDOWN_TIMEOUT_S
-from persona_api.errors import (
-    CreditsExhaustedError,
-    DailySpendCapExceededError,
-    TurnAlreadyActiveError,
-)
+from persona_api.errors import TurnAlreadyActiveError
 from persona_api.middleware.rls_context import current_user_id
 from persona_api.sandbox import (
     SandboxRequestContext,
     reset_sandbox_request_context,
     set_sandbox_request_context,
 )
+from persona_api.services.turn_charge import CHAT_TURN_REASON, TurnCharger
 from persona_api.services.user_facing_errors import (
     TURN_UNSAVED_CODE,
     TURN_UNSAVED_MESSAGE,
@@ -72,6 +67,7 @@ if TYPE_CHECKING:
     from typing import Any
 
     from persona.backends import StreamChunk
+    from persona.billing import BillingConfig
     from persona.schema.conversation import Conversation
     from persona_runtime.agentic.events import RunEvent
     from persona_runtime.loop import ConversationLoop
@@ -94,16 +90,8 @@ __all__ = ["ChatTurnHandle", "ChatTurnRegistry", "ChatTurnSink", "served_turn_bi
 _CHECKPOINT_CHAR_THRESHOLD = 256
 _CHECKPOINT_INTERVAL_S = 1.0
 
-# The bare (basis-less) reason ``_turn_charge`` returns for every FLAT-floor
-# charge — kill-switch OFF, an unpriced/legacy/non-finite recorded cost, or a
-# missing cost-recording surface altogether (every early-return in
-# ``_turn_charge`` before the real proportional ceil). Spec M2 review (C1)
-# gates the partial-capture fallback on the reason carrying a basis suffix
-# (``"chat_turn:<basis>"``) instead — i.e. NOT this constant — so the C1 fix
-# targets exactly what it audited (a genuinely-priced turn outrunning the
-# balance) and never changes the flat-floor path's classic all-or-nothing
-# behaviour (pinned: kill-switch OFF never partial-captures).
-_FLAT_CHARGE_REASON = "chat_turn"
+# The bare ledger reason of a chat turn (the shared charger's flat-floor reason).
+_FLAT_CHARGE_REASON = CHAT_TURN_REASON
 
 
 def _loop_served(loop: object) -> bool:
@@ -249,32 +237,26 @@ class ChatTurnRegistry:
         # was delivered and nothing is charged (D-ORCH-11-18-y). Off unless a surface says.
         self._delivers_streamed_text_on_error = delivers_streamed_text_on_error
         self._engine = rls_engine
-        self._credits_policy = credits_policy
         # Spec M4 T7b: the Stripe gateway drives Pro auto-top-up off the hot path (fired
         # after a deduct that CROSSES below $2). None → community/flag-off (no auto-top-up).
         self._gateway = gateway
         self._topup_tasks: set[asyncio.Task[None]] = set()
-        self._credits_per_turn = credits_per_turn
-        # Spec M2 (D-M2-5): proportional billing — max(floor, ceil(cost_cents))
-        # at 1 credit = 1¢, computed in ``_turn_charge`` from the loop's
-        # recorded turn cost. False = the pre-M2 flat charge (the approved
-        # rollback hatch, PERSONA_API_PROPORTIONAL_CREDITS).
-        self._proportional_credits = proportional_credits
-        # Spec M2 review (reviewer defense-in-depth, adjudicated TAKE): a hard
-        # ceiling on the per-turn PROPORTIONAL charge, clamping only the
-        # charged amount (never the persisted verbatim cost). <= 0 disables
-        # it. PERSONA_API_MAX_TURN_CREDITS, default 500.
-        self._max_turn_credits = max_turn_credits
-        # Spec M3 (T1b): chat now prices through the ONE credit formula
-        # (``persona.billing.credits_charged`` — the MeteredBilling seam's pricing
-        # function) + ``BillingConfig`` (``PERSONA_CREDIT_MARKUP``, default 1.0).
-        # At markup 1.0 the formula is byte-identical to the pre-M3 inline ceil,
-        # and chat carries NO per-call infra (``infra_flat_cents=0``) so the
-        # charge does not move (per-call infra on chat is a deliberate later flip;
-        # enabling it would change live money — parity is proven at infra 0 /
-        # markup 1.0). Populated columns ``cost_cents`` / ``cost_basis`` carry the
-        # true unclamped provider cost + provenance (D-M3-12).
-        self._billing_config = billing_config or BillingConfig()
+        # The turn's price and deduct (R9-315: shared with the delegated voice turn).
+        # Spec M2 (D-M2-5): proportional to the loop's recorded turn cost, floored at
+        # ``credits_per_turn``; ``proportional_credits=False`` is the pre-M2 flat charge
+        # (the rollback hatch, PERSONA_API_PROPORTIONAL_CREDITS). Spec M2 review: the
+        # proportional amount is clamped to ``max_turn_credits`` (<= 0 disables it).
+        # Spec M3 (T1b): the ONE credit formula + ``BillingConfig`` (markup, default
+        # 1.0, byte-identical to the pre-M3 ceil); chat carries no per-call infra.
+        self._charger = TurnCharger(
+            credits_policy=credits_policy,
+            rls_engine=rls_engine,
+            reason=CHAT_TURN_REASON,
+            credits_per_turn=credits_per_turn,
+            proportional_credits=proportional_credits,
+            max_turn_credits=max_turn_credits,
+            billing_config=billing_config,
+        )
         # Spec K2 (T8d): off-critical-path synthesis enqueue at the turn boundary.
         # Relocated from the old inline ``stream_turn`` to the detached worker's
         # clean-completion path; ``None`` → no-op (D-K2-2).
@@ -640,96 +622,6 @@ class ChatTurnRegistry:
         handle._chars_since_flush = 0
         handle._last_flush = now
 
-    def _turn_charge(self, loop: ConversationLoop) -> tuple[int, str, float | None, str | None]:
-        """Charge + reason + recorded (cost_cents, cost_basis) for one turn (M2 D-M2-5 / M3 T1b).
-
-        Returns ``(amount, reason, cost_cents, cost_basis)``. The recorded
-        ``cost_cents`` / ``cost_basis`` are the loop's TRUE turn cost (unclamped —
-        D-M3-12) whenever it exposes a valid pair, INDEPENDENT of whether the
-        charge is proportional or a flat floor; they land on the ledger row so
-        every chat charge is self-describing (a kill-switch-OFF or clamped turn
-        still records what the turn really cost). ``None`` when the loop exposed
-        no valid cost (legacy / no-recorded turn).
-
-        PROPORTIONAL (owner-ruled): the charge is the ONE credit formula
-        ``credits_charged(provider_cents=cost, infra_flat_cents=0, markup, floor)``
-        (``persona.billing`` — the MeteredBilling seam's pricing function). At
-        ``markup=1.0`` / infra ``0`` this is byte-identical to the pre-M3 inline
-        ``max(credits_per_turn, ceil(Decimal(str(cost))))`` (parity, T1b). Chat
-        carries no per-call infra here (a deliberate later flip). The flat floor
-        arms:
-
-        * kill-switch OFF (``PERSONA_API_PROPORTIONAL_CREDITS=false``) — the
-          pre-M2 flat charge, byte-identical (the rollback hatch);
-        * ``unpriced`` basis / no recorded turn (legacy loops, the R1 bypass
-          path) — a priceless turn is never guessed at, it costs the floor;
-        * defensively, a non-finite recorded number OR a ``bool`` (spec M2
-          review, finding M2 — ``bool`` is an ``int`` subclass, so it would
-          otherwise sail through ``isinstance(cost, (int, float))`` and then
-          crash ``Decimal(str(True))`` downstream; symmetric with
-          ``persona.backends.openai_compat._usage_cost_usd``'s bool
-          exclusion. Money path: never let a bad value overcharge OR raise).
-
-        The ceil is ``Decimal(str(...))``-based: it ceils the number as
-        PRINTED, so a genuinely-fractional cost (``1.000001`` → 2) rounds up
-        per ceil semantics while binary-float representation noise can never
-        manufacture an extra credit. The ledger reason carries the basis
-        (``"chat_turn:<basis>"``) so audit rows record amount AND provenance
-        (the R7 constraint); flat-floor charges keep the bare ``"chat_turn"``.
-
-        Spec M2 review (reviewer defense-in-depth, adjudicated TAKE): the
-        PROPORTIONAL amount is additionally clamped to ``max_turn_credits``
-        (``<= 0`` disables the clamp) — a resolver/unit-scale pricing bug
-        must never bill a single turn thousands of credits. The clamp
-        touches ONLY the returned charge; the TurnLog/UsageEntry record
-        (written elsewhere, from the same ``loop.last_turn_cost_cents``)
-        keeps the verbatim true cost — basis honesty is never traded away to
-        protect the wallet. A WARNING logs the computed and clamped amounts
-        plus the basis whenever the ceiling actually bites.
-        """
-        cost_raw = getattr(loop, "last_turn_cost_cents", None)
-        basis_raw = getattr(loop, "last_turn_cost_basis", None)
-        # A valid recorded pair (a real float cost — ``bool`` excluded, since it is
-        # an ``int`` subclass that would crash ``Decimal(str(True))`` — plus a str
-        # basis). Narrowed here so ``priced_cost`` / ``priced_basis`` are typed; they
-        # are recorded on the ledger row VERBATIM whenever present, so the TRUE cost
-        # is logged even when the CHARGE is a flat floor or clamped (D-M3-12).
-        priced_cost: float | None = None
-        priced_basis: str | None = None
-        if (
-            not isinstance(cost_raw, bool)
-            and isinstance(cost_raw, (int, float))
-            and math.isfinite(cost_raw)
-            and isinstance(basis_raw, str)
-        ):
-            priced_cost = float(cost_raw)
-            priced_basis = basis_raw
-        # Flat-floor arms (kill-switch OFF; no valid recorded cost; unpriced): the
-        # classic pre-M2 flat charge, byte-identical — bare ``chat_turn`` reason.
-        if not self._proportional_credits or priced_cost is None or priced_basis == "unpriced":
-            return self._credits_per_turn, "chat_turn", priced_cost, priced_basis
-        # PROPORTIONAL: the ONE credit formula. ``infra_flat_cents=0`` keeps chat's
-        # charge byte-identical to pre-M3 at ``markup=1.0`` (parity gate) — chat
-        # carries no per-call infra (a deliberate later flip).
-        charge = credits_charged(
-            provider_cents=priced_cost,
-            infra_flat_cents=0.0,
-            markup=self._billing_config.credit_markup,
-            floor=self._credits_per_turn,
-        )
-        if self._max_turn_credits > 0 and charge > self._max_turn_credits:
-            _log.warning(
-                "turn charge clamped to the sanity ceiling: computed={computed} "
-                "ceiling={ceiling} basis={basis}",
-                computed=charge,
-                ceiling=self._max_turn_credits,
-                basis=priced_basis,
-            )
-            charge = self._max_turn_credits
-        # The clamp touched ONLY ``charge``; ``priced_cost`` stays the true,
-        # unclamped provider cost (D-M3-12 — basis honesty never traded for the wallet).
-        return charge, f"chat_turn:{priced_basis}", priced_cost, priced_basis
-
     def _deduct(
         self,
         handle: ChatTurnHandle,
@@ -745,105 +637,32 @@ class ChatTurnRegistry:
         Without it (a clean completion) the plain deduct runs, unchanged.
 
         Fires regardless of client presence (the turn ran), via the owner's bound
-        RLS scope. ``None`` policy/engine → no billing (unit / community-unmetered).
+        RLS scope. ``None`` policy/engine: no billing (unit / community-unmetered).
 
-        Spec M2 (D-M2-5): the amount is PROPORTIONAL to the turn's recorded
-        cost (``_turn_charge`` — floor ``credits_per_turn``, 1 credit = 1¢),
-        read from the loop the worker just drove (the ``budget_snapshot``
-        loop-owned-state precedent). ``MeteredCreditsPolicy`` is UNTOUCHED —
-        it was always amount-agnostic, and the R7 day-cap books this same
-        amount atomically inside the core deduct by construction.
+        The amount and the deduct are the shared :class:`TurnCharger` (R9-315: a
+        delegated voice turn is charged by the same code): proportional to the loop's
+        recorded turn cost with the ``credits_per_turn`` floor and the
+        ``max_turn_credits`` ceiling (Spec M2 D-M2-5, M3 T1b); an exhausted balance
+        never discards the completed turn (R2 F-04) and a rejected proportional charge
+        captures what is left (M2 review C1); a day-cap refusal is logged, not raised
+        (M2 review I3), so the turn's side effects still land.
 
-        Spec R2 F-04: the decrement is a conditional atomic floor that raises
-        :class:`CreditsExhaustedError` rather than driving the balance negative.
-        This is **post-success** billing of an already-completed turn, so an
-        exhausted balance must NOT discard the work — the floor already kept the
-        balance >= 0; we log and let the turn finish (``done`` + synthesis). The
-        pre-flight :func:`require_credits` gate still refuses the NEXT turn.
-
-        Spec M2 review (C1): a REJECTED proportional charge used to deduct
-        NOTHING and raise — every time, forever, once the balance sat below
-        the turn's true cost. The balance never reached 0, so pre-flight kept
-        passing turns whose real cost we could no longer bill (expensive
-        turns became permanently free) and the R7 day-cap booked nothing on
-        the refusal either (the whole transaction rolled back). On a
-        genuinely-proportional charge — ``reason`` carries a basis suffix,
-        i.e. it is NOT :data:`_FLAT_CHARGE_REASON` — this now falls back to
-        :meth:`_capture_shortfall`, which captures whatever balance remains
-        (floor 0) instead. The flat-floor path (kill-switch OFF, unpriced,
-        legacy loop, non-finite/bool defensive fallback) is UNCHANGED —
-        pinned: it always classic all-or-nothing rejects at 0, never
-        partial-captures.
-
-        Spec M2 review (I3): a post-success :class:`DailySpendCapExceededError`
-        used to escape this method entirely — the policy already wrote its
-        durable audit row before re-raising (R7-D-5), but the exception then
-        skipped the WHOLE completion branch in ``_run_turn`` (the ``done``
-        event, synthesis enqueue, title refresh, A4 origination/steering/
-        reschedule/initiative applications), and repeated on every turn for
-        the rest of that UTC day. Caught here alongside exhaustion: the
-        refusal is already audited, so we log and let the turn's side effects
-        proceed unbilled.
+        Spec M4 T7b: a charge that went through may have CROSSED the $2 floor, so the
+        Pro auto-top-up is fired OFF the hot path (``old_balance = new_balance +
+        amount``; the crossing guard and the Pro/opted-in gate live in
+        ``maybe_auto_topup``, a no-op for everyone else).
         """
-        if self._credits_policy is None or self._engine is None:
-            return
-        policy = self._credits_policy
-        engine = self._engine
-        amount, reason, cost_cents, cost_basis = self._turn_charge(loop)
-        try:
-            if billing_key is None:
-                new_balance = policy.deduct(
-                    rls_engine=engine,
-                    user_id=handle.owner_id,
-                    amount=amount,
-                    reason=reason,
-                    cost_cents=cost_cents,
-                    cost_basis=cost_basis,
-                )
-            else:
-                new_balance = policy.deduct_idempotent(
-                    rls_engine=engine,
-                    user_id=handle.owner_id,
-                    amount=amount,
-                    reason=reason,
-                    billing_key=billing_key,
-                    cost_cents=cost_cents,
-                    cost_basis=cost_basis,
-                )
-            # Spec M4 T7b: a successful deduct may have CROSSED the $2 floor — fire the Pro
-            # auto-top-up OFF the hot path (the turn's side effects below never wait on Stripe).
-            # ``old_balance = new_balance + amount`` (the pre-deduct total); the crossing guard
-            # + Pro/opted-in gate live in ``maybe_auto_topup`` (a no-op for everyone else).
+        charged = self._charger.charge(
+            loop,
+            owner_id=handle.owner_id,
+            conversation_id=handle.conversation_id,
+            billing_key=billing_key,
+        )
+        if charged is not None:
             self._schedule_auto_topup(
-                user_id=handle.owner_id, old_balance=new_balance + amount, new_balance=new_balance
-            )
-        except CreditsExhaustedError:
-            if self._proportional_credits and reason != _FLAT_CHARGE_REASON:
-                self._capture_shortfall(
-                    policy,
-                    engine,
-                    handle,
-                    amount=amount,
-                    reason=reason,
-                    cost_cents=cost_cents,
-                    cost_basis=cost_basis,
-                    billing_key=billing_key,
-                )
-            else:
-                _log.warning(
-                    "post-turn billing skipped: insufficient credits to bill the completed turn "
-                    "(balance floored at 0); owner={owner} conversation={conv} amount={amount}",
-                    owner=handle.owner_id,
-                    conv=handle.conversation_id,
-                    amount=amount,
-                )
-        except DailySpendCapExceededError:
-            _log.warning(
-                "post-turn billing skipped: daily spend cap reached (refusal already "
-                "audited); owner={owner} conversation={conv} amount={amount}",
-                owner=handle.owner_id,
-                conv=handle.conversation_id,
-                amount=amount,
+                user_id=handle.owner_id,
+                old_balance=charged.new_balance + charged.amount,
+                new_balance=charged.new_balance,
             )
 
     def _served_and_delivered(self, *, served_before_failure: bool) -> bool:
@@ -993,72 +812,6 @@ class ChatTurnRegistry:
             return  # no running loop (never on the async completion path) — skip the convenience
         self._topup_tasks.add(task)
         task.add_done_callback(self._topup_tasks.discard)
-
-    def _capture_shortfall(
-        self,
-        policy: CreditsPolicy,
-        engine: Engine,
-        handle: ChatTurnHandle,
-        *,
-        amount: int,
-        reason: str,
-        cost_cents: float | None = None,
-        cost_basis: str | None = None,
-        billing_key: str | None = None,
-    ) -> None:
-        """Spec M2 review (C1): capture whatever balance remains instead of nothing.
-
-        Called ONLY from :meth:`_deduct`'s proportional branch, after ``deduct``
-        rejected the full charge outright. ``capture_up_to`` may itself raise
-        :class:`DailySpendCapExceededError` (the day-cap books the CAPTURED
-        amount, the same fail-closed discipline ``deduct`` already uses) —
-        caught here per I3 so a maxed-out day-cap still lets the turn's side
-        effects land rather than crashing the completion branch.
-
-        R9-316: with ``billing_key`` the capture is the idempotent one, under the
-        same key the rejected deduct used (that deduct rolled back, so the key is
-        still free).
-        """
-        try:
-            if billing_key is None:
-                captured, _new_balance = policy.capture_up_to(
-                    rls_engine=engine,
-                    user_id=handle.owner_id,
-                    amount=amount,
-                    reason=reason,
-                    cost_cents=cost_cents,
-                    cost_basis=cost_basis,
-                )
-            else:
-                captured, _new_balance = policy.capture_up_to_idempotent(
-                    rls_engine=engine,
-                    user_id=handle.owner_id,
-                    amount=amount,
-                    reason=reason,
-                    billing_key=billing_key,
-                    cost_cents=cost_cents,
-                    cost_basis=cost_basis,
-                )
-        except DailySpendCapExceededError:
-            _log.warning(
-                "post-turn billing skipped: daily spend cap reached while capturing a "
-                "shortfall (refusal already audited); owner={owner} conversation={conv} "
-                "amount={amount}",
-                owner=handle.owner_id,
-                conv=handle.conversation_id,
-                amount=amount,
-            )
-            return
-        _log.warning(
-            "post-turn billing partially captured: balance exhausted mid-charge — "
-            "{captured}/{amount} credits captured (floored at 0); owner={owner} "
-            "conversation={conv} reason={reason}",
-            captured=captured,
-            amount=amount,
-            owner=handle.owner_id,
-            conv=handle.conversation_id,
-            reason=reason,
-        )
 
     def _enqueue_synthesis(self, handle: ChatTurnHandle, conversation: Conversation) -> None:
         """Enqueue off-critical-path conversation synthesis at the turn boundary (K2 T8d).

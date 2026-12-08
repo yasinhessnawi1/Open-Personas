@@ -57,6 +57,23 @@ Per-spec entries are added by the close-out phase of each spec.
   never printed: the line says `withheld` or `malformed` instead.
 
 ### Changed
+- **On a paid plan, a task you hand over on a voice call is now charged, like the same
+  request typed in chat (R9-315). This changes what paid users pay; the free plan is
+  unchanged.** When you confirm a spoken request on a call ("book that", "remind me every
+  Monday"), the call hands it to a background chat turn that does the work. That turn used
+  the same models as a chat turn, often the most capable one, but was never charged: we
+  paid for it. On Plus and Pro it is now charged exactly as the chat turn it is, by the
+  same code: its model cost at 1 credit per cent with the 1-credit minimum (a do-it-now
+  request on the strongest model is typically 4 to 12 credits), and the 1-credit minimum
+  for a request that ends with the persona repeating it back to you to set up. It is
+  charged once even when the job is retried. A turn that failed is not charged, and
+  neither is one whose answer could not be saved, because the call then tells you it did
+  not work. With no credits left the request is not run, and the chat shows the same
+  out-of-credits note a typed message gets. On the usage page it is counted under Chat. It
+  never starts an auto top-up. **The free plan is not charged for these at all**, and is
+  never refused for credits: a free account's request runs on free models, which cost us
+  nothing. A subscription whose payment has failed counts as free here, as it already does
+  for which models it may use.
 - **Long agentic runs keep more of their own work in view, and cost more (R9-335).** A run
   used to summarise its earlier steps once its context passed about 3,300 tokens, which on
   a real task meant almost every step, and it lost the details it needed: in a paid eval

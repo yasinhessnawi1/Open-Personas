@@ -36,6 +36,8 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
+from persona.billing import PlanCode
+from persona.errors import CreditsExhaustedError
 from persona.jobs import (
     DELEGATED_TURN_JOB_TYPE,
     LONG_LEASE,
@@ -50,11 +52,14 @@ from persona_runtime.interaction_scope import bind_interaction, reset_interactio
 from persona_runtime.task_origination import ContractDraft, build_task_originated_event
 from sqlalchemy import insert, select, text
 
+from persona_api.billing.messages import CREDITS_EXHAUSTED_DETAIL
 from persona_api.db.models import conversations as conversations_t
 from persona_api.db.models import messages as messages_t
 from persona_api.services import audit_service
 from persona_api.services.message_metadata import metadata_from_channel
+from persona_api.services.model_tiers import owner_entitled_plan_code
 from persona_api.services.origination_service import OriginationService, OriginationStatus
+from persona_api.services.turn_charge import delegated_turn_billing_key
 
 if TYPE_CHECKING:
     from persona.jobs import JobContext, JobRegistry
@@ -62,6 +67,7 @@ if TYPE_CHECKING:
 
     from persona_api.services.runtime_factory import RuntimeFactory
     from persona_api.services.task_steering_service import TaskSteeringService
+    from persona_api.services.turn_charge import TurnCharger
 
 __all__ = [
     "DelegatedTurnHandler",
@@ -78,6 +84,8 @@ _AUDIT_ACTOR = "voice_delegated"
 _MODALITY = "voice_delegated"
 #: Deterministic user-before-assistant ordering offset (mirrors the V9 transcript writer).
 _ONE_MICROSECOND = timedelta(microseconds=1)
+#: R9-315: the outcome of a delegated turn refused for an empty balance (chat's 402 copy).
+_OUT_OF_CREDITS = f"I couldn't do that, so nothing was changed. {CREDITS_EXHAUSTED_DETAIL}"
 
 
 class DelegatedTurnOutcome(StrEnum):
@@ -99,6 +107,9 @@ class DelegatedTurnHandler:
         steering_service: The unchanged A4 steering door — applies a delegated pause/resume (T7).
         rls_engine: The owner-scoped engine (reads the executor's GUC) for loading the conversation,
             persisting the outcome message, and reading the persona name.
+        turn_charger: The chat turn's charge (R9-315): the same pre-flight balance check, price
+            and deduct a web chat turn gets. Required, so an unbilled delegated turn is a stated
+            choice (a charger with no credits policy), never a forgotten argument.
     """
 
     def __init__(
@@ -108,8 +119,10 @@ class DelegatedTurnHandler:
         origination_service: OriginationService,
         steering_service: TaskSteeringService,
         rls_engine: Engine,
+        turn_charger: TurnCharger,
     ) -> None:
         self._factory = runtime_factory
+        self._charger = turn_charger
         self._origination = origination_service
         self._steering = steering_service
         self._engine = rls_engine
@@ -120,14 +133,36 @@ class DelegatedTurnHandler:
         The executor has already bound ``current_user_id`` to the job owner, so the loop's stores +
         the engine reads below are owner-scoped. At-least-once safe: origination is keyed on the
         delegation, and the outcome message is idempotent on ``delegation_key``.
+
+        R9-315: the turn is charged as the chat turn it is. The balance is checked before any
+        model runs (chat's 402 pre-flight), and a cleanly completed turn is charged once, keyed
+        on ``delegation_key``, so the job's retries never charge twice (:meth:`_charge_turn`).
         """
         owner_id = context.owner_id
         conversation_id = payload.conversation_id
         persona_id = payload.persona_id
         delegation_key = delegated_turn_idempotency_key(payload)
 
+        # The owner approved this charge on the basis that free plans are unaffected: a free
+        # owner's turn runs on free models and costs the house nothing, so it is neither
+        # refused for credits nor charged. Paid plans follow the chat rules exactly.
+        billed = not self._on_free_plan(owner_id, conversation_id)
+        if billed and not self._has_credits(owner_id, conversation_id, delegation_key):
+            self._record_outcome(
+                owner_id=owner_id,
+                conversation_id=conversation_id,
+                persona_id=persona_id,
+                delegation_key=delegation_key,
+                outcome=DelegatedTurnOutcome.FAILED,
+                grounded=_OUT_OF_CREDITS,
+                verbatim_ask=payload.verbatim_ask,
+            )
+            return
+
         outcome = DelegatedTurnOutcome.FAILED
         grounded = "I ran into a problem setting that up, so nothing was changed."
+        loop: object | None = None
+        turn_completed = False
         try:
             loop = await self._factory.build_conversation_loop(persona_id)
             conversation = self._load_conversation(conversation_id, persona_id)
@@ -148,11 +183,25 @@ class DelegatedTurnHandler:
                         reply.append(delta)
             finally:
                 reset_interaction(interaction_token)
+            turn_completed = True
 
+            reply_text = "".join(reply).strip()
+            # Charged on the clean-completion path before the side effects, as chat does
+            # (a failed create after a completed turn does not refund it).
+            self._charge_turn(
+                loop,
+                billed=billed,
+                conversation=conversation,
+                events=events,
+                reply_text=reply_text,
+                owner_id=owner_id,
+                conversation_id=conversation_id,
+                delegation_key=delegation_key,
+            )
             outcome, grounded = await self._resolve_outcome(
                 conversation=conversation,
                 events=events,
-                reply_text="".join(reply).strip(),
+                reply_text=reply_text,
                 owner_id=owner_id,
                 conversation_id=conversation_id,
                 persona_id=persona_id,
@@ -163,6 +212,17 @@ class DelegatedTurnHandler:
                 "delegated turn failed conversation={cid}: {err}", cid=conversation_id, err=str(exc)
             )
             outcome = DelegatedTurnOutcome.FAILED
+            if not turn_completed and _loop_served(loop):
+                # R9-316 / D-ORCH-11-18-y: chat charges a turn that failed after serving
+                # only where the user kept the streamed answer. Here the outcome is the
+                # failure line, not the answer, so nothing was delivered: not charged.
+                _log.info(
+                    "delegated turn failed after its answer was served; its outcome is the "
+                    "failure line, not the answer, so it is not charged; owner={owner} "
+                    "conversation={conv}",
+                    owner=owner_id,
+                    conv=conversation_id,
+                )
 
         self._record_outcome(
             owner_id=owner_id,
@@ -173,6 +233,111 @@ class DelegatedTurnHandler:
             grounded=grounded,
             verbatim_ask=payload.verbatim_ask,
         )
+
+    def _on_free_plan(self, owner_id: str, conversation_id: str) -> bool:
+        """Whether the owner is on the free plan, by the plan gate's own read (R9-315).
+
+        The same entitlement :func:`select_plan_tier_registry` chooses the models from, so a
+        "free" owner here is one whose turn ran on the free-only models. If the plan cannot
+        be read the turn is not charged: the owner approved charging delegated turns only on
+        the condition that free plans are never charged, so the fail-safe leans their way.
+        """
+        try:
+            return owner_entitled_plan_code(self._engine, owner_id) == PlanCode.free
+        except Exception as exc:  # noqa: BLE001  # a plan lookup must never fail the turn
+            _log.warning(
+                "delegated turn plan lookup failed, so it is not charged: {err_type}; "
+                "owner={owner} conversation={conv}",
+                err_type=type(exc).__name__,
+                owner=owner_id,
+                conv=conversation_id,
+            )
+            return True
+
+    def _has_credits(self, owner_id: str, conversation_id: str, delegation_key: str) -> bool:
+        """Chat's pre-flight balance check, before any model runs (R9-315).
+
+        Chat answers 402 before the turn starts when the balance is empty; a delegated turn
+        does not run either, and records the failure with the same out-of-credits line.
+
+        A retry of a delegation that is already charged is not refused: its first try did
+        the work and its charge may be what emptied the balance, so refusing it would
+        record "nothing was changed" over a task that was set up. The retry charges nothing
+        (the same billing key).
+        """
+        try:
+            self._charger.require_credits(owner_id)
+        except CreditsExhaustedError:
+            if self._already_charged(delegated_turn_billing_key(delegation_key)):
+                return True
+            _log.info(
+                "delegated turn refused: no credits; owner={owner} conversation={conv}",
+                owner=owner_id,
+                conv=conversation_id,
+            )
+            return False
+        return True
+
+    def _already_charged(self, billing_key: str) -> bool:
+        """Whether the ledger already holds this delegation's charge (owner-scoped read)."""
+        with self._engine.begin() as conn:
+            row = conn.execute(
+                text("SELECT 1 FROM credit_transactions WHERE billing_key = :k LIMIT 1"),
+                {"k": billing_key},
+            ).first()
+        return row is not None
+
+    def _charge_turn(
+        self,
+        loop: object,
+        *,
+        billed: bool,
+        conversation: Conversation,
+        events: list[dict[str, object]],
+        reply_text: str,
+        owner_id: str,
+        conversation_id: str,
+        delegation_key: str,
+    ) -> None:
+        """Charge a cleanly completed turn exactly as chat charges it (R9-315).
+
+        The amount is the chat turn's (:meth:`TurnCharger.price`): its priced cost floored at
+        the per-turn floor, or the floor alone for a turn a gate ended at an echo or a
+        clarifying question. It goes through the idempotent deduct keyed on the job's
+        ``delegation_key`` (:func:`delegated_turn_billing_key`), so a retry charges nothing.
+
+        Chat finalizes an empty reply with no tool work as an error and charges nothing
+        (R9-033); the same turn here is not charged either. A billing failure is logged and
+        never turns a done task into a failed one. A free-plan owner (``billed`` False) is
+        never charged.
+        """
+        if not billed:
+            return
+        if not reply_text and not (
+            _had_tool_activity(events) and _runtime_final_text(conversation)
+        ):
+            _log.warning(
+                "delegated turn produced no reply and no tool work, so it is not charged "
+                "(chat finalizes it as an error); owner={owner} conversation={conv}",
+                owner=owner_id,
+                conv=conversation_id,
+            )
+            return
+        try:
+            self._charger.charge(
+                loop,
+                owner_id=owner_id,
+                conversation_id=conversation_id,
+                billing_key=delegated_turn_billing_key(delegation_key),
+            )
+        except Exception as exc:  # noqa: BLE001  # billing must never fail the delegated turn
+            _log.opt(exception=True).error(
+                "charging a delegated turn did not complete: {err_type}; owner={owner} "
+                "conversation={conv}",
+                err_type=type(exc).__name__,
+                owner=owner_id,
+                conv=conversation_id,
+            )
 
     async def _resolve_outcome(
         self,
@@ -382,6 +547,26 @@ class DelegatedTurnHandler:
         return persona_id
 
 
+def _loop_served(loop: object) -> bool:
+    """Whether the loop served (and priced) its answer before it failed (R9-316)."""
+    return getattr(loop, "last_turn_served", False) is True
+
+
+def _had_tool_activity(events: list[dict[str, object]]) -> bool:
+    """Whether the turn dispatched a tool (the chat worker's R9-033 test)."""
+    return any(event.get("type") in {"tool_calling", "tool_result"} for event in events)
+
+
+def _runtime_final_text(conversation: Conversation) -> str:
+    """The loop's own write-back text for the turn, if any (the chat worker's R9-033 read)."""
+    if not conversation.messages:
+        return ""
+    final = conversation.messages[-1]
+    if final.role != "assistant" or not isinstance(final.content, str):
+        return ""
+    return final.content.strip()
+
+
 def _pending_contract_proposal(conversation: Conversation) -> ContractDraft | None:
     """The pending A4 contract proposal on the last assistant turn, if the frontier echoed one.
 
@@ -452,8 +637,12 @@ def register_delegated_turn_handler(
     origination_service: OriginationService,
     steering_service: TaskSteeringService,
     rls_engine: Engine,
+    turn_charger: TurnCharger,
 ) -> None:
-    """Register the ``delegated_turn`` tenant (A9-D-5/D-7) — voice's ask on the chat pipeline."""
+    """Register the ``delegated_turn`` tenant (A9-D-5/D-7): voice's ask on the chat pipeline.
+
+    ``turn_charger`` charges each delegated turn as the chat turn it is (R9-315).
+    """
     registry.register(
         JobTypeSpec(
             type=DELEGATED_TURN_JOB_TYPE,
@@ -463,6 +652,7 @@ def register_delegated_turn_handler(
                 origination_service=origination_service,
                 steering_service=steering_service,
                 rls_engine=rls_engine,
+                turn_charger=turn_charger,
             ),
             idempotency_key=delegated_turn_idempotency_key,
             retry=RetryPolicy(max_attempts=3),
