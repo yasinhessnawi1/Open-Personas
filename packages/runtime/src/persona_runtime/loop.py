@@ -29,6 +29,7 @@ The decisions that shape this file:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import os
@@ -104,6 +105,8 @@ from persona_runtime.schedule_claim import (
     detect_schedule_claim,
     render_schedule_correction,
 )
+from persona_runtime.side_calls import priced_round as _side_priced_round
+from persona_runtime.side_calls import side_call_scope
 from persona_runtime.task_origination import (
     Clause,
     ContractDraft,
@@ -124,7 +127,7 @@ from persona_runtime.task_origination import (
 from persona_runtime.task_origination.reschedule_flow import assemble_reschedule_echo
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 
     from persona.audit import AuditLogger
     from persona.backends import ChatBackend, StreamChunk, TokenUsage
@@ -753,6 +756,16 @@ class ConversationLoop:
         # record the turn, not to produce it, so the chat worker can still charge
         # ``last_turn_cost_cents`` where the user kept the text. Reset at every turn start.
         self._last_turn_served = False
+        # R9-317: the model calls this turn made beside its answer (the task-origination
+        # interpreters, the dial-verb interpreter, a tool's own model call), and the
+        # compaction summary's round, both priced with the turn. Replaced, never mutated
+        # in place; reset at every turn start.
+        self._turn_side_rounds: tuple[PricedRound, ...] = ()
+        self._turn_compaction_rounds: tuple[PricedRound, ...] = ()
+        # R9-317: True once the turn starts its answer rounds. From then on the turn
+        # reaches write-back, which prices everything, so a side call (a tool's model
+        # call) no longer re-prices the provisional figure. Reset at every turn start.
+        self._turn_answering = False
         # Spec M1 (M1-T3): the persona's chosen model preempts the Spec 23 scorer.
         # ``None`` (the default) is the pre-M1 path — every existing caller stays
         # byte-identical (the hook short-circuits before touching routing). The
@@ -865,6 +878,9 @@ class ConversationLoop:
         self._last_turn_cost_cents = None
         self._last_turn_cost_basis = None
         self._last_turn_served = False
+        self._turn_side_rounds = ()
+        self._turn_compaction_rounds = ()
+        self._turn_answering = False
 
         # R1 turn-time safety gate (Spec V11, V11-D-5). Classify the user message
         # ONCE per turn (sub-ms, no model call). R1-hard (acute, explicit W1) is the
@@ -956,15 +972,14 @@ class ConversationLoop:
         # R9-299: the compaction summary is a paid model call, so its usage is kept and
         # priced with the turn's own rounds at write-back (one charge, one TurnLog row).
         history, compacted, compaction_rounds = await self._manage_history(conversation)
-        if compaction_rounds:
-            # A gate below can end the turn before any answer round, with no TurnLog.
-            # The summary is already paid for, so the turn carries its cost from here:
-            # the chat worker charges ``last_turn_cost_cents`` proportionally, where a
-            # turn with no recorded cost gets the flat floor. A turn that reaches
-            # write-back replaces this with the full figure, compaction included.
-            self._last_turn_cost_cents, self._last_turn_cost_basis = price_rounds(
-                compaction_rounds, source=self._cost_source, surface="chat"
-            )
+        self._turn_compaction_rounds = compaction_rounds
+        # A gate below can end the turn before any answer round, with no TurnLog. The
+        # summary is already paid for, so the turn carries its cost from here: the chat
+        # worker charges ``last_turn_cost_cents`` proportionally, where a turn with no
+        # recorded cost gets the flat floor. A turn that reaches write-back replaces
+        # this with the full figure, compaction included. R9-317: each side call below
+        # re-prices this figure the same way (:meth:`_side_calls`).
+        self._price_unanswered_turn()
 
         # Spec A4 (T9b, criterion 8): steer a LIVE task by saying so. Runs first — "cancel that" /
         # "pause it" is about an existing task, not a new one. Pause/resume apply immediately; a
@@ -998,7 +1013,8 @@ class ConversationLoop:
                     from persona.tasks import summarise_task
 
                     summaries = [summarise_task(t) for t in reader.list_active()]
-                    intent = await self._steering_interpreter.interpret(user_message, summaries)
+                    with self._side_calls():
+                        intent = await self._steering_interpreter.interpret(user_message, summaries)
                     if intent is not None and intent.verb is SteeringVerb.CANCEL:
                         goal = next(
                             (s.goal for s in summaries if s.task_id == intent.task_id), "this task"
@@ -1066,9 +1082,10 @@ class ConversationLoop:
                     from persona.tasks import summarise_task
 
                     summaries = [summarise_task(t) for t in reader.list_active()]
-                    resolution = await self._reschedule_interpreter.interpret(
-                        user_message, summaries
-                    )
+                    with self._side_calls():
+                        resolution = await self._reschedule_interpreter.interpret(
+                            user_message, summaries
+                        )
                     if resolution.kind is RescheduleResolutionKind.AMBIGUOUS:
                         goals = "; ".join(f'"{g}"' for g in resolution.candidate_goals)
                         ask = f"Which one do you mean: {goals}?"
@@ -1168,7 +1185,8 @@ class ConversationLoop:
                 yield _final_chunk(None)
                 return
         if self._initiative_verb_interpreter is not None and detect_initiative_cue(user_message):
-            dial_verb = await self._initiative_verb_interpreter.interpret(user_message)
+            with self._side_calls():
+                dial_verb = await self._initiative_verb_interpreter.interpret(user_message)
             if dial_verb is not None:
                 if on_event is not None:
                     await on_event(RunEvent.initiative_verb(verb=dial_verb.value))
@@ -1228,7 +1246,10 @@ class ConversationLoop:
                 amended: ContractDraft | None = None
                 if self._amendment_interpreter is not None:
                     try:
-                        amended = await self._amendment_interpreter.interpret(user_message, pending)
+                        with self._side_calls():
+                            amended = await self._amendment_interpreter.interpret(
+                                user_message, pending
+                            )
                     except Exception:  # noqa: BLE001 — a flake must degrade to the clarify
                         _logger.warning(
                             "amendment interpreter failed; degrading to the pending clarify"
@@ -1279,9 +1300,10 @@ class ConversationLoop:
                 # The one clarify is spent → abandon the proposal and fall through to
                 # ordinary chat.
             else:
-                contract = await self._standing_recognizer.recognize(
-                    user_message, language=self._persona.identity.language_default
-                )
+                with self._side_calls():
+                    contract = await self._standing_recognizer.recognize(
+                        user_message, language=self._persona.identity.language_default
+                    )
                 if contract.kind is RecognitionKind.STANDING and contract.draft is not None:
                     echo = render_echo(contract.draft)
                     yield _text_chunk(echo)
@@ -1438,6 +1460,8 @@ class ConversationLoop:
         # priced at its own model (``price_rounds``). Appended exactly where
         # ``round_usages`` is, so the priced rounds are the rounds the tokens count.
         priced_rounds: list[PricedRound] = []
+        # R9-317: the answer rounds start here; write-back prices the side calls from now.
+        self._turn_answering = True
         # R9-223: the served identity of the last round that ran, from that round's own
         # chunks. It names the turn and fills the TurnLog fallback fields (D5: the
         # last round, as before; only where it is read from changed).
@@ -1552,7 +1576,10 @@ class ConversationLoop:
                     )
                 # Dispatch each call; feed results back; intercept use_skill.
                 for call in round_calls:
-                    result = await self._dispatch(call, on_event=on_event)
+                    # R9-317: a tool that calls a model (``text_summarize``) is priced
+                    # with the turn, through the side-call scope around its dispatch.
+                    with self._side_calls():
+                        result = await self._dispatch(call, on_event=on_event)
                     tool_call_count += 1
                     # Spec 27 T12: record MCP tool invocations for TurnLog telemetry.
                     if call.name.startswith("mcp:"):
@@ -1854,6 +1881,7 @@ class ConversationLoop:
             served=last_served,
             priced_rounds=priced_rounds,
             compaction_rounds=compaction_rounds,
+            side_call_rounds=self._turn_side_rounds,
             usage=usage,
             latency_ms=latency_ms,
             tool_calls=tool_call_count,
@@ -2204,6 +2232,42 @@ class ConversationLoop:
             core_block_provider=self._core_block_provider,
             unified_recall=self._unified_recall,
         )
+
+    @contextlib.contextmanager
+    def _side_calls(self) -> Iterator[None]:
+        """Price the model calls made inside the block with this turn (R9-317).
+
+        Wraps one await that can make a side call: an interpreter, a tool dispatch. The
+        calls its metered backend records in the scope join the turn's rounds, with no
+        floor of their own (D-OWNER-12-08-b). Before the answer rounds start, the turn's
+        figure is re-priced at once, so a gate that ends the turn next carries them as it
+        carries a compaction; once answering, write-back prices them with everything
+        else. Kept even when the block raises: a call that answered has been paid for. The scope is
+        opened and closed inside one generator step (no yield inside the block), so the
+        contextvar is set and reset in the same context.
+        """
+        with side_call_scope() as scope:
+            try:
+                yield
+            finally:
+                if scope.rounds:
+                    self._turn_side_rounds = (*self._turn_side_rounds, *scope.rounds)
+                    if not self._turn_answering:
+                        self._price_unanswered_turn()
+
+    def _price_unanswered_turn(self) -> None:
+        """Price what the turn has spent before any answer round (R9-299, R9-317).
+
+        The compaction summary and the side calls so far. A gate that ends the turn here
+        writes no TurnLog, so this is the figure the chat worker charges, under its floor
+        rule ``max(floor, ceil(cost))``. Nothing spent leaves the figure unset (the flat
+        floor, as before). Write-back replaces it with the full figure.
+        """
+        rounds = (*self._turn_compaction_rounds, *self._turn_side_rounds)
+        if rounds:
+            self._last_turn_cost_cents, self._last_turn_cost_basis = price_rounds(
+                rounds, source=self._cost_source, surface="chat"
+            )
 
     async def _manage_history(
         self, conversation: Conversation
@@ -2775,6 +2839,7 @@ class ConversationLoop:
         served: ServedCall | None = None,
         priced_rounds: Sequence[PricedRound] = (),
         compaction_rounds: Sequence[PricedRound] = (),
+        side_call_rounds: Sequence[PricedRound] = (),
     ) -> TurnLog:
         """Price the turn and build its TurnLog row, without writing it (R9-316).
 
@@ -2807,6 +2872,10 @@ class ConversationLoop:
         compaction_prompt, compaction_completion = _round_tokens(compaction_rounds)
         prompt_tokens += compaction_prompt
         completion_tokens += compaction_completion
+        # R9-317: so are the turn's side calls (the interpreters, a tool's model call).
+        side_prompt, side_completion = _round_tokens(side_call_rounds)
+        prompt_tokens += side_prompt
+        completion_tokens += side_completion
         # Spec 20 T19 (D-20-9): populate the multi-model fallback fields from
         # the last round's own served trace (R9-223); a bare backend (no trace)
         # yields the zero-fallback default shape. Computed FIRST (Spec M2,
@@ -2841,8 +2910,9 @@ class ConversationLoop:
         #
         # R9-299: the compaction summary is priced as one more round, at the model that
         # served it, inside the same single rounding and the worker's single ceil. A
-        # turn that did not compact prices exactly as before.
-        rounds = [*priced_rounds, *compaction_rounds]
+        # turn that did not compact prices exactly as before. R9-317: each side call is
+        # one more round the same way, so a turn that made none prices as before.
+        rounds = [*priced_rounds, *compaction_rounds, *side_call_rounds]
         if rounds:
             cost, cost_basis = price_rounds(rounds, source=self._cost_source, surface="chat")
         else:
@@ -3015,18 +3085,10 @@ def _priced_round(
 
     ``served`` is the round's own trace; ``None`` means a bare backend, its own
     identity. The round's failed tries that reported usage ride along and are charged,
-    each at the model that made it (D-ORCH-11-18-s).
+    each at the model that made it (D-ORCH-11-18-s). The one builder a side call's round
+    is made with too (R9-317).
     """
-    provider, model = served_identity(backend, served)
-    failed_tries = served.charged_failed_tries() if served is not None else ()
-    return PricedRound(
-        prompt_tokens=usage.prompt_tokens,
-        completion_tokens=usage.completion_tokens,
-        cost_usd=usage.cost_usd,
-        provider=provider,
-        model=model,
-        failed_tries=failed_tries,
-    )
+    return _side_priced_round(backend, usage, served)
 
 
 def _compute_fallback_fields(backend: ChatBackend, served: ServedCall | None) -> _FallbackFields:

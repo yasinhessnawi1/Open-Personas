@@ -74,6 +74,17 @@ Per-spec entries are added by the close-out phase of each spec.
   everyone and charged a flat 1 credit. On the free plan they now run on the free models,
   and you still pay that same 1 credit. On a paid plan you pay the suggestion's real cost,
   never less than 1 credit (a retry when the first answer was unusable is included).
+- **Paid plans now pay for the small model calls a chat turn makes beside its answer
+  (R9-317).** This changes what paid users pay. Before your persona answers, it can ask a
+  model whether your message sets up a recurring task or changes one (start, amend,
+  pause, cancel, move), or changes how much it may act on its own. The `text_summarize`
+  tool also calls a model. Until now we absorbed those calls. Each one is now added to
+  the cost of the chat turn or agentic run that made it, with no minimum of its own, so
+  you still see one charge. A turn the persona answers straight from such a check still
+  costs the usual one credit unless the check itself cost more. A typical call adds
+  about 0.05 to 0.1 cent, so most turns cost the same whole number of credits as before.
+  In a task, a `text_summarize` call is now counted in that step's cost. Free plans are
+  not affected: these calls run on free models and add nothing.
 - **Long agentic runs keep more of their own work in view, and cost more (R9-335).** A run
   used to summarise its earlier steps once its context passed about 3,300 tokens, which on
   a real task meant almost every step, and it lost the details it needed: in a paid eval
