@@ -47,6 +47,10 @@ describe("surfaceKey", () => {
       "background",
     );
     expect(surfaceKey("initiative_scan:estimate_static")).toBe("background");
+    // An event suggestion is the scan's event analogue (R9-317 item 5).
+    expect(surfaceKey("initiative_event_candidate:actual_openrouter")).toBe(
+      "background",
+    );
     expect(surfaceKey("embeddings:actual_openrouter")).toBe("background");
     expect(surfaceKey("connectors_mcp:infra_flat")).toBe("background");
   });

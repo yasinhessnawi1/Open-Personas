@@ -782,6 +782,14 @@ def build_worker_registry(
                 sink=pipeline,
                 wellbeing=ApiEventWellbeingCheck(graph_store, rls_engine),
                 audit=_event_candidate_audit,
+                # R9-317 item 5: the producer and the grounding judge are owner-billed
+                # exactly as the scan is (same policy, engine, pricing and floor).
+                credits_policy=build_credits_policy(config),
+                rls_engine=rls_engine,
+                cost_source=(
+                    runtime_factory.metadata_resolver if runtime_factory is not None else None
+                ),
+                floor=config.agentic_credit_floor,
             )
     # Avatar generation (Spec A0 T9 → completed at R9-013, default path since the
     # cutover-flag retirement): the durable avatar tenant, create and regenerate.

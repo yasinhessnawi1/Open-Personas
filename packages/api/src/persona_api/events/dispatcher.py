@@ -52,7 +52,11 @@ from persona.events import (
 from persona.logging import get_logger
 from persona.tasks import EventFire
 
-from persona_api.events.candidate_handler import EVENT_CANDIDATE_JOB_TYPE, EventCandidatePayload
+from persona_api.events.candidate_handler import (
+    EVENT_CANDIDATE_JOB_TYPE,
+    EventCandidatePayload,
+    event_candidate_key,
+)
 from persona_api.tasks.handler import enqueue_task_leg
 
 if TYPE_CHECKING:
@@ -334,7 +338,7 @@ class EventDispatcher:
             type=EVENT_CANDIDATE_JOB_TYPE,
             owner_id=owner,
             payload=payload.model_dump(mode="json"),
-            idempotency_key=f"evtcand:{event.event_id}:{trigger.id}",
+            idempotency_key=event_candidate_key(payload),
         )
         self._audit(
             owner,

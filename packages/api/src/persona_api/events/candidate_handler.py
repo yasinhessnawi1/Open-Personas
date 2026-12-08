@@ -9,6 +9,14 @@ envelope → restraint → K4). A7 plugs in without touching a single A5 gate (A
 The concrete model-backed producer (and the K4 criterion-8 adversarial fixture over it) lands in a
 later task; T3 ships the job type, the payload, the handler, and the producer seam — proven live
 end-to-end against a test producer.
+
+**R9-317 item 5: billed like the initiative scan.** One fire makes up to two mid-tier model calls,
+the producer's score and the grounding judge ``submit`` runs inside the pipeline, both over the
+metered initiative backend. The handler opens the usage sink around both and owner-bills the sum
+through :func:`~persona_api.services.background_billing.bill_background_llm` under
+``evtcand:{event_id}:{trigger_id}``, the job's own idempotency key, so a retried job is never
+charged twice. Same rules as the scan: no plan exemption (the plan picks the models, the owner
+pays), nothing spent is nothing charged, the floor applies, fail-soft.
 """
 
 from __future__ import annotations
@@ -19,11 +27,18 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 from persona.jobs import MEDIUM_LEASE, JobPayload, JobTypeSpec, RetryPolicy
 from persona.logging import get_logger
 
+from persona_api.services.background_billing import bill_background_llm
+from persona_api.services.llm_usage_collector import collect_llm_usage
+
 if TYPE_CHECKING:
     from persona.initiative import InitiativeCandidate
     from persona.jobs import JobContext, JobRegistry
+    from persona_runtime.cost import CostSource
+    from sqlalchemy import Engine
 
+    from persona_api.editions.credits_policy import CreditsPolicy
     from persona_api.initiative.handler import CandidateSink
+    from persona_api.services.llm_usage_collector import LLMUsageSink
 
 __all__ = [
     "EVENT_CANDIDATE_JOB_TYPE",
@@ -36,7 +51,17 @@ __all__ = [
 
 EVENT_CANDIDATE_JOB_TYPE = "event_candidate"
 
+#: The ledger reason prefix. ``initiative_``-prefixed so the usage breakdown folds it into
+#: "background" with the scan it is the event analogue of.
+_SURFACE = "initiative_event_candidate"
+
 _log = get_logger("api.events.candidate")
+
+
+def event_candidate_key(payload: EventCandidatePayload) -> str:
+    """The one identity of a fire: the job's dedupe key AND its billing key."""
+    return f"evtcand:{payload.event_id}:{payload.trigger_id}"
+
 
 #: Append one audit row (owner, action, target, metadata) — the no-silent-skips trail A6 renders.
 #: Mirrors the dispatcher's ``AuditSink`` shape; defined here to keep the import acyclic (the
@@ -106,11 +131,24 @@ class EventCandidateHandler:
         sink: CandidateSink,
         wellbeing: EventWellbeingCheck,
         audit: AuditSink,
+        credits_policy: CreditsPolicy | None = None,
+        rls_engine: Engine | None = None,
+        cost_source: CostSource | None = None,
+        floor: int = 1,
     ) -> None:
+        """Inject the gate, producer and sink; billing is the scan's four knobs (R9-317).
+
+        ``credits_policy`` / ``rls_engine``: both ``None`` (the default, and community's
+        shape) means no billing. The worker root passes what it passes the scan.
+        """
         self._producer = producer
         self._sink = sink
         self._wellbeing = wellbeing
         self._audit = audit
+        self._credits_policy = credits_policy
+        self._rls_engine = rls_engine
+        self._cost_source = cost_source
+        self._floor = floor
 
     async def handle(self, payload: EventCandidatePayload, context: JobContext) -> None:
         """Gate → produce → submit (the A5 gates decide the rest of any surviving candidate)."""
@@ -133,6 +171,18 @@ class EventCandidateHandler:
                 trigger_id=payload.trigger_id,
             )
             return
+        with collect_llm_usage() as usage:
+            try:
+                await self._produce_and_submit(payload, context)
+            finally:
+                # Billed on the way out even when the pipeline raised after the calls ran:
+                # the spend happened, and the retry carries the same key, so the owner pays
+                # for this fire once whichever attempt lands first. Fail-soft, never raises.
+                self._bill(payload, owner, usage)
+
+    async def _produce_and_submit(
+        self, payload: EventCandidatePayload, context: JobContext
+    ) -> None:
         candidate = await self._producer.produce(payload, context)
         if candidate is None:
             _log.info(
@@ -143,6 +193,29 @@ class EventCandidateHandler:
             return
         await self._sink.submit((candidate,))
 
+    def _bill(self, payload: EventCandidatePayload, owner: str, usage: LLMUsageSink) -> None:
+        """Owner-bill the fire's summed model cost, idempotent + fail-soft (as the scan does).
+
+        A fire that made no call that reported usage (a thin grounding, a model that failed
+        outright) charges nothing and leaves the key unconsumed.
+        """
+        totals = usage.totals()
+        bill_background_llm(
+            credits_policy=self._credits_policy,
+            rls_engine=self._rls_engine,
+            owner_id=owner,
+            provider=totals.provider,
+            model=totals.model,
+            prompt_tokens=totals.prompt_tokens,
+            completion_tokens=totals.completion_tokens,
+            cost_usd=totals.cost_usd,
+            failed_tries=totals.failed_tries,
+            surface=_SURFACE,
+            billing_key=event_candidate_key(payload),
+            cost_source=self._cost_source,
+            floor=self._floor,
+        )
+
 
 def register_event_candidate_handler(
     registry: JobRegistry,
@@ -151,6 +224,10 @@ def register_event_candidate_handler(
     sink: CandidateSink,
     wellbeing: EventWellbeingCheck,
     audit: AuditSink,
+    credits_policy: CreditsPolicy | None = None,
+    rls_engine: Engine | None = None,
+    cost_source: CostSource | None = None,
+    floor: int = 1,
 ) -> None:
     """Register the ``event_candidate`` tenant (door (b)'s worker-side pipeline entry)."""
     registry.register(
@@ -158,9 +235,16 @@ def register_event_candidate_handler(
             type=EVENT_CANDIDATE_JOB_TYPE,
             payload_model=EventCandidatePayload,
             handler=EventCandidateHandler(
-                producer=producer, sink=sink, wellbeing=wellbeing, audit=audit
+                producer=producer,
+                sink=sink,
+                wellbeing=wellbeing,
+                audit=audit,
+                credits_policy=credits_policy,
+                rls_engine=rls_engine,
+                cost_source=cost_source,
+                floor=floor,
             ),
-            idempotency_key=lambda p: f"evtcand:{p.event_id}:{p.trigger_id}",
+            idempotency_key=event_candidate_key,
             retry=RetryPolicy(max_attempts=2),
             lease=MEDIUM_LEASE,
         )
