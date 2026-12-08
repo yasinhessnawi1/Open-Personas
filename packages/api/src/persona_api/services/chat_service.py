@@ -841,9 +841,11 @@ async def start_chat_turn(
         # call here. An edit of the FIRST message re-titles through that same job,
         # under its own key, once the edited turn completes.
         on_complete: Callable[[], Awaitable[None]] | None = None
+        started: list[ChatTurnHandle] = []
         if is_first_turn and edited_from is not None and job_queue is not None:
             on_complete = _edit_retitle_hook(
                 job_queue,
+                started,
                 owner_id=owner_id,
                 conversation_id=conversation_id,
                 edited_message_id=edited_from,
@@ -863,6 +865,9 @@ async def start_chat_turn(
             documents=turn_documents or None,
             document_context=document_context,
         )
+        # The hook reads the handle after completion; the detached task cannot reach
+        # it before this line (no await between ``start`` and here).
+        started.append(handle)
     except BaseException:
         # Any failure BEFORE the worker took ownership (load / resolve / build /
         # open_turn / a one-active re-check in ``registry.start``) → release the slot
@@ -1481,6 +1486,7 @@ def _stage_documents_for_file_read(
 
 def _edit_retitle_hook(
     job_queue: JobQueue,
+    started: list[ChatTurnHandle],
     *,
     owner_id: str,
     conversation_id: str,
@@ -1491,11 +1497,18 @@ def _edit_retitle_hook(
     The billed ``title_refresh`` job does the naming, keyed on the replaced message so
     it never collides with the threshold-2 key the original first exchange spent. No
     model call here. Best-effort: the worker logs a failed hook and the turn stands.
+
+    Skipped when this same completion newly queued a threshold job (PR #73 review L1):
+    the first turn errored or was cancelled, so the edited rerun is the first exchange
+    and its threshold-2 job already reads the new wording. ``started`` holds the
+    turn's handle, appended once ``registry.start`` returns.
     """
     from persona_api.jobs.handlers.title_refresh import enqueue_title_refresh  # noqa: PLC0415
     from persona_api.services.title_trigger import TITLE_REFRESH_THRESHOLDS  # noqa: PLC0415
 
     async def on_complete() -> None:
+        if started and started[0].title_refresh_queued:
+            return
         enqueue_title_refresh(
             job_queue,
             owner_id=owner_id,

@@ -35,6 +35,12 @@ def recommender_cost(totals: UsageTotals, *, cost_source: CostSource | None) -> 
     ``(0.0, "unpriced")``, which the deduct turns into the bare floor: a priceless call
     is never guessed at. Failed tries that reported tokens are charged at the model
     that made them, like every other surface (D-ORCH-11-18-s).
+
+    Known limitation (R9-297, shared by every ``collect_llm_usage`` surface): the sink
+    sums the tokens of both calls (the first try and the JSON retry) under ONE
+    provider/model pair, the last one that served. When the two calls were served by
+    different models (a primary, then a fallback), the whole is priced at the last.
+    The OpenRouter actual, when every call reported one, is the exact sum.
     """
     cost_cents, basis = price_rounds(
         [

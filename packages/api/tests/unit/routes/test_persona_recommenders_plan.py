@@ -271,3 +271,98 @@ def test_a_free_plan_with_no_free_model_gets_the_unavailable_error_not_a_paid_mo
         _call(personas_route.recommend_tools, request)
     assert paid.requested == []
     assert ledger.deducts == []
+
+
+# ----- PR #73 review M2: the token-priced path and the failed-try charge -------
+
+_PRICED_PROVIDER = "anthropic"
+_PRICED_MODEL = "claude-sonnet-4-6"  # in the static price table
+
+
+def _served_backend(*, attempts: tuple[Any, ...] = ()) -> _Backend:
+    """A chain-shaped backend whose replies carry the served identity and its tries."""
+    from persona.backends.types import ServedCall
+
+    backend = _Backend(name="chain-primary", replies=[_GOOD_REPLY], provider="chain")
+    served = ServedCall(provider=_PRICED_PROVIDER, model=_PRICED_MODEL, attempts=attempts)
+
+    async def _chat(messages: list[Any], **_kwargs: object) -> ChatResponse:  # noqa: ARG001
+        backend.calls += 1
+        return ChatResponse(
+            content=_GOOD_REPLY,
+            usage=TokenUsage(prompt_tokens=3000, completion_tokens=400, total_tokens=3400),
+            model=_PRICED_MODEL,
+            provider=_PRICED_PROVIDER,
+            latency_ms=0.0,
+            served=served,
+        )
+
+    backend.chat = _chat  # type: ignore[method-assign]
+    return backend
+
+
+def _static_cents(prompt: int, completion: int) -> float:
+    from persona_runtime.cost import compute_turn_cost
+
+    cents, basis = compute_turn_cost(
+        provider=_PRICED_PROVIDER,
+        model=_PRICED_MODEL,
+        prompt_tokens=prompt,
+        completion_tokens=completion,
+    )
+    assert basis == "estimate_static"
+    return cents
+
+
+def test_a_paid_call_with_no_reported_actual_is_priced_from_its_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _on_plan(monkeypatch, "pro")
+    ledger = _Credits()
+
+    _call(
+        personas_route.recommend_tools,
+        _request(paid=_Registry(_served_backend()), free=None, ledger=ledger),
+    )
+
+    (deduct,) = ledger.deducts
+    expected = _static_cents(3000, 400)
+    assert expected > 0
+    assert deduct["cost_cents"] == pytest.approx(expected)
+    assert deduct["cost_basis"] == "estimate_static"
+    assert deduct["reason"] == "persona_tool_recommend:estimate_static"
+    assert deduct["amount"] == credits_charged(
+        provider_cents=expected,
+        infra_flat_cents=0.0,
+        markup=BillingConfig().credit_markup,
+        floor=_FLOOR,
+    )
+
+
+def test_a_failed_try_that_reported_tokens_is_charged_too(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from persona.backends.types import BackendAttempt
+
+    _on_plan(monkeypatch, "pro")
+    failed = BackendAttempt(
+        index=0,
+        provider=_PRICED_PROVIDER,
+        model=_PRICED_MODEL,
+        error_class="EmptyCompletionError",
+        usage=TokenUsage(prompt_tokens=2000, completion_tokens=100, total_tokens=2100),
+    )
+    serving = BackendAttempt(index=1, provider=_PRICED_PROVIDER, model=_PRICED_MODEL)
+    ledger = _Credits()
+
+    _call(
+        personas_route.recommend_tools,
+        _request(
+            paid=_Registry(_served_backend(attempts=(failed, serving))), free=None, ledger=ledger
+        ),
+    )
+
+    (deduct,) = ledger.deducts
+    expected = _static_cents(3000, 400) + _static_cents(2000, 100)
+    assert deduct["cost_cents"] == pytest.approx(expected)
+    assert deduct["cost_cents"] > _static_cents(3000, 400)

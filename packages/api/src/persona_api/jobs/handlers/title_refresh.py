@@ -10,9 +10,10 @@ overridable; the backend is resolved ONCE at worker composition and closed over,
 the ``worker_root`` synthesis pattern).
 
 On a BAD generation (the strict sanitizer, :func:`sanitize_title_candidate`,
-rejects it), the job KEEPS the existing title untouched (a no-op + one WARNING),
-an empty one included: a later threshold tries again. A refresh never regresses a
-good title to a first-6-words fallback.
+rejects it), the job KEEPS an existing title untouched (a no-op + one WARNING): a
+refresh never regresses a good title to a first-6-words fallback. A conversation
+with NO title yet gets that fallback instead (:func:`first_words_title`), so the
+first exchange's one job never leaves it unnamed.
 
 Every successful title write publishes ``sidebar.changed``
 (reason=``conversation.title_updated``) post-commit, so open tabs pick the new
@@ -71,6 +72,7 @@ __all__ = [
     "TitleRepository",
     "build_title_refresh_generator",
     "enqueue_title_refresh",
+    "first_words_title",
     "register_title_refresh_handler",
     "title_refresh_idempotency_key",
 ]
@@ -87,6 +89,10 @@ _TRANSCRIPT_ROLES = ("user", "assistant")
 _EXCERPT_HEAD_MESSAGES = 4
 _EXCERPT_TAIL_MESSAGES = 12
 _EXCERPT_MESSAGE_CHARS = 500
+
+# The untitled fallback (PR #73 review M1): the first words of the user's first message.
+_FALLBACK_TITLE_WORDS = 6
+_FALLBACK_TITLE_CHARS = 120
 
 
 class TitleRefreshData(BaseModel):
@@ -160,6 +166,21 @@ def transcript_excerpt(transcript: Sequence[tuple[str, str]]) -> str:
             text = text[:_EXCERPT_MESSAGE_CHARS] + "…"
         lines.append(f"{role}: {text}")
     return "\n".join(lines)
+
+
+def first_words_title(transcript: Sequence[tuple[str, str]]) -> str | None:
+    """The first words of the first user message, as a fallback title, or ``None``.
+
+    Used only for a conversation with no title yet whose generation was unusable, so
+    a single-exchange conversation is not left untitled. ``None`` when the user has
+    said nothing (an originated conversation with only the persona's message).
+    """
+    first_user = next((content for role, content in transcript if role == "user"), "")
+    # The user's own words, not a model's: no instruction-echo filter, which would
+    # reject an ordinary opener such as "we need to plan...". Trim and cap only.
+    title = " ".join(first_user.split()[:_FALLBACK_TITLE_WORDS])
+    title = title.strip("\"'“”‘’`").rstrip(".!?,;:").strip()[:_FALLBACK_TITLE_CHARS]
+    return title or None
 
 
 def build_title_refresh_generator(backend: ChatBackend) -> Callable[[str], Awaitable[str]]:
@@ -256,6 +277,11 @@ class TitleRefreshHandler:
             floor=self._floor,
         )
         candidate = sanitize_title_candidate(raw)
+        if candidate is None and not data.title:
+            # PR #73 review M1: an UNTITLED conversation is named from the user's own
+            # first words rather than left unnamed until a later threshold. A titled
+            # one keeps its title below: a refresh never regresses a good title.
+            candidate = first_words_title(data.transcript)
         if candidate is None:
             _logger.warning(
                 "title refresh kept the existing title — generation unusable "
@@ -335,11 +361,13 @@ def enqueue_title_refresh(
     conversation_id: str,
     threshold: int,
     edited_message_id: str | None = None,
+    backfill: bool = False,
 ) -> JobRecord | None:
     """Enqueue one threshold-keyed refresh; a duplicate is A0's ``ON CONFLICT`` no-op.
 
     ``edited_message_id`` marks the re-title of an edited first message (R9-317) and
-    keys the job on that message instead of the threshold. The payload omits it when
+    keys the job on that message instead of the threshold. ``backfill`` marks the
+    untitled sweep's job, keyed in its own namespace. The payload omits both when
     unset, so a threshold job's stored payload is byte-identical to before.
 
     Returns the inserted record, or ``None`` when the key already exists (the
@@ -349,10 +377,11 @@ def enqueue_title_refresh(
         conversation_id=conversation_id,
         threshold=threshold,
         edited_message_id=edited_message_id,
+        backfill=backfill,
     )
     return queue.enqueue(
         type=TITLE_REFRESH_JOB_TYPE,
         owner_id=owner_id,
-        payload=payload.model_dump(exclude_none=True),
+        payload=payload.model_dump(exclude_defaults=True),
         idempotency_key=title_refresh_idempotency_key(payload),
     )

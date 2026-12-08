@@ -437,3 +437,51 @@ def test_the_repository_reads_only_the_messages_still_in_force(tmp_path: Path) -
 
     assert data is not None
     assert data.transcript == (("user", "new wording"), ("assistant", "new reply"))
+
+
+# ----- PR #73 review M1: an untitled conversation never stays untitled on a bad gen ---
+
+
+def test_an_unusable_generation_names_an_untitled_conversation_from_its_first_words() -> None:
+    """With no instant title, the first exchange's job is the only early chance.
+
+    A rejected generation on an UNTITLED conversation writes the first words of the
+    first in-force user message (the fallback the removed first-turn path had), so a
+    single-exchange chat is not left untitled until a fourth message.
+    """
+    data = TitleRefreshData(
+        title="",
+        transcript=(
+            ("assistant", "Hi, I noticed your lease ends soon."),
+            ("user", "please help me understand my Norwegian lease agreement today"),
+            ("assistant", "Of course."),
+        ),
+    )
+    repo = _Repo(data)
+    channel = _Channel()
+    handler = TitleRefreshHandler(
+        generator=_generator(_ECHO),
+        repository=repo,
+        event_channel=channel,  # type: ignore[arg-type]
+    )
+    _run(handler)
+
+    assert repo.writes == [("conv_1", "please help me understand my Norwegian")]
+    assert len(channel.published) == 1
+
+
+def test_the_fallback_never_overwrites_a_title() -> None:
+    repo = _Repo(_data(title="A perfectly good title"))
+    handler = TitleRefreshHandler(generator=_generator("   "), repository=repo)
+    _run(handler)
+    assert repo.writes == []
+
+
+def test_no_user_words_means_no_fallback() -> None:
+    # An originated conversation with only the persona's message: nothing of the
+    # user's to name it by, so it stays untitled for a later job.
+    data = TitleRefreshData(title="", transcript=(("assistant", "Your report is ready."),))
+    repo = _Repo(data)
+    handler = TitleRefreshHandler(generator=_generator(_ECHO), repository=repo)
+    _run(handler)
+    assert repo.writes == []

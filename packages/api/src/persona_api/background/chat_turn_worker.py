@@ -194,6 +194,9 @@ class ChatTurnHandle:
         #: Set by :meth:`ChatTurnRegistry.request_cancel` to distinguish an
         #: explicit user cancel (→ finalize ``cancelled``) from a shutdown cancel.
         self.cancel_requested = False
+        #: Whether this turn's clean completion newly queued a ``title_refresh`` job.
+        #: Read by the edit re-title hook, which runs after it (PR #73 review L1).
+        self.title_refresh_queued = False
         # Throttle accounting (D-P1-cadence).
         self._chars_since_flush = 0
         self._last_flush = 0.0
@@ -1101,7 +1104,7 @@ class ChatTurnRegistry:
             enqueue_conversation_title_refresh,
         )
 
-        enqueue_conversation_title_refresh(
+        handle.title_refresh_queued = enqueue_conversation_title_refresh(
             self._job_queue,
             owner_id=handle.owner_id,
             conversation_id=handle.conversation_id,

@@ -10,6 +10,7 @@ error path (partial persisted, error frame, no done, no bill).
 
 from __future__ import annotations
 
+import contextlib
 import json
 from typing import TYPE_CHECKING, Any
 
@@ -457,13 +458,23 @@ async def test_clean_completion_bills_once(engine: Engine) -> None:
 
 
 class _RecordingQueue:
-    """Duck-typed JobQueue: records every enqueue (no durable table needed)."""
+    """Duck-typed JobQueue: records every enqueue, with A0's per-key dedup.
+
+    Like ``JobQueue.enqueue``, a new key returns a record and a key already present
+    returns ``None`` (the ``ON CONFLICT`` no-op).
+    """
 
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
+        self._keys: set[str] = set()
 
-    def enqueue(self, **kwargs: Any) -> None:  # noqa: ANN401
+    def enqueue(self, **kwargs: Any) -> object | None:  # noqa: ANN401
         self.calls.append(kwargs)
+        key = str(kwargs["idempotency_key"])
+        if key in self._keys:
+            return None
+        self._keys.add(key)
+        return object()
 
     def title_keys(self) -> list[str]:
         return [str(c["idempotency_key"]) for c in self.calls if c["type"] == "title_refresh"]
@@ -578,3 +589,52 @@ async def test_editing_a_later_message_queues_no_edit_retitle(engine: Engine) ->
     await handle.task
 
     assert not [k for k in queue.title_keys() if ":edit:" in k]
+
+
+@pytest.mark.asyncio
+async def test_editing_a_first_message_whose_turn_errored_queues_one_title_job(
+    engine: Engine,
+) -> None:
+    """PR #73 review L1: no second billed title job for the same exchange.
+
+    The first turn errored, so it queued nothing. The edited rerun is then the
+    conversation's FIRST completed exchange and inserts ``title:{conv}:2`` itself;
+    that job already reads the new wording, so the edit-keyed job would only bill
+    the same title twice.
+    """
+    queue = _RecordingQueue()
+    sink = MessagesTurnSink(engine)
+    registry = ChatTurnRegistry(sink=sink, rls_engine=engine, job_queue=queue)  # type: ignore[arg-type]
+    handle = await chat_service.start_chat_turn(
+        long_op_instance="api",
+        rls_engine=engine,
+        sink=sink,
+        registry=registry,
+        loop_builder=_loop_builder(_RaisingLoop()),  # type: ignore[arg-type]
+        owner_id=_OWNER,
+        conversation_id=_CONV,
+        user_message="plan a trip to Oslo",
+        channel=None,
+    )
+    [f async for f in chat_service.stream_turn(handle)]
+    with contextlib.suppress(Exception):
+        await handle.task
+    assert queue.title_keys() == []
+    first_user_id = str(_rows(engine)[0]["id"])
+
+    handle = await chat_service.edit_and_rerun_turn(
+        long_op_instance="api",
+        rls_engine=engine,
+        sink=sink,
+        registry=registry,
+        loop_builder=_loop_builder(_ScriptedLoop(["new reply"])),  # type: ignore[arg-type]
+        owner_id=_OWNER,
+        conversation_id=_CONV,
+        user_message_id=first_user_id,
+        new_content="plan a trip to Bergen",
+        job_queue=queue,  # type: ignore[arg-type]
+    )
+    [f async for f in chat_service.stream_turn(handle)]
+    await handle.task
+
+    assert queue.title_keys() == [f"title:{_CONV}:2"]

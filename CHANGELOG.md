@@ -63,8 +63,12 @@ Per-spec entries are added by the close-out phase of each spec.
   that already names every Telegram, Slack, email and call conversation ran for the same
   exchange anyway. That extra call is gone: the title job names web conversations too.
   Until it lands, the list shows "Untitled conversation", and the name then appears without
-  a reload. Editing your first message now renames the conversation through the same job,
-  from your new wording.
+  a reload. If the title model's answer is unusable, the conversation is named from the
+  first words of your first message instead of staying untitled. Editing your first message
+  now renames the conversation through the same job, from your new wording. Self-hosters:
+  titles now come only from the background job worker, so an install on
+  `PERSONA_COMMUNITY_DB_MODE=legacy-sqlite` (no job queue), or with
+  `PERSONA_API_IN_PROCESS_WORKER=false` and no separate worker, gets no conversation titles.
 - **Tool and capability suggestions use your plan's models, and paid plans pay what they
   cost (R9-339).** The suggestions on the persona page ran on a paid frontier model for
   everyone and charged a flat 1 credit. On the free plan they now run on the free models,
