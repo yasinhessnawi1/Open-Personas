@@ -257,3 +257,52 @@ async def test_flush_with_nothing_held_charges_nothing() -> None:
     await watcher.flush()
 
     assert len(policy.calls) == 1
+
+
+# ----- R9-317: a tool's own model call ----------------------------------------
+#
+# ``text_summarize`` calls a model when the loop dispatches it, and the loop reports that
+# call as a ``tool`` usage. Like a compaction it is not a step, so it pays no floor of its
+# own (D-OWNER-12-08-b): the watcher holds it and prices it with the next usage.
+
+#: 1000 in, 200 out: 0.30 + 0.30 = 0.60 cents.
+_SUMMARIZE = (1000, 200)
+
+
+@pytest.mark.asyncio
+async def test_a_tool_call_captures_nothing_on_its_own() -> None:
+    policy = _FakePolicy(captured=1, new_balance=99)
+
+    await _watcher(policy, CancelToken()).on_step_usage(_static(*_SUMMARIZE, call="tool"))
+
+    assert policy.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_tool_call_is_priced_with_the_next_step_under_one_floor() -> None:
+    policy = _FakePolicy(captured=1, new_balance=99)
+    watcher = _watcher(policy, CancelToken())
+
+    await watcher.on_step_usage(_static(*_CHEAP_STEP))
+    await watcher.on_step_usage(_static(*_SUMMARIZE, call="tool"))
+    await watcher.on_step_usage(_static(*_CHEAP_STEP))
+    await watcher.flush()
+
+    first, second = policy.calls
+    assert first["cost_cents"] == pytest.approx(0.18)
+    assert second["cost_cents"] == pytest.approx(0.78)  # 0.60 + 0.18, one rounding
+    assert second["amount"] == 1  # one ceil, one floor: the tool call adds no floor
+    assert sum(int(kw["amount"]) for kw in policy.calls) == 2  # type: ignore[call-overload]
+
+
+@pytest.mark.asyncio
+async def test_flush_charges_a_tool_call_nothing_came_after() -> None:
+    policy = _FakePolicy(captured=1, new_balance=99)
+    watcher = _watcher(policy, CancelToken())
+    await watcher.on_step_usage(_static(*_CHEAP_STEP))
+    await watcher.on_step_usage(_static(*_SUMMARIZE, call="tool"))
+
+    await watcher.flush()
+
+    assert len(policy.calls) == 2
+    assert policy.calls[-1]["cost_cents"] == pytest.approx(0.60)

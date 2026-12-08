@@ -93,6 +93,7 @@ from persona_runtime.question_author import TemplateQuestionAuthor
 from persona_runtime.questions import QuestionRegistry
 from persona_runtime.routing import served_identity, tier_for
 from persona_runtime.safety_intercept import InterceptAction, classify_user_message
+from persona_runtime.side_calls import side_call_scope
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -108,7 +109,7 @@ if TYPE_CHECKING:
     from persona.stores.protocol import MemoryStore
     from persona.tools import Toolbox
 
-    from persona_runtime.cost import CostSource
+    from persona_runtime.cost import CostSource, PricedRound
     from persona_runtime.crisis_encoder import CrisisScorer
     from persona_runtime.prompt import PromptBuilder
 
@@ -228,6 +229,20 @@ def _usage_of(
         cost_usd=response.usage.cost_usd,
         failed_tries=_failed_tries(response),
         call=call,
+    )
+
+
+def _tool_usage(step: int, priced: PricedRound) -> StepUsage:
+    """A dispatched tool's own model call, as a ``tool`` usage of ``step`` (R9-317)."""
+    return StepUsage(
+        step=max(step, 0),
+        provider=priced.provider,
+        model=priced.model,
+        prompt_tokens=priced.prompt_tokens,
+        completion_tokens=priced.completion_tokens,
+        cost_usd=priced.cost_usd,
+        failed_tries=priced.failed_tries,
+        call="tool",
     )
 
 
@@ -526,6 +541,7 @@ class AgenticLoop:
                         latency_ms,
                         last_bad_tool,
                         on_event,
+                        on_step_usage=on_step_usage,
                     )
                     steps.append(step)
                 elif self._is_ask_user(response):
@@ -735,6 +751,8 @@ class AgenticLoop:
         latency_ms: float,
         last_bad_tool: str | None,
         on_event: Callable[[RunEvent], Awaitable[None]] | None,
+        *,
+        on_step_usage: Callable[[StepUsage], Awaitable[None]] | None = None,
     ) -> tuple[Step, str | None, list[ConversationMessage]]:
         """Dispatch every tool call this step requested; feed results back (§5.1/§5.2).
 
@@ -742,6 +760,10 @@ class AgenticLoop:
         not-allowed / not-registered tool yields ``ToolResult(is_error=True, ...)``
         (D-03-3) the model recovers from; the same bad name twice in a row adds a
         stronger instruction (§5.2).
+
+        R9-317: a tool that calls a model (``text_summarize``) records the call in the
+        side-call scope around its dispatch, and each recorded call is reported to the
+        run's meter as a ``tool`` usage of this step.
         """
         await self._emit(
             on_event,
@@ -763,7 +785,10 @@ class AgenticLoop:
         notes: list[StepNote] = []
         bad_tool_this_step: str | None = None
         for call in response.tool_calls:
-            result, note = await self._dispatch(call, step_num=step_num, on_event=on_event)
+            with side_call_scope() as side_calls:
+                result, note = await self._dispatch(call, step_num=step_num, on_event=on_event)
+            for priced in side_calls.rounds:
+                await _report(on_step_usage, _tool_usage(step_num, priced))
             results.append(result)
             if note is not None:
                 # R9-157: the same disclosure the live stream gets, recorded on the step.

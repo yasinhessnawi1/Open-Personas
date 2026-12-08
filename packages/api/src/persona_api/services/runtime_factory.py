@@ -78,6 +78,7 @@ from persona_api.mcp import BuiltinMCPSupervisor
 from persona_api.mcp.adoption_policy import vetted_catalog_for_search
 from persona_api.sandbox import make_pool_code_execution_tool
 from persona_api.services.forget_graph import ForgetReleaser
+from persona_api.services.llm_usage_collector import UsageCollectingBackend
 from persona_api.services.model_tiers import ownerless_background_backend, select_plan_tier_registry
 from persona_api.services.skill_consent_service import PostgresSkillConsentStore
 from persona_api.services.workspace_persister import WorkspaceDirPersister
@@ -1039,7 +1040,12 @@ class RuntimeFactory:
             try:
                 # Spec P9: summarization is the background surface (small) —
                 # stated via the policy instead of an incidental literal.
-                small_backend = self._plan_tier_registry().get(tier_for("background"))
+                # R9-317: metered, so the call is priced with the chat turn or the run
+                # that dispatched the tool (their side-call scope), or with a task leg
+                # through the leg's usage sink. Never twice: the wrapper records in one.
+                small_backend = UsageCollectingBackend(
+                    self._plan_tier_registry().get(tier_for("background"))
+                )
             except (
                 ProviderError,
                 TierNotConfiguredError,
@@ -1590,7 +1596,9 @@ class RuntimeFactory:
             override=(self._api_config.recognition_tier if self._api_config is not None else None),
         )
         try:
-            backend = self._plan_tier_registry().get(recognition_tier)
+            # R9-317: metered, so each interpreter's call is priced with the chat turn
+            # that made it (the loop's side-call scope), with no floor of its own.
+            backend = UsageCollectingBackend(self._plan_tier_registry().get(recognition_tier))
         # Both TierNotConfiguredError flavours: the registry's own (tier name
         # unresolvable, persona_runtime.errors) AND the MODELS-list all-fail
         # (persona.backends.errors) — sibling classes, not aliases. Catching
@@ -1647,7 +1655,8 @@ class RuntimeFactory:
         if not settings.enabled:
             return None
         try:
-            backend = self._plan_tier_registry().get(settings.model_tier)
+            # R9-317: metered, so the call is priced with the chat turn that made it.
+            backend = UsageCollectingBackend(self._plan_tier_registry().get(settings.model_tier))
         except Exception:  # noqa: BLE001 — keyless env: the gate stays inert, never breaks chat
             return None
         return ModelInitiativeVerbInterpreter(
