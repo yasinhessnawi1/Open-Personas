@@ -9,11 +9,13 @@ onto this handler:
 * one fire's calls (producer AND judge) are summed and billed ONCE, to the persona owner,
   under ``evtcand:{event_id}:{trigger_id}``, the same identity the job declares, so a
   retried job lands on the same ledger key and is never charged twice;
-* a PAID owner is charged exactly as the scan would charge them, floor included;
-* a FREE-plan owner is charged nothing (the owner's ruling: their calls run on free models
-  and cost the house nothing, and fires can reach 60 an hour, which would drain a free
-  allowance at the floor). "Free" is the model gate's own plan read, never inferred from
-  cost, so the owners exempted are exactly the owners routed to free models;
+* a PAID owner is charged the scan's price WITHOUT its minimum (D-ORCH-12-08-b): a zero or
+  unpriced cost writes no ledger row, and a nonzero cost still pays at least 1 credit;
+* a FREE-plan owner is charged nothing (D-OWNER-12-08-b: their calls run on free models,
+  and fires can reach 60 an hour), but the calls still count on the free-model daily meter.
+  "Free" is the model gate's own plan read, never inferred from cost;
+* a paused owner, or a persona whose initiative dial is OFF, never reaches a model, even
+  for a job queued before the pause;
 * a fire whose calls fail before any usage charges nothing, and so does a gated fire;
 * a trigger the dispatcher coalesces, pauses or drops never becomes a job, so it never
   reaches the meter.
@@ -30,14 +32,14 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from persona.backends.types import ChatResponse, TokenUsage
+from persona.backends.types import BackendAttempt, ChatResponse, ServedCall, TokenUsage
 from persona.events import (
     ConnectorMessageReceived,
     EnqueueInitiativeCandidate,
     EventKind,
     MessageFilter,
 )
-from persona.initiative import DEFAULT_INITIATIVE_DIAL, InitiativeSettings
+from persona.initiative import DEFAULT_INITIATIVE_DIAL, InitiativeDial, InitiativeSettings
 from persona.jobs import JobRegistry
 from persona_api.db.community import create_community_schema, ensure_owner, make_community_engine
 from persona_api.db.models import subscription as subscription_t
@@ -52,6 +54,8 @@ from persona_api.events import (
     register_event_candidate_handler,
 )
 from persona_api.initiative.handler import InitiativeScanHandler, InitiativeScanPayload
+from persona_api.services import model_tiers
+from persona_api.services.free_model_usage import FreeModelDailyCounter
 from persona_api.services.llm_usage_collector import UsageCollectingBackend
 from persona_runtime.initiative.grounding import GroundingChecker
 from sqlalchemy import delete, insert
@@ -207,6 +211,33 @@ def _audit(owner: str, action: str, target: str, meta: Mapping[str, str] | None 
     return None
 
 
+class _RecordingAudit:
+    def __init__(self) -> None:
+        self.rows: list[tuple[str, str, str, Mapping[str, str] | None]] = []
+
+    def __call__(
+        self, owner: str, action: str, target: str, meta: Mapping[str, str] | None = None
+    ) -> None:
+        self.rows.append((owner, action, target, meta))
+
+
+class _FreeMeter:
+    """Stands in for the free-model daily counter: records what it was told was served."""
+
+    def __init__(self) -> None:
+        self.served: list[tuple[str, str]] = []
+
+    def record_served(self, *, provider: str, model: str, when: object = None) -> None:  # noqa: ARG002
+        self.served.append((provider, model))
+
+
+@pytest.fixture
+def free_meter(monkeypatch: pytest.MonkeyPatch) -> _FreeMeter:
+    meter = _FreeMeter()
+    monkeypatch.setattr(FreeModelDailyCounter, "from_env", classmethod(lambda _cls, _e: meter))
+    return meter
+
+
 class _RecordingPolicy:
     def __init__(self) -> None:
         self.calls: list[dict[str, object]] = []
@@ -222,6 +253,9 @@ def _handler(
     *,
     sink: object | None = None,
     gated: bool = False,
+    audit: _RecordingAudit | None = None,
+    paused: bool = False,
+    dial: InitiativeDial | None = None,
 ) -> EventCandidateHandler:
     producer = SmallTierEventCandidateProducer(
         backend=backend,  # type: ignore[arg-type]
@@ -232,10 +266,12 @@ def _handler(
         producer=producer,
         sink=sink if sink is not None else _JudgingSink(backend),  # type: ignore[arg-type]
         wellbeing=_Wellbeing(gated=gated),
-        audit=_audit,
+        audit=audit if audit is not None else _audit,
         credits_policy=policy,  # type: ignore[arg-type]
         rls_engine=_ENGINE if policy is not None else None,
         cost_source=None,
+        pause_check=lambda _o: paused,
+        dial_reader=None if dial is None else (lambda _o, _p: dial),
     )
 
 
@@ -400,15 +436,9 @@ async def _scan_charge(usage: TokenUsage) -> list[dict[str, object]]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("usage", "amount"),
-    [(_usage(400, 500, 0.021), 3), (_usage(400, 500, 0.0), 1)],
-    ids=["priced", "zero-cost-floor"],
-)
-async def test_a_paid_owner_is_charged_as_the_scan_would_charge_them(
-    usage: TokenUsage, amount: int
-) -> None:
-    """Paid plans keep the scan's rule exactly, the one credit floor included."""
+async def test_a_paid_owner_is_charged_the_scans_price_for_a_priced_fire() -> None:
+    """Above one credit the floor never bites, so a paid owner pays what the scan would."""
+    usage = _usage(400, 500, 0.021)
     scan_calls = await _scan_charge(usage)
     event_policy = _RecordingPolicy()
     backend = UsageCollectingBackend(
@@ -420,7 +450,79 @@ async def test_a_paid_owner_is_charged_as_the_scan_would_charge_them(
     scan_kw, event_kw = scan_calls[0], event_policy.calls[0]
     for field in ("user_id", "amount", "cost_cents", "cost_basis"):
         assert event_kw[field] == scan_kw[field], field
-    assert event_kw["amount"] == amount
+    assert event_kw["amount"] == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("usage", "basis"),
+    [(_usage(400, 500, 0.0), "actual_openrouter"), (_usage(400, 500, None), "unpriced")],
+    ids=["zero-cost", "unpriced"],
+)
+async def test_a_paid_fire_that_costs_nothing_writes_no_ledger_row(
+    usage: TokenUsage, basis: str
+) -> None:
+    """No new minimum (D-ORCH-12-08-b): where the scan charges its floor, this charges nothing.
+
+    The scan's charge for the same usage is the control: it proves the usage is really
+    zero-cost (or really unpriced) and that a floored surface WOULD have written a row.
+    """
+    scan_calls = await _scan_charge(usage)
+    assert [(c["amount"], c["cost_basis"]) for c in scan_calls] == [(1, basis)]
+
+    event_policy = _RecordingPolicy()
+    inner = _ScriptedBackend([('{"candidate": null}', usage)])
+    await _handler(UsageCollectingBackend(inner), event_policy).handle(_PAYLOAD, _ctx())  # type: ignore[arg-type]
+    assert inner.calls == 1
+    assert event_policy.calls == [], "no zero-amount row, and the key stays unconsumed"
+
+
+@pytest.mark.asyncio
+async def test_a_paid_fire_with_any_nonzero_cost_still_pays_at_least_one_credit() -> None:
+    policy = _RecordingPolicy()
+    backend = UsageCollectingBackend(
+        _ScriptedBackend([('{"candidate": null}', _usage(10, 10, 0.0001))])  # type: ignore[arg-type]
+    )
+    await _handler(backend, policy).handle(_PAYLOAD, _ctx())
+    assert [c["amount"] for c in policy.calls] == [1]
+    assert policy.calls[0]["cost_cents"] == pytest.approx(0.01)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_try_that_cost_tokens_is_in_the_fires_charge() -> None:
+    """``failed_tries`` reaches the biller (D-ORCH-11-18-s): drop it and the charge falls.
+
+    The producer's call is answered on a fallback after a first try that cost 1.0 cent; the
+    fire is charged 2.1 cents of answers plus that try, so 3.1 cents, 4 credits (3 without).
+    """
+    wasted = BackendAttempt(
+        index=0,
+        provider="openrouter",
+        model="primary",
+        error_class="EmptyCompletionError",
+        usage=TokenUsage(prompt_tokens=500, completion_tokens=0, total_tokens=500, cost_usd=0.01),
+    )
+    served = ServedCall(
+        provider="openrouter",
+        model="mid",
+        attempts=(wasted, BackendAttempt(index=1, provider="openrouter", model="mid")),
+    )
+
+    class _FellBack(_ScriptedBackend):
+        async def chat(self, messages: list[ConversationMessage], **kw: object) -> ChatResponse:
+            response = await super().chat(messages, **kw)
+            first = self.calls == 1
+            return response.model_copy(update={"served": served}) if first else response
+
+    policy = _RecordingPolicy()
+    backend = UsageCollectingBackend(
+        _FellBack(  # type: ignore[arg-type]
+            [(_PRODUCER_REPLY, _usage(100, 400, 0.012)), (_JUDGE_REPLY, _usage(300, 100, 0.009))]
+        )
+    )
+    await _handler(backend, policy).handle(_PAYLOAD, _ctx())
+    assert [c["amount"] for c in policy.calls] == [4]
+    assert policy.calls[0]["cost_cents"] == pytest.approx(3.1)
 
 
 def _free_model_backend() -> tuple[_ScriptedBackend, UsageCollectingBackend]:
@@ -438,22 +540,64 @@ def _free_model_backend() -> tuple[_ScriptedBackend, UsageCollectingBackend]:
     ids=["free-plan", "no-subscription-row", "lapsed-paid-plan"],
 )
 async def test_a_free_owner_is_charged_nothing_for_a_fire_that_spent_on_free_models(
-    plan_engine: Engine, plan_code: str | None, status: str
+    plan_engine: Engine, free_meter: _FreeMeter, plan_code: str | None, status: str
 ) -> None:
-    """A free owner's fire really ran both calls, and costs them nothing.
+    """A free owner's fire really ran both calls, costs them nothing, and is still metered.
 
     "Free" is the model gate's own read (no row and a lapsed paid plan are free too, the
-    owners it routes to free models), not inferred from the zero cost: the paid case
-    above charges the floor for that very same zero-cost usage.
+    owners it routes to free models), not inferred from cost: the PRICED fire below costs
+    a free owner nothing too. The calls still spend the account's free-model daily cap,
+    exactly as ``bill_background_llm`` would have recorded them.
     """
     _set_plan(plan_engine, plan_code, status=status)
     policy = _RecordingPolicy()
-    inner, backend = _free_model_backend()
+    inner = _ScriptedBackend(
+        [(_PRODUCER_REPLY, _usage(100, 400, 0.012)), (_JUDGE_REPLY, _usage(300, 100, 0.009))]
+    )
+    backend = UsageCollectingBackend(inner)  # type: ignore[arg-type]
     sink = _JudgingSink(backend)
     await _handler(backend, policy, sink=sink).handle(_PAYLOAD, _ctx())
 
     assert inner.calls == 2, "the fire must really have spent usage on both calls"
     assert sink.admitted == [True]
+    assert policy.calls == []
+    assert free_meter.served == [("openrouter", "mid")], "one op, metered once"
+
+
+@pytest.mark.asyncio
+async def test_a_free_owners_fire_with_no_usage_is_not_metered(
+    plan_engine: Engine, free_meter: _FreeMeter
+) -> None:
+    _set_plan(plan_engine, "free")
+    inner = _ScriptedBackend([], raises=True)
+    await _handler(UsageCollectingBackend(inner), _RecordingPolicy()).handle(_PAYLOAD, _ctx())  # type: ignore[arg-type]
+    assert inner.calls == 1
+    assert free_meter.served == []
+
+
+@pytest.mark.asyncio
+async def test_a_paid_owners_fire_is_metered_once_as_well(free_meter: _FreeMeter) -> None:
+    """The control: the paid path meters through ``bill_background_llm``, also exactly once."""
+    policy = _RecordingPolicy()
+    await _handler(_two_call_backend(), policy).handle(_PAYLOAD, _ctx())
+    assert len(policy.calls) == 1
+    assert free_meter.served == [("openrouter", "mid")]
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_plan_charges_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The plan read raising inside the billing ``finally`` is a missed charge, never a crash."""
+
+    def _down(_engine: object, _user: str) -> str:
+        msg = "db down"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(model_tiers, "owner_entitled_plan_code", _down)
+    policy = _RecordingPolicy()
+    backend = _two_call_backend()
+    sink = _JudgingSink(backend)
+    await _handler(backend, policy, sink=sink).handle(_PAYLOAD, _ctx())
+    assert sink.admitted == [True]  # the fire ran; only the charge was skipped
     assert policy.calls == []
 
 
@@ -463,6 +607,80 @@ async def test_the_scan_handler_itself_still_charges_a_free_owner(plan_engine: E
     _set_plan(plan_engine, "free")
     calls = await _scan_charge(_usage(400, 500, 0.0))
     assert [c["amount"] for c in calls] == [1]
+
+
+# --- paused owners and dial-OFF personas never reach a model ----------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("paused", "dial", "reason"),
+    [
+        (False, InitiativeDial.OFF, "dial_off"),
+        (True, DEFAULT_INITIATIVE_DIAL, "paused"),
+        (True, InitiativeDial.OFF, "paused"),
+    ],
+    ids=["dial-off", "paused", "paused-and-dial-off"],
+)
+async def test_a_paused_owner_or_a_dial_off_persona_spends_and_pays_nothing(
+    paused: bool, dial: InitiativeDial, reason: str
+) -> None:
+    """The scan's gates, before any model call; audited like the wellbeing drop."""
+    policy, audit = _RecordingPolicy(), _RecordingAudit()
+    inner = _ScriptedBackend(
+        [(_PRODUCER_REPLY, _usage(100, 400, 0.012)), (_JUDGE_REPLY, _usage(300, 100, 0.009))]
+    )
+    backend = UsageCollectingBackend(inner)  # type: ignore[arg-type]
+    await _handler(backend, policy, audit=audit, paused=paused, dial=dial).handle(_PAYLOAD, _ctx())
+    assert inner.calls == 0
+    assert policy.calls == []
+    assert audit.rows == [
+        (
+            _OWNER,
+            f"event_trigger.candidate_{reason}_dropped",
+            "trg-1",
+            {"event_id": "evt-1", "persona_id": "pers-1"},
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_dial_that_is_on_runs_and_is_charged() -> None:
+    """The control: the gates pass a persona whose dial is on and an owner not paused."""
+    policy, audit = _RecordingPolicy(), _RecordingAudit()
+    await _handler(
+        _two_call_backend(), policy, audit=audit, paused=False, dial=DEFAULT_INITIATIVE_DIAL
+    ).handle(_PAYLOAD, _ctx())
+    assert [c["billing_key"] for c in policy.calls] == [_KEY]
+    assert audit.rows == []
+
+
+@pytest.mark.asyncio
+async def test_a_job_queued_before_the_owner_paused_spends_and_pays_nothing() -> None:
+    """The dispatcher's pause check ran at enqueue; the pause landed after. The run still stops."""
+    queue = _Queue()
+    dispatcher = EventDispatcher(
+        store=_Store(_trigger(), fired=True),  # type: ignore[arg-type]
+        queue=queue,  # type: ignore[arg-type]
+        task_store=SimpleNamespace(),  # type: ignore[arg-type]
+        settings_cooldown_seconds=300,
+        settings_max_chain_depth=3,
+        audit=lambda *_a: None,
+        surface_drop=lambda *_a: None,
+        pause_check=lambda _o: False,  # not paused when the event arrived
+    )
+    [outcome] = dispatcher.dispatch(_event(), now=_NOW)
+    assert outcome.disposition is DispatchDisposition.FIRED
+    [job] = queue.enqueued
+
+    policy = _RecordingPolicy()
+    inner = _ScriptedBackend(
+        [(_PRODUCER_REPLY, _usage(100, 400, 0.012)), (_JUDGE_REPLY, _usage(300, 100, 0.009))]
+    )
+    handler = _handler(UsageCollectingBackend(inner), policy, paused=True)  # type: ignore[arg-type]
+    await handler.handle(EventCandidatePayload.model_validate(job["payload"]), _ctx())
+    assert inner.calls == 0
+    assert policy.calls == []
 
 
 # --- the dispatcher's no-fire paths never reach the meter -------------------

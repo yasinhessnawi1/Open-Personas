@@ -782,14 +782,17 @@ def build_worker_registry(
                 sink=pipeline,
                 wellbeing=ApiEventWellbeingCheck(graph_store, rls_engine),
                 audit=_event_candidate_audit,
-                # R9-317 item 5: the producer and the grounding judge are owner-billed
-                # exactly as the scan is (same policy, engine, pricing and floor).
+                # R9-317 item 5: the producer and the grounding judge are owner-billed on
+                # the scan's policy, engine and pricing, with no minimum (D-ORCH-12-08-b),
+                # behind the scan's own pause and dial gates (no spend when either is off).
                 credits_policy=build_credits_policy(config),
                 rls_engine=rls_engine,
                 cost_source=(
                     runtime_factory.metadata_resolver if runtime_factory is not None else None
                 ),
-                floor=config.agentic_credit_floor,
+                floor=0,
+                pause_check=kill_switch.is_owner_autonomy_paused,
+                dial_reader=_dial_reader,
             )
     # Avatar generation (Spec A0 T9 → completed at R9-013, default path since the
     # cutover-flag retirement): the durable avatar tenant, create and regenerate.
