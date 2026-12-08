@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import re
 from datetime import UTC, datetime
@@ -128,11 +129,40 @@ class _ScriptedA4Backend:
         )
 
 
-class _ScriptedRegistry:
-    """A TierRegistry stand-in returning the scripted A4 backend for any tier."""
+class _PricedAnswerBackend(_ScriptedA4Backend):
+    """R9-315 review L4: an OpenRouter-served do-it-now answer that reports its actual cost.
 
-    def __init__(self) -> None:
-        self._b = _ScriptedA4Backend()
+    Every A4 model step answers ``{}`` (no standing intent, no steering), so the turn falls
+    through to an ordinary answer round, priced from the response's own ``cost_usd`` (the
+    ``actual_openrouter`` basis): 7.23 cents, 8 credits.
+    """
+
+    provider_name = "openrouter"
+    model_name = "scripted/priced-answer"
+
+    @staticmethod
+    def _answer(system: str, user: str) -> str:  # noqa: ARG004
+        return "{}"
+
+    async def chat_stream(
+        self,
+        messages: list[ConversationMessage],  # noqa: ARG002
+        **_: object,
+    ) -> AsyncIterator[StreamChunk]:
+        yield StreamChunk(
+            delta="It is sunny all afternoon.",
+            is_final=True,
+            usage=TokenUsage(
+                prompt_tokens=1000, completion_tokens=500, total_tokens=1500, cost_usd=0.0723
+            ),
+        )
+
+
+class _ScriptedRegistry:
+    """A TierRegistry stand-in returning one scripted backend for any tier."""
+
+    def __init__(self, backend: _ScriptedA4Backend | None = None) -> None:
+        self._b = backend or _ScriptedA4Backend()
 
     def get(self, _tier_name: str) -> _ScriptedA4Backend:
         return self._b
@@ -278,12 +308,16 @@ def _cleanup(su_url: str) -> None:
 
 
 def _build_worker(
-    *, dispatch_engine: Engine, app_engine: Engine, embedder: HashEmbedder384
+    *,
+    dispatch_engine: Engine,
+    app_engine: Engine,
+    embedder: HashEmbedder384,
+    backend: _ScriptedA4Backend | None = None,
 ) -> Worker:
     factory = RuntimeFactory(
         rls_engine=app_engine,
         embedder=embedder,
-        tier_registry=_ScriptedRegistry(),  # type: ignore[arg-type]
+        tier_registry=_ScriptedRegistry(backend),  # type: ignore[arg-type]
         turn_log_writer=_NullTurnLog(),  # type: ignore[arg-type]
         audit_root=_AUDIT,
     )
@@ -461,6 +495,57 @@ def test_worker_rerun_is_idempotent_one_task_one_outcome(
     assert [c["billing_key"] for c in charges] == [delegated_turn_billing_key(str(job_id))]
     outcomes_audited = [m["outcome"] for m in _delegation_audits(migrated_engine)]
     assert outcomes_audited[audited_before:] == ["succeeded", "succeeded"]
+    _cleanup(su_url)
+
+
+def test_a_priced_delegated_turn_writes_one_real_charge(
+    migrated_engine: Engine, app_engine: Engine, embedder: HashEmbedder384
+) -> None:
+    """R9-315 review L4: a priced turn's charge reaches Postgres through the real ledger.
+
+    A paid owner's do-it-now ask is answered by an OpenRouter-served model that reports its
+    actual cost. The worker runs it and the ledger holds exactly one negative row, under
+    ``chat_turn_delegated:<basis>`` and the job's billing key; nothing here inserts it.
+    """
+    su_url = os.environ["DATABASE_URL"]
+    _seed(su_url, embedder)
+    _seed_paid_owner(su_url, balance=1_000)
+    worker = _build_worker(
+        dispatch_engine=migrated_engine,
+        app_engine=app_engine,
+        embedder=embedder,
+        backend=_PricedAnswerBackend(),
+    )
+    job_id = enqueue_delegated_turn(
+        migrated_engine,
+        owner_id=_OWNER,
+        conversation_id=_CONVO,
+        verbatim_ask="how sunny is it this afternoon",
+        persona_id=_PERSONA,
+    )
+    assert job_id is not None
+    assert asyncio.run(worker.run_once()) == 1
+
+    with migrated_engine.begin() as conn:
+        rows = (
+            conn.execute(
+                text(
+                    "SELECT delta, reason, billing_key, cost_cents, cost_basis "
+                    "FROM credit_transactions WHERE user_id = :o AND reason LIKE :r"
+                ),
+                {"o": _OWNER, "r": f"{DELEGATED_TURN_REASON}%"},
+            )
+            .mappings()
+            .all()
+        )
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["delta"] < 0
+    assert row["billing_key"] == delegated_turn_billing_key(str(job_id))
+    assert row["cost_basis"] == "actual_openrouter"
+    assert row["reason"] == f"{DELEGATED_TURN_REASON}:actual_openrouter"
+    assert row["cost_cents"] > 0
+    assert row["delta"] == -math.ceil(row["cost_cents"])
     _cleanup(su_url)
 
 

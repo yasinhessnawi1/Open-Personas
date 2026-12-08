@@ -884,7 +884,9 @@ class APIConfig(BaseSettings):
     credits_per_turn: int = 1
     # Spec M2 (D-M2-5, owner-approved rollback hatch): False reverts the chat
     # turn charge to the pre-M2 flat ``credits_per_turn`` (telemetry layers
-    # unaffected). Read from PERSONA_API_PROPORTIONAL_CREDITS.
+    # unaffected). Read from PERSONA_API_PROPORTIONAL_CREDITS. R9-315: False also
+    # makes delegated voice turns FREE: they have no per-turn floor
+    # (D-ORCH-12-08-a), and the floor is all the flat charge is.
     proportional_credits: bool = True
     # Spec M3 (D-M3-9): authoring bills its REAL Sonnet-class token cost through
     # the credit formula, floored here (replaces the pre-M3 flat-1000 per-call fee,

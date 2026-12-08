@@ -200,7 +200,9 @@ class _Loop:
         raise_at: str | None = None,
         exc: BaseException | None = None,
         events: tuple[dict[str, object], ...] = (),
+        served: object = None,
     ) -> None:
+        self._served = served
         self._cost = cost
         self._basis = basis
         self._reply = reply
@@ -228,7 +230,7 @@ class _Loop:
         if self._raise_at == "before":
             raise self._exc
         if self._reply:
-            yield SimpleNamespace(delta=self._reply)
+            yield SimpleNamespace(delta=self._reply, served=self._served)
         self.last_turn_cost_cents = self._cost
         self.last_turn_cost_basis = self._basis
         self.last_turn_served = True
@@ -850,6 +852,73 @@ def test_the_queue_trigger_writes_voices_auto_top_up_job() -> None:
             "idempotency_key": "autotopup:job_9:0",
         }
     ]
+
+
+# --------------------------------------------------------------------------- logs
+
+
+@pytest.fixture
+def logged() -> Any:  # noqa: ANN401
+    from loguru import logger
+
+    lines: list[str] = []
+    sink = logger.add(lambda m: lines.append(m.record["message"]), level="INFO")
+    yield lines
+    logger.remove(sink)
+
+
+@pytest.mark.parametrize(
+    ("cost", "basis", "expected_basis"),
+    [(None, None, "missing"), (3.0, "unpriced", "unpriced")],
+    ids=["cost-missing", "unpriced"],
+)
+@pytest.mark.asyncio
+async def test_a_paid_turn_priced_to_zero_for_want_of_a_price_is_logged(
+    logged: list[str], cost: float | None, basis: str | None, expected_basis: str
+) -> None:
+    """R9-315 review L5: with no floor, a pricing gap would be silent; it is an INFO line
+    naming the served provider and model, and no user text."""
+    served = SimpleNamespace(provider="openrouter", model="vendor/new-model")
+    loop = _Loop(cost=cost, basis=basis, served=served)
+    await _Run(loop, _Ledger()).go()
+    gaps = [m for m in logged if "for want of a price" in m]
+    assert len(gaps) == 1
+    assert f"basis={expected_basis}" in gaps[0]
+    assert "provider=openrouter model=vendor/new-model" in gaps[0]
+    assert "table for seven" not in gaps[0]
+    assert "booked" not in gaps[0]
+
+
+@pytest.mark.parametrize(
+    ("cost", "basis"),
+    [(0.0, "actual_openrouter"), (7.2, "actual_openrouter")],
+    ids=["free-model", "priced"],
+)
+@pytest.mark.asyncio
+async def test_a_real_zero_or_a_priced_turn_logs_no_pricing_gap(
+    logged: list[str], cost: float, basis: str
+) -> None:
+    await _Run(_Loop(cost=cost, basis=basis), _Ledger()).go()
+    assert not [m for m in logged if "for want of a price" in m]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_top_up_enqueue_is_logged_as_such_not_as_a_failed_charge(
+    logged: list[str],
+) -> None:
+    """R9-315 review L6: the charge already landed; only the enqueue failed."""
+    ledger = _Ledger(250)
+    run = _Run(_Loop(cost=59.5, basis="actual_openrouter"), ledger)
+
+    def broken(**_k: object) -> None:
+        raise RuntimeError("the jobs table is locked")
+
+    run.handler._topup_trigger = broken  # noqa: SLF001
+    await run.go()
+    assert ledger.charged == 60
+    assert [o for o, _ in run.outcomes] == [DelegatedTurnOutcome.SUCCEEDED]
+    assert any("enqueueing the auto-top-up" in m for m in logged)
+    assert not any("charging a delegated turn did not complete" in m for m in logged)
 
 
 # --------------------------------------------------------------------------- wiring

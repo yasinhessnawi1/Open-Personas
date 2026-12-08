@@ -202,6 +202,7 @@ class DelegatedTurnHandler:
         persona_id = payload.persona_id
         loop: object | None = None
         turn_completed = False
+        served: object | None = None
         try:
             loop = await self._factory.build_conversation_loop(persona_id)
             conversation = self._load_conversation(conversation_id, persona_id)
@@ -220,6 +221,7 @@ class DelegatedTurnHandler:
                     delta = getattr(chunk, "delta", None)
                     if delta:
                         reply.append(delta)
+                    served = getattr(chunk, "served", None) or served
             finally:
                 reset_interaction(interaction_token)
             turn_completed = True
@@ -262,6 +264,7 @@ class DelegatedTurnHandler:
                 conversation_id=conversation_id,
                 billing_key=billing_key,
                 job_id=job_id,
+                served=_served_identity(served, events),
             )
         return outcome, grounded
 
@@ -329,6 +332,7 @@ class DelegatedTurnHandler:
         conversation_id: str,
         billing_key: str,
         job_id: str,
+        served: tuple[str, str],
     ) -> None:
         """Charge a turn whose outcome was not a failure, as chat prices it (R9-315).
 
@@ -352,6 +356,7 @@ class DelegatedTurnHandler:
                 conv=conversation_id,
             )
             return
+        self._note_unpriced(loop, owner_id=owner_id, conversation_id=conversation_id, served=served)
         try:
             charged = self._charger.charge(
                 loop,
@@ -359,19 +364,75 @@ class DelegatedTurnHandler:
                 conversation_id=conversation_id,
                 billing_key=billing_key,
             )
-            if charged is not None and self._topup_trigger is not None:
-                old_balance = charged.new_balance + charged.amount
-                if crosses_auto_topup_line(old_balance, charged.new_balance):
-                    self._topup_trigger(
-                        owner_id=owner_id,
-                        job_id=job_id,
-                        old_balance=old_balance,
-                        new_balance=charged.new_balance,
-                    )
         except Exception as exc:  # noqa: BLE001  # billing must never fail the delegated turn
             _log.opt(exception=True).error(
                 "charging a delegated turn did not complete: {err_type}; owner={owner} "
                 "conversation={conv}",
+                err_type=type(exc).__name__,
+                owner=owner_id,
+                conv=conversation_id,
+            )
+            return
+        if charged is not None:
+            self._trigger_topup(
+                owner_id=owner_id,
+                conversation_id=conversation_id,
+                job_id=job_id,
+                old_balance=charged.new_balance + charged.amount,
+                new_balance=charged.new_balance,
+            )
+
+    def _note_unpriced(
+        self, loop: object, *, owner_id: str, conversation_id: str, served: tuple[str, str]
+    ) -> None:
+        """Log a paid turn that prices to 0 for want of a price, so a pricing gap shows.
+
+        With no floor (D-ORCH-12-08-a), a turn whose basis is ``unpriced`` or whose cost is
+        missing is charged nothing; this INFO line names the served provider and model (never
+        any user text), so a model missing from the price tables is visible in the logs.
+        """
+        priced = self._charger.price(loop)
+        if priced.amount > 0:
+            return
+        if priced.cost_cents is not None and priced.cost_basis not in (None, "unpriced"):
+            return  # a real zero cost (a free model), not a pricing gap
+        provider, model = served
+        _log.info(
+            "delegated turn priced to 0 credits for want of a price: basis={basis} "
+            "provider={provider} model={model}; owner={owner} conversation={conv}",
+            basis=priced.cost_basis or "missing",
+            provider=provider,
+            model=model,
+            owner=owner_id,
+            conv=conversation_id,
+        )
+
+    def _trigger_topup(
+        self,
+        *,
+        owner_id: str,
+        conversation_id: str,
+        job_id: str,
+        old_balance: int,
+        new_balance: int,
+    ) -> None:
+        """Enqueue the auto-top-up job when a charge crossed the low-balance line (Spec M5).
+
+        Its own failure is logged as such and never touches the charge already made.
+        """
+        if self._topup_trigger is None or not crosses_auto_topup_line(old_balance, new_balance):
+            return
+        try:
+            self._topup_trigger(
+                owner_id=owner_id,
+                job_id=job_id,
+                old_balance=old_balance,
+                new_balance=new_balance,
+            )
+        except Exception as exc:  # noqa: BLE001  # a top-up enqueue must never fail the turn
+            _log.opt(exception=True).error(
+                "enqueueing the auto-top-up after a delegated charge did not complete: "
+                "{err_type}; owner={owner} conversation={conv}",
                 err_type=type(exc).__name__,
                 owner=owner_id,
                 conv=conversation_id,
@@ -626,6 +687,19 @@ def queue_topup_trigger(queue: JobQueue) -> TopupTrigger:
         )
 
     return _trigger
+
+
+def _served_identity(served: object | None, events: list[dict[str, object]]) -> tuple[str, str]:
+    """The (provider, model) that served the turn, for logs: the chain's stamp, else the tier."""
+    provider = getattr(served, "provider", None)
+    model = getattr(served, "model", None)
+    if isinstance(provider, str) and isinstance(model, str):
+        return provider, model
+    for event in events:
+        data = event.get("data")
+        if event.get("type") == "tier" and isinstance(data, dict):
+            return "unknown", f"tier:{data.get('tier', 'unknown')}"
+    return "unknown", "unknown"
 
 
 def _loop_served(loop: object) -> bool:
