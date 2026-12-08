@@ -398,7 +398,7 @@ def test_the_first_exchange_is_named_by_the_title_job_which_publishes_live(
         _turn(c, uid, conv_id, "help with my lease")
         # The turn made no title call: still untitled, the threshold-2 job queued.
         assert _conversation_title(su, conv_id) == ""
-        assert _title_jobs(su, uid) == [(f"title:{conv_id}:2", "pending")]
+        assert _title_jobs(su, uid) == [(f"title:{conv_id}:2", "queued")]
 
         async def _generator(_excerpt: str) -> str:
             return "Norwegian tenancy question"
@@ -452,7 +452,7 @@ def test_editing_the_first_message_retitles_from_the_new_wording(
         _ = resp.text  # drain the SSE: the worker has completed + queued by EOS
 
         edit_key = f"title:{conv_id}:edit:{first_user_id}"
-        assert (edit_key, "pending") in _title_jobs(su, uid)
+        assert (edit_key, "queued") in _title_jobs(su, uid)
         _prune_other_jobs(su, uid)
         assert asyncio.run(worker.run_once()) == 1
 
