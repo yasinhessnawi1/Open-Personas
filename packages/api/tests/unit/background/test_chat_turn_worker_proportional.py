@@ -128,7 +128,7 @@ class _ShortfallCredits:
     balance); ``capture_up_to`` records the call and reports a scripted
     partial capture — optionally raising ``DailySpendCapExceededError``
     itself (I3's defense-in-depth: the nested catch inside
-    ``_capture_shortfall``)."""
+    ``TurnCharger._capture_shortfall``)."""
 
     def __init__(self, *, captured: int = 1, day_cap_error: bool = False) -> None:
         self.deducts: list[tuple[int, str]] = []
