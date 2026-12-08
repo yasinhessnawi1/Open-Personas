@@ -100,3 +100,16 @@ def test_a_scope_ends_with_its_block() -> None:
     with side_call_scope():
         pass
     assert record_side_call(_Backend(), _usage(), None) is False  # type: ignore[arg-type]
+
+
+def test_a_call_seen_through_a_copied_context_after_the_scope_ended_is_not_claimed() -> None:
+    """A task spawned inside the scope keeps a copy of the context. A call it makes after
+    the loop has read the scope's rounds would never be priced there, so it falls back."""
+    import contextvars
+
+    with side_call_scope() as scope:
+        copied = contextvars.copy_context()
+
+    assert scope.closed is True
+    assert copied.run(record_side_call, _Backend(), _usage(), None) is False
+    assert scope.rounds == ()

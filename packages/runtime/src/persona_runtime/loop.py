@@ -762,6 +762,10 @@ class ConversationLoop:
         # in place; reset at every turn start.
         self._turn_side_rounds: tuple[PricedRound, ...] = ()
         self._turn_compaction_rounds: tuple[PricedRound, ...] = ()
+        # R9-317: True once the turn starts its answer rounds. From then on the turn
+        # reaches write-back, which prices everything, so a side call (a tool's model
+        # call) no longer re-prices the provisional figure. Reset at every turn start.
+        self._turn_answering = False
         # Spec M1 (M1-T3): the persona's chosen model preempts the Spec 23 scorer.
         # ``None`` (the default) is the pre-M1 path — every existing caller stays
         # byte-identical (the hook short-circuits before touching routing). The
@@ -876,6 +880,7 @@ class ConversationLoop:
         self._last_turn_served = False
         self._turn_side_rounds = ()
         self._turn_compaction_rounds = ()
+        self._turn_answering = False
 
         # R1 turn-time safety gate (Spec V11, V11-D-5). Classify the user message
         # ONCE per turn (sub-ms, no model call). R1-hard (acute, explicit W1) is the
@@ -1455,6 +1460,8 @@ class ConversationLoop:
         # priced at its own model (``price_rounds``). Appended exactly where
         # ``round_usages`` is, so the priced rounds are the rounds the tokens count.
         priced_rounds: list[PricedRound] = []
+        # R9-317: the answer rounds start here; write-back prices the side calls from now.
+        self._turn_answering = True
         # R9-223: the served identity of the last round that ran, from that round's own
         # chunks. It names the turn and fills the TurnLog fallback fields (D5: the
         # last round, as before; only where it is read from changed).
@@ -2232,9 +2239,10 @@ class ConversationLoop:
 
         Wraps one await that can make a side call: an interpreter, a tool dispatch. The
         calls its metered backend records in the scope join the turn's rounds, with no
-        floor of their own (D-OWNER-12-08-b), and the turn's figure is re-priced at once,
-        so a gate that ends the turn next carries them as it carries a compaction. Kept
-        even when the block raises: a call that answered has been paid for. The scope is
+        floor of their own (D-OWNER-12-08-b). Before the answer rounds start, the turn's
+        figure is re-priced at once, so a gate that ends the turn next carries them as it
+        carries a compaction; once answering, write-back prices them with everything
+        else. Kept even when the block raises: a call that answered has been paid for. The scope is
         opened and closed inside one generator step (no yield inside the block), so the
         contextvar is set and reset in the same context.
         """
@@ -2244,7 +2252,8 @@ class ConversationLoop:
             finally:
                 if scope.rounds:
                     self._turn_side_rounds = (*self._turn_side_rounds, *scope.rounds)
-                    self._price_unanswered_turn()
+                    if not self._turn_answering:
+                        self._price_unanswered_turn()
 
     def _price_unanswered_turn(self) -> None:
         """Price what the turn has spent before any answer round (R9-299, R9-317).

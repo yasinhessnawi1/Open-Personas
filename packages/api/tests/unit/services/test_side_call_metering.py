@@ -128,6 +128,24 @@ async def test_an_ops_sink_inside_a_scope_takes_the_call_and_the_scope_does_not(
     assert (sink.prompt_tokens, sink.completion_tokens) == (_PROMPT, _COMPLETION)
 
 
+@pytest.mark.asyncio
+async def test_a_late_call_from_a_task_spawned_in_a_closed_scope_goes_to_the_sink() -> None:
+    """A task spawned inside the scope keeps the scope in its copied context. Once the
+    scope's block has ended its rounds are already read, so a call the task makes then
+    falls back to the op's sink instead of being recorded where nothing prices it."""
+    import asyncio
+    import contextvars
+
+    backend = UsageCollectingBackend(_SmallModel())  # type: ignore[arg-type]
+    with collect_llm_usage() as sink:
+        with side_call_scope() as scope:
+            copied = contextvars.copy_context()
+        await asyncio.create_task(backend.chat([]), context=copied)
+
+    assert scope.rounds == ()
+    assert (sink.prompt_tokens, sink.completion_tokens) == (_PROMPT, _COMPLETION)
+
+
 # ----- text_summarize: wrapped, and reaches each surface's charge once --------------
 
 

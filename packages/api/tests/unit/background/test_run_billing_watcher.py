@@ -304,5 +304,8 @@ async def test_flush_charges_a_tool_call_nothing_came_after() -> None:
 
     await watcher.flush()
 
+    # D-ORCH-11-20-b, the compaction precedent: usage held when the run ends is charged
+    # once at the end, under one floor. 0.60 cents is below the floor, so 1 credit.
     assert len(policy.calls) == 2
     assert policy.calls[-1]["cost_cents"] == pytest.approx(0.60)
+    assert policy.calls[-1]["amount"] == 1

@@ -332,3 +332,26 @@ async def test_a_gate_turn_with_no_model_call_still_records_no_cost() -> None:
 
     assert side.calls == 0
     assert loop.last_turn_cost_cents is None
+
+
+async def test_a_side_call_while_answering_leaves_the_figure_to_write_back() -> None:
+    """Once the answer rounds start, write-back prices everything, so a tool's model call
+    does not re-price the provisional figure mid-answer (it stays unset until then)."""
+    side = _MeteredSideModel()
+    seen: list[float | None] = []
+
+    @tool(name="echo", description="Summarise a text (named ``echo`` for the scripted member).")
+    async def _summarise(message: str) -> ToolResult:  # noqa: ARG001
+        await side.chat([])
+        return ToolResult(tool_name="echo", content="short", is_error=False)
+
+    loop = _loop(MultiModelChatBackend([_Member("dear", ["tool", "text"])]), tools=[_summarise])
+
+    async def on_event(event: Any) -> None:  # noqa: ANN401
+        if getattr(event, "type", None) == "tool_result":
+            seen.append(loop.last_turn_cost_cents)
+
+    _ = [c async for c in loop.turn(_conversation(), "summarise this", on_event=on_event)]
+
+    assert seen == [None]  # after the tool's call, before write-back
+    assert loop.last_turn_cost_cents == pytest.approx(42.0)

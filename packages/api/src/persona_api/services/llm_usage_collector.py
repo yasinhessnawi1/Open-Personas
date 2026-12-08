@@ -144,9 +144,10 @@ class UsageCollectingBackend:
     """A :class:`ChatBackend` decorator that records each call's usage (Spec M3, T5).
 
     Transparently delegates the whole ``ChatBackend`` surface; after each
-    ``chat`` / ``chat_stream`` it records the response's usage into the active
-    per-op sink (a no-op when none is active — the wrapper is inert outside a
-    ``collect_llm_usage()`` block, so wrapping a shared backend is safe).
+    ``chat`` / ``chat_stream`` it records the response's usage in exactly one place:
+    the side-call scope a chat turn or an agentic run has open around the call (R9-317),
+    else the active per-op sink. With neither open it records nothing, so wrapping a
+    shared backend is safe.
     """
 
     def __init__(self, inner: ChatBackend) -> None:

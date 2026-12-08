@@ -90,3 +90,32 @@ async def test_a_run_without_a_meter_still_runs_the_tool() -> None:
 
     assert run.status is RunStatus.COMPLETED
     assert calls == [1]
+
+
+async def test_a_toolbox_that_raises_after_the_model_call_still_reports_it() -> None:
+    """The tool's model answered (and was billed), then the toolbox raised something the
+    dispatcher does not translate. The run ends as an error, and the call is still
+    reported to the meter: a ``finally`` reports what the scope recorded."""
+    summarise = ToolCall(name="text_summarize", args={"text": "long"}, call_id="c1")
+    loop, _stores, _backend = _make_loop([_resp("", tool_calls=[summarise]), _resp("[FINAL] done")])
+
+    async def _broken_dispatch(call: ToolCall, **_kwargs: object) -> ToolResult:  # noqa: ARG001
+        record_side_call(
+            _SmallModel(),  # type: ignore[arg-type]
+            TokenUsage(prompt_tokens=300, completion_tokens=40, total_tokens=340),
+            None,
+        )
+        msg = "the toolbox broke after the model answered"
+        raise RuntimeError(msg)
+
+    loop._dispatch_now = _broken_dispatch  # type: ignore[method-assign]  # noqa: SLF001
+    usages: list[StepUsage] = []
+
+    async def meter(usage: StepUsage) -> None:
+        usages.append(usage)
+
+    run = await loop.run("summarise it", on_step_usage=meter)
+
+    assert run.status is RunStatus.ERROR
+    assert [u.call for u in usages] == ["step", "tool"]
+    assert (usages[1].prompt_tokens, usages[1].completion_tokens) == (300, 40)

@@ -785,10 +785,14 @@ class AgenticLoop:
         notes: list[StepNote] = []
         bad_tool_this_step: str | None = None
         for call in response.tool_calls:
-            with side_call_scope() as side_calls:
-                result, note = await self._dispatch(call, step_num=step_num, on_event=on_event)
-            for priced in side_calls.rounds:
-                await _report(on_step_usage, _tool_usage(step_num, priced))
+            # Reported in ``finally``: a toolbox that raises after its model call answered
+            # must not lose that call, which the provider has already billed.
+            try:
+                with side_call_scope() as side_calls:
+                    result, note = await self._dispatch(call, step_num=step_num, on_event=on_event)
+            finally:
+                for priced in side_calls.rounds:
+                    await _report(on_step_usage, _tool_usage(step_num, priced))
             results.append(result)
             if note is not None:
                 # R9-157: the same disclosure the live stream gets, recorded on the step.

@@ -50,10 +50,26 @@ __all__ = [
 
 
 class SideCallScope:
-    """The side calls recorded while one scope was open, in call order."""
+    """The side calls recorded while one scope was open, in call order.
+
+    Closed when its block ends. A task spawned inside the block keeps a copy of the
+    context, so it can still see the scope after the loop has priced it; a call it makes
+    then is not recorded here (it would never be priced) but falls back to the op's own
+    sink, as it would outside any scope.
+    """
 
     def __init__(self) -> None:
         self._rounds: list[PricedRound] = []
+        self._closed = False
+
+    @property
+    def closed(self) -> bool:
+        """Whether the scope's block has ended (its rounds are already read)."""
+        return self._closed
+
+    def close(self) -> None:
+        """Mark the block ended; later calls are no longer recorded here."""
+        self._closed = True
 
     def record(self, priced: PricedRound) -> None:
         """Keep one call's priced round."""
@@ -76,6 +92,7 @@ def side_call_scope() -> Iterator[SideCallScope]:
     try:
         yield scope
     finally:
+        scope.close()
         _active.reset(token)
 
 
@@ -113,11 +130,12 @@ def record_side_call(
 ) -> bool:
     """Record one call in the open scope; whether it was recorded.
 
-    ``False`` when no scope is open or the call reported no usage: the caller then
-    records it wherever it would have before (an op's own usage sink, or nowhere).
+    ``False`` when no scope is open (or the one visible has closed) or the call reported
+    no usage: the caller then records it wherever it would have before (an op's own usage
+    sink, or nowhere).
     """
     scope = _active.get()
-    if scope is None or usage is None:
+    if scope is None or scope.closed or usage is None:
         return False
     scope.record(priced_round(backend, usage, served))
     return True
