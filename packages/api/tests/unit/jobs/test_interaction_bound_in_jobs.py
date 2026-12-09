@@ -16,6 +16,7 @@ import pytest
 from persona.jobs.delegation import DelegatedTurnPayload
 from persona.schema.conversation import Conversation
 from persona_api.jobs.handlers.delegated_turn import DelegatedTurnHandler, DelegatedTurnOutcome
+from persona_api.services.turn_charge import TurnCharger
 from persona_api.tasks.leg_runner import RuntimeFactoryLegRunnerBuilder
 from persona_runtime.agentic.run import Run, RunStatus
 from persona_runtime.interaction_scope import InteractionRef, current_interaction
@@ -75,6 +76,7 @@ def _delegated(loop: _ConversationLoop) -> DelegatedTurnHandler:
         origination_service=None,  # type: ignore[arg-type]
         steering_service=None,  # type: ignore[arg-type]
         rls_engine=None,  # type: ignore[arg-type]
+        turn_charger=TurnCharger(credits_policy=None, rls_engine=None),
     )
     handler._load_conversation = lambda cid, pid: Conversation(  # type: ignore[method-assign]  # noqa: SLF001
         conversation_id=cid, persona_id=pid, messages=[]
@@ -98,7 +100,7 @@ def _payload() -> DelegatedTurnPayload:
 @pytest.mark.asyncio
 async def test_a_delegated_turn_binds_its_conversation_and_resets_it(fail: bool) -> None:
     loop = _ConversationLoop(fail=fail)
-    await _delegated(loop).handle(_payload(), SimpleNamespace(owner_id="user-1"))  # type: ignore[arg-type]
+    await _delegated(loop).handle(_payload(), SimpleNamespace(owner_id="user-1", job_id="job-1"))  # type: ignore[arg-type]
     assert loop.seen == InteractionRef(kind="conversation", id="conv-call")
     assert current_interaction() is None, "the next job must not inherit it"
 

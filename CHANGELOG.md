@@ -57,6 +57,26 @@ Per-spec entries are added by the close-out phase of each spec.
   never printed: the line says `withheld` or `malformed` instead.
 
 ### Changed
+- **On a paid plan, a task you hand over on a voice call is now charged for its model
+  cost (R9-315). This changes what paid users pay; the free plan is unchanged.** When you
+  confirm a spoken request on a call ("book that", "remind me every Monday"), the call
+  hands it to a background chat turn that does the work. That turn used the same models as
+  a chat turn, often the most capable one, but was never charged: we paid for it. On Plus
+  and Pro it is now charged what its models cost, priced by the same code as a chat turn
+  (1 credit per cent, rounded up to a whole credit, with the same per-turn ceiling), but
+  with **no minimum charge**: a request that cost nothing, or could not be priced, is not
+  charged. A do-it-now request on the strongest model is typically 4 to 12 credits; one
+  that ends with the persona repeating it back to you to set up usually costs nothing or 1
+  credit. Each request is charged once, even when its job is retried, and asking the same
+  thing again later is a new request. Nothing is charged when the call tells you it did
+  not work: a turn that failed, an answer that could not be saved, or a task that could
+  not be set up. With no credits left the request is not run, and the chat shows the same
+  out-of-credits note a typed message gets. If the charge takes a Pro balance below the
+  auto top-up line, the top-up runs as it does after a call. On the usage page it is
+  counted under Chat. **The free plan is not charged for these at all**, and is never
+  refused for credits: a free account's request runs on free models, which cost us
+  nothing. A subscription whose payment has failed counts as free here, as it already does
+  for which models it may use.
 - **A new conversation gets its name a few seconds after your first exchange, the same
   way on every channel (R9-317).** The web chat used to name a conversation with an extra
   model call at the end of your first message, a call nobody paid for, while the title job
