@@ -41,6 +41,7 @@ from persona.schema.chunks import (
     WriteSource,
     verify_content_hash,
 )
+from persona.stores.chroma_pool import widen_index_pool
 from persona.stores.guarded import check_requires_kinds, guarded_batch
 
 if TYPE_CHECKING:
@@ -102,6 +103,8 @@ class ChromaBackend:
         self.persist_path = persist_path
         self.embedder = embedder
         self.persist_path.mkdir(parents=True, exist_ok=True)
+        # Before the client: Chroma sizes its index pool when the first client is made (R9-345).
+        widen_index_pool()
         self._client = chromadb.PersistentClient(path=str(self.persist_path))
         _log.info("ChromaBackend ready path={path}", path=str(self.persist_path))
 

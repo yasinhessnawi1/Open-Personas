@@ -243,6 +243,16 @@ Per-spec entries are added by the close-out phase of each spec.
   with a clear error instead of being written elsewhere on the machine.
 
 ### Fixed
+- **On Windows, a persona's memory no longer stops answering searches now and then on the
+  local memory store (R9-345).** Chroma, which holds memory on the community edition's
+  legacy SQLite mode, the CLI and the connectors service, sized its pool of loaded search
+  indexes from a Windows file limit that left room for about one index per slot, so two
+  collections could push each other out. A search of the one pushed out then failed with
+  "Nothing found on disk" until it was written to again or the server restarted. Nothing was
+  lost. The server now raises that limit before it opens Chroma, which gives the pool about
+  four times the room on Windows; other systems get their open-file limit raised the same
+  way. A process holding a few hundred indexes at once can still hit it, and that part needs a
+  fix in Chroma (chroma-core/chroma#7946).
 - **When a task asked for on a voice call cannot be set up or changed, the persona's note
   about it reaches you where you are (R9-344).** That note used to be saved to the web
   conversation only. It now also appears live in a tab you have open, and goes out on the
