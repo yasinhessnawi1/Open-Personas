@@ -600,6 +600,31 @@ def build_worker_registry(
 
         register_auto_topup_handler(registry, rls_engine=rls_engine, gateway=_stripe_gateway)
 
+    # Spec A9 (A9-D-5/D-7): the ``delegated_turn`` tenant, voice's confirmed spoken ask
+    # executed on the frontier chat pipeline through the ONE audited path (the same loop the
+    # task-leg tenant + interactive chat use). Built-but-inert until voice enqueues: the only
+    # switch is the voice-side ``PERSONA_VOICE_DELEGATION_ENABLED``, read by the voice process,
+    # so the worker registers on its own dependencies alone. Needs a memory backend for the
+    # origination failure notifier (as the task-leg digest does); a backend-less worker path
+    # simply does not register it (no delegation without a backend).
+    #
+    # At FUNCTION scope on purpose (R9-340), like the auto-top-up tenant above: this block
+    # first lived inside the ``initiative_settings.enabled`` branch, so with initiative off
+    # and voice delegation on, every delegated turn dead-lettered as an unknown job type.
+    if memory_backend is not None and runtime_factory is not None:
+        _register_delegated_turn_tenant(
+            registry,
+            rls_engine=rls_engine,
+            runtime_factory=runtime_factory,
+            memory_backend=memory_backend,
+            edition=edition,
+            audit_root=Path(config.audit_root),
+            config=config,
+            # Spec M5: a crossing charge enqueues the auto-top-up job only where its
+            # tenant is registered (billing active), as the voice writer's jobs are.
+            auto_topup_enabled=_stripe_gateway is not None,
+        )
+
     initiative_settings = InitiativeSettings()
     warn_renamed_initiative_settings()
     if initiative_settings.enabled:
@@ -732,25 +757,6 @@ def build_worker_registry(
                 floor=config.agentic_credit_floor,
             ),
         )
-        # Spec A9 (A9-D-5/D-7): the ``delegated_turn`` tenant — voice's confirmed spoken ask
-        # executed on the frontier chat pipeline through the ONE audited path (the same loop the
-        # task-leg tenant + interactive chat use). Built-but-inert until voice enqueues (gated on
-        # the voice-side ``delegation_enabled``); the create rides the unchanged origination svc.
-        # Needs a memory backend for the origination failure notifier (as the task-leg digest does);
-        # a backend-less worker path simply does not register it (no delegation without a backend).
-        if memory_backend is not None and runtime_factory is not None:
-            _register_delegated_turn_tenant(
-                registry,
-                rls_engine=rls_engine,
-                runtime_factory=runtime_factory,
-                memory_backend=memory_backend,
-                edition=edition,
-                audit_root=Path(config.audit_root),
-                config=config,
-                # Spec M5: a crossing charge enqueues the auto-top-up job only where its
-                # tenant is registered (billing active), as the voice writer's jobs are.
-                auto_topup_enabled=_stripe_gateway is not None,
-            )
         # Door (b) of A7 — the ``event_candidate`` job feeds this SAME pipeline (A7-D-5). Double-
         # gated: it needs BOTH initiative enabled (there is a pipeline to submit into) AND
         # event-triggers enabled (a dispatcher enqueues into it). The wellbeing gate (layer a of
