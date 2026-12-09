@@ -127,6 +127,21 @@ def _is_reply_payload(chunk: StreamChunk) -> bool:
     return bool(chunk.delta.strip()) or chunk.tool_call_delta is not None
 
 
+@dataclass(frozen=True, slots=True)
+class _Speech:
+    """One piece of text this producer hands to speech, and who wrote it (R9-343).
+
+    ``scripted`` is ``False`` for the model's own words and ``True`` for a line the
+    producer writes itself: the safety completion, the origination gate's lines, the
+    schedule-claim correction and the narrated tool lines. Both are required, so a new
+    line cannot be yielded without saying which it is, and every piece reaches speech
+    through :meth:`VoiceModelReplyProducer._metered`, the one place characters are noted.
+    """
+
+    text: str
+    scripted: bool
+
+
 @dataclass
 class _RoundTiming:
     """Per-turn first-token bookkeeping.
@@ -214,6 +229,9 @@ class VoiceModelReplyProducer:
             ``None`` (the default) keeps the bare ``toolbox.dispatch`` path,
             byte-identical to V5 — no instrumentation cost, no talk-only
             regression (acceptance #6).
+        bill_scripted_speech: Whether the lines the producer writes itself are charged
+            with their turn (R9-343): ``True`` on a paid plan, ``False`` (the default)
+            on a free plan. The model's own words are charged either way.
         clock: UTC-now provider (injected for deterministic tests).
     """
 
@@ -232,6 +250,7 @@ class VoiceModelReplyProducer:
         turn_recorder: VoiceTurnRecorder | None = None,
         delegation_listener: Callable[[DelegatedTurnIntent], None] | None = None,
         turn_meter: VoiceTurnBillingMeter | None = None,
+        bill_scripted_speech: bool = False,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._ctx = context
@@ -275,6 +294,12 @@ class VoiceModelReplyProducer:
         # recorder fires on commit. ``None`` ⇒ unmetered voice (byte-identical to
         # pre-M3): the feed calls are simply skipped.
         self._turn_meter = turn_meter
+        # R9-343 (D-OWNER-12-08-b): whether the characters of the lines this producer
+        # writes itself are charged. ``True`` on a paid plan; ``False`` on a free plan,
+        # which pays exactly what it paid before. The model's own words are noted either
+        # way, as they always were. ``False`` by default, so a meter wired without a plan
+        # decision never charges a free caller for them.
+        self._bill_scripted_speech = bill_scripted_speech
         self._clock = clock or (lambda: datetime.now(UTC))
         # Rotates the preamble across turns so the filler is not robotic (D-V5-5).
         self._preamble_index = 0
@@ -295,15 +320,21 @@ class VoiceModelReplyProducer:
         """
         return self._served_model
 
-    def set_turn_meter(self, meter: VoiceTurnBillingMeter) -> None:
+    def set_turn_meter(
+        self, meter: VoiceTurnBillingMeter, *, bill_scripted_speech: bool = False
+    ) -> None:
         """Late-bind the per-turn billing meter (Spec M3, T6b-1).
 
         The composition root builds the meter after the STT/TTS backends exist
         (their served provider identities feed the pricing), but the producer is
         constructed earlier — so the runner injects it here, before ``run()`` fires
         the first turn (the same late-binding posture as the broadcaster/lane holders).
+
+        ``bill_scripted_speech`` (R9-343): whether the lines this producer writes itself
+        are charged with their turn. The runner passes ``True`` on a paid plan only.
         """
         self._turn_meter = meter
+        self._bill_scripted_speech = bill_scripted_speech
 
     async def __call__(self, final_transcript: Transcript) -> AsyncIterator[str]:
         """Return the token stream for one completed user turn (V4 awaits this)."""
@@ -312,11 +343,38 @@ class VoiceModelReplyProducer:
         self._served_model = None
         # R9-223: the turn's own record of who served it, carried by its own stream.
         turn = _TurnServed()
-        return _TurnStream(turn, self._generate(final_transcript, turn))
+        return _TurnStream(turn, self._metered(self._generate(final_transcript, turn)))
+
+    async def _metered(self, speech: AsyncGenerator[_Speech, None]) -> AsyncGenerator[str, None]:
+        """The one path from this producer to speech: note each piece, then hand it on (R9-343).
+
+        Every piece is noted before it is yielded, so a piece a barge-in cuts off after
+        it was handed to speech is still counted, as the model's text always was. Closing
+        this stream closes the turn's generator, so its ``finally`` runs now.
+        """
+        try:
+            async for piece in speech:
+                self._note_speech(piece)
+                yield piece.text
+        finally:
+            await speech.aclose()
+
+    def _note_speech(self, piece: _Speech) -> None:
+        """Note the characters of one piece handed to speech (Spec M3, T6b-1; R9-343).
+
+        The model's words are noted on every plan, as before. A scripted line is noted
+        only when this call's plan pays for it: a free plan is never charged for one.
+        """
+        meter = self._turn_meter
+        if meter is None or not piece.text:
+            return
+        if piece.scripted and not self._bill_scripted_speech:
+            return
+        meter.note_tts_chars(len(piece.text))
 
     async def _generate(
         self, final_transcript: Transcript, turn: _TurnServed | None = None
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[_Speech, None]:
         """Stream the persona-conditioned reply token-by-token (spoken text only)."""
         ctx = self._ctx
         user_message = final_transcript.text
@@ -344,7 +402,7 @@ class VoiceModelReplyProducer:
                 self._turn_recorder.note_user_message(
                     user_message, synthetic=final_transcript.synthetic
                 )
-            yield safety_verdict.completion.voice_text
+            yield _Speech(safety_verdict.completion.voice_text, scripted=True)
             return
 
         # A9 (A9-D-1/D-5/D-7): the voice task-origination gate — placed HERE, strictly AFTER the
@@ -403,7 +461,7 @@ class VoiceModelReplyProducer:
                         )
                     )
                 assert decision.spoken is not None  # owns_turn ⇒ spoken is not None
-                yield decision.spoken
+                yield _Speech(decision.spoken, scripted=True)
                 return
             # ORDINARY → the gate did not own the turn; proceed to normal generation unchanged.
 
@@ -504,19 +562,19 @@ class VoiceModelReplyProducer:
         # First round: stream the reply (and any tool call the model decides on).
         round_text: list[str] = []
         calls: list[ToolCall] = []
-        async for delta in self._stream(
+        async for piece in self._stream(
             backend, prompt, tools, max_tokens, timing, round_text, calls
         ):
-            spoken_out.append(delta)
-            yield delta
+            spoken_out.append(piece.text)
+            yield piece
 
         if calls:
             # Conservative v1: at most one tool, one re-prompt round (D-V5-4).
-            async for delta in self._handle_tool_call(
+            async for piece in self._handle_tool_call(
                 backend, prompt, max_tokens, timing, round_text, calls[0]
             ):
-                spoken_out.append(delta)
-                yield delta
+                spoken_out.append(piece.text)
+                yield piece
 
         # T8: the confabulation guard (A10's detector, reused verbatim) on the COMPLETE reply. On a
         # claimed-but-not-created hit, the honest correction is spoken as the stream tail — so it is
@@ -524,7 +582,7 @@ class VoiceModelReplyProducer:
         # never mint a confabulated "I scheduled it" fact from a non-delegated voice turn).
         correction = self._schedule_claim_correction("".join(spoken_out))
         if correction is not None:
-            yield correction
+            yield _Speech(correction, scripted=True)
 
     def _schedule_claim_correction(self, reply_text: str) -> str | None:
         """The honest correction if this non-delegated reply falsely claims a schedule (A9-D-6).
@@ -551,7 +609,7 @@ class VoiceModelReplyProducer:
         timing: _RoundTiming,
         round_text: list[str],
         call: ToolCall,
-    ) -> AsyncIterator[str]:
+    ) -> AsyncIterator[_Speech]:
         """Run the conservative single voice tool round (D-V5-4/5 / V10-D-3)."""
         disposition = self._tool_policy.classify(call.name)
         if disposition is VoiceToolDisposition.ASYNC_ARTIFACT:
@@ -562,7 +620,7 @@ class VoiceModelReplyProducer:
                 # spoken "it's on screen" confirmation happen render-when-ready,
                 # decoupled from this turn's audio timing — never inline, never
                 # dead air, barge-in still works.
-                yield self._narrator.async_artifact_line
+                yield _Speech(self._narrator.async_artifact_line, scripted=True)
                 self._async_artifact_listener(call)
                 return
             # No lane wired (e.g. the runner has not connected it) — fall back to
@@ -571,7 +629,7 @@ class VoiceModelReplyProducer:
         if disposition is VoiceToolDisposition.DEFERRED:
             # Heavy capability — acknowledge in voice, produce off-path (F5).
             ack = self._narrator.deferral_line
-            yield ack
+            yield _Speech(ack, scripted=True)
             if self._deferred_listener is not None:
                 self._deferred_listener(
                     DeferredArtifact(
@@ -583,7 +641,7 @@ class VoiceModelReplyProducer:
             return  # text-only (not offered) / no toolbox — nothing to run
 
         # Voice-viable: narrate the preamble (contract), run bounded, re-prompt once.
-        yield self._narrator.preamble(index=self._preamble_index)
+        yield _Speech(self._narrator.preamble(index=self._preamble_index), scripted=True)
         self._preamble_index += 1
         # V10 T1 (V10-D-X-producer-sink): dispatch through P2's shared seam so the
         # call emits a paired activity_start/activity_end over ``on_event`` (the
@@ -595,7 +653,7 @@ class VoiceModelReplyProducer:
             timeout_s=self._tool_timeout_s,
         )
         if outcome.timed_out or outcome.result is None:
-            yield self._narrator.overflow_line  # never strand the call (D-V5-4)
+            yield _Speech(self._narrator.overflow_line, scripted=True)  # never strand (D-V5-4)
             return
 
         # V10 (T4): emit the artifact-bearing tool_result frame so an inline tool
@@ -610,8 +668,8 @@ class VoiceModelReplyProducer:
             )
 
         followup = self._followup_prompt(backend, base_prompt, round_text, call, outcome.result)
-        async for delta in self._stream(backend, followup, None, max_tokens, timing, [], []):
-            yield delta
+        async for piece in self._stream(backend, followup, None, max_tokens, timing, [], []):
+            yield piece
 
     def _record_first_token(
         self, backend: ChatBackend, timing: _RoundTiming, served: ServedCall | None
@@ -640,10 +698,12 @@ class VoiceModelReplyProducer:
         timing: _RoundTiming,
         text_out: list[str],
         calls_out: list[ToolCall],
-    ) -> AsyncIterator[str]:
+    ) -> AsyncIterator[_Speech]:
         """Stream one model round: yield spoken deltas, collect tool calls + timing.
 
-        Spoken text only — ``chunk.reasoning`` is never forwarded to TTS. First
+        Spoken text only: ``chunk.reasoning`` is never forwarded to TTS. The deltas
+        are the model's own words; their characters are noted where every spoken piece
+        is, in :meth:`_metered` (R9-343), never here, so none is counted twice. First
         token latency is measured from this round's start (``timing.t_start`` reset
         here) and recorded into the routing tracker once per turn, at the first
         round that speaks. The VoiceLog ``llm_first_token_at`` anchor is the
@@ -684,11 +744,8 @@ class VoiceModelReplyProducer:
                 text_out.append(chunk.delta)
                 spoken = strip_converter.feed(chunk.delta)
                 if spoken:
-                    # Spec M3 (T6b-1): count characters sent to TTS (post-STRIP —
-                    # exactly the audio-bound text) for the served TTS provider's meter.
-                    if self._turn_meter is not None:
-                        self._turn_meter.note_tts_chars(len(spoken))
-                    yield spoken
+                    # Post-STRIP, exactly the audio-bound text: what the meter counts.
+                    yield _Speech(spoken, scripted=False)
             # Spec M3 (T6b-1): the final chunk carries usage (StreamChunk.usage);
             # capture this round's real token usage for the served LLM's meter,
             # one entry per round (a tool round + re-prompt), each priced on its own.
@@ -715,9 +772,7 @@ class VoiceModelReplyProducer:
                 args_json[tcd.call_id] += tcd.arguments_delta
         spoken_tail = strip_converter.flush()
         if spoken_tail:
-            if self._turn_meter is not None:
-                self._turn_meter.note_tts_chars(len(spoken_tail))
-            yield spoken_tail
+            yield _Speech(spoken_tail, scripted=False)
         calls_out.extend(self._build_call(cid, names[cid], args_json[cid]) for cid in order)
 
     def _capture_stance(self) -> Callable[[str], None] | None:

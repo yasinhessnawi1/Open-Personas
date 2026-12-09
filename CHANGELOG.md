@@ -134,6 +134,20 @@ Per-spec entries are added by the close-out phase of each spec.
   own announcements on a call (a finished task, a ready result, the greeting) no longer
   go through this check, so it can no longer mistake one of them for a new task, and a
   task it had just read back to you is dropped once it announces something else.
+- **On a paid plan, every line spoken on a voice call is now charged for its speech
+  (R9-343).** This changes what paid users pay on voice calls. Speaking a reply aloud
+  costs money per character, and the persona's own answers were always charged for it.
+  A few lines the persona says on a call are written by the app instead of the model:
+  the safety message when someone may be in danger, reading a task back to you and
+  confirming it, "let me look that up" before a lookup, "this is taking a moment" when
+  one runs long, the note that something you asked for will appear on screen or be ready
+  after the call, and the correction when a reply wrongly says something was scheduled. Their speech was
+  free by mistake. It is now added to the cost of the voice turn they were spoken in,
+  with no minimum of its own, so you still see one charge per turn. At current rates
+  that is about 0.3 cents for every 60 characters, so a turn that reads a task back to
+  you costs about 2 cents more. The model's own answers cost what they did before and
+  are never counted twice. Free plans are not affected: these lines add nothing to
+  what a free plan pays.
 - **Long agentic runs keep more of their own work in view, and cost more (R9-335).** A run
   used to summarise its earlier steps once its context passed about 3,300 tokens, which on
   a real task meant almost every step, and it lost the details it needed: in a paid eval

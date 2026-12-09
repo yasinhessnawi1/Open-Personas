@@ -291,6 +291,20 @@ def _select_voice_tier_registry(
     return tier_registry  # paid plan → full paid tiers
 
 
+def _bills_scripted_speech(
+    resolved_registry: TierRegistry, *, free_tier_registry: TierRegistry | None
+) -> bool:
+    """Whether the lines the reply producer writes itself are charged (R9-343).
+
+    D-OWNER-12-08-b: those lines are charged on paid plans only, folded into their turn.
+    "Free" is the decision :func:`_select_voice_tier_registry` already made for this
+    call, read from the registry it returned, so one plan read decides both the models a
+    caller may use and what they pay for, and the two can never disagree. With no free
+    registry (community, or a cloud without one) there is no free plan to exempt.
+    """
+    return free_tier_registry is None or resolved_registry is not free_tier_registry
+
+
 def _load_core_block(
     engine: Engine, embedder: Embedder, persona_id: str, audit_logger: AuditLogger
 ) -> str | None:
@@ -1048,7 +1062,16 @@ async def build_agent_session(
         tts_model=tts_backend.model_name,
         streamed_seconds_reader=lambda: stt_seam.streamed_seconds,
     )
-    producer.set_turn_meter(turn_billing_meter)
+    # R9-343: the lines the producer writes itself (the safety completion, the gate's
+    # lines, the tool narration, the schedule correction) are spoken too, and on a paid
+    # plan their characters are charged with their turn. A free plan is never charged
+    # for them.
+    producer.set_turn_meter(
+        turn_billing_meter,
+        bill_scripted_speech=_bills_scripted_speech(
+            tier_registry, free_tier_registry=free_tier_registry
+        ),
+    )
     recorder.set_billing_meter(turn_billing_meter)
     if gate_backend is not None:
         # R9-317: the origination gate's recognizer and amendment calls are billed with
