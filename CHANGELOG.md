@@ -210,6 +210,13 @@ Per-spec entries are added by the close-out phase of each spec.
   with a clear error instead of being written elsewhere on the machine.
 
 ### Fixed
+- **A task asked for on a voice call runs even when initiative is off (R9-340).** When you
+  ask for something on a call and confirm it, the persona says it is preparing it in the
+  background and hands the ask to the background worker. The worker only set up the job
+  that does this work when initiative was turned on, so with initiative off every such ask
+  was dropped: the persona said it was on it, and nothing ran and nothing was charged. The
+  worker now sets it up whenever it can run chat turns, whatever the initiative setting.
+  Nothing changes when initiative is on.
 - **"The answer above was delivered" survives a refresh and a dropped stream (R9-333).**
   When a web turn streams its whole answer and only saving it fails, the chat says the
   answer was delivered and offers no Retry, because a retry is a new turn and is charged
