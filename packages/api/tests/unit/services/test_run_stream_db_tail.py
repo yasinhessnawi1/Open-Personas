@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
@@ -41,7 +42,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
     from pathlib import Path
 
-    from sqlalchemy import Engine
+    from sqlalchemy import Connection, Engine
 
 _NOW = datetime(2026, 9, 6, 9, 0, tzinfo=UTC)
 _OWNER = "user_tail"
@@ -58,9 +59,9 @@ class _CountingEngine:
 
     The tail reads on a worker thread (``asyncio.to_thread``), so a sleep on the event loop
     says nothing about how far it got (R9-342: a slow first read on a loaded CI runner left
-    a fixed sleep with nothing received). Instead each read announces itself to the loop,
-    and the read numbered ``hold_read`` waits on its worker thread until :meth:`release`,
-    so a test can act at an exact point in the poll.
+    a fixed sleep with nothing received). Instead each read announces to the loop when it
+    begins and when its transaction closes, and the read numbered ``hold_read`` waits on its
+    worker thread until :meth:`release`, so a test can act at an exact point in the poll.
     """
 
     def __init__(self, inner: Engine, *, hold_read: int | None = None) -> None:
@@ -68,26 +69,34 @@ class _CountingEngine:
         self._hold_read = hold_read
         self._loop = asyncio.get_running_loop()
         self._opened: dict[int, asyncio.Event] = {}
+        self._closed: dict[int, asyncio.Event] = {}
         self._release = threading.Event()
         self.begins = 0
 
-    def begin(self) -> object:
+    @contextmanager
+    def begin(self) -> Iterator[Connection]:
         self.begins += 1
         n = self.begins
-        self._loop.call_soon_threadsafe(self._mark_opened, n)
-        if n == self._hold_read and not self._release.wait(timeout=_SETTLE):
-            raise TimeoutError(f"read {n} was never released")
-        return self._inner.begin()
+        self._loop.call_soon_threadsafe(self._set, self._opened, n)
+        try:
+            if n == self._hold_read and not self._release.wait(timeout=_SETTLE):
+                raise TimeoutError(f"read {n} was never released")
+            with self._inner.begin() as conn:
+                yield conn
+        finally:
+            self._loop.call_soon_threadsafe(self._set, self._closed, n)
 
-    def _mark_opened(self, n: int) -> None:
-        self._opened_event(n).set()
-
-    def _opened_event(self, n: int) -> asyncio.Event:
-        return self._opened.setdefault(n, asyncio.Event())
+    @staticmethod
+    def _set(events: dict[int, asyncio.Event], n: int) -> None:
+        events.setdefault(n, asyncio.Event()).set()
 
     async def read_opened(self, n: int) -> None:
         """Return once the tail has begun its ``n``-th read."""
-        await asyncio.wait_for(self._opened_event(n).wait(), timeout=_SETTLE)
+        await asyncio.wait_for(self._opened.setdefault(n, asyncio.Event()).wait(), _SETTLE)
+
+    async def read_closed(self, n: int) -> None:
+        """Return once the tail's ``n``-th read has closed its transaction."""
+        await asyncio.wait_for(self._closed.setdefault(n, asyncio.Event()).wait(), _SETTLE)
 
     def release(self) -> None:
         self._release.set()
@@ -171,17 +180,26 @@ async def test_a_tailed_frame_is_byte_identical_to_the_live_frame(engine: Engine
 async def test_events_that_land_later_are_emitted_once_in_order_then_end(
     engine: Engine,
 ) -> None:
+    """Each write lands only after the tail has emitted the frame before it, so every event
+    arrives while the tail is open and needs a fresh poll to be seen. The writes wait on the
+    frames, not on time: ``persist_final`` replaces the event log with Steps, so a write
+    that ran ahead of a slow read (R9-342) would erase events the tail never saw."""
     log = [RunEvent.started("tail me").model_dump(mode="json")]
     run_record.persist_progress(engine, run_id=_RUN, event_log=log)
+    raw: list[bytes] = []
+    emitted = [asyncio.Event() for _ in range(3)]  # started, thinking 0, thinking 1
+
+    async def _frame_emitted(n: int) -> None:
+        await asyncio.wait_for(emitted[n].wait(), timeout=_SETTLE)
 
     async def _leg_progresses() -> None:
-        await asyncio.sleep(_POLL * 3)
+        await _frame_emitted(0)
         log.append(RunEvent.thinking(0).model_dump(mode="json"))
         run_record.persist_progress(engine, run_id=_RUN, event_log=list(log))
-        await asyncio.sleep(_POLL * 3)
+        await _frame_emitted(1)
         log.append(RunEvent.thinking(1).model_dump(mode="json"))
         run_record.persist_progress(engine, run_id=_RUN, event_log=list(log))
-        await asyncio.sleep(_POLL * 3)
+        await _frame_emitted(2)
         run_record.persist_final(
             engine,
             run_id=_RUN,
@@ -196,9 +214,20 @@ async def test_events_that_land_later_are_emitted_once_in_order_then_end(
             ),
         )
 
+    async def _read_to_the_end() -> None:
+        async for chunk in _tail(engine):
+            raw.append(chunk)
+            if len(raw) <= len(emitted):
+                emitted[len(raw) - 1].set()
+
     producer = asyncio.create_task(_leg_progresses())
-    got = _frames([chunk async for chunk in _tail(engine)])
-    await producer
+    try:
+        await asyncio.wait_for(_read_to_the_end(), timeout=_SETTLE)
+        await asyncio.wait_for(producer, timeout=_SETTLE)
+    finally:
+        producer.cancel()  # a no-op once it has finished; reaps it if the tail failed
+        await asyncio.wait({producer}, timeout=_SETTLE)
+    got = _frames(raw)
     assert [name for name, _ in got] == ["started", "thinking", "thinking", "end"]
     assert [json.loads(d)["step"] for _, d in got[1:3]] == [0, 1]
     assert got[-1] == ("end", "{}")
@@ -254,13 +283,14 @@ async def _disconnect_after(
         if cancel_once_read_opened is not None:
             await counting.read_opened(cancel_once_read_opened)
         consumer.cancel()  # the disconnect
-        with pytest.raises(asyncio.CancelledError):
-            await consumer
+        done, _ = await asyncio.wait({consumer}, timeout=_SETTLE)
+        assert consumer in done, "the tail did not end when the client left"
+        assert consumer.cancelled(), "the tail swallowed the disconnect"
     finally:
         counting.release()  # a held read finishes on its thread whatever happened
         if not consumer.done():
             consumer.cancel()
-            await asyncio.gather(consumer, return_exceptions=True)
+            await asyncio.wait({consumer}, timeout=_SETTLE)
     return received
 
 
@@ -274,6 +304,7 @@ async def test_a_disconnect_mid_read_stops_the_poll_and_leaves_no_task(engine: E
     assert len(received) == 1
     assert received[0].startswith(b"event: started")
     assert counting.begins == 2  # the run stayed live, so the tail polled again
+    await counting.read_closed(2)  # the released read ends before the engine is disposed
     await asyncio.sleep(_POLL * 6)  # three polls' worth of chances to read again
     assert counting.begins == 2, "the poll kept reading after the client left"
     leaked = {t for t in asyncio.all_tasks() if not t.done()} - before
