@@ -84,6 +84,7 @@ from persona_voice.model.origination_gate import (
     GateCommitListener,
     VoiceOriginationGate,
 )
+from persona_voice.model.side_call_usage import UsageReportingBackend
 from persona_voice.model.transcript import VoiceTranscriptWriter
 from persona_voice.session.call_record import CallRecorder, EndReason
 from persona_voice.session.call_window import CallBillingWindow
@@ -108,6 +109,7 @@ if TYPE_CHECKING:
     from typing import Any
 
     from persona.audit import AuditLogger
+    from persona.backends.protocol import ChatBackend
     from persona.schema.tools import ToolCall
     from persona.stores.embedder import Embedder
     from persona.stores.protocol import MemoryStore
@@ -346,8 +348,26 @@ def _build_stores(
     }
 
 
+def _origination_gate_backend(
+    config: VoiceConfig, tier_registry: TierRegistry
+) -> UsageReportingBackend | None:
+    """The origination gate's small-tier backend, metered, or ``None`` with delegation off.
+
+    The recognizer's judge and the amendment interpreter make their model calls through
+    this wrapper, which reports each call's usage to the session's turn meter once the
+    runner binds it (R9-317, D-OWNER-12-08-b): the call is priced at the model that served
+    it and folded into the charge of the turn it ran in, with no minimum of its own. The
+    wrapper is the gate's own, so the compaction summary that shares the small tier's
+    backend is never reported twice. A free caller's registry is free-only, and its calls
+    report a zero actual, so they add nothing.
+    """
+    if not config.delegation_enabled:
+        return None
+    return UsageReportingBackend(tier_registry.get("small"))
+
+
 def _build_origination_gate(
-    config: VoiceConfig, persona: Persona, tier_registry: TierRegistry
+    config: VoiceConfig, persona: Persona, backend: ChatBackend | None
 ) -> VoiceOriginationGate | None:
     """Compose the A9 origination gate when delegation is enabled (A9-D-1), else ``None``.
 
@@ -357,8 +377,11 @@ def _build_origination_gate(
     judge runs off the live path behind the cue gate, so it never starves the loop). ``None``
     ⇒ a byte-identical voice turn (the gate is never consulted). The gate holds no DB/graph handle —
     execution is the chat pipeline's (delegated off this loop).
+
+    ``backend`` is :func:`_origination_gate_backend`'s metered small tier; ``None`` (delegation
+    off) means no gate.
     """
-    if not config.delegation_enabled:
+    if not config.delegation_enabled or backend is None:
         return None
     from persona_runtime.task_origination import (
         ModelAmendmentInterpreter,
@@ -366,7 +389,6 @@ def _build_origination_gate(
         StandingIntentRecognizer,
     )
 
-    backend = tier_registry.get("small")
     recognizer = StandingIntentRecognizer(ModelStandingIntentJudge(backend=backend))
     return VoiceOriginationGate(
         recognizer=recognizer,
@@ -781,7 +803,10 @@ async def build_agent_session(
     # + the amendment interpreter, reused VERBATIM (never forked), behind the VOICE echo/confirm.
     # A recognized spoken ask is echoed + confirmed for the ear and DELEGATED to the chat pipeline
     # (the create runs off this loop — A9-D-5/D-7). ``None`` ⇒ the reply producer skips the gate.
-    origination_gate = _build_origination_gate(config, persona, tier_registry)
+    # R9-317: the gate's model calls go through a metered backend, bound to the turn meter
+    # once that is built (below), so they are priced with the turn they run in.
+    gate_backend = _origination_gate_backend(config, tier_registry)
+    origination_gate = _build_origination_gate(config, persona, gate_backend)
 
     # --- V5 persona-conditioned, streaming, cancellable producer ---
     conversation = Conversation(conversation_id=conversation_id, persona_id=persona_id)
@@ -1025,6 +1050,10 @@ async def build_agent_session(
     )
     producer.set_turn_meter(turn_billing_meter)
     recorder.set_billing_meter(turn_billing_meter)
+    if gate_backend is not None:
+        # R9-317: the origination gate's recognizer and amendment calls are billed with
+        # their turn, like the compaction summary the recorder binds above.
+        gate_backend.set_usage_listener(turn_billing_meter)
 
     # --- transport + loop + orchestrator ---
     voice_room = room_factory()

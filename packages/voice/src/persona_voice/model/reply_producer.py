@@ -357,7 +357,14 @@ class VoiceModelReplyProducer:
         # never executes with the mid model — the create runs off this loop, frontier tier, one
         # audited path). Graph stays OFF (the gate never reads it). ``None`` gate ⇒ byte-identical.
         gate = ctx.origination_gate
-        if gate is not None:
+        if gate is not None and final_transcript.synthetic:
+            # R9-317 review: a synthetic turn (a hand-back or artifact narration, the greeting
+            # nudge) is the persona's own words, not the caller's. Its text can fire the
+            # standing cue ("Done: I moved your daily check-in to 9"), so consulting the gate
+            # would spend a paid call and echo the narration back as a new task. It skips the
+            # gate and only lapses a pending proposal, then generates as an ordinary turn.
+            gate.note_synthetic_turn()
+        elif gate is not None:
             # Fail-soft (T10): a gate failure (a keyless/over-budget judge that escapes the
             # recognizer's own ask-once degrade, or any bug) must degrade to TODAY's clean call —
             # ordinary generation — never a broken or stalled turn. The gate is additive; it can

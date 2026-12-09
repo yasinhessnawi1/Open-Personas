@@ -105,6 +105,18 @@ Per-spec entries are added by the close-out phase of each spec.
   about 0.05 to 0.1 cent, so most turns cost the same whole number of credits as before.
   In a task, a `text_summarize` call is now counted in that step's cost. Free plans are
   not affected: these calls run on free models and add nothing.
+- **Paid plans now pay for the task checks a voice call makes (R9-317).** This changes
+  what paid users pay on voice calls. When voice delegation is on and something you say
+  sounds like a recurring task ("every morning at 8"), the persona asks a small model
+  whether it is one, and after it reads a task back to you, a reply that is not a plain
+  yes is checked the same way for a change to that task. Until now we absorbed those
+  calls. Each one is now added to the cost of the voice turn it ran in, at the model that
+  answered it, with no minimum of its own, so you still see one charge per turn. A turn
+  where nothing sounds like a task makes no such call and costs what it did before. Free
+  plans are not affected: these calls run on free models and add nothing. The persona's
+  own announcements on a call (a finished task, a ready result, the greeting) no longer
+  go through this check, so it can no longer mistake one of them for a new task, and a
+  task it had just read back to you is dropped once it announces something else.
 - **Long agentic runs keep more of their own work in view, and cost more (R9-335).** A run
   used to summarise its earlier steps once its context passed about 3,300 tokens, which on
   a real task meant almost every step, and it lost the details it needed: in a paid eval
