@@ -316,7 +316,7 @@ def test_a_call_conversation_is_titled_through_the_backfill(
             )
 
     assert backfill.run_once() == 1
-    assert [k for k, _s in _title_jobs(seeded)] == [f"title:{conversation_id}:2"]
+    assert [k for k, _s in _title_jobs(seeded)] == [f"title:{conversation_id}:backfill:2"]
 
     seen: list[str] = []
 
@@ -358,8 +358,8 @@ def test_a_chat_conversation_is_still_titled_and_an_empty_one_is_left_alone(
 
     assert backfill.run_once() == 1, "only the one with content"
     keys = [k for k, _s in _title_jobs(seeded)]
-    assert keys == [f"title:{chat_id}:2"]
-    assert f"title:{empty_id}:0" not in keys
+    assert keys == [f"title:{chat_id}:backfill:2"]
+    assert not [k for k in keys if empty_id in k]
 
     async def _generator(_excerpt: str) -> str:
         return "Conference bio draft"

@@ -1,18 +1,19 @@
 """The ``title_refresh`` job handler — dynamic self-improving chat titles (R9-020).
 
-The first turn's auto-title only ever sees the FIRST user message; as a
-conversation grows, that title stops describing it. This durable A0 tenant
-re-reads the transcript at message-count thresholds (the producer half lives in
-``persona_api.services.title_trigger``) and regenerates a ≤5-word title over the
-WHOLE conversation on the TITLE tier (P9 surface ``title`` — mid by default,
-``PERSONA_API_TITLE_TIER`` overridable; the backend is resolved ONCE at worker
-composition and closed over, the ``worker_root`` synthesis pattern).
+This durable A0 tenant is the one thing that names a conversation (R9-317 removed
+the web route's unbilled instant first-turn title): it re-reads the transcript at
+message-count thresholds, the first of which is the first completed exchange (the
+producer half lives in ``persona_api.services.title_trigger``), and regenerates a
+≤5-word title over the WHOLE conversation (the messages still in force) on the
+TITLE tier (P9 surface ``title``, mid by default, ``PERSONA_API_TITLE_TIER``
+overridable; the backend is resolved ONCE at worker composition and closed over,
+the ``worker_root`` synthesis pattern).
 
-Refresh semantics differ deliberately from the first-turn hook: on a BAD
-generation (the strict sanitizer — :func:`sanitize_title_candidate` — rejects
-it), the job KEEPS the existing title untouched (a no-op + one WARNING). A
-refresh must never regress an existing good title to a first-6-words fallback;
-only the first-turn path composes a fallback (better than an empty title there).
+On a BAD generation (the strict sanitizer, :func:`sanitize_title_candidate`,
+rejects it), the job KEEPS an existing title untouched (a no-op + one WARNING): a
+refresh never regresses a good title to a first-6-words fallback. A conversation
+with NO title yet gets that fallback instead (:func:`first_words_title`), so the
+first exchange's one job never leaves it unnamed.
 
 Every successful title write publishes ``sidebar.changed``
 (reason=``conversation.title_updated``) post-commit, so open tabs pick the new
@@ -21,7 +22,8 @@ title up live over the R9-012 me-events channel.
 Idempotency: the enqueue key is ``title:{conversation_id}:{threshold}`` (A0's
 ``ON CONFLICT`` dedup — one refresh per conversation per threshold); the handler
 itself is convergent (temperature-0 regeneration + same-title short-circuit), the
-second line behind the key.
+second line behind the key. An edit re-title of the first message (R9-317) is keyed
+``title:{conversation_id}:edit:{edited_message_id}``, one per edit.
 
 R9-028: the payload/type/idempotency-key contract moved to
 ``persona.jobs.title`` (the ``persona.jobs.synthesis`` V13 D-4-amended
@@ -70,6 +72,7 @@ __all__ = [
     "TitleRepository",
     "build_title_refresh_generator",
     "enqueue_title_refresh",
+    "first_words_title",
     "register_title_refresh_handler",
     "title_refresh_idempotency_key",
 ]
@@ -86,6 +89,10 @@ _TRANSCRIPT_ROLES = ("user", "assistant")
 _EXCERPT_HEAD_MESSAGES = 4
 _EXCERPT_TAIL_MESSAGES = 12
 _EXCERPT_MESSAGE_CHARS = 500
+
+# The untitled fallback (PR #73 review M1): the first words of the user's first message.
+_FALLBACK_TITLE_WORDS = 6
+_FALLBACK_TITLE_CHARS = 120
 
 
 class TitleRefreshData(BaseModel):
@@ -119,9 +126,15 @@ class PgTitleRepository:
         ).one_or_none()
         if row is None:
             return None
+        # Only the messages still in force: an edit or a regenerate supersedes rows
+        # without deleting them (R9-025), and a title must describe what the user now
+        # sees, not the wording they replaced (R9-317).
         rows = conn.execute(
             select(messages.c.role, messages.c.content)
-            .where(messages.c.conversation_id == conversation_id)
+            .where(
+                messages.c.conversation_id == conversation_id,
+                messages.c.superseded_at.is_(None),
+            )
             .order_by(messages.c.created_at, messages.c.id)
         ).all()
         transcript = tuple(
@@ -153,6 +166,21 @@ def transcript_excerpt(transcript: Sequence[tuple[str, str]]) -> str:
             text = text[:_EXCERPT_MESSAGE_CHARS] + "…"
         lines.append(f"{role}: {text}")
     return "\n".join(lines)
+
+
+def first_words_title(transcript: Sequence[tuple[str, str]]) -> str | None:
+    """The first words of the first user message, as a fallback title, or ``None``.
+
+    Used only for a conversation with no title yet whose generation was unusable, so
+    a single-exchange conversation is not left untitled. ``None`` when the user has
+    said nothing (an originated conversation with only the persona's message).
+    """
+    first_user = next((content for role, content in transcript if role == "user"), "")
+    # The user's own words, not a model's: no instruction-echo filter, which would
+    # reject an ordinary opener such as "we need to plan...". Trim and cap only.
+    title = " ".join(first_user.split()[:_FALLBACK_TITLE_WORDS])
+    title = title.strip("\"'“”‘’`").rstrip(".!?,;:").strip()[:_FALLBACK_TITLE_CHARS]
+    return title or None
 
 
 def build_title_refresh_generator(backend: ChatBackend) -> Callable[[str], Awaitable[str]]:
@@ -249,6 +277,11 @@ class TitleRefreshHandler:
             floor=self._floor,
         )
         candidate = sanitize_title_candidate(raw)
+        if candidate is None and not data.title:
+            # PR #73 review M1: an UNTITLED conversation is named from the user's own
+            # first words rather than left unnamed until a later threshold. A titled
+            # one keeps its title below: a refresh never regresses a good title.
+            candidate = first_words_title(data.transcript)
         if candidate is None:
             _logger.warning(
                 "title refresh kept the existing title — generation unusable "
@@ -327,16 +360,28 @@ def enqueue_title_refresh(
     owner_id: str,
     conversation_id: str,
     threshold: int,
+    edited_message_id: str | None = None,
+    backfill: bool = False,
 ) -> JobRecord | None:
     """Enqueue one threshold-keyed refresh; a duplicate is A0's ``ON CONFLICT`` no-op.
+
+    ``edited_message_id`` marks the re-title of an edited first message (R9-317) and
+    keys the job on that message instead of the threshold. ``backfill`` marks the
+    untitled sweep's job, keyed in its own namespace. The payload omits both when
+    unset, so a threshold job's stored payload is byte-identical to before.
 
     Returns the inserted record, or ``None`` when the key already exists (the
     dedup outcome — observable, so tests prove it rather than assume it).
     """
-    payload = TitleRefreshJobPayload(conversation_id=conversation_id, threshold=threshold)
+    payload = TitleRefreshJobPayload(
+        conversation_id=conversation_id,
+        threshold=threshold,
+        edited_message_id=edited_message_id,
+        backfill=backfill,
+    )
     return queue.enqueue(
         type=TITLE_REFRESH_JOB_TYPE,
         owner_id=owner_id,
-        payload=payload.model_dump(),
+        payload=payload.model_dump(exclude_defaults=True),
         idempotency_key=title_refresh_idempotency_key(payload),
     )

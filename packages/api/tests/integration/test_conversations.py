@@ -355,75 +355,27 @@ def test_delete_conversation_is_idempotent_404_on_missing(
     assert c.delete("/v1/conversations/conv_does_not_exist", headers=_auth(uid)).status_code == 404
 
 
-def test_auto_title_set_on_first_message(client: tuple[TestClient, str, str]) -> None:
-    """The first message auto-titles the conversation via the small-tier
-    title_builder; subsequent messages don't re-title (best-effort, first-turn)."""
+def test_the_first_message_makes_no_instant_title_call(
+    client: tuple[TestClient, str, str],
+) -> None:
+    """R9-317: the web route no longer names the conversation with its own model call.
+
+    The unbilled instant title is gone; the billed ``title_refresh`` job the worker
+    queues at the first completed exchange names the conversation (covered in
+    ``test_title_refresh``). The turn itself persists both messages as before.
+    """
     c, uid, persona_id = client
-
-    titled: list[str] = []
-
-    async def _title_builder(first_message: str) -> str:
-        titled.append(first_message)
-        return "Norwegian tenancy question"
-
-    c.app.state.title_builder = _title_builder  # type: ignore[attr-defined]
+    assert getattr(c.app.state, "title_builder", None) is None
 
     conv_id = _new_conversation(c, uid, persona_id)
-    # default title is "" (created with empty title)
-    c.post(
+    resp = c.post(
         f"/v1/conversations/{conv_id}/messages",
         json={"content": "help with my lease"},
         headers=_auth(uid),
     )
-    title = c.get(f"/v1/conversations/{conv_id}", headers=_auth(uid)).json()["title"]
-    assert title == "Norwegian tenancy question"
-    assert titled == ["help with my lease"]  # builder saw the first message
-
-    # a second message does NOT re-title (only the first turn)
-    c.post(
-        f"/v1/conversations/{conv_id}/messages", json={"content": "another one"}, headers=_auth(uid)
-    )
-    assert len(titled) == 1
-
-
-def test_auto_title_rejects_prompt_echo(client: tuple[TestClient, str, str]) -> None:
-    """R4 T3: a title_builder that echoes the titling INSTRUCTION (a reasoning
-    leak) is NOT stored as the title — the sanitiser falls back to the user's
-    own opening words, so no conversation ever shows the titling prompt."""
-    c, uid, persona_id = client
-
-    async def _echo_title(_first: str) -> str:
-        return "We need to output a title of at most 5 words, no quotes, no punctuation, no prose"
-
-    c.app.state.title_builder = _echo_title  # type: ignore[attr-defined]
-    conv_id = _new_conversation(c, uid, persona_id)
-    c.post(
-        f"/v1/conversations/{conv_id}/messages",
-        json={"content": "help me understand my Norwegian lease agreement today"},
-        headers=_auth(uid),
-    )
-    title = c.get(f"/v1/conversations/{conv_id}", headers=_auth(uid)).json()["title"]
-    assert "at most" not in title.lower()
-    assert "no punctuation" not in title.lower()
-    assert title == "help me understand my Norwegian lease"
-
-
-def test_auto_title_failure_is_best_effort(client: tuple[TestClient, str, str]) -> None:
-    """A title_builder that raises must not break the turn — the default title
-    is kept and the message still persists."""
-    c, uid, persona_id = client
-
-    async def _broken_title(_first: str) -> str:
-        raise RuntimeError("summariser down")
-
-    c.app.state.title_builder = _broken_title  # type: ignore[attr-defined]
-    conv_id = _new_conversation(c, uid, persona_id)
-    resp = c.post(
-        f"/v1/conversations/{conv_id}/messages", json={"content": "hi"}, headers=_auth(uid)
-    )
-    assert resp.status_code == 200  # the turn succeeded despite the title failure
+    assert resp.status_code == 200
     hist = c.get(f"/v1/conversations/{conv_id}", headers=_auth(uid)).json()
-    assert [m["role"] for m in hist["messages"]] == ["user", "assistant"]  # both persisted
+    assert [m["role"] for m in hist["messages"]] == ["user", "assistant"]
 
 
 # -- the gap fix: chat SSE emits tool_calling/tool_result + real tier --------

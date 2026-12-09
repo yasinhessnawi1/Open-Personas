@@ -21,7 +21,7 @@ Persistence is the injected :class:`ChatTurnSink` (``messages``-backed —
 flushes immediately; text deltas debounce by char-count / wall-time (never
 per-token). On CLEAN completion the worker finalizes, **deducts credits** (the
 D-08-6 revision — bill regardless of client presence, D-P1-billing-contract),
-runs the best-effort ``on_complete`` hook (auto-title), and emits ``done``;
+runs the best-effort ``on_complete`` hook (an edit re-title), and emits ``done``;
 cancel/error finalize the partial WITHOUT billing, except an error raised after the
 loop served and priced the answer (R9-316: its write-back was refused), which is
 charged once under a key rooted on the turn's assistant message id, and only on a
@@ -182,6 +182,9 @@ class ChatTurnHandle:
         #: Set by :meth:`ChatTurnRegistry.request_cancel` to distinguish an
         #: explicit user cancel (→ finalize ``cancelled``) from a shutdown cancel.
         self.cancel_requested = False
+        #: Whether this turn's clean completion newly queued a ``title_refresh`` job.
+        #: Read by the edit re-title hook, which runs after it (PR #73 review L1).
+        self.title_refresh_queued = False
         # Throttle accounting (D-P1-cadence).
         self._chars_since_flush = 0
         self._last_flush = 0.0
@@ -303,7 +306,8 @@ class ChatTurnRegistry:
         """Create a handle and launch the turn as a detached ``asyncio.Task``.
 
         ``on_complete`` is an optional best-effort async hook run AFTER a clean
-        completion (e.g. auto-title); its failure never affects the turn. ``op_token``
+        completion (an edited first message queues its re-title); its failure
+        never affects the turn. ``op_token``
         (R7-D-4) is the durable long-op concurrency slot reserved by the caller
         pre-persist; the worker releases it in its terminal ``finally``. Raises
         :class:`TurnAlreadyActiveError` if a turn is already running for this
@@ -846,14 +850,14 @@ class ChatTurnRegistry:
         queue. ``prior_message_count`` is the pre-turn snapshot from ``_run_turn``
         (taken before the loop mutated the conversation), so the completed turn
         grew the durable total ``prior → prior + 2`` — the crossing window the
-        trigger evaluates against ``{4, 10, 24, 50, 100}``. NEVER blocks/affects
+        trigger evaluates against ``TITLE_REFRESH_THRESHOLDS``. NEVER blocks/affects
         the reply already streamed.
         """
         from persona_api.services.title_trigger import (  # noqa: PLC0415
             enqueue_conversation_title_refresh,
         )
 
-        enqueue_conversation_title_refresh(
+        handle.title_refresh_queued = enqueue_conversation_title_refresh(
             self._job_queue,
             owner_id=handle.owner_id,
             conversation_id=handle.conversation_id,
@@ -864,12 +868,12 @@ class ChatTurnRegistry:
     async def _run_on_complete(
         self, on_complete: Callable[[], Awaitable[None]] | None, handle: ChatTurnHandle
     ) -> None:
-        """Best-effort post-completion hook (auto-title). Never fails the turn."""
+        """Best-effort post-completion hook (an edit re-title). Never fails the turn."""
         if on_complete is None:
             return
         try:
             await on_complete()
-        except Exception as exc:  # noqa: BLE001 — the hook (auto-title) is best-effort
+        except Exception as exc:  # noqa: BLE001  # the hook is best-effort
             _log.warning(
                 "chat turn on_complete hook failed cid={cid}: {err}",
                 cid=handle.conversation_id,

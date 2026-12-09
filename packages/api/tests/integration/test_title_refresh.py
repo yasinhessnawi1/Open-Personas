@@ -17,8 +17,9 @@ Covered here:
   published; a re-enqueue of the same threshold is A0's dedup no-op and a
   re-delivery converges (no duplicate write/ping);
 - a BAD generation (instruction echo) keeps the existing title untouched;
-- the first-turn hook still titles the conversation AND now publishes
-  ``sidebar.changed`` (the R9-020 live-update half of the first-turn path).
+- R9-317: the first turn makes no title call of its own; the threshold-2 job names
+  the conversation and publishes ``sidebar.changed``; an edit of the first message
+  queues its own edit-keyed job, which titles from the NEW wording only.
 """
 
 from __future__ import annotations
@@ -245,10 +246,6 @@ def test_real_turns_enqueue_title_refresh_exactly_at_the_threshold(
 ) -> None:
     c, uid, persona_id = client
 
-    async def _title_builder(_first: str) -> str:
-        return "First message title"
-
-    c.app.state.title_builder = _title_builder  # type: ignore[attr-defined]
     conv_id = _new_conversation(c, uid, persona_id)
     su = make_rls_engine(os.environ["DATABASE_URL"])
     try:
@@ -282,10 +279,6 @@ def test_worker_refreshes_the_title_and_publishes_and_is_idempotent(
 ) -> None:
     c, uid, persona_id = client
 
-    async def _title_builder(_first: str) -> str:
-        return "First message title"
-
-    c.app.state.title_builder = _title_builder  # type: ignore[attr-defined]
     conv_id = _new_conversation(c, uid, persona_id)
     su = make_rls_engine(os.environ["DATABASE_URL"])
     try:
@@ -295,7 +288,7 @@ def test_worker_refreshes_the_title_and_publishes_and_is_idempotent(
             f"title:{conv_id}:2",
             f"title:{conv_id}:4",
         ]
-        assert _conversation_title(su, conv_id) == "First message title"
+        assert _conversation_title(su, conv_id) == ""  # no instant title (R9-317)
 
         seen_excerpts: list[str] = []
 
@@ -357,16 +350,16 @@ def test_worker_refreshes_the_title_and_publishes_and_is_idempotent(
 def test_bad_generation_keeps_the_existing_title(client: tuple[TestClient, str, str]) -> None:
     c, uid, persona_id = client
 
-    async def _title_builder(_first: str) -> str:
-        return "A good first title"
-
-    c.app.state.title_builder = _title_builder  # type: ignore[attr-defined]
     conv_id = _new_conversation(c, uid, persona_id)
     su = make_rls_engine(os.environ["DATABASE_URL"])
     try:
         _turn(c, uid, conv_id, "help me draft a rental contract")
         _turn(c, uid, conv_id, "add a clause about the deposit")
-        assert _conversation_title(su, conv_id) == "A good first title"
+        with su.begin() as conn:
+            conn.execute(
+                text("UPDATE conversations SET title = :t WHERE id = :c"),
+                {"t": "A good first title", "c": conv_id},
+            )
 
         async def _echo_generator(_excerpt: str) -> str:
             return _ECHO  # the exact R4 bug class — the sanitizer rejects it
@@ -391,37 +384,81 @@ def test_bad_generation_keeps_the_existing_title(client: tuple[TestClient, str, 
         su.dispose()
 
 
-# ----- the first-turn hook: still titles + now publishes live -----------------
+# ----- R9-317: no instant title; the billed job names it, edits included -------
 
 
-def test_first_turn_title_still_works_and_publishes_sidebar_changed(
+def test_the_first_exchange_is_named_by_the_title_job_which_publishes_live(
     client: tuple[TestClient, str, str],
 ) -> None:
     c, uid, persona_id = client
-
-    async def _title_builder(first_message: str) -> str:
-        assert first_message == "help with my lease"
-        return "Norwegian tenancy question"
-
-    channel = _RecordingChannel()
-    c.app.state.title_builder = _title_builder  # type: ignore[attr-defined]
-    c.app.state.event_channel = channel  # type: ignore[attr-defined]
-
+    assert getattr(c.app.state, "title_builder", None) is None
     conv_id = _new_conversation(c, uid, persona_id)
-    # The create itself publishes sidebar.changed (R9-012) — count from here.
-    published_before = len(channel.published)
-    _turn(c, uid, conv_id, "help with my lease")
+    su = make_rls_engine(os.environ["DATABASE_URL"])
+    try:
+        _turn(c, uid, conv_id, "help with my lease")
+        # The turn made no title call: still untitled, the threshold-2 job queued.
+        assert _conversation_title(su, conv_id) == ""
+        assert _title_jobs(su, uid) == [(f"title:{conv_id}:2", "queued")]
 
-    title = c.get(f"/v1/conversations/{conv_id}", headers=_auth(uid)).json()["title"]
-    assert title == "Norwegian tenancy question"
+        async def _generator(_excerpt: str) -> str:
+            return "Norwegian tenancy question"
 
-    new_events = channel.published[published_before:]
-    title_pings = [
-        (owner, ev)
-        for owner, ev in new_events
-        if getattr(ev, "reason", None) == "conversation.title_updated"
-    ]
-    assert len(title_pings) == 1, "the first-turn title write publishes sidebar.changed"
-    owner, event = title_pings[0]
-    assert owner == uid
-    assert getattr(event, "type", None) == "sidebar.changed"
+        channel = _RecordingChannel()
+        _prune_other_jobs(su, uid)
+        worker = _title_worker(su, c.app.state.rls_engine, _generator, channel)
+        assert asyncio.run(worker.run_once()) == 1
+
+        assert _conversation_title(su, conv_id) == "Norwegian tenancy question"
+        title_pings = [
+            (owner, ev)
+            for owner, ev in channel.published
+            if getattr(ev, "reason", None) == "conversation.title_updated"
+        ]
+        assert len(title_pings) == 1, "the job's title write publishes sidebar.changed"
+        owner, event = title_pings[0]
+        assert owner == uid
+        assert getattr(event, "type", None) == "sidebar.changed"
+    finally:
+        su.dispose()
+
+
+def test_editing_the_first_message_retitles_from_the_new_wording(
+    client: tuple[TestClient, str, str],
+) -> None:
+    c, uid, persona_id = client
+    conv_id = _new_conversation(c, uid, persona_id)
+    su = make_rls_engine(os.environ["DATABASE_URL"])
+    try:
+        _turn(c, uid, conv_id, "plan a trip to Oslo")
+        excerpts: list[str] = []
+
+        async def _generator(excerpt: str) -> str:
+            excerpts.append(excerpt)
+            return "Bergen trip" if "Bergen" in excerpt else "Oslo trip"
+
+        _prune_other_jobs(su, uid)
+        worker = _title_worker(su, c.app.state.rls_engine, _generator)
+        assert asyncio.run(worker.run_once()) == 1
+        assert _conversation_title(su, conv_id) == "Oslo trip"
+
+        messages = c.get(f"/v1/conversations/{conv_id}", headers=_auth(uid)).json()["messages"]
+        first_user_id = next(m["id"] for m in messages if m["role"] == "user")
+        resp = c.patch(
+            f"/v1/conversations/{conv_id}/messages/{first_user_id}/edit",
+            json={"content": "plan a trip to Bergen"},
+            headers=_auth(uid),
+        )
+        assert resp.status_code == 200, resp.text
+        _ = resp.text  # drain the SSE: the worker has completed + queued by EOS
+
+        edit_key = f"title:{conv_id}:edit:{first_user_id}"
+        assert (edit_key, "queued") in _title_jobs(su, uid)
+        _prune_other_jobs(su, uid)
+        assert asyncio.run(worker.run_once()) == 1
+
+        assert _conversation_title(su, conv_id) == "Bergen trip"
+        # The job read only the messages still in force, never the replaced wording.
+        assert "Bergen" in excerpts[-1]
+        assert "Oslo" not in excerpts[-1]
+    finally:
+        su.dispose()

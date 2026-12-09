@@ -16,6 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from persona.backends.errors import ProviderError
+from persona_api.services.llm_usage_collector import UsageCollectingBackend
 from persona_api.services.runtime_factory import RuntimeFactory
 from persona_runtime.tier import TierNotConfiguredError
 
@@ -60,6 +61,12 @@ class _FakeEmbedder:
     dimension = 384
 
 
+def _unwrap(backend: object) -> object:
+    """The model behind the usage meter the interpreters' backend is wrapped in (R9-317)."""
+    assert isinstance(backend, UsageCollectingBackend)
+    return backend._inner  # noqa: SLF001
+
+
 def _factory(registry: object, *, api_config: object | None = None) -> RuntimeFactory:
     return RuntimeFactory(
         rls_engine=object(),  # type: ignore[arg-type] — never touched at composition time
@@ -81,10 +88,12 @@ class TestRecognitionTierComposition:
         assert amendment is not None
         assert steering is not None
         assert reschedule is not None
-        assert recognizer._judge._backend is mid  # noqa: SLF001
-        assert amendment._backend is mid  # noqa: SLF001
-        assert steering._backend is mid  # noqa: SLF001
-        assert reschedule._backend is mid  # noqa: SLF001
+        # R9-317: each holds the mid backend behind the usage meter, so its calls are
+        # priced with the chat turn that made them.
+        assert _unwrap(recognizer._judge._backend) is mid  # noqa: SLF001
+        assert _unwrap(amendment._backend) is mid  # noqa: SLF001
+        assert _unwrap(steering._backend) is mid  # noqa: SLF001
+        assert _unwrap(reschedule._backend) is mid  # noqa: SLF001
 
     def test_small_is_never_requested(self) -> None:
         # The recorded fact behind criterion 2: the composition root no longer
@@ -100,7 +109,7 @@ class TestRecognitionTierComposition:
 
         assert registry.requested == ["frontier"]
         assert recognizer is not None
-        assert recognizer._judge._backend is registry.backends["frontier"]  # noqa: SLF001
+        assert _unwrap(recognizer._judge._backend) is registry.backends["frontier"]  # noqa: SLF001
 
 
 class TestFailSoftPreserved:

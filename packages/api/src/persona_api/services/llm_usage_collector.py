@@ -13,6 +13,13 @@ the op through the wrapped backend, then bills the summed real cost.
 Contextvar scoping makes accumulation per-op even though the wrapped backend is
 composed once and shared; the list is a shared mutable object, so usage recorded
 inside ``asyncio.to_thread`` (the copied context sees the same list) is visible too.
+
+R9-317: the same wrapper meters the side calls a chat turn or an agentic run makes (the
+task-origination and dial-verb interpreters, the ``text_summarize`` tool). Inside the
+side-call scope a loop opens around such a call, the wrapper records it there, for the
+turn or the run to price with its own rounds, and NOT in an op sink as well. An op sink
+opened inside a scope masks it. Each call is recorded in exactly one place: the
+innermost of the two.
 """
 
 from __future__ import annotations
@@ -22,7 +29,9 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from persona.backends.types import TokenUsage
 from persona_runtime.routing import served_identity
+from persona_runtime.side_calls import outside_side_call_scope, record_side_call
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
@@ -110,11 +119,16 @@ _active_sink: ContextVar[LLMUsageSink | None] = ContextVar("llm_usage_sink", def
 
 @contextlib.contextmanager
 def collect_llm_usage() -> Iterator[LLMUsageSink]:
-    """Scope a fresh usage sink for one op; ``backend.chat`` calls record into it."""
+    """Scope a fresh usage sink for one op; ``backend.chat`` calls record into it.
+
+    It masks any side-call scope around it (R9-317): the op bills its own calls, so a
+    loop's turn or run must not price them too.
+    """
     sink = LLMUsageSink()
     token = _active_sink.set(sink)
     try:
-        yield sink
+        with outside_side_call_scope():
+            yield sink
     finally:
         _active_sink.reset(token)
 
@@ -130,9 +144,10 @@ class UsageCollectingBackend:
     """A :class:`ChatBackend` decorator that records each call's usage (Spec M3, T5).
 
     Transparently delegates the whole ``ChatBackend`` surface; after each
-    ``chat`` / ``chat_stream`` it records the response's usage into the active
-    per-op sink (a no-op when none is active — the wrapper is inert outside a
-    ``collect_llm_usage()`` block, so wrapping a shared backend is safe).
+    ``chat`` / ``chat_stream`` it records the response's usage in exactly one place:
+    the side-call scope a chat turn or an agentic run has open around the call (R9-317),
+    else the active per-op sink. With neither open it records nothing, so wrapping a
+    shared backend is safe.
     """
 
     def __init__(self, inner: ChatBackend) -> None:
@@ -166,6 +181,10 @@ class UsageCollectingBackend:
         return resolver() if callable(resolver) else self._inner
 
     def _record(self, usage: object, served: ServedCall | None) -> None:
+        # R9-317: inside a turn's or a run's side-call scope the call is priced there, and
+        # only there. ``record_side_call`` reads the token counts the sink reads below.
+        if isinstance(usage, TokenUsage) and record_side_call(self._inner, usage, served):
+            return
         sink = _active_sink.get()
         if sink is None or usage is None:
             return
