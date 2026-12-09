@@ -57,6 +57,23 @@ Per-spec entries are added by the close-out phase of each spec.
   never printed: the line says `withheld` or `malformed` instead.
 
 ### Changed
+- **On a paid plan, a suggestion your persona makes because something happened now costs
+  credits, the way its daily look for things to suggest always has (R9-317).** This
+  changes what paid users pay. When a watch you set fires (a message arrives, a task
+  finishes) and your persona considers suggesting something, it makes up to two model
+  calls: one to judge whether the event is worth raising, and one to check the suggestion
+  against what it cites. Both were free by mistake. On a paid plan they are now charged to
+  the persona's owner at what they cost, added together into one charge per event and
+  rounded up to whole credits, with no minimum charge: an event whose calls cost nothing
+  is not charged at all. A retried event is never charged twice. An event that made no
+  model call, or whose calls failed before using any tokens, costs nothing, and so does a
+  burst of events folded into one, or one that was held back because the daily cap was
+  reached. While autonomy is paused, or a persona's initiative is switched off, its events
+  make no model calls at all, so they cost nothing; that now also holds for an event that
+  was already waiting when you paused. Free plans are not charged for event suggestions at
+  all: their calls run on free models, so nothing comes out of your monthly free credits,
+  though they still count toward the daily limit on free models. The charge appears under
+  background spend in your usage.
 - **On a paid plan, a task you hand over on a voice call is now charged for its model
   cost (R9-315). This changes what paid users pay; the free plan is unchanged.** When you
   confirm a spoken request on a call ("book that", "remind me every Monday"), the call
