@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
@@ -47,18 +48,49 @@ _OWNER = "user_tail"
 _PERSONA = "persona_tail"
 _RUN = "run_tail_1"
 _POLL = 0.02
+#: Only a failing test ever waits this long: every wait below is on an event, and this is
+#: the bound that turns a hang into a failure.
+_SETTLE = 10.0
 
 
 class _CountingEngine:
-    """Delegates to a real engine and counts every transaction the tail opens."""
+    """Delegates to a real engine and counts every transaction the tail opens.
 
-    def __init__(self, inner: Engine) -> None:
+    The tail reads on a worker thread (``asyncio.to_thread``), so a sleep on the event loop
+    says nothing about how far it got (R9-342: a slow first read on a loaded CI runner left
+    a fixed sleep with nothing received). Instead each read announces itself to the loop,
+    and the read numbered ``hold_read`` waits on its worker thread until :meth:`release`,
+    so a test can act at an exact point in the poll.
+    """
+
+    def __init__(self, inner: Engine, *, hold_read: int | None = None) -> None:
         self._inner = inner
+        self._hold_read = hold_read
+        self._loop = asyncio.get_running_loop()
+        self._opened: dict[int, asyncio.Event] = {}
+        self._release = threading.Event()
         self.begins = 0
 
     def begin(self) -> object:
         self.begins += 1
+        n = self.begins
+        self._loop.call_soon_threadsafe(self._mark_opened, n)
+        if n == self._hold_read and not self._release.wait(timeout=_SETTLE):
+            raise TimeoutError(f"read {n} was never released")
         return self._inner.begin()
+
+    def _mark_opened(self, n: int) -> None:
+        self._opened_event(n).set()
+
+    def _opened_event(self, n: int) -> asyncio.Event:
+        return self._opened.setdefault(n, asyncio.Event())
+
+    async def read_opened(self, n: int) -> None:
+        """Return once the tail has begun its ``n``-th read."""
+        await asyncio.wait_for(self._opened_event(n).wait(), timeout=_SETTLE)
+
+    def release(self) -> None:
+        self._release.set()
 
     def __getattr__(self, name: str) -> object:
         return getattr(self._inner, name)
@@ -97,12 +129,12 @@ def _frames(raw: list[bytes]) -> list[tuple[str, str]]:
     return out
 
 
-def _tail(engine: object) -> AsyncIterator[bytes]:
+def _tail(engine: object, *, poll: float = _POLL) -> AsyncIterator[bytes]:
     return run_service.stream_run_events(
         registry=_EmptyRegistry(),  # type: ignore[arg-type]
         run_id=_RUN,
-        rls_engine=engine,  # type: ignore[arg-type]  # a counting proxy in one test
-        poll_interval_seconds=_POLL,
+        rls_engine=engine,  # type: ignore[arg-type]  # a counting proxy in the disconnect tests
+        poll_interval_seconds=poll,
     )
 
 
@@ -195,33 +227,70 @@ async def test_a_finished_run_yields_only_the_end_frame(engine: Engine) -> None:
 # --- the client goes away ----------------------------------------------------------------
 
 
-@pytest.mark.asyncio
-async def test_a_disconnect_stops_the_poll_and_leaves_no_task(engine: Engine) -> None:
+async def _disconnect_after(
+    engine: Engine,
+    counting: _CountingEngine,
+    *,
+    poll: float,
+    cancel_once_read_opened: int | None,
+) -> list[bytes]:
     """Starlette drives the generator from the response task and cancels that task when the
-    client goes away. Reproduce exactly that: a consumer task iterates the live tail, is
-    cancelled mid-poll, and afterwards the row is never read again and no task remains."""
-    counting = _CountingEngine(engine)
+    client goes away. Reproduce exactly that: a consumer task iterates the live tail and is
+    cancelled at a point the test controls, then the frames it received are returned."""
     run_record.persist_progress(
         engine, run_id=_RUN, event_log=[RunEvent.started("tail me").model_dump(mode="json")]
     )
-    before = {t for t in asyncio.all_tasks() if not t.done()}
     received: list[bytes] = []
+    first_frame = asyncio.Event()
 
     async def _consume() -> None:
-        async for chunk in _tail(counting):
+        async for chunk in _tail(counting, poll=poll):
             received.append(chunk)
+            first_frame.set()
 
     consumer = asyncio.create_task(_consume())
-    await asyncio.sleep(_POLL * 5)  # the run stays live, so the tail keeps polling
-    assert received
+    try:
+        await asyncio.wait_for(first_frame.wait(), timeout=_SETTLE)
+        if cancel_once_read_opened is not None:
+            await counting.read_opened(cancel_once_read_opened)
+        consumer.cancel()  # the disconnect
+        with pytest.raises(asyncio.CancelledError):
+            await consumer
+    finally:
+        counting.release()  # a held read finishes on its thread whatever happened
+        if not consumer.done():
+            consumer.cancel()
+            await asyncio.gather(consumer, return_exceptions=True)
+    return received
+
+
+@pytest.mark.asyncio
+async def test_a_disconnect_mid_read_stops_the_poll_and_leaves_no_task(engine: Engine) -> None:
+    """The hardest moment to leave: the tail's second read is still running on its worker
+    thread when the client goes. That read may finish, but the row is never read again."""
+    before = {t for t in asyncio.all_tasks() if not t.done()}
+    counting = _CountingEngine(engine, hold_read=2)
+    received = await _disconnect_after(engine, counting, poll=_POLL, cancel_once_read_opened=2)
+    assert len(received) == 1
     assert received[0].startswith(b"event: started")
-    assert counting.begins >= 2
-    consumer.cancel()  # the disconnect
-    with pytest.raises(asyncio.CancelledError):
-        await consumer
-    settled = counting.begins
-    await asyncio.sleep(_POLL * 6)
-    assert counting.begins == settled, "the poll kept reading after the client left"
+    assert counting.begins == 2  # the run stayed live, so the tail polled again
+    await asyncio.sleep(_POLL * 6)  # three polls' worth of chances to read again
+    assert counting.begins == 2, "the poll kept reading after the client left"
+    leaked = {t for t in asyncio.all_tasks() if not t.done()} - before
+    assert leaked == set(), f"tasks left behind: {leaked}"
+
+
+@pytest.mark.asyncio
+async def test_a_disconnect_between_polls_ends_the_tail_at_once(engine: Engine) -> None:
+    """The common moment: the tail is asleep between polls when the client goes. The
+    interval is an hour, so only the cancellation can end it; it ends with no further read
+    and no task left behind."""
+    before = {t for t in asyncio.all_tasks() if not t.done()}
+    counting = _CountingEngine(engine)
+    received = await _disconnect_after(engine, counting, poll=3600.0, cancel_once_read_opened=None)
+    assert len(received) == 1
+    assert received[0].startswith(b"event: started")
+    assert counting.begins == 1
     leaked = {t for t in asyncio.all_tasks() if not t.done()} - before
     assert leaked == set(), f"tasks left behind: {leaked}"
 
