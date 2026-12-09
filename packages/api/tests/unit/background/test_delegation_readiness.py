@@ -126,3 +126,36 @@ def test_the_community_default_voice_url_does_not_alert(
     with TestClient(app):
         assert app.state.in_process_worker is None
     assert alerts == []
+
+
+class _StartedWorker(_Worker):
+    """Stands in for the started in-process worker: its job types and its drain."""
+
+    last_beat_at = None
+
+    async def aclose(self) -> None:
+        return None
+
+
+def test_a_started_worker_that_carries_the_handler_does_not_alert(
+    tmp_path: Path, alerts: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The started worker is what the check reads, so a healthy voice boot stays quiet.
+
+    Without this, passing anything but the started worker (``None``, say) would raise a false
+    OPERATOR ALERT on every production start that runs a worker, and the no-worker boots above
+    would not notice.
+    """
+    from persona_api.background import worker_root  # noqa: PLC0415
+
+    started = _StartedWorker(DELEGATED_TURN_JOB_TYPE, "synthesis")
+    monkeypatch.setattr(worker_root, "start_in_process_worker", lambda **_k: started)
+    config = _config(tmp_path, voice_service_url=_VOICE_URL).model_copy(
+        update={"in_process_worker": True}
+    )
+    app = create_app(config)
+    with TestClient(app):
+        assert app.state.in_process_worker is started, (
+            "the fake worker was not started; this test would pass for the wrong reason"
+        )
+    assert alerts == []
