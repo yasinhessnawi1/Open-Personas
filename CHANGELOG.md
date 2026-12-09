@@ -227,13 +227,14 @@ Per-spec entries are added by the close-out phase of each spec.
   with a clear error instead of being written elsewhere on the machine.
 
 ### Fixed
-- **When a task asked for on a voice call fails, you hear about it where you are (R9-344).**
-  The persona's note that it could not set up or change the task used to be saved to the
-  web conversation only. It now also appears live in a tab you have open, and goes out on
-  the chat app the conversation is on, such as Telegram, the way a failed background task
-  already did. Separately, a server that has a voice service but cannot run these voice
-  tasks now logs an operator alert when it starts, saying to keep voice delegation off,
-  instead of quietly dropping every such ask later.
+- **When a task asked for on a voice call cannot be set up or changed, the persona's note
+  about it reaches you where you are (R9-344).** That note used to be saved to the web
+  conversation only. It now also appears live in a tab you have open, and goes out on the
+  chat app the conversation is on, such as Telegram, the way a failed background task
+  already did. Separately, a server with a voice service set in `PERSONA_VOICE_SERVICE_URL`
+  that starts no worker able to run these voice tasks now logs an operator alert at boot.
+  Without a worker, such tasks wait in the queue and never run; the alert says to start the
+  worker or keep voice delegation off.
 - **A task asked for on a voice call runs even when initiative is off (R9-340).** When you
   ask for something on a call and confirm it, the persona says it is preparing it in the
   background and hands the ask to the background worker. The worker only set up the job

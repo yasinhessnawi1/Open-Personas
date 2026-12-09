@@ -611,16 +611,11 @@ def build_worker_registry(
     # At FUNCTION scope on purpose (R9-340), like the auto-top-up tenant above: this block
     # first lived inside the ``initiative_settings.enabled`` branch, so with initiative off
     # and voice delegation on, every delegated turn dead-lettered as an unknown job type.
-    from persona_api.jobs.handlers.delegated_turn import (  # noqa: PLC0415 (lazy, as the tenant is)
-        delegated_turn_queue_ready,
-    )
-
-    if (
-        delegated_turn_queue_ready(runtime_factory=runtime_factory, memory_backend=memory_backend)
-        # Redundant with the predicate; repeated only to type-narrow the Optionals.
-        and memory_backend is not None
-        and runtime_factory is not None
-    ):
+    #
+    # R9-344: whether a started worker carries this handler is read off its registered types
+    # at the app root (``delegation_readiness``), which alerts when a voice service is
+    # configured and nothing in the process will run these jobs.
+    if memory_backend is not None and runtime_factory is not None:
         _register_delegated_turn_tenant(
             registry,
             rls_engine=rls_engine,
@@ -636,18 +631,6 @@ def build_worker_registry(
             # channel the conversation lives on, as the task-leg tenant's failures do.
             live_sessions=live_sessions,
             channels=channels,
-        )
-    elif config.effective_voice_service_url():
-        # R9-344: voice enqueues ``delegated_turn`` from its own process and cannot read this
-        # registry (persona_voice does not import persona_api), so it cannot gate the way the
-        # avatar routes do (``avatar_queue_available``). This worker is the side that knows,
-        # so it says so at boot rather than dead-lettering every spoken ask later.
-        _log.error(
-            "OPERATOR ALERT: this worker cannot run delegated_turn jobs (runtime factory or "
-            "memory backend not composed) but a voice service is configured; keep "
-            "PERSONA_VOICE_DELEGATION_ENABLED off or every confirmed spoken ask will dead-letter",
-            runtime_factory_present=runtime_factory is not None,
-            memory_backend_present=memory_backend is not None,
         )
 
     initiative_settings = InitiativeSettings()

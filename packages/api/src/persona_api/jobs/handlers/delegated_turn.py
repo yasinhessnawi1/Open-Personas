@@ -78,7 +78,6 @@ __all__ = [
     "DelegatedTurnOutcome",
     "TopupTrigger",
     "crosses_auto_topup_line",
-    "delegated_turn_queue_ready",
     "queue_topup_trigger",
     "register_delegated_turn_handler",
 ]
@@ -784,20 +783,6 @@ def _aware(value: object) -> datetime:
     if isinstance(value, datetime):
         return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
     return datetime.now(UTC)
-
-
-def delegated_turn_queue_ready(
-    *, runtime_factory: object | None, memory_backend: object | None
-) -> bool:
-    """Whether a worker composed from these can run ``delegated_turn`` jobs (R9-344).
-
-    The turn runs on the runtime factory's loop, and its failure notifier writes through the
-    memory backend, so both are needed. The worker root registers the tenant iff this holds,
-    and raises an operator alert at startup when it does not on a deployment that talks to a
-    voice service: voice is a separate process that cannot read this worker's registry, so
-    the worker is the side that has to say that a spoken ask would dead-letter here.
-    """
-    return runtime_factory is not None and memory_backend is not None
 
 
 def register_delegated_turn_handler(
