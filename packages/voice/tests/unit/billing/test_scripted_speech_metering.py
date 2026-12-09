@@ -16,8 +16,11 @@ noted on every plan, as it always was, and exactly once.
 
 from __future__ import annotations
 
+import ast
 import asyncio
-from collections.abc import AsyncIterator, Callable
+import inspect
+import textwrap
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -39,6 +42,7 @@ from persona_runtime.tier import TierConfig, TierRegistry
 from persona_voice.loop.streaming import Transcript
 from persona_voice.model import VoiceModelReplyProducer, VoiceTurnContext
 from persona_voice.model.origination_gate import VoiceOriginationDecision
+from persona_voice.model.reply_producer import _Speech
 from persona_voice.model.tools import VoiceToolNarrator
 
 _NARRATOR = VoiceToolNarrator()
@@ -354,17 +358,112 @@ async def test_a_cut_turn_still_counts_the_line_already_handed_to_speech() -> No
 
 
 class TestPlanDecision:
-    """The runner charges scripted lines unless the call runs on the free-only registry."""
+    """The runner charges scripted lines on a paid cloud plan and on community only."""
 
     def test_a_free_caller_is_not_charged(self) -> None:
-        from persona_voice.agent.runner import _bills_scripted_speech
-
         paid, free = object(), object()
-        assert _bills_scripted_speech(free, free_tier_registry=free) is False  # type: ignore[arg-type]
-        assert _bills_scripted_speech(paid, free_tier_registry=free) is True  # type: ignore[arg-type]
+        assert _bills(free, free_tier_registry=free, is_cloud=True) is False
+        assert _bills(paid, free_tier_registry=free, is_cloud=True) is True
 
-    def test_without_plan_gating_the_lines_are_charged(self) -> None:
-        from persona_voice.agent.runner import _bills_scripted_speech
+    def test_a_cloud_call_without_a_free_registry_fails_safe(self) -> None:
+        # No plan decision was made, so nothing says the caller pays: never charged.
+        assert _bills(object(), free_tier_registry=None, is_cloud=True) is False
 
-        # Community, or a cloud without a free registry: no free plan exists to exempt.
-        assert _bills_scripted_speech(object(), free_tier_registry=None) is True  # type: ignore[arg-type]
+    def test_community_is_charged(self) -> None:
+        # Community has no plans; its lines join the rest of its local spend.
+        assert _bills(object(), free_tier_registry=None, is_cloud=False) is True
+        assert _bills(object(), free_tier_registry=object(), is_cloud=False) is True
+
+
+def _bills(resolved: object, *, free_tier_registry: object, is_cloud: bool) -> bool:
+    from persona_voice.agent.runner import _bills_scripted_speech
+
+    return _bills_scripted_speech(
+        resolved,  # type: ignore[arg-type]
+        free_tier_registry=free_tier_registry,  # type: ignore[arg-type]
+        is_cloud=is_cloud,
+    )
+
+
+class TestRunnerWiring:
+    """``build_agent_session`` hands the producer the plan decision, made after the plan read."""
+
+    @staticmethod
+    def _session_tree() -> ast.AST:
+        from persona_voice.agent import runner
+
+        return ast.parse(textwrap.dedent(inspect.getsource(runner.build_agent_session)))
+
+    @staticmethod
+    def _meter_binding(tree: ast.AST) -> ast.Call:
+        calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "set_turn_meter"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "producer"
+        ]
+        assert len(calls) == 1
+        return calls[0]
+
+    def test_the_producer_is_told_whether_the_plan_pays(self) -> None:
+        call = self._meter_binding(self._session_tree())
+        assert [a.id for a in call.args if isinstance(a, ast.Name)] == ["turn_billing_meter"]
+        (keyword,) = [k for k in call.keywords if k.arg == "bill_scripted_speech"]
+        expected = (
+            "_bills_scripted_speech(tier_registry, free_tier_registry=free_tier_registry, "
+            "is_cloud=config.is_cloud)"
+        )
+        assert ast.unparse(keyword.value) == expected
+
+    def test_the_decision_reads_the_registry_the_plan_read_picked(self) -> None:
+        tree = self._session_tree()
+        call = self._meter_binding(tree)
+        assigned = sorted(
+            (node.lineno, ast.unparse(node.value))
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "tier_registry" for t in node.targets)
+            and node.lineno < call.lineno
+        )
+        # The last word on ``tier_registry`` before the binding is the plan read's choice.
+        assert assigned
+        assert assigned[-1][1].startswith("_select_voice_tier_registry(")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("paid", [True, False])
+async def test_the_model_tail_the_tag_filter_releases_is_model_text(paid: bool) -> None:
+    """A held-back ``{`` the filter flushes at the end is the model's word, noted on every plan."""
+    case = _Case(
+        build=lambda: _context(_Rounds(_text("Hello {"))),
+        said="hello",
+        line="",
+        model_text="Hello {",
+    )
+    spoken, meter = await _speak(case, paid=paid)
+    assert spoken == "Hello {"
+    assert meter.notes == [len("Hello "), len("{")]  # the second note is the flushed tail
+
+
+@pytest.mark.asyncio
+async def test_closing_the_turn_closes_the_generator_behind_it() -> None:
+    """A barge-in closes the inner generator now, so its ``finally`` runs, not at GC."""
+    closed: list[bool] = []
+
+    async def inner() -> AsyncGenerator[_Speech, None]:
+        try:
+            yield _Speech("Hel", scripted=False)
+            yield _Speech("lo.", scripted=False)
+        finally:
+            closed.append(True)
+
+    producer = VoiceModelReplyProducer(_context(_Rounds(_text("unused"))))
+    speech = inner()  # held here, so only an explicit close can finish it
+    stream = producer._metered(speech)  # noqa: SLF001
+    assert await stream.__anext__() == "Hel"
+    await stream.aclose()
+    assert closed == [True]
+    assert speech.ag_frame is None
