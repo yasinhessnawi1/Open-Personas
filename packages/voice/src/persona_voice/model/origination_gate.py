@@ -226,6 +226,18 @@ class VoiceOriginationGate:
             return VoiceOriginationDecision(spoken=_STEERING_ACK, verbatim_ask=transcript)
         return await self._on_fresh_turn(transcript)
 
+    def note_synthetic_turn(self) -> None:
+        """A turn the caller did not speak (a hand-back or artifact narration, the greeting).
+
+        The gate is not consulted on such a turn (R9-317 review): its words are the persona's
+        own, so recognising a task in them would spend a paid model call and could echo, and
+        later delegate, the narration as a new task. A proposal still armed lapses here, as
+        any non-confirm turn lapses it (A9-D-3): the caller's next words answer the narration,
+        not the echo, so a "yes" after it must never create a task. No model call.
+        """
+        self._armed = None
+        self._tentative = None
+
     def note_spoken_turn_committed(self, *, truncated: bool) -> None:
         """Arm (or invalidate) the proposal whose echo was just spoken (A9-D-3 barge rule).
 

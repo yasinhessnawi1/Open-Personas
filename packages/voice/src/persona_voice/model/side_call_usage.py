@@ -11,8 +11,14 @@ served it, and folds it into that turn's charge with no minimum of its own
 The chat side-call scope (``persona_runtime.side_calls``, PR #72) is not used here: it
 is priced by the runtime loop that opens it, and voice has no such loop. Its backend
 wrapper also lives in the api, which voice may not import. Reporting straight to the
-meter is the path the voice compaction already takes, and a call that finishes after
-its turn is billed with the next committed turn instead of being lost.
+meter is the path the voice compaction already takes.
+
+What is not billed: the reply producer awaits the gate under its budget
+(``GATE_BUDGET_S``, 4 s), and on expiry the call is cancelled before it returns any
+usage, so a slow or cancelled gate call is never reported and stays a house cost. A
+call that raises reports nothing either. The gate is not consulted on a synthetic turn
+(a narration or the greeting), so those turns make no gate call at all. The compaction
+summary runs off the turn, so it is billed with the next committed turn.
 """
 
 from __future__ import annotations

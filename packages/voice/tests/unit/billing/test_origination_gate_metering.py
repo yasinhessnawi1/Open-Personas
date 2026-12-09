@@ -18,6 +18,7 @@ from __future__ import annotations
 import ast
 import inspect
 import json
+from collections.abc import AsyncIterator
 from typing import Any, cast
 
 import pytest
@@ -27,7 +28,7 @@ from persona.billing import BillingConfig
 from persona.history import ConversationHistoryManager
 from persona.schema.chunks import PersonaChunk
 from persona.schema.conversation import Conversation
-from persona.schema.persona import Persona, PersonaIdentity
+from persona.schema.persona import Persona, PersonaIdentity, RoutingConfig
 from persona_runtime.prompt import PromptBuilder
 from persona_runtime.router import Router
 from persona_runtime.side_calls import side_call_scope
@@ -475,32 +476,201 @@ class _Store:
         return []
 
 
-@pytest.mark.asyncio
-async def test_a_gate_owned_turn_through_the_producer_is_charged_for_the_call() -> None:
-    small = _Small([_STANDING])
-    gate, backend = _gate_and_backend(small)
+#: What the persona says on a synthetic turn: the delegation hand-back's own narration.
+_HANDBACK_REPLY = "Your daily check-in now runs at 9 tomorrow."
+#: A synthetic hand-back prompt whose words fire the standing cue ("daily", "at 9").
+_HANDBACK_PROMPT = (
+    "A task the user asked for by voice just finished in the background. Here is what was "
+    'actually done: "Done: I moved your daily check-in to 9 tomorrow." In one short, natural '
+    "sentence, let them know."
+)
+
+
+class _Narrator:
+    """The generation tier: speaks the narration and reports no model usage of its own."""
+
+    provider_name = "anthropic"
+    model_name = "m"
+    supports_native_tools = False
+    supports_vision = False
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def chat_stream(self, messages: Any, **_kwargs: Any) -> AsyncIterator[StreamChunk]:
+        self.calls += 1
+        yield StreamChunk(delta=_HANDBACK_REPLY)
+        yield StreamChunk(delta="", is_final=True)
+
+
+def _producer(
+    gate: VoiceOriginationGate | None,
+    meter: VoiceTurnBillingMeter,
+    narrator: _Narrator | None = None,
+) -> VoiceModelReplyProducer:
     cfg = BackendConfig(provider="anthropic", model="m", api_key=None)
+    registry = TierRegistry({"frontier": TierConfig(name="frontier", backend_config=cfg)})
+    if narrator is not None:
+        registry._cache = {"frontier": narrator}  # type: ignore[dict-item]  # noqa: SLF001
+    persona = _persona().model_copy(
+        update={"routing": RoutingConfig(tier_for_generation="frontier")}
+    )
     ctx = VoiceTurnContext(
-        persona=_persona(),
+        persona=persona,
         stores={k: _Store() for k in ("identity", "self_facts", "worldview", "episodic")},  # type: ignore[misc]
         conversation=Conversation(conversation_id="c1", persona_id="astrid", messages=[]),
         prompt_builder=PromptBuilder(),
         router=Router(),
-        tier_registry=TierRegistry({"frontier": TierConfig(name="frontier", backend_config=cfg)}),
+        tier_registry=registry,
         history_manager=ConversationHistoryManager(compact_every=10, keep_recent=5),
         origination_gate=gate,
     )
+    producer = VoiceModelReplyProducer(ctx)
+    producer.set_turn_meter(meter)
+    return producer
+
+
+async def _speak(producer: VoiceModelReplyProducer, text: str, *, synthetic: bool = False) -> str:
+    stream = await producer(
+        Transcript(is_final=True, text=text, confidence=1.0, synthetic=synthetic)
+    )
+    return "".join([token async for token in stream])
+
+
+@pytest.mark.asyncio
+async def test_a_gate_owned_turn_through_the_producer_is_charged_for_the_call() -> None:
+    small = _Small([_STANDING])
+    gate, backend = _gate_and_backend(small)
     ledger = _RecordingLedger()
     meter = _meter(ledger)
     backend.set_usage_listener(meter)
-    producer = VoiceModelReplyProducer(ctx)
-    producer.set_turn_meter(meter)
+    producer = _producer(gate, meter)
 
-    stream = await producer(Transcript(is_final=True, text=_CUED, confidence=1.0))
-    spoken = [token async for token in stream]
+    spoken = await _speak(producer, _CUED)
     await meter.bill_turn(1)
 
     assert spoken  # the gate's echo
     assert small.calls == 1
     (charge,) = ledger.calls
     assert charge["cost_cents"] == pytest.approx(0.2)
+
+
+# ------------------------------------------------------------------ synthetic turns (review M-1)
+
+
+@pytest.mark.asyncio
+async def test_a_synthetic_cued_turn_makes_no_gate_call_and_speaks_its_narration() -> None:
+    """The hand-back narration fires the standing cue, but it is not the caller speaking.
+
+    The gate is not consulted: no paid call, nothing added to the turn's charge (it is
+    exactly the charge of the same turn with no gate, the narration's own speech), and
+    the persona speaks the hand-back instead of echoing a new task proposal built from
+    its own narration.
+    """
+    small = _Small([_STANDING])
+    gate, backend = _gate_and_backend(small)
+    ledger = _RecordingLedger()
+    meter = _meter(ledger)
+    backend.set_usage_listener(meter)
+    narrator = _Narrator()
+    producer = _producer(gate, meter, narrator)
+
+    spoken = await _speak(producer, _HANDBACK_PROMPT, synthetic=True)
+    gate.note_spoken_turn_committed(truncated=False)
+    await meter.bill_turn(1)
+
+    baseline_ledger = _RecordingLedger()
+    baseline = _meter(baseline_ledger)
+    await _speak(_producer(None, baseline, _Narrator()), _HANDBACK_PROMPT, synthetic=True)
+    await baseline.bill_turn(1)
+
+    assert small.calls == 0
+    assert narrator.calls == 1
+    assert spoken == _HANDBACK_REPLY
+    assert ledger.charges == baseline_ledger.charges
+
+
+@pytest.mark.asyncio
+async def test_a_real_turn_after_a_synthetic_one_still_runs_the_gate() -> None:
+    small = _Small([_AMBIGUOUS])
+    gate, backend = _gate_and_backend(small)
+    ledger = _RecordingLedger()
+    meter = _meter(ledger)
+    backend.set_usage_listener(meter)
+    producer = _producer(gate, meter, _Narrator())
+
+    await _speak(producer, _HANDBACK_PROMPT, synthetic=True)
+    await meter.bill_turn(1)
+    asked = await _speak(producer, _CUED)
+    await meter.bill_turn(2)
+
+    baseline_ledger = _RecordingLedger()
+    baseline = _meter(baseline_ledger)
+    await _speak(_producer(None, baseline, _Narrator()), _HANDBACK_PROMPT, synthetic=True)
+    await baseline.bill_turn(1)
+
+    assert small.calls == 1
+    assert asked  # the one clarifying question
+    narration, question = ledger.charges
+    assert [narration] == baseline_ledger.charges  # the narration turn: nothing added
+    assert question[0] == "voice:call1:2"
+    assert question[1] == pytest.approx(0.2)  # the judge's call, on the caller's turn
+
+
+@pytest.mark.asyncio
+async def test_a_synthetic_turn_lapses_an_armed_proposal_without_a_model_call() -> None:
+    """A narration spoken after the echo means the caller's next words answer it, not the echo.
+
+    Before the skip, the narration went through the gate's pending branch (an amendment
+    call that lapsed the proposal). The skip keeps the lapse and drops the call, so a later
+    "yes" never confirms a proposal the narration came between.
+    """
+    small = _Small([_STANDING])
+    gate, backend = _gate_and_backend(small)
+    meter = _meter(_RecordingLedger())
+    backend.set_usage_listener(meter)
+    delegated: list[object] = []
+    producer = _producer(gate, meter, _Narrator())
+    producer._delegation_listener = delegated.append  # noqa: SLF001
+
+    await _speak(producer, _CUED)  # the spoken echo
+    gate.note_spoken_turn_committed(truncated=False)  # heard in full: armed
+    await _speak(producer, _HANDBACK_PROMPT, synthetic=True)
+    gate.note_spoken_turn_committed(truncated=False)
+    reply = await _speak(producer, "yes")
+
+    assert small.calls == 1  # the judge only: no amendment call on the narration
+    assert delegated == []
+    assert reply == _HANDBACK_REPLY  # an ordinary reply, not the delegating line
+
+
+# ------------------------------------------------------------------ one listener per wrapper
+
+
+@pytest.mark.asyncio
+async def test_two_wrappers_over_one_backend_report_to_their_own_listeners() -> None:
+    """Two calls share the small tier's backend object; each call's meter hears only its own."""
+    small = _Small([_AMBIGUOUS, _AMBIGUOUS])
+    registry = _registry(small)
+    first = _gate_backend_for(_config(), registry)
+    second = _gate_backend_for(_config(), registry)
+    assert first is not None
+    assert second is not None
+    first_gate = _build_gate(_config(), _persona(), first)
+    second_gate = _build_gate(_config(), _persona(), second)
+    assert first_gate is not None
+    assert second_gate is not None
+    first_listener, second_listener = _Listener(), _Listener()
+    first.set_usage_listener(first_listener)
+    second.set_usage_listener(second_listener)
+
+    await first_gate.on_user_turn(_CUED)
+
+    assert small.calls == 1
+    assert len(first_listener.rounds) == 1
+    assert second_listener.rounds == []
+
+    await second_gate.on_user_turn(_CUED)
+
+    assert len(first_listener.rounds) == 1
+    assert len(second_listener.rounds) == 1
