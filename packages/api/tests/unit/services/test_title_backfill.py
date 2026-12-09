@@ -102,10 +102,18 @@ def test_each_untitled_conversation_gets_the_ordinary_title_refresh_job() -> Non
     assert backfill.run_once() == 2
     assert [c["type"] for c in queue.calls] == ["title_refresh", "title_refresh"]
     assert [c["owner_id"] for c in queue.calls] == ["u1", "u2"]
-    # Keyed on the count that was actually found, exactly as the voice writer keys
-    # on the call's final count, so a conversation that grew is a NEW refresh.
-    assert [c["idempotency_key"] for c in queue.calls] == ["title:conv_tg:2", "title:conv_call:7"]
-    assert queue.calls[0]["payload"] == {"conversation_id": "conv_tg", "threshold": 2}
+    # Keyed on the count that was actually found, so a conversation that grew is a
+    # NEW refresh, and in the sweep's own namespace (PR #73 review M1): a threshold
+    # job that ran and left the conversation untitled does not block this retry.
+    assert [c["idempotency_key"] for c in queue.calls] == [
+        "title:conv_tg:backfill:2",
+        "title:conv_call:backfill:7",
+    ]
+    assert queue.calls[0]["payload"] == {
+        "conversation_id": "conv_tg",
+        "threshold": 2,
+        "backfill": True,
+    }
 
 
 def test_a_conflict_noop_is_not_counted_as_work() -> None:

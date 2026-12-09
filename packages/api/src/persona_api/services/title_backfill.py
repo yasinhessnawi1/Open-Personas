@@ -150,6 +150,9 @@ class UntitledConversationBackfill:
                 owner_id=owner_id,
                 conversation_id=conversation_id,
                 threshold=message_count,
+                # Its own key namespace (PR #73 review M1): a threshold job that ran
+                # and left this conversation untitled must not dedup the retry away.
+                backfill=True,
             )
             if record is not None:
                 enqueued += 1
