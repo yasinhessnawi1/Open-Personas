@@ -611,6 +611,10 @@ def build_worker_registry(
     # At FUNCTION scope on purpose (R9-340), like the auto-top-up tenant above: this block
     # first lived inside the ``initiative_settings.enabled`` branch, so with initiative off
     # and voice delegation on, every delegated turn dead-lettered as an unknown job type.
+    #
+    # R9-344: whether a started worker carries this handler is read off its registered types
+    # at the app root (``delegation_readiness``), which alerts when a voice service is
+    # configured and nothing in the process will run these jobs.
     if memory_backend is not None and runtime_factory is not None:
         _register_delegated_turn_tenant(
             registry,
@@ -623,6 +627,10 @@ def build_worker_registry(
             # Spec M5: a crossing charge enqueues the auto-top-up job only where its
             # tenant is registered (billing active), as the voice writer's jobs are.
             auto_topup_enabled=_stripe_gateway is not None,
+            # R9-344: a failed delegated turn reaches an open tab live and the connector
+            # channel the conversation lives on, as the task-leg tenant's failures do.
+            live_sessions=live_sessions,
+            channels=channels,
         )
 
     initiative_settings = InitiativeSettings()
@@ -1356,6 +1364,8 @@ def _register_delegated_turn_tenant(
     audit_root: Path,
     config: APIConfig,
     auto_topup_enabled: bool,
+    live_sessions: LiveSessionRegistry | None = None,
+    channels: ChannelDeliverers | None = None,
 ) -> None:
     """Register the A9 ``delegated_turn`` handler over the real origination composition (A9-D-5).
 
@@ -1364,6 +1374,11 @@ def _register_delegated_turn_tenant(
     the per-turn floor (D-ORCH-12-08-a). A charge that crosses the low-balance line enqueues
     the auto-top-up job when ``auto_topup_enabled`` (its tenant is registered); the handler
     never calls Stripe itself.
+
+    R9-344: ``live_sessions`` and ``channels`` go to the origination composition, so the
+    failure notifier the create and steering doors share delivers a failed delegated turn
+    to an open tab live and on the connector channel, the reach the task-leg tenant's
+    notifiers already have. ``None`` for either is the persist-only / web-only floor.
     """
     from persona_api.config import Edition
     from persona_api.jobs.handlers.delegated_turn import (
@@ -1380,6 +1395,8 @@ def _register_delegated_turn_tenant(
         memory_backend=memory_backend,
         edition=edition if isinstance(edition, Edition) else Edition.community,
         audit_root=audit_root,
+        live_sessions=live_sessions,
+        channels=channels,
     )
     register_delegated_turn_handler(
         registry,

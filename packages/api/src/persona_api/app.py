@@ -38,6 +38,7 @@ from persona_runtime.openrouter_subscription import resolve_openrouter_subscript
 from persona_runtime.tier import tier_registry_from_env
 
 from persona_api.background import shutdown as _shutdown
+from persona_api.background.delegation_readiness import alert_if_delegated_turns_cannot_run
 from persona_api.background.restart_sweep import reconcile_in_flight_on_startup
 from persona_api.background.run_worker import RunRegistry
 from persona_api.background.shutdown import ShutdownDeadline
@@ -949,6 +950,13 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             )
             in_process_worker = None
     app.state.in_process_worker = in_process_worker
+    # R9-344: voice enqueues delegated_turn jobs from its own process and cannot see this
+    # worker. When a voice service is configured explicitly and no worker here carries the
+    # handler (worker off, keyless boot, no tier registry, non-Postgres engine), those jobs
+    # would stay queued and never run, so the operator is told now rather than never.
+    alert_if_delegated_turns_cannot_run(
+        voice_service_url=config.voice_service_url, in_process_worker=in_process_worker
+    )
     # R9-284: an erasure whose job died, or whose process stopped mid-way, carries on; a
     # worker-less process keeps sweeping for them (review M2).
     app.state.erasure_resume_task = erasure_start.resume_persona_erasures_on_startup(app.state)
