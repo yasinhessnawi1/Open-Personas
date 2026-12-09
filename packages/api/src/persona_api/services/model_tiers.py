@@ -181,26 +181,35 @@ def select_plan_tier_registry(
         return paid_tier_registry  # gating off (community / self-host)
     from persona_api.middleware.rls_context import current_user_id
 
-    user_id = current_user_id.get()
-    plan_code = owner_entitled_plan_code(rls_engine, user_id) if user_id else "free"
+    plan_code = owner_entitled_plan_code(rls_engine, current_user_id.get())
     return free_tier_registry if plan_code == "free" else paid_tier_registry
 
 
-def owner_entitled_plan_code(rls_engine: Engine, user_id: str) -> str:
-    """The plan ``user_id`` is entitled to now: the model gate's own read (D-M4-9).
+def owner_entitled_plan_code(rls_engine: Engine, user_id: str | None) -> str:
+    """The plan ``user_id`` is entitled to right now: the plan gate's own read (Spec M4).
 
-    One read, so "which owners are routed to free models" and anything that must agree
-    with it (R9-317: event suggestions are not charged to free owners) cannot drift.
-    No ``subscription`` row is ``"free"``. Raises if the row cannot be read.
+    :func:`select_plan_tier_registry` resolves the models from it, so ``"free"`` here means
+    exactly "this owner's turns run on the free-only registry". Read RLS-scoped from the
+    ``subscription`` row; no owner or no row is ``"free"``. A lookup error propagates (the
+    caller picks its own fail-safe).
+
+    Args:
+        rls_engine: The owner-scoped engine the ``subscription`` row is read on.
+        user_id: The owner, or ``None`` when none is bound.
+
+    Returns:
+        ``"free"``, or the paid plan code being paid for.
     """
     from persona_api.services import subscription_service
 
+    if not user_id:
+        return "free"
     row = subscription_service.get_subscription(rls_engine, user_id=user_id)
     if row is None:
         return "free"
-    # Entitlement is what is CURRENTLY being paid for, not what the row was last set
-    # to: ``mark_past_due`` leaves ``plan_code`` alone, so reading it by itself handed
-    # every paid model to a subscriber whose payment had failed.
+    # Entitlement is what is CURRENTLY being paid for, not what the row was last set to:
+    # ``mark_past_due`` leaves ``plan_code`` alone, so reading it by itself handed every
+    # paid model to a subscriber whose payment had failed.
     return entitled_plan_code(str(row.get("plan_code") or "free"), str(row.get("status") or ""))
 
 

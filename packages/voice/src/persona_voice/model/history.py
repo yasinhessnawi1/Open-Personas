@@ -29,7 +29,8 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Protocol
 
 from persona.schema.conversation import ConversationMessage
-from persona_runtime.routing import served_identity
+
+from persona_voice.model.side_call_usage import report_llm_usage
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -180,18 +181,11 @@ class SmallTierSummariser:
         Read defensively: a backend double may return a response with no usage, and a
         call that reported none has nothing to bill.
         """
-        usage = getattr(response, "usage", None)
-        if self._listener is None or usage is None:
-            return
-        served = getattr(response, "served", None)
-        provider, model = served_identity(backend, served)
-        self._listener.note_llm_usage(
-            prompt_tokens=usage.prompt_tokens,
-            completion_tokens=usage.completion_tokens,
-            cost_usd=usage.cost_usd,
-            provider=provider,
-            model=model,
-            failed_tries=served.charged_failed_tries() if served is not None else (),
+        report_llm_usage(
+            self._listener,
+            backend,
+            getattr(response, "usage", None),
+            getattr(response, "served", None),
         )
 
 

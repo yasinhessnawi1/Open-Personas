@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 from persona.schema.conversation import Conversation
 from persona_api.jobs.handlers.delegated_turn import DelegatedTurnHandler, DelegatedTurnOutcome
+from persona_api.services.turn_charge import TurnCharger
 from persona_runtime.task_origination import SteeringOutcome
 
 _AT_THE_CAP = (
@@ -37,6 +38,7 @@ async def _spoken(verb: str, outcome: SteeringOutcome | None) -> tuple[Delegated
         origination_service=None,  # type: ignore[arg-type]
         steering_service=_Steering(outcome),  # type: ignore[arg-type]
         rls_engine=None,  # type: ignore[arg-type]
+        turn_charger=TurnCharger(credits_policy=None, rls_engine=None),
     )
     return await handler._resolve_outcome(
         conversation=Conversation(conversation_id="c1", persona_id="astrid", messages=[]),

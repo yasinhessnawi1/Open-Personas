@@ -74,6 +74,66 @@ Per-spec entries are added by the close-out phase of each spec.
   all: their calls run on free models, so nothing comes out of your monthly free credits,
   though they still count toward the daily limit on free models. The charge appears under
   background spend in your usage.
+- **On a paid plan, a task you hand over on a voice call is now charged for its model
+  cost (R9-315). This changes what paid users pay; the free plan is unchanged.** When you
+  confirm a spoken request on a call ("book that", "remind me every Monday"), the call
+  hands it to a background chat turn that does the work. That turn used the same models as
+  a chat turn, often the most capable one, but was never charged: we paid for it. On Plus
+  and Pro it is now charged what its models cost, priced by the same code as a chat turn
+  (1 credit per cent, rounded up to a whole credit, with the same per-turn ceiling), but
+  with **no minimum charge**: a request that cost nothing, or could not be priced, is not
+  charged. A do-it-now request on the strongest model is typically 4 to 12 credits; one
+  that ends with the persona repeating it back to you to set up usually costs nothing or 1
+  credit. Each request is charged once, even when its job is retried, and asking the same
+  thing again later is a new request. Nothing is charged when the call tells you it did
+  not work: a turn that failed, an answer that could not be saved, or a task that could
+  not be set up. With no credits left the request is not run, and the chat shows the same
+  out-of-credits note a typed message gets. If the charge takes a Pro balance below the
+  auto top-up line, the top-up runs as it does after a call. On the usage page it is
+  counted under Chat. **The free plan is not charged for these at all**, and is never
+  refused for credits: a free account's request runs on free models, which cost us
+  nothing. A subscription whose payment has failed counts as free here, as it already does
+  for which models it may use.
+- **A new conversation gets its name a few seconds after your first exchange, the same
+  way on every channel (R9-317).** The web chat used to name a conversation with an extra
+  model call at the end of your first message, a call nobody paid for, while the title job
+  that already names every Telegram, Slack, email and call conversation ran for the same
+  exchange anyway. That extra call is gone: the title job names web conversations too.
+  Until it lands, the list shows "Untitled conversation", and the name then appears without
+  a reload. If the title model's answer is unusable, the conversation is named from the
+  first words of your first message instead of staying untitled. Editing your first message
+  now renames the conversation through the same job, from your new wording. Self-hosters:
+  titles now come only from the background job worker, so an install on
+  `PERSONA_COMMUNITY_DB_MODE=legacy-sqlite` (no job queue), or with
+  `PERSONA_API_IN_PROCESS_WORKER=false` and no separate worker, gets no conversation titles.
+- **Tool and capability suggestions use your plan's models, and paid plans pay what they
+  cost (R9-339).** The suggestions on the persona page ran on a paid frontier model for
+  everyone and charged a flat 1 credit. On the free plan they now run on the free models,
+  and you still pay that same 1 credit. On a paid plan you pay the suggestion's real cost,
+  never less than 1 credit (a retry when the first answer was unusable is included).
+- **Paid plans now pay for the small model calls a chat turn makes beside its answer
+  (R9-317).** This changes what paid users pay. Before your persona answers, it can ask a
+  model whether your message sets up a recurring task or changes one (start, amend,
+  pause, cancel, move), or changes how much it may act on its own. The `text_summarize`
+  tool also calls a model. Until now we absorbed those calls. Each one is now added to
+  the cost of the chat turn or agentic run that made it, with no minimum of its own, so
+  you still see one charge. A turn the persona answers straight from such a check still
+  costs the usual one credit unless the check itself cost more. A typical call adds
+  about 0.05 to 0.1 cent, so most turns cost the same whole number of credits as before.
+  In a task, a `text_summarize` call is now counted in that step's cost. Free plans are
+  not affected: these calls run on free models and add nothing.
+- **Paid plans now pay for the task checks a voice call makes (R9-317).** This changes
+  what paid users pay on voice calls. When voice delegation is on and something you say
+  sounds like a recurring task ("every morning at 8"), the persona asks a small model
+  whether it is one, and after it reads a task back to you, a reply that is not a plain
+  yes is checked the same way for a change to that task. Until now we absorbed those
+  calls. Each one is now added to the cost of the voice turn it ran in, at the model that
+  answered it, with no minimum of its own, so you still see one charge per turn. A turn
+  where nothing sounds like a task makes no such call and costs what it did before. Free
+  plans are not affected: these calls run on free models and add nothing. The persona's
+  own announcements on a call (a finished task, a ready result, the greeting) no longer
+  go through this check, so it can no longer mistake one of them for a new task, and a
+  task it had just read back to you is dropped once it announces something else.
 - **Long agentic runs keep more of their own work in view, and cost more (R9-335).** A run
   used to summarise its earlier steps once its context passed about 3,300 tokens, which on
   a real task meant almost every step, and it lost the details it needed: in a paid eval
