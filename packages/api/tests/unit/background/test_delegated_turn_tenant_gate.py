@@ -17,6 +17,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from persona.jobs import DELEGATED_TURN_JOB_TYPE
+from persona_api.background import worker_root
 from persona_api.background.worker_root import build_worker_registry
 from persona_api.config import APIConfig, Edition
 from persona_api.initiative.deferred_flush import INITIATIVE_DEFERRED_FLUSH_JOB_TYPE
@@ -83,3 +84,28 @@ def test_not_registered_without_its_dependencies(
     monkeypatch.setenv("PERSONA_INITIATIVE_ENABLED", initiative)
     assert DELEGATED_TURN_JOB_TYPE not in _production_types(memory_backend=MagicMock())
     assert DELEGATED_TURN_JOB_TYPE not in _production_types(runtime_factory=MagicMock())
+
+
+@pytest.mark.parametrize("billing", [True, False])
+@pytest.mark.parametrize("initiative", ["false", "true"])
+def test_the_top_up_trigger_follows_billing(
+    monkeypatch: pytest.MonkeyPatch, billing: bool, initiative: str
+) -> None:
+    """The moved registration still hands the tenant a top-up trigger exactly when billing is on."""
+    monkeypatch.setenv("PERSONA_INITIATIVE_ENABLED", initiative)
+    monkeypatch.setattr(
+        worker_root, "build_stripe_gateway", lambda _c: MagicMock() if billing else None
+    )
+    registry = build_worker_registry(
+        rls_engine=None,  # type: ignore[arg-type]
+        embedder=None,  # type: ignore[arg-type]
+        tier_registry=None,  # type: ignore[arg-type]
+        free_tier_registry=None,
+        config=APIConfig(database_url=_DB, app_database_url=_APP_DB),
+        synthesis_tier="small",
+        runtime_factory=MagicMock(),
+        memory_backend=MagicMock(),
+        edition=Edition.cloud,
+    )
+    handler = registry.get(DELEGATED_TURN_JOB_TYPE).handler
+    assert (handler._topup_trigger is not None) is billing  # noqa: SLF001
