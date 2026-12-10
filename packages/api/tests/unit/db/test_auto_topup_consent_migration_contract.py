@@ -64,3 +64,30 @@ def test_071_fails_fast_on_a_busy_subscription_table() -> None:
         body = inspect.getsource(step)
         assert "SET lock_timeout = '5s'" in body
         assert body.rstrip().endswith('op.execute("RESET lock_timeout")')
+
+
+def test_071_refuses_a_role_that_cannot_see_through_rls(monkeypatch: object) -> None:
+    """``subscription`` forces RLS: a role under it would see no armed row and disarm none,
+    silently. The upgrade asks first and refuses, before anything is changed (as 063, 064)."""
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    import pytest  # noqa: PLC0415
+
+    module = _migration()
+    asked: list[str] = []
+
+    def execute(statement: object) -> SimpleNamespace:
+        asked.append(str(statement))
+        return SimpleNamespace(scalar=lambda: False)
+
+    bind = SimpleNamespace(dialect=SimpleNamespace(name="postgresql"), execute=execute)
+    ran: list[str] = []
+    fake_op = SimpleNamespace(get_bind=lambda: bind, execute=ran.append)
+    monkeypatch.setattr(module, "op", fake_op)  # type: ignore[attr-defined]
+
+    with pytest.raises(RuntimeError, match="does not bypass row level security"):
+        module.upgrade()
+
+    assert asked == [module.ROLE_SEES_ALL], "checked first"
+    assert ran == [], "nothing changed before the refusal"
+    assert "rolsuper OR rolbypassrls" in module.ROLE_SEES_ALL

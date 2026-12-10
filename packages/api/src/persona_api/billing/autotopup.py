@@ -75,7 +75,13 @@ class AutoTopupOutcome(StrEnum):
 def _hourly_idempotency_key(user_id: str, now: datetime) -> str:
     """``autotopup:{user}:{YYYY-MM-DD-HH}`` (UTC) — a retried trigger for the SAME crossing
     replays the SAME invoice ⇒ exactly one charge. A rare same-hour 2nd crossing is
-    blocked gracefully (Stripe returns the first invoice; the balance is already topped up)."""
+    blocked gracefully (Stripe returns the first invoice; the balance is already topped up).
+
+    Accepted edge (ruling 7 review): the consent time is part of the invoice's metadata, so a
+    user who disarms and re-arms inside the hour, then crosses again in that same hour, sends
+    the same key with different parameters. Stripe refuses that request as an idempotency
+    error, the outcome is ``ERROR`` (logged, never a second charge), and the next crossing in a
+    later hour charges under a new key."""
     return f"autotopup:{user_id}:{now:%Y-%m-%d-%H}"
 
 

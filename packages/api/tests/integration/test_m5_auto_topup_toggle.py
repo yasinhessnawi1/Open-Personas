@@ -236,7 +236,7 @@ def test_arming_without_the_immediate_start_request_is_refused(migrated_engine: 
 
 def test_the_request_the_route_stores_rides_the_charge(migrated_engine: Engine) -> None:
     """The time and wording the route stores are what the engine hands to the invoice."""
-    from persona_api.billing.consent import WITHDRAWAL_CONSENT_VERSION
+    from persona_api.billing.consent import AUTO_TOPUP_CONSENT_VERSION
 
     gateway = _FakeGateway()
     client = _client(migrated_engine, gateway)
@@ -259,11 +259,11 @@ def test_the_request_the_route_stores_rides_the_charge(migrated_engine: Engine) 
         new_balance=150,
     )
 
-    assert stored_version == WITHDRAWAL_CONSENT_VERSION
+    assert stored_version == AUTO_TOPUP_CONSENT_VERSION
     (topup,) = gateway.topups
     consent = topup["consent"]
     assert consent.given_at == stored_at  # type: ignore[attr-defined]
-    assert consent.version == WITHDRAWAL_CONSENT_VERSION  # type: ignore[attr-defined]
+    assert consent.version == AUTO_TOPUP_CONSENT_VERSION  # type: ignore[attr-defined]
 
 
 def test_what_the_route_disarms_the_engine_refuses(migrated_engine: Engine) -> None:

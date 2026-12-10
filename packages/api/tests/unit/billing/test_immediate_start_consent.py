@@ -15,7 +15,10 @@ No network: the Stripe client is a mock and the database reads are monkeypatched
 
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 from zoneinfo import ZoneInfo
@@ -28,6 +31,7 @@ from persona_api.billing import StripeGateway
 from persona_api.billing import autotopup as autotopup_module
 from persona_api.billing.autotopup import AutoTopupOutcome, maybe_auto_topup
 from persona_api.billing.consent import (
+    AUTO_TOPUP_CONSENT_VERSION,
     WITHDRAWAL_CONSENT_VERSION,
     ImmediateStartConsent,
     ImmediateStartConsentMissingError,
@@ -298,6 +302,7 @@ def test_the_auto_topup_route_stores_the_consent_when_arming(
     assert kwargs["enabled"] is True
     consent = kwargs["consent"]
     assert isinstance(consent, ImmediateStartConsent)
+    assert consent.version == AUTO_TOPUP_CONSENT_VERSION  # the auto top-up text, not a purchase's
     assert before <= consent.given_at <= datetime.now(UTC)
 
 
@@ -344,7 +349,7 @@ def _armed_row(**overrides: object) -> dict[str, object]:
         "auto_topup_enabled": True,
         "stripe_customer_id": "cus_1",
         "auto_topup_consent_at": _GIVEN_AT,
-        "auto_topup_consent_version": WITHDRAWAL_CONSENT_VERSION,
+        "auto_topup_consent_version": AUTO_TOPUP_CONSENT_VERSION,
     }
     row.update(overrides)
     return row
@@ -385,7 +390,7 @@ def test_an_auto_topup_passes_the_stored_consent_to_the_invoice(
     (kwargs,) = gateway.calls
     # The time the user ARMED it, never the time of the charge.
     assert kwargs["consent"] == ImmediateStartConsent(
-        given_at=_GIVEN_AT, version=WITHDRAWAL_CONSENT_VERSION
+        given_at=_GIVEN_AT, version=AUTO_TOPUP_CONSENT_VERSION
     )
 
 
@@ -398,3 +403,58 @@ def test_a_row_armed_without_a_recorded_consent_never_reaches_stripe(
 
     assert outcome is AutoTopupOutcome.NOT_ELIGIBLE
     assert gateway.calls == []
+
+
+# --- the shared predicate: no stored request, not eligible -----------------------------------
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [
+        {"auto_topup_consent_at": None, "auto_topup_consent_version": None},
+        {"auto_topup_consent_at": None},
+        {"auto_topup_consent_version": None},
+    ],
+)
+def test_an_armed_active_pro_row_is_not_eligible_without_a_stored_request(
+    missing: dict[str, object],
+) -> None:
+    """The predicate the route's arm probe and the engine share (D-M5-28) refuses on its own;
+    the engine's later check is a second guard, not the only one (mutation review)."""
+    assert autotopup_module._is_auto_topup_eligible(_armed_row()) is True
+    assert autotopup_module._is_auto_topup_eligible(_armed_row(**missing)) is False
+
+
+# --- each wording has its own id, pinned to its text ---------------------------------------
+
+_EN = Path(__file__).resolve().parents[4] / "web" / "src" / "i18n" / "messages" / "en.json"
+
+#: The en.json key, and the sha256 of its text, each version id was issued for. A text change
+#: fails here: give the text a new id in ``billing/consent.py`` and pin the new hash to it.
+_PINNED = {
+    WITHDRAWAL_CONSENT_VERSION: (
+        "immediateStartConsent",
+        "a93cbfc41658e8e21225131306a6f820cea9e4aad7fef49edf1943a92b3c3d27",
+    ),
+    AUTO_TOPUP_CONSENT_VERSION: (
+        "autoTopupConsent",
+        "8da09e979e9a5fcd5f7cea4554610a5e06abc9342cb7f0da76fb92038ad6bcea",
+    ),
+}
+
+
+def test_each_consent_text_is_the_one_its_version_id_was_issued_for() -> None:
+    billing = json.loads(_EN.read_text(encoding="utf-8"))["billing"]
+    for version, (key, pinned) in _PINNED.items():
+        text = billing[key]
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        assert digest == pinned, (
+            f"billing.{key} changed but still claims {version!r}: give it a new version id "
+            "in persona_api/billing/consent.py and pin the new hash here"
+        )
+
+
+def test_the_purchase_and_auto_topup_texts_have_separate_ids() -> None:
+    assert WITHDRAWAL_CONSENT_VERSION != AUTO_TOPUP_CONSENT_VERSION
+    for version in _PINNED:
+        assert 0 < len(version) <= 40  # Stripe caps metadata values far above; keys at 40

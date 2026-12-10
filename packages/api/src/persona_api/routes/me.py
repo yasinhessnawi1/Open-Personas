@@ -174,7 +174,10 @@ async def set_auto_topup(
         AUTO_TOPUP_THRESHOLD_CREDITS,
         _is_auto_topup_eligible,
     )
-    from persona_api.billing.consent import ImmediateStartConsent  # noqa: PLC0415
+    from persona_api.billing.consent import (  # noqa: PLC0415
+        AUTO_TOPUP_CONSENT_VERSION,
+        ImmediateStartConsent,
+    )
 
     if getattr(request.app.state, "stripe_gateway", None) is None:
         # Community / flag-off: there is no card and no charge, so there is nothing to
@@ -184,7 +187,11 @@ async def set_auto_topup(
     engine = request.app.state.rls_engine
     sub = subscription_service.ensure_subscription(engine, user_id=user.id)
 
-    consent = ImmediateStartConsent(given_at=datetime.now(UTC)) if body.enabled else None
+    consent = (
+        ImmediateStartConsent(given_at=datetime.now(UTC), version=AUTO_TOPUP_CONSENT_VERSION)
+        if body.enabled
+        else None
+    )
     if consent is not None:
         # Ask the ENGINE's own predicate whether this row would be honoured, with the
         # flag (and the consent this request carries) hypothetically stored, so "can I arm

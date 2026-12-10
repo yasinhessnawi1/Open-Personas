@@ -16,15 +16,22 @@ from datetime import UTC, datetime
 from persona.errors import PersonaError
 
 __all__ = [
+    "AUTO_TOPUP_CONSENT_VERSION",
     "WITHDRAWAL_CONSENT_VERSION",
     "ImmediateStartConsent",
     "ImmediateStartConsentMissingError",
 ]
 
-#: The wording the web shows beside the checkbox (``billing.immediateStartConsent`` in
-#: ``packages/web/src/i18n/messages/en.json``). Change the wording and this id changes with
-#: it, so each record names the exact text the buyer agreed to.
+# One id per text, so each record names the exact words the buyer was shown. Change a text in
+# ``packages/web/src/i18n/messages/en.json`` and change its id: a unit test pins a hash of each
+# text to its id and fails when one moves without the other.
+
+#: The box before a plan or pack purchase (``billing.immediateStartConsent``).
 WITHDRAWAL_CONSENT_VERSION = "withdrawal-2026-12-10"
+
+#: The box when auto top-up is armed (``billing.autoTopupConsent``), stored on the
+#: subscription row and carried by every top-up invoice.
+AUTO_TOPUP_CONSENT_VERSION = "auto-topup-2026-12-10"
 
 
 class ImmediateStartConsentMissingError(PersonaError):
@@ -37,8 +44,9 @@ class ImmediateStartConsent:
 
     Args:
         given_at: when the buyer asked. Must carry a timezone, since the record is a moment.
-        version: the id of the wording shown (:data:`WITHDRAWAL_CONSENT_VERSION` for a new
-            request; the stored id for one read back from the subscription row).
+        version: the id of the wording shown (:data:`WITHDRAWAL_CONSENT_VERSION` for a
+            purchase, :data:`AUTO_TOPUP_CONSENT_VERSION` when auto top-up is armed, the
+            stored id for one read back from the subscription row).
     """
 
     given_at: datetime
