@@ -10,11 +10,12 @@ value for it, and where it goes, so the owner can mark which values are dev:
 Then the render:
 
     uv run python -I deploy/server/render_env.py --dotenv .env --out <dir outside the repo> \\
-        [--host core|all] [--livekit selfhosted|cloud] [--chains-from-dotenv]
+        [--host core|voice|all] [--livekit selfhosted|cloud] [--chains-from-dotenv]
 
 ``--host`` defaults to ``core``: only the files the core host (Oracle) reads, so no voice or
 LiveKit secret is written for, or copied to, a host that runs no voice (owner ruling
-2026-11-07). ``all`` renders every template (the voice host's set comes with task T13).
+2026-11-07). ``voice`` renders the voice host's (Azure) set: common, voice, livekit, caddy
+and alert, and nothing of the api's or Postgres's. ``all`` renders every template.
 
 ``--livekit`` defaults to ``selfhosted`` (owner ruling 2026-10-23: LiveKit runs on the box;
 LiveKit Cloud's free plan is the one-setting fallback, ``--livekit cloud``).
@@ -54,6 +55,8 @@ TEMPLATE_SUFFIX = ".env.example"
 #: The env files each host reads. ``None`` means every template.
 HOST_TEMPLATES: dict[str, frozenset[str] | None] = {
     "core": frozenset({"common", "api", "postgres", "migrate", "caddy", "alert", "offsite"}),
+    # The voice host (task T13): its database DSN is persona_voice's, through the tunnel.
+    "voice": frozenset({"common", "voice", "livekit", "caddy", "alert"}),
     "all": None,
 }
 
