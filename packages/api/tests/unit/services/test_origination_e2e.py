@@ -463,6 +463,7 @@ async def test_the_voice_hand_back_on_the_port_wired_path_says_why() -> None:
         DelegatedTurnHandler,
         DelegatedTurnOutcome,
     )
+    from persona_api.services.turn_charge import TurnCharger
 
     port = _Port(SteeringOutcome(changed=False, note=_AT_THE_CAP))
     loop = _make_loop(draft=_standing_draft(), with_steering=True, steering_port=port)
@@ -482,6 +483,7 @@ async def test_the_voice_hand_back_on_the_port_wired_path_says_why() -> None:
         origination_service=None,  # type: ignore[arg-type]
         steering_service=None,  # type: ignore[arg-type]  # never reached: no event is left
         rls_engine=None,  # type: ignore[arg-type]
+        turn_charger=TurnCharger(credits_policy=None, rls_engine=None),
     )
     outcome = await handler._resolve_outcome(  # noqa: SLF001
         conversation=conv,

@@ -25,12 +25,16 @@ from persona.events import (
     LinkFilter,
     MessageFilter,
 )
+from persona.initiative import DEFAULT_INITIATIVE_DIAL, InitiativeDial
 from persona.tasks import EventFire
 from persona_api.events import (
+    CANDIDATE_INITIATIVE_OFF_METADATA_KEYS,
     CANDIDATE_WELLBEING_DROPPED_METADATA_KEYS,
     DEPTH_EXCEEDED_METADATA_KEYS,
     EVENT_FIRE_IDENTITY_FIELDS,
     EVENT_TRIGGER_AUDIT_ACTIONS,
+    EVENT_TRIGGER_CANDIDATE_DIAL_OFF_DROPPED,
+    EVENT_TRIGGER_CANDIDATE_PAUSED_DROPPED,
     EVENT_TRIGGER_CANDIDATE_WELLBEING_DROPPED,
     EVENT_TRIGGER_DEPTH_EXCEEDED,
     EVENT_TRIGGER_FIRED,
@@ -290,6 +294,62 @@ async def test_candidate_wellbeing_dropped_row_matches_the_frozen_shape() -> Non
     assert target == "trg-1"
     assert meta is not None
     assert set(meta.keys()) == CANDIDATE_WELLBEING_DROPPED_METADATA_KEYS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("paused", "dial", "expected"),
+    [
+        (True, DEFAULT_INITIATIVE_DIAL, EVENT_TRIGGER_CANDIDATE_PAUSED_DROPPED),
+        (False, InitiativeDial.OFF, EVENT_TRIGGER_CANDIDATE_DIAL_OFF_DROPPED),
+    ],
+    ids=["paused", "dial-off"],
+)
+async def test_candidate_initiative_off_drop_rows_match_the_frozen_shape(
+    paused: bool,  # noqa: FBT001
+    dial: InitiativeDial,
+    expected: str,
+) -> None:
+    """R9-317: door b's pause and dial-OFF drops are in the closed vocabulary, with one schema."""
+    captured: list[tuple[str, str, str, Mapping[str, str] | None]] = []
+
+    class _Wellbeing:
+        def is_gated_subject(self, *_a: object) -> bool:
+            return False
+
+    class _Producer:
+        async def produce(self, *_a: object) -> object | None:
+            raise AssertionError("a dropped fire must never reach the producer")
+
+    def _audit(owner: str, action: str, target: str, meta: Mapping[str, str] | None = None) -> None:
+        captured.append((owner, action, target, meta))
+
+    handler = EventCandidateHandler(
+        producer=_Producer(),  # type: ignore[arg-type]
+        sink=SimpleNamespace(submit=None),  # type: ignore[arg-type]
+        wellbeing=_Wellbeing(),  # type: ignore[arg-type]
+        audit=_audit,
+        pause_check=lambda _o: paused,
+        dial_reader=lambda _o, _p: dial,
+    )
+    payload = EventCandidatePayload(
+        persona_id=_PERSONA,
+        event_kind="connector.message_received",
+        event_id="evt-1",
+        trigger_id="trg-1",
+        human="a message arrived",
+        causal_chain=("trg-1",),
+        grounding_kind="conversation",
+        grounding_ref="conv-9",
+    )
+    await handler.handle(payload, SimpleNamespace(owner_id=_OWNER))  # type: ignore[arg-type]
+    assert len(captured) == 1
+    _owner, action, target, meta = captured[0]
+    assert action == expected
+    assert action in EVENT_TRIGGER_AUDIT_ACTIONS
+    assert target == "trg-1"
+    assert meta is not None
+    assert set(meta.keys()) == CANDIDATE_INITIATIVE_OFF_METADATA_KEYS == {"event_id", "persona_id"}
 
 
 # --- route (b): the leg-attached EventFire identity ---------------------------------------------

@@ -84,6 +84,7 @@ from persona_voice.model.origination_gate import (
     GateCommitListener,
     VoiceOriginationGate,
 )
+from persona_voice.model.side_call_usage import UsageReportingBackend
 from persona_voice.model.transcript import VoiceTranscriptWriter
 from persona_voice.session.call_record import CallRecorder, EndReason
 from persona_voice.session.call_window import CallBillingWindow
@@ -108,6 +109,7 @@ if TYPE_CHECKING:
     from typing import Any
 
     from persona.audit import AuditLogger
+    from persona.backends.protocol import ChatBackend
     from persona.schema.tools import ToolCall
     from persona.stores.embedder import Embedder
     from persona.stores.protocol import MemoryStore
@@ -187,9 +189,13 @@ def _load_persona(engine: Engine, persona_id: str) -> Persona:
     """
     import yaml
 
+    # As the api's read, a create still in progress (or abandoned) is not found (R9-293).
     with engine.begin() as conn:
         row = (
-            conn.execute(text("SELECT yaml FROM personas WHERE id = :pid"), {"pid": persona_id})
+            conn.execute(
+                text("SELECT yaml FROM personas WHERE id = :pid AND create_complete"),
+                {"pid": persona_id},
+            )
             .mappings()
             .first()
         )
@@ -285,6 +291,29 @@ def _select_voice_tier_registry(
     return tier_registry  # paid plan → full paid tiers
 
 
+def _bills_scripted_speech(
+    resolved_registry: TierRegistry,
+    *,
+    free_tier_registry: TierRegistry | None,
+    is_cloud: bool,
+) -> bool:
+    """Whether the lines the reply producer writes itself are charged (R9-343).
+
+    D-OWNER-12-08-b: those lines are charged on paid plans only, folded into their turn.
+    "Free" is the decision :func:`_select_voice_tier_registry` already made for this
+    call, read from the registry it returned, so one plan read decides both the models a
+    caller may use and what they pay for, and the two can never disagree.
+
+    Community has no plans, so its lines are charged like the rest of its local spend.
+    On cloud the answer fails safe: a call is charged only when a free registry exists
+    and the call did not resolve it. A cloud call with no free registry, where no plan
+    decision was made, is never charged for these lines.
+    """
+    if not is_cloud:
+        return True
+    return free_tier_registry is not None and resolved_registry is not free_tier_registry
+
+
 def _load_core_block(
     engine: Engine, embedder: Embedder, persona_id: str, audit_logger: AuditLogger
 ) -> str | None:
@@ -342,8 +371,26 @@ def _build_stores(
     }
 
 
+def _origination_gate_backend(
+    config: VoiceConfig, tier_registry: TierRegistry
+) -> UsageReportingBackend | None:
+    """The origination gate's small-tier backend, metered, or ``None`` with delegation off.
+
+    The recognizer's judge and the amendment interpreter make their model calls through
+    this wrapper, which reports each call's usage to the session's turn meter once the
+    runner binds it (R9-317, D-OWNER-12-08-b): the call is priced at the model that served
+    it and folded into the charge of the turn it ran in, with no minimum of its own. The
+    wrapper is the gate's own, so the compaction summary that shares the small tier's
+    backend is never reported twice. A free caller's registry is free-only, and its calls
+    report a zero actual, so they add nothing.
+    """
+    if not config.delegation_enabled:
+        return None
+    return UsageReportingBackend(tier_registry.get("small"))
+
+
 def _build_origination_gate(
-    config: VoiceConfig, persona: Persona, tier_registry: TierRegistry
+    config: VoiceConfig, persona: Persona, backend: ChatBackend | None
 ) -> VoiceOriginationGate | None:
     """Compose the A9 origination gate when delegation is enabled (A9-D-1), else ``None``.
 
@@ -353,8 +400,11 @@ def _build_origination_gate(
     judge runs off the live path behind the cue gate, so it never starves the loop). ``None``
     ⇒ a byte-identical voice turn (the gate is never consulted). The gate holds no DB/graph handle —
     execution is the chat pipeline's (delegated off this loop).
+
+    ``backend`` is :func:`_origination_gate_backend`'s metered small tier; ``None`` (delegation
+    off) means no gate.
     """
-    if not config.delegation_enabled:
+    if not config.delegation_enabled or backend is None:
         return None
     from persona_runtime.task_origination import (
         ModelAmendmentInterpreter,
@@ -362,7 +412,6 @@ def _build_origination_gate(
         StandingIntentRecognizer,
     )
 
-    backend = tier_registry.get("small")
     recognizer = StandingIntentRecognizer(ModelStandingIntentJudge(backend=backend))
     return VoiceOriginationGate(
         recognizer=recognizer,
@@ -777,7 +826,10 @@ async def build_agent_session(
     # + the amendment interpreter, reused VERBATIM (never forked), behind the VOICE echo/confirm.
     # A recognized spoken ask is echoed + confirmed for the ear and DELEGATED to the chat pipeline
     # (the create runs off this loop — A9-D-5/D-7). ``None`` ⇒ the reply producer skips the gate.
-    origination_gate = _build_origination_gate(config, persona, tier_registry)
+    # R9-317: the gate's model calls go through a metered backend, bound to the turn meter
+    # once that is built (below), so they are priced with the turn they run in.
+    gate_backend = _origination_gate_backend(config, tier_registry)
+    origination_gate = _build_origination_gate(config, persona, gate_backend)
 
     # --- V5 persona-conditioned, streaming, cancellable producer ---
     conversation = Conversation(conversation_id=conversation_id, persona_id=persona_id)
@@ -1019,8 +1071,21 @@ async def build_agent_session(
         tts_model=tts_backend.model_name,
         streamed_seconds_reader=lambda: stt_seam.streamed_seconds,
     )
-    producer.set_turn_meter(turn_billing_meter)
+    # R9-343: the lines the producer writes itself (the safety completion, the gate's
+    # lines, the tool narration, the schedule correction) are spoken too, and on a paid
+    # plan their characters are charged with their turn. A free plan is never charged
+    # for them.
+    producer.set_turn_meter(
+        turn_billing_meter,
+        bill_scripted_speech=_bills_scripted_speech(
+            tier_registry, free_tier_registry=free_tier_registry, is_cloud=config.is_cloud
+        ),
+    )
     recorder.set_billing_meter(turn_billing_meter)
+    if gate_backend is not None:
+        # R9-317: the origination gate's recognizer and amendment calls are billed with
+        # their turn, like the compaction summary the recorder binds above.
+        gate_backend.set_usage_listener(turn_billing_meter)
 
     # --- transport + loop + orchestrator ---
     voice_room = room_factory()

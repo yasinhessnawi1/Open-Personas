@@ -14,18 +14,24 @@ The route's half of D-R9-284-erase, in this order:
 Then the route hands the erasure to the ``persona_erase`` job, or, where this process runs no
 worker that consumes it (legacy SQLite, a keyless boot), to :func:`run_persona_erasure_inline`
 in the background. A failure there is recorded in the ledger and the erasure resumes at the
-next start (:func:`resume_persona_erasures_on_startup`).
+next start (:func:`resume_persona_erasures_on_startup`). A failed create's undo
+(:func:`undo_failed_create`) does the same, on its own background thread (R9-320).
 """
 
 from __future__ import annotations
 
 import asyncio
+import queue
+import threading
+from concurrent.futures import Future
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 from persona.errors import PersonaNotFoundError
 from persona.logging import get_logger
+from sqlalchemy import select
 
+from persona_api.db.models import personas as personas_t
 from persona_api.errors import ErasureRecordError
 from persona_api.jobs.handlers.persona_erase import (
     RESUME_GRACE,
@@ -45,6 +51,7 @@ from persona_api.services.erasure_service import (
     fence_persona,
 )
 from persona_api.services.legacy_audit_sweep import run_legacy_sweep_logged
+from persona_api.services.persona_service import delete_persona_row
 from persona_api.workspace_paths import is_persona_id
 
 if TYPE_CHECKING:
@@ -54,10 +61,12 @@ if TYPE_CHECKING:
 
 __all__ = [
     "begin_persona_erasure",
+    "claim_abandoned_create",
     "dispatch_persona_erasure",
     "erase_deps_from_state",
     "resume_persona_erasures_on_startup",
     "run_persona_erasure_inline",
+    "undo_failed_create",
 ]
 
 _log = get_logger("api.erasure")
@@ -146,6 +155,136 @@ def run_persona_erasure_inline(deps: PersonaEraseDeps, erasure: Erasure) -> None
             eid=erasure.id,
             err=type(exc).__name__,
         )
+
+
+def claim_abandoned_create(engine: Engine, *, owner_id: str, persona_id: str) -> Erasure | None:
+    """Claim the erasure of a create that never finished, or nothing (R9-293 review MEDIUM-2).
+
+    The persona's row is locked (FOR UPDATE) while it is still incomplete, and held through
+    the capture, the row's delete and the claim: a create finishing at that moment waits on
+    the lock, then finds no incomplete row, fails and is undone. A row that turned complete
+    before the lock is kept, and nothing is claimed (``None``). The resume runs the rest of
+    the erasure, the fence included.
+
+    SQLite has no row lock (round 3, Finding 4), so the delete itself requires the row still
+    incomplete, and the claim is written after it, in the same transaction. A create that
+    finished in between keeps its row: the transaction rolls back, and no erasure is claimed.
+    """
+    ledger = ErasureLedger(engine)
+    try:
+        with engine.begin() as conn:
+            held = conn.execute(
+                select(personas_t.c.id)
+                .where(
+                    personas_t.c.id == persona_id,
+                    personas_t.c.owner_id == owner_id,
+                    personas_t.c.create_complete.is_(False),
+                )
+                .with_for_update()
+            ).first()
+            if held is None:
+                return None
+            captured = capture_persona(conn, owner_id=owner_id, persona_id=persona_id)
+            deleted = delete_persona_row(
+                conn, owner_id=owner_id, persona_id=persona_id, only_incomplete=True
+            )
+            if deleted == 0:
+                raise _FinishedMeanwhile
+            erasure = ledger.claim_in(
+                conn,
+                owner_id=owner_id,
+                subject_kind=SubjectKind.PERSONA,
+                subject_id=persona_id,
+                captured=captured,
+            )
+    except _FinishedMeanwhile:
+        _log.info(
+            "abandoned persona create finished before its delete persona={pid}", pid=persona_id
+        )
+        return None
+    ledger.record_step(erasure.id, "row", {"personas": 1})
+    return erasure
+
+
+class _FinishedMeanwhile(Exception):  # noqa: N818 - a control signal, not an error
+    """The create finished between the check and the delete: roll back and claim nothing."""
+
+
+class _BackgroundEraser:
+    """One daemon thread that runs handed-off persona erasures in turn (R9-320).
+
+    Not the default executor: a run can wait minutes on the owner's graph maintenance lock,
+    and the app's other ``to_thread`` calls share that pool. One thread, so creates that fail
+    for everyone and are retried queue their erasures here instead of each holding a thread.
+    A daemon, so a wait in flight never holds the process at shutdown: Postgres rolls its
+    transaction back, the ledger keeps the erasure, and the resume finishes it.
+    """
+
+    def __init__(self, name: str) -> None:
+        self._name = name
+        self._queue: queue.SimpleQueue[tuple[PersonaEraseDeps, Erasure, Future[None]]] = (
+            queue.SimpleQueue()
+        )
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+
+    def submit(self, deps: PersonaEraseDeps, erasure: Erasure) -> Future[None]:
+        """Queue the erasure; the future is done once its run has ended, however it ended."""
+        done: Future[None] = Future()
+        self._queue.put((deps, erasure, done))
+        with self._lock:
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(target=self._loop, name=self._name, daemon=True)
+                self._thread.start()
+        return done
+
+    def _loop(self) -> None:
+        while True:
+            deps, erasure, done = self._queue.get()
+            # A cancelled future is skipped (its erasure stays in the ledger for the sweep), and
+            # one marked running can no longer be cancelled, so set_result below cannot raise
+            # and stop this thread (PR #56 review LOW-4).
+            if not done.set_running_or_notify_cancel():
+                continue
+            try:
+                run_persona_erasure_inline(deps, erasure)  # logs a failure; never raises
+            finally:
+                done.set_result(None)
+
+
+_CREATE_UNDO_ERASER = _BackgroundEraser("create-undo-erase")
+
+
+def undo_failed_create(
+    state: Any,  # noqa: ANN401 - app.state
+    *,
+    rls_engine: Engine,
+    owner_id: str,
+    persona_id: str,
+) -> Future[None] | None:
+    """Undo a create that failed after its row committed (R9-293), without waiting (R9-320).
+
+    The half-made persona is claimed, fenced and its row deleted here, so it is gone before
+    the request answers 500. The rest of its erasure (memory, graph, files, rows) is handed
+    off as the DELETE route hands it: to the ``persona_erase`` job when a worker here consumes
+    it, else to one background thread. Its graph step can wait minutes behind the owner's
+    consolidation run, and the failed request must not wait with it.
+
+    Raises ``PersonaNotFoundError`` when the row is gone already (the sweep or an account
+    erasure took it first). A run that fails is recorded in the ledger and resumed by the
+    sweep. Returns the background run's future, or ``None`` when the job took it.
+    """
+    deps = erase_deps_from_state(state)
+    platform = getattr(state, "platform_engine", None)
+    if deps is None or platform is None:
+        msg = "no platform engine to erase the persona on"
+        raise RuntimeError(msg)
+    erasure = begin_persona_erasure(
+        rls_engine=rls_engine, platform_engine=platform, owner_id=owner_id, persona_id=persona_id
+    )
+    if dispatch_persona_erasure(state, erasure):
+        return None
+    return _CREATE_UNDO_ERASER.submit(deps, erasure)
 
 
 def dispatch_persona_erasure(state: Any, erasure: Erasure, *, token: str = "") -> bool:  # noqa: ANN401

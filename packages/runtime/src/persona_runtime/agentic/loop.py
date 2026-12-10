@@ -46,6 +46,8 @@ from typing import TYPE_CHECKING
 
 from persona.audit import AuditAction
 from persona.autonomy import policy_for, resolve_autonomy
+from persona.backends.errors import EmptyCompletionError
+from persona.backends.types import ChatResponse, TokenUsage
 from persona.errors import (
     GatedActionProposedError,
     SkillCompositionDepthError,
@@ -70,9 +72,13 @@ from persona.tools import format_tool_result
 
 from persona_runtime.agentic.call_ledger import CallLedger
 from persona_runtime.agentic.compactor import StepHistoryCompactor
+from persona_runtime.agentic.context_window import (
+    compaction_budget,
+    warn_summariser_unavailable,
+)
 from persona_runtime.agentic.events import RunEvent
 from persona_runtime.agentic.pruner import PROTECTED_STEPS, ToolResultPruner
-from persona_runtime.agentic.run import CancelToken, Run, RunStatus, StepUsage
+from persona_runtime.agentic.run import CancelToken, Run, RunStatus, StepUsage, UsageCall
 from persona_runtime.agentic.step import (
     CallSkippedNote,
     ContextPrunedNote,
@@ -85,14 +91,16 @@ from persona_runtime.errors import TierNotConfiguredError
 from persona_runtime.prompt import RetrievedContext
 from persona_runtime.question_author import TemplateQuestionAuthor
 from persona_runtime.questions import QuestionRegistry
-from persona_runtime.routing import tier_for
+from persona_runtime.routing import served_identity, tier_for
 from persona_runtime.safety_intercept import InterceptAction, classify_user_message
+from persona_runtime.side_calls import side_call_scope
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
 
     from persona.audit import AuditLogger
-    from persona.backends import ChatBackend, ChatResponse
+    from persona.backends import ChatBackend
+    from persona.backends.types import BackendAttempt
     from persona.sandbox.result import SandboxFile
     from persona.schema.persona import Persona
     from persona.schema.skills import SkillSpec
@@ -101,6 +109,7 @@ if TYPE_CHECKING:
     from persona.stores.protocol import MemoryStore
     from persona.tools import Toolbox
 
+    from persona_runtime.cost import CostSource, PricedRound
     from persona_runtime.crisis_encoder import CrisisScorer
     from persona_runtime.prompt import PromptBuilder
 
@@ -139,6 +148,13 @@ _REASONING_CONTINUE_NUDGE = (
     f"available tools, or if the task is complete, give your final deliverable "
     f"prefixed with {_FINAL_MARKER}."
 )
+# R9-336: what the model is shown in place of an empty step's assistant message.
+# Anthropic rejects a non-final assistant message with empty content (400), and the
+# OpenAI-compatible APIs read it as nothing; the run's own record keeps the step empty.
+_EMPTY_STEP_PLACEHOLDER = "(no response)"
+# R9-336: consecutive empty steps after which the run stops nudging and ends on its
+# best-effort salvage. On a chain of one each empty step is three paid model calls.
+_MAX_CONSECUTIVE_EMPTY_STEPS = 2
 _AGENTIC_INSTRUCTIONS = (
     "You are completing a task end to end. Plan before acting, and use the tools "
     "available to you rather than guessing. When you need information from the user "
@@ -149,6 +165,10 @@ _SUMMARISE_INSTRUCTION = (
     "Summarise the following step history from an in-progress task into a short "
     "paragraph, preserving what was searched, fetched, decided, and produced. Be concise."
 )
+#: After this many CONSECUTIVE failed compaction summaries a run stops attempting
+#: compaction and relies on the pruner trimming at the compaction trigger (R9-335 review).
+#: A successful summary resets the count.
+_MAX_CONSECUTIVE_SUMMARY_FAILURES = 2
 # A short, tool-call-free response containing a question mark is treated as an
 # implicit ask-user (the heuristic fallback when the model omits the marker).
 _ASK_USER_HEURISTIC_MAX_CHARS = 300
@@ -183,10 +203,55 @@ def _with_note(step: Step, note: StepNote) -> Step:
     return _with_notes(step, [note])
 
 
-def _backend_max_tokens(backend: ChatBackend) -> int:
-    """Best-effort context budget (mirrors the conversation loop's helper)."""
-    value = getattr(backend, "max_tokens", None)
-    return value if isinstance(value, int) and value > 0 else _DEFAULT_MAX_TOKENS
+def _failed_tries(response: ChatResponse) -> tuple[BackendAttempt, ...]:
+    """The call's failed tries that reported tokens: the pricer charges them (D-ORCH-11-18-s)."""
+    served = response.served
+    if served is None:
+        return ()
+    return served.charged_failed_tries()
+
+
+def _usage_of(
+    step: int, backend: ChatBackend, response: ChatResponse, *, call: UsageCall = "step"
+) -> StepUsage:
+    """One model call's usage, under the model that SERVED it (R9-296).
+
+    The step's own call and the two summary calls (R9-299) are reported through this
+    one builder, so the api prices all three from the same fields.
+    """
+    provider, model = served_identity(backend, response.served)
+    return StepUsage(
+        step=max(step, 0),
+        provider=provider,
+        model=model,
+        prompt_tokens=response.usage.prompt_tokens,
+        completion_tokens=response.usage.completion_tokens,
+        cost_usd=response.usage.cost_usd,
+        failed_tries=_failed_tries(response),
+        call=call,
+    )
+
+
+def _tool_usage(step: int, priced: PricedRound) -> StepUsage:
+    """A dispatched tool's own model call, as a ``tool`` usage of ``step`` (R9-317)."""
+    return StepUsage(
+        step=max(step, 0),
+        provider=priced.provider,
+        model=priced.model,
+        prompt_tokens=priced.prompt_tokens,
+        completion_tokens=priced.completion_tokens,
+        cost_usd=priced.cost_usd,
+        failed_tries=priced.failed_tries,
+        call="tool",
+    )
+
+
+async def _report(
+    on_step_usage: Callable[[StepUsage], Awaitable[None]] | None, usage: StepUsage
+) -> None:
+    """Hand ``usage`` to the caller's meter; no meter means an unmetered run."""
+    if on_step_usage is not None:
+        await on_step_usage(usage)
 
 
 class AgenticLoop:
@@ -219,6 +284,8 @@ class AgenticLoop:
         audit_logger: AuditLogger | None = None,
         crisis_encoder: CrisisScorer | None = None,
         park_on_question: bool = False,
+        metadata_source: CostSource | None = None,
+        compaction_budget_tokens: int | None = None,
     ) -> None:
         # Spec W1 (D-W1-34): what to do when the model asks and there is nobody here to
         # answer. The default is the long-standing behaviour: proceed with best judgment,
@@ -256,13 +323,27 @@ class AgenticLoop:
         self._router = router  # reserved for chat-style routing; step-tier is _tier_for_step
         self._tiers = tier_registry
         self._compactor = compactor or StepHistoryCompactor()
-        # Spec W1 (D-W1-13): the cost-keyed pruner, alongside and independent of the
-        # window-keyed compactor above. The composition root passes one carrying the
-        # configured ceiling; the default is the ruled 12,000 tokens.
+        # R9-314, R9-335: the compactor's budget. ``None`` (the default) is half the
+        # smallest known window of the step and summariser chains, so compaction starts
+        # at 40% of the window; a number is the owner's absolute override, used as
+        # min(override, window bound). The windows come from the same metadata chain the
+        # turn pricer uses (``None``: the zero-network static tables); an unknown window
+        # pins the budget to the conservative 4,096 fallback.
+        if compaction_budget_tokens is not None and compaction_budget_tokens <= 0:
+            msg = f"compaction_budget_tokens must be positive, got {compaction_budget_tokens}"
+            raise ValueError(msg)
+        self._metadata_source = metadata_source
+        self._compaction_budget_tokens = compaction_budget_tokens
+        # Spec W1 (D-W1-13): the cost-keyed pruner. The composition root passes one
+        # carrying the configured ceiling; by default (R9-335) its ceiling follows the
+        # compaction budget each step, so it never trims before compaction would fire.
         self._pruner = pruner or ToolResultPruner()
         # Spec W1 (D-W1-11): what this run has already tried. Replaced at each run()
         # entry, like the question registry: a ledger never outlives its run.
         self._ledger = CallLedger()
+        # R9-335 review: consecutive failed compaction summaries in this run. Reset at
+        # each run() entry and by every successful summary.
+        self._summary_failures = 0
         self._max_steps = max_steps
         self._force_frontier = force_frontier_tier
         # M1a per-step deferred input_files (D-16-2, D-16-2-state-location).
@@ -355,6 +436,8 @@ class AgenticLoop:
         # Spec W1 (D-W1-11): a fresh ledger per run. Nothing a previous run learned about
         # a tool is true now, so nothing carries over.
         self._ledger = CallLedger()
+        # R9-335 review: a stopped compaction never outlives its run.
+        self._summary_failures = 0
         level = resolve_autonomy(
             self._persona,
             self._stores["self_facts"].get_all(persona_id, include_superseded=True),
@@ -386,6 +469,10 @@ class AgenticLoop:
             # part3 F12: the tier the last frame announced, so the stream carries changes
             # and not restatements. ``None`` until step 0 announces the first one.
             announced_tier: str | None = None
+            # R9-336: empty steps in a row (synthetic, from ``_step_call``), and whether
+            # the run stopped on them.
+            empty_streak = 0
+            stalled = False
 
             for step_num in range(self._max_steps):
                 if cancel_token is not None and cancel_token.is_cancelled:
@@ -404,7 +491,9 @@ class AgenticLoop:
                     # a salvageable cancellation into an error, so on failure ``output`` stays
                     # None and the run terminates exactly as it did before this change.
                     if steps:
-                        output = await self._safe_best_effort_summary(context)
+                        output = await self._safe_best_effort_summary(
+                            context, step=len(steps) - 1, on_step_usage=on_step_usage
+                        )
                     await self._emit(on_event, RunEvent.cancelled(step_num))
                     break
 
@@ -428,24 +517,18 @@ class AgenticLoop:
                 await self._emit(on_event, RunEvent.thinking(step_num))
                 context_before_step = len(context)
                 step_started = time.perf_counter()
-                response = await backend.chat(context, tools=self._toolbox.get_specs())
+                response, came_back_empty = await self._step_call(
+                    backend, context, step_num, has_run=bool(steps)
+                )
                 latency_ms = (time.perf_counter() - step_started) * 1000.0
                 tokens = response.usage.total_tokens
                 # Spec M3 (T4a): surface this step's real model-call usage for
                 # incremental billing. The caller meters + may flip ``cancel_token``;
                 # the next iteration's boundary check (top of the loop) then stops the
                 # run cleanly, the in-flight step below completes first.
-                if on_step_usage is not None:
-                    await on_step_usage(
-                        StepUsage(
-                            step=step_num,
-                            provider=backend.provider_name,
-                            model=backend.model_name,
-                            prompt_tokens=response.usage.prompt_tokens,
-                            completion_tokens=response.usage.completion_tokens,
-                            cost_usd=response.usage.cost_usd,
-                        )
-                    )
+                # R9-296: the model that SERVED the step, from the response's own
+                # trace; a chain's ``provider_name`` / ``model_name`` are its primary.
+                await _report(on_step_usage, _usage_of(step_num, backend, response))
 
                 if response.tool_calls:
                     step, last_bad_tool, context = await self._handle_tool_calls(
@@ -458,6 +541,7 @@ class AgenticLoop:
                         latency_ms,
                         last_bad_tool,
                         on_event,
+                        on_step_usage=on_step_usage,
                     )
                     steps.append(step)
                 elif self._is_ask_user(response):
@@ -498,9 +582,13 @@ class AgenticLoop:
                     # continuation nudge so the context ends user-role before the
                     # next chat() (Bug fix, no assistant-prefill 400) and the loop
                     # actually progresses toward a tool call or [FINAL].
+                    # R9-336: an empty step shows the model a placeholder, never an empty
+                    # assistant message (Anthropic answers that with a 400). The Step and
+                    # the event below keep the real, empty content.
+                    shown = response.content if response.content.strip() else None
                     context = [
                         *context,
-                        self._assistant(response.content),
+                        self._assistant(shown or _EMPTY_STEP_PLACEHOLDER),
                         self._user(_REASONING_CONTINUE_NUDGE),
                     ]
                     steps.append(
@@ -515,7 +603,31 @@ class AgenticLoop:
                     await self._emit(on_event, RunEvent.reasoning(step_num, response.content))
 
                 step_message_counts.append(max(0, len(context) - context_before_step))
-                compacted = await self._maybe_compact(context, backend)
+                # R9-336: a model that has stopped answering is not nudged to the cap.
+                empty_streak = empty_streak + 1 if came_back_empty else 0
+                if empty_streak >= _MAX_CONSECUTIVE_EMPTY_STEPS:
+                    _logger.warning(
+                        "agentic run stopped after {n} empty steps in a row at step {step}; "
+                        "ending on the best-effort summary",
+                        n=empty_streak,
+                        step=step_num,
+                    )
+                    stalled = True
+                    break
+                # R9-299: once the token is set the run is ending, and the next boundary
+                # salvages it. A compaction started now would only feed that salvage, a
+                # paid call for nothing, so it is not started.
+                cancelling = cancel_token is not None and cancel_token.is_cancelled
+                # R9-335: one budget per step, for the compactor and for the pruner whose
+                # default ceiling follows it, so the two can never disagree.
+                budget = self._compaction_budget(backend)
+                compacted, summary_failed = (
+                    (context, False)
+                    if cancelling
+                    else await self._maybe_compact(
+                        context, budget, step=step_num, on_step_usage=on_step_usage
+                    )
+                )
                 if compacted is not context:
                     # The compactor rewrote history into a summary, so the counts no longer
                     # describe this context. What survived IS the recent tail, so treat it as
@@ -527,6 +639,11 @@ class AgenticLoop:
                     step_num,
                     on_event,
                     protect_from=_protected_boundary(context, step_message_counts),
+                    budget=budget,
+                    # R9-335 review: a failed compaction summary skips this step's
+                    # compaction, so the pruner trims at the compaction trigger instead
+                    # of the budget and the context still shrinks.
+                    at_most=self._compactor.trigger(budget) if summary_failed else None,
                 )
                 if prune_note is not None and steps:
                     # R9-157: the trim belongs to the step that just ran. This iteration
@@ -536,8 +653,16 @@ class AgenticLoop:
                     steps[-1] = _with_note(steps[-1], prune_note)
             else:
                 status = RunStatus.MAX_STEPS_REACHED
-                output = self._clean_output(await self._best_effort_summary(context))
+                output = await self._end_on_summary(context, steps, on_step_usage)
                 await self._emit(on_event, RunEvent.max_steps(self._max_steps, output))
+            if stalled:
+                # R9-336: the model stopped answering. The run ends as at the step cap:
+                # MAX_STEPS_REACHED keeps a best-effort output and is never read as a
+                # success (COMPLETED) or as a failure a task leg would retry, rerunning
+                # its tool calls (ERROR).
+                status = RunStatus.MAX_STEPS_REACHED
+                output = await self._end_on_summary(context, steps, on_step_usage)
+                await self._emit(on_event, RunEvent.max_steps(len(steps), output))
         except GatedActionProposedError:
             # The A3 approval gate is a control signal, not a failure. The proposal is
             # already recorded durably and the leg parks the task on it, so this one
@@ -626,6 +751,8 @@ class AgenticLoop:
         latency_ms: float,
         last_bad_tool: str | None,
         on_event: Callable[[RunEvent], Awaitable[None]] | None,
+        *,
+        on_step_usage: Callable[[StepUsage], Awaitable[None]] | None = None,
     ) -> tuple[Step, str | None, list[ConversationMessage]]:
         """Dispatch every tool call this step requested; feed results back (§5.1/§5.2).
 
@@ -633,6 +760,10 @@ class AgenticLoop:
         not-allowed / not-registered tool yields ``ToolResult(is_error=True, ...)``
         (D-03-3) the model recovers from; the same bad name twice in a row adds a
         stronger instruction (§5.2).
+
+        R9-317: a tool that calls a model (``text_summarize``) records the call in the
+        side-call scope around its dispatch, and each recorded call is reported to the
+        run's meter as a ``tool`` usage of this step.
         """
         await self._emit(
             on_event,
@@ -654,7 +785,14 @@ class AgenticLoop:
         notes: list[StepNote] = []
         bad_tool_this_step: str | None = None
         for call in response.tool_calls:
-            result, note = await self._dispatch(call, step_num=step_num, on_event=on_event)
+            # Reported in ``finally``: a toolbox that raises after its model call answered
+            # must not lose that call, which the provider has already billed.
+            try:
+                with side_call_scope() as side_calls:
+                    result, note = await self._dispatch(call, step_num=step_num, on_event=on_event)
+            finally:
+                for priced in side_calls.rounds:
+                    await _report(on_step_usage, _tool_usage(step_num, priced))
             results.append(result)
             if note is not None:
                 # R9-157: the same disclosure the live stream gets, recorded on the step.
@@ -841,22 +979,77 @@ class AgenticLoop:
     # ----- compaction bridge (D-06-4; the loop owns the async pre-compute) --
 
     async def _maybe_compact(
-        self, context: list[ConversationMessage], backend: ChatBackend
-    ) -> list[ConversationMessage]:
+        self,
+        context: list[ConversationMessage],
+        budget: int,
+        *,
+        step: int,
+        on_step_usage: Callable[[StepUsage], Awaitable[None]] | None,
+    ) -> tuple[list[ConversationMessage], bool]:
         """Compact the step history if it crosses the tier budget (§6, D-06-4).
 
         The loop predicts compaction, pre-computes the small-tier summary on the
         middle slice (the one ``await``), and hands the compactor the resolved
-        string. Never ``asyncio.run()`` in a sync callable.
+        string. Never ``asyncio.run()`` in a sync callable. The summary is a paid
+        call, so its usage goes to the run's meter like a step's (R9-299).
+        ``budget`` is this step's :meth:`_compaction_budget`.
+
+        After :data:`_MAX_CONSECUTIVE_SUMMARY_FAILURES` consecutive failed summaries
+        the run stops attempting compaction (logged once, step and count only), so a
+        summariser that keeps failing is not paid for and waited on every step; a
+        successful summary resets the count.
+
+        Returns:
+            The context to carry forward, and whether this step's compaction was
+            skipped because its summary failed or compaction is stopped for the run
+            (R9-335 review): the context is then returned unchanged and the caller
+            prunes at the compaction trigger instead.
         """
-        budget = _backend_max_tokens(backend)
+        if self._summary_failures >= _MAX_CONSECUTIVE_SUMMARY_FAILURES:
+            return context, True
         if not self._compactor.should_compact(context, budget):
-            return context
+            return context, False
         middle = self._compactor.middle_to_summarise(context)
         if not middle:
-            return context
-        summary = await self._summarise(middle)
-        return self._compactor.compact_if_needed(context, budget, summary=summary)
+            return context, False
+        summary = await self._summarise(middle, step=step, on_step_usage=on_step_usage)
+        if summary is None:
+            self._summary_failures += 1
+            if self._summary_failures >= _MAX_CONSECUTIVE_SUMMARY_FAILURES:
+                _logger.warning(
+                    "agentic compaction stopped for the rest of this run; the pruner "
+                    "trims at the compaction trigger instead consecutive_failures={count} "
+                    "step={step}",
+                    count=self._summary_failures,
+                    step=step,
+                )
+            return context, True
+        self._summary_failures = 0
+        return self._compactor.compact_if_needed(context, budget, summary=summary), False
+
+    def _compaction_budget(self, backend: ChatBackend) -> int:
+        """The budget to compact against (R9-314, R9-335).
+
+        Half the smallest window by default (compaction at 40% of it), or the owner's
+        override bounded by the usable window; see :mod:`.context_window`.
+
+        A compaction summarises the middle of the context on the background tier, so
+        that tier's window bounds the budget as much as the step tier's does. Reading
+        that tier is best-effort here: whatever it raises is logged once and counts as
+        an unknown window (the conservative bound), never as a failed run.
+        """
+        summariser: ChatBackend | None
+        try:
+            summariser = self._tiers.get(tier_for("background"))
+        except Exception as exc:  # noqa: BLE001 - sizing a budget must never fail a run
+            warn_summariser_unavailable(exc)
+            summariser = None
+        return compaction_budget(
+            backend,
+            summariser,
+            source=self._metadata_source,
+            cost_budget=self._compaction_budget_tokens,
+        )
 
     async def _maybe_prune(
         self,
@@ -865,13 +1058,18 @@ class AgenticLoop:
         on_event: Callable[[RunEvent], Awaitable[None]] | None,
         *,
         protect_from: int,
+        budget: int,
+        at_most: int | None = None,
     ) -> tuple[list[ConversationMessage], ContextPrunedNote | None]:
         """Trim old tool results once the step's context gets expensive (Spec W1, D-W1-13).
 
-        Separate from :meth:`_maybe_compact` on purpose: that one keys off the model's
-        window and summarises history, this one keys off cost and only shortens tool
-        output. A run can cross the cost ceiling many times over without ever approaching
-        the window, which is exactly the case this exists for.
+        Separate from :meth:`_maybe_compact` on purpose: that one summarises history,
+        this one keys off cost and only shortens tool output. ``budget`` is the same
+        compaction budget; a default pruner's ceiling follows it (R9-335), so it is a
+        backstop for what compaction left above the budget, never a trim before
+        compaction would fire. ``at_most`` caps the ceiling for this step only: the
+        compaction trigger, when this step's compaction summary failed. A pruner given a
+        fixed ceiling ignores the budget, and one below the trigger is logged once.
 
         ``protect_from`` is where the last two steps begin (D-W1-41): a result is never
         trimmed before the model has been sent it whole at least once.
@@ -881,10 +1079,13 @@ class AgenticLoop:
             actually cut (``None`` otherwise): the durable half of the disclosure that
             the ``context_pruned`` event makes live (R9-157).
         """
-        if not self._pruner.should_prune(context):
+        self._pruner.warn_if_preempting(self._compactor.trigger(budget))
+        if not self._pruner.should_prune(context, budget=budget, at_most=at_most):
             return context, None
         before = self._pruner.size(context)
-        pruned = self._pruner.prune(context, protect_from=protect_from)
+        pruned = self._pruner.prune(
+            context, protect_from=protect_from, budget=budget, at_most=at_most
+        )
         after = self._pruner.size(pruned)
         if after == before:
             return context, None  # nothing was long enough to be worth cutting
@@ -894,18 +1095,112 @@ class AgenticLoop:
         )
         return pruned, ContextPrunedNote(before_tokens=before, after_tokens=after)
 
-    async def _summarise(self, messages: list[ConversationMessage]) -> str:
+    async def _summarise(
+        self,
+        messages: list[ConversationMessage],
+        *,
+        step: int,
+        on_step_usage: Callable[[StepUsage], Awaitable[None]] | None,
+    ) -> str | None:
         """Summarise an excerpt on the background tier (the one async summary call).
 
         Spec P9: internal compaction — unread — the background surface (small).
+        R9-299: the call is reported to the run's meter as a ``compaction`` usage, so
+        the owner is charged for it as for a step (D-M3-1).
+
+        R9-335 review: with the budget at half the window this one call can carry
+        hundreds of thousands of tokens, so it can fail where small summaries did not.
+        A failure costs the step its compaction, never the run: ``None`` is returned
+        and the failure logged by error class only (no model ids, no content). A call
+        that raised returned no usage, so there is nothing to meter; a paid but empty
+        summary is metered, then treated as failed. The meter itself stays outside the
+        guard, so a meter that stops the run (credits exhausted) still stops it.
         """
-        backend = self._tiers.get(tier_for("background"))
         rendered = "\n".join(f"{m.role}: {m.content}" for m in messages)
         prompt = [self._system(_SUMMARISE_INSTRUCTION), self._user(rendered)]
-        response = await backend.chat(prompt)
-        return response.content.strip()
+        try:
+            backend = self._tiers.get(tier_for("background"))
+            response = await backend.chat(prompt)
+        except Exception as exc:  # noqa: BLE001 - a failed summary must not end the run
+            _logger.warning(
+                "agentic compaction summary failed; skipping compaction this step "
+                "step={step} error={error}",
+                step=step,
+                error=type(exc).__name__,
+            )
+            return None
+        await _report(on_step_usage, _usage_of(step, backend, response, call="compaction"))
+        summary = response.content.strip()
+        if not summary:
+            _logger.warning(
+                "agentic compaction summary failed; skipping compaction this step "
+                "step={step} error=empty_summary",
+                step=step,
+            )
+            return None
+        return summary
 
-    async def _safe_best_effort_summary(self, context: list[ConversationMessage]) -> str | None:
+    async def _end_on_summary(
+        self,
+        context: list[ConversationMessage],
+        steps: list[Step],
+        on_step_usage: Callable[[StepUsage], Awaitable[None]] | None,
+    ) -> str:
+        """The best-effort summary a run ends on without a final answer, cleaned."""
+        return self._clean_output(
+            await self._best_effort_summary(
+                context, step=len(steps) - 1, on_step_usage=on_step_usage
+            )
+        )
+
+    async def _step_call(
+        self,
+        backend: ChatBackend,
+        context: list[ConversationMessage],
+        step_num: int,
+        *,
+        has_run: bool,
+    ) -> tuple[ChatResponse, bool]:
+        """One step's model call; once the run is under way, nothing back is an empty step.
+
+        A model chain raises :class:`EmptyCompletionError` when its model returns nothing
+        (after its retries), where a bare backend returned an empty response. Since a lone
+        tier backend is a chain of one (R9-336), that raise would end a run that has done
+        work as ERROR, and a task leg would retry it and rerun its tool calls. So once a
+        step has run, the empty answer is given back as the empty response a bare backend
+        returned: the loop takes it as a reasoning step and nudges the model on, bounded
+        by ``max_steps``, as it always did. A first step with nothing done still raises.
+
+        Returns:
+            The step's response, and whether it is such a stand-in for nothing (the run
+            counts those to stop a model that has stopped answering).
+        """
+        try:
+            return await backend.chat(context, tools=self._toolbox.get_specs()), False
+        except EmptyCompletionError as exc:
+            if not has_run:
+                raise
+            _logger.warning(
+                "agentic step {step} came back empty; continuing as a reasoning step",
+                step=step_num,
+            )
+            empty = ChatResponse(
+                content="",
+                tool_calls=[],
+                usage=TokenUsage(prompt_tokens=0, completion_tokens=0, total_tokens=0),
+                model=exc.context.get("model", backend.model_name),
+                provider=exc.context.get("provider", backend.provider_name),
+                latency_ms=0.0,
+            )
+            return empty, True
+
+    async def _safe_best_effort_summary(
+        self,
+        context: list[ConversationMessage],
+        *,
+        step: int,
+        on_step_usage: Callable[[StepUsage], Awaitable[None]] | None,
+    ) -> str | None:
         """:meth:`_best_effort_summary`, but a failure yields ``None`` instead of raising.
 
         Used on the cancellation path (R9-109), where the run is already ending and the
@@ -914,17 +1209,68 @@ class AgenticLoop:
         cancellation is exactly when the environment is least healthy (a tripped
         wall-clock box, a draining worker). Max-steps keeps the unguarded call, because
         there the summary IS the deliverable and a failure should surface.
+
+        R9-299: the call is metered like a step. A meter that raises here is logged and
+        the salvage is kept: the model has already been paid for the summary, and
+        dropping it would cost the owner the work as well as the call.
         """
         try:
-            return await self._best_effort_summary(context)
+            backend, response = await self._best_effort_summary_call(context)
         except Exception as exc:  # noqa: BLE001 - salvage is strictly optional
             _logger.info(
                 "cancellation summary failed; ending without one ({error})", error=str(exc)
             )
             return None
+        await self._report_summary(step, backend, response, on_step_usage)
+        return response.content.strip()
 
-    async def _best_effort_summary(self, context: list[ConversationMessage]) -> str:
-        """Best-effort summary at max-steps, generated on the frontier tier (§4.1)."""
+    async def _best_effort_summary(
+        self,
+        context: list[ConversationMessage],
+        *,
+        step: int,
+        on_step_usage: Callable[[StepUsage], Awaitable[None]] | None,
+    ) -> str:
+        """Best-effort summary at max-steps, generated on the frontier tier (§4.1).
+
+        R9-299: reported to the run's meter as a ``summary`` usage. The model call itself
+        is unguarded (a failure surfaces, as before), but a meter that raises is logged
+        and the summary is kept, as on the cancellation path: it is the run's
+        deliverable and the model has already been paid for it.
+
+        R9-336: a summary that comes back empty is not a failure. A bare backend returned
+        it as an empty summary and the run ended MAX_STEPS_REACHED; a model chain (which
+        a lone tier backend now is) raises :class:`EmptyCompletionError` instead, and the
+        run keeps ending MAX_STEPS_REACHED, with no summary.
+        """
+        try:
+            backend, response = await self._best_effort_summary_call(context)
+        except EmptyCompletionError:
+            _logger.warning("best-effort summary came back empty; ending without one")
+            return ""
+        await self._report_summary(step, backend, response, on_step_usage)
+        return response.content.strip()
+
+    @staticmethod
+    async def _report_summary(
+        step: int,
+        backend: ChatBackend,
+        response: ChatResponse,
+        on_step_usage: Callable[[StepUsage], Awaitable[None]] | None,
+    ) -> None:
+        """Meter a best-effort summary; a meter that raises never costs the summary."""
+        try:
+            await _report(on_step_usage, _usage_of(step, backend, response, call="summary"))
+        except Exception as exc:  # noqa: BLE001 - the summary outlives its meter
+            _logger.warning(
+                "best-effort summary could not be metered; keeping it ({error})",
+                error=str(exc),
+            )
+
+    async def _best_effort_summary_call(
+        self, context: list[ConversationMessage]
+    ) -> tuple[ChatBackend, ChatResponse]:
+        """The best-effort summary's model call, and the backend it went to."""
         try:
             backend = self._tiers.get("frontier")
         except TierNotConfiguredError:
@@ -937,8 +1283,7 @@ class AgenticLoop:
             ),
             self._user(rendered),
         ]
-        response = await backend.chat(prompt)
-        return response.content.strip()
+        return backend, await backend.chat(prompt)
 
     # ----- use_skill intercept (D-04-10 / D-06-9) --------------------------
 

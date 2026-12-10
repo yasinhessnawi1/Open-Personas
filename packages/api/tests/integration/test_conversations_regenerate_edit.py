@@ -298,7 +298,7 @@ def test_regenerate_bills_the_new_turn_normally(
 
     The harness's scripted ``_RecordingLoop`` (unlike the REAL ``ConversationLoop``
     ``test_m2_cost_e2e.py`` drives) carries no ``last_turn_cost_cents`` — exactly
-    the pre-existing ``unpriced``/legacy-loop shape ``ChatTurnRegistry._turn_charge``
+    the pre-existing ``unpriced``/legacy-loop shape ``TurnCharger.price``
     already documents, which flat-floor-charges ``credits_per_turn`` via the SAME
     ``policy.deduct`` call every REAL turn goes through (the app's real,
     cloud-edition-default ``MeteredCreditsPolicy``). Reads the ``credits`` table
@@ -645,6 +645,7 @@ async def test_regenerate_409_when_a_turn_is_active_supersedes_nothing(
 
     with pytest.raises(TurnAlreadyActiveError):
         await chat_service.regenerate_turn(
+            long_op_instance="api",
             rls_engine=engine,
             sink=sink,
             registry=registry,
@@ -709,6 +710,7 @@ async def test_edit_409_when_a_turn_is_active_supersedes_nothing(
 
     with pytest.raises(TurnAlreadyActiveError):
         await chat_service.edit_and_rerun_turn(
+            long_op_instance="api",
             rls_engine=engine,
             sink=sink,
             registry=registry,

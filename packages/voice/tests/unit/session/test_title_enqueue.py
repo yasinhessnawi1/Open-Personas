@@ -65,8 +65,8 @@ def test_writer_builds_the_canonical_title_payload_and_inserts_it() -> None:
     assert params["owner_id"] == "owner-1"
     assert params["idempotency_key"] == "title:call-1:6"
     payload = json.loads(params["payload"])
-    assert payload["conversation_id"] == "call-1"
-    assert payload["threshold"] == 6
+    # Exactly the two fields: a call job never carries the web edit field (R9-317).
+    assert payload == {"conversation_id": "call-1", "threshold": 6}
     # The params it binds are exactly the columns it claims to INSERT.
     assert set(params) == INSERTED_COLUMNS
 

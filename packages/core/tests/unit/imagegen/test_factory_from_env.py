@@ -147,7 +147,7 @@ class TestImageCaseA_ModelsOnly:
         assert [b.provider_name for b in backend.backends] == ["nvidia", "fal"]
         assert [b.model_name for b in backend.backends] == ["flux.2-klein-4b", "flux-1.1-pro"]
 
-    def test_length_one_bypasses_wrapper(
+    def test_length_one_is_a_one_member_chain(
         self,
         monkeypatch: pytest.MonkeyPatch,
         stub_image_backends: dict[str, types.ModuleType],
@@ -157,7 +157,8 @@ class TestImageCaseA_ModelsOnly:
         monkeypatch.setenv("PERSONA_NVIDIA_API_KEY", "nvapi-test")
 
         backend = load_image_backend_from_env()
-        assert not isinstance(backend, MultiModelImageBackend)
+        assert isinstance(backend, MultiModelImageBackend)
+        assert len(backend.backends) == 1  # R9-336: a chain of one, its only retry layer
         assert backend.provider_name == "nvidia"
         assert backend.model_name == "flux.2-klein-4b"
 
@@ -168,7 +169,7 @@ class TestImageCaseA_ModelsOnly:
 
 
 class TestImageCaseB_TripletOnly:
-    def test_triplet_only_builds_bare_backend(
+    def test_triplet_only_builds_a_one_member_chain(
         self,
         monkeypatch: pytest.MonkeyPatch,
         stub_image_backends: dict[str, types.ModuleType],
@@ -179,7 +180,8 @@ class TestImageCaseB_TripletOnly:
         monkeypatch.setenv("PERSONA_IMAGEGEN_API_KEY", "sk-test")
 
         backend = load_image_backend_from_env()
-        assert not isinstance(backend, MultiModelImageBackend)
+        assert isinstance(backend, MultiModelImageBackend)
+        assert len(backend.backends) == 1  # R9-336: a chain of one, its only retry layer
         assert backend.provider_name == "openai"
         assert backend.model_name == "gpt-image-1"
 
@@ -341,9 +343,10 @@ class TestImageUnset:
         _clear_imagegen_env(monkeypatch)
         # No env vars set → ImageBackendConfig.from_env() yields the default
         # provider=openrouter with api_key=None. The stub doesn't fail on missing
-        # key, so we just verify the bare-single path is taken.
+        # key, so we just verify the single-backend path is taken (R9-336: a chain of one).
         backend = load_image_backend_from_env()
-        assert not isinstance(backend, MultiModelImageBackend)
+        assert isinstance(backend, MultiModelImageBackend)
+        assert len(backend.backends) == 1  # R9-336: a chain of one, its only retry layer
         assert backend.provider_name == "openrouter"
 
 
@@ -365,8 +368,9 @@ class TestImageOpenRouterFreeModeDrop:
         monkeypatch.setenv("PERSONA_NVIDIA_API_KEY", "nvapi-test")
 
         backend = load_image_backend_from_env(openrouter_subscription_mode="free")
-        # openrouter dropped → only nvidia survives → length-1 bare backend.
-        assert not isinstance(backend, MultiModelImageBackend)
+        # openrouter dropped → only nvidia survives → a chain of one (R9-336).
+        assert isinstance(backend, MultiModelImageBackend)
+        assert len(backend.backends) == 1  # R9-336: a chain of one, its only retry layer
         assert backend.provider_name == "nvidia"
 
     def test_paid_mode_keeps_openrouter(

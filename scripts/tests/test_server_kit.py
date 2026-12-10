@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import os
 import re
 import shlex
 import shutil
@@ -99,6 +100,9 @@ FIXED_VALUES = {
     "false",
     "persona",
     "https://acme-staging-v02.api.letsencrypt.org/directory",
+    # R9-313: api.env's shutdown bounds (WORKER_DRAIN_SECONDS, the shutdown budget).
+    "12",
+    "20",
     # The web's origins on Vercel (owner, 2026-11-07): api.env and voice.env CORS.
     "https://openpersonas.si,https://app.openpersonas.si,https://www.openpersonas.si",
 }
@@ -316,6 +320,72 @@ def test_the_api_cannot_be_scaled_out() -> None:
     api = _compose()["services"]["api"]
     assert api["container_name"] == "open-persona-api"
     assert api["deploy"]["replicas"] == 1
+
+
+def _seconds(value: str) -> float:
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)s", value)
+    assert match is not None, value
+    return float(match.group(1))
+
+
+def test_the_api_shutdown_fits_inside_its_stop_grace() -> None:
+    """R9-313: uvicorn's grace plus the lifespan budget end before SIGKILL, with room to exit.
+
+    Docker sends SIGKILL at ``stop_grace_period``. Uvicorn waits ``--timeout-graceful-shutdown``
+    for open requests, then the lifespan spends ``PERSONA_API_SHUTDOWN_BUDGET_SECONDS``. The
+    slow closers get that budget less the first phase's cap and the final reserve, and the
+    worker's drain and the run and chat-turn bounds must all fit in what they get.
+    """
+    from persona_api.background import shutdown  # noqa: PLC0415
+    from persona_api.config import (  # noqa: PLC0415
+        DEFAULT_CHAT_TURN_SHUTDOWN_TIMEOUT_S,
+        DEFAULT_RUN_SHUTDOWN_TIMEOUT_S,
+        DEFAULT_SHUTDOWN_BUDGET_S,
+    )
+
+    grace = _seconds(_compose()["services"]["api"]["stop_grace_period"])
+    cmd = (ROOT / "packages" / "api" / "Dockerfile").read_text(encoding="utf-8")
+    graceful = re.search(r'"--timeout-graceful-shutdown",\s*"(\d+)"', cmd)
+    assert graceful is not None, "uvicorn would wait for an open SSE stream until SIGKILL"
+    env = dict(_template("api"))
+    budget = float(env["PERSONA_API_SHUTDOWN_BUDGET_SECONDS"])
+    drain = float(env["WORKER_DRAIN_SECONDS"])
+    closers = budget - shutdown.PRE_CLOSE_CAP_S - shutdown.FINAL_RESERVE_S
+
+    assert float(graceful.group(1)) + budget <= grace - 5, "no room left for the process exit"
+    assert float(graceful.group(1)) + DEFAULT_SHUTDOWN_BUDGET_S <= grace - 5
+    assert closers > drain
+    assert closers > DEFAULT_CHAT_TURN_SHUTDOWN_TIMEOUT_S
+    assert closers > DEFAULT_RUN_SHUTDOWN_TIMEOUT_S
+
+
+def test_the_code_defaults_are_the_server_values() -> None:
+    """Round 3 N2: an existing host keeps its old api.env, so production runs on the CODE
+    defaults, not on this template. They must be the same values, so a revert of either one
+    (the 270 s drain coming back) fails here."""
+    from persona_api.config import (  # noqa: PLC0415
+        DEFAULT_SHUTDOWN_BUDGET_S,
+        DEFAULT_WORKER_DRAIN_SECONDS,
+        APIConfig,
+    )
+
+    env = dict(_template("api"))
+    assert float(env["WORKER_DRAIN_SECONDS"]) == DEFAULT_WORKER_DRAIN_SECONDS
+    assert float(env["PERSONA_API_SHUTDOWN_BUDGET_SECONDS"]) == DEFAULT_SHUTDOWN_BUDGET_S
+    fields = APIConfig.model_fields
+    assert fields["worker_drain_seconds"].default == DEFAULT_WORKER_DRAIN_SECONDS
+    assert fields["shutdown_budget_seconds"].default == DEFAULT_SHUTDOWN_BUDGET_S
+
+
+def test_render_passes_the_shutdown_bounds_through_unchanged() -> None:
+    """Fixed values, never copied from .env, where a dev 270 s drain would be cut by SIGKILL."""
+    render = _load_render()
+    for name in ("WORKER_DRAIN_SECONDS", "PERSONA_API_SHUTDOWN_BUDGET_SECONDS"):
+        value = dict(_template("api"))[name]
+        dotenv = {name: "270"}
+        assert render.resolve(
+            name, value, dotenv, livekit="selfhosted", chains_from_dotenv=False
+        ) == (value, "fixed")
 
 
 def test_host_network_only_for_caddy_and_livekit() -> None:
@@ -971,11 +1041,120 @@ def test_the_erasure_check_reports_failed_and_long_unfinished_erasures() -> None
     assert "state = 'failed'" in check
     assert "state <> 'complete'" in check
     assert 'STALL_MINUTES="${OP_ERASURE_STALL_MINUTES:-15}"' in check
-    assert "exit 1" in check
+    assert "status=1" in check
+    assert 'exit "${status}"' in check
     timer = (KIT / "systemd" / "open-persona-erasurecheck.timer").read_text(encoding="utf-8")
     assert "OnCalendar=hourly" in timer
     provision = (KIT / "bin" / "provision.sh").read_text(encoding="utf-8")
     assert "open-persona-erasurecheck.timer" in provision.split("systemctl enable --now", 1)[1]
+
+
+# The stub compose.sh answers by the query it is sent: ``FAIL`` exits 1, anything else is echoed.
+_ERASURE_STUB = b"""#!/usr/bin/env bash
+here="$(dirname "$0")"
+sql="${@: -1}"
+printf '%s\n' "${sql}" >> "${here}/asked"
+case "${sql}" in
+  *information_schema*) answer="${STUB_COLUMN}" ;;
+  *"FROM personas"*) answer="${STUB_ABANDONED}" ;;
+  *"FROM erasures"*) answer="${STUB_STALLED}" ;;
+  *) answer=FAIL ;;
+esac
+[ "${answer}" = FAIL ] && exit 1
+echo "${answer}"
+"""
+_ABANDONED_SQL = (
+    "SELECT count(*) FROM personas WHERE NOT create_complete"
+    " AND created_at < now() - interval '30 minutes'"
+)
+
+
+def _run_erasure_check(
+    tmp_path: Path, *, stalled: str, column: str, abandoned: str
+) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    """Run erasurecheck.sh beside a stub compose.sh; return the result and each SQL it sent."""
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("bash unavailable")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    shutil.copy(KIT / "bin" / "erasurecheck.sh", bin_dir / "erasurecheck.sh")
+    (bin_dir / "compose.sh").write_bytes(_ERASURE_STUB)
+    (bin_dir / "compose.sh").chmod(0o755)
+    env = {
+        **os.environ,
+        "STUB_STALLED": stalled,
+        "STUB_COLUMN": column,
+        "STUB_ABANDONED": abandoned,
+    }
+    result = subprocess.run(
+        [bash, str(bin_dir / "erasurecheck.sh")],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    asked = bin_dir / "asked"
+    sent = asked.read_text(encoding="utf-8").splitlines() if asked.exists() else []
+    return result, sent
+
+
+@pytest.mark.parametrize(
+    ("stalled", "column", "abandoned", "code", "said"),
+    [
+        ("0", "1", "0", 0, ["no stalled erasures and no abandoned persona creates"]),
+        ("2", "1", "0", 1, ["2 erasure(s) failed or unfinished for 15+ minutes"]),
+        ("0", "1", "3", 1, ["3 persona create(s) unfinished for 30+ minutes"]),
+        (
+            "2",
+            "1",
+            "1",
+            1,
+            ["2 erasure(s) failed", "1 persona create(s) unfinished for 30+ minutes"],
+        ),
+        ("", "1", "0", 1, ["could not count stalled erasures"]),
+    ],
+    ids=["clean", "stalled", "abandoned", "both", "empty answer"],
+)
+def test_the_erasure_check_alerts_on_an_abandoned_persona_create(
+    tmp_path: Path, stalled: str, column: str, abandoned: str, code: int, said: list[str]
+) -> None:
+    """R9-293 round 2 LOW-3: a create left unfinished past twice the sweep's grace alerts."""
+    result, sent = _run_erasure_check(tmp_path, stalled=stalled, column=column, abandoned=abandoned)
+    assert result.returncode == code, result.stderr
+    for line in said:
+        assert line in result.stdout + result.stderr
+    assert _ABANDONED_SQL in sent
+    assert any("FROM erasures WHERE state = 'failed'" in sql for sql in sent)
+
+
+@pytest.mark.parametrize(
+    ("stalled", "abandoned", "kept", "failed"),
+    [
+        ("FAIL", "3", "3 persona create(s) unfinished", "could not count stalled erasures"),
+        ("2", "FAIL", "2 erasure(s) failed", "could not count abandoned persona creates"),
+    ],
+    ids=["stalled count fails", "abandoned count fails"],
+)
+def test_one_failing_count_never_hides_the_other(
+    tmp_path: Path, stalled: str, abandoned: str, kept: str, failed: str
+) -> None:
+    """R9-293 round 3, Finding 5: each count is its own psql call, so both are reported."""
+    result, sent = _run_erasure_check(tmp_path, stalled=stalled, column="1", abandoned=abandoned)
+    assert result.returncode == 1
+    assert kept in result.stderr
+    assert failed in result.stderr
+    assert len(sent) == 3, "stalled, the column check and abandoned, one call each"
+
+
+def test_the_erasure_check_skips_the_abandoned_count_before_migration_069(
+    tmp_path: Path,
+) -> None:
+    """Round 3, Finding 5: mid-deploy, before migrate adds the column, there is no false alarm."""
+    result, sent = _run_erasure_check(tmp_path, stalled="0", column="0", abandoned="FAIL")
+    assert result.returncode == 0, result.stderr
+    assert "not migrated yet" in result.stdout
+    assert _ABANDONED_SQL not in sent, "the count is never sent against a missing column"
 
 
 def _systemctl_enables(script: str) -> list[list[str]]:

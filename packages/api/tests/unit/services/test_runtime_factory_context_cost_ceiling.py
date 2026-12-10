@@ -128,14 +128,53 @@ async def test_a_configured_ceiling_is_the_one_the_loop_uses(
 
 
 @pytest.mark.asyncio
-async def test_without_a_config_the_loop_gets_the_ruled_default(
+async def test_without_a_config_the_ceiling_follows_the_compaction_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A factory built without api settings (the CLI, tests) still guards: the default is
-    the ruled 12,000, so the guard is on everywhere rather than only where settings happen
-    to be wired."""
+    """R9-335: a factory built without api settings (the CLI, tests) still guards, but at
+    the compaction budget the loop passes rather than a fixed number, so pruning never
+    trims before compaction would fire."""
     loop = await _loop_from(None, monkeypatch)
     pruner = _pruner(loop)
+    expensive = _expensive_context()
+    size = pruner.size(expensive)
 
-    assert pruner.should_prune(_expensive_context()) is True
-    assert pruner._ceiling == DEFAULT_COST_CEILING_TOKENS  # noqa: SLF001 (the number itself)
+    assert pruner.ceiling(64_000) == 64_000
+    assert pruner.should_prune(expensive, budget=size + 1) is False
+    assert pruner.should_prune(expensive, budget=size - 1) is True
+
+
+@pytest.mark.asyncio
+async def test_an_unset_setting_follows_the_compaction_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("PERSONA_API_AGENTIC_CONTEXT_COST_CEILING_TOKENS", raising=False)
+    config = APIConfig()
+    loop = await _loop_from(config, monkeypatch)
+
+    assert config.agentic_context_cost_ceiling_tokens is None
+    assert _pruner(loop).ceiling(64_000) == 64_000
+
+
+@pytest.mark.asyncio
+async def test_an_env_file_that_still_says_12000_keeps_a_fixed_12000(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The old default, written out explicitly, stays a fixed ceiling whatever the budget."""
+    monkeypatch.setenv("PERSONA_API_AGENTIC_CONTEXT_COST_CEILING_TOKENS", "12000")
+    config = APIConfig()
+    loop = await _loop_from(config, monkeypatch)
+
+    assert config.agentic_context_cost_ceiling_tokens == DEFAULT_COST_CEILING_TOKENS
+    assert _pruner(loop).ceiling(64_000) == DEFAULT_COST_CEILING_TOKENS
+    assert _pruner(loop).should_prune(_expensive_context(), budget=10**9) is True
+
+
+@pytest.mark.asyncio
+async def test_a_zero_ceiling_in_the_env_still_disables_pruning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PERSONA_API_AGENTIC_CONTEXT_COST_CEILING_TOKENS", "0")
+    loop = await _loop_from(APIConfig(), monkeypatch)
+
+    assert _pruner(loop).should_prune(_expensive_context(), budget=1) is False

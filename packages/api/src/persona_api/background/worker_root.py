@@ -83,6 +83,7 @@ from persona_api.initiative.deferred_flush import (
     register_initiative_deferred_flush_handler,
 )
 from persona_api.initiative.delivery import InitiativeDeliveryExecutor
+from persona_api.initiative.disclosures import PgDisclosureStore
 from persona_api.initiative.handler import (
     InitiativeScanHandler,
     read_initiative_dial,
@@ -111,6 +112,9 @@ from persona_api.jobs.handlers.consolidation import (
     enqueue_graph_consolidation,
     register_graph_consolidation_handler,
 )
+from persona_api.jobs.handlers.conversation_memory_forget import (
+    register_conversation_memory_forget_handler,
+)
 from persona_api.jobs.handlers.episodic_consolidation import (
     build_core_block_refresher,
     register_episodic_consolidation_handler,
@@ -137,7 +141,7 @@ from persona_api.jobs.worker import build_worker
 from persona_api.schedules.store import ScheduleStore
 from persona_api.schedules.tick import build_scheduler_tick
 from persona_api.schedules.tombstones import ScheduleTombstoneStore
-from persona_api.services import persona_service
+from persona_api.services import chat_service, persona_service
 from persona_api.services.forget_graph import ForgetReleaser
 from persona_api.services.model_tiers import plan_scoped_background_backend
 from persona_api.services.notifications_service import publish_task_updated
@@ -302,6 +306,11 @@ def build_worker_registry(
         # R9-284 review H2: a synthesis past its read writes nothing for an erased persona.
         # On the RLS engine, inside the job owner's scope.
         persona_exists=functools.partial(persona_service.persona_exists, rls_engine),
+        # R9-253: a tagged (or means-dropped) candidate records the durable disclosure fact
+        # before any merge, so a forgotten tagged node never un-gates its interaction.
+        disclosures=PgDisclosureStore(rls_engine),
+        # R9-304 review: a link lost to a conversation forget between writes stops quietly.
+        conversation_exists=functools.partial(chat_service.conversation_exists, rls_engine),
     )
     registry = JobRegistry()
 
@@ -484,6 +493,16 @@ def build_worker_registry(
             ),
             floor=config.agentic_credit_floor,
         )
+    # R9-311: a conversation deleted with forget_memory commits this job with its row delete,
+    # so its episodic memory is forgotten even when the request's own forget failed. On the
+    # owner-scoped memory transport, like the engine above. Registered whenever there is a
+    # memory backend; the route enqueues only when this worker carries the type.
+    if memory_backend is not None:
+        register_conversation_memory_forget_handler(
+            registry,
+            backend=memory_backend,
+            audit_logger=build_audit_logger(config, rls_engine),
+        )
     # Event triggers (Spec A7, T6) — env-gated at the composition root
     # (PERSONA_EVENT_TRIGGERS_ENABLED, default OFF — the A5 criterion-9 posture; OFF ⇒ the leg
     # handler is byte-identical to pre-A7). When enabled, a leg's completion emits its A2
@@ -580,6 +599,39 @@ def build_worker_registry(
         )
 
         register_auto_topup_handler(registry, rls_engine=rls_engine, gateway=_stripe_gateway)
+
+    # Spec A9 (A9-D-5/D-7): the ``delegated_turn`` tenant, voice's confirmed spoken ask
+    # executed on the frontier chat pipeline through the ONE audited path (the same loop the
+    # task-leg tenant + interactive chat use). Built-but-inert until voice enqueues: the only
+    # switch is the voice-side ``PERSONA_VOICE_DELEGATION_ENABLED``, read by the voice process,
+    # so the worker registers on its own dependencies alone. Needs a memory backend for the
+    # origination failure notifier (as the task-leg digest does); a backend-less worker path
+    # simply does not register it (no delegation without a backend).
+    #
+    # At FUNCTION scope on purpose (R9-340), like the auto-top-up tenant above: this block
+    # first lived inside the ``initiative_settings.enabled`` branch, so with initiative off
+    # and voice delegation on, every delegated turn dead-lettered as an unknown job type.
+    #
+    # R9-344: whether a started worker carries this handler is read off its registered types
+    # at the app root (``delegation_readiness``), which alerts when a voice service is
+    # configured and nothing in the process will run these jobs.
+    if memory_backend is not None and runtime_factory is not None:
+        _register_delegated_turn_tenant(
+            registry,
+            rls_engine=rls_engine,
+            runtime_factory=runtime_factory,
+            memory_backend=memory_backend,
+            edition=edition,
+            audit_root=Path(config.audit_root),
+            config=config,
+            # Spec M5: a crossing charge enqueues the auto-top-up job only where its
+            # tenant is registered (billing active), as the voice writer's jobs are.
+            auto_topup_enabled=_stripe_gateway is not None,
+            # R9-344: a failed delegated turn reaches an open tab live and the connector
+            # channel the conversation lives on, as the task-leg tenant's failures do.
+            live_sessions=live_sessions,
+            channels=channels,
+        )
 
     initiative_settings = InitiativeSettings()
     warn_renamed_initiative_settings()
@@ -713,21 +765,6 @@ def build_worker_registry(
                 floor=config.agentic_credit_floor,
             ),
         )
-        # Spec A9 (A9-D-5/D-7): the ``delegated_turn`` tenant — voice's confirmed spoken ask
-        # executed on the frontier chat pipeline through the ONE audited path (the same loop the
-        # task-leg tenant + interactive chat use). Built-but-inert until voice enqueues (gated on
-        # the voice-side ``delegation_enabled``); the create rides the unchanged origination svc.
-        # Needs a memory backend for the origination failure notifier (as the task-leg digest does);
-        # a backend-less worker path simply does not register it (no delegation without a backend).
-        if memory_backend is not None and runtime_factory is not None:
-            _register_delegated_turn_tenant(
-                registry,
-                rls_engine=rls_engine,
-                runtime_factory=runtime_factory,
-                memory_backend=memory_backend,
-                edition=edition,
-                audit_root=Path(config.audit_root),
-            )
         # Door (b) of A7 — the ``event_candidate`` job feeds this SAME pipeline (A7-D-5). Double-
         # gated: it needs BOTH initiative enabled (there is a pipeline to submit into) AND
         # event-triggers enabled (a dispatcher enqueues into it). The wellbeing gate (layer a of
@@ -763,6 +800,17 @@ def build_worker_registry(
                 sink=pipeline,
                 wellbeing=ApiEventWellbeingCheck(graph_store, rls_engine),
                 audit=_event_candidate_audit,
+                # R9-317 item 5: the producer and the grounding judge are owner-billed on
+                # the scan's policy, engine and pricing, with no minimum (D-ORCH-12-08-b),
+                # behind the scan's own pause and dial gates (no spend when either is off).
+                credits_policy=build_credits_policy(config),
+                rls_engine=rls_engine,
+                cost_source=(
+                    runtime_factory.metadata_resolver if runtime_factory is not None else None
+                ),
+                floor=0,
+                pause_check=kill_switch.is_owner_autonomy_paused,
+                dial_reader=_dial_reader,
             )
     # Avatar generation (Spec A0 T9 → completed at R9-013, default path since the
     # cutover-flag retirement): the durable avatar tenant, create and regenerate.
@@ -1314,19 +1362,41 @@ def _register_delegated_turn_tenant(
     memory_backend: Backend,
     edition: object | None,
     audit_root: Path,
+    config: APIConfig,
+    auto_topup_enabled: bool,
+    live_sessions: LiveSessionRegistry | None = None,
+    channels: ChannelDeliverers | None = None,
 ) -> None:
-    """Register the A9 ``delegated_turn`` handler over the real origination composition (A9-D-5)."""
+    """Register the A9 ``delegated_turn`` handler over the real origination composition (A9-D-5).
+
+    R9-315: the handler charges each turn through the chat turn's charge, built from the
+    same ``APIConfig`` knobs as the chat registry and the edition's credits policy, without
+    the per-turn floor (D-ORCH-12-08-a). A charge that crosses the low-balance line enqueues
+    the auto-top-up job when ``auto_topup_enabled`` (its tenant is registered); the handler
+    never calls Stripe itself.
+
+    R9-344: ``live_sessions`` and ``channels`` go to the origination composition, so the
+    failure notifier the create and steering doors share delivers a failed delegated turn
+    to an open tab live and on the connector channel, the reach the task-leg tenant's
+    notifiers already have. ``None`` for either is the persist-only / web-only floor.
+    """
     from persona_api.config import Edition
-    from persona_api.jobs.handlers.delegated_turn import register_delegated_turn_handler
+    from persona_api.jobs.handlers.delegated_turn import (
+        queue_topup_trigger,
+        register_delegated_turn_handler,
+    )
     from persona_api.services.task_origination_composition import (
         compose_task_origination_services,
     )
+    from persona_api.services.turn_charge import DELEGATED_TURN_REASON, build_turn_charger
 
     services = compose_task_origination_services(
         rls_engine=rls_engine,
         memory_backend=memory_backend,
         edition=edition if isinstance(edition, Edition) else Edition.community,
         audit_root=audit_root,
+        live_sessions=live_sessions,
+        channels=channels,
     )
     register_delegated_turn_handler(
         registry,
@@ -1334,6 +1404,14 @@ def _register_delegated_turn_tenant(
         origination_service=services.origination,
         steering_service=services.steering,
         rls_engine=rls_engine,
+        turn_charger=build_turn_charger(
+            config=config,
+            credits_policy=build_credits_policy(config),
+            rls_engine=rls_engine,
+            reason=DELEGATED_TURN_REASON,
+            floored=False,
+        ),
+        topup_trigger=queue_topup_trigger(JobQueue(rls_engine)) if auto_topup_enabled else None,
     )
 
 

@@ -253,6 +253,8 @@ class NvidiaImageBackend:
                 api_key=self._api_key,
                 base_url=self._base_url_b,
                 timeout=self._timeout,
+                # D-20-10 (R9-336): SDK retries OFF; the image chain decides retries.
+                max_retries=0,
             )
 
         _LOG.debug(

@@ -30,17 +30,21 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Literal, cast
 
 from persona.errors import PersonaError, PersonaNotFoundError
+from persona.graph.errors import GraphNodeBusyError
 from persona.logging import get_logger
 from persona.schema.conversation import Conversation, ConversationMessage
-from sqlalchemy import delete, func, insert, over, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import delete, func, insert, over, select
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from persona_api.db.engine import aware_utc
 from persona_api.db.models import conversations as conversations_t
 from persona_api.db.models import messages as messages_t
+from persona_api.db.models import persona_complete
 from persona_api.db.models import personas as personas_t
 from persona_api.errors import ConversationNotFoundError
+from persona_api.services import conversation_memory_forget as memory_forget
 from persona_api.services import document_service, image_service
+from persona_api.services import forget_conversation_graph as forget_graph
 from persona_api.services.message_metadata import metadata_from_channel
 
 if TYPE_CHECKING:
@@ -49,7 +53,6 @@ if TYPE_CHECKING:
 
     from persona.backends import StreamChunk
     from persona.sandbox.result import SandboxFile
-    from persona.stores.episodic import EpisodicStore
     from persona_runtime.agentic.events import RunEvent
     from persona_runtime.images import TurnImage
     from persona_runtime.loop import ConversationLoop
@@ -57,10 +60,14 @@ if TYPE_CHECKING:
     from sqlalchemy import Connection, Engine
 
     from persona_api.background.chat_turn_worker import ChatTurnHandle, ChatTurnRegistry
-    from persona_api.realtime.channel import UserEventChannel
+    from persona_api.jobs.queue import JobQueue
     from persona_api.schemas import ChannelContext
     from persona_api.schemas import ImageRef as ImageRefSchema
     from persona_api.services.chat_turn_sink import MessagesTurnSink
+    from persona_api.services.conversation_memory_forget import (
+        EpisodicForgetStore,
+        MemoryForgetPlan,
+    )
     from persona_api.storage import FileStorage
 
     # The runtime factory (T10) builds a ConversationLoop for a persona under the
@@ -70,13 +77,13 @@ if TYPE_CHECKING:
 
 __all__ = [
     "create_conversation",
+    "conversation_exists",
     "delete_conversation",
     "edit_and_rerun_turn",
     "get_conversation",
     "list_conversations",
     "get_active_turn",
     "regenerate_turn",
-    "set_title",
     "start_chat_turn",
     "stream_turn",
 ]
@@ -88,14 +95,10 @@ _log = get_logger("api.chat")
 # sound).
 Role = Literal["user", "assistant", "system", "tool"]
 
-# A title builder turns the first user message into a short conversation title.
-TitleBuilder = "Callable[[str], Awaitable[str]]"
 _MAX_TITLE_LEN = 120
 # A short title is a few words; the prompt asks for ≤5, we allow a little slack
 # and hard-cap so a reasoning leak can never become a paragraph-long "title".
 _MAX_TITLE_WORDS = 8
-_FALLBACK_TITLE_WORDS = 6
-_DEFAULT_TITLE = "New conversation"
 
 # R4 T3: substrings that betray the titling INSTRUCTION being echoed back (or a
 # small/background-tier model leaking chain-of-thought about it) instead of an
@@ -121,24 +124,14 @@ _TITLE_ECHO_MARKERS: tuple[str, ...] = (
 )
 
 
-def _fallback_title(first_message: str) -> str:
-    """A sensible title when the model's output is unusable: the first few words
-    of the user's own message, else a neutral default."""
-    words = first_message.split()
-    if not words:
-        return _DEFAULT_TITLE
-    return " ".join(words[:_FALLBACK_TITLE_WORDS])
-
-
 def sanitize_title_candidate(raw: str) -> str | None:
-    """The strict half of title sanitisation: a cleaned title, or ``None`` when
-    the generation is unusable (R9-020).
+    """Title sanitisation: a cleaned title, or ``None`` when the generation is
+    unusable (R9-020).
 
     Rejects an instruction echo (the R4 bug class), strips wrapping quotes +
     trailing punctuation, and caps the word count + length. Returns ``None``
-    instead of falling back so REFRESH callers (the ``title_refresh`` job) can
-    keep an existing good title rather than regress it to first-words — the
-    first-turn path composes its fallback via :func:`sanitize_conversation_title`.
+    instead of falling back so the ``title_refresh`` job keeps the existing title
+    rather than regress it to first-words.
     """
     if not raw:
         return None
@@ -154,21 +147,6 @@ def sanitize_title_candidate(raw: str) -> str | None:
     if len(words) > _MAX_TITLE_WORDS:
         cleaned = " ".join(words[:_MAX_TITLE_WORDS])
     return cleaned[:_MAX_TITLE_LEN] or None
-
-
-def sanitize_conversation_title(raw: str, *, first_message: str) -> str:
-    """Turn a title-model's raw output into a safe conversation title (R4 T3).
-
-    Root cause of the reported bug: the titling PROMPT is not stored — a
-    small/background-tier model echoes its own instruction (or leaks reasoning
-    about it) into ``message.content``, and that echo was stored verbatim as the
-    title. This rejects such an echo, strips wrapping quotes + trailing
-    punctuation the prompt asked to avoid, caps the word count, and falls back to
-    the first words of the user's message (or a default) on a bad generation.
-    Always returns a non-empty, human-readable title.
-    """
-    candidate = sanitize_title_candidate(raw)
-    return candidate if candidate is not None else _fallback_title(first_message)
 
 
 # Server-side cap on the last-message preview returned by the LIST endpoint, so
@@ -196,7 +174,9 @@ def create_conversation(
     conv_id = f"conv_{uuid.uuid4().hex}"
     with rls_engine.begin() as conn:
         # Verify the persona is the caller's (RLS would hide it otherwise).
-        exists = conn.execute(select(personas_t.c.id).where(personas_t.c.id == persona_id)).first()
+        exists = conn.execute(
+            select(personas_t.c.id).where(personas_t.c.id == persona_id, persona_complete)
+        ).first()
         if exists is None:
             raise PersonaNotFoundError("persona not found", context={"id": persona_id})
         conn.execute(
@@ -234,10 +214,12 @@ def delete_conversation(
     conversation_id: str,
     forget_memory: bool = False,
     persona_id: str | None = None,
-    episodic_store: EpisodicStore | None = None,
+    episodic_store: EpisodicForgetStore | None = None,
     match_texts: Callable[[str, list[str], float], list[str]] | None = None,
     match_floor: float = 0.80,
-) -> None:
+    graph_forget: Callable[[Connection], dict[str, int]] | None = None,
+    memory_plan: MemoryForgetPlan | None = None,
+) -> dict[str, int]:
     """Delete a conversation (cascades to its messages + turn_logs via FK).
 
     RLS-scoped → a conversation that isn't the caller's is invisible and the
@@ -246,75 +228,120 @@ def delete_conversation(
     ``forget_memory`` (Spec K11, T3, D-K11-9): when ``True``, ALSO forgets the
     episodic memory this conversation produced — opt-in, default ``False`` (a
     plain delete leaves the persona's memory intact, matching prior behaviour
-    byte-for-byte). The cascade unions two matches, both scoped to
-    ``persona_id``'s episodic store:
-
-    - **Exact** — every raw chunk whose ``metadata["conversation_id"]`` equals
-      this conversation's id (stamped at write time by
-      ``ConversationLoop._write_episodic`` / the voice recorder / the
-      origination recorder — every live writer, T3).
-    - **Content-match** — ``match_texts(persona_id, texts, match_floor)`` run
-      over this conversation's own message texts, the fallback for LEGACY
-      chunks written before the stamp existed (the caller wires this to
-      :func:`persona_api.services.memory_service.match_episodic_by_text`,
-      Spec K11 T1's matcher factored out for reuse). ``match_texts`` matches
-      persona-wide, so its result is filtered here to LEGACY chunks only
-      (no ``conversation_id`` key at all) before joining the union — a
-      STAMPED chunk belonging to a *different* conversation must never be
-      swept in just because its text happens to be similar; a stamped chunk
-      for THIS conversation is already covered by the exact-match set above.
+    byte-for-byte). The chunks are those stamped with this conversation's id plus
+    LEGACY (unstamped) ones its message texts content-match through ``match_texts``
+    (:func:`persona_api.services.conversation_memory_forget.episodic_ids`).
 
     ``persona_id``/``episodic_store``/``match_texts`` are only needed when
     ``forget_memory=True``; a missing collaborator (community/no-memory-backend
     edition) makes the cascade a no-op rather than an error — the conversation
     delete itself always proceeds.
+
+    The episodic forget is never left stranded by a failure (R9-311,
+    :mod:`persona_api.services.conversation_memory_forget`). With ``memory_plan.durable`` it is
+    recorded as a job inside the row delete's transaction and run once the row is gone; a
+    failure then is the job's to retry. Without it, it runs before the row delete, so a failure
+    raises with the conversation still in place and the delete can be retried.
+
+    ``graph_forget`` (R9-304): with ``forget_memory``, the step that takes the facts learned
+    from this conversation out of the knowledge graph
+    (:func:`persona_api.services.forget_conversation_graph.forget_conversation_graph`). It runs
+    inside the row delete's transaction, before the delete, so the two commit together: a
+    failure leaves the conversation in place for a retry, and a lost lock wait is raised as
+    :class:`GraphNodeBusyError` (the route's 409). Returns its counts (``{}`` without it).
     """
-    message_texts: list[str] = []
-    if forget_memory:
-        message_texts = _conversation_message_texts(rls_engine, conversation_id)
+    if not forget_memory:
+        return _delete_row(rls_engine, conversation_id, None, None)[0]
+    message_texts = _conversation_message_texts(rls_engine, conversation_id)
+    if persona_id is None or episodic_store is None:
+        return _delete_row(rls_engine, conversation_id, graph_forget, None)[0]
+    durable = memory_plan is not None and memory_plan.durable
+    ids = memory_forget.episodic_ids(
+        episodic_store,
+        persona_id=persona_id,
+        conversation_id=conversation_id,
+        message_texts=message_texts,
+        match_texts=match_texts,
+        match_floor=match_floor,
+    )
+    if not durable:
+        # Before the row: a failure leaves the conversation in place, and asking again finishes.
+        memory_forget.remove(episodic_store, persona_id, ids)
+    record = _bind_record(memory_plan, ids) if memory_plan is not None else None
+    graph_counts, captured = _delete_row(rls_engine, conversation_id, graph_forget, record)
+    # Durable: everything, at once, with the job as the retry. Otherwise: what was written
+    # between the forget above and the row lock.
+    remaining = sorted({*ids, *captured}) if durable else sorted(set(captured) - set(ids))
+    _forget_after_commit(episodic_store, persona_id, conversation_id, remaining, durable=durable)
+    return graph_counts
 
-    with rls_engine.begin() as conn:
-        result = conn.execute(
-            delete(conversations_t)
-            .where(conversations_t.c.id == conversation_id)
-            .returning(conversations_t.c.id)
+
+def _bind_record(plan: MemoryForgetPlan, ids: list[str]) -> Callable[[Connection], list[str]]:
+    """The plan's in-transaction step, with the ids found before the transaction."""
+    return lambda conn: plan.record(conn, ids)
+
+
+def _forget_after_commit(
+    store: EpisodicForgetStore,
+    persona_id: str,
+    conversation_id: str,
+    ids: list[str],
+    *,
+    durable: bool,
+) -> None:
+    """Forget ``ids`` now the row is gone. A failure is logged: the row cannot come back."""
+    try:
+        memory_forget.remove(store, persona_id, ids)
+    except Exception as exc:  # noqa: BLE001 - logged; the durable job retries it
+        _log.warning(
+            "conversation memory forget failed after the delete; {fate} "
+            "conversation={cid} chunks={n} error={err}",
+            fate="the job retries it" if durable else "these chunks stay",
+            cid=conversation_id,
+            n=len(ids),
+            err=type(exc).__name__,
         )
-        if result.first() is None:
-            raise ConversationNotFoundError(
-                "conversation not found", context={"id": conversation_id}
+
+
+def _delete_row(
+    rls_engine: Engine,
+    conversation_id: str,
+    graph_forget: Callable[[Connection], dict[str, int]] | None,
+    record: Callable[[Connection], list[str]] | None,
+) -> tuple[dict[str, int], list[str]]:
+    """The row, after its graph facts and its memory's record, in one transaction (R9-304).
+
+    Returns the graph step's counts and the chunk ids ``record`` captured under the row lock.
+    """
+    try:
+        with rls_engine.begin() as conn:
+            counts = graph_forget(conn) if graph_forget is not None else {}
+            captured = record(conn) if record is not None else []
+            result = conn.execute(
+                delete(conversations_t)
+                .where(conversations_t.c.id == conversation_id)
+                .returning(conversations_t.c.id)
             )
-
-    if forget_memory and persona_id is not None and episodic_store is not None:
-        all_chunks = episodic_store.get_all(persona_id)
-        exact_ids = {
-            chunk.id
-            for chunk in all_chunks
-            if chunk.metadata.get("conversation_id") == conversation_id
-        }
-        content_ids: set[str] = set()
-        if message_texts and match_texts is not None:
-            # Legacy-only: a chunk carrying ANY conversation_id stamp — this
-            # conversation's (already in exact_ids) or another's — is excluded,
-            # so content-match can only ever catch pre-T3, unstamped chunks.
-            stamped_ids = {chunk.id for chunk in all_chunks if "conversation_id" in chunk.metadata}
-            content_ids = {
-                chunk_id
-                for chunk_id in match_texts(persona_id, message_texts, match_floor)
-                if chunk_id not in stamped_ids
-            }
-        forgotten = exact_ids | content_ids
-        if forgotten:
-            episodic_store.remove_documents(persona_id, list(forgotten))
+            if result.first() is None:
+                raise ConversationNotFoundError(
+                    "conversation not found", context={"id": conversation_id}
+                )
+    except OperationalError as exc:
+        if graph_forget is None or not forget_graph.is_busy(exc):
+            raise
+        raise GraphNodeBusyError(
+            "the graph is being reorganised", context={"conversation_id": conversation_id}
+        ) from exc
+    return counts, captured
 
 
-def set_title(*, rls_engine: Engine, conversation_id: str, title: str) -> None:
-    """Set a conversation's title (RLS-scoped; used by the auto-title path)."""
-    with rls_engine.begin() as conn:
-        conn.execute(
-            update(conversations_t)
-            .where(conversations_t.c.id == conversation_id)
-            .values(title=title)
+def conversation_exists(engine: Engine, conversation_id: str) -> bool:
+    """Whether the conversation's row is still there, as the engine's role sees it (R9-304)."""
+    with engine.connect() as conn:
+        found = conn.execute(
+            select(conversations_t.c.id).where(conversations_t.c.id == conversation_id)
         )
+        return found.first() is not None
 
 
 def list_conversations(*, rls_engine: Engine, limit: int, offset: int) -> list[dict[str, object]]:
@@ -580,16 +607,16 @@ async def start_chat_turn(
     conversation_id: str,
     user_message: str | None = None,
     channel: ChannelContext | None = None,
-    title_builder: Callable[[str], Awaitable[str]] | None = None,
     images: list[ImageRefSchema] | None = None,
     turn_has_image: bool = False,
     document_context: DocumentContext | None = None,
     workspace_root: Path | None = None,
     max_concurrent_long_ops: int = 0,
+    long_op_instance: str,
     file_storage: FileStorage | None = None,
-    event_channel: UserEventChannel | None = None,
     persist_user_message: bool = True,
     edited_from: str | None = None,
+    job_queue: JobQueue | None = None,
 ) -> ChatTurnHandle:
     """Persist the turn at START + launch it detached; return the live handle (P1, T2b).
 
@@ -639,7 +666,11 @@ async def start_chat_turn(
     ``edited_from`` is :func:`edit_and_rerun_turn`'s marker: when set, the NEW user
     row's ``channel`` carries ``{"edited_from": <old_message_id>}`` instead of
     ``channel``'s value (always ``None`` on the edit path — v1 edit is text-only).
-    Threaded straight through to :meth:`MessagesTurnSink.open_turn`.
+    Threaded straight through to :meth:`MessagesTurnSink.open_turn`. When the edit
+    replaced the conversation's FIRST message and ``job_queue`` is given, the clean
+    completion queues an edit-keyed ``title_refresh`` job (R9-317): the conversation
+    was named from the wording the user just replaced, and its threshold-2 key is
+    already spent. The turn itself makes no title model call.
     """
     if registry.get(conversation_id) is not None:
         from persona_api.errors import TurnAlreadyActiveError  # noqa: PLC0415
@@ -686,6 +717,8 @@ async def start_chat_turn(
         user_id=owner_id,
         op_class="chat",
         max_concurrent=max_concurrent_long_ops,
+        # R9-318: the slot names this instance, so its next boot can free it.
+        instance_id=long_op_instance,
     )
     if op_token is None:
         from persona_api.errors import ConcurrencyCappedError  # noqa: PLC0415
@@ -733,9 +766,6 @@ async def start_chat_turn(
             raise ValueError(
                 "start_chat_turn: user_message is required when persist_user_message=True"
             )
-        # A plain local (not just an `assert`) so the narrowing survives into the
-        # `on_complete` closure below — mypy does not carry `assert`-narrowing of an
-        # outer-scope variable into a nested function's body.
         assert user_message is not None  # narrowed by the branches above
         resolved_message: str = user_message
         is_first_turn = prior_msg_count == 0
@@ -806,22 +836,20 @@ async def start_chat_turn(
                 context={"conversation_id": conversation_id},
             ) from exc
 
-        # Auto-title the first turn from its first user message (best-effort, title
-        # tier — R9-020) on the detached completion path — never delays / breaks the
-        # turn. A successful write publishes sidebar.changed so open tabs update live.
+        # R9-317: a new conversation is named by the billed ``title_refresh`` job the
+        # worker queues at the first completed exchange (threshold 2), never by a model
+        # call here. An edit of the FIRST message re-titles through that same job,
+        # under its own key, once the edited turn completes.
         on_complete: Callable[[], Awaitable[None]] | None = None
-        if is_first_turn and title_builder is not None:
-            _title_builder = title_builder
-
-            async def on_complete() -> None:
-                await _maybe_set_title(
-                    rls_engine,
-                    conversation_id,
-                    resolved_message,
-                    _title_builder,
-                    owner_id=owner_id,
-                    event_channel=event_channel,
-                )
+        started: list[ChatTurnHandle] = []
+        if is_first_turn and edited_from is not None and job_queue is not None:
+            on_complete = _edit_retitle_hook(
+                job_queue,
+                started,
+                owner_id=owner_id,
+                conversation_id=conversation_id,
+                edited_message_id=edited_from,
+            )
 
         handle = registry.start(
             conversation_id=conversation_id,
@@ -837,6 +865,9 @@ async def start_chat_turn(
             documents=turn_documents or None,
             document_context=document_context,
         )
+        # The hook reads the handle after completion; the detached task cannot reach
+        # it before this line (no await between ``start`` and here).
+        started.append(handle)
     except BaseException:
         # Any failure BEFORE the worker took ownership (load / resolve / build /
         # open_turn / a one-active re-check in ``registry.start``) → release the slot
@@ -939,11 +970,10 @@ async def regenerate_turn(
     owner_id: str,
     conversation_id: str,
     assistant_message_id: str,
-    title_builder: Callable[[str], Awaitable[str]] | None = None,
     workspace_root: Path | None = None,
     max_concurrent_long_ops: int = 0,
+    long_op_instance: str,
     file_storage: FileStorage | None = None,
-    event_channel: UserEventChannel | None = None,
 ) -> ChatTurnHandle:
     """Regenerate the LAST assistant reply — R9-025 leg C ("a REAL retry", not an
     echo-resend of the preceding user message as a brand-new turn).
@@ -1041,11 +1071,10 @@ async def regenerate_turn(
         owner_id=owner_id,
         conversation_id=conversation_id,
         persist_user_message=False,
-        title_builder=title_builder,
         workspace_root=workspace_root,
         max_concurrent_long_ops=max_concurrent_long_ops,
+        long_op_instance=long_op_instance,
         file_storage=file_storage,
-        event_channel=event_channel,
     )
 
 
@@ -1059,11 +1088,11 @@ async def edit_and_rerun_turn(
     conversation_id: str,
     user_message_id: str,
     new_content: str,
-    title_builder: Callable[[str], Awaitable[str]] | None = None,
     workspace_root: Path | None = None,
     max_concurrent_long_ops: int = 0,
+    long_op_instance: str,
     file_storage: FileStorage | None = None,
-    event_channel: UserEventChannel | None = None,
+    job_queue: JobQueue | None = None,
 ) -> ChatTurnHandle:
     """Edit the LAST user message's content and immediately re-run — R9-025 leg C.
 
@@ -1103,11 +1132,11 @@ async def edit_and_rerun_turn(
        before them, so sending ``new_content`` is BYTE-FOR-BYTE the same code
        path a normal :func:`start_chat_turn` call takes: a new user row + a new
        assistant row, billing/telemetry/title-refresh unchanged. Editing the
-       conversation's FIRST user message correctly re-triggers the turn-1
-       auto-title hook (``is_first_turn`` is keyed off the post-supersede
-       history depth) — the old title was generated from the now-superseded
-       wording, so refreshing it is exactly right, not a side effect to guard
-       against.
+       conversation's FIRST user message (keyed off the post-supersede history
+       depth) queues an edit-keyed ``title_refresh`` job on ``job_queue`` once
+       the edited turn completes (R9-317): the old title came from the
+       now-superseded wording, so refreshing it is exactly right. The job reads
+       only the messages still in force.
 
     V1 scope: text-only (no ``images``/``document_context`` re-attachment — see
     :func:`regenerate_turn`'s matching note; the same trim, for the same reason).
@@ -1171,11 +1200,11 @@ async def edit_and_rerun_turn(
         user_message=new_content,
         channel=None,
         edited_from=user_message_id,
-        title_builder=title_builder,
         workspace_root=workspace_root,
         max_concurrent_long_ops=max_concurrent_long_ops,
+        long_op_instance=long_op_instance,
         file_storage=file_storage,
-        event_channel=event_channel,
+        job_queue=job_queue,
     )
 
 
@@ -1455,41 +1484,37 @@ def _stage_documents_for_file_read(
             )
 
 
-async def _maybe_set_title(
-    rls_engine: Engine,
-    conversation_id: str,
-    first_message: str,
-    title_builder: Callable[[str], Awaitable[str]],
+def _edit_retitle_hook(
+    job_queue: JobQueue,
+    started: list[ChatTurnHandle],
     *,
-    owner_id: str | None = None,
-    event_channel: UserEventChannel | None = None,
-) -> None:
-    """Generate + persist a short title from the first message. Best-effort: any
-    failure (model error, timeout) is logged and swallowed — the conversation
-    keeps its default title rather than breaking the turn.
+    owner_id: str,
+    conversation_id: str,
+    edited_message_id: str,
+) -> Callable[[], Awaitable[None]]:
+    """The clean-completion hook of an edited FIRST message: queue its re-title (R9-317).
 
-    R9-020: a successful title write publishes ``sidebar.changed``
-    (reason=``conversation.title_updated``) post-commit, so the owner's open
-    tabs pick the new title up live (the R9-012 channel; best-effort, no
-    channel / no tab → the sidebar catches up on its next refetch).
+    The billed ``title_refresh`` job does the naming, keyed on the replaced message so
+    it never collides with the threshold-2 key the original first exchange spent. No
+    model call here. Best-effort: the worker logs a failed hook and the turn stands.
+
+    Skipped when this same completion newly queued a threshold job (PR #73 review L1):
+    the first turn errored or was cancelled, so the edited rerun is the first exchange
+    and its threshold-2 job already reads the new wording. ``started`` holds the
+    turn's handle, appended once ``registry.start`` returns.
     """
-    try:
-        raw = await title_builder(first_message)
-        # R4 T3: sanitise the model output (reject an instruction echo, strip
-        # quotes/punctuation, cap words, fall back to the user's words) so the
-        # stored title is a real title, never the titling prompt.
-        title = sanitize_conversation_title(raw, first_message=first_message)
-        if title:
-            set_title(
-                rls_engine=rls_engine, conversation_id=conversation_id, title=title[:_MAX_TITLE_LEN]
-            )
-            if owner_id is not None:
-                from persona_api.services.notifications_service import (  # noqa: PLC0415
-                    publish_sidebar_changed,
-                )
+    from persona_api.jobs.handlers.title_refresh import enqueue_title_refresh  # noqa: PLC0415
+    from persona_api.services.title_trigger import TITLE_REFRESH_THRESHOLDS  # noqa: PLC0415
 
-                publish_sidebar_changed(
-                    event_channel, owner_id=owner_id, reason="conversation.title_updated"
-                )
-    except Exception as exc:  # noqa: BLE001 — auto-title must never break a chat turn
-        _log.warning("auto-title failed for {cid}: {err}", cid=conversation_id, err=str(exc))
+    async def on_complete() -> None:
+        if started and started[0].title_refresh_queued:
+            return
+        enqueue_title_refresh(
+            job_queue,
+            owner_id=owner_id,
+            conversation_id=conversation_id,
+            threshold=TITLE_REFRESH_THRESHOLDS[0],
+            edited_message_id=edited_message_id,
+        )
+
+    return on_complete

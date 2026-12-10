@@ -161,9 +161,10 @@ class TestImageFreeModeDropEndToEnd:
         # _compose_image_backend threads the mode into load_image_backend_from_env.
         backend = _compose_image_backend("free")
         assert backend is not None
-        # openrouter dropped (D-22-20) → only openai survives → bare backend.
-        assert not isinstance(backend, MultiModelImageBackend)
-        assert backend.provider_name == "openai"
+        # openrouter dropped (D-22-20) → only openai survives → a chain of one
+        # (R9-336: the chain is a lone backend's only retry layer).
+        assert isinstance(backend, MultiModelImageBackend)
+        assert [b.provider_name for b in backend.backends] == ["openai"]
 
     def test_compose_image_backend_none_mode_keeps_openrouter(
         self, monkeypatch: pytest.MonkeyPatch

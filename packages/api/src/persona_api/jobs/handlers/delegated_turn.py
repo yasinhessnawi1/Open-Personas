@@ -34,37 +34,51 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
+from persona.billing import PlanCode
+from persona.errors import CreditsExhaustedError
 from persona.jobs import (
+    AUTO_TOPUP_JOB_TYPE,
     DELEGATED_TURN_JOB_TYPE,
     LONG_LEASE,
     DelegatedTurnPayload,
     JobTypeSpec,
     RetryPolicy,
+    auto_topup_idempotency_key,
     delegated_turn_idempotency_key,
+    make_auto_topup_payload,
 )
 from persona.logging import get_logger
 from persona.schema.conversation import Conversation, ConversationMessage
+from persona_runtime.interaction_scope import bind_interaction, reset_interaction
 from persona_runtime.task_origination import ContractDraft, build_task_originated_event
 from sqlalchemy import insert, select, text
 
+from persona_api.billing.messages import CREDITS_EXHAUSTED_DETAIL
 from persona_api.db.models import conversations as conversations_t
 from persona_api.db.models import messages as messages_t
 from persona_api.services import audit_service
 from persona_api.services.message_metadata import metadata_from_channel
+from persona_api.services.model_tiers import owner_entitled_plan_code
 from persona_api.services.origination_service import OriginationService, OriginationStatus
+from persona_api.services.turn_charge import delegated_turn_billing_key
 
 if TYPE_CHECKING:
     from persona.jobs import JobContext, JobRegistry
     from sqlalchemy import Engine
 
+    from persona_api.jobs.queue import JobQueue
     from persona_api.services.runtime_factory import RuntimeFactory
     from persona_api.services.task_steering_service import TaskSteeringService
+    from persona_api.services.turn_charge import TurnCharger
 
 __all__ = [
     "DelegatedTurnHandler",
     "DelegatedTurnOutcome",
+    "TopupTrigger",
+    "crosses_auto_topup_line",
+    "queue_topup_trigger",
     "register_delegated_turn_handler",
 ]
 
@@ -77,6 +91,10 @@ _AUDIT_ACTOR = "voice_delegated"
 _MODALITY = "voice_delegated"
 #: Deterministic user-before-assistant ordering offset (mirrors the V9 transcript writer).
 _ONE_MICROSECOND = timedelta(microseconds=1)
+#: R9-315: the outcome of a delegated turn refused for an empty balance (chat's 402 copy).
+#: The ``source`` a delegated charge's auto-top-up trigger names (log attribution only).
+_TOPUP_SOURCE = "delegated_turn"
+_OUT_OF_CREDITS = f"I couldn't do that, so nothing was changed. {CREDITS_EXHAUSTED_DETAIL}"
 
 
 class DelegatedTurnOutcome(StrEnum):
@@ -98,6 +116,12 @@ class DelegatedTurnHandler:
         steering_service: The unchanged A4 steering door — applies a delegated pause/resume (T7).
         rls_engine: The owner-scoped engine (reads the executor's GUC) for loading the conversation,
             persisting the outcome message, and reading the persona name.
+        turn_charger: The chat turn's charge (R9-315): the same pre-flight balance check, price
+            and deduct a web chat turn gets (built unfloored, D-ORCH-12-08-a). Required, so an
+            unbilled delegated turn is a stated choice (a charger with no credits policy), never
+            a forgotten argument.
+        topup_trigger: Enqueues the auto-top-up job when a charge crosses the low-balance line
+            (Spec M5); ``None`` where no auto-top-up tenant is registered (billing inactive).
     """
 
     def __init__(
@@ -107,8 +131,12 @@ class DelegatedTurnHandler:
         origination_service: OriginationService,
         steering_service: TaskSteeringService,
         rls_engine: Engine,
+        turn_charger: TurnCharger,
+        topup_trigger: TopupTrigger | None = None,
     ) -> None:
         self._factory = runtime_factory
+        self._charger = turn_charger
+        self._topup_trigger = topup_trigger
         self._origination = origination_service
         self._steering = steering_service
         self._engine = rls_engine
@@ -119,14 +147,62 @@ class DelegatedTurnHandler:
         The executor has already bound ``current_user_id`` to the job owner, so the loop's stores +
         the engine reads below are owner-scoped. At-least-once safe: origination is keyed on the
         delegation, and the outcome message is idempotent on ``delegation_key``.
+
+        R9-315: on a paid plan the turn is charged as the chat turn it is. The balance is checked
+        before any model runs (chat's 402 pre-flight), and a turn whose outcome is not a failure
+        is charged once, keyed on the job id, so the job's retries never charge twice
+        (:meth:`_charge_turn`).
         """
         owner_id = context.owner_id
         conversation_id = payload.conversation_id
         persona_id = payload.persona_id
         delegation_key = delegated_turn_idempotency_key(payload)
+        billing_key = delegated_turn_billing_key(context.job_id)
 
-        outcome = DelegatedTurnOutcome.FAILED
-        grounded = "I ran into a problem setting that up, so nothing was changed."
+        # The owner approved this charge on the basis that free plans are unaffected: a free
+        # owner's turn runs on free models and costs the house nothing, so it is neither
+        # refused for credits nor charged. Paid plans follow the chat rules.
+        billed = not self._on_free_plan(owner_id, conversation_id)
+        if billed and not self._has_credits(owner_id, conversation_id, billing_key):
+            outcome, grounded = DelegatedTurnOutcome.FAILED, _OUT_OF_CREDITS
+        else:
+            outcome, grounded = await self._run_turn(
+                payload,
+                owner_id=owner_id,
+                delegation_key=delegation_key,
+                billing_key=billing_key if billed else None,
+                job_id=context.job_id,
+            )
+        self._record_outcome(
+            owner_id=owner_id,
+            conversation_id=conversation_id,
+            persona_id=persona_id,
+            delegation_key=delegation_key,
+            outcome=outcome,
+            grounded=grounded,
+            verbatim_ask=payload.verbatim_ask,
+        )
+
+    async def _run_turn(
+        self,
+        payload: DelegatedTurnPayload,
+        *,
+        owner_id: str,
+        delegation_key: str,
+        billing_key: str | None,
+        job_id: str,
+    ) -> tuple[DelegatedTurnOutcome, str]:
+        """Run the loop, resolve the outcome, then charge it (``billing_key`` None: unbilled).
+
+        The charge comes AFTER the outcome is resolved, and only for an outcome that is not
+        a failure: a turn whose hand-back is a failure line (a refused create, a raise while
+        resolving, a loop failure) delivered nothing, so it is not charged (D-ORCH-11-18-y).
+        """
+        conversation_id = payload.conversation_id
+        persona_id = payload.persona_id
+        loop: object | None = None
+        turn_completed = False
+        served: object | None = None
         try:
             loop = await self._factory.build_conversation_loop(persona_id)
             conversation = self._load_conversation(conversation_id, persona_id)
@@ -138,15 +214,23 @@ class DelegatedTurnHandler:
                 data = getattr(event, "model_dump", None)
                 events.append(data(mode="json") if callable(data) else {"type": str(event)})
 
-            async for chunk in loop.turn(conversation, payload.verbatim_ask, _on_event):
-                delta = getattr(chunk, "delta", None)
-                if delta:
-                    reply.append(delta)
+            # R9-253: a direct write in this turn names its conversation (initiative's gate).
+            interaction_token = bind_interaction("conversation", conversation_id)
+            try:
+                async for chunk in loop.turn(conversation, payload.verbatim_ask, _on_event):
+                    delta = getattr(chunk, "delta", None)
+                    if delta:
+                        reply.append(delta)
+                    served = getattr(chunk, "served", None) or served
+            finally:
+                reset_interaction(interaction_token)
+            turn_completed = True
 
+            reply_text = "".join(reply).strip()
             outcome, grounded = await self._resolve_outcome(
                 conversation=conversation,
                 events=events,
-                reply_text="".join(reply).strip(),
+                reply_text=reply_text,
                 owner_id=owner_id,
                 conversation_id=conversation_id,
                 persona_id=persona_id,
@@ -156,17 +240,203 @@ class DelegatedTurnHandler:
             _log.error(
                 "delegated turn failed conversation={cid}: {err}", cid=conversation_id, err=str(exc)
             )
-            outcome = DelegatedTurnOutcome.FAILED
+            if turn_completed or _loop_served(loop):
+                # R9-316 / D-ORCH-11-18-y: chat charges a served turn only where the user kept
+                # the answer. Here the outcome is the failure line, so nothing was delivered.
+                _log.info(
+                    "delegated turn failed after its answer was served; its outcome is the "
+                    "failure line, not the answer, so it is not charged; owner={owner} "
+                    "conversation={conv}",
+                    owner=owner_id,
+                    conv=conversation_id,
+                )
+            return (
+                DelegatedTurnOutcome.FAILED,
+                "I ran into a problem setting that up, so nothing was changed.",
+            )
+        if billing_key is not None and outcome is not DelegatedTurnOutcome.FAILED:
+            self._charge_turn(
+                loop,
+                conversation=conversation,
+                events=events,
+                reply_text=reply_text,
+                owner_id=owner_id,
+                conversation_id=conversation_id,
+                billing_key=billing_key,
+                job_id=job_id,
+                served=_served_identity(served, events),
+            )
+        return outcome, grounded
 
-        self._record_outcome(
-            owner_id=owner_id,
-            conversation_id=conversation_id,
-            persona_id=persona_id,
-            delegation_key=delegation_key,
-            outcome=outcome,
-            grounded=grounded,
-            verbatim_ask=payload.verbatim_ask,
+    def _on_free_plan(self, owner_id: str, conversation_id: str) -> bool:
+        """Whether the owner is on the free plan, by the plan gate's own read (R9-315).
+
+        The same entitlement :func:`select_plan_tier_registry` chooses the models from, so a
+        "free" owner here is one whose turn ran on the free-only models. If the plan cannot
+        be read the turn is not charged: the owner approved charging delegated turns only on
+        the condition that free plans are never charged, so the fail-safe leans their way.
+        """
+        try:
+            return owner_entitled_plan_code(self._engine, owner_id) == PlanCode.free
+        except Exception as exc:  # noqa: BLE001  # a plan lookup must never fail the turn
+            _log.warning(
+                "delegated turn plan lookup failed, so it is not charged: {err_type}; "
+                "owner={owner} conversation={conv}",
+                err_type=type(exc).__name__,
+                owner=owner_id,
+                conv=conversation_id,
+            )
+            return True
+
+    def _has_credits(self, owner_id: str, conversation_id: str, billing_key: str) -> bool:
+        """Chat's pre-flight balance check, before any model runs (R9-315).
+
+        Chat answers 402 before the turn starts when the balance is empty; a delegated turn
+        does not run either, and records the failure with the same out-of-credits line.
+
+        A retry of a job that is already charged is not refused: its first try did the work
+        and its charge may be what emptied the balance, so refusing it would record "nothing
+        was changed" over a task that was set up. The retry charges nothing (the same key,
+        the job id). A new job, even for the same ask, has its own key and is refused.
+        """
+        try:
+            self._charger.require_credits(owner_id)
+        except CreditsExhaustedError:
+            if self._already_charged(billing_key):
+                return True
+            _log.info(
+                "delegated turn refused: no credits; owner={owner} conversation={conv}",
+                owner=owner_id,
+                conv=conversation_id,
+            )
+            return False
+        return True
+
+    def _already_charged(self, billing_key: str) -> bool:
+        """Whether the ledger already holds this job's charge (owner-scoped read)."""
+        with self._engine.begin() as conn:
+            row = conn.execute(
+                text("SELECT 1 FROM credit_transactions WHERE billing_key = :k LIMIT 1"),
+                {"k": billing_key},
+            ).first()
+        return row is not None
+
+    def _charge_turn(
+        self,
+        loop: object,
+        *,
+        conversation: Conversation,
+        events: list[dict[str, object]],
+        reply_text: str,
+        owner_id: str,
+        conversation_id: str,
+        billing_key: str,
+        job_id: str,
+        served: tuple[str, str],
+    ) -> None:
+        """Charge a turn whose outcome was not a failure, as chat prices it (R9-315).
+
+        The amount is :meth:`TurnCharger.price` on an unfloored charger (D-ORCH-12-08-a: no
+        new minimum charge): the priced cost marked up and rounded up, clamped to the per-turn
+        ceiling, and nothing for a zero-cost or unpriced turn. It goes through the idempotent
+        deduct keyed on the job id (``billing_key``), so a retry charges nothing.
+
+        Chat finalizes an empty reply with no tool work as an error and charges nothing
+        (R9-033); the same turn here is not charged either. A charge that crosses the
+        low-balance line enqueues the auto-top-up job, as voice does (Spec M5). A billing
+        failure is logged and never turns a done task into a failed one.
+        """
+        if not reply_text and not (
+            _had_tool_activity(events) and _runtime_final_text(conversation)
+        ):
+            _log.warning(
+                "delegated turn produced no reply and no tool work, so it is not charged "
+                "(chat finalizes it as an error); owner={owner} conversation={conv}",
+                owner=owner_id,
+                conv=conversation_id,
+            )
+            return
+        self._note_unpriced(loop, owner_id=owner_id, conversation_id=conversation_id, served=served)
+        try:
+            charged = self._charger.charge(
+                loop,
+                owner_id=owner_id,
+                conversation_id=conversation_id,
+                billing_key=billing_key,
+            )
+        except Exception as exc:  # noqa: BLE001  # billing must never fail the delegated turn
+            _log.opt(exception=True).error(
+                "charging a delegated turn did not complete: {err_type}; owner={owner} "
+                "conversation={conv}",
+                err_type=type(exc).__name__,
+                owner=owner_id,
+                conv=conversation_id,
+            )
+            return
+        if charged is not None:
+            self._trigger_topup(
+                owner_id=owner_id,
+                conversation_id=conversation_id,
+                job_id=job_id,
+                old_balance=charged.new_balance + charged.amount,
+                new_balance=charged.new_balance,
+            )
+
+    def _note_unpriced(
+        self, loop: object, *, owner_id: str, conversation_id: str, served: tuple[str, str]
+    ) -> None:
+        """Log a paid turn that prices to 0 for want of a price, so a pricing gap shows.
+
+        With no floor (D-ORCH-12-08-a), a turn whose basis is ``unpriced`` or whose cost is
+        missing is charged nothing; this INFO line names the served provider and model (never
+        any user text), so a model missing from the price tables is visible in the logs.
+        """
+        priced = self._charger.price(loop)
+        if priced.amount > 0:
+            return
+        if priced.cost_cents is not None and priced.cost_basis not in (None, "unpriced"):
+            return  # a real zero cost (a free model), not a pricing gap
+        provider, model = served
+        _log.info(
+            "delegated turn priced to 0 credits for want of a price: basis={basis} "
+            "provider={provider} model={model}; owner={owner} conversation={conv}",
+            basis=priced.cost_basis or "missing",
+            provider=provider,
+            model=model,
+            owner=owner_id,
+            conv=conversation_id,
         )
+
+    def _trigger_topup(
+        self,
+        *,
+        owner_id: str,
+        conversation_id: str,
+        job_id: str,
+        old_balance: int,
+        new_balance: int,
+    ) -> None:
+        """Enqueue the auto-top-up job when a charge crossed the low-balance line (Spec M5).
+
+        Its own failure is logged as such and never touches the charge already made.
+        """
+        if self._topup_trigger is None or not crosses_auto_topup_line(old_balance, new_balance):
+            return
+        try:
+            self._topup_trigger(
+                owner_id=owner_id,
+                job_id=job_id,
+                old_balance=old_balance,
+                new_balance=new_balance,
+            )
+        except Exception as exc:  # noqa: BLE001  # a top-up enqueue must never fail the turn
+            _log.opt(exception=True).error(
+                "enqueueing the auto-top-up after a delegated charge did not complete: "
+                "{err_type}; owner={owner} conversation={conv}",
+                err_type=type(exc).__name__,
+                owner=owner_id,
+                conv=conversation_id,
+            )
 
     async def _resolve_outcome(
         self,
@@ -376,6 +646,82 @@ class DelegatedTurnHandler:
         return persona_id
 
 
+class TopupTrigger(Protocol):
+    """Enqueues the auto-top-up evaluation for a balance crossing (Spec M5)."""
+
+    def __call__(self, *, owner_id: str, job_id: str, old_balance: int, new_balance: int) -> None:
+        """Enqueue one trigger for this job's crossing."""
+        ...
+
+
+def crosses_auto_topup_line(old_balance: int, new_balance: int) -> bool:
+    """Whether a charge took the balance across the auto-top-up line (``maybe_auto_topup``'s)."""
+    from persona_api.billing.autotopup import AUTO_TOPUP_THRESHOLD_CREDITS  # noqa: PLC0415
+
+    return old_balance >= AUTO_TOPUP_THRESHOLD_CREDITS > new_balance
+
+
+def queue_topup_trigger(queue: JobQueue) -> TopupTrigger:
+    """The auto-top-up enqueue a delegated charge uses: voice's job, from the api side.
+
+    The same canonical payload and key voice's ``enqueue_auto_topup`` writes (``persona.jobs``
+    ``make_auto_topup_payload`` / ``auto_topup_idempotency_key``), with the job id standing in
+    for voice's call id and turn 0, so a retried job enqueues one trigger. The api worker's
+    ``auto_topup_trigger`` tenant then decides eligibility and charges; this never calls
+    Stripe.
+    """
+
+    def _trigger(*, owner_id: str, job_id: str, old_balance: int, new_balance: int) -> None:
+        trigger = make_auto_topup_payload(
+            old_balance=old_balance,
+            new_balance=new_balance,
+            source=_TOPUP_SOURCE,
+            call_id=job_id,
+            turn_seq=0,
+        )
+        queue.enqueue(
+            type=AUTO_TOPUP_JOB_TYPE,
+            owner_id=owner_id,
+            payload=trigger.model_dump(),
+            idempotency_key=auto_topup_idempotency_key(trigger),
+        )
+
+    return _trigger
+
+
+def _served_identity(served: object | None, events: list[dict[str, object]]) -> tuple[str, str]:
+    """The (provider, model) that served the turn, for logs: the chain's stamp, else the tier."""
+    provider = getattr(served, "provider", None)
+    model = getattr(served, "model", None)
+    if isinstance(provider, str) and isinstance(model, str):
+        return provider, model
+    for event in events:
+        data = event.get("data")
+        if event.get("type") == "tier" and isinstance(data, dict):
+            return "unknown", f"tier:{data.get('tier', 'unknown')}"
+    return "unknown", "unknown"
+
+
+def _loop_served(loop: object) -> bool:
+    """Whether the loop served (and priced) its answer before it failed (R9-316)."""
+    return getattr(loop, "last_turn_served", False) is True
+
+
+def _had_tool_activity(events: list[dict[str, object]]) -> bool:
+    """Whether the turn dispatched a tool (the chat worker's R9-033 test)."""
+    return any(event.get("type") in {"tool_calling", "tool_result"} for event in events)
+
+
+def _runtime_final_text(conversation: Conversation) -> str:
+    """The loop's own write-back text for the turn, if any (the chat worker's R9-033 read)."""
+    if not conversation.messages:
+        return ""
+    final = conversation.messages[-1]
+    if final.role != "assistant" or not isinstance(final.content, str):
+        return ""
+    return final.content.strip()
+
+
 def _pending_contract_proposal(conversation: Conversation) -> ContractDraft | None:
     """The pending A4 contract proposal on the last assistant turn, if the frontier echoed one.
 
@@ -446,8 +792,14 @@ def register_delegated_turn_handler(
     origination_service: OriginationService,
     steering_service: TaskSteeringService,
     rls_engine: Engine,
+    turn_charger: TurnCharger,
+    topup_trigger: TopupTrigger | None,
 ) -> None:
-    """Register the ``delegated_turn`` tenant (A9-D-5/D-7) — voice's ask on the chat pipeline."""
+    """Register the ``delegated_turn`` tenant (A9-D-5/D-7): voice's ask on the chat pipeline.
+
+    ``turn_charger`` charges each delegated turn as the chat turn it is (R9-315);
+    ``topup_trigger`` enqueues the auto-top-up job on a crossing (``None``: no tenant for it).
+    """
     registry.register(
         JobTypeSpec(
             type=DELEGATED_TURN_JOB_TYPE,
@@ -457,6 +809,8 @@ def register_delegated_turn_handler(
                 origination_service=origination_service,
                 steering_service=steering_service,
                 rls_engine=rls_engine,
+                turn_charger=turn_charger,
+                topup_trigger=topup_trigger,
             ),
             idempotency_key=delegated_turn_idempotency_key,
             retry=RetryPolicy(max_attempts=3),

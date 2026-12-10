@@ -11,6 +11,16 @@ Per-spec entries are added by the close-out phase of each spec.
 
 ## [Unreleased]
 
+### Breaking
+- **persona-core (MIT): `Backend.upsert` takes three new keyword arguments, and a transport
+  must honour them (R9-271).** `supersedes` names each stored version a write replaces, with
+  the version number it was read at and the id replacing it; `requires` and `requires_kinds`
+  name the memories the write was built from. The call lands only if all of that still holds,
+  and otherwise raises `ChainConflictError` or `ForgottenEvidenceError` with nothing written.
+  The two shipped transports do this. **Migration for a custom transport:** accept the three
+  arguments, and before writing, check them the way `persona.stores.guarded.guarded_batch`
+  does (or call it, and write the batch it returns in one operation).
+
 ### Added
 - **A Privacy Policy and Terms of Service for the hosted service.** `/legal/privacy` and `/legal/terms` render the two documents from one content module each (`packages/web/src/content/legal/`). The sign-up line already pointed at those paths and now lands on real pages; the account menu links both in the cloud edition. `MAINTAINING.md` next to the text lists the code and decisions each section depends on, and `pnpm check:copy` gates the text like the message catalogue. Owner facts (legal entity, address, contact, minimum age) are visible `[[OWNER: ...]]` placeholders until supplied.
 - **Voice runs on Linux arm64 and builds as a linux/arm64 image.** A community edition on a
@@ -48,6 +58,119 @@ Per-spec entries are added by the close-out phase of each spec.
   never printed: the line says `withheld` or `malformed` instead.
 
 ### Changed
+- **On a paid plan, a suggestion your persona makes because something happened now costs
+  credits, the way its daily look for things to suggest always has (R9-317).** This
+  changes what paid users pay. When a watch you set fires (a message arrives, a task
+  finishes) and your persona considers suggesting something, it makes up to two model
+  calls: one to judge whether the event is worth raising, and one to check the suggestion
+  against what it cites. Both were free by mistake. On a paid plan they are now charged to
+  the persona's owner at what they cost, added together into one charge per event and
+  rounded up to whole credits, with no minimum charge: an event whose calls cost nothing
+  is not charged at all. A retried event is never charged twice. An event that made no
+  model call, or whose calls failed before using any tokens, costs nothing, and so does a
+  burst of events folded into one, or one that was held back because the daily cap was
+  reached. While autonomy is paused, or a persona's initiative is switched off, its events
+  make no model calls at all, so they cost nothing; that now also holds for an event that
+  was already waiting when you paused. Free plans are not charged for event suggestions at
+  all: their calls run on free models, so nothing comes out of your monthly free credits,
+  though they still count toward the daily limit on free models. The charge appears under
+  background spend in your usage.
+- **On a paid plan, a task you hand over on a voice call is now charged for its model
+  cost (R9-315). This changes what paid users pay; the free plan is unchanged.** When you
+  confirm a spoken request on a call ("book that", "remind me every Monday"), the call
+  hands it to a background chat turn that does the work. That turn used the same models as
+  a chat turn, often the most capable one, but was never charged: we paid for it. On Plus
+  and Pro it is now charged what its models cost, priced by the same code as a chat turn
+  (1 credit per cent, rounded up to a whole credit, with the same per-turn ceiling), but
+  with **no minimum charge**: a request that cost nothing, or could not be priced, is not
+  charged. A do-it-now request on the strongest model is typically 4 to 12 credits; one
+  that ends with the persona repeating it back to you to set up usually costs nothing or 1
+  credit. Each request is charged once, even when its job is retried, and asking the same
+  thing again later is a new request. Nothing is charged when the call tells you it did
+  not work: a turn that failed, an answer that could not be saved, or a task that could
+  not be set up. With no credits left the request is not run, and the chat shows the same
+  out-of-credits note a typed message gets. If the charge takes a Pro balance below the
+  auto top-up line, the top-up runs as it does after a call. On the usage page it is
+  counted under Chat. **The free plan is not charged for these at all**, and is never
+  refused for credits: a free account's request runs on free models, which cost us
+  nothing. A subscription whose payment has failed counts as free here, as it already does
+  for which models it may use.
+- **A new conversation gets its name a few seconds after your first exchange, the same
+  way on every channel (R9-317).** The web chat used to name a conversation with an extra
+  model call at the end of your first message, a call nobody paid for, while the title job
+  that already names every Telegram, Slack, email and call conversation ran for the same
+  exchange anyway. That extra call is gone: the title job names web conversations too.
+  Until it lands, the list shows "Untitled conversation", and the name then appears without
+  a reload. If the title model's answer is unusable, the conversation is named from the
+  first words of your first message instead of staying untitled. Editing your first message
+  now renames the conversation through the same job, from your new wording. Self-hosters:
+  titles now come only from the background job worker, so an install on
+  `PERSONA_COMMUNITY_DB_MODE=legacy-sqlite` (no job queue), or with
+  `PERSONA_API_IN_PROCESS_WORKER=false` and no separate worker, gets no conversation titles.
+- **Tool and capability suggestions use your plan's models, and paid plans pay what they
+  cost (R9-339).** The suggestions on the persona page ran on a paid frontier model for
+  everyone and charged a flat 1 credit. On the free plan they now run on the free models,
+  and you still pay that same 1 credit. On a paid plan you pay the suggestion's real cost,
+  never less than 1 credit (a retry when the first answer was unusable is included).
+- **Paid plans now pay for the small model calls a chat turn makes beside its answer
+  (R9-317).** This changes what paid users pay. Before your persona answers, it can ask a
+  model whether your message sets up a recurring task or changes one (start, amend,
+  pause, cancel, move), or changes how much it may act on its own. The `text_summarize`
+  tool also calls a model. Until now we absorbed those calls. Each one is now added to
+  the cost of the chat turn or agentic run that made it, with no minimum of its own, so
+  you still see one charge. A turn the persona answers straight from such a check still
+  costs the usual one credit unless the check itself cost more. A typical call adds
+  about 0.05 to 0.1 cent, so most turns cost the same whole number of credits as before.
+  In a task, a `text_summarize` call is now counted in that step's cost. Free plans are
+  not affected: these calls run on free models and add nothing.
+- **Paid plans now pay for the task checks a voice call makes (R9-317).** This changes
+  what paid users pay on voice calls. When voice delegation is on and something you say
+  sounds like a recurring task ("every morning at 8"), the persona asks a small model
+  whether it is one, and after it reads a task back to you, a reply that is not a plain
+  yes is checked the same way for a change to that task. Until now we absorbed those
+  calls. Each one is now added to the cost of the voice turn it ran in, at the model that
+  answered it, with no minimum of its own, so you still see one charge per turn. A turn
+  where nothing sounds like a task makes no such call and costs what it did before. Free
+  plans are not affected: these calls run on free models and add nothing. The persona's
+  own announcements on a call (a finished task, a ready result, the greeting) no longer
+  go through this check, so it can no longer mistake one of them for a new task, and a
+  task it had just read back to you is dropped once it announces something else.
+- **On a paid plan, every line spoken on a voice call is now charged for its speech
+  (R9-343).** This changes what paid users pay on voice calls. Speaking a reply aloud
+  costs money per character, and the persona's own answers were always charged for it.
+  A few lines the persona says on a call are written by the app instead of the model:
+  the safety message when someone may be in danger; the lines about a task you ask for
+  (reading it back, asking what you meant, saying it is being set up, saying it will
+  take care of a pause, cancel or move, and asking you to finish the details in chat);
+  "let me look that up" before a lookup, and "this is taking a moment" when one runs
+  long; the note that something you asked for will appear on screen or be ready after
+  the call; and the correction when a reply wrongly says something was scheduled.
+  Their speech was free by mistake. It is now added to the cost of the voice turn they
+  were spoken in, with no minimum of its own, so you still see one charge per turn. At
+  current rates that is about 0.3 cents for every 60 characters, so a turn that reads
+  a task back to you costs about 2 cents more. The model's own answers cost what they
+  did before and are never counted twice. Free plans are not affected: these lines add
+  nothing to what a free plan pays.
+- **Long agentic runs keep more of their own work in view, and cost more (R9-335).** A run
+  used to summarise its earlier steps once its context passed about 3,300 tokens, which on
+  a real task meant almost every step, and it lost the details it needed: in a paid eval
+  only 1 task in 6 succeeded. It now summarises at 40% of the smallest context window of
+  the models it may run on (51,200 tokens on a 128k model, 400,000 on a 1M one), and the
+  trimming of old tool results waits until that point instead of starting at 12,000
+  tokens. Every step then carries the larger context, so agentic runs send more input to
+  the model and cost more (the eval measured about 40% more at a 16k budget). Self-hosters
+  can pin the old behaviour with `PERSONA_API_AGENTIC_COMPACTION_BUDGET_TOKENS=4096` and
+  `PERSONA_API_AGENTIC_CONTEXT_COST_CEILING_TOKENS=12000`; an env file that already sets
+  either keeps its value.
+- **You are now charged for a failed model attempt that still cost tokens.** When a
+  model returns an empty or garbled reply, the provider still bills us for the tokens
+  it read and wrote, and your persona then asks another model for the answer. Until
+  now you paid only for the answer and we absorbed the failed attempt. You now pay
+  for both, each at the price of the model that made it, and it is added to the same
+  charge as the answer, so it is rounded up once, not twice. An attempt that failed
+  before it used any tokens, such as a refused or timed-out request, still costs
+  nothing. This applies to chat, voice, agentic runs, task steps, persona drafting
+  and background work.
 - **A clone on Linux now installs the CPU build of PyTorch.** `uv sync` used to pull
   PyTorch's CUDA build on Linux, about 2.3 GB of NVIDIA libraries on x86 and ARM
   alike, though production never had a GPU and the api image now has to build on a
@@ -121,6 +244,168 @@ Per-spec entries are added by the close-out phase of each spec.
   with a clear error instead of being written elsewhere on the machine.
 
 ### Fixed
+- **On Windows, a persona's memory no longer stops answering searches now and then on the
+  local memory store (R9-345).** Chroma, which holds memory on the community edition's
+  legacy SQLite mode, the CLI and the community connectors service, sized its pool of loaded
+  search indexes from a Windows file limit that left room for about one index per cache
+  shard, so two collections could push each other out. A search of the one pushed out then
+  failed with "Nothing found on disk" until it was written to again or the server restarted.
+  Nothing was lost. The server now raises that limit before it opens Chroma, which gives the
+  pool about four times the room on Windows; other systems get their open-file limit raised
+  the same way. A process holding a few hundred indexes at once can still hit it, and that
+  part needs a fix in Chroma (chroma-core/chroma#7946).
+- **When a task asked for on a voice call cannot be set up or changed, the persona's note
+  about it reaches you where you are (R9-344).** That note used to be saved to the web
+  conversation only. It now also appears live in a tab you have open, and goes out on the
+  chat app the conversation is on, such as Telegram, the way a failed background task
+  already did. Separately, a server with a voice service set in `PERSONA_VOICE_SERVICE_URL`
+  that starts no worker able to run these voice tasks now logs an operator alert at boot.
+  Without a worker, such tasks wait in the queue and never run; the alert says to start the
+  worker or keep voice delegation off.
+- **A task asked for on a voice call runs even when initiative is off (R9-340).** When you
+  ask for something on a call and confirm it, the persona says it is preparing it in the
+  background and hands the ask to the background worker. The worker only set up the job
+  that does this work when initiative was turned on, so with initiative off every such ask
+  was dropped: the persona said it was on it, and nothing ran and nothing was charged. The
+  worker now sets it up whenever it can run chat turns, whatever the initiative setting.
+  Nothing changes when initiative is on.
+- **"The answer above was delivered" survives a refresh and a dropped stream (R9-333).**
+  When a web turn streams its whole answer and only saving it fails, the chat says the
+  answer was delivered and offers no Retry, because a retry is a new turn and is charged
+  again. That notice used to come only from the stream's last frame, so a page refresh
+  showed the saved reply with a Retry, and a stream that dropped just before that frame
+  showed the generic error line and a Retry. The turn's outcome is now saved on its reply:
+  its saved event log ends with a `turn_outcome` entry, and the chat reads it after a
+  refresh, and after a dropped stream, which now reloads the saved conversation when the
+  turn has already ended. That reload happens only once the stream had delivered
+  something: a request that never reached the server keeps the unsent message on screen
+  instead. A turn that completed cleanly behind a dropped stream no longer shows the
+  error line and a Retry under the full answer. The conversation GET now serves each
+  message's `streaming_status` (how its turn ended) for this. No migration: the entry
+  rides the existing `stream_events` column (served as `events`). When the conversation
+  itself was deleted mid-stream there is no reply left to read, so that case still cannot
+  show the notice. Nothing about what a turn is charged changes.
+- **A voice graph query that fails after its turn dropped it still says why (R9-324).** On a
+  voice call the graph query runs beside the turn's store read and is dropped if it is not
+  ready in time. A query already running when it was dropped, and that then failed, was
+  never logged, so a graph backend that timed out slowly showed only as late drops. The
+  failure line now sits on the worker pool's own future, so every failed query is logged
+  once, late or not, with its error type, the types of its causes (`caused by
+  TimeoutError`, at most three) and how long it ran apart from how long it waited for a
+  worker (`after running 0.0 s (queued 1.5 s)`), so a fast refusal queued behind a slow
+  query no longer looks like a slow backend. It never logs the error messages, which can
+  hold the caller's words. A query the turn no longer wants is cancelled in the pool at
+  once: one dropped as late, where before a worker that freed up before the turn's next
+  await could still run it, and one left behind by a turn that ended before it took the
+  graph (a barge-in), which before still took a worker. The "dropped as late" report comes
+  at most once a minute: a warning the first time in a process, then a warning only when
+  at least 80% of at least 10 queries taken since the last report were late, and INFO
+  otherwise, with the late share in each. So a healthy but slightly slower graph backend
+  no longer warns every minute for ever, and one that becomes slow later still warns.
+  Only a query that answered in time counts as taken in time in that share.
+  `PERSONA_VOICE_GRAPH_QUERY_WORKERS` takes its default from the runtime pool's own, so the
+  documented and the actual default cannot drift apart.
+- **A model call is one request to the provider, not up to three (R9-336).** The chat
+  backends and the OpenAI, OpenRouter and NVIDIA image backends built their `openai` and
+  `anthropic` SDK clients with the SDK's default of two automatic retries, so a failing
+  call could reach the provider three times before the model chain saw it. The chain is
+  meant to be the only thing that retries (D-20-10): it now is. Every one of those clients
+  is built with `max_retries=0`, and a failed attempt reaches the chain and the meter
+  instead of being hidden inside the SDK. The chain now also retries what the SDKs did: a
+  408 request timeout is retried (and then tries the next model, where before it ended
+  the whole chain), a provider's `x-should-retry: false` stops a retry of the same model
+  (`true` may only add a retry where nothing more specific says not to: never for a bad
+  key, an exhausted quota, a long rate limit or a bad request), and an OpenAI account out
+  of quota moves on instead of retrying.
+  A model used on its own now goes through the same chain, as a chain of one, so it keeps
+  its retries and its failed tries are recorded like any other: a tier of one model
+  (`PERSONA_<TIER>_MODELS` with one entry, the legacy per-tier settings, the default
+  model, a free tier of one model), `PERSONA_IMAGEGEN_MODELS` with one entry or the legacy
+  image settings, the `PERSONA_AUTHORING_MODEL` override and `persona chat`. A chain of
+  one retries its model twice, waiting a little longer each time, and waits out a rate
+  limit that asks for up to 10 seconds (plus at most a second); a longer wait fails at once
+  (the SDK used to wait up to 60). A longer chain still retries each model once and then moves to the next.
+  When that one model fails for good it raises the same error it did before, so error
+  pages and messages do not change, and its log line says no fallback is configured
+  without quoting the provider's reply. Being in a chain brings the chain's other guards
+  to these models: an empty reply is retried and then fails instead of coming back blank,
+  and a reply stuck repeating itself fails (or is cut off mid-stream). An empty reply
+  after the turn has already run tools or shown text no longer fails the turn: it keeps
+  what was shown, so retrying does not run the tools again. In a task run, an empty step
+  after the run has started is taken as a thinking step and the run goes on, and an empty
+  summary at the step limit ends the run at the step limit rather than as an error, so a
+  task does not rerun its tool calls. Two empty steps in a row end the run there, on its
+  best-effort summary, instead of paying for empty answers until the step limit, and the
+  model is shown "(no response)" for an empty step rather than an empty message, which
+  Anthropic rejects. Local models (Ollama, local Hugging Face) and fal image models stay
+  as they were.
+- **A memory links back to where it was learned in the persona Memories list too, and a
+  fact made from one conversation's summary links to that conversation (R9-330, R9-331).**
+  The persona page's Memories list called a memory's source a conversation when its id
+  started with "conv", so a memory learned in a run or a task never linked anywhere. It now
+  reads the source the way the Memory panel does: a conversation opens its chat, a run its
+  run and a task its task, and a source with no page shows no link. When several personas
+  learned the same memory, each persona's list shows where that persona learned it. A fact
+  made from a summary of past conversations now links to the conversation when the summary
+  names exactly one; from two or more it still shows no link rather than guess. A summary
+  only knows the conversations its memories were tagged with: memories from a run, or older
+  ones saved before that tagging, add no conversation to it.
+- **Moving an old community install to the managed database no longer fails on Windows
+  because a file was still held for a moment (R9-332).** Once everything is imported, the
+  old SQLite file and Chroma folder are renamed to `*.migrated-<time>`. They are closed
+  first, but Windows can keep them held a moment longer (SQLite, or an antivirus or
+  indexing scan), and the refused rename failed the start of an install whose import had
+  already finished. The rename now tries again for up to about 3.5 seconds on Windows
+  before it gives up, and the Chroma folder is renamed before the SQLite file: if the folder
+  is still held after that, the SQLite file stays, and the next start resumes the finished
+  import and renames what is left. The Windows CI test of that rename, which failed now and
+  then, renames the same way. Separately, a test that a new persona's `updated_at` equals its
+  `created_at` now checks they are exactly equal (R9-329): the one failure reported came
+  from a branch commit from before the create stopped moving `updated_at`.
+- **The conversation forget says what it keeps, and two of its edges are closed (R9-311).**
+  The delete dialog said a fact "also learned elsewhere stays", which read as if nothing of
+  the forgotten conversation stayed. It now says the fact stays because something else in
+  Memory also supports it, and that its wording may still include words from this
+  conversation; the API's descriptions say the same. A correction made in a conversation now
+  records that it came from a conversation, so one landing after that conversation was
+  forgotten is refused like every other write citing it (the correction answers 409). Memory shows as a fact's origin the
+  first entry with its grounding, not a slim "restated" entry a forget left first.
+- **Forgetting a conversation's memory now forgets the facts learned from it (R9-304).**
+  Deleting a conversation with "Also forget what ... learned here" removed its episodic
+  memory but left the Memory facts synthesis drew from it, until each was forgotten by
+  hand. Now a fact only that conversation supports is removed, with its links and history,
+  and a fact another conversation also supports stays without that conversation as a
+  source. It happens in the same commit as the delete: if Memory is being reorganised the
+  delete answers 409, the conversation and its memory stay (its attached files may already
+  be gone), and trying again finishes it. A fact still being
+  learned from the conversation when it is forgotten is either removed with the rest or
+  refused. The delete dialog says how many facts would go. Two limits: a fact that stays keeps
+  its wording, which can include what the forgotten conversation added to it; and a fact still
+  being learned from any deleted conversation is now refused, also after a plain delete (the
+  conversation's messages are gone with it, so there was nothing left to learn from).
+- **A turn is billed at the model that answered it, every time.** Each tier's model chain
+  is shared by every conversation on it, and which model answered a call was read back
+  afterwards from that shared chain. When two conversations used the chain at once, one
+  could be billed at the other's model: too little when it fell back to a dearer model,
+  too much the other way. An image message was billed at the first model in the chain
+  even when that model cannot read images and never saw it. A chat turn with tool use
+  priced all of its model calls at the last call's model, so a cheap tool call followed
+  by a dearer answer cost almost twice what it should. Agentic runs, task steps and
+  background work were priced at the chain's first model whenever another one answered.
+  Each call now carries the model that served it, and every model call of a turn is
+  priced at its own model, the way voice already did. A same-model retry no longer
+  counts as a clean first answer when the router measures how fast a model replies.
+- **A forget that lands while a memory is being written now stays forgotten.** A versioned
+  write read its memory, decided, and then wrote the previous version back with its link
+  moved, so a forget that landed in between was undone and the deleted text came back. A
+  forget that renumbered the versions left a gap the history then refused to read. The write
+  now lands only if what it read is still there (R9-271).
+- **A memory summary or a gist written from something you forget during its model call no
+  longer appears.** Both are written by a model call that takes seconds, and a forget inside
+  it could leave a summary of what was forgotten in the prompt, in recall and in the episodic
+  browser, and send a graph candidate built from it. The write now lands only if everything
+  it was built from is still there; otherwise it is dropped and the next background pass
+  rebuilds from what remains.
 - **A persona that a chat channel had in front can be deleted again.** A Telegram,
   Slack or other channel remembers which persona you last talked to there, and
   deleting that persona failed: the database tried to forget the channel's owner

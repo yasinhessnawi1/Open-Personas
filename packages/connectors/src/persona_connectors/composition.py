@@ -531,6 +531,14 @@ def build_reply_runner(
         task_steering_service=task_steering_service,
         task_reschedule_service=task_reschedule_service,
         initiative_verb_service=initiative_verb_service,
+        # R9-308: a connector sends only the reply text (``_collect_reply``), so an image
+        # a persona makes here reaches nobody. The owner ruled it is not charged; the
+        # house pays until a channel can deliver images. Stated here, not inferred.
+        delivers_images=False,
+        # R9-316: on an error frame ``_collect_reply`` raises and the user gets only the
+        # failure message, never the text that streamed. A turn whose write-back failed
+        # after serving delivered nothing here, so it is not charged (D-ORCH-11-18-y).
+        delivers_streamed_text_on_error=False,
     )
     locks = _ConversationLocks()
 
@@ -545,6 +553,8 @@ def build_reply_runner(
                     owner_id=request.owner_id,
                     conversation_id=request.conversation_id,
                     user_message=request.text,
+                    # R9-318: no cap is passed, so no slot is written; the name is required.
+                    long_op_instance=api_config.instance_id,
                 )
             # The worker owns persistence + the owner scope from here; the collector
             # only drains the in-process queue (no DB touch), so it runs unscoped.

@@ -61,9 +61,43 @@ def test_a_cheap_context_is_returned_untouched() -> None:
     assert pruner.prune(context, protect_from=1) is context
 
 
-def test_the_default_ceiling_is_the_ruled_one() -> None:
-    """Not a model window: a cost ceiling, chosen so an ordinary leg never trips it."""
+def test_the_standalone_ceiling_is_the_ruled_one() -> None:
+    """A pruner asked without a compaction budget to follow (no loop around it) still guards
+    at the ruled D-W1-13 cost ceiling."""
     assert DEFAULT_COST_CEILING_TOKENS == 12_000
+    assert ToolResultPruner().ceiling() == DEFAULT_COST_CEILING_TOKENS
+
+
+def test_by_default_the_ceiling_follows_the_compaction_budget() -> None:
+    """R9-335: the default ceiling IS the compaction budget the loop passes, so pruning never
+    trims before compaction (at 80% of that budget) would fire. It is the safety net above
+    compaction, still bounding what a step costs, never a trim below it."""
+    pruner = ToolResultPruner()
+    context = _context(results=20)
+    size = pruner.size(context)
+
+    assert size > DEFAULT_COST_CEILING_TOKENS  # the old fixed ceiling would have trimmed
+    assert pruner.ceiling(64_000) == 64_000
+    assert pruner.should_prune(context, budget=size + 1) is False
+    assert pruner.prune(context, protect_from=1, budget=size + 1) is context
+    assert pruner.should_prune(context, budget=size - 1) is True
+
+
+def test_a_fixed_ceiling_ignores_the_budget() -> None:
+    """The env override is absolute: a set ceiling is the ceiling, whatever the budget."""
+    pruner = ToolResultPruner(ceiling_tokens=200)
+    context = _context(results=2)
+
+    assert pruner.ceiling(64_000) == 200
+    assert pruner.should_prune(context, budget=64_000) is True
+
+
+def test_a_zero_ceiling_stays_off_whatever_the_budget() -> None:
+    pruner = ToolResultPruner(ceiling_tokens=0)
+    context = _context(results=20)
+
+    assert pruner.should_prune(context, budget=1) is False
+    assert pruner.prune(context, protect_from=1, budget=1) is context
 
 
 def test_two_whole_steps_are_protected() -> None:

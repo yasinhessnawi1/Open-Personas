@@ -34,6 +34,7 @@ from typing import TYPE_CHECKING
 
 from pydantic import SecretStr
 
+from persona.backends.config import LOCAL_PROVIDERS
 from persona.backends.credentials import (
     ProviderCredentialResolver,
     filter_openrouter_free_mode,
@@ -77,14 +78,11 @@ failure modes verbatim — same ``reason`` codes, same context shape — so
 operator-facing surfaces stay symmetric across chat and image-gen.
 """
 
-_LOCAL_PROVIDERS_REJECTED: frozenset[str] = frozenset({"local", "ollama"})
-"""D-20-18 — same EXPLICIT REJECT set as the chat-side parser.
-
-``local`` / ``ollama`` have no image-backend implementations either, but
-we keep the explicit reject here so the error class
-(:class:`LocalProviderInModelsListError`) and ``hint`` carry forward
-consistently across surfaces.
-"""
+# D-20-18: the same explicit reject set as the chat-side parser (the one
+# :data:`persona.backends.config.LOCAL_PROVIDERS`). ``local`` / ``ollama`` have no
+# image-backend implementations either, but the explicit reject keeps the error
+# class (:class:`LocalProviderInModelsListError`) and ``hint`` consistent across
+# surfaces.
 
 _LOCAL_REJECT_HINT: str = "use PERSONA_IMAGEGEN_PROVIDER single-backend fast path"
 
@@ -252,7 +250,7 @@ def _parse_image_models_list(raw_value: str) -> list[tuple[str, str]]:
         provider_token = provider_token.strip()
         model_token = model_token.strip()
         is_image_provider = provider_token in _IMAGE_PROVIDERS
-        is_local_reject = provider_token in _LOCAL_PROVIDERS_REJECTED
+        is_local_reject = provider_token in LOCAL_PROVIDERS
         if not is_image_provider and not is_local_reject:
             supported = ", ".join(sorted(_IMAGE_PROVIDERS))
             raise MalformedTierModelsError(
@@ -278,7 +276,7 @@ def _parse_image_models_list(raw_value: str) -> list[tuple[str, str]]:
                     "position": str(position),
                 },
             )
-        if provider_token in _LOCAL_PROVIDERS_REJECTED:
+        if provider_token in LOCAL_PROVIDERS:
             # D-20-18 EXPLICIT REJECT — same shape as T11's chat-side parser.
             raise LocalProviderInModelsListError(
                 f"PERSONA_{_IMAGEGEN_TIER_NAME.upper()}_MODELS rejects "
@@ -303,11 +301,11 @@ def load_image_backend_from_env(
 
     * **(a) MODELS-only set** — ``PERSONA_IMAGEGEN_MODELS`` parses to N
       slots; build a :class:`~persona.imagegen.multi_model_image.MultiModelImageBackend`
-      wrapper around the N resolved backends (or return the bare backend
-      when N==1 after credential resolution). No log.
+      wrapper around the N resolved backends (a one-member wrapper when
+      N==1 after credential resolution, R9-336). No log.
     * **(b) Triplet-only set** — ``PERSONA_IMAGEGEN_PROVIDER`` +
       ``..._MODEL`` + ``..._API_KEY`` all set; build a single backend via
-      :func:`load_image_backend` (backward-compat fast path). No log.
+      :func:`load_image_backend` behind a one-member wrapper (R9-336). No log.
     * **(c) Both set** — MODELS wins; INFO log identifies the ignored
       triplet vars (operator-mid-migration aid).
     * **(d) Malformed MODELS** — :class:`MalformedTierModelsError` propagates
@@ -334,9 +332,10 @@ def load_image_backend_from_env(
             ``persona-runtime`` dependency.
 
     Returns:
-        Either a bare :class:`ImageBackend` (case (b), or case (a) with
-        N==1 after credential resolution) or a wrapping
-        :class:`MultiModelImageBackend` (case (a)/(c) with N≥2).
+        A :class:`MultiModelImageBackend`: one member for case (b) or case (a)
+        with N==1 after credential resolution, N members otherwise (R9-336:
+        the chain is the only retry layer). A lone fal backend stays bare, see
+        :func:`~persona.imagegen.multi_model_image.single_image_chain`.
 
     Raises:
         TierNotConfiguredError: D-20-15 ALL-fail branch — every provider in
@@ -349,11 +348,18 @@ def load_image_backend_from_env(
     """
     env_snapshot: dict[str, str] = dict(os.environ)
     raw_models = env_snapshot.get(_MODELS_ENV_VAR, "")
+    # Lazy import keeps the :mod:`persona.imagegen` package importable for callers
+    # that don't need the wrapper (parallel of the lazy concrete-backend imports above).
+    from persona.imagegen.multi_model_image import MultiModelImageBackend, single_image_chain
+
     if not raw_models.strip():
         # Cases (b): no MODELS — fall back to the legacy triplet path.
         # `ImageBackendConfig.from_env` reads the triplet; the concrete
-        # backend's `__init__` fail-fasts on missing api_key.
-        return load_image_backend(ImageBackendConfig.from_env())
+        # backend's `__init__` fail-fasts on missing api_key. R9-336: the lone
+        # backend sits behind a one-member chain, its only retry layer.
+        return single_image_chain(
+            load_image_backend(ImageBackendConfig.from_env()), tier_name=_IMAGEGEN_TIER_NAME
+        )
 
     # Cases (a) / (c): MODELS wins. D-20-17 case (d) is raised by the parser.
     # Mirror T11's :func:`parse_models_list` discipline but validate against
@@ -464,13 +470,9 @@ def load_image_backend_from_env(
         )
 
     if len(resolved_backends) == 1:
-        # Degenerate single-backend fast path — bypass wrapper overhead.
-        return resolved_backends[0]
-
-    # Wrap N≥2 in MultiModelImageBackend. Lazy import keeps the
-    # :mod:`persona.imagegen` package importable for callers that don't
-    # need the wrapper (parallel of the lazy concrete-backend imports above).
-    from persona.imagegen.multi_model_image import MultiModelImageBackend
+        # R9-336: one backend still goes behind the chain (one member), which is
+        # its only retry layer now that the SDK clients do not retry.
+        return single_image_chain(resolved_backends[0], tier_name=_IMAGEGEN_TIER_NAME)
 
     return MultiModelImageBackend(
         backends=resolved_backends,

@@ -20,6 +20,7 @@
 import type { ChatMessageView } from "@/components/chat/message-element";
 import { reduceActivityEnd, reduceActivityStart } from "@/lib/activity";
 import { heldNoteKey } from "@/lib/approvals/held-note";
+import { persistedTurnOutcome } from "@/lib/chat/turn-error";
 import type { ChatEvent } from "@/lib/sse-types";
 
 /**
@@ -230,6 +231,8 @@ export interface PersistedMessage {
   events?: Record<string, unknown>[] | null;
   /** Spec C0: the persona started this message itself (the durable half of the badge). */
   originated?: boolean;
+  /** R9-333: how the saved turn ended (`complete`, `error`, ...); null when it has none. */
+  streaming_status?: string | null;
 }
 
 /**
@@ -247,9 +250,21 @@ export function persistedToView(m: PersistedMessage): ChatMessageView {
   // Spec C0: only ever set on a row the persona started; left absent otherwise so the
   // text-only view stays byte-exact for every ordinary reply (criterion 5).
   const originated = m.originated ? true : undefined;
+  // R9-333: carried only when the row has one, so a status-less row (a user
+  // message, a legacy row) keeps its exact text-only view.
+  const status = m.streaming_status
+    ? { streamingStatus: m.streaming_status }
+    : {};
   const events = m.events;
   if (!events || events.length === 0) {
-    return { id: m.id, role: m.role, content: m.content, tier, originated };
+    return {
+      id: m.id,
+      role: m.role,
+      content: m.content,
+      tier,
+      originated,
+      ...status,
+    };
   }
   let view: ChatMessageView = {
     id: m.id,
@@ -264,6 +279,16 @@ export function persistedToView(m: PersistedMessage): ChatMessageView {
     const ev = toChatEvent(entry);
     if (ev) view = reduceChatEvent(view, ev);
   }
+  // R9-333: a delivered-but-unsaved turn's log ends with its outcome, which
+  // `toChatEvent` maps to nothing; carried only when present, so every other
+  // reply reconstructs exactly as before.
+  const turnOutcome = persistedTurnOutcome(events);
   // A reconstructed turn is terminal — never show live indicators.
-  return { ...view, streaming: false, working: false };
+  return {
+    ...view,
+    streaming: false,
+    working: false,
+    ...status,
+    ...(turnOutcome ? { turnOutcome } : {}),
+  };
 }

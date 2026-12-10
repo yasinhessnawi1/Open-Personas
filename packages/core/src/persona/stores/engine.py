@@ -34,7 +34,7 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict
 
-from persona.errors import SummarizerError
+from persona.errors import ChainConflictError, ForgottenEvidenceError, SummarizerError
 from persona.graph.models import NodeKind, NodeProvenance
 from persona.graph.protocol import KnowledgeCandidate
 from persona.logging import get_logger
@@ -63,6 +63,11 @@ __all__ = [
 ]
 
 _log = get_logger("stores.episodic_engine")
+
+#: The skip reason when a window's evidence was forgotten while its gist was being written.
+_EVIDENCE_FORGOTTEN = "evidence forgotten"
+#: The skip reason when a gist's write lost a race (R9-271).
+_GIST_WRITE_CONFLICT = "gist write conflict"
 
 _ENGINE_WRITTEN_BY = "episodic.engine"
 
@@ -218,6 +223,30 @@ class EpisodicConsolidationEngine:
                     )
                 )
                 continue  # per-window isolation — the run continues
+            except ForgottenEvidenceError:
+                # A member was forgotten during the model call (R9-271). The gist is refused,
+                # and so is the graph candidate, which would carry the same text. The next pass
+                # gists what remains (D-ORCH-11-18-l).
+                skipped.append(
+                    SkippedWindow(
+                        window_start=window[0].created_at,
+                        member_count=len(window),
+                        reason=_EVIDENCE_FORGOTTEN,
+                    )
+                )
+                continue
+            except ChainConflictError:
+                # Another writer won this gist's row, or Postgres broke a lock cycle by failing
+                # this write. Either way nothing landed; the window is reported, the run goes on,
+                # and the next pass tries it again.
+                skipped.append(
+                    SkippedWindow(
+                        window_start=window[0].created_at,
+                        member_count=len(window),
+                        reason=_GIST_WRITE_CONFLICT,
+                    )
+                )
+                continue
 
             if _is_transient_window(window):
                 # D-K12-F: episodic (what happened — a scheduled fire resumed, a
@@ -236,7 +265,9 @@ class EpisodicConsolidationEngine:
                 continue
 
             try:
-                candidate = self._candidate_for(persona_id, text, window_end)
+                candidate = self._candidate_for(
+                    persona_id, text, window_end, _window_conversations(window)
+                )
                 # merge is sync + LLM-free (contract §1); off the loop so a slow
                 # DB never stalls the worker's other jobs (the K7 discipline).
                 await asyncio.to_thread(self._graph.merge, owner_id, candidate)
@@ -390,9 +421,18 @@ class EpisodicConsolidationEngine:
         return parts
 
     def _candidate_for(
-        self, persona_id: str, gist_text: str, window_end: datetime
+        self,
+        persona_id: str,
+        gist_text: str,
+        window_end: datetime,
+        conversation_ids: tuple[str, ...] | None,
     ) -> KnowledgeCandidate:
-        """One minimal, contract-conformant candidate per cluster (K8-D-9)."""
+        """One minimal, contract-conformant candidate per cluster (K8-D-9).
+
+        ``conversation_ids`` are the conversations the window's chunks came from (R9-325):
+        forgetting one of them removes the gist, and with them on the entry the forget finds
+        and removes the graph entry made from it too.
+        """
         return KnowledgeCandidate(
             concept_name=_episode_label(gist_text, window_end),
             content=gist_text,
@@ -406,6 +446,7 @@ class EpisodicConsolidationEngine:
                 written_at=window_end,
                 grounding="episodic cluster gist (from originals)",
                 reason="sleep-time episodic consolidation",
+                conversation_ids=conversation_ids,
             ),
             valid_at=window_end,
         )
@@ -430,6 +471,17 @@ def _episode_label(gist_text: str, window_end: datetime) -> str:
     if len(head) > 60:  # noqa: PLR2004 — a label cap, not a domain constant
         head = head[:59].rstrip() + "…"
     return head or f"episode {window_end:%Y-%m-%d %H:%M}"
+
+
+def _window_conversations(window: Sequence[PersonaChunk]) -> tuple[str, ...] | None:
+    """The conversations a window's chunks are stamped with, once each and sorted (R9-325).
+
+    A legacy chunk with no stamp adds nothing (whose it was is not known, and is not guessed);
+    ``None`` when no chunk is stamped.
+    """
+    stamped = {c.metadata.get("conversation_id") for c in window}
+    found = sorted(s for s in stamped if s)
+    return tuple(found) or None
 
 
 def _cosine(a: Sequence[float], b: Sequence[float]) -> float:

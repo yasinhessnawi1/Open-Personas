@@ -144,6 +144,20 @@ export interface MessageElementView {
    * is paused, or at its budget cap). Set from the live `approval_resolved` done frame.
    */
   approvalHeld?: HeldNoteKey;
+  /**
+   * R9-333: the saved outcome of a turn that ended on an error frame the user
+   * must still be told about after a refresh (`turn_unsaved`: the answer was
+   * delivered but could not be saved). Read from the saved reply's log by
+   * `persistedToView`; absent on every other message.
+   */
+  turnOutcome?: string;
+  /**
+   * R9-333: how the saved turn ended (`complete`, `error`, `cancelled`,
+   * `interrupted`), from the saved row. Lets a reconcile after a dropped
+   * stream tell a reply that finished cleanly from one that failed. Absent on
+   * live turns and on rows with no status.
+   */
+  streamingStatus?: string;
   tools?: ToolEntry[];
   /** D-F2-15: ordered event log. When present, MessageElement renders interleaved. */
   events?: MessageEvent[];

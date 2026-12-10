@@ -20,6 +20,7 @@ from persona.graph.config import GraphSettings
 from persona.graph.errors import GraphPersonaGoneError, GraphStaleWriteError, NodeMergeError
 from persona.graph.merge import MergeEngine, accumulate
 from persona.graph.models import ConceptNode, LinkType, NodeKind, NodeProvenance, TypedLink
+from persona.graph.postgres import cited_conversations
 from persona.graph.protocol import KnowledgeCandidate, MergeAction, UpdateIntent
 from persona.schema.chunks import WriteSource
 
@@ -83,6 +84,7 @@ class _FakeBackend:
         # version snapshots (K7-D-1): (version_key, node_id, node, embedding,
         # valid_at, invalid_at, invalidated_by)
         self.versions: list[_VersionRow] = []
+        self.appended: list[NodeProvenance] = []
         self._next_surrogate = 0
         self._next_version_key = 0
 
@@ -144,6 +146,26 @@ class _FakeBackend:
             raise GraphStaleWriteError("changed", context={"node_id": node.id})
         self.nodes[node.id] = (node, list(embedding))
         return 1
+
+    def append_provenance(
+        self,
+        owner_id: str,
+        node_id: str,
+        entry: NodeProvenance,
+        *,
+        expected_content_hash: str,
+        expected_provenance: object = (),
+    ) -> bool:
+        """Only the trail grows: the stored node and embedding are otherwise untouched."""
+        if node_id not in self.nodes:
+            return False
+        node, emb = self.nodes[node_id]
+        if node.content_hash != expected_content_hash:
+            raise GraphStaleWriteError("changed", context={"node_id": node_id})
+        grown = node.model_copy(update={"provenance": (*node.provenance, entry)})
+        self.nodes[node_id] = (grown, emb)
+        self.appended.append(entry)
+        return True
 
     def snapshot_node_version(
         self,
@@ -330,6 +352,117 @@ def test_re_merging_identical_candidate_is_a_noop() -> None:
     assert len(b.nodes) == 1
     assert node_after.content == node_before.content  # …but added nothing
     assert len(node_after.provenance) == len(node_before.provenance)  # no trail growth
+
+
+def _said_in(conversation: str | None, persona: str | None = "persona-a") -> NodeProvenance:
+    return NodeProvenance(
+        source=WriteSource.PERSONA_SELF,
+        persona_id=persona,
+        interaction_id=conversation,
+        interaction_kind="conversation" if conversation else None,
+        written_at=NOW,
+        grounding=f"what was said in {conversation}",
+    )
+
+
+def test_restating_a_fact_in_another_conversation_records_that_conversation() -> None:
+    """R9-304 review: the fact is now also D's, so forgetting C alone keeps it.
+
+    The content is unchanged (no duplicate text, same content hash) and no version is taken:
+    only the trail grows, through the ordinary node write (so the write guard holds D).
+    """
+    b = _FakeBackend()
+    eng = _engine(b, {"works as a nurse": vec(0)})
+    eng.merge("u1", _cand("works as a nurse", provenance=_said_in("conv-c")))
+    before, _ = b.nodes["u1::node::00000000"]
+
+    said_on_a_call = _said_in("conv-d").model_copy(update={"channel": "voice"})
+    out = eng.merge("u1", _cand("works as a nurse", provenance=said_on_a_call))
+
+    after, _ = b.nodes["u1::node::00000000"]
+    assert out.action is MergeAction.EXTENDED
+    assert len(b.nodes) == 1
+    assert after.content == before.content
+    assert after.content_hash == before.content_hash, "no hash churn"
+    assert [p.interaction_id for p in after.provenance] == ["conv-c", "conv-d"]
+    assert b.versions == [], "a restatement is not a new version"
+    (entry,) = b.appended
+    assert entry.grounding is None, "a slim entry: none of D's words are stored again"
+    assert entry.reason == merge_module.RESTATED_REASON
+    assert (entry.interaction_kind, entry.persona_id) == ("conversation", "persona-a")
+    assert entry.channel == "voice", "the surface it was restated on is kept"
+
+
+def test_a_restatement_never_re_embeds_the_node() -> None:
+    """The row keeps the embedding (and the model) it has: only the trail is written."""
+    b = _FakeBackend()
+    eng = _engine(b, {"works as a nurse": vec(0)})
+    eng.merge("u1", _cand("works as a nurse", provenance=_said_in("conv-c")))
+    _, stored = b.nodes["u1::node::00000000"]
+
+    def _no_update(*_a: object, **_k: object) -> None:
+        raise AssertionError("a restatement must not rewrite the node or its embedding")
+
+    b.update_node = _no_update  # type: ignore[method-assign]
+    eng.merge("u1", _cand("works as a nurse", provenance=_said_in("conv-d")))
+
+    assert b.nodes["u1::node::00000000"][1] == stored
+
+
+def test_restating_a_fact_in_the_same_conversation_records_nothing_more() -> None:
+    b = _FakeBackend()
+    eng = _engine(b, {"works as a nurse": vec(0)})
+    eng.merge("u1", _cand("works as a nurse", provenance=_said_in("conv-c")))
+    eng.merge("u1", _cand("works as a nurse", provenance=_said_in("conv-c")))
+
+    node, _ = b.nodes["u1::node::00000000"]
+    assert [p.interaction_id for p in node.provenance] == ["conv-c"]
+
+
+def test_restating_a_fact_through_another_persona_records_that_persona() -> None:
+    """The same gap for a persona's erasure: the other persona's support is kept."""
+    b = _FakeBackend()
+    eng = _engine(b, {"works as a nurse": vec(0)})
+    eng.merge("u1", _cand("works as a nurse", provenance=_said_in(None, "persona-a")))
+    eng.merge("u1", _cand("works as a nurse", provenance=_said_in(None, "persona-b")))
+
+    node, _ = b.nodes["u1::node::00000000"]
+    assert [p.persona_id for p in node.provenance] == ["persona-a", "persona-b"]
+
+
+def _gist_of(*conversations: str) -> NodeProvenance:
+    """An episodic consolidation entry: no interaction, the window's conversations (R9-325)."""
+    return NodeProvenance(
+        source=WriteSource.PERSONA_SELF,
+        persona_id="persona-a",
+        written_at=NOW,
+        reason="sleep-time episodic consolidation",
+        conversation_ids=conversations,
+    )
+
+
+def test_a_gist_restating_a_fact_records_the_conversations_it_came_from() -> None:
+    """R9-325: the support entry keeps the window's conversations, so their forget finds it."""
+    b = _FakeBackend()
+    eng = _engine(b, {"works as a nurse": vec(0)})
+    eng.merge("u1", _cand("works as a nurse", provenance=_said_in("conv-c")))
+    eng.merge("u1", _cand("works as a nurse", provenance=_gist_of("conv-c")))
+
+    (entry,) = b.appended
+    assert entry.conversation_ids == ("conv-c",)
+    assert entry.reason == merge_module.RESTATED_REASON
+
+
+def test_a_gist_of_another_window_restating_a_fact_is_recorded_too() -> None:
+    """Two windows, same persona, no interaction id: told apart by their conversations."""
+    b = _FakeBackend()
+    eng = _engine(b, {"works as a nurse": vec(0)})
+    eng.merge("u1", _cand("works as a nurse", provenance=_gist_of("conv-c")))
+    eng.merge("u1", _cand("works as a nurse", provenance=_gist_of("conv-d")))
+    eng.merge("u1", _cand("works as a nurse", provenance=_gist_of("conv-d")))
+
+    node, _ = b.nodes["u1::node::00000000"]
+    assert [p.conversation_ids for p in node.provenance] == [("conv-c",), ("conv-d",)]
 
 
 # ----- accumulate + provenance --------------------------------------------
@@ -592,6 +725,46 @@ def test_a_write_that_keeps_losing_gives_up_after_three_tries() -> None:
         _engine(b, {"likes tea": vec(1)}).correct_node("u1", node_id, "likes tea")
 
     assert b.writes == 3
+
+
+def test_a_correction_made_in_a_conversation_is_held_by_the_conversation_guard() -> None:
+    """R9-311: a correction naming a conversation records its kind, so the write guard holds it.
+
+    The guard holds only the added entries whose ``interaction_kind`` is ``conversation``. A
+    correction used to record the id with no kind, so one that landed after its conversation
+    was forgotten was not refused.
+    """
+    b = _RacedBackend(races=0)
+    node_id = _created(b)
+
+    _engine(b, {"likes tea": vec(1)}).correct_node(
+        "u1", node_id, "likes tea", interaction_id="conv-c"
+    )
+
+    entry = b.nodes[node_id][0].provenance[-1]
+    assert entry.reason == "user correction"
+    assert entry.interaction_kind == "conversation"
+    assert cited_conversations([entry]) == ["conv-c"]
+
+
+def test_the_correction_kind_is_the_conversation_interaction_kind() -> None:
+    """R9-311 review LOW-3: merge.py spells the kind out (extraction imports the graph); it must
+    stay the value the guard and every other writer use."""
+    from persona.extraction import InteractionKind  # noqa: PLC0415
+
+    assert InteractionKind.CONVERSATION.value == merge_module._CORRECTION_INTERACTION_KIND
+
+
+def test_a_correction_made_outside_a_conversation_names_no_kind() -> None:
+    b = _RacedBackend(races=0)
+    node_id = _created(b)
+
+    _engine(b, {"likes tea": vec(1)}).correct_node("u1", node_id, "likes tea")
+
+    entry = b.nodes[node_id][0].provenance[-1]
+    assert entry.interaction_id is None
+    assert entry.interaction_kind is None
+    assert cited_conversations([entry]) == []
 
 
 class _RacedSupersede(_FakeBackend):

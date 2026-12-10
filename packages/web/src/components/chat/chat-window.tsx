@@ -15,6 +15,7 @@ import {
   isLastAssistantMessage,
   isLastUserMessage,
 } from "@/lib/chat/tail-target";
+import { turnRetryAllowed } from "@/lib/chat/turn-error";
 import { removeDocument } from "@/lib/document-actions";
 import { useChat } from "@/lib/hooks/use-chat";
 import { notifyConversationFilesChanged } from "@/lib/hooks/use-conversation-artifacts";
@@ -39,6 +40,7 @@ import { FileRendererProvider } from "./file-renderer-context";
 import { FileRendererPanel } from "./file-renderer-panel";
 import { type ChatMessageView, MessageElement } from "./message-element";
 import { MicDictation } from "./mic-dictation";
+import { TurnErrorNotice } from "./turn-error-notice";
 import { useChatScrollAnchor } from "./use-chat-scroll-anchor";
 
 const TEMPLATE = process.env.NEXT_PUBLIC_CLERK_JWT_TEMPLATE;
@@ -106,6 +108,7 @@ export function ChatWindow({
     messages,
     streaming,
     error,
+    turnError,
     send,
     respondToProactive,
     reload,
@@ -325,6 +328,8 @@ export function ChatWindow({
     }
   }
 
+  const retryAllowed = turnRetryAllowed(turnError);
+
   const sendBlocked =
     streaming || !input.trim() || attachmentsBlockSend(attach.attachedImages);
 
@@ -379,7 +384,9 @@ export function ChatWindow({
                   prevMessage={i > 0 ? messages[i - 1] : undefined}
                   onRespondToProactive={respondToProactive}
                   onRetryMessage={
-                    isLastAssistantMessage(messages, i)
+                    // R9-316 / ASK-50: no retry on a delivered-but-unsaved
+                    // answer; the user has it, and a retry is charged again.
+                    isLastAssistantMessage(messages, i) && retryAllowed
                       ? handleRetryMessage
                       : undefined
                   }
@@ -395,9 +402,7 @@ export function ChatWindow({
                 />
               );
             })}
-            {error ? (
-              <p className="text-sm text-destructive">{t("error")}</p>
-            ) : null}
+            {error ? <TurnErrorNotice turnError={turnError} /> : null}
           </div>
         </div>
 

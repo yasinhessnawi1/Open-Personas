@@ -8,10 +8,16 @@ are pinned in the integration tests.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import shutil
+import stat
+import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import psutil
@@ -21,11 +27,10 @@ from persona.stores.chroma import ChromaBackend
 from persona_api.db.community import create_community_schema, make_community_engine
 from persona_api.db.models import metadata
 from persona_api.storage import LocalFileStorage
-from sqlalchemy import JSON, Boolean, DateTime, Float, Integer, insert, select
+from sqlalchemy import JSON, Boolean, DateTime, Float, Integer, insert, inspect, select
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator
-    from pathlib import Path
 
     from persona.stores.backend import Backend
     from persona.stores.embedder import Embedder
@@ -271,6 +276,22 @@ def _persona_rows(conn: Connection, owner: str, pid: str) -> None:
         target=f"{conv}/doc_{SECRET}",
         metadata={"workspace_path": f"conversations/{conv}/{SECRET}.pdf", "format": "pdf"},
     )
+    # D-ORCH-11-18-u: the "fine to bring this up" control's audit, on a live conversation and
+    # on one already gone. Only a disclosing conversation ever gets one, so the erasures strip
+    # it to its action and its time (the PR #44 review MEDIUM-2 amendment).
+    for setting_id, setting_target in (
+        (f"setting_{pid[-6:]}", conv),
+        (f"setgone_{pid[-6:]}", f"goneconv_{pid[-6:]}"),
+    ):
+        row(
+            conn,
+            "audit_log",
+            id=setting_id,
+            user_id=owner,
+            action="conversation.setting_changed",
+            target=setting_target,
+            metadata={"persona_id": pid},
+        )
     trigger = f"trig_{pid[-6:]}"
     row(
         conn,
@@ -298,6 +319,63 @@ def _persona_rows(conn: Connection, owner: str, pid: str) -> None:
             message_key="k",
             params={},
         )
+    _persona_disclosures(conn, owner, pid)
+
+
+#: When the seeded release was given (D-ORCH-11-18-u).
+RELEASED_AT = datetime(2026, 11, 18, 12, 0, tzinfo=UTC)
+
+
+def _persona_disclosures(conn: Connection, owner: str, pid: str) -> None:
+    """R9-253's disclosure facts: one on a live conversation, one on a conversation now gone.
+
+    Postgres editions only (the legacy SQLite build has no graph, so no such table). The second
+    fact names no row that still exists, so only the persona's own cascade can remove it. The
+    first carries the user's release (D-ORCH-11-18-u), so the erasures are shown to take a
+    released fact with the rest.
+    """
+    if not inspect(conn).has_table("wellbeing_disclosures"):
+        return
+    row(
+        conn,
+        "wellbeing_disclosures",
+        owner_id=owner,
+        persona_id=pid,
+        interaction_id=conversation_of(pid),
+        disclosure_seq=2,
+        released_seq=2,
+        released_at=RELEASED_AT,
+    )
+    row(
+        conn,
+        "wellbeing_disclosures",
+        owner_id=owner,
+        persona_id=pid,
+        interaction_id=f"goneconv_{pid[-6:]}",
+    )
+
+
+def setting_changes(engine: Engine, persona_id: str) -> list[tuple[str, str, Any]]:
+    """The persona's seeded ``conversation.setting_changed`` rows: (action, target, metadata)."""
+    t = metadata.tables["audit_log"]
+    ids = [f"setting_{persona_id[-6:]}", f"setgone_{persona_id[-6:]}"]
+    with engine.connect() as conn:
+        rows = conn.execute(
+            select(t.c.action, t.c.target, t.c.metadata).where(t.c.id.in_(ids)).order_by(t.c.id)
+        ).all()
+    return [(str(r[0]), str(r[1]), r[2]) for r in rows]
+
+
+def released_facts(engine: Engine, persona_id: str) -> int:
+    """How many of the persona's disclosure facts carry a release."""
+    t = metadata.tables["wellbeing_disclosures"]
+    with engine.connect() as conn:
+        rows = conn.execute(
+            select(t.c.interaction_id).where(
+                t.c.persona_id == persona_id, t.c.released_seq.isnot(None)
+            )
+        ).all()
+    return len(rows)
 
 
 def _persona_memory(memory: Backend, pid: str) -> None:
@@ -407,15 +485,20 @@ def files_held_open_under(root: Path) -> list[str]:
 
 
 @contextmanager
-def legacy_edition(tmp_path: Path, embedder: Embedder) -> Iterator[Seeded]:
+def legacy_edition(
+    tmp_path: Path, embedder: Embedder, templates: SeedTemplates | None = None
+) -> Iterator[Seeded]:
     """A seeded legacy edition that gives back every file it opened.
 
     Chroma's persistent client keeps each collection's segment files open until it is closed,
     and a SQLite engine keeps its pooled connection. Never closed, a few dozen tests of them
     reached Windows' 512 open-file limit and failed unrelated tests that ran later. The exit
     asserts nothing under ``tmp_path`` is still open.
+
+    With ``templates`` (the ``erase_templates`` fixture) the seed is a copy of one built once
+    per session, the same files a fresh :func:`seed` makes (R9-312); without, it is built here.
     """
-    seeded = seed(tmp_path, embedder)
+    seeded = seed(tmp_path, embedder) if templates is None else templates.seeded(tmp_path, embedder)
     try:
         yield seeded
     finally:
@@ -432,6 +515,102 @@ def seed(tmp_path: Path, embedder: Embedder) -> Seeded:
     create_community_schema(engine)
     memory = ChromaBackend(persist_path=tmp_path / "chroma", embedder=embedder)
     return seed_into(engine, memory, tmp_path)
+
+
+class SeedTemplates:
+    """The community schema and the erase seed, each built once per test session (R9-312).
+
+    Building the schema is a few hundred DDL statements that SQLite commits one at a time (about
+    1.5 s on Windows), and seeding the rows and Chroma's collections takes as long again. Every
+    erase test paid both. Here each is built once into a folder of its own, closed, and made
+    read-only, and every test gets a byte copy under its own ``tmp_path``: the same SQLite file,
+    Chroma folder, workspace and audit logs a fresh build makes, as real files.
+
+    A template is never opened again once built, and its files are read-only, so a write to one
+    fails loudly instead of reaching the next test. Copies are written with fresh modification
+    times, as a fresh build's files have, because the audit sweep reads a log's age.
+    """
+
+    def __init__(self, root: Path) -> None:
+        self._root = root
+        self._schema: Path | None = None
+        self._seeds: dict[tuple[str, str, str, int], Path] = {}
+
+    def community_engine(self, tmp_path: Path) -> Engine:
+        """A community engine on a copy of the empty, up to date schema."""
+        target = tmp_path / "community.db"
+        shutil.copyfile(self._schema_db(), target)
+        return make_community_engine(target)
+
+    def seeded(self, tmp_path: Path, embedder: Embedder) -> Seeded:
+        """What :func:`seed` returns, from a copy of the seed this embedder built."""
+        shutil.copytree(
+            self._seed_tree(embedder), tmp_path, copy_function=shutil.copyfile, dirs_exist_ok=True
+        )
+        workspace_root = tmp_path / "workspace"
+        return Seeded(
+            engine=make_community_engine(tmp_path / "community.db"),
+            memory=ChromaBackend(persist_path=tmp_path / "chroma", embedder=embedder),
+            audit=MemoryAuditLogger(),
+            storage=LocalFileStorage(workspace_root),
+            workspace_root=workspace_root,
+            audit_root=tmp_path / "audit",
+        )
+
+    def fingerprint(self) -> dict[str, str]:
+        """Every template file built so far, by path, as its SHA-256 and whether it is writable."""
+        return {
+            str(path.relative_to(self._root)): (
+                hashlib.sha256(path.read_bytes()).hexdigest()
+                + (" writable" if os.access(path, os.W_OK) else " read-only")
+            )
+            for path in sorted(self._root.rglob("*"))
+            if path.is_file()
+        }
+
+    # Each build goes into a fresh folder and closes what it opened even when it fails, so a
+    # failed build is retried by the next test and shows its own error there, not a collision
+    # with the half-built folder it left.
+
+    def _schema_db(self) -> Path:
+        if self._schema is None:
+            folder = Path(tempfile.mkdtemp(prefix="schema-", dir=self._root))
+            engine = make_community_engine(folder / "community.db")
+            try:
+                create_community_schema(engine)
+            finally:
+                engine.dispose()
+            self._schema = _frozen(folder) / "community.db"
+        return self._schema
+
+    def _seed_tree(self, embedder: Embedder) -> Path:
+        # The vectors are the embedder's, so each kind of embedder gets a seed of its own.
+        kind = type(embedder)
+        key = (kind.__module__, kind.__qualname__, embedder.model_name, embedder.dimension)
+        if key not in self._seeds:
+            folder = Path(tempfile.mkdtemp(prefix="seed-", dir=self._root))
+            engine = make_community_engine(folder / "community.db")
+            try:
+                create_community_schema(engine)
+                memory = ChromaBackend(persist_path=folder / "chroma", embedder=embedder)
+                try:
+                    seed_into(engine, memory, folder)
+                finally:
+                    memory.close()
+            finally:
+                engine.dispose()
+            self._seeds[key] = _frozen(folder)
+        return self._seeds[key]
+
+
+def _frozen(folder: Path) -> Path:
+    """Make every file under ``folder`` read-only, once nothing holds any of them open."""
+    leaked = open_files_under(folder)
+    assert leaked == [], f"a template was left open: {leaked[:5]}"
+    for path in folder.rglob("*"):
+        if path.is_file():
+            path.chmod(stat.S_IREAD)
+    return folder
 
 
 def ids_naming(engine: Engine, table: str, value: str) -> list[str]:
@@ -477,6 +656,10 @@ PERSONA_TABLES: dict[str, str] = {
     "skill_consents": "cascade",
     "suspended_personas": "cascade",
     "tasks": "cascade",
+    # R9-253: the disclosure fact outlives its node and its conversation, never its persona.
+    "wellbeing_disclosures": "cascade",
+    # R9-311: the forgotten-conversation mark, read by the memory owner guard.
+    "forgotten_conversations": "cascade",
 }
 
 JSON_COLUMNS: dict[str, str] = {

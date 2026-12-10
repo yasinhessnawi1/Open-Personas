@@ -93,6 +93,15 @@ def _read_again(exc: Exception, own_persona: str | None) -> bool:
     return isinstance(exc, GraphStaleWriteError)
 
 
+#: The reason on a support entry: the fact was said again, and nothing about it changed.
+RESTATED_REASON = "restated"
+
+#: The kind a user correction's ``interaction_id`` names: the conversation the user corrected
+#: the fact in (``persona.extraction.InteractionKind.CONVERSATION``, not imported: extraction
+#: imports the graph). Recorded so the write guard holds that conversation (R9-311).
+_CORRECTION_INTERACTION_KIND = "conversation"
+
+
 def accumulate(existing: str, addition: str) -> str:
     """Append ``addition`` to ``existing`` unless it is empty or already present.
 
@@ -156,6 +165,15 @@ class _MergeBackend(Protocol):
     def associate_entities(
         self, owner_id: str, node_id: str, entity_ids: Sequence[str]
     ) -> None: ...
+    def append_provenance(
+        self,
+        owner_id: str,
+        node_id: str,
+        entry: NodeProvenance,
+        *,
+        expected_content_hash: str,
+        expected_provenance: Sequence[NodeProvenance],
+    ) -> bool: ...
 
 
 class MergeEngine:
@@ -267,9 +285,13 @@ class MergeEngine:
         correction must never silently drop a stated relationship. The index sync +
         audit are the store's (T8), mirroring ``merge``.
 
+        ``interaction_id``, when given, is the conversation the user corrected the fact in.
+
         Raises:
             GraphNodeNotFoundError: the node is not the owner's (no silent no-op /
                 create — the user is correcting *this* node, K5-D-7).
+            GraphInteractionGoneError: ``interaction_id`` names a conversation that is gone
+                (with the backend's write guard on).
         """
         for attempt in range(STALE_WRITE_ATTEMPTS):
             try:
@@ -293,6 +315,10 @@ class MergeEngine:
         entry = NodeProvenance(
             source=WriteSource.USER,
             interaction_id=interaction_id,
+            # R9-311: with its kind, the write guard holds the conversation the correction was
+            # made in, so a correction landing after that conversation is forgotten is refused
+            # (GraphInteractionGoneError, never retried) like every other entry citing one.
+            interaction_kind=_CORRECTION_INTERACTION_KIND if interaction_id else None,
             written_at=datetime.now(UTC),
             superseded_content=target.content,
             reason="user correction",
@@ -393,6 +419,8 @@ class MergeEngine:
         if new_content == target.content:
             # Idempotent / no-new-knowledge: the content is already present (K2 crit 8).
             # Entity associations / proposed links are still recorded — idempotently.
+            # A source the trail does not have yet is recorded too (R9-304 review).
+            self._record_support(owner_id, target, candidate)
             link_ids = self._attach_typed(owner_id, target.id, candidate)
             return MergeOutcome(
                 action=MergeAction.EXTENDED,
@@ -423,6 +451,54 @@ class MergeEngine:
             created_link_ids=tuple(link_ids),
             entity_ids=candidate.entity_ids,
         )
+
+    def _record_support(
+        self, owner_id: str, target: ConceptNode, candidate: KnowledgeCandidate
+    ) -> None:
+        """Add a support entry to a node that already says what it says (R9-304 review).
+
+        A fact restated in another conversation (or through another persona) is supported
+        there too. Without an entry for it, forgetting the first conversation, or erasing the
+        first persona, would delete a fact the second still supports. The entry is slim: who
+        and where (source, persona, interaction and its kind, channel, when), reason
+        :data:`RESTATED_REASON`, no grounding, so none of the restatement's words are stored
+        again. Only the trail is written (``append_provenance``): content, name, metadata,
+        embedding and its model stay, the content hash does not change, and no version is
+        taken. It goes through the node CAS and the write guard like any added entry, so an
+        entry citing a forgotten conversation is refused. A source already on the trail (same
+        interaction, persona and kind of source) adds nothing, which keeps a re-merge
+        idempotent (K2 crit 8).
+        """
+        said = candidate.provenance
+        # An episodic gist has no interaction id; the conversations of its window tell two
+        # windows apart, and the conversation forget finds the entry by them (R9-325).
+        key = (said.interaction_id, said.persona_id, said.source, said.conversation_ids)
+        if any(
+            (p.interaction_id, p.persona_id, p.source, p.conversation_ids) == key
+            for p in target.provenance
+        ):
+            return
+        entry = NodeProvenance(
+            source=said.source,
+            persona_id=said.persona_id,
+            interaction_id=said.interaction_id,
+            interaction_kind=said.interaction_kind,
+            written_at=said.written_at,
+            reason=RESTATED_REASON,
+            channel=said.channel,
+            conversation_ids=said.conversation_ids,
+        )
+        written = self._backend.append_provenance(
+            owner_id,
+            target.id,
+            entry,
+            expected_content_hash=target.content_hash,
+            expected_provenance=target.provenance,
+        )
+        if not written:
+            raise GraphStaleWriteError(
+                "extend target removed meanwhile", context={"node_id": target.id}
+            )
 
     # -- update / contradiction (D-K0-4) ------------------------------------
 

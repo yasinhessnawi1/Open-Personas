@@ -16,6 +16,7 @@ from persona.schema.persona import PersonaPresentation  # noqa: TC001 — runtim
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 __all__ = [
+    "InitiativeHoldResponse",
     "AcceptanceCriterionOut",
     "ApprovalDecisionResult",
     "ApprovalOut",
@@ -160,8 +161,14 @@ class PersonaMemoryItem(BaseModel):
     name: str
     content: str
     created_at: datetime
-    #: The originating conversation when the provenance carries one (deep link).
+    #: The conversation the memory came from, set only when its origin is a conversation
+    #: (the Memory panel's rule, R9-331), or a gist made from exactly one (R9-330).
     conversation_id: str | None = None
+    #: The origin's interaction id: a conversation, run or task id, per ``interaction_kind``.
+    interaction_id: str | None = None
+    #: The origin's source kind (``conversation``, ``agentic_run``, ``task``, or ``None`` for
+    #: an older entry), so the modal routes a run or a task leg to its page (R9-328).
+    interaction_kind: str | None = None
 
 
 class PersonaMemoriesResponse(BaseModel):
@@ -308,6 +315,36 @@ class ToolRecommendationResponse(_Output):
 # -- conversations ----------------------------------------------------------
 
 
+class ConversationForgetPreview(_Output):
+    """What forgetting a conversation's memory would do to the facts in Memory (R9-304).
+
+    ``facts_removed``: facts only this conversation supports, which the delete removes. That
+    includes a fact made only from a memory summary that covered this conversation and another
+    one: the summary goes when either is forgotten (R9-325).
+    ``facts_kept``: facts another source also supports, which stay without this conversation as
+    a source; their wording may still include words from this conversation (R9-311). Counts
+    only, for the delete dialog; merged duplicates and the user's own node are not counted.
+    Both are 0 where there is no graph.
+    """
+
+    facts_removed: int = Field(
+        ge=0,
+        description=(
+            "Facts only this conversation supports, including a fact made only from a memory "
+            "summary that covered this conversation and another one. The delete removes them."
+        ),
+    )
+    facts_kept: int = Field(
+        ge=0,
+        description=(
+            "Facts that stay because something else in Memory also supports them. This "
+            "conversation is no longer a source, but a kept fact's wording may still include "
+            "words from this conversation: merging appends what each source said, and the "
+            "words are not attributed to it."
+        ),
+    )
+
+
 class ConversationSummary(_Output):
     """A conversation in a list view.
 
@@ -370,7 +407,9 @@ class MessageView(_Output):
     # timestamp}``) interleaved with text deltas (``{kind, delta}``) — hand-mirrored
     # in the web ``persistedToView`` mapper, the same as the SSE shapes (D-09-1;
     # OpenAPI can't model it, so it is a loose dict-list pinned by the contract
-    # test, mirroring ``ActiveTurnResponse.stream_events``). **Null** on
+    # test, mirroring ``ActiveTurnResponse.stream_events``). R9-333: a delivered but
+    # unsaved turn's log ends with a ``{kind: "turn_outcome", code}`` entry, its
+    # error frame's code, so a refresh still shows the delivered notice. **Null** on
     # user/system/tool rows and on legacy/non-streamed assistant rows (NULL
     # column) → byte-exact text-only render (criterion 5; the ``tier_used``
     # nullable-additive precedent).
@@ -380,6 +419,13 @@ class MessageView(_Output):
     # conversation can badge it the way the live stream does; ``False`` on every reply
     # and on every row written before the column existed (NOT NULL DEFAULT false).
     originated: bool = False
+    # R9-333: how this streamed turn ended (``messages.streaming_status``:
+    # ``complete``, ``error``, ``cancelled`` or ``interrupted``; ``running`` while it
+    # streams). A web client that lost the stream reads it after its reconcile to tell
+    # a reply that finished cleanly from one that failed. Null on user/system/tool
+    # rows and on rows written outside a streamed turn (the nullable-additive
+    # precedent of ``tier_used``).
+    streaming_status: str | None = None
 
 
 class ConversationDetail(_Output):
@@ -1242,6 +1288,12 @@ class MemoryProvenanceView(_Output):
     # UI falls back to a source-based avatar when absent.
     persona_name: str | None = None
     interaction_id: str | None = None
+    # Which kind of interaction ``interaction_id`` names: ``conversation``, ``agentic_run``
+    # (the id is a run id, opened at ``/runs/{id}``) or ``task`` (the id is a task id, opened
+    # at ``/activity/tasks/{id}``). ``None`` for a legacy entry that never recorded one.
+    # ``voice`` is a valid kind that nothing writes today; like any other kind it gets no
+    # link. A string, not a Literal, so a new kind never breaks the contract (R9-328).
+    interaction_kind: str | None = None
     # The conversation this memory can be opened at (``/chat/{conversation_id}``).
     # Set ONLY when the source interaction IS a conversation (chat/voice); ``None`` for
     # a run-sourced memory, whose ``interaction_id`` is a run id and would 404 the link
@@ -1706,3 +1758,17 @@ class InitiativeDeclineOut(_Output):
     declined: bool  # the durable outcome: the opportunity is suppressed
     changed: bool = False  # false = already live-declined (nothing added)
     note: str = ""
+
+
+class InitiativeHoldResponse(_Output):
+    """A conversation's "fine to bring this up" control (D-ORCH-11-18-u).
+
+    ``held``: a disclosure keeps the conversation out of the persona's unprompted
+    initiative. ``released``: the user said it may be drawn on again (``released_at``).
+    ``not_held``: nothing keeps it out. ``version`` is an opaque token that goes back with a
+    release (it names no count).
+    """
+
+    state: Literal["held", "released", "not_held"]
+    released_at: datetime | None
+    version: str

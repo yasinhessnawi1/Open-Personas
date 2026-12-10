@@ -55,13 +55,17 @@ from persona.tools import format_tool_result
 from persona_runtime.activity import dispatch_with_activity
 from persona_runtime.agentic.events import RunEvent
 from persona_runtime.emotional import ConvertMode, FeelingTagConverter
-from persona_runtime.graph_voice import start_graph_retrieval, take_graph_if_ready
+from persona_runtime.graph_voice import (
+    drop_graph_retrieval,
+    start_graph_retrieval,
+    take_graph_if_ready,
+)
 from persona_runtime.graph_window import set_recent_window_from_messages
 from persona_runtime.routing import RoutingContext, classifiers
 from persona_runtime.routing.model_selection import (
     first_token_sample_model,
     reorder_primary,
-    resolve_served_model,
+    served_identity,
 )
 from persona_runtime.safety_intercept import InterceptAction, classify_user_message
 from persona_runtime.schedule_claim import (
@@ -85,10 +89,10 @@ from persona_voice.model.tools import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable
+    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 
     from persona.backends import ChatBackend
-    from persona.backends.types import StreamChunk, ToolSpec
+    from persona.backends.types import BackendAttempt, ServedCall, StreamChunk, ToolSpec
 
     from persona_voice.billing import VoiceTurnBillingMeter
     from persona_voice.loop.streaming import Transcript
@@ -106,6 +110,13 @@ _DEFAULT_MAX_TOKENS = 4096
 GATE_BUDGET_S: float = 4.0
 
 
+def _failed_tries(served: ServedCall | None) -> tuple[BackendAttempt, ...]:
+    """A call's failed tries that reported tokens: the meter charges them (D-ORCH-11-18-s)."""
+    if served is None:
+        return ()
+    return served.charged_failed_tries()
+
+
 def _is_reply_payload(chunk: StreamChunk) -> bool:
     """Whether ``chunk`` carries part of an actual reply (R9-214).
 
@@ -114,6 +125,21 @@ def _is_reply_payload(chunk: StreamChunk) -> bool:
     whitespace are not a reply, so they never mark a model as having answered.
     """
     return bool(chunk.delta.strip()) or chunk.tool_call_delta is not None
+
+
+@dataclass(frozen=True, slots=True)
+class _Speech:
+    """One piece of text this producer hands to speech, and who wrote it (R9-343).
+
+    ``scripted`` is ``False`` for the model's own words and ``True`` for a line the
+    producer writes itself: the safety completion, the origination gate's lines, the
+    schedule-claim correction and the narrated tool lines. Both are required, so a new
+    line cannot be yielded without saying which it is, and every piece reaches speech
+    through :meth:`VoiceModelReplyProducer._metered`, the one place characters are noted.
+    """
+
+    text: str
+    scripted: bool
 
 
 @dataclass
@@ -128,6 +154,46 @@ class _RoundTiming:
 
     t_start: float
     notified: bool = False
+    #: The turn this round belongs to, which records the model that served it.
+    turn: _TurnServed | None = None
+
+
+@dataclass
+class _TurnServed:
+    """The ``(provider, model)`` that answered ONE turn (R9-223, the voice log race).
+
+    Created per turn in ``__call__`` and carried by the turn's own stream, so a cut
+    turn whose ``finally`` runs after the next turn has started still reads its own
+    model, not the next turn's ``None``.
+    """
+
+    served: tuple[str, str] | None = None
+
+
+class _TurnStream:
+    """One turn's spoken-token stream, carrying the model that served that turn.
+
+    Satisfies the streaming loop's ``ServedModelReporter`` seam on the stream itself,
+    so the ``voice turn ended`` line reads the turn it closes (R9-223).
+    """
+
+    def __init__(self, turn: _TurnServed, tokens: AsyncGenerator[str, None]) -> None:
+        self._turn = turn
+        self._tokens = tokens
+
+    def __aiter__(self) -> _TurnStream:
+        return self
+
+    async def __anext__(self) -> str:
+        return await self._tokens.__anext__()
+
+    async def aclose(self) -> None:
+        """Close the underlying generator (its ``finally`` runs now, not at GC)."""
+        await self._tokens.aclose()
+
+    def served_model(self) -> tuple[str, str] | None:
+        """This turn's served pair; ``None`` when no model spoke. Never raises."""
+        return self._turn.served
 
 
 class VoiceModelReplyProducer:
@@ -163,6 +229,9 @@ class VoiceModelReplyProducer:
             ``None`` (the default) keeps the bare ``toolbox.dispatch`` path,
             byte-identical to V5 — no instrumentation cost, no talk-only
             regression (acceptance #6).
+        bill_scripted_speech: Whether the lines the producer writes itself are charged
+            with their turn (R9-343): ``True`` on a paid plan, ``False`` (the default)
+            on a free plan. The model's own words are charged either way.
         clock: UTC-now provider (injected for deterministic tests).
     """
 
@@ -181,6 +250,7 @@ class VoiceModelReplyProducer:
         turn_recorder: VoiceTurnRecorder | None = None,
         delegation_listener: Callable[[DelegatedTurnIntent], None] | None = None,
         turn_meter: VoiceTurnBillingMeter | None = None,
+        bill_scripted_speech: bool = False,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._ctx = context
@@ -224,6 +294,12 @@ class VoiceModelReplyProducer:
         # recorder fires on commit. ``None`` ⇒ unmetered voice (byte-identical to
         # pre-M3): the feed calls are simply skipped.
         self._turn_meter = turn_meter
+        # R9-343 (D-OWNER-12-08-b): whether the characters of the lines this producer
+        # writes itself are charged. ``True`` on a paid plan; ``False`` on a free plan,
+        # which pays exactly what it paid before. The model's own words are noted either
+        # way, as they always were. ``False`` by default, so a meter wired without a plan
+        # decision never charges a free caller for them.
+        self._bill_scripted_speech = bill_scripted_speech
         self._clock = clock or (lambda: datetime.now(UTC))
         # Rotates the preamble across turns so the filler is not robotic (D-V5-5).
         self._preamble_index = 0
@@ -244,24 +320,61 @@ class VoiceModelReplyProducer:
         """
         return self._served_model
 
-    def set_turn_meter(self, meter: VoiceTurnBillingMeter) -> None:
+    def set_turn_meter(
+        self, meter: VoiceTurnBillingMeter, *, bill_scripted_speech: bool = False
+    ) -> None:
         """Late-bind the per-turn billing meter (Spec M3, T6b-1).
 
         The composition root builds the meter after the STT/TTS backends exist
         (their served provider identities feed the pricing), but the producer is
         constructed earlier — so the runner injects it here, before ``run()`` fires
         the first turn (the same late-binding posture as the broadcaster/lane holders).
+
+        ``bill_scripted_speech`` (R9-343): whether the lines this producer writes itself
+        are charged with their turn. The runner passes ``True`` on a paid plan only.
         """
         self._turn_meter = meter
+        self._bill_scripted_speech = bill_scripted_speech
 
     async def __call__(self, final_transcript: Transcript) -> AsyncIterator[str]:
         """Return the token stream for one completed user turn (V4 awaits this)."""
         # Cleared here, not in the generator body, which only runs once the stream is
         # first pulled: a turn that stalls before that must not report the last turn's model.
         self._served_model = None
-        return self._generate(final_transcript)
+        # R9-223: the turn's own record of who served it, carried by its own stream.
+        turn = _TurnServed()
+        return _TurnStream(turn, self._metered(self._generate(final_transcript, turn)))
 
-    async def _generate(self, final_transcript: Transcript) -> AsyncIterator[str]:
+    async def _metered(self, speech: AsyncGenerator[_Speech, None]) -> AsyncGenerator[str, None]:
+        """The one path from this producer to speech: note each piece, then hand it on (R9-343).
+
+        Every piece is noted before it is yielded, so a piece a barge-in cuts off after
+        it was handed to speech is still counted, as the model's text always was. Closing
+        this stream closes the turn's generator, so its ``finally`` runs now.
+        """
+        try:
+            async for piece in speech:
+                self._note_speech(piece)
+                yield piece.text
+        finally:
+            await speech.aclose()
+
+    def _note_speech(self, piece: _Speech) -> None:
+        """Note the characters of one piece handed to speech (Spec M3, T6b-1; R9-343).
+
+        The model's words are noted on every plan, as before. A scripted line is noted
+        only when this call's plan pays for it: a free plan is never charged for one.
+        """
+        meter = self._turn_meter
+        if meter is None or not piece.text:
+            return
+        if piece.scripted and not self._bill_scripted_speech:
+            return
+        meter.note_tts_chars(len(piece.text))
+
+    async def _generate(
+        self, final_transcript: Transcript, turn: _TurnServed | None = None
+    ) -> AsyncGenerator[_Speech, None]:
         """Stream the persona-conditioned reply token-by-token (spoken text only)."""
         ctx = self._ctx
         user_message = final_transcript.text
@@ -289,7 +402,7 @@ class VoiceModelReplyProducer:
                 self._turn_recorder.note_user_message(
                     user_message, synthetic=final_transcript.synthetic
                 )
-            yield safety_verdict.completion.voice_text
+            yield _Speech(safety_verdict.completion.voice_text, scripted=True)
             return
 
         # A9 (A9-D-1/D-5/D-7): the voice task-origination gate — placed HERE, strictly AFTER the
@@ -302,7 +415,14 @@ class VoiceModelReplyProducer:
         # never executes with the mid model — the create runs off this loop, frontier tier, one
         # audited path). Graph stays OFF (the gate never reads it). ``None`` gate ⇒ byte-identical.
         gate = ctx.origination_gate
-        if gate is not None:
+        if gate is not None and final_transcript.synthetic:
+            # R9-317 review: a synthetic turn (a hand-back or artifact narration, the greeting
+            # nudge) is the persona's own words, not the caller's. Its text can fire the
+            # standing cue ("Done: I moved your daily check-in to 9"), so consulting the gate
+            # would spend a paid call and echo the narration back as a new task. It skips the
+            # gate and only lapses a pending proposal, then generates as an ordinary turn.
+            gate.note_synthetic_turn()
+        elif gate is not None:
             # Fail-soft (T10): a gate failure (a keyless/over-budget judge that escapes the
             # recognizer's own ask-once degrade, or any bug) must degrade to TODAY's clean call —
             # ordinary generation — never a broken or stalled turn. The gate is additive; it can
@@ -341,18 +461,19 @@ class VoiceModelReplyProducer:
                         )
                     )
                 assert decision.spoken is not None  # owns_turn ⇒ spoken is not None
-                yield decision.spoken
+                yield _Speech(decision.spoken, scripted=True)
                 return
             # ORDINARY → the gate did not own the turn; proceed to normal generation unchanged.
 
         # K4 (K4-D-2): publish this turn's recent-conversation window BEFORE the graph
         # query is kicked off, so the gate reads the conversation (not the bare query) and
         # never evades a topic the caller just raised mid-call — the worst failure on a
-        # live call. ``asyncio.to_thread`` (and ``create_task``) copy this contextvar into
-        # the worker thread, the same propagation the owner scope already relies on.
+        # live call. ``start_graph_retrieval`` copies this contextvar into the worker
+        # thread at kick-off, the same propagation the owner scope already relies on.
         set_recent_window_from_messages(ctx.conversation.messages)
         # K3 (D-K3-6): kick the owner-scoped graph query off NOW, so it runs
-        # CONCURRENTLY with the routing/selection pre-model work below. It is
+        # CONCURRENTLY with the routing/selection pre-model work below (it is in
+        # its worker thread before this line returns, R9-319). It is
         # taken just before assembly and only if already ready — never awaited on
         # the critical path, so it adds zero serial wall-clock to TTFT. ``None``
         # graph_retrieval ⇒ the turn runs graph-off (additive).
@@ -361,48 +482,57 @@ class VoiceModelReplyProducer:
             if ctx.graph_retrieval is not None
             else None
         )
-        # Note this turn's user transcript for the unified-memory write that the
-        # recorder performs on commit (T8 correlation key — D-V5-X). ``synthetic``
-        # rides along (R9-001): an internally-originated prompt (greeting nudge /
-        # narration) must not persist as user speech at the commit boundary.
-        if self._turn_recorder is not None:
-            self._turn_recorder.note_user_message(
-                user_message, synthetic=final_transcript.synthetic
+        try:
+            # Note this turn's user transcript for the unified-memory write that the
+            # recorder performs on commit (T8 correlation key, D-V5-X). ``synthetic``
+            # rides along (R9-001): an internally-originated prompt (greeting nudge /
+            # narration) must not persist as user speech at the commit boundary.
+            if self._turn_recorder is not None:
+                self._turn_recorder.note_user_message(
+                    user_message, synthetic=final_transcript.synthetic
+                )
+
+            routing_context = self._routing_context(user_message)
+            tier = self._choose_tier(routing_context)
+            selection = self._routing.select_model(ctx, tier=tier, routing_context=routing_context)
+            backend = ctx.tier_registry.get(tier)
+            if ctx.intelligent_router is not None and ctx.persona.routing.intelligent.enabled:
+                # Make the gated model primary (no-op when it already is; Spec 23 seam).
+                backend = reorder_primary(backend, selection.model)
+
+            max_tokens = self._max_tokens(backend)
+            # The fast, never-blocking history view (D-V5-3); the slow compaction runs
+            # off the critical path in a background inter-turn task (T8).
+            history = self._history.live_history(ctx.conversation)
+            # Persona-store retrieval runs the bge-small embedder's synchronous,
+            # CPU-bound ``.encode()`` (one recall per variable store, per turn). It MUST
+            # run OFF the event loop or it starves the loop: while inference blocks, the
+            # loop cannot service LiveKit heartbeats or the Deepgram/Cartesia WebSocket
+            # handshakes, which is the live voice incident's root cause (three outbound
+            # connections timing out simultaneously). Both the graph-on and graph-off
+            # paths offload this read via ``asyncio.to_thread`` (the codebase's canonical
+            # CPU-offload primitive, D-02-17). The graph query is not on this pool: it
+            # runs on its own (R9-323), carrying the context copy start_graph_retrieval
+            # makes at kick-off, so it never queues ahead of this read.
+            context = await asyncio.to_thread(
+                self._assembler.retrieve, user_message, history_turns=len(history)
             )
-
-        routing_context = self._routing_context(user_message)
-        tier = self._choose_tier(routing_context)
-        selection = self._routing.select_model(ctx, tier=tier, routing_context=routing_context)
-        backend = ctx.tier_registry.get(tier)
-        if ctx.intelligent_router is not None and ctx.persona.routing.intelligent.enabled:
-            # Make the gated model primary (no-op when it already is — Spec 23 seam).
-            backend = reorder_primary(backend, selection.model)
-
-        max_tokens = self._max_tokens(backend)
-        # The fast, never-blocking history view (D-V5-3); the slow compaction runs
-        # off the critical path in a background inter-turn task (T8).
-        history = self._history.live_history(ctx.conversation)
-        # Persona-store retrieval runs the bge-small embedder's synchronous,
-        # CPU-bound ``.encode()`` (one recall per variable store, per turn). It MUST
-        # run OFF the event loop or it starves the loop: while inference blocks, the
-        # loop cannot service LiveKit heartbeats or the Deepgram/Cartesia WebSocket
-        # handshakes, which is the live voice incident's root cause (three outbound
-        # connections timing out simultaneously). Both the graph-on and graph-off
-        # paths offload via ``asyncio.to_thread`` (the codebase's canonical
-        # CPU-offload primitive — D-02-17 / graph_voice precedent).
-        context = await asyncio.to_thread(
-            self._assembler.retrieve, user_message, history_turns=len(history)
-        )
-        # The R1-soft override directive for this turn (from the single classify
-        # above). HARD already returned via the bypass, so only SOFT carries a
-        # directive here and NONE is ``None`` — byte-identical, R0 floor intact.
-        safety_directive = safety_verdict.soft_directive
-        if graph_task is not None:
             # K3-D-6 — GENUINE overlap: the off-thread retrieval above gave the
             # concurrently-running graph query a window to finish in. We take the
             # graph only if it is ready by now; otherwise the turn proceeds
             # graph-off (additive). Zero NEW serial work on the TTFT path.
-            graph = take_graph_if_ready(graph_task)
+            graph = take_graph_if_ready(graph_task) if graph_task is not None else None
+        finally:
+            # R9-324: a turn that ends before the take (a barge-in cancels it at the
+            # await above, or an error) gives its query up, so a query still queued
+            # never takes a graph worker for a turn that is gone. A no-op once taken.
+            if graph_task is not None:
+                drop_graph_retrieval(graph_task)
+        # The R1-soft override directive for this turn (from the single classify
+        # above). HARD already returned via the bypass, so only SOFT carries a
+        # directive here and NONE is ``None``: byte-identical, R0 floor intact.
+        safety_directive = safety_verdict.soft_directive
+        if graph is not None:
             prompt = self._assembler.build(
                 user_message,
                 history=history,
@@ -420,7 +550,7 @@ class VoiceModelReplyProducer:
                 safety_directive=safety_directive,
             )
 
-        timing = _RoundTiming(t_start=time.perf_counter())
+        timing = _RoundTiming(t_start=time.perf_counter(), turn=turn)
         tools = self._offered_specs(backend)
 
         # A9 (T8, A9-D-6): accumulate the complete spoken reply so the confabulation guard can run
@@ -432,19 +562,19 @@ class VoiceModelReplyProducer:
         # First round: stream the reply (and any tool call the model decides on).
         round_text: list[str] = []
         calls: list[ToolCall] = []
-        async for delta in self._stream(
+        async for piece in self._stream(
             backend, prompt, tools, max_tokens, timing, round_text, calls
         ):
-            spoken_out.append(delta)
-            yield delta
+            spoken_out.append(piece.text)
+            yield piece
 
         if calls:
             # Conservative v1: at most one tool, one re-prompt round (D-V5-4).
-            async for delta in self._handle_tool_call(
+            async for piece in self._handle_tool_call(
                 backend, prompt, max_tokens, timing, round_text, calls[0]
             ):
-                spoken_out.append(delta)
-                yield delta
+                spoken_out.append(piece.text)
+                yield piece
 
         # T8: the confabulation guard (A10's detector, reused verbatim) on the COMPLETE reply. On a
         # claimed-but-not-created hit, the honest correction is spoken as the stream tail — so it is
@@ -452,7 +582,7 @@ class VoiceModelReplyProducer:
         # never mint a confabulated "I scheduled it" fact from a non-delegated voice turn).
         correction = self._schedule_claim_correction("".join(spoken_out))
         if correction is not None:
-            yield correction
+            yield _Speech(correction, scripted=True)
 
     def _schedule_claim_correction(self, reply_text: str) -> str | None:
         """The honest correction if this non-delegated reply falsely claims a schedule (A9-D-6).
@@ -479,7 +609,7 @@ class VoiceModelReplyProducer:
         timing: _RoundTiming,
         round_text: list[str],
         call: ToolCall,
-    ) -> AsyncIterator[str]:
+    ) -> AsyncIterator[_Speech]:
         """Run the conservative single voice tool round (D-V5-4/5 / V10-D-3)."""
         disposition = self._tool_policy.classify(call.name)
         if disposition is VoiceToolDisposition.ASYNC_ARTIFACT:
@@ -490,7 +620,7 @@ class VoiceModelReplyProducer:
                 # spoken "it's on screen" confirmation happen render-when-ready,
                 # decoupled from this turn's audio timing — never inline, never
                 # dead air, barge-in still works.
-                yield self._narrator.async_artifact_line
+                yield _Speech(self._narrator.async_artifact_line, scripted=True)
                 self._async_artifact_listener(call)
                 return
             # No lane wired (e.g. the runner has not connected it) — fall back to
@@ -499,7 +629,7 @@ class VoiceModelReplyProducer:
         if disposition is VoiceToolDisposition.DEFERRED:
             # Heavy capability — acknowledge in voice, produce off-path (F5).
             ack = self._narrator.deferral_line
-            yield ack
+            yield _Speech(ack, scripted=True)
             if self._deferred_listener is not None:
                 self._deferred_listener(
                     DeferredArtifact(
@@ -511,7 +641,7 @@ class VoiceModelReplyProducer:
             return  # text-only (not offered) / no toolbox — nothing to run
 
         # Voice-viable: narrate the preamble (contract), run bounded, re-prompt once.
-        yield self._narrator.preamble(index=self._preamble_index)
+        yield _Speech(self._narrator.preamble(index=self._preamble_index), scripted=True)
         self._preamble_index += 1
         # V10 T1 (V10-D-X-producer-sink): dispatch through P2's shared seam so the
         # call emits a paired activity_start/activity_end over ``on_event`` (the
@@ -523,7 +653,7 @@ class VoiceModelReplyProducer:
             timeout_s=self._tool_timeout_s,
         )
         if outcome.timed_out or outcome.result is None:
-            yield self._narrator.overflow_line  # never strand the call (D-V5-4)
+            yield _Speech(self._narrator.overflow_line, scripted=True)  # never strand (D-V5-4)
             return
 
         # V10 (T4): emit the artifact-bearing tool_result frame so an inline tool
@@ -538,22 +668,24 @@ class VoiceModelReplyProducer:
             )
 
         followup = self._followup_prompt(backend, base_prompt, round_text, call, outcome.result)
-        async for delta in self._stream(backend, followup, None, max_tokens, timing, [], []):
-            yield delta
+        async for piece in self._stream(backend, followup, None, max_tokens, timing, [], []):
+            yield piece
 
-    def _record_first_token(self, backend: ChatBackend, timing: _RoundTiming) -> None:
-        """Record this turn's first-token latency unless a fallback answered it (R9-226).
+    def _record_first_token(
+        self, backend: ChatBackend, timing: _RoundTiming, served: ServedCall | None
+    ) -> None:
+        """Record this turn's first-token latency unless a failed try preceded it.
 
-        Called at the round's first text delta, when a chain has committed to the
-        backend that is speaking. A turn a fallback answered measured the failed models
-        too, so it records nothing (:func:`first_token_sample_model`). A same-backend
-        retry that succeeded is still recorded, failed attempt included (see there).
+        Called at the round's first text delta with that chunk's ``served`` trace. A
+        turn a fallback answered measured the failed models too (R9-226), and one the
+        primary answered on a retry measured the failed try and the retry wait
+        (R9-229), so neither records anything (:func:`first_token_sample_model`).
         """
         tracker = self._ctx.latency_tracker
         if tracker is None:
             return
         elapsed_ms = (time.perf_counter() - timing.t_start) * 1000.0
-        sample_model = first_token_sample_model(backend)
+        sample_model = first_token_sample_model(backend, served)
         if sample_model is not None:
             tracker.record(sample_model, elapsed_ms)
 
@@ -566,10 +698,12 @@ class VoiceModelReplyProducer:
         timing: _RoundTiming,
         text_out: list[str],
         calls_out: list[ToolCall],
-    ) -> AsyncIterator[str]:
+    ) -> AsyncIterator[_Speech]:
         """Stream one model round: yield spoken deltas, collect tool calls + timing.
 
-        Spoken text only — ``chunk.reasoning`` is never forwarded to TTS. First
+        Spoken text only: ``chunk.reasoning`` is never forwarded to TTS. The deltas
+        are the model's own words; their characters are noted where every spoken piece
+        is, in :meth:`_metered` (R9-343), never here, so none is counted twice. First
         token latency is measured from this round's start (``timing.t_start`` reset
         here) and recorded into the routing tracker once per turn, at the first
         round that speaks. The VoiceLog ``llm_first_token_at`` anchor is the
@@ -595,40 +729,38 @@ class VoiceModelReplyProducer:
             prompt, tools=tools, temperature=0.0, max_tokens=max_tokens
         ):
             if served is None and _is_reply_payload(chunk):
-                # R9-214: the chain is committed to its winner by its first payload chunk, so
-                # the ledger read here names the backend that is actually speaking, including
-                # on a turn a barge-in later cuts short. R9-221: the meter below is fed this
-                # same pair, so a turn a fallback answered is billed at the fallback (D-M2-2).
-                served = resolve_served_model(backend)
+                # R9-214: recorded at the first payload chunk, so a turn a barge-in later
+                # cuts short still names the backend that was speaking. R9-223: read from
+                # the chunk's own trace, never from the chain every call on the tier shares.
+                # R9-221: the meter below is fed this same pair (D-M2-2).
+                served = served_identity(backend, chunk.served)
                 self._served_model = served
+                if timing.turn is not None:
+                    timing.turn.served = served
             if chunk.delta:
                 if not timing.notified:
                     timing.notified = True
-                    self._record_first_token(backend, timing)
+                    self._record_first_token(backend, timing, chunk.served)
                 text_out.append(chunk.delta)
                 spoken = strip_converter.feed(chunk.delta)
                 if spoken:
-                    # Spec M3 (T6b-1): count characters sent to TTS (post-STRIP —
-                    # exactly the audio-bound text) for the served TTS provider's meter.
-                    if self._turn_meter is not None:
-                        self._turn_meter.note_tts_chars(len(spoken))
-                    yield spoken
+                    # Post-STRIP, exactly the audio-bound text: what the meter counts.
+                    yield _Speech(spoken, scripted=False)
             # Spec M3 (T6b-1): the final chunk carries usage (StreamChunk.usage);
             # capture this round's real token usage for the served LLM's meter,
             # one entry per round (a tool round + re-prompt), each priced on its own.
             if chunk.usage is not None and self._turn_meter is not None:
-                # A chain yields nothing until it has committed to a backend, but on commit
-                # it releases the payload-less chunks it held back (usage included) BEFORE
-                # the committing chunk, so ``served`` can still be unset here. The chain's
-                # ledger is already final by then, so resolving now names the same backend.
-                # A bare backend, which has no ledger, resolves to its own identity.
-                provider, model = served if served is not None else resolve_served_model(backend)
+                # Every chunk a chain yields carries the call's own trace (R9-223), the
+                # held-back usage chunk it releases before the committing one included, so
+                # the pair comes from this chunk. A bare backend is its own identity.
+                provider, model = served_identity(backend, chunk.served)
                 self._turn_meter.note_llm_usage(
                     prompt_tokens=chunk.usage.prompt_tokens,
                     completion_tokens=chunk.usage.completion_tokens,
                     cost_usd=chunk.usage.cost_usd,
                     provider=provider,
                     model=model,
+                    failed_tries=_failed_tries(chunk.served),
                 )
             tcd = chunk.tool_call_delta
             if tcd is not None:
@@ -640,9 +772,7 @@ class VoiceModelReplyProducer:
                 args_json[tcd.call_id] += tcd.arguments_delta
         spoken_tail = strip_converter.flush()
         if spoken_tail:
-            if self._turn_meter is not None:
-                self._turn_meter.note_tts_chars(len(spoken_tail))
-            yield spoken_tail
+            yield _Speech(spoken_tail, scripted=False)
         calls_out.extend(self._build_call(cid, names[cid], args_json[cid]) for cid in order)
 
     def _capture_stance(self) -> Callable[[str], None] | None:

@@ -24,6 +24,7 @@ from persona.backends import (
     load_backend,
 )
 from persona.backends.errors import ProviderError
+from persona.backends.multi_model import single_backend_chain
 from persona.billing import BillingConfig, credits_charged
 from persona.errors import PersonaError
 from persona.imagegen import (
@@ -54,7 +55,7 @@ from persona_api.jobs.handlers.avatar import (
 from persona_api.middleware.rate_limit import rate_limit
 from persona_api.middleware.rls_context import current_user_id
 from persona_api.routes._params import PersonaIdPath
-from persona_api.routes._runtime_guard import require_model_backend
+from persona_api.routes._runtime_guard import require_model_backend, require_plan_model_backend
 from persona_api.schemas import (
     AuthoringDraft,
     AuthorPersonaRequest,
@@ -65,7 +66,6 @@ from persona_api.schemas import (
     PersonaDetail,
     PersonaErasureAccepted,
     PersonaMemoriesResponse,
-    PersonaMemoryItem,
     PersonaSpecialitySummary,
     PersonaSummary,
     RefinePersonaRequest,
@@ -81,16 +81,19 @@ from persona_api.services import (
     catalog_service,
     consent_service,
     erasure_start,
+    memory_service,
     notifications_service,
     persona_service,
     skill_consent_service,
     tool_consent_service,
     voice_assignment_service,
 )
+from persona_api.services.llm_usage_collector import UsageCollectingBackend, collect_llm_usage
 from persona_api.services.provenance import avatar_ai_generated_from_source
+from persona_api.services.recommender_billing import recommender_cost
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Awaitable, Callable
 
     from persona.backends import ChatBackend
     from persona.imagegen import GenerationResult
@@ -98,6 +101,7 @@ if TYPE_CHECKING:
     from persona_runtime.tier import TierRegistry
 
     from persona_api.jobs.handlers.avatar import AvatarStatus
+    from persona_api.schemas.responses import ToolRecommendation
 
 # The 3-round refinement cap (D-10-5): the UI owns the counter, the server is
 # the backstop. `round` is the count of refinements already applied.
@@ -520,7 +524,11 @@ async def create_persona(
     user-supplied ``avatar_url`` always wins (criterion 6) and short-circuits the
     background avatar hook. Everything stays fail-soft (D-29-X-fail-soft).
     """
-    persona_id = persona_service.create_persona(
+    # R9-293 review HIGH-1: in a thread, never on the event loop. The create embeds the
+    # identity synchronously, and a failed create's undo deletes the row (R9-320: the rest of
+    # its erasure is handed off, so the undo never waits on the graph lock here).
+    persona_id = await asyncio.to_thread(
+        persona_service.create_persona,
         rls_engine=request.app.state.rls_engine,
         embedder=request.app.state.embedder,
         audit_root=request.app.state.audit_root,
@@ -534,13 +542,18 @@ async def create_persona(
         # R5-D-2: the app-selected store-mutation audit backend (Postgres when
         # multi-worker). None (test overrides) ⇒ the JSONL default.
         audit_logger=getattr(request.app.state, "audit_logger", None),
+        # R9-293: a create that fails after its row committed has its row deleted before the
+        # request answers 500, so no half-made persona stays; the rest of its erasure runs in
+        # the background, as a DELETE's does (R9-320).
+        compensate=lambda persona_id: erasure_start.undo_failed_create(
+            request.app.state,
+            rls_engine=request.app.state.rls_engine,
+            owner_id=user.id,
+            persona_id=persona_id,
+        ),
     )
-    audit_service.record(
-        engine=request.app.state.rls_engine,
-        user_id=user.id,
-        action="persona.create",
-        target=persona_id,
-    )
+    # The persona.create audit row was written with the create's completion, in its thread
+    # (R9-293 round 3): a cancel that lands on the await above cannot skip it.
     # R9-012: post-commit sidebar liveness ping — the owner's OTHER tabs/devices
     # soft-refresh their sidebar (data-only; best-effort, never fails the create).
     notifications_service.publish_sidebar_changed(
@@ -578,14 +591,25 @@ async def create_persona(
         yaml_str=body.yaml,
         generate_avatar=wants_portrait and not queue_avatar,
     )
+    queued = False
     if queue_avatar and job_queue is not None:
-        enqueue_avatar_generation(job_queue, persona_id=persona_id, owner_id=user.id)
+        # Best-effort (R9-293 review LOW-6): the persona is complete by now, so a queue
+        # that fails costs it its portrait, never the create (a 500 for a persona that exists).
+        try:
+            enqueue_avatar_generation(job_queue, persona_id=persona_id, owner_id=user.id)
+            queued = True
+        except Exception as exc:  # noqa: BLE001 - logged; the persona stands without a portrait
+            _LOG.warning(
+                "avatar job not queued after create persona={pid} error={err}",
+                pid=persona_id,
+                err=type(exc).__name__,
+            )
     row = persona_service.get_persona(rls_engine=state.rls_engine, persona_id=persona_id)
     # "pending" only when something will actually draw: the queue, or the inline
     # hook with an image backend to call. Without either, saying pending would
     # keep the web polling for an avatar that can never arrive.
-    avatar_pending = queue_avatar or (
-        wants_portrait and getattr(state, "image_backend", None) is not None
+    avatar_pending = queued or (
+        wants_portrait and not queue_avatar and getattr(state, "image_backend", None) is not None
     )
     return _persona_detail(
         row,
@@ -653,7 +677,9 @@ def _build_authoring_override_backend(model_str: str) -> ChatBackend | None:
     or a missing/empty API key returns ``None`` (the caller falls back to the
     authoring tier) — the override never 500s persona authoring. The provider is
     split on the FIRST ``/`` so OpenRouter slugs (``openrouter/z-ai/glm-4.6``)
-    keep their embedded slashes in the model.
+    keep their embedded slashes in the model. The backend sits behind a one-member
+    model chain (R9-336): with the provider SDK's own retries off, the chain is its
+    only retry layer.
     """
     provider_str, _, model = model_str.partition("/")
     if not provider_str or not model or provider_str not in _VALID_PROVIDERS:
@@ -671,7 +697,7 @@ def _build_authoring_override_backend(model_str: str) -> ChatBackend | None:
             api_key=creds.api_key,
             base_url=creds.base_url or None,
         )
-        return load_backend(config)
+        return single_backend_chain(load_backend(config))
     except (ProviderError, ProviderCredentialMissingError) as exc:
         _LOG.warning(
             "PERSONA_AUTHORING_MODEL backend unavailable; using the authoring tier: {err}",
@@ -829,6 +855,30 @@ async def refine_persona(
     )
 
 
+async def _run_recommender(
+    request: Request,
+    run: Callable[[ChatBackend], Awaitable[list[ToolRecommendation]]],
+) -> tuple[list[ToolRecommendation], authoring_service.AuthoringCost | None]:
+    """Run a recommender on the caller's plan; return its result and what to charge (R9-339).
+
+    The model list comes from the caller's plan like every other call (Spec M4): a free
+    plan reaches only the free models. The authoring tier is kept (Spec P9: the
+    recommenders are an authoring surface, frontier by default). A paid plan pays the
+    call's real cost from its collected usage, retry included, through the authoring
+    deduct's floor rule; a free plan keeps paying the bare floor (``None``), as before.
+    """
+    tier = getattr(request.app.state, "authoring_tier", None) or tier_for("authoring")
+    backend, free_plan = require_plan_model_backend(request, tier)
+    with collect_llm_usage() as usage:
+        recommendations = await run(UsageCollectingBackend(backend))
+    if free_plan:
+        return recommendations, None
+    cost = recommender_cost(
+        usage.totals(), cost_source=getattr(request.app.state, "metadata_resolver", None)
+    )
+    return recommendations, cost
+
+
 @router.post(
     "/recommend-tools",
     response_model=ToolRecommendationResponse,
@@ -842,31 +892,25 @@ async def recommend_tools(
     """Recommend a ranked tool subset for a persona description (spec 26 T09).
 
     Authoring-time assist: given the natural-language description, a single
-    mid-tier call (D-26-2) returns up to 10 catalog-valid tool recommendations,
+    authoring-tier call returns up to 10 catalog-valid tool recommendations,
     highest-confidence first. Reuses the description-only ``AuthorPersonaRequest``
-    body. Deducts the flat authoring credit (a mid-tier LLM call).
+    body. Runs on the caller's plan and charges as :func:`_run_recommender` says
+    (R9-339).
     """
     request.app.state.credits_policy.require_credits(
         rls_engine=request.app.state.rls_engine, user_id=user.id
     )
-    # Spec P9 (Phase 2 gate ruling): the recommenders are authoring surface →
-    # frontier (negligible volume; quality-first), not a hardcoded mid.
-    backend = require_model_backend(
-        request, getattr(request.app.state, "authoring_tier", None) or tier_for("authoring")
+    recommendations, cost = await _run_recommender(
+        request,
+        lambda backend: authoring_service.recommend_tools_for_persona(backend, body.description),
     )
-    recommendations = await authoring_service.recommend_tools_for_persona(backend, body.description)
-    # Spec M3 (T2b): the tool-recommender is a cheap mid-tier call not in the M3
-    # flat-fee audit (§6 lists only authoring/refine); it charges the floor
-    # (``cost=None`` → ``authoring_credit_floor``), which retires the flat 1000
-    # here too. Real per-call cost surfacing for the recommenders (blocking path)
-    # is a small follow-up if wanted.
     _deduct_authoring(
         request,
         user,
         "persona.recommend_tools",
         authoring_service.RECOMMENDER_PROMPT_VERSION,
         reason="persona_tool_recommend",
-        cost=None,
+        cost=cost,
     )
     return ToolRecommendationResponse(
         recommendations=recommendations,
@@ -886,33 +930,31 @@ async def recommend_capabilities(
 ) -> ToolRecommendationResponse:
     """Recommend a unified, provider-tagged capability set (spec 27 T10).
 
-    The D-26-10 generalisation of ``/recommend-tools``: one mid-tier call ranks
-    built-in tools, skills, and MCP servers together (each tagged with its
-    provider), capped at the combined maximum (D-27-13). Deducts the same flat
-    authoring credit (a mid-tier LLM call).
+    The D-26-10 generalisation of ``/recommend-tools``: one authoring-tier call
+    ranks built-in tools, skills, and MCP servers together (each tagged with its
+    provider), capped at the combined maximum (D-27-13). Plan and charge exactly as
+    ``/recommend-tools`` (R9-339).
     """
     from persona.skills.catalog import BUILTIN_CATALOG
 
     request.app.state.credits_policy.require_credits(
         rls_engine=request.app.state.rls_engine, user_id=user.id
     )
-    # Spec P9: authoring surface → frontier (same ruling as recommend-tools).
-    backend = require_model_backend(
-        request, getattr(request.app.state, "authoring_tier", None) or tier_for("authoring")
+    recommendations, cost = await _run_recommender(
+        request,
+        lambda backend: authoring_service.recommend_capabilities_for_persona(
+            backend,
+            body.description,
+            available_skills=tuple(BUILTIN_CATALOG.skills),
+        ),
     )
-    recommendations = await authoring_service.recommend_capabilities_for_persona(
-        backend,
-        body.description,
-        available_skills=tuple(BUILTIN_CATALOG.skills),
-    )
-    # Spec M3 (T2b): floor charge (mid-tier recommender; see recommend-tools note).
     _deduct_authoring(
         request,
         user,
         "persona.recommend_capabilities",
         authoring_service.RECOMMENDER_PROMPT_VERSION,
         reason="persona_capability_recommend",
-        cost=None,
+        cost=cost,
     )
     return ToolRecommendationResponse(
         recommendations=recommendations,
@@ -1183,24 +1225,10 @@ async def list_persona_memories(
             .mappings()
             .all()
         )
-    items: list[PersonaMemoryItem] = []
-    for r in rows:
-        conversation_id: str | None = None
-        prov_list = r["provenance"] if isinstance(r["provenance"], list) else []
-        for entry in prov_list:
-            iid = entry.get("interaction_id") if isinstance(entry, dict) else None
-            if isinstance(iid, str) and iid.startswith("conv"):
-                conversation_id = iid
-                break
-        items.append(
-            PersonaMemoryItem(
-                id=str(r["id"]),
-                name=str(r["concept_name"]),
-                content=str(r["content"]),
-                created_at=r["created_at"],
-                conversation_id=conversation_id,
-            )
-        )
+    # Each origin is read as the Memory panel reads it (R9-331): the kind decides whether
+    # it is a conversation, a run or a task leg, never the spelling of its id. The source
+    # shown is this persona's own where it has one.
+    items = [memory_service.persona_memory_item(r, persona_id=persona_id) for r in rows]
     return PersonaMemoriesResponse(
         available=True,
         total=int(total_row.n) if total_row is not None else len(items),

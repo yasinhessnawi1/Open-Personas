@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import re
 from datetime import UTC, datetime
@@ -36,11 +37,17 @@ from persona.backends import StreamChunk, TokenUsage
 from persona.backends.types import ChatResponse
 from persona.jobs import JobRegistry
 from persona.stores.postgres import PostgresBackend
+from persona_api.editions.credits_policy import MeteredCreditsPolicy
 from persona_api.jobs import Worker
 from persona_api.jobs.handlers.delegated_turn import register_delegated_turn_handler
 from persona_api.middleware.rls_context import current_user_id, make_rls_engine
 from persona_api.services.runtime_factory import RuntimeFactory
 from persona_api.services.task_origination_composition import compose_task_origination_services
+from persona_api.services.turn_charge import (
+    DELEGATED_TURN_REASON,
+    TurnCharger,
+    delegated_turn_billing_key,
+)
 from persona_api.tasks.store import TaskStore
 from persona_voice.session.delegation_enqueue import enqueue_delegated_turn
 from sqlalchemy import text
@@ -122,11 +129,40 @@ class _ScriptedA4Backend:
         )
 
 
-class _ScriptedRegistry:
-    """A TierRegistry stand-in returning the scripted A4 backend for any tier."""
+class _PricedAnswerBackend(_ScriptedA4Backend):
+    """R9-315 review L4: an OpenRouter-served do-it-now answer that reports its actual cost.
 
-    def __init__(self) -> None:
-        self._b = _ScriptedA4Backend()
+    Every A4 model step answers ``{}`` (no standing intent, no steering), so the turn falls
+    through to an ordinary answer round, priced from the response's own ``cost_usd`` (the
+    ``actual_openrouter`` basis): 7.23 cents, 8 credits.
+    """
+
+    provider_name = "openrouter"
+    model_name = "scripted/priced-answer"
+
+    @staticmethod
+    def _answer(system: str, user: str) -> str:  # noqa: ARG004
+        return "{}"
+
+    async def chat_stream(
+        self,
+        messages: list[ConversationMessage],  # noqa: ARG002
+        **_: object,
+    ) -> AsyncIterator[StreamChunk]:
+        yield StreamChunk(
+            delta="It is sunny all afternoon.",
+            is_final=True,
+            usage=TokenUsage(
+                prompt_tokens=1000, completion_tokens=500, total_tokens=1500, cost_usd=0.0723
+            ),
+        )
+
+
+class _ScriptedRegistry:
+    """A TierRegistry stand-in returning one scripted backend for any tier."""
+
+    def __init__(self, backend: _ScriptedA4Backend | None = None) -> None:
+        self._b = backend or _ScriptedA4Backend()
 
     def get(self, _tier_name: str) -> _ScriptedA4Backend:
         return self._b
@@ -188,6 +224,82 @@ def _seed(su_url: str, embedder: HashEmbedder384) -> None:
     su.dispose()
 
 
+def _seed_paid_owner(su_url: str, *, balance: int) -> None:
+    """R9-315: a paid (plus, active) owner with credits; a free owner is never charged."""
+    su = make_rls_engine(su_url)
+    with su.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO subscription (user_id, plan_code, status) "
+                "VALUES (:u, 'plus', 'active') "
+                "ON CONFLICT (user_id) DO UPDATE SET plan_code = 'plus', status = 'active'"
+            ),
+            {"u": _OWNER},
+        )
+        conn.execute(
+            text(
+                "INSERT INTO credits (user_id, balance) VALUES (:u, :b) "
+                "ON CONFLICT (user_id) DO UPDATE SET balance = :b"
+            ),
+            {"u": _OWNER, "b": balance},
+        )
+    su.dispose()
+
+
+def _delegated_charges(engine: Engine) -> list[dict[str, object]]:
+    with engine.begin() as conn:
+        rows = (
+            conn.execute(
+                text(
+                    "SELECT delta, reason, billing_key FROM credit_transactions "
+                    "WHERE user_id = :o AND reason LIKE :r"
+                ),
+                {"o": _OWNER, "r": f"{DELEGATED_TURN_REASON}%"},
+            )
+            .mappings()
+            .all()
+        )
+    return [dict(r) for r in rows]
+
+
+def _spend_the_last_credit_on(su_url: str, billing_key: str) -> None:
+    """The state a first try leaves when its charge took the last credit (R9-315 review L2).
+
+    The ledger holds the job's charge (kept if the try really wrote one) and the balance is
+    empty, so a re-run passes the credit check only through the already-charged read.
+    """
+    su = make_rls_engine(su_url)
+    with su.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO credit_transactions (id, user_id, delta, reason, billing_key) "
+                "VALUES (:i, :u, -1, :r, :k) "
+                "ON CONFLICT (billing_key) WHERE billing_key IS NOT NULL DO NOTHING"
+            ),
+            {"i": f"ctx_{_OWNER}", "u": _OWNER, "r": DELEGATED_TURN_REASON, "k": billing_key},
+        )
+        conn.execute(text("UPDATE credits SET balance = 0 WHERE user_id = :u"), {"u": _OWNER})
+    su.dispose()
+
+
+def _delegation_audits(engine: Engine) -> list[dict[str, object]]:
+    """This owner's ``delegated_turn.execute`` audit metadata, oldest first (rows outlive a
+    test's cleanup: ``audit_log`` has no user foreign key)."""
+    with engine.begin() as conn:
+        rows = (
+            conn.execute(
+                text(
+                    "SELECT metadata FROM audit_log WHERE action = 'delegated_turn.execute' "
+                    "AND user_id = :o ORDER BY created_at, id"
+                ),
+                {"o": _OWNER},
+            )
+            .scalars()
+            .all()
+        )
+    return [m if isinstance(m, dict) else json.loads(m) for m in rows]
+
+
 def _cleanup(su_url: str) -> None:
     su = make_rls_engine(su_url)
     with su.begin() as conn:
@@ -196,12 +308,16 @@ def _cleanup(su_url: str) -> None:
 
 
 def _build_worker(
-    *, dispatch_engine: Engine, app_engine: Engine, embedder: HashEmbedder384
+    *,
+    dispatch_engine: Engine,
+    app_engine: Engine,
+    embedder: HashEmbedder384,
+    backend: _ScriptedA4Backend | None = None,
 ) -> Worker:
     factory = RuntimeFactory(
         rls_engine=app_engine,
         embedder=embedder,
-        tier_registry=_ScriptedRegistry(),  # type: ignore[arg-type]
+        tier_registry=_ScriptedRegistry(backend),  # type: ignore[arg-type]
         turn_log_writer=_NullTurnLog(),  # type: ignore[arg-type]
         audit_root=_AUDIT,
     )
@@ -220,6 +336,15 @@ def _build_worker(
         origination_service=services.origination,
         steering_service=services.steering,
         rls_engine=app_engine,
+        # R9-315: the cloud ledger, built as the worker builds it (no floor, D-ORCH-12-08-a),
+        # so the re-run test runs the real credit check and the real already-charged read.
+        turn_charger=TurnCharger(
+            credits_policy=MeteredCreditsPolicy(),
+            rls_engine=app_engine,
+            reason=DELEGATED_TURN_REASON,
+            floored=False,
+        ),
+        topup_trigger=None,
     )
     return Worker(
         dispatch_engine=dispatch_engine,
@@ -307,6 +432,8 @@ def test_voice_delegated_turn_drains_runs_loopturn_and_creates(
     assert audit_meta["actor"] == "voice_delegated"
     assert audit_meta["provenance"] == "voice"
     assert state == "succeeded"
+    # R9-315: this owner has no subscription row, so is on the free plan: never charged.
+    assert _delegated_charges(migrated_engine) == []
 
     _cleanup(su_url)
 
@@ -316,6 +443,8 @@ def test_worker_rerun_is_idempotent_one_task_one_outcome(
 ) -> None:
     su_url = os.environ["DATABASE_URL"]
     _seed(su_url, embedder)
+    _seed_paid_owner(su_url, balance=1)
+    audited_before = len(_delegation_audits(migrated_engine))
     # Enqueue + drain, then simulate an A0 at-least-once RE-DELIVERY of the SAME job: the worker
     # died after the side effect but before the success write, so its lease is reclaimed (the row
     # resets to queued) and the SAME job runs again. It must converge — one task, one outcome.
@@ -330,6 +459,9 @@ def test_worker_rerun_is_idempotent_one_task_one_outcome(
         dispatch_engine=migrated_engine, app_engine=app_engine, embedder=embedder
     )
     assert asyncio.run(worker.run_once()) == 1
+    # R9-315 review L2: the first try's charge took the last credit, so the re-run reaches
+    # the real already-charged read (keyed on the job id) instead of being refused.
+    _spend_the_last_credit_on(su_url, delegated_turn_billing_key(str(job_id)))
     # Reclaim the same job (the crash-resume edge) and re-drain it.
     with migrated_engine.begin() as conn:
         conn.execute(
@@ -357,6 +489,63 @@ def test_worker_rerun_is_idempotent_one_task_one_outcome(
             {"c": _CONVO},
         ).scalar_one()
     assert outcomes == 1  # the outcome message is idempotent on the delegation key (no duplicate)
+    # R9-315: the turn ran twice and holds one charge, under its job id; the re-run at an
+    # empty balance was not refused (each run audits its own outcome, and both succeeded).
+    charges = _delegated_charges(migrated_engine)
+    assert [c["billing_key"] for c in charges] == [delegated_turn_billing_key(str(job_id))]
+    outcomes_audited = [m["outcome"] for m in _delegation_audits(migrated_engine)]
+    assert outcomes_audited[audited_before:] == ["succeeded", "succeeded"]
+    _cleanup(su_url)
+
+
+def test_a_priced_delegated_turn_writes_one_real_charge(
+    migrated_engine: Engine, app_engine: Engine, embedder: HashEmbedder384
+) -> None:
+    """R9-315 review L4: a priced turn's charge reaches Postgres through the real ledger.
+
+    A paid owner's do-it-now ask is answered by an OpenRouter-served model that reports its
+    actual cost. The worker runs it and the ledger holds exactly one negative row, under
+    ``chat_turn_delegated:<basis>`` and the job's billing key; nothing here inserts it.
+    """
+    su_url = os.environ["DATABASE_URL"]
+    _seed(su_url, embedder)
+    _seed_paid_owner(su_url, balance=1_000)
+    worker = _build_worker(
+        dispatch_engine=migrated_engine,
+        app_engine=app_engine,
+        embedder=embedder,
+        backend=_PricedAnswerBackend(),
+    )
+    job_id = enqueue_delegated_turn(
+        migrated_engine,
+        owner_id=_OWNER,
+        conversation_id=_CONVO,
+        verbatim_ask="how sunny is it this afternoon",
+        persona_id=_PERSONA,
+    )
+    assert job_id is not None
+    assert asyncio.run(worker.run_once()) == 1
+
+    with migrated_engine.begin() as conn:
+        rows = (
+            conn.execute(
+                text(
+                    "SELECT delta, reason, billing_key, cost_cents, cost_basis "
+                    "FROM credit_transactions WHERE user_id = :o AND reason LIKE :r"
+                ),
+                {"o": _OWNER, "r": f"{DELEGATED_TURN_REASON}%"},
+            )
+            .mappings()
+            .all()
+        )
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["delta"] < 0
+    assert row["billing_key"] == delegated_turn_billing_key(str(job_id))
+    assert row["cost_basis"] == "actual_openrouter"
+    assert row["reason"] == f"{DELEGATED_TURN_REASON}:actual_openrouter"
+    assert row["cost_cents"] > 0
+    assert row["delta"] == -math.ceil(row["cost_cents"])
     _cleanup(su_url)
 
 

@@ -57,7 +57,7 @@ from persona.tools import (
 )
 from persona.tools.mcp.mirror import load_mirror_catalog
 from persona_runtime.agentic.loop import AgenticLoop
-from persona_runtime.agentic.pruner import DEFAULT_COST_CEILING_TOKENS, ToolResultPruner
+from persona_runtime.agentic.pruner import ToolResultPruner
 from persona_runtime.errors import TierNotConfiguredError as RegistryTierNotConfiguredError
 from persona_runtime.loop import ConversationLoop
 from persona_runtime.prompt import PromptBuilder
@@ -70,12 +70,15 @@ from persona_runtime.routing import (
 from sqlalchemy import select, text
 
 from persona_api.approvals.action_executor import ToolboxActionExecutor
+from persona_api.db.models import persona_complete
 from persona_api.db.models import personas as personas_t
 from persona_api.editions import MeteredCreditsPolicy
+from persona_api.imagegen.chat_charge import ChatImageChargeHook
 from persona_api.mcp import BuiltinMCPSupervisor
 from persona_api.mcp.adoption_policy import vetted_catalog_for_search
 from persona_api.sandbox import make_pool_code_execution_tool
 from persona_api.services.forget_graph import ForgetReleaser
+from persona_api.services.llm_usage_collector import UsageCollectingBackend
 from persona_api.services.model_tiers import ownerless_background_backend, select_plan_tier_registry
 from persona_api.services.skill_consent_service import PostgresSkillConsentStore
 from persona_api.services.workspace_persister import WorkspaceDirPersister
@@ -699,6 +702,27 @@ class RuntimeFactory:
         """
         return self._openrouter_resolver
 
+    def _chat_image_charge_hook(self) -> ChatImageChargeHook:
+        """The chat ``generate_image`` tool's charge hook (R9-308), over this factory's policy.
+
+        The floor is the image floor every other image surface uses
+        (``APIConfig.image_credit_floor``); without an api config (CLI / tests) it is the
+        hook's own default of one credit. The cost source is the same resolver every loop
+        prices with.
+        """
+        if self._api_config is None:
+            return ChatImageChargeHook(
+                credits_policy=self._credits_policy,
+                rls_engine=self._engine,
+                cost_source=self._metadata_resolver,
+            )
+        return ChatImageChargeHook(
+            credits_policy=self._credits_policy,
+            rls_engine=self._engine,
+            cost_source=self._metadata_resolver,
+            floor=self._api_config.image_credit_floor,
+        )
+
     @property
     def metadata_resolver(self) -> ChainedModelMetadataResolver:
         """The shared cost-pricing chain (static + optional OpenRouter catalog).
@@ -838,7 +862,9 @@ class RuntimeFactory:
         """Load + validate the persona's YAML from the RLS-scoped row (→ 404)."""
         with self._engine.begin() as conn:
             row = (
-                conn.execute(select(personas_t.c.yaml).where(personas_t.c.id == persona_id))
+                conn.execute(
+                    select(personas_t.c.yaml).where(personas_t.c.id == persona_id, persona_complete)
+                )
                 .mappings()
                 .first()
             )
@@ -964,6 +990,11 @@ class RuntimeFactory:
         # ``code_execution`` graceful-absence shape: no backend → no tool;
         # the model surfaces a structured error if it tries to invoke one
         # that isn't registered.
+        #
+        # R9-308: the tool now charges the owner for what it makes. It used to call the
+        # backend with no credits policy at all, so every chat image was free. The hook
+        # checks the balance before the provider and records one keyed ledger entry per
+        # call after it, priced like every other image (``image_cost``).
         if self._image_backend is not None:
             extra.append(
                 make_generate_image_tool(
@@ -971,6 +1002,7 @@ class RuntimeFactory:
                     persona_id=persona.persona_id,
                     persona_visual_style=persona.identity.visual_style,
                     persister=workspace_persister,
+                    charge_hook=self._chat_image_charge_hook(),
                 )
             )
         # Spec 28 B3 — render_diagram is runtime-wired (needs the persister to
@@ -1008,7 +1040,12 @@ class RuntimeFactory:
             try:
                 # Spec P9: summarization is the background surface (small) —
                 # stated via the policy instead of an incidental literal.
-                small_backend = self._plan_tier_registry().get(tier_for("background"))
+                # R9-317: metered, so the call is priced with the chat turn or the run
+                # that dispatched the tool (their side-call scope), or with a task leg
+                # through the leg's usage sink. Never twice: the wrapper records in one.
+                small_backend = UsageCollectingBackend(
+                    self._plan_tier_registry().get(tier_for("background"))
+                )
             except (
                 ProviderError,
                 TierNotConfiguredError,
@@ -1031,7 +1068,9 @@ class RuntimeFactory:
         # is rejected, never stored (D-K2-7).
         if self._graph_store is not None and self._record_user_fact_enabled:
             from persona_runtime.extraction.direct_write import make_record_user_fact_tool
+            from persona_runtime.interaction_scope import current_interaction
 
+            from persona_api.initiative.disclosures import PgDisclosureStore
             from persona_api.middleware.rls_context import current_user_id
 
             extra.append(
@@ -1041,6 +1080,11 @@ class RuntimeFactory:
                     persona_id=persona.persona_id,
                     # R9-284: an erased persona's late turn must not grow the graph again.
                     persona_exists=self._persona_exists,
+                    # R9-253: the write names the turn's interaction (bound per chat turn,
+                    # delegated turn, run and task leg), and a disclosure records the durable
+                    # fact first, so initiative's gate holds it after the node is forgotten.
+                    interaction_provider=current_interaction,
+                    disclosures=PgDisclosureStore(self._engine),
                 )
             )
         # Spec A4 (A4-D-5) — the read-only ``task_introspect`` tool: the persona's only window
@@ -1552,7 +1596,9 @@ class RuntimeFactory:
             override=(self._api_config.recognition_tier if self._api_config is not None else None),
         )
         try:
-            backend = self._plan_tier_registry().get(recognition_tier)
+            # R9-317: metered, so each interpreter's call is priced with the chat turn
+            # that made it (the loop's side-call scope), with no floor of its own.
+            backend = UsageCollectingBackend(self._plan_tier_registry().get(recognition_tier))
         # Both TierNotConfiguredError flavours: the registry's own (tier name
         # unresolvable, persona_runtime.errors) AND the MODELS-list all-fail
         # (persona.backends.errors) — sibling classes, not aliases. Catching
@@ -1609,7 +1655,8 @@ class RuntimeFactory:
         if not settings.enabled:
             return None
         try:
-            backend = self._plan_tier_registry().get(settings.model_tier)
+            # R9-317: metered, so the call is priced with the chat turn that made it.
+            backend = UsageCollectingBackend(self._plan_tier_registry().get(settings.model_tier))
         except Exception:  # noqa: BLE001 — keyless env: the gate stays inert, never breaks chat
             return None
         return ModelInitiativeVerbInterpreter(
@@ -2234,9 +2281,18 @@ class RuntimeFactory:
             crisis_encoder=self._crisis_encoder,
             # Spec W1 (D-W1-34): a leg's user is reachable, just not synchronously.
             park_on_question=park_on_question,
-            # Spec W1 (D-W1-13): the cost-keyed tool-result pruner at the configured
-            # ceiling. Setting the env var to 0 gives back the previous behaviour exactly.
+            # Spec W1 (D-W1-13): the cost-keyed tool-result pruner. Unset, its ceiling
+            # follows the compaction budget below (R9-335); a number fixes it; 0 turns
+            # pruning off, and the context is then bounded by compaction alone, which
+            # never exceeds the window bound below.
             pruner=ToolResultPruner(ceiling_tokens=self._context_cost_ceiling()),
+            # R9-314, R9-335: compaction fires at 80% of the budget. Unset, the budget is
+            # half the smallest known window (compaction at 40% of it); a number is an
+            # absolute override capped at the usable window. Windows come from the same
+            # metadata chain the turn pricer reads (no fetch on the run path); any unknown
+            # window means the conservative 4,096.
+            metadata_source=self._metadata_resolver,
+            compaction_budget_tokens=self._compaction_budget_tokens(),
         )
         loop.deferred_input_files = deferred_holder
         return loop
@@ -2269,15 +2325,27 @@ class RuntimeFactory:
             backend=self._memory_backend_for(), audit_logger=self._resolve_audit_logger()
         )
 
-    def _context_cost_ceiling(self) -> int:
+    def _context_cost_ceiling(self) -> int | None:
         """The per-step context cost above which a run trims old tool results (D-W1-13).
 
-        A factory built without an api config (tests, the CLI) gets the ruled default, so
-        the guard is on everywhere rather than only where settings happen to be wired.
+        ``None`` means the ceiling follows the compaction budget (R9-335). A factory built
+        without an api config (tests, the CLI) gets that default too, so the guard is on
+        everywhere rather than only where settings happen to be wired.
         """
         if self._api_config is None:
-            return DEFAULT_COST_CEILING_TOKENS
+            return None
         return self._api_config.agentic_context_cost_ceiling_tokens
+
+    def _compaction_budget_tokens(self) -> int | None:
+        """The agentic compaction budget override (R9-314, R9-335).
+
+        ``None`` means window-relative: half the smallest known window, so compaction
+        starts at 40% of it. A factory built without an api config (tests, the CLI) gets
+        that default too.
+        """
+        if self._api_config is None:
+            return None
+        return self._api_config.agentic_compaction_budget_tokens
 
     def build_action_executor(self, persona_id: str) -> ToolboxActionExecutor:
         """The un-gated single-tool executor for approved-action replay (Spec A6, T-seam).
@@ -2297,38 +2365,6 @@ class RuntimeFactory:
             return cast("Toolbox", await self._build_toolbox(persona, scanned))
 
         return ToolboxActionExecutor(_build)
-
-    async def build_title(self, first_message: str) -> str:
-        """Generate a short (≤5-word) conversation title from the first message,
-        on the TITLE tier (R9-020: mid by default via the ``title`` surface row,
-        env-overridable via ``PERSONA_API_TITLE_TIER`` — the exact recognition
-        precedent). Titles are user-read chrome; the background/small tier
-        echoed the titling instruction, so R4's sanitizer fell back to
-        first-words on ~every conversation. Returns the title text; the caller
-        (chat_service) sanitizes + applies it best-effort."""
-        from datetime import UTC, datetime
-
-        from persona.schema.conversation import ConversationMessage
-
-        title_tier = tier_for(
-            "title",
-            override=(self._api_config.title_tier if self._api_config is not None else None),
-        )
-        backend = self._plan_tier_registry().get(title_tier)
-        now = datetime.now(UTC)
-        prompt = [
-            ConversationMessage(
-                role="system",
-                content=(
-                    "Summarise the user's message as a conversation title of at most "
-                    "5 words. Output ONLY the title — no quotes, no punctuation, no prose."
-                ),
-                created_at=now,
-            ),
-            ConversationMessage(role="user", content=first_message, created_at=now),
-        ]
-        response = await backend.chat(prompt, temperature=0.0, max_tokens=24)
-        return response.content.strip().strip('"').splitlines()[0] if response.content else ""
 
     # -- lifecycle ----------------------------------------------------------
 
