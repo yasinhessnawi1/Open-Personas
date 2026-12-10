@@ -17,13 +17,17 @@ own app step, our DB the source of truth (Clerk auth-only). The name is optional
 from __future__ import annotations
 
 import unicodedata
+import uuid
 from typing import TYPE_CHECKING
 
-from sqlalchemy import text
+from sqlalchemy import insert, text
 
+from persona_api.db.models import sensitive_data_consent_history
 from persona_api.errors import AccountErasedError
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
     from sqlalchemy import Engine
 
 __all__ = [
@@ -33,6 +37,7 @@ __all__ = [
     "ensure_user",
     "get_user_profile",
     "normalize_name",
+    "record_sensitive_data_consent",
     "update_user_profile",
 ]
 
@@ -171,12 +176,55 @@ def get_user_profile(engine: Engine, *, user_id: str) -> dict[str, object] | Non
     """
     stmt = text(
         "SELECT id, email, first_name, last_name, timezone, "
-        "quiet_hours_start, quiet_hours_end, preferred_model, created_at "
-        "FROM users WHERE id = :id"
+        "quiet_hours_start, quiet_hours_end, preferred_model, "
+        "sensitive_data_consent, sensitive_data_consent_at, sensitive_data_consent_version, "
+        "created_at FROM users WHERE id = :id"
     )
     with engine.connect() as conn:
         row = conn.execute(stmt, {"id": user_id}).mappings().first()
     return dict(row) if row is not None else None
+
+
+def record_sensitive_data_consent(
+    engine: Engine,
+    *,
+    user_id: str,
+    choice: str,
+    wording_version: str,
+    at: datetime,
+) -> dict[str, object] | None:
+    """Store the caller's answer to the sensitive-data question; return the profile row.
+
+    D-OWNER-12-10-b ruling 8. ``choice`` is ``agreed`` or ``declined`` (validated at the
+    request boundary, and by a CHECK on Postgres); ``at`` is the server's time of the
+    answer and ``wording_version`` the id of the explanation shown. The ``users`` columns
+    take the latest answer, so withdrawing is exactly as easy as giving (GDPR Article 7(3)),
+    and the same transaction appends it to ``sensitive_data_consent_history``, so what the
+    user had agreed to at any earlier time stays provable (Article 7(1)): both are written
+    or neither is. Both go with the account (the row, and the history's cascade).
+    Dialect-safe (``UPDATE``, ``INSERT`` with a client id, then re-``SELECT``); an absent
+    user row writes nothing.
+    """
+    latest = text(
+        "UPDATE users SET sensitive_data_consent = :choice, "
+        "sensitive_data_consent_at = :at, sensitive_data_consent_version = :version "
+        "WHERE id = :id"
+    )
+    with engine.begin() as conn:
+        updated = conn.execute(
+            latest, {"choice": choice, "at": at, "version": wording_version, "id": user_id}
+        ).rowcount
+        if updated:
+            conn.execute(
+                insert(sensitive_data_consent_history).values(
+                    id=str(uuid.uuid4()),
+                    owner_id=user_id,
+                    choice=choice,
+                    wording_version=wording_version,
+                    answered_at=at,
+                )
+            )
+    return get_user_profile(engine, user_id=user_id)
 
 
 def update_user_profile(

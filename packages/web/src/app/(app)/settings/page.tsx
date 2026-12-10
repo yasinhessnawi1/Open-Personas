@@ -7,6 +7,7 @@ import { ErrorState } from "@/components/patterns/error-state";
 import { DeleteAccountCard } from "@/components/settings/delete-account-card";
 import { LowBalanceWarningCard } from "@/components/settings/low-balance-warning-card";
 import { PreferencesCard } from "@/components/settings/preferences-card";
+import { SensitiveDataConsentCard } from "@/components/settings/sensitive-data-consent-card";
 import { UsageBreakdown } from "@/components/settings/usage-breakdown";
 import { Card } from "@/components/ui/card";
 import { unwrap } from "@/lib/api";
@@ -260,6 +261,9 @@ export default async function SettingsPage() {
             </Card>
           )}
 
+          {/* D-OWNER-12-10-b ruling 8: change the sensitive-data answer as easily as it
+              was given (Article 7(3)). Cloud only, like the dialog that first asks. */}
+          {EDITION === "cloud" ? <SensitiveDataConsentCard /> : null}
           <div id="preferences" className="scroll-mt-20">
             <PreferencesCard />
           </div>

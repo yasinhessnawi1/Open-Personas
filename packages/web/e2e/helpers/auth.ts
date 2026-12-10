@@ -48,7 +48,21 @@ export async function signUpNewUser(page: Page): Promise<string> {
   // route is protected by clerkMiddleware, so reaching it means the session is
   // active (an unauthenticated hit would have bounced to /sign-in).
   await page.waitForURL(POST_AUTH_URL, { timeout: 30_000 });
+  await answerSensitiveDataQuestion(page);
   return email;
+}
+
+/**
+ * A new user is asked the one-time sensitive-data question before anything else
+ * (D-OWNER-12-10-b ruling 8). It is a modal, so answer it ("Not now") once at sign-up
+ * and the stored session never sees it again. Specs that test the dialog itself start
+ * from a fresh user instead.
+ */
+export async function answerSensitiveDataQuestion(page: Page): Promise<void> {
+  const dialog = page.locator('[data-slot="sensitive-data-dialog"]');
+  await dialog.waitFor({ timeout: 15_000 });
+  await dialog.getByRole("button", { name: "Not now", exact: true }).click();
+  await dialog.waitFor({ state: "detached", timeout: 15_000 });
 }
 
 /**

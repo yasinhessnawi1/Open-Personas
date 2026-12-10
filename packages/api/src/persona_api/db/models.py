@@ -94,6 +94,7 @@ __all__ = [
     "runs",
     "erasures",
     "schedules",
+    "sensitive_data_consent_history",
     "store_audit_events",
     "tool_audit_events",
     "turn_logs",
@@ -156,7 +157,19 @@ users = Table(
     # blank/whitespace-only is rejected at the write boundary (422, the request
     # schema), not by a DB CHECK.
     Column("preferred_model", Text),
+    # D-OWNER-12-10-b ruling 8 (migration 072): the LATEST answer to the one-time
+    # sensitive-data question (GDPR Article 9), when it was given and the id of the wording
+    # shown. Every answer is also appended to ``sensitive_data_consent_history`` in the same
+    # write. NULL until the user answers; nothing reads it to gate a channel (connectors
+    # never block on it). Both go with the account (this row, and the history's cascade).
+    Column("sensitive_data_consent", Text),
+    Column("sensitive_data_consent_at", DateTime(timezone=True)),
+    Column("sensitive_data_consent_version", Text),
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    CheckConstraint(
+        "sensitive_data_consent IN ('agreed', 'declined')",
+        name="users_sensitive_data_consent_check",
+    ),
 )
 
 personas = Table(
@@ -1680,6 +1693,28 @@ wellbeing_disclosures = Table(
     CheckConstraint(
         "(released_seq IS NULL) = (released_at IS NULL)",
         name="ck_wellbeing_disclosures_release_pair",
+    ),
+)
+
+
+# D-OWNER-12-10-b ruling 8 (migration 072): every answer to the sensitive-data question, in
+# order, never updated or deleted by the app (its RLS grants the owner SELECT and INSERT
+# only). The ``users`` columns hold the latest answer; this shows what the user had agreed to
+# at any time between two answers (GDPR Article 7(1): the controller can show the consent).
+# Created with its RLS ENTIRELY in migration 072 (the 015 template), not in
+# ``db/rls._POLICIES``. It goes with the account: ``owner_id`` cascades from ``users``.
+sensitive_data_consent_history = Table(
+    "sensitive_data_consent_history",
+    metadata,
+    Column("id", Text, primary_key=True, server_default=_uuid_pk),
+    Column("owner_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
+    Column("choice", Text, nullable=False),
+    Column("wording_version", Text, nullable=False),
+    Column("answered_at", DateTime(timezone=True), nullable=False),
+    Index("idx_sensitive_data_consent_history_owner", "owner_id", "answered_at"),
+    CheckConstraint(
+        "choice IN ('agreed', 'declined')",
+        name="ck_sensitive_data_consent_history_choice",
     ),
 )
 

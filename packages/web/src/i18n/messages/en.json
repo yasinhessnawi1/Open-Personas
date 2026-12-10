@@ -6,6 +6,21 @@
     "description": "Build and run typed-memory AI personas with a tier-routed runtime.",
     "close": "Close"
   },
+  "sensitiveData": {
+    "dialogTitle": "Before your first conversation",
+    "what": "Some personal information is especially sensitive: your health, your religious or philosophical beliefs, your political opinions, your sex life or sexual orientation, your racial or ethnic origin, trade union membership, and genetic or biometric data.",
+    "why": "Your personas process everything you tell them in order to hold the conversation, and they remember it for later conversations. If you tell them something sensitive, it is processed the same way, and we need your explicit consent for that.",
+    "delete": "You can delete it whenever you like: delete a conversation on the Conversations page, forget a memory on the Memory page, or delete your account in Settings. You can change this choice in Settings at any time.",
+    "notNowNote": "If you choose Not now, you can still chat. Please don't share sensitive information with your personas.",
+    "agree": "I agree",
+    "notNow": "Not now",
+    "saveFailed": "We could not save your choice just now. Nothing changed. Try again in a moment.",
+    "settingsLabel": "Sensitive information",
+    "statusAgreed": "You agreed on {date}.",
+    "statusDeclined": "You chose Not now on {date}.",
+    "statusNone": "You have not answered yet.",
+    "withdraw": "Withdraw my consent"
+  },
   "profile": {
     "nameNudge": {
       "title": "What should we call you?",

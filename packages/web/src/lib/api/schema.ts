@@ -1035,6 +1035,33 @@ export interface paths {
     patch: operations["update_profile_v1_me_profile_patch"];
     trace?: never;
   };
+  "/v1/me/sensitive-data-consent": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    /**
+     * Set Sensitive Data Consent
+     * @description Record the caller's answer to the sensitive-data question (D-OWNER-12-10-b, ruling 8).
+     *
+     *     Before the first message the web explains what sensitive data is (GDPR Article 9), why
+     *     personas process it and how to delete it, and asks: agree, or not now. This stores the
+     *     answer with the server's time and the id of the wording shown, and returns the profile.
+     *     The same call changes the answer later from Settings, so withdrawing is as easy as
+     *     giving (Article 7(3)). Nothing else reads it to gate a turn: connector channels
+     *     (Telegram and the rest) never block on it, and a ``declined`` user still chats.
+     */
+    put: operations["set_sensitive_data_consent_v1_me_sensitive_data_consent_put"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v1/me/schedule/occurrences": {
     parameters: {
       query?: never;
@@ -5717,6 +5744,26 @@ export interface components {
       timezone: string;
     };
     /**
+     * SensitiveDataConsentRequest
+     * @description The user's answer to the sensitive-data question (D-OWNER-12-10-b, ruling 8).
+     *
+     *     ``choice`` is ``agreed`` (explicit consent under GDPR Article 9(2)(a)) or ``declined``
+     *     (the "Not now" button: the user may still chat and is asked not to share such data).
+     *     ``wording_version`` is the id of the explanation the web showed, so the record names
+     *     exactly what was consented to; only an id in
+     *     :data:`persona_api.sensitive_data.KNOWN_SENSITIVE_DATA_VERSIONS` is accepted, so a record
+     *     never names a wording that does not exist. The time is the server's, never the client's.
+     */
+    SensitiveDataConsentRequest: {
+      /**
+       * Choice
+       * @enum {string}
+       */
+      choice: "agreed" | "declined";
+      /** Wording Version */
+      wording_version: string;
+    };
+    /**
      * SetConsentRequest
      * @description Set a persona's auto-dispatch consent (spec 21 T09, D-21-7/2).
      *
@@ -6272,6 +6319,12 @@ export interface components {
       quiet_hours_end?: number | null;
       /** Preferred Model */
       preferred_model?: string | null;
+      /** Sensitive Data Consent */
+      sensitive_data_consent?: ("agreed" | "declined") | null;
+      /** Sensitive Data Consent At */
+      sensitive_data_consent_at?: string | null;
+      /** Sensitive Data Consent Version */
+      sensitive_data_consent_version?: string | null;
       /**
        * Created At
        * Format: date-time
@@ -7740,6 +7793,39 @@ export interface operations {
     requestBody: {
       content: {
         "application/json": components["schemas"]["UpdateProfileRequest"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["UserProfileResponse"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  set_sensitive_data_consent_v1_me_sensitive_data_consent_put: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["SensitiveDataConsentRequest"];
       };
     };
     responses: {

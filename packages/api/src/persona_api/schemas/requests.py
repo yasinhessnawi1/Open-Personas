@@ -409,6 +409,30 @@ class UpdateMCPServerRequest(_Input):
     enabled: bool | None = None
 
 
+class SensitiveDataConsentRequest(_Input):
+    """The user's answer to the sensitive-data question (D-OWNER-12-10-b, ruling 8).
+
+    ``choice`` is ``agreed`` (explicit consent under GDPR Article 9(2)(a)) or ``declined``
+    (the "Not now" button: the user may still chat and is asked not to share such data).
+    ``wording_version`` is the id of the explanation the web showed, so the record names
+    exactly what was consented to; only an id in
+    :data:`persona_api.sensitive_data.KNOWN_SENSITIVE_DATA_VERSIONS` is accepted, so a record
+    never names a wording that does not exist. The time is the server's, never the client's.
+    """
+
+    choice: Literal["agreed", "declined"]
+    wording_version: str = Field(max_length=40)
+
+    @field_validator("wording_version")
+    @classmethod
+    def _a_known_wording(cls, value: str) -> str:
+        from persona_api.sensitive_data import KNOWN_SENSITIVE_DATA_VERSIONS  # noqa: PLC0415
+
+        if value not in KNOWN_SENSITIVE_DATA_VERSIONS:
+            raise ValueError("unknown wording version: answer the question as it is shown now")
+        return value
+
+
 class UpdateProfileRequest(_Input):
     """Set the caller's optional name + timezone + model preference (Spec K6/A8/M1).
 
