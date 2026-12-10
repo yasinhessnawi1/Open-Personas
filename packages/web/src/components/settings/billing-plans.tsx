@@ -8,6 +8,7 @@ import { ApiError, unwrap } from "@/lib/api/client";
 import type { components } from "@/lib/api/schema";
 import { useApi } from "@/lib/api/use-api";
 import { packTerms, planTerms } from "./billing-terms";
+import { ImmediateStartConsent } from "./immediate-start-consent";
 
 type BillingConfig = components["schemas"]["BillingConfigResponse"];
 
@@ -33,6 +34,10 @@ type BillingConfig = components["schemas"]["BillingConfigResponse"];
  * opens a NEW Stripe subscription, so a second one would bill alongside the first. Plan
  * changes go through Manage subscription; the server 409s a plan checkout from a live
  * subscriber, and a stale page that still posts one gets that said plainly.
+ *
+ * Every plan and pack purchase first asks for an immediate start (D-OWNER-12-10-b, ruling
+ * 7): a required box beside each card's buttons, one shared answer, and the buttons stay
+ * disabled until it is ticked. The portal is not a purchase, so it is never gated.
  */
 
 type Busy = {
@@ -47,6 +52,7 @@ export function BillingPlans() {
   const [planCode, setPlanCode] = useState<string>("free");
   const [busy, setBusy] = useState<Busy | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [immediateStart, setImmediateStart] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -103,7 +109,10 @@ export function BillingPlans() {
       go({ kind: "plan", code }, async () =>
         unwrap(
           await api.POST("/v1/billing/checkout", {
-            body: { plan_code: code as "plus" | "pro" },
+            body: {
+              plan_code: code as "plus" | "pro",
+              immediate_start_consent: true,
+            },
           }),
         ),
       ),
@@ -115,7 +124,10 @@ export function BillingPlans() {
       go({ kind: "pack", code }, async () =>
         unwrap(
           await api.POST("/v1/billing/checkout/pack", {
-            body: { pack: code as "5" | "10" | "25" | "50" },
+            body: {
+              pack: code as "5" | "10" | "25" | "50",
+              immediate_start_consent: true,
+            },
           }),
         ),
       ),
@@ -171,7 +183,7 @@ export function BillingPlans() {
                     the portal, never a second checkout (R9-349). */}
                 {plan.monthly_price_credits > 0 && !current && !subscribed ? (
                   <Button
-                    disabled={busy !== null}
+                    disabled={busy !== null || !immediateStart}
                     onClick={() => subscribe(plan.code)}
                     data-slot="plan-cta"
                     data-plan={plan.code}
@@ -196,6 +208,17 @@ export function BillingPlans() {
             ? t("planRenewalNote", { months: packExpiry })
             : t("planRenewalNoteNoPacks")}
         </p>
+        {/* A subscriber has no plan to buy here (R9-349), so the plans card asks
+            nothing; the packs card keeps its own box for the packs. */}
+        {subscribed ? null : (
+          <ImmediateStartConsent
+            label={t("immediateStartConsent")}
+            checked={immediateStart}
+            disabled={busy !== null}
+            onChange={setImmediateStart}
+            slot="immediate-start-consent"
+          />
+        )}
 
         {subscribed ? (
           <p
@@ -226,6 +249,13 @@ export function BillingPlans() {
         <p className="type-caption mt-2 text-muted-foreground">
           {t("packsHint")}
         </p>
+        <ImmediateStartConsent
+          label={t("immediateStartConsent")}
+          checked={immediateStart}
+          disabled={busy !== null}
+          onChange={setImmediateStart}
+          slot="immediate-start-consent"
+        />
         <div className="mt-4 flex flex-wrap gap-2">
           {config.packs.map((pack) => {
             const terms = packTerms(pack);
@@ -233,7 +263,7 @@ export function BillingPlans() {
               <Button
                 key={pack.code}
                 variant="outline"
-                disabled={busy !== null}
+                disabled={busy !== null || !immediateStart}
                 onClick={() => buyPack(pack.code)}
                 data-slot="pack-cta"
                 data-pack={pack.code}

@@ -8,7 +8,7 @@ ruled on 2026-11-07 that it comes back on **two hosts**:
   with pgvector, the api (with its in-process worker and the connector transports), Caddy,
   the migrate step, backups and alerts;
 - the **voice host**, on Azure (provisioned by the Terraform session), runs voice and its
-  LiveKit SFU later. See "Phase B" at the end.
+  LiveKit SFU later. See "Phase B" near the end.
 
 This runbook brings the core host up by **restoring from backup**. There is no live
 cutover and nothing to switch back to. What exists is the backup set in
@@ -61,9 +61,13 @@ anything there, and no step below may either.
 
 | file | role |
 |---|---|
-| `docker-compose.yml` | the CORE host: postgres (pgvector pg16, unpublished, internal network only), migrate (one-shot), api (single instance, uid 2001), caddy |
-| `docker-compose.voice.yml`, `Caddyfile.voice` | the VOICE host (Phase B): voice, livekit, its own Caddy. No profile deploys them yet |
-| `hosts/oracle.env` | the core host's profile: memory budget, Postgres sizes, data uid, block volume, SSH allow list, Oracle specifics. Plain, non-secret, tracked |
+| `docker-compose.yml` | the CORE host: postgres (pgvector pg16, unpublished, internal network only), migrate (one-shot), api (single instance, uid 2001), caddy, and `pglink` (compose profile `voicelink`, opt-in per host: the voice host's way to Postgres, on the tunnel address only) |
+| `docker-compose.voice.yml`, `Caddyfile.voice` | the VOICE host: voice, livekit, its own Caddy. Deployed by `hosts/azure.env` (see "Phase B") |
+| `hosts/oracle.env` | the core host's profile: memory budget, Postgres sizes, data uid, block volume, SSH allow list, Oracle specifics, the voice link's addresses. Plain, non-secret, tracked |
+| `hosts/azure.env` | the voice host's profile (role `voice`): sizes, x86_64, the hostnames, the voice link's addresses |
+| `pglink.cfg`, `sql/voice_role.sql` | pglink's HAProxy config (admits the voice host's tunnel address only); the `persona_voice` role, applied by `restore.sh --roles-only` |
+| `wireguard/*.conf.template`, `bin/voicelink.sh` | the tunnel: key pair made on each host, config rendered from the template, ufw rule, boot order, `check` |
+| `bin/deploy_voice.sh`, `bin/preflight_voice.sh` | the voice host's deploy and preflight; `deploy.sh` and `preflight.sh` are the core's only |
 | `Caddyfile` | TLS for the two core hostnames (from the profile), Let's Encrypt, HTTP to HTTPS, admin API off |
 | `bin/provision.sh` | provisions and hardens the host from its profile. Idempotent |
 | `bin/lib/profile.sh`, `bin/lib/compose.sh`, `bin/lib/oracle_firewall.sh` | the profile loader, the one way scripts reach compose, Oracle's firewall handed to ufw |
@@ -99,7 +103,7 @@ every other script test).
   and says so.
 - **unified-monitoring-agent masked, oracle-cloud-agent kept** (D5); rpcbind masked.
 - **Voice reaches Postgres over WireGuard** through a `pglink` proxy with its own
-  `persona_voice` role (D6): Phase B, task T13.
+  `persona_voice` role (D6), built by task T13: see "Phase B".
 - **Per-tenant MCP runtime: OFF** (`PERSONA_ALLOW_PER_TENANT_MCP=0`). See "Seam: per-tenant
   MCP".
 - **Initiative: OFF** until the A5-R-1 re-run is green and the owner says so. The api
@@ -124,7 +128,7 @@ every other script test).
 - The seven **model chain** settings and the production **`MCP_CREDENTIAL_KEY`** (step 4).
 - Not a blocker: the off-site backup target. Go-live may happen with it PENDING; the
   nightly backup says so every night until it exists.
-- Voice blockers (R9-265 VAD threshold check, R9-216 latency sign-off) belong to Phase B.
+- Voice blockers (R9-265 VAD threshold check, R9-216 latency sign-off) belong to the voice host ("Phase B").
 
 ## Owner inputs (checklist)
 
@@ -164,7 +168,7 @@ Already done on 2026-11-07:
   `/dev/oracleoci/oraclevdb`, still unformatted (provision formats it);
 - the instance metadata service set to **IMDSv2** only;
 - the security list admits **TCP 22, 80 and 443**. Nothing else is needed: the core host
-  runs no LiveKit. (Phase B adds UDP 51820 from the Azure host's address only.)
+  runs no LiveKit. ("Phase B" adds UDP 51820 from the Azure host's address only, step O2.)
 
 Still to decide or do:
 
@@ -419,7 +423,7 @@ Edit the files in `~/op-env`:
   - Check under Configure > JWT templates that the `persona-api` template has
     `aud` = `persona-api`.
 - `PERSONA_VOICE_SERVICE_URL` stays **empty**: voice is not up yet, and the api answers its
-  voice routes with a clean 503 until Phase B sets it.
+  voice routes with a clean 503 until the voice host is up ("Phase B", O6).
 - `offsite.env` stays empty until the off-site target exists.
 
 Copy them to the host over SSH only (never a chat, mail or shared drive), and finish them
@@ -621,7 +625,7 @@ connectors.openpersonas.si    A  <ipv4>
 ```
 
 AAAA records only if the VCN and the instance have IPv6 configured. **No record for the
-voice and livekit names yet**: they will point at the voice host (Phase B), and the core
+voice and livekit names yet**: they will point at the voice host ("Phase B"), and the core
 host's Caddy does not serve them.
 
 Then on the host: `bin/preflight.sh` (the two names should resolve to the recorded public
@@ -646,14 +650,14 @@ Once stable for a day, raise the TTLs to 3600.
 - Stripe dashboard (test mode): send a test event to
   `https://api.openpersonas.si/v1/billing/webhook`; it returns 200.
 - MCP: an existing GitHub OAuth connection still works (proves `MCP_CREDENTIAL_KEY`).
-- Voice is expected to be unavailable: the api's voice routes answer 503 until Phase B.
+- Voice is expected to be unavailable: the api's voice routes answer 503 until the voice host is up.
 - `bin/preflight.sh` passes in full.
 
 ## Step 10: the operator passes that need no voice
 
 The **Stripe test-mode pass** for the auto top-up invoice chain (R9-177): a card crossing the
 $2 line, a retry within the hour, a 3DS card, a decline card. The V6 voice pass and the
-R9-216 latency sign-off move to Phase B.
+R9-216 latency sign-off move to the voice host.
 
 ## Step 11: sign-off
 
@@ -686,7 +690,7 @@ check each of these in the rendered files.
 | Postmark inbound webhook | `https://connectors.openpersonas.si/email/webhook` |
 | GitHub OAuth app for MCP (`PERSONA_MCP_OAUTH_REDIRECT_BASE_URL`) | on `https://api.openpersonas.si` |
 | Clerk production instance | its domain `openpersonas.si` (Frontend API `clerk.openpersonas.si`), the `persona-api` JWT template. Change the domain of the EXISTING production Clerk instance in the Clerk dashboard; never create a new instance, or the restored users' ids stop matching. |
-| Vercel (the web's env) | the api base URL `https://api.openpersonas.si`; the voice base URL `https://voice.openpersonas.si` (Phase B) |
+| Vercel (the web's env) | the api base URL `https://api.openpersonas.si`; the voice base URL `https://voice.openpersonas.si` ("Phase B") |
 
 ## Seam: per-tenant MCP
 
@@ -798,29 +802,281 @@ Expect chat latency to be the model provider's plus about 0.2 to 0.4 s of local 
 (embedding, the crisis check and reranking) on the two Ampere cores. If that hurts,
 `PERSONA_RECALL_RERANK_ENABLED` is the first lever.
 
-## Phase B: voice on Azure
+## Phase B: the voice host
 
-Voice and LiveKit come up on the Azure host (the Terraform session provisions it; task T13
-gives this kit its voice profile). On the core host the only change is one env line:
+Voice and LiveKit run on an Azure VM (task T13; the requirements are
+`deploy/azure-voice/REQUIREMENTS.md`): a **Spot** Standard_D4as_v5, x86_64, Ubuntu 24.04, in
+germanywestcentral, with a static public IPv4 that survives an eviction. Its profile is
+`hosts/azure.env` (role `voice`): `bin/compose.sh` there runs `docker-compose.voice.yml`
+(voice, livekit, its own Caddy), `bin/deploy_voice.sh` deploys it and
+`bin/preflight_voice.sh` checks it. `bin/deploy.sh` and `bin/preflight.sh` refuse to run there,
+and the voice scripts refuse to run on the core.
 
-- `PERSONA_VOICE_SERVICE_URL=https://voice.openpersonas.si` in `api.env`, then
-  `bin/compose.sh up -d api`. The api forwards the caller's Clerk token to voice; there is
-  no service credential between them.
+Voice reads and writes the core's Postgres directly (D-V1-4), so the two hosts are joined
+(ruling D6):
 
-What T13 builds (ruling D6), so that nothing else on Oracle changes by hand:
+- a **WireGuard** tunnel, interface `opvoice`: the Oracle end `10.213.0.1` listens on UDP
+  51820, admitted by ufw and the OCI security list from the VM's IPv4 only; the VM end
+  `10.213.0.2` dials it and keeps it alive every 25 s, and opens no inbound port. Each host
+  makes its own key (`bin/voicelink.sh keygen`); only public keys travel. Docker starts after
+  the tunnel at every boot. On the core, traffic arriving on the tunnel reaches pglink's
+  container port and no other container (`bin/container_firewall.sh`, DOCKER-USER).
+- **`pglink`** (`docker-compose.yml`, compose profile `voicelink`, on only where the host has
+  opted in with `/etc/open-persona/voicelink`, step O3): HAProxy as a plain TCP forwarder to `postgres:5432`, published on
+  `10.213.0.1:6432` and nowhere else, admitting only `10.213.0.2` (`pglink.cfg`). Postgres
+  itself stays unpublished on its internal network. A compose service rather than a host
+  unit, because no host process can reach Postgres without publishing it.
+- **`persona_voice`** (`sql/voice_role.sql`, applied by `bin/restore.sh --roles-only`): a
+  login role, a member of `persona_app` with INHERIT, no superuser, NOBYPASSRLS, at most
+  `OP_VOICE_DB_CONNECTION_LIMIT` (25) connections. Every RLS policy is written without a
+  `TO` clause, so each applies to it exactly as to `persona_app` (restore.sh checks that, and
+  that it sees 0 personas with no user set). Not an alembic migration: migrations run in CI,
+  development and the community edition, where no voice host exists, and a role's password
+  is a host secret no migration may carry. Its password is generated on the core and copied
+  once to the VM; it rotates without touching `persona_app`'s.
 
-- Voice reads and writes Postgres directly (D-V1-4). It reaches it over a **WireGuard**
-  tunnel (UDP 51820 open only to the Azure host's address, in the OCI security list and in
-  ufw), through a `pglink` proxy published only on the tunnel address, so postgres stays on
-  its internal network. Voice logs in as its own `persona_voice` role (a member of
-  `persona_app`, RLS enforced), so its credential rotates on its own.
-- The Azure host should be in **germanywestcentral** (Frankfurt), next to eu-frankfurt-1:
-  a voice turn makes several database round trips.
-- DNS: `voice.openpersonas.si` and `livekit.openpersonas.si` as A records to the Azure
-  host's static public IP (never a CNAME to a claimable Azure name). The voice host opens
-  80/443 and LiveKit's 7881/tcp and 7882/udp; `Caddyfile.voice` serves both names.
-- Before the first voice deploy: the R9-265 VAD threshold check. Voice is done when the
-  R9-216 call meets the 800 ms P50 budget.
+**Deploy order: the core first, then voice.** `bin/deploy_voice.sh` reads the core's schema
+revision through the tunnel and refuses a checkout whose head the core has not reached.
+
+**A Spot eviction is a normal restart.** Azure deallocates the VM and a Logic App starts it
+again: `wg-quick@opvoice`, then Docker, then voice, livekit and Caddy come back by
+themselves (`restart: unless-stopped`). Calls in progress are dropped, as in any reboot. The
+public IPv4 is static, so DNS, LiveKit's advertised address and the core's ufw rule hold.
+After one, `bin/preflight_voice.sh` on the VM says whether everything came back.
+
+**The link is opt-in on the core, per host.** The tracked profile never turns pglink on, so a
+`git pull` cannot make the core depend on the tunnel: until the host-local file
+`/etc/open-persona/voicelink` holds the word `enabled` (step O3), `bin/deploy.sh`,
+`bin/preflight.sh` and their health checks run exactly as before the voice host, start no
+pglink and check nothing about the link. Once enabled, `bin/deploy.sh` stops before building
+when the tunnel is down and says so; a core-only deploy for that one run is
+`OP_VOICELINK=0 bin/deploy.sh`. To turn the link off for good:
+
+```bash
+# on the host (Oracle), as ubuntu, in /opt/open-persona/repo/deploy/server
+sudo rm /etc/open-persona/voicelink
+sudo -u deploy bin/compose.sh --profile voicelink rm -sf pglink
+```
+
+### Who does what
+
+| who | where | what |
+|---|---|---|
+| orchestrator | Oracle, as ubuntu (sudo) and deploy | WireGuard, pglink, `persona_voice`, the api's voice URL |
+| infra session | the Azure VM, as its admin user (sudo) and deploy | provision, WireGuard, the env files, deploy, acceptance |
+| owner | OCI console, Namecheap, Vercel, the PC | the security list rule, DNS, `NEXT_PUBLIC_VOICE_BASE_URL`, the env files' owner values |
+
+The infra session hands back: **the VM's public IPv4**, **its WireGuard public key** (step V3)
+and **the admin CIDRs** for SSH. The orchestrator hands over: **the Oracle host's public IPv4**
+and **its WireGuard public key** (step O1). The admin user is assumed to be `azureuser`
+(`OP_SSH_ALLOW_USERS` in `hosts/azure.env`); another name means changing that line first.
+
+### The Oracle side (orchestrator)
+
+```bash
+# on the host (Oracle), as deploy, in /opt/open-persona/repo/deploy/server
+git -C /opt/open-persona/repo pull            # a checkout with this kit
+```
+
+**O1. The key pair.** Prints the Oracle public key for the infra session:
+
+```bash
+# on the host (Oracle), as ubuntu, in /opt/open-persona/repo/deploy/server
+sudo bin/voicelink.sh keygen
+```
+
+**O2. The OCI security list (owner, console).** Networking > Virtual cloud networks > the
+instance's VCN > its subnet's security list > Add ingress rule: stateful, source
+`<VM IPv4>/32`, IP protocol UDP, destination port 51820. Nothing else changes there; 5432
+and 6432 are never opened.
+
+**O3. The tunnel**, once the infra session has handed back the VM's IPv4 and public key. It
+writes `/etc/wireguard/opvoice.conf`, adds the ufw rule for that one address, enables
+`wg-quick@opvoice` and orders Docker after it:
+
+```bash
+# on the host (Oracle), as ubuntu, in /opt/open-persona/repo/deploy/server
+sudo bin/voicelink.sh up --peer-public-key <VM public key> --peer-ipv4 <VM IPv4>
+echo enabled | sudo tee /etc/open-persona/voicelink   # the opt-in: pglink from the next deploy
+```
+
+The opt-in is a host-local file, outside the checkout, so no pull can set or clear it. From
+here `bin/deploy.sh` expects the tunnel and persona_voice's password: do O4 and O5 in the
+same sitting (preflight names the missing piece if not).
+
+**O4. The role.** The host's `postgres.env` predates the voice password: add its token, have
+it generated, then apply the role (it touches no data). The changed `postgres.env` makes the
+next `up` recreate postgres, a few seconds, inside the deploy of O5.
+
+```bash
+# on the host (Oracle), as deploy, in /opt/open-persona/repo/deploy/server
+printf '%s\n' 'PERSONA_VOICE_DB_PASSWORD=__GEN_VOICE_DB_PASSWORD__' >> /opt/open-persona/env/postgres.env
+bin/fill_generated.sh                 # generates VOICE_DB_PASSWORD, prints names only
+bin/restore.sh --roles-only           # persona_voice; ends "persona_voice check passed"
+```
+
+**O5. pglink**, with the core deployed at the commit the voice host will run (the migrations
+run first, as always):
+
+```bash
+# on the host (Oracle), as deploy, in /opt/open-persona/repo/deploy/server
+bin/deploy.sh                         # starts pglink with the rest
+bin/voicelink.sh check                # the handshake passes once the VM has run V4
+bin/preflight.sh                      # the tunnel, 51820/udp from one address, pglink, persona_voice
+```
+
+**O6. The api's voice URL**, after V7 passes:
+
+```bash
+# on the host (Oracle), as deploy, in /opt/open-persona/repo/deploy/server
+sed -i "s|^PERSONA_VOICE_SERVICE_URL=.*|PERSONA_VOICE_SERVICE_URL='https://voice.openpersonas.si'|" /opt/open-persona/env/api.env
+bin/compose.sh up -d api
+```
+
+### The voice VM side (infra session)
+
+**V1. The code and the host.** `--ssh-from` takes the admin CIDRs (comma separated); it is
+recorded in `/etc/open-persona/ssh-from` and refused if the running SSH session comes from
+outside it, or cannot be placed (sudo drops `SSH_CLIENT`, so `who -m` and the established
+SSH peers are read instead). From the serial console, with no SSH session, add `--console`. Check `ssh deploy@<VM IPv4>` from a second terminal before closing the first.
+
+```bash
+# on the host (the voice VM), as azureuser
+sudo git clone https://github.com/<owner>/<repo>.git /opt/open-persona/repo
+sudo /opt/open-persona/repo/deploy/server/bin/provision.sh --profile azure \
+     --public-ipv4 <VM IPv4> --ssh-from <admin CIDRs>
+```
+
+**V2.** If provision says a reboot is required, reboot now.
+
+**V3. The key pair.** Prints the VM's public key for the orchestrator:
+
+```bash
+# on the host (the voice VM), as azureuser, in /opt/open-persona/repo/deploy/server
+sudo bin/voicelink.sh keygen
+```
+
+**V4. The tunnel**, once the orchestrator has handed over the Oracle IPv4 and public key:
+
+```bash
+# on the host (the voice VM), as azureuser, in /opt/open-persona/repo/deploy/server
+sudo bin/voicelink.sh up --peer-public-key <Oracle public key> --peer-ipv4 <Oracle IPv4>
+```
+
+**V5. The env files.** On the owner's PC, into a directory of its own (not the core's):
+
+```bash
+# on the PC, in the repo
+uv run python -I deploy/server/render_env.py --dotenv .env --host voice --out ~/op-env-voice
+```
+
+Fill in `PERSONA_VOICE_JWT_PUBLIC_KEY` (the production Clerk PEM, the same as the api's),
+`ACME_EMAIL`, every `__GITHUB_PRODUCTION__` and `__MISSING_FROM_DOTENV__` as in step 4, and
+check `PERSONA_STT_PROVIDER=gladia` and `PERSONA_TTS_PROVIDER=elevenlabs` with their keys in
+`common.env`. Then copy them, and copy persona_voice's password from the core's store into
+the VM's, through a pipe that never shows it:
+
+```bash
+# on the PC
+scp ~/op-env-voice/*.env deploy@<VM IPv4>:/opt/open-persona/env/
+ssh deploy@<Oracle IPv4> "grep '^VOICE_DB_PASSWORD=' /opt/open-persona/env/.generated" \
+  | ssh deploy@<VM IPv4> 'umask 077; cat >> /opt/open-persona/env/.generated'
+```
+
+```bash
+# on the host (the voice VM), as deploy, in /opt/open-persona/repo/deploy/server
+bin/fill_generated.sh                 # reuses VOICE_DB_PASSWORD; makes the LiveKit pair and NODE_IP
+bin/preflight_voice.sh --env-only     # persona_voice through the tunnel, the LiveKit pair agrees
+```
+
+Put `/opt/open-persona/env` in the owner's password manager; delete `~/op-env-voice`.
+
+**V6. DNS (owner, Namecheap).** A records, TTL 5 min, to the VM's IPv4, never a CNAME:
+
+```
+voice.openpersonas.si      A  <VM IPv4>
+livekit.openpersonas.si    A  <VM IPv4>
+```
+
+**V7. Deploy**, outside call hours, after the core's O5:
+
+```bash
+# on the host (the voice VM), as deploy, in /opt/open-persona/repo/deploy/server
+bin/deploy_voice.sh
+bin/voicelink.sh check                # A6 and A6b from inside the voice container
+bin/preflight_voice.sh
+```
+
+The first build takes a while (CPU torch); the first boot downloads the models (up to 300 s
+before voice answers). Caddy starts on STAGING certificates; when both names have one:
+
+```bash
+# on the host (the voice VM), as deploy, in /opt/open-persona/repo/deploy/server
+sed -i 's|^ACME_CA=.*|ACME_CA=https://acme-v02.api.letsencrypt.org/directory|' /opt/open-persona/env/caddy.env
+bin/compose.sh up -d --force-recreate caddy
+```
+
+Then O6 on the core, and the owner sets `NEXT_PUBLIC_VOICE_BASE_URL=https://voice.openpersonas.si`
+on Vercel.
+
+### Acceptance (REQUIREMENTS.md section 12)
+
+On the VM, as deploy, in `/opt/open-persona/repo/deploy/server`, unless it says otherwise.
+
+| # | command | pass |
+|---|---|---|
+| A1 | `uname -m; lsb_release -ds; nproc; free -g` | `x86_64`, Ubuntu 24.04, 4, about 16 |
+| A2 | from an outside host: `nc -vz -w3 <VM IPv4> 80; nc -vz -w3 <VM IPv4> 443; nc -vz -w3 <VM IPv4> 7881; nc -vzu -w3 <VM IPv4> 7882` | open (7882 never answers; A8 is the UDP check) |
+| A3 | from an outside, non-admin address: `for p in 22 7880 8001 2375 5432 51820; do nc -vz -w3 <VM IPv4> $p; done` | all refused or timed out |
+| A4 | `curl -sS -o /dev/null -w '%{http_code}\n' https://voice.openpersonas.si/v1/voices; curl -sS -o /dev/null -w '%{http_code}\n' https://livekit.openpersonas.si/; echo \| openssl s_client -connect voice.openpersonas.si:443 -servername voice.openpersonas.si 2>/dev/null \| openssl x509 -noout -issuer` | `401`, `200`, a Let's Encrypt production issuer |
+| A5 | `sudo ss -ulpn \| grep 7882; sudo ss -ltnp \| grep -E ':(7880\|7881\|8001) '; sudo ufw status verbose` | listening; 8001 on 127.0.0.1; ufw allows 22 (admin CIDRs only), 80, 443, 7881/tcp, 7882/udp and nothing else |
+| A6 | `sudo wg show opvoice; bin/voicelink.sh check` here and on Oracle; from an outside host `nc -vz -w3 <Oracle IPv4> 6432` | handshake under 2 minutes; the median of 20 `SELECT 1` recorded (single digit ms expected); 6432 not reachable on Oracle's public address |
+| A6b | `bin/voicelink.sh check` (the line `role persona_voice: ...`) | `rolsuper=False rolbypassrls=False member_of_persona_app=True`; then a call reads and writes (A9) |
+| A7 | `bin/compose.sh logs livekit \| grep -m1 'advertising node_ip'` | the VM's public IPv4 |
+| A8 | a real call in Chrome with `chrome://webrtc-internals` | the selected pair's remote candidate is the VM IPv4, port 7882, udp |
+| A9 | during A8 | the persona greets and answers (the agent's hairpin to its own public address works) |
+| A10 | `sudo ufw deny 7882/udp`, call again, then `sudo ufw delete deny 7882/udp` | the pair is tcp 7881 and audio still flows |
+| A11 | one call of at least five turns; `bin/compose.sh logs voice` for first audio per turn; `vmstat 1` during it | P50 at or under 800 ms, P95 at or under 1.5 s, no 20 s stall, `st` near 0 |
+| A12 | N_CALLS (5) calls at once, each measured as A11 | each within budget; CPU and memory at peak recorded |
+| A13 | from the checkout, with the provider keys loaded from the env files (never echoed): `uv run pytest -m external packages/voice/tests/external/test_real_provider_smoke.py`; then the VAD threshold by ear | gates 1, 3 and 4 pass; the owner signs off the threshold (R9-265) |
+| A14 | `sudo rm -rf /srv/open-persona/voice/hf && bin/compose.sh restart voice`, then `bin/compose.sh ps voice` | healthy within 300 s |
+| A15 | `sudo reboot` (or, by the infra session, a simulated Spot eviction); then `bin/preflight_voice.sh` and `bin/compose.sh ps` | the tunnel, voice, livekit and caddy back with no manual step; A4 and A8 pass again |
+| A16 | `bin/compose.sh exec voice curl -sS -m 3 http://169.254.169.254/`; `bin/compose.sh exec voice curl -sS -m 3 http://168.63.129.16/` | both fail (preflight_voice checks them too; `bin/container_firewall.sh` drops the WireServer's 80 and 32526, DNS on 53 stays) |
+| A17 | after A8: `bin/compose.sh logs caddy 2>&1 \| grep -ciE 'access_token\|authorization'` | `0` |
+
+### Rolling back voice
+
+`bin/deploy_voice.sh` tags the images it replaces as `:previous`:
+
+```bash
+# on the host (the voice VM), as deploy, in /opt/open-persona/repo/deploy/server
+docker image tag open-persona/voice:previous open-persona/voice:current
+docker image tag open-persona/livekit:previous open-persona/livekit:current
+bin/compose.sh up -d
+```
+
+Voice never migrates the database, so a voice rollback needs nothing on the core. To take
+voice away entirely, empty `PERSONA_VOICE_SERVICE_URL` on the core (the api answers its voice
+routes with a clean 503), `bin/compose.sh down` on the VM, and turn the link off on the core
+(above).
+
+### Rotating the voice link's secrets
+
+- **persona_voice's password:** on the core, delete the `VOICE_DB_PASSWORD=` line from
+  `/opt/open-persona/env/.generated`, put the token back in `postgres.env`
+  (`PERSONA_VOICE_DB_PASSWORD=__GEN_VOICE_DB_PASSWORD__`), `bin/fill_generated.sh`,
+  `bin/restore.sh --roles-only`; on the VM the same two edits for `.generated` and
+  `voice.env`'s DSN (`__GEN_VOICE_DB_PASSWORD__`), the copy pipe of V5,
+  `bin/fill_generated.sh`, `bin/compose.sh up -d voice`.
+- **A WireGuard key:** on that host `sudo rm /etc/wireguard/opvoice.key`, `keygen`, then `up`
+  on BOTH hosts with the new public key.
+- **The VM's address** (a new VM): O2 and O3 again with the new address; `up` replaces the
+  old ufw rule.
+
+### Before the first voice deploy
+
+The R9-265 VAD threshold check (A13). Voice is done when the R9-216 call (A11) meets the
+800 ms P50 budget on this host.
 
 ## Later: CI/CD and images
 

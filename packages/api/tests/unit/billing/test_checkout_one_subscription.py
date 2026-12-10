@@ -28,6 +28,8 @@ from persona_api.services import subscription_service
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from persona_api.billing.consent import ImmediateStartConsent
+
 _DB = "postgresql+psycopg://super@localhost/persona_shell"
 _APP_DB = "postgresql+psycopg://persona_app@localhost/persona_shell"
 
@@ -123,7 +125,14 @@ class _RecordingGateway:
         return f"cus_{user_id}"
 
     def create_subscription_checkout(
-        self, *, customer_id: str, price_id: str, success_url: str, cancel_url: str, user_id: str
+        self,
+        *,
+        customer_id: str,
+        price_id: str,
+        success_url: str,
+        cancel_url: str,
+        user_id: str,
+        consent: ImmediateStartConsent,
     ) -> str:
         self.checkout_calls.append(
             {
@@ -132,6 +141,7 @@ class _RecordingGateway:
                 "success_url": success_url,
                 "cancel_url": cancel_url,
                 "user_id": user_id,
+                "consent_version": consent.version,
             }
         )
         return "https://checkout.stripe.test/session_abc"
@@ -145,9 +155,11 @@ class _RecordingGateway:
         user_id: str,
         success_url: str,
         cancel_url: str,
+        consent: ImmediateStartConsent,
     ) -> str:
         self.payg_calls.append(
             {
+                "consent_version": consent.version,
                 "customer_id": customer_id,
                 "price_id": price_id,
                 "credit_amount": credit_amount,
@@ -197,6 +209,7 @@ def _client(
 
 
 _AUTH = {"Authorization": "Bearer u1"}
+_YES = {"immediate_start_consent": True}
 
 
 @pytest.mark.parametrize("row", _LIVE)
@@ -206,7 +219,7 @@ def test_plan_checkout_is_refused_while_a_subscription_is_live(
 ) -> None:
     client, gateway = _client(monkeypatch, row)
 
-    resp = client.post("/v1/billing/checkout", headers=_AUTH, json={"plan_code": plan})
+    resp = client.post("/v1/billing/checkout", headers=_AUTH, json={"plan_code": plan, **_YES})
 
     assert resp.status_code == 409
     detail = resp.json()["detail"]
@@ -222,7 +235,7 @@ def test_plan_checkout_proceeds_for_free_or_ended(
 ) -> None:
     client, gateway = _client(monkeypatch, row)
 
-    resp = client.post("/v1/billing/checkout", headers=_AUTH, json={"plan_code": "plus"})
+    resp = client.post("/v1/billing/checkout", headers=_AUTH, json={"plan_code": "plus", **_YES})
 
     assert resp.status_code == 200
     assert resp.json()["url"] == "https://checkout.stripe.test/session_abc"
@@ -235,7 +248,19 @@ def test_pack_checkout_is_unaffected_for_a_live_subscriber(
     """A pack is a one-off top-up, bought by subscribers too; it opens no subscription."""
     client, gateway = _client(monkeypatch, _row(plan_code="pro", stripe_subscription_id="sub_1"))
 
-    resp = client.post("/v1/billing/checkout/pack", headers=_AUTH, json={"pack": "5"})
+    resp = client.post("/v1/billing/checkout/pack", headers=_AUTH, json={"pack": "5", **_YES})
 
     assert resp.status_code == 200
     assert gateway.payg_calls[0]["price_id"] == "price_pack_5_test"
+
+
+def test_the_consent_check_still_comes_first_for_a_live_subscriber(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without the immediate-start request the schema answers 422 before the 409 guard."""
+    client, gateway = _client(monkeypatch, _row(plan_code="plus", stripe_subscription_id="sub_1"))
+
+    resp = client.post("/v1/billing/checkout", headers=_AUTH, json={"plan_code": "pro"})
+
+    assert resp.status_code == 422
+    assert gateway.checkout_calls == []

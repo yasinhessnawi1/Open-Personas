@@ -32,6 +32,7 @@ marked paid at finalize. Nothing here reaches Stripe.
 # ruff: noqa: ANN401
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 
@@ -39,6 +40,7 @@ import pytest
 import stripe
 from loguru import logger as _loguru_logger
 from persona_api.billing import StripeGateway, WebhookContext, handlers
+from persona_api.billing.consent import ImmediateStartConsent
 from persona_api.config import APIConfig, Edition
 
 if TYPE_CHECKING:
@@ -217,7 +219,11 @@ def _gateway(fake: _StatefulStripe) -> StripeGateway:
 
 def _topup(gateway: StripeGateway) -> tuple[str, str]:
     return gateway.create_off_session_topup(
-        customer_id="cus_1", credit_amount=1000, user_id="u1", idempotency_key=_KEY
+        customer_id="cus_1",
+        credit_amount=1000,
+        user_id="u1",
+        idempotency_key=_KEY,
+        consent=ImmediateStartConsent(given_at=datetime(2026, 7, 20, 8, 0, tzinfo=UTC)),
     )
 
 

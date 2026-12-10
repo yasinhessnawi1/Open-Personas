@@ -10,6 +10,9 @@
  * 2. **No dead affordances.** Free renders as a tier with no button (the backend 400s it),
  *    a failed checkout surfaces honest copy instead of a stuck spinner, and a disabled
  *    billing surface renders nothing at all.
+ * 3. **The buyer asks for an immediate start first** (D-OWNER-12-10-b, ruling 7). Every
+ *    plan and pack button stays disabled until the box is ticked, the box states the
+ *    14-day withdrawal right and the refund rule, and the request travels in the body.
  */
 
 import { render, screen, waitFor } from "@testing-library/react";
@@ -106,6 +109,23 @@ function planTermsText(): Record<string, string> {
 function packLabels(): string[] {
   return Array.from(document.querySelectorAll('[data-slot="pack-cta"]')).map(
     (el) => el.textContent ?? "",
+  );
+}
+
+/** Tick the immediate-start box (the first one; both cards share one answer). */
+function tickConsent() {
+  (
+    document.querySelector(
+      '[data-slot="immediate-start-consent"] input',
+    ) as HTMLInputElement
+  ).click();
+}
+
+function purchaseButtons(): HTMLButtonElement[] {
+  return Array.from(
+    document.querySelectorAll<HTMLButtonElement>(
+      '[data-slot="plan-cta"], [data-slot="pack-cta"]',
+    ),
   );
 }
 
@@ -276,10 +296,18 @@ describe("billing plans", () => {
       expect(
         document.querySelector('[data-slot="manage-subscription"]'),
       ).not.toBeNull();
-      // Packs are one-off top-ups, still on offer to a subscriber.
+      // Packs are one-off top-ups, still on offer to a subscriber and still behind
+      // the immediate-start box, which now appears once: beside the packs only.
+      expect(purchaseButtons().length).toBe(CATALOG.packs.length);
       expect(
-        document.querySelectorAll('[data-slot="pack-cta"]').length,
-      ).toBeGreaterThan(0);
+        document.querySelectorAll('[data-slot="immediate-start-consent"]')
+          .length,
+      ).toBe(1);
+      expect(purchaseButtons().every((b) => b.disabled)).toBe(true);
+      tickConsent();
+      await waitFor(() =>
+        expect(purchaseButtons().every((b) => !b.disabled)).toBe(true),
+      );
     },
   );
 
@@ -313,6 +341,7 @@ describe("billing plans", () => {
         document.querySelector('[data-slot="plan-cta"][data-plan="pro"]'),
       ).not.toBeNull(),
     );
+    tickConsent();
     (
       document.querySelector(
         '[data-slot="plan-cta"][data-plan="pro"]',
@@ -347,6 +376,7 @@ describe("billing plans", () => {
         document.querySelector('[data-slot="plan-cta"][data-plan="plus"]'),
       ).not.toBeNull(),
     );
+    tickConsent();
     (
       document.querySelector(
         '[data-slot="plan-cta"][data-plan="plus"]',
@@ -360,7 +390,7 @@ describe("billing plans", () => {
     );
   });
 
-  it("posts ONLY the plan code, never a price", async () => {
+  it("posts the plan code and the immediate-start request, never a price", async () => {
     setup();
     apiPost.mockResolvedValue(ok({ url: "https://checkout.stripe.test/s" }));
     renderPlans();
@@ -369,6 +399,7 @@ describe("billing plans", () => {
         document.querySelector('[data-slot="plan-cta"][data-plan="plus"]'),
       ).not.toBeNull(),
     );
+    tickConsent();
     (
       document.querySelector(
         '[data-slot="plan-cta"][data-plan="plus"]',
@@ -378,11 +409,14 @@ describe("billing plans", () => {
     await waitFor(() => expect(apiPost).toHaveBeenCalled());
     const [path, init] = apiPost.mock.calls[0];
     expect(path).toBe("/v1/billing/checkout");
-    // Exactly one key. Any economics in this body would be a money bug.
-    expect(init.body).toEqual({ plan_code: "plus" });
+    // The code and the ticked box, nothing else. Any economics here would be a money bug.
+    expect(init.body).toEqual({
+      plan_code: "plus",
+      immediate_start_consent: true,
+    });
   });
 
-  it("posts ONLY the pack code, never a credit amount", async () => {
+  it("posts the pack code and the immediate-start request, never a credit amount", async () => {
     setup();
     apiPost.mockResolvedValue(ok({ url: "https://checkout.stripe.test/p" }));
     renderPlans();
@@ -391,6 +425,7 @@ describe("billing plans", () => {
         document.querySelector('[data-slot="pack-cta"][data-pack="10"]'),
       ).not.toBeNull(),
     );
+    tickConsent();
     (
       document.querySelector(
         '[data-slot="pack-cta"][data-pack="10"]',
@@ -400,7 +435,7 @@ describe("billing plans", () => {
     await waitFor(() => expect(apiPost).toHaveBeenCalled());
     const [path, init] = apiPost.mock.calls[0];
     expect(path).toBe("/v1/billing/checkout/pack");
-    expect(init.body).toEqual({ pack: "10" });
+    expect(init.body).toEqual({ pack: "10", immediate_start_consent: true });
   });
 
   it("redirects to the Stripe url the server returned", async () => {
@@ -414,6 +449,7 @@ describe("billing plans", () => {
         document.querySelector('[data-slot="pack-cta"][data-pack="5"]'),
       ).not.toBeNull(),
     );
+    tickConsent();
     (
       document.querySelector(
         '[data-slot="pack-cta"][data-pack="5"]',
@@ -424,6 +460,69 @@ describe("billing plans", () => {
         "https://checkout.stripe.test/session_x",
       ),
     );
+  });
+
+  it("keeps every purchase button disabled until the immediate-start box is ticked", async () => {
+    setup();
+    renderPlans();
+    await waitFor(() => expect(purchaseButtons().length).toBe(4));
+    expect(purchaseButtons().every((b) => b.disabled)).toBe(true);
+
+    purchaseButtons()[0].click();
+    expect(apiPost).not.toHaveBeenCalled();
+
+    tickConsent();
+    await waitFor(() =>
+      expect(purchaseButtons().every((b) => !b.disabled)).toBe(true),
+    );
+  });
+
+  it("shows the request beside both the plans and the packs, as one answer", async () => {
+    setup();
+    renderPlans();
+    await waitFor(() => expect(purchaseButtons().length).toBe(4));
+    const boxes = Array.from(
+      document.querySelectorAll<HTMLInputElement>(
+        '[data-slot="immediate-start-consent"] input',
+      ),
+    );
+    expect(boxes.length).toBe(2);
+    expect(boxes.every((b) => b.required && !b.checked)).toBe(true);
+
+    boxes[1].click();
+    await waitFor(() => expect(boxes.every((b) => b.checked)).toBe(true));
+  });
+
+  it("states the withdrawal right and the refund rule before the box is ticked", async () => {
+    // Ruling 7 with the orchestrator's refund ruling: 14 days, unused pack credits back,
+    // a plan pro rata by the smaller unused share. Exact copy, because it is a legal term.
+    setup();
+    renderPlans();
+    await waitFor(() => expect(purchaseButtons().length).toBe(4));
+    const label = document.querySelector(
+      '[data-slot="immediate-start-consent"]',
+    )?.textContent;
+    expect(label).toBe(messages.billing.immediateStartConsent);
+    expect(label).toMatch(/14 days/);
+    expect(label).toMatch(/unused credits/);
+    expect(label).toMatch(/whichever is smaller/);
+  });
+
+  it("never gates manage-subscription behind the box (it buys nothing)", async () => {
+    setup("plus");
+    renderPlans();
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-slot="manage-subscription"]'),
+      ).not.toBeNull(),
+    );
+    expect(
+      (
+        document.querySelector(
+          '[data-slot="manage-subscription"]',
+        ) as HTMLButtonElement
+      ).disabled,
+    ).toBe(false);
   });
 
   it("states the pack expiry term at purchase", async () => {
@@ -451,6 +550,7 @@ describe("billing plans", () => {
         document.querySelector('[data-slot="pack-cta"][data-pack="5"]'),
       ).not.toBeNull(),
     );
+    tickConsent();
     (
       document.querySelector(
         '[data-slot="pack-cta"][data-pack="5"]',

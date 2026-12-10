@@ -28,6 +28,7 @@ from persona_api.billing.autotopup import (
     AutoTopupOutcome,
     maybe_auto_topup,
 )
+from persona_api.billing.consent import ImmediateStartConsent
 from sqlalchemy import text
 
 if TYPE_CHECKING:
@@ -53,7 +54,13 @@ class _FakeGateway:
         self._raise_error = raise_error
 
     def create_off_session_topup(
-        self, *, customer_id: str, credit_amount: int, user_id: str, idempotency_key: str
+        self,
+        *,
+        customer_id: str,
+        credit_amount: int,
+        user_id: str,
+        idempotency_key: str,
+        consent: object,
     ) -> tuple[str, str]:
         self.calls.append(
             {
@@ -61,6 +68,7 @@ class _FakeGateway:
                 "credit_amount": credit_amount,
                 "user_id": user_id,
                 "idempotency_key": idempotency_key,
+                "consent": consent,
             }
         )
         if self._raise_3ds:
@@ -88,10 +96,12 @@ def _seed(
         conn.execute(
             text(
                 "INSERT INTO subscription "
-                "(user_id, plan_code, status, stripe_customer_id, auto_topup_enabled) "
-                "VALUES (:u, :p, :s, :c, :a) "
+                "(user_id, plan_code, status, stripe_customer_id, auto_topup_enabled, "
+                "auto_topup_consent_at, auto_topup_consent_version) "
+                "VALUES (:u, :p, :s, :c, :a, now(), 'test-wording') "
                 "ON CONFLICT (user_id) DO UPDATE SET plan_code = :p, status = :s, "
-                "stripe_customer_id = :c, auto_topup_enabled = :a"
+                "stripe_customer_id = :c, auto_topup_enabled = :a, "
+                "auto_topup_consent_at = now(), auto_topup_consent_version = 'test-wording'"
             ),
             {"u": uid, "p": plan_code, "s": status, "c": customer, "a": enabled},
         )
@@ -339,6 +349,7 @@ def test_gateway_bills_the_ten_dollar_pack_as_a_taxed_off_session_invoice() -> N
         credit_amount=AUTO_TOPUP_AMOUNT_CREDITS,
         user_id="u_gw",
         idempotency_key="autotopup:u_gw:2026-07-24-15",
+        consent=ImmediateStartConsent(given_at=_FIXED_NOW),
     )
 
     assert (invoice_id, status) == ("in_live_1", "paid")
@@ -349,6 +360,9 @@ def test_gateway_bills_the_ten_dollar_pack_as_a_taxed_off_session_invoice() -> N
     assert p["metadata"]["payg_credits"] == "1000"  # the webhook grants exactly this
     assert p["metadata"]["user_id"] == "u_gw"
     assert p["metadata"]["source"] == "auto_topup"
+    # Ruling 7: the request for an immediate start rides every top-up invoice.
+    assert p["metadata"]["immediate_start_consent"] == "true"
+    assert p["metadata"]["immediate_start_consent_at"] == _FIXED_NOW.isoformat()
     assert invoices.create_options == {"idempotency_key": "autotopup:u_gw:2026-07-24-15:invoice"}
     assert items.params is not None
     assert items.params["pricing"] == {"price": "price_pack_10_test"}  # never an ad-hoc amount
