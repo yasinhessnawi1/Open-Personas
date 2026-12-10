@@ -61,7 +61,7 @@ anything there, and no step below may either.
 
 | file | role |
 |---|---|
-| `docker-compose.yml` | the CORE host: postgres (pgvector pg16, unpublished, internal network only), migrate (one-shot), api (single instance, uid 2001), caddy, and `pglink` (compose profile `voicelink`: the voice host's way to Postgres, on the tunnel address only) |
+| `docker-compose.yml` | the CORE host: postgres (pgvector pg16, unpublished, internal network only), migrate (one-shot), api (single instance, uid 2001), caddy, and `pglink` (compose profile `voicelink`, opt-in per host: the voice host's way to Postgres, on the tunnel address only) |
 | `docker-compose.voice.yml`, `Caddyfile.voice` | the VOICE host: voice, livekit, its own Caddy. Deployed by `hosts/azure.env` (see "Phase B") |
 | `hosts/oracle.env` | the core host's profile: memory budget, Postgres sizes, data uid, block volume, SSH allow list, Oracle specifics, the voice link's addresses. Plain, non-secret, tracked |
 | `hosts/azure.env` | the voice host's profile (role `voice`): sizes, x86_64, the hostnames, the voice link's addresses |
@@ -820,8 +820,8 @@ Voice reads and writes the core's Postgres directly (D-V1-4), so the two hosts a
   `10.213.0.2` dials it and keeps it alive every 25 s, and opens no inbound port. Each host
   makes its own key (`bin/voicelink.sh keygen`); only public keys travel. Docker starts after
   the tunnel at every boot.
-- **`pglink`** (`docker-compose.yml`, compose profile `voicelink`, which `hosts/oracle.env`
-  turns on): HAProxy as a plain TCP forwarder to `postgres:5432`, published on
+- **`pglink`** (`docker-compose.yml`, compose profile `voicelink`, on only where the host has
+  opted in with `/etc/open-persona/voicelink`, step O3): HAProxy as a plain TCP forwarder to `postgres:5432`, published on
   `10.213.0.1:6432` and nowhere else, admitting only `10.213.0.2` (`pglink.cfg`). Postgres
   itself stays unpublished on its internal network. A compose service rather than a host
   unit, because no host process can reach Postgres without publishing it.
@@ -843,9 +843,19 @@ themselves (`restart: unless-stopped`). Calls in progress are dropped, as in any
 public IPv4 is static, so DNS, LiveKit's advertised address and the core's ufw rule hold.
 After one, `bin/preflight_voice.sh` on the VM says whether everything came back.
 
-**The core keeps working when the tunnel is down.** Only pglink needs it. With the tunnel
-down, `bin/deploy.sh` stops before building and says so; a core-only deploy for that run is
-`OP_COMPOSE_PROFILES= bin/deploy.sh` (an empty value overrides the profile's).
+**The link is opt-in on the core, per host.** The tracked profile never turns pglink on, so a
+`git pull` cannot make the core depend on the tunnel: until the host-local file
+`/etc/open-persona/voicelink` holds the word `enabled` (step O3), `bin/deploy.sh`,
+`bin/preflight.sh` and their health checks run exactly as before the voice host, start no
+pglink and check nothing about the link. Once enabled, `bin/deploy.sh` stops before building
+when the tunnel is down and says so; a core-only deploy for that one run is
+`OP_VOICELINK=0 bin/deploy.sh`. To turn the link off for good:
+
+```bash
+# on the host (Oracle), as ubuntu, in /opt/open-persona/repo/deploy/server
+sudo rm /etc/open-persona/voicelink
+sudo -u deploy bin/compose.sh --profile voicelink rm -sf pglink
+```
 
 ### Who does what
 
@@ -886,7 +896,12 @@ writes `/etc/wireguard/opvoice.conf`, adds the ufw rule for that one address, en
 ```bash
 # on the host (Oracle), as ubuntu, in /opt/open-persona/repo/deploy/server
 sudo bin/voicelink.sh up --peer-public-key <VM public key> --peer-ipv4 <VM IPv4>
+echo enabled | sudo tee /etc/open-persona/voicelink   # the opt-in: pglink from the next deploy
 ```
+
+The opt-in is a host-local file, outside the checkout, so no pull can set or clear it. From
+here `bin/deploy.sh` expects the tunnel and persona_voice's password: do O4 and O5 in the
+same sitting (preflight names the missing piece if not).
 
 **O4. The role.** The host's `postgres.env` predates the voice password: add its token, have
 it generated, then apply the role (it touches no data). The changed `postgres.env` makes the
@@ -1040,7 +1055,8 @@ bin/compose.sh up -d
 
 Voice never migrates the database, so a voice rollback needs nothing on the core. To take
 voice away entirely, empty `PERSONA_VOICE_SERVICE_URL` on the core (the api answers its voice
-routes with a clean 503) and `bin/compose.sh down` on the VM.
+routes with a clean 503), `bin/compose.sh down` on the VM, and turn the link off on the core
+(above).
 
 ### Rotating the voice link's secrets
 

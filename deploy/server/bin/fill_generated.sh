@@ -50,7 +50,7 @@ generate() {
   case "$1" in
     POSTGRES_PASSWORD|APP_DB_PASSWORD|PLATFORM_DB_PASSWORD) hex 32 ;;
     VOICE_DB_PASSWORD)
-      [ -f "${OP_ENV_DIR}/postgres.env" ]         || die "VOICE_DB_PASSWORD is the core host's: copy its line from the core's .generated into ${STORE} (RUNBOOK.md, 'Voice host'), then run this again"
+      [ -f "${OP_ENV_DIR}/postgres.env" ]         || die "VOICE_DB_PASSWORD is the core host's: copy its line from the core's .generated into ${STORE} (RUNBOOK.md, 'Phase B: the voice host'), then run this again"
       hex 32
       ;;
     LIVEKIT_API_KEY) printf 'API%s' "$(hex 8)" ;;

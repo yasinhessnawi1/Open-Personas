@@ -207,9 +207,10 @@ services:
       retries: 3
     logging: *logging
 
-  # The voice host's way to Postgres (ruling D6, task T13), only with --profile voicelink
-  # (hosts/oracle.env's OP_COMPOSE_PROFILES). Voice on Azure reads and writes Postgres
-  # directly (D-V1-4) as persona_voice, an RLS-enforced role (sql/voice_role.sql), over a
+  # The voice host's way to Postgres (ruling D6, task T13), only with --profile voicelink,
+  # which bin/lib/compose.sh adds only on a host that opted in (/etc/open-persona/voicelink;
+  # never the tracked profile, so a git pull cannot turn it on). Voice on Azure reads and
+  # writes Postgres directly (D-V1-4) as persona_voice, an RLS-enforced role (sql/voice_role.sql), over a
   # WireGuard tunnel (bin/voicelink.sh). pglink is a plain TCP forwarder: one client
   # connection to one server connection, never a transaction pooler, because voice sets its
   # RLS identity per connection and takes advisory locks (REQUIREMENTS.md 4.4).

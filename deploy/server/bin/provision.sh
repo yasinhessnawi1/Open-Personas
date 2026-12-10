@@ -583,5 +583,5 @@ say "time synchronised: $(timedatectl show -p NTPSynchronized --value 2>/dev/nul
 say "ufw:"; ufw status verbose | sed 's/^/provision:   /'
 [ ! -f /var/run/reboot-required ] || say "a reboot is required (kernel or libc update); reboot now, before any traffic"
 [ "${OP_ORACLE_FIREWALL:-0}" != 1 ] || say "reboot once now and run bin/preflight.sh: it checks the firewall survived the boot"
-[ "${ROLE}" != voice ] || say "next: sudo bin/voicelink.sh keygen (RUNBOOK.md, 'Voice host')"
+[ "${ROLE}" != voice ] || say "next: sudo bin/voicelink.sh keygen (RUNBOOK.md, 'Phase B: the voice host')"
 exit 0

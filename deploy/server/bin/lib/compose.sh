@@ -8,7 +8,9 @@
 #
 # The profile's role picks the compose file: `core` (the default) docker-compose.yml, `voice`
 # docker-compose.voice.yml. Its OP_COMPOSE_PROFILES (comma separated) become `--profile`
-# flags: `voicelink` (pglink) on the core host, `selfhosted-livekit` on the voice host.
+# flags (`selfhosted-livekit` on the voice host). The core's `voicelink` profile (pglink) is
+# never in the tracked profile: it is on only where the host itself says so (see
+# voice_link_wanted), so a git pull can never turn it on.
 #
 # The caller sets KIT_DIR (the deploy/server directory) before sourcing this file.
 
@@ -29,11 +31,14 @@ compose_file() {
 }
 
 compose() {
-  local file profile flags=()
+  local file profile profiles="${OP_COMPOSE_PROFILES:-}" flags=()
   file="$(compose_file)" || return 1
-  for profile in ${OP_COMPOSE_PROFILES//,/ }; do
+  for profile in ${profiles//,/ }; do
     flags+=(--profile "${profile}")
   done
+  if voice_link_wanted; then
+    flags+=(--profile voicelink)
+  fi
   docker compose --env-file "${KIT_DIR}/hosts/${OP_HOST_PROFILE}.env" \
     -f "${KIT_DIR}/${file}" ${flags[@]+"${flags[@]}"} "$@"
 }
@@ -47,10 +52,26 @@ require_role() {
   fi
 }
 
-# voice_link_wanted: the profile runs pglink (the compose profile `voicelink`).
+# voice_link_wanted: this core host runs pglink (the compose profile `voicelink`) and so
+# needs the tunnel. Opt-in per host, never in the tracked profile: the host-local file
+# VOICELINK_FLAG holds the one word `enabled` (RUNBOOK.md, "Phase B: the voice host", O3).
+# Without the file, the core deploys, preflights and checks exactly as before the voice
+# host existed. OP_VOICELINK=0 (or 1) overrides the file for one run.
+VOICELINK_FLAG=/etc/open-persona/voicelink
 voice_link_wanted() {
-  case ",${OP_COMPOSE_PROFILES:-}," in *,voicelink,*) return 0 ;; esac
-  return 1
+  [ "${OP_HOST_ROLE:-core}" = core ] || return 1
+  case "${OP_VOICELINK:-}" in
+    1) return 0 ;;
+    0) return 1 ;;
+    '') ;;
+    *) echo "compose: OP_VOICELINK must be 0 or 1" >&2; exit 1 ;;
+  esac
+  [ -e "${VOICELINK_FLAG}" ] || return 1
+  if [ "$(tr -d '[:space:]' < "${VOICELINK_FLAG}")" = enabled ]; then
+    return 0
+  fi
+  echo "compose: ${VOICELINK_FLAG} must hold the one word 'enabled' (or be removed)" >&2
+  exit 1
 }
 
 # tunnel_carries <address>: the WireGuard interface is up and holds <address>.

@@ -117,10 +117,16 @@ def test_the_azure_profile_describes_the_voice_vm() -> None:
     assert "deploy" in values["OP_SSH_ALLOW_USERS"].split(",")
 
 
-def test_the_oracle_profile_runs_pglink() -> None:
+def test_no_tracked_profile_turns_the_voice_link_on() -> None:
+    """Coordinator ruling on PR #84: a git pull must never make the core depend on the
+    tunnel. The opt-in is the host-local /etc/open-persona/voicelink, never a profile."""
     values = _profile("oracle")
     assert values["OP_HOST_ROLE"] == "core"
-    assert values["OP_COMPOSE_PROFILES"] == "voicelink"
+    for name in ("oracle", "azure"):
+        profile = _profile(name)
+        assert "voicelink" not in profile.get("OP_COMPOSE_PROFILES", "").split(","), name
+        assert "OP_VOICELINK" not in profile, name
+    assert "VOICELINK_FLAG=/etc/open-persona/voicelink\n" in _text("bin/lib/compose.sh")
 
 
 def test_both_ends_of_the_link_agree() -> None:
@@ -160,14 +166,28 @@ def test_the_loader_reads_the_azure_profile() -> None:
 # --- one compose helper, two files ------------------------------------------------------------
 
 
-def _compose_args(profile: str, **env: str) -> list[str]:
+def _compose_run(
+    profile: str, flag: Path | None = None, **env: str
+) -> subprocess.CompletedProcess[str]:
+    """`compose ps` with docker stubbed to print its arguments; ``flag`` stands in for the
+    host-local /etc/open-persona/voicelink (a path that does not exist when None)."""
+    flag_path = flag.as_posix() if flag else "/nonexistent/open-persona/voicelink"
     script = (
         f'KIT_DIR="{KIT.as_posix()}"; . "$KIT_DIR/bin/lib/compose.sh"; '
+        f'VOICELINK_FLAG="{flag_path}"; '
         'docker() { printf "%s\\n" "$@"; }; compose ps'
     )
-    result = _bash(script, OP_HOST_PROFILE=profile, **env)
+    return _bash(script, OP_HOST_PROFILE=profile, **env)
+
+
+def _compose_args(profile: str, flag: Path | None = None, **env: str) -> list[str]:
+    result = _compose_run(profile, flag, **env)
     assert result.returncode == 0, result.stderr
     return result.stdout.splitlines()
+
+
+def _profiles(args: list[str]) -> list[str]:
+    return [args[i + 1] for i, arg in enumerate(args) if arg == "--profile"]
 
 
 @needs_bash
@@ -179,16 +199,72 @@ def test_the_voice_profile_deploys_the_voice_file_with_livekit() -> None:
 
 
 @needs_bash
-def test_the_core_profile_deploys_the_core_file_with_pglink() -> None:
+def test_without_the_opt_in_the_core_deploys_as_before() -> None:
+    """Disabled: no profile flag, so compose starts no pglink (it is `profiles: [voicelink]`)."""
     args = _compose_args("oracle")
     assert args[args.index("-f") + 1].endswith("/docker-compose.yml")
-    assert args[args.index("--profile") + 1] == "voicelink"
+    assert _profiles(args) == []
+    assert _yaml("docker-compose.yml")["services"]["pglink"]["profiles"] == ["voicelink"]
 
 
 @needs_bash
-def test_an_empty_profile_list_deploys_the_core_alone() -> None:
-    """The escape hatch while the tunnel is down: `OP_COMPOSE_PROFILES= bin/deploy.sh`."""
-    assert "--profile" not in _compose_args("oracle", OP_COMPOSE_PROFILES="")
+def test_the_host_local_opt_in_runs_pglink(tmp_path: Path) -> None:
+    flag = tmp_path / "voicelink"
+    flag.write_text("enabled\n", encoding="utf-8")
+    assert _profiles(_compose_args("oracle", flag)) == ["voicelink"]
+    # The escape hatch for one run while the tunnel is down.
+    assert _profiles(_compose_args("oracle", flag, OP_VOICELINK="0")) == []
+
+
+@needs_bash
+def test_a_garbled_opt_in_stops_rather_than_guesses(tmp_path: Path) -> None:
+    flag = tmp_path / "voicelink"
+    flag.write_text("enable\n", encoding="utf-8")
+    result = _compose_run("oracle", flag)
+    assert result.returncode != 0
+    assert "must hold the one word 'enabled'" in result.stderr
+    assert _compose_run("oracle", None, OP_VOICELINK="yes").returncode != 0
+
+
+@needs_bash
+def test_the_voice_host_never_runs_pglink(tmp_path: Path) -> None:
+    flag = tmp_path / "voicelink"
+    flag.write_text("enabled\n", encoding="utf-8")
+    assert _profiles(_compose_args("azure", flag, OP_VOICELINK="1")) == ["selfhosted-livekit"]
+
+
+def _unguarded(script: str) -> list[str]:
+    """Code lines of ``script`` that touch the voice link outside a voice_link_wanted guard."""
+    touches = re.compile(r"OP_WG_|OP_PGLINK|pglink|PERSONA_VOICE_DB_PASSWORD|persona_voice")
+    stack: list[bool] = []
+    offenders = []
+    for raw in _code(_text(script)).splitlines():
+        line = raw.strip()
+        if re.match(r"if\b", line):
+            stack.append(line.startswith("if voice_link_wanted"))
+        guarded = any(stack) or line.startswith("voice_link_wanted &&")
+        if touches.search(line) and not guarded:
+            offenders.append(line)
+        if stack and (line == "fi" or line.endswith("; fi")):
+            stack.pop()
+    return offenders
+
+
+def test_the_core_scripts_touch_the_link_only_when_enabled() -> None:
+    """Disabled: preflight and deploy check nothing about pglink or the tunnel."""
+    assert _unguarded("bin/preflight.sh") == []
+    assert _unguarded("bin/deploy.sh") == []
+    assert "if voice_link_wanted" in _text("bin/preflight.sh")
+    assert "if voice_link_wanted && ! tunnel_carries" in _text("bin/deploy.sh")
+
+
+def test_preflight_names_the_missing_voice_password_when_enabled() -> None:
+    preflight = _text("bin/preflight.sh")
+    block = preflight[preflight.index("if voice_link_wanted; then\n  grep -q '^PERSONA_VOICE_DB") :]
+    block = block[: block.index("\nfi\n")]
+    assert "the voice link is enabled" in block
+    assert "PERSONA_VOICE_DB_PASSWORD=__GEN_VOICE_DB_PASSWORD__" in block
+    assert "bin/restore.sh --roles-only" in block
 
 
 def test_each_script_runs_on_its_own_role_only() -> None:

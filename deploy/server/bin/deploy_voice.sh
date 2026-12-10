@@ -49,7 +49,7 @@ say "host profile: ${OP_HOST_PROFILE}"
 
 # --- 2 ------------------------------------------------------------------------------
 tunnel_carries "${OP_WG_VOICE_ADDRESS}" \
-  || die "${OP_WG_INTERFACE} does not carry ${OP_WG_VOICE_ADDRESS}: sudo bin/voicelink.sh up (RUNBOOK.md, 'Voice host')"
+  || die "${OP_WG_INTERFACE} does not carry ${OP_WG_VOICE_ADDRESS}: sudo bin/voicelink.sh up (RUNBOOK.md, 'Phase B: the voice host')"
 timeout 5 bash -c ": > /dev/tcp/${OP_WG_CORE_ADDRESS}/${OP_PGLINK_PORT}" 2>/dev/null \
   || die "pglink does not answer at ${OP_WG_CORE_ADDRESS}:${OP_PGLINK_PORT} (the core host's tunnel and pglink: bin/voicelink.sh check on both hosts)"
 say "voice link: pglink answers through the tunnel"
@@ -140,4 +140,4 @@ else
   say "WARNING: Caddy did not serve ${OP_VOICE_HOST} and ${OP_LIVEKIT_HOST} yet (DNS or the certificate). The services are up."
 fi
 
-say "deployed $(git -C "${KIT_DIR}" rev-parse --short HEAD). Rollback: RUNBOOK.md, 'Voice host', 'Rolling back voice'."
+say "deployed $(git -C "${KIT_DIR}" rev-parse --short HEAD). Rollback: RUNBOOK.md, 'Phase B: the voice host', 'Rolling back voice'."

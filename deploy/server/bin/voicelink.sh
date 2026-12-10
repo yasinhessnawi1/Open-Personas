@@ -125,7 +125,9 @@ up() {
   say "${IF} up with ${MY_ADDRESS}; it starts at every boot, before Docker"
   wg show "${IF}"
   if [ "${ROLE}" = core ]; then
-    say "next: bin/compose.sh up -d pglink (or bin/deploy.sh), then bin/voicelink.sh check"
+    voice_link_wanted \
+      || say "next: opt this host in, echo enabled | sudo tee ${VOICELINK_FLAG} (RUNBOOK.md, O3)"
+    say "then: bin/deploy.sh (it starts pglink), then bin/voicelink.sh check"
   else
     say "next: bin/voicelink.sh check once the core's pglink runs, then bin/deploy_voice.sh"
   fi
@@ -169,6 +171,10 @@ check() {
   if [ -n "${age}" ] && [ "${age}" -lt 180 ]; then say "ok    last handshake ${age} s ago"
   else say "FAIL  no handshake in the last 3 minutes (${age:-never})"; fails=$((fails + 1)); fi
 
+  if [ "${ROLE}" = core ] && ! voice_link_wanted; then
+    say "FAIL  this host has not opted in to the voice link (${VOICELINK_FLAG}): pglink does not run"
+    fails=$((fails + 1))
+  fi
   if [ "${ROLE}" = core ]; then
     listeners="$(ss -H -ltn "sport = :${OP_PGLINK_PORT}" | awk '{print $4}' | sort -u)"
     if [ "${listeners}" = "${OP_WG_CORE_ADDRESS}:${OP_PGLINK_PORT}" ]; then

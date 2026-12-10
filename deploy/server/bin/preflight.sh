@@ -86,11 +86,14 @@ done
 if grep -qE '^(FLY_API_TOKEN|PERSONA_MCP_RUNTIME_FLY_APP)=' "${OP_ENV_DIR}"/*.env 2>/dev/null; then
   bad "a Fly MCP runtime setting is present; its Fly app no longer exists"
 fi
-# The voice link: persona_voice's password is generated here (bin/fill_generated.sh).
+# The voice link, only where this host opted in: persona_voice's password is generated
+# here (bin/fill_generated.sh). Without the opt-in nothing about the link is checked.
 if voice_link_wanted; then
   grep -q '^PERSONA_VOICE_DB_PASSWORD=' "${OP_ENV_DIR}/postgres.env" 2>/dev/null \
     && ok "postgres.env holds persona_voice's password" \
-    || bad "postgres.env lacks PERSONA_VOICE_DB_PASSWORD (RUNBOOK.md, 'Voice host')"
+    || bad "the voice link is enabled (${VOICELINK_FLAG}) but postgres.env lacks PERSONA_VOICE_DB_PASSWORD:" \
+      "add the line PERSONA_VOICE_DB_PASSWORD=__GEN_VOICE_DB_PASSWORD__, then run bin/fill_generated.sh" \
+      "and bin/restore.sh --roles-only (RUNBOOK.md, 'Phase B: the voice host', O4)"
 fi
 
 [ "${ENV_ONLY}" = 1 ] && { [ "${fails}" = 0 ] && exit 0 || exit 1; }
@@ -216,7 +219,8 @@ ALLOWED_UDP="68 443 546"
 voice_link_wanted && ALLOWED_UDP="${ALLOWED_UDP} ${OP_WG_PORT}"
 # A listener on the tunnel's own address (pglink) is not public: the tunnel is the only way
 # to it. Checked on its own below.
-tunnel_listener="${OP_WG_CORE_ADDRESS:-none}:"
+tunnel_listener="none:"
+voice_link_wanted && tunnel_listener="${OP_WG_CORE_ADDRESS}:"
 public_ports() {  # public_ports <ss flags>
   ss -H "$1" | awk '{print $4}' \
     | grep -vE '^(127\.[0-9.]+(%lo)?|\[::1\](%lo)?|\[::ffff:127\.[0-9.]+\]):' \
