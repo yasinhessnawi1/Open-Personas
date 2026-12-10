@@ -186,7 +186,7 @@
       "post": {
         "tags": ["personas"],
         "summary": "Recommend Tools",
-        "description": "Recommend a ranked tool subset for a persona description (spec 26 T09).\n\nAuthoring-time assist: given the natural-language description, a single\nmid-tier call (D-26-2) returns up to 10 catalog-valid tool recommendations,\nhighest-confidence first. Reuses the description-only ``AuthorPersonaRequest``\nbody. Deducts the flat authoring credit (a mid-tier LLM call).",
+        "description": "Recommend a ranked tool subset for a persona description (spec 26 T09).\n\nAuthoring-time assist: given the natural-language description, a single\nauthoring-tier call returns up to 10 catalog-valid tool recommendations,\nhighest-confidence first. Reuses the description-only ``AuthorPersonaRequest``\nbody. Runs on the caller's plan and charges as :func:`_run_recommender` says\n(R9-339).",
         "operationId": "recommend_tools_v1_personas_recommend_tools_post",
         "requestBody": {
           "content": {
@@ -226,7 +226,7 @@
       "post": {
         "tags": ["personas"],
         "summary": "Recommend Capabilities",
-        "description": "Recommend a unified, provider-tagged capability set (spec 27 T10).\n\nThe D-26-10 generalisation of ``/recommend-tools``: one mid-tier call ranks\nbuilt-in tools, skills, and MCP servers together (each tagged with its\nprovider), capped at the combined maximum (D-27-13). Deducts the same flat\nauthoring credit (a mid-tier LLM call).",
+        "description": "Recommend a unified, provider-tagged capability set (spec 27 T10).\n\nThe D-26-10 generalisation of ``/recommend-tools``: one authoring-tier call\nranks built-in tools, skills, and MCP servers together (each tagged with its\nprovider), capped at the combined maximum (D-27-13). Plan and charge exactly as\n``/recommend-tools`` (R9-339).",
         "operationId": "recommend_capabilities_v1_personas_recommend_capabilities_post",
         "requestBody": {
           "content": {
@@ -1913,6 +1913,46 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/UpdateProfileRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserProfileResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/me/sensitive-data-consent": {
+      "put": {
+        "tags": ["me"],
+        "summary": "Set Sensitive Data Consent",
+        "description": "Record the caller's answer to the sensitive-data question (D-OWNER-12-10-b, ruling 8).\n\nBefore the first message the web explains what sensitive data is (GDPR Article 9), why\npersonas process it and how to delete it, and asks: agree, or not now. This stores the\nanswer with the server's time and the id of the wording shown, and returns the profile.\nThe same call changes the answer later from Settings, so withdrawing is as easy as\ngiving (Article 7(3)). Nothing else reads it to gate a turn: connector channels\n(Telegram and the rest) never block on it, and a ``declined`` user still chats.",
+        "operationId": "set_sensitive_data_consent_v1_me_sensitive_data_consent_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SensitiveDataConsentRequest"
               }
             }
           },
@@ -9777,6 +9817,25 @@
         "title": "ScheduleRescheduleRequest",
         "description": "A calendar-initiated reschedule (Spec A8, T9 \u2014 the twin of the chat verb).\n\n**Picker-state in \u2014 NO raw RRULE from the client** (bar 1): the web sends a structured\n:class:`~persona.schedules.RecurrencePattern` (or a one-time instant) and the SERVER maps it to\nthe rule, so there is no client-side recurrence math. Exactly one of ``pattern`` /\n``one_time_at`` (XOR, checked in the route). Applied through the SAME CAS door as chat."
       },
+      "SensitiveDataConsentRequest": {
+        "properties": {
+          "choice": {
+            "type": "string",
+            "enum": ["agreed", "declined"],
+            "title": "Choice"
+          },
+          "wording_version": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,39}$",
+            "title": "Wording Version"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["choice", "wording_version"],
+        "title": "SensitiveDataConsentRequest",
+        "description": "The user's answer to the sensitive-data question (D-OWNER-12-10-b, ruling 8).\n\n``choice`` is ``agreed`` (explicit consent under GDPR Article 9(2)(a)) or ``declined``\n(the \"Not now\" button: the user may still chat and is asked not to share such data).\n``wording_version`` is the id of the explanation the web showed, so the record names\nexactly what was consented to. The time is the server's, never the client's."
+      },
       "SetConsentRequest": {
         "properties": {
           "granted": {
@@ -10914,6 +10973,41 @@
               }
             ],
             "title": "Preferred Model"
+          },
+          "sensitive_data_consent": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": ["agreed", "declined"]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sensitive Data Consent"
+          },
+          "sensitive_data_consent_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sensitive Data Consent At"
+          },
+          "sensitive_data_consent_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sensitive Data Consent Version"
           },
           "created_at": {
             "type": "string",

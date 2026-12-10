@@ -210,3 +210,50 @@ def test_overlong_preferred_model_rejected_422(client: TestClient) -> None:
         "/v1/me/profile", json={"preferred_model": "x" * 257}, headers=_auth("k6_pm_long")
     )
     assert r.status_code == 422
+
+
+# --- D-OWNER-12-10-b ruling 8: the sensitive-data answer, on Postgres ------------------
+
+
+def test_the_sensitive_data_answer_is_stored_read_back_and_changed(client: TestClient) -> None:
+    uid = "k6_consent"
+    assert client.get("/v1/me/profile", headers=_auth(uid)).json()["sensitive_data_consent"] is None
+
+    given = client.put(
+        "/v1/me/sensitive-data-consent",
+        json={"choice": "agreed", "wording_version": "sensitive-data-2026-12-10"},
+        headers=_auth(uid),
+    )
+    assert given.status_code == 200
+    read = client.get("/v1/me/profile", headers=_auth(uid)).json()
+    assert read["sensitive_data_consent"] == "agreed"
+    assert read["sensitive_data_consent_version"] == "sensitive-data-2026-12-10"
+    assert read["sensitive_data_consent_at"] is not None
+
+    withdrawn = client.put(
+        "/v1/me/sensitive-data-consent",
+        json={"choice": "declined", "wording_version": "sensitive-data-2026-12-10"},
+        headers=_auth(uid),
+    )
+    assert withdrawn.status_code == 200
+    assert withdrawn.json()["sensitive_data_consent"] == "declined"
+    assert withdrawn.json()["sensitive_data_consent_at"] >= read["sensitive_data_consent_at"]
+
+
+def test_the_database_refuses_any_other_answer(client: TestClient) -> None:
+    """The request schema refuses it first; the CHECK is the second, independent guard."""
+    import os
+
+    from sqlalchemy.exc import IntegrityError
+
+    uid = "k6_check"
+    client.get("/v1/me/profile", headers=_auth(uid))  # provisions the row
+    su = make_rls_engine(os.environ["DATABASE_URL"])
+    try:
+        with pytest.raises(IntegrityError), su.begin() as conn:
+            conn.execute(
+                text("UPDATE users SET sensitive_data_consent = 'maybe' WHERE id = :u"),
+                {"u": uid},
+            )
+    finally:
+        su.dispose()

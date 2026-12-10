@@ -281,6 +281,44 @@ def test_nothing_of_the_account_remains_and_the_neighbour_keeps_all(
     assert clerk.deleted == [OWNER]
 
 
+def _consents(engine: Engine) -> dict[str, tuple[str, str]]:
+    """Every recorded sensitive-data answer (D-OWNER-12-10-b ruling 8), by user id."""
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text(
+                "SELECT id, sensitive_data_consent, sensitive_data_consent_version FROM users "
+                "WHERE sensitive_data_consent IS NOT NULL OR sensitive_data_consent_at IS NOT NULL"
+            )
+        ).all()
+    return {r[0]: (r[1], r[2]) for r in rows}
+
+
+def test_the_sensitive_data_consent_goes_with_the_account(
+    seeded: Seeded,
+    platform: Engine,
+    embedder: Any,  # noqa: ANN401
+) -> None:
+    """Ruling 8 as the orchestrator extended it: erasing the account erases the answer to
+    the sensitive-data question, and the neighbour's answer stays."""
+    with seeded.engine.begin() as conn:
+        for owner, choice in ((OWNER, "agreed"), (OTHER_OWNER, "declined")):
+            conn.execute(
+                text(
+                    "UPDATE users SET sensitive_data_consent = :c, "
+                    "sensitive_data_consent_at = now(), "
+                    "sensitive_data_consent_version = 'sensitive-data-test' WHERE id = :o"
+                ),
+                {"c": choice, "o": owner},
+            )
+    assert set(_consents(seeded.engine)) == {OWNER, OTHER_OWNER}
+    erasure = ae.begin_account_erasure(platform, owner_id=OWNER, origin=ae.ORIGIN_ROUTE)
+
+    ae.erase_account(_deps(seeded, platform, embedder), erasure)
+
+    assert _consents(seeded.engine) == {OTHER_OWNER: ("declined", "sensitive-data-test")}
+    assert _naming(seeded.engine, OWNER) == {}
+
+
 def test_paid_rows_are_retained_under_the_erasure_id_and_usage_goes(
     seeded: Seeded,
     platform: Engine,

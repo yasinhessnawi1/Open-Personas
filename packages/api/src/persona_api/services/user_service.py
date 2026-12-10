@@ -24,6 +24,8 @@ from sqlalchemy import text
 from persona_api.errors import AccountErasedError
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
     from sqlalchemy import Engine
 
 __all__ = [
@@ -33,6 +35,7 @@ __all__ = [
     "ensure_user",
     "get_user_profile",
     "normalize_name",
+    "record_sensitive_data_consent",
     "update_user_profile",
 ]
 
@@ -171,12 +174,40 @@ def get_user_profile(engine: Engine, *, user_id: str) -> dict[str, object] | Non
     """
     stmt = text(
         "SELECT id, email, first_name, last_name, timezone, "
-        "quiet_hours_start, quiet_hours_end, preferred_model, created_at "
-        "FROM users WHERE id = :id"
+        "quiet_hours_start, quiet_hours_end, preferred_model, "
+        "sensitive_data_consent, sensitive_data_consent_at, sensitive_data_consent_version, "
+        "created_at FROM users WHERE id = :id"
     )
     with engine.connect() as conn:
         row = conn.execute(stmt, {"id": user_id}).mappings().first()
     return dict(row) if row is not None else None
+
+
+def record_sensitive_data_consent(
+    engine: Engine,
+    *,
+    user_id: str,
+    choice: str,
+    wording_version: str,
+    at: datetime,
+) -> dict[str, object] | None:
+    """Store the caller's answer to the sensitive-data question; return the profile row.
+
+    D-OWNER-12-10-b ruling 8. ``choice`` is ``agreed`` or ``declined`` (validated at the
+    request boundary, and by a CHECK on Postgres); ``at`` is the server's time of the
+    answer and ``wording_version`` the id of the explanation shown. A later answer replaces
+    an earlier one in the same single write, so withdrawing is exactly as easy as giving
+    (GDPR Article 7(3)). Kept on the ``users`` row, so erasing the account erases it.
+    Dialect-safe (``UPDATE`` then re-``SELECT``) and scoped to ``WHERE id = :id``.
+    """
+    stmt = text(
+        "UPDATE users SET sensitive_data_consent = :choice, "
+        "sensitive_data_consent_at = :at, sensitive_data_consent_version = :version "
+        "WHERE id = :id"
+    )
+    with engine.begin() as conn:
+        conn.execute(stmt, {"choice": choice, "at": at, "version": wording_version, "id": user_id})
+    return get_user_profile(engine, user_id=user_id)
 
 
 def update_user_profile(

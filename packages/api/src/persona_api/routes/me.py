@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime  # noqa: TC003 — used in cast() + Query at runtime
+from datetime import UTC, datetime
 from typing import cast
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -29,6 +29,7 @@ from persona_api.schemas import (
     NotificationMarkReadResult,
     NotificationOut,
     PaygLotOut,
+    SensitiveDataConsentRequest,
     UpdateProfileRequest,
     UsageEntry,
     UserProfileResponse,
@@ -339,6 +340,33 @@ async def update_profile(
     _validate_quiet_hours(provided)
     row = user_service.update_user_profile(
         request.app.state.rls_engine, user_id=user.id, **provided
+    )
+    if row is None:  # pragma: no cover - ensure_user guarantees the row exists
+        raise HTTPException(status_code=404, detail="user profile not found")
+    return UserProfileResponse.model_validate(row)
+
+
+@router.put("/sensitive-data-consent", response_model=UserProfileResponse)
+async def set_sensitive_data_consent(
+    request: Request,
+    body: SensitiveDataConsentRequest,
+    user: AuthenticatedUser = Depends(get_current_user),
+) -> UserProfileResponse:
+    """Record the caller's answer to the sensitive-data question (D-OWNER-12-10-b, ruling 8).
+
+    Before the first message the web explains what sensitive data is (GDPR Article 9), why
+    personas process it and how to delete it, and asks: agree, or not now. This stores the
+    answer with the server's time and the id of the wording shown, and returns the profile.
+    The same call changes the answer later from Settings, so withdrawing is as easy as
+    giving (Article 7(3)). Nothing else reads it to gate a turn: connector channels
+    (Telegram and the rest) never block on it, and a ``declined`` user still chats.
+    """
+    row = user_service.record_sensitive_data_consent(
+        request.app.state.rls_engine,
+        user_id=user.id,
+        choice=body.choice,
+        wording_version=body.wording_version,
+        at=datetime.now(UTC),
     )
     if row is None:  # pragma: no cover - ensure_user guarantees the row exists
         raise HTTPException(status_code=404, detail="user profile not found")

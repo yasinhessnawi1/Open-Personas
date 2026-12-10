@@ -107,9 +107,10 @@ export interface paths {
      * @description Recommend a ranked tool subset for a persona description (spec 26 T09).
      *
      *     Authoring-time assist: given the natural-language description, a single
-     *     mid-tier call (D-26-2) returns up to 10 catalog-valid tool recommendations,
+     *     authoring-tier call returns up to 10 catalog-valid tool recommendations,
      *     highest-confidence first. Reuses the description-only ``AuthorPersonaRequest``
-     *     body. Deducts the flat authoring credit (a mid-tier LLM call).
+     *     body. Runs on the caller's plan and charges as :func:`_run_recommender` says
+     *     (R9-339).
      */
     post: operations["recommend_tools_v1_personas_recommend_tools_post"];
     delete?: never;
@@ -131,10 +132,10 @@ export interface paths {
      * Recommend Capabilities
      * @description Recommend a unified, provider-tagged capability set (spec 27 T10).
      *
-     *     The D-26-10 generalisation of ``/recommend-tools``: one mid-tier call ranks
-     *     built-in tools, skills, and MCP servers together (each tagged with its
-     *     provider), capped at the combined maximum (D-27-13). Deducts the same flat
-     *     authoring credit (a mid-tier LLM call).
+     *     The D-26-10 generalisation of ``/recommend-tools``: one authoring-tier call
+     *     ranks built-in tools, skills, and MCP servers together (each tagged with its
+     *     provider), capped at the combined maximum (D-27-13). Plan and charge exactly as
+     *     ``/recommend-tools`` (R9-339).
      */
     post: operations["recommend_capabilities_v1_personas_recommend_capabilities_post"];
     delete?: never;
@@ -1028,6 +1029,33 @@ export interface paths {
      *     tier-resolved default). Scoped to the caller's own row — never another user's.
      */
     patch: operations["update_profile_v1_me_profile_patch"];
+    trace?: never;
+  };
+  "/v1/me/sensitive-data-consent": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    /**
+     * Set Sensitive Data Consent
+     * @description Record the caller's answer to the sensitive-data question (D-OWNER-12-10-b, ruling 8).
+     *
+     *     Before the first message the web explains what sensitive data is (GDPR Article 9), why
+     *     personas process it and how to delete it, and asks: agree, or not now. This stores the
+     *     answer with the server's time and the id of the wording shown, and returns the profile.
+     *     The same call changes the answer later from Settings, so withdrawing is as easy as
+     *     giving (Article 7(3)). Nothing else reads it to gate a turn: connector channels
+     *     (Telegram and the rest) never block on it, and a ``declined`` user still chats.
+     */
+    put: operations["set_sensitive_data_consent_v1_me_sensitive_data_consent_put"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
     trace?: never;
   };
   "/v1/me/schedule/occurrences": {
@@ -5690,6 +5718,24 @@ export interface components {
       timezone: string;
     };
     /**
+     * SensitiveDataConsentRequest
+     * @description The user's answer to the sensitive-data question (D-OWNER-12-10-b, ruling 8).
+     *
+     *     ``choice`` is ``agreed`` (explicit consent under GDPR Article 9(2)(a)) or ``declined``
+     *     (the "Not now" button: the user may still chat and is asked not to share such data).
+     *     ``wording_version`` is the id of the explanation the web showed, so the record names
+     *     exactly what was consented to. The time is the server's, never the client's.
+     */
+    SensitiveDataConsentRequest: {
+      /**
+       * Choice
+       * @enum {string}
+       */
+      choice: "agreed" | "declined";
+      /** Wording Version */
+      wording_version: string;
+    };
+    /**
      * SetConsentRequest
      * @description Set a persona's auto-dispatch consent (spec 21 T09, D-21-7/2).
      *
@@ -6245,6 +6291,12 @@ export interface components {
       quiet_hours_end?: number | null;
       /** Preferred Model */
       preferred_model?: string | null;
+      /** Sensitive Data Consent */
+      sensitive_data_consent?: ("agreed" | "declined") | null;
+      /** Sensitive Data Consent At */
+      sensitive_data_consent_at?: string | null;
+      /** Sensitive Data Consent Version */
+      sensitive_data_consent_version?: string | null;
       /**
        * Created At
        * Format: date-time
@@ -7713,6 +7765,39 @@ export interface operations {
     requestBody: {
       content: {
         "application/json": components["schemas"]["UpdateProfileRequest"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["UserProfileResponse"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  set_sensitive_data_consent_v1_me_sensitive_data_consent_put: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["SensitiveDataConsentRequest"];
       };
     };
     responses: {

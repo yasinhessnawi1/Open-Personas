@@ -11,8 +11,10 @@
  */
 
 import type { ReactNode } from "react";
+import { EDITION } from "@/auth/server";
 import { ToastProvider } from "@/components/patterns/toast";
 import { NameNudge } from "@/components/profile/name-nudge";
+import { SensitiveDataConsentDialog } from "@/components/profile/sensitive-data-consent-dialog";
 import { ConfirmProvider } from "@/components/providers/confirm-provider";
 import { MeEventsProvider } from "@/components/providers/me-events-provider";
 import { MeLiveRefresh } from "@/components/providers/me-live-refresh";
@@ -108,6 +110,10 @@ export async function AppShell({
                 shown only when our DB has no name for the caller; skippable, no
                 dark pattern; dismissed for the session. */}
                   <NameNudge />
+                  {/* D-OWNER-12-10-b ruling 8: the one-time sensitive-data question, asked
+                before the first message on the hosted service. Opens only while there is
+                no answer to the current wording; never blocks a connector channel. */}
+                  {EDITION === "cloud" ? <SensitiveDataConsentDialog /> : null}
                   {/* Spec V7 D-V7-2: the persistent mini call-bar — hidden until a call is
                 active; binds the hoisted session, never owns a Room. */}
                   <MiniCallBar />

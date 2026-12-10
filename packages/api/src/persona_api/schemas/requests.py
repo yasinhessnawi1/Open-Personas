@@ -409,6 +409,19 @@ class UpdateMCPServerRequest(_Input):
     enabled: bool | None = None
 
 
+class SensitiveDataConsentRequest(_Input):
+    """The user's answer to the sensitive-data question (D-OWNER-12-10-b, ruling 8).
+
+    ``choice`` is ``agreed`` (explicit consent under GDPR Article 9(2)(a)) or ``declined``
+    (the "Not now" button: the user may still chat and is asked not to share such data).
+    ``wording_version`` is the id of the explanation the web showed, so the record names
+    exactly what was consented to. The time is the server's, never the client's.
+    """
+
+    choice: Literal["agreed", "declined"]
+    wording_version: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,39}$")
+
+
 class UpdateProfileRequest(_Input):
     """Set the caller's optional name + timezone + model preference (Spec K6/A8/M1).
 

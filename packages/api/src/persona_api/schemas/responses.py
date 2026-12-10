@@ -884,6 +884,12 @@ class UserProfileResponse(_Output):
     #: OpenRouter model id last picked in the web model picker. ``None`` when
     #: unset, so the runtime loop falls back to the tier-resolved default.
     preferred_model: str | None = None
+    #: The answer to the sensitive-data question (D-OWNER-12-10-b, ruling 8): ``agreed``,
+    #: ``declined``, or ``None`` before any answer. The web asks while it is ``None`` or
+    #: while ``sensitive_data_consent_version`` is not the wording it currently shows.
+    sensitive_data_consent: Literal["agreed", "declined"] | None = None
+    sensitive_data_consent_at: datetime | None = None
+    sensitive_data_consent_version: str | None = None
     created_at: datetime
 
 

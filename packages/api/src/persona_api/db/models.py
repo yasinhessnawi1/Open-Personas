@@ -156,7 +156,18 @@ users = Table(
     # blank/whitespace-only is rejected at the write boundary (422, the request
     # schema), not by a DB CHECK.
     Column("preferred_model", Text),
+    # D-OWNER-12-10-b ruling 8 (migration 071): the answer to the one-time sensitive-data
+    # question (GDPR Article 9), when it was given and the id of the wording shown. On this
+    # row so the account erasure's ``users`` delete takes it with the account. NULL until
+    # the user answers; nothing reads it to gate a channel (connectors never block on it).
+    Column("sensitive_data_consent", Text),
+    Column("sensitive_data_consent_at", DateTime(timezone=True)),
+    Column("sensitive_data_consent_version", Text),
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    CheckConstraint(
+        "sensitive_data_consent IN ('agreed', 'declined')",
+        name="users_sensitive_data_consent_check",
+    ),
 )
 
 personas = Table(
