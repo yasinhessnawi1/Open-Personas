@@ -66,8 +66,13 @@ _HISTORY = "sensitive_data_consent_history"
 _PREDICATE = "owner_id = current_setting('app.current_user_id', true)"
 
 #: SELECT and INSERT for the owner, and no UPDATE or DELETE policy: append-only for the app.
+#: The read policy keeps the name every tenant table's isolation policy has (``test_migration``
+#: asks for a ``user_isolation`` policy on each); here it is scoped to SELECT.
 POLICIES = (
-    ("owner_reads", f"CREATE POLICY owner_reads ON {_HISTORY} FOR SELECT USING ({_PREDICATE})"),
+    (
+        "user_isolation",
+        f"CREATE POLICY user_isolation ON {_HISTORY} FOR SELECT USING ({_PREDICATE})",
+    ),
     (
         "owner_appends",
         f"CREATE POLICY owner_appends ON {_HISTORY} FOR INSERT WITH CHECK ({_PREDICATE})",
