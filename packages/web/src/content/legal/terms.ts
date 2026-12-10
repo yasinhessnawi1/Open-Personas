@@ -89,7 +89,7 @@ You must also follow the rules of every service you connect (for example the ter
 
 **Credit packs.** You can buy a one-time credit pack at any time. Pack credit lasts for the number of months shown on the Billing page, counted from the day you buy it, and expires after that. Packs are spent oldest first.
 
-**Auto top-up.** On plans that offer it, you can turn on auto top-up. When your balance drops below the amount shown on the Billing page, we charge your saved card for a pack so your personas keep working. You can turn it off at any time.
+**Auto top-up.** On plans that offer it, you can turn on auto top-up. When your balance drops below the amount shown on the Billing page, we charge your saved card for a pack so your personas keep working. When you turn it on, you ask once for each automatic top-up to start as soon as it is charged. You can still withdraw from a single top-up within 14 days of it being charged, and we refund its unused credits. You can turn auto top-up off at any time.
 
 **Payment and tax.** Payments are handled by Stripe. We do not see or store your full card number. The prices on the Billing page include VAT. Stripe works out the VAT or sales tax that applies from the billing address you give at checkout, and checkout shows it before you pay.
 
