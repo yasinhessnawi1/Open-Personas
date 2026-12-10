@@ -31,6 +31,9 @@ from persona.backends.openrouter_passthrough import (
     OPENROUTER_KEY_ENV,
     build_openrouter_passthrough,
 )
+from persona.imagegen import ImageBackendConfig
+from persona.imagegen.errors import ImageProviderError
+from persona.imagegen.openrouter_image import OpenRouterImageBackend
 from persona.schema.conversation import ConversationMessage
 from pydantic import SecretStr
 
@@ -168,6 +171,25 @@ class TestConfigTransform:
             "provider": {"data_collection": "deny", "order": ["a", "b"]},
         }
 
+    def test_an_overridden_operator_value_is_warned_about(self) -> None:
+        from loguru import logger as _loguru_logger
+
+        captured: list[str] = []
+        sink = _loguru_logger.add(lambda msg: captured.append(str(msg)), level="WARNING")
+        try:
+            with_paid_data_policy(
+                _config(extra_body={"provider": {"data_collection": "allow"}}), enabled=True
+            )
+            assert any("data_collection=allow" in line for line in captured)
+            captured.clear()
+            with_paid_data_policy(
+                _config(extra_body={"provider": {"data_collection": "deny"}}), enabled=True
+            )
+            with_paid_data_policy(_config(extra_body={"provider": {"order": ["a"]}}), enabled=True)
+            assert captured == []
+        finally:
+            _loguru_logger.remove(sink)
+
     def test_everything_else_about_the_config_is_kept(self) -> None:
         original = _config(base_url="https://proxy.example/v1/", request_timeout_s=12.0)
         config = with_paid_data_policy(original, enabled=True)
@@ -286,3 +308,49 @@ class TestPassthrough:
     def test_passthrough_follows_the_off_switch(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv(PAID_DATA_POLICY_ENV, "false")
         assert self._built_config(monkeypatch).extra_body is None
+
+
+class TestOpenRouterImages:
+    """Image requests are not split by plan: every one carries the policy while it is on."""
+
+    @staticmethod
+    async def _sent_extra_body(monkeypatch: pytest.MonkeyPatch, **env: str) -> dict[str, object]:
+        monkeypatch.delenv(PAID_DATA_POLICY_ENV, raising=False)
+        monkeypatch.delenv("PERSONA_EDITION", raising=False)
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        backend = OpenRouterImageBackend(
+            ImageBackendConfig(
+                provider="openrouter",
+                model="google/gemini-2.5-flash-image",
+                api_key=SecretStr("test-key-not-real"),
+            )
+        )
+        create = AsyncMock(side_effect=RuntimeError("stop after capturing the request"))
+        with (
+            patch.object(backend._client.chat.completions, "create", new=create),
+            pytest.raises(ImageProviderError),
+        ):
+            await backend.generate("a cat")
+        return dict(create.call_args.kwargs["extra_body"])
+
+    @pytest.mark.asyncio
+    async def test_cloud_image_requests_carry_the_policy(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        body = await self._sent_extra_body(monkeypatch, PERSONA_EDITION="cloud")
+        assert body["provider"] == _DENY
+        assert body["modalities"] == ["image", "text"]
+
+    @pytest.mark.asyncio
+    async def test_policy_off_image_requests_do_not(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        body = await self._sent_extra_body(
+            monkeypatch, PERSONA_EDITION="cloud", **{PAID_DATA_POLICY_ENV: "false"}
+        )
+        assert "provider" not in body
+
+    @pytest.mark.asyncio
+    async def test_community_image_requests_do_not_by_default(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        assert "provider" not in await self._sent_extra_body(monkeypatch)

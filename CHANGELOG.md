@@ -206,7 +206,11 @@ Per-spec entries are added by the close-out phase of each spec.
   compaction, recommenders, initiative, delegated work, voice, the per-persona model
   and the authoring model) now carries `"provider": {"data_collection": "deny"}`. It is
   attached where the paid tier backends are built, so no call site has to remember it.
-  The free plan keeps its free models unchanged. If no provider of a model meets the
+  OpenRouter image requests, which are not split by plan, carry it too. An operator
+  `extra_body` cannot set `data_collection` back to allow; the setting below is the one
+  way off. A key in OpenRouter free mode leaves only free models in the paid tiers, so
+  the policy is skipped for them with a warning, since every request would fail under
+  it. The free plan keeps its free models unchanged. If no provider of a model meets the
   policy, OpenRouter answers 404 and the chain moves to its next model rather than
   ending the turn. It is on by default in the cloud edition and off in the community
   edition, where the main chains serve every user and may hold free models;

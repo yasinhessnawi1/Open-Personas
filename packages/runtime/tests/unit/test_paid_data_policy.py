@@ -175,6 +175,31 @@ def test_the_community_edition_defaults_off_and_the_setting_turns_it_on(
     assert (_sent_extra_body(member) or {}).get("provider") == _DENY
 
 
+def test_a_free_mode_key_skips_the_policy_for_the_paid_tiers_with_a_warning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Free mode leaves only free models in the paid tiers; under the policy all would 404."""
+    from loguru import logger as _loguru_logger
+
+    monkeypatch.setenv("PERSONA_MID_MODELS", f"openrouter/{_MODEL},openrouter/x/y:free")
+    captured: list[str] = []
+    sink = _loguru_logger.add(lambda msg: captured.append(str(msg)), level="WARNING")
+    try:
+        registry = tier_registry_from_env(openrouter_subscription_mode="free")
+    finally:
+        _loguru_logger.remove(sink)
+    (member,) = _members(registry, "mid")
+    assert member.model_name == "x/y:free"
+    assert "provider" not in (_sent_extra_body(member) or {})
+    assert any("free mode" in line and "data policy is skipped" in line for line in captured)
+
+
+def test_a_paid_mode_key_keeps_the_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PERSONA_MID_MODELS", f"openrouter/{_MODEL}")
+    (member,) = _members(tier_registry_from_env(openrouter_subscription_mode="paid"), "mid")
+    assert (_sent_extra_body(member) or {}).get("provider") == _DENY
+
+
 def test_a_triplet_configured_openrouter_tier_carries_the_policy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -317,6 +342,47 @@ def test_every_production_backend_config_goes_through_the_policy() -> None:
         "a BackendConfig is built without with_paid_data_policy; wrap it, or add it to "
         f"_EXEMPT with the reason: {unexpected}"
     )
+
+
+#: Modules that send a prompt with ``chat.completions.create``, and how each gets the policy.
+#: ``openai_compat`` sends the ``extra_body`` of a BackendConfig the test above already
+#: requires to go through ``with_paid_data_policy``; the image backend merges it itself.
+_REQUEST_SITES: dict[str, str] = {
+    "packages/core/src/persona/backends/openai_compat.py": "BackendConfig.extra_body",
+    "packages/core/src/persona/imagegen/openrouter_image.py": "with_data_policy_body",
+}
+
+
+def test_every_prompt_request_site_is_known_and_applies_the_policy() -> None:
+    """A new place that sends ``chat.completions.create`` must be added here, with its policy."""
+    root = _repo_root()
+    sites: set[str] = set()
+    for path in sorted(root.glob("packages/*/src/**/*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "create"
+                and isinstance(node.func.value, ast.Attribute)
+                and node.func.value.attr == "completions"
+            ):
+                sites.add(path.relative_to(root).as_posix())
+    assert sites, "no request sites found; the scan is broken"
+    assert sites == set(_REQUEST_SITES), (
+        "a module sends chat.completions.create without being listed in _REQUEST_SITES; "
+        f"apply the data policy there and list it: {sorted(sites ^ set(_REQUEST_SITES))}"
+    )
+    image = (root / "packages/core/src/persona/imagegen/openrouter_image.py").read_text(
+        encoding="utf-8"
+    )
+    image_tree = ast.parse(image)
+    called = {
+        n.func.id
+        for n in ast.walk(image_tree)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+    }
+    assert {"with_data_policy_body", "paid_data_policy_enabled"} <= called
 
 
 def test_the_free_registry_never_applies_the_policy_and_the_paid_one_does() -> None:

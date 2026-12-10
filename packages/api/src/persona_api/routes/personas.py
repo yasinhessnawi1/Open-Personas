@@ -23,6 +23,7 @@ from persona.backends import (
     ProviderCredentialResolver,
     load_backend,
 )
+from persona.backends.credentials import is_free_openrouter_slot
 from persona.backends.errors import ProviderError
 from persona.backends.multi_model import single_backend_chain
 from persona.backends.openrouter_data_policy import (
@@ -695,8 +696,18 @@ def _build_authoring_override_backend(model_str: str) -> ChatBackend | None:
     provider = cast("Provider", provider_str)
     try:
         creds = ProviderCredentialResolver().resolve(provider)
-        # The override is a paid model the operator picked, so it takes the paid data
-        # policy when it goes through OpenRouter (D-OWNER-12-10-b item 15).
+        # The override serves every plan and is usually a paid model, so it takes the paid
+        # data policy when it goes through OpenRouter (D-OWNER-12-10-b item 15). A free
+        # model there would mostly 404 under the policy, so that case is warned about.
+        policy_on = paid_data_policy_enabled()
+        if policy_on and is_free_openrouter_slot(provider, model):
+            _LOG.warning(
+                "PERSONA_AUTHORING_MODEL names a free OpenRouter model while the paid data "
+                "policy is on; its providers mostly keep or train on prompts, so its "
+                "requests will likely 404 and authoring will fail. Name a paid model, or "
+                "turn the policy off with PERSONA_OPENROUTER_PAID_DENY_DATA_COLLECTION",
+                authoring_model=model_str,
+            )
         config = with_paid_data_policy(
             BackendConfig(
                 provider=provider,
@@ -704,7 +715,7 @@ def _build_authoring_override_backend(model_str: str) -> ChatBackend | None:
                 api_key=creds.api_key,
                 base_url=creds.base_url or None,
             ),
-            enabled=paid_data_policy_enabled(),
+            enabled=policy_on,
         )
         return single_backend_chain(load_backend(config))
     except (ProviderError, ProviderCredentialMissingError) as exc:

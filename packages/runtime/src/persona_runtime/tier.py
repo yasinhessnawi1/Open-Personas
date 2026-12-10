@@ -535,7 +535,9 @@ def tier_registry_from_env(
     builds (MODELS slot, triplet or single default) asks OpenRouter only for providers
     that do not store or train on prompts when the policy is on: by default in the cloud
     edition, not in community, and ``PERSONA_OPENROUTER_PAID_DENY_DATA_COLLECTION``
-    overrides either way (:func:`paid_data_policy_enabled`). Attaching it here,
+    overrides either way (:func:`paid_data_policy_enabled`). It is skipped, with a
+    WARNING, when ``openrouter_subscription_mode`` is ``"free"``: the registry then holds
+    only free OpenRouter models, and every one would 404 under it. Attaching it here,
     at build time, is what makes every surface that resolves a paid tier follow it.
 
     Args:
@@ -550,6 +552,15 @@ def tier_registry_from_env(
     env_snapshot: dict[str, str] = dict(os.environ)
     resolver = ProviderCredentialResolver(env=env_snapshot)
     deny_data_collection = paid_data_policy_enabled(env_snapshot)
+    if deny_data_collection and openrouter_subscription_mode == "free":
+        # The key is in free mode, so the filter below keeps only free OpenRouter models;
+        # their providers mostly keep or train on prompts, and under the policy every one
+        # of them would 404. Serving nothing is worse than serving without the policy.
+        _logger.warning(
+            "paid tiers: OpenRouter key is in free mode, so they hold only free models; "
+            "the data policy is skipped for them, since every request would 404 under it"
+        )
+        deny_data_collection = False
     _logger.info(
         "paid tiers: OpenRouter data policy {policy}",
         policy="deny data collection" if deny_data_collection else "off",
