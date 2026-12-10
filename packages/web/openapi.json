@@ -1716,7 +1716,7 @@
       "patch": {
         "tags": ["me"],
         "summary": "Set Auto Topup",
-        "description": "Turn Pro auto-top-up on or off for the caller (Spec M5, B1).\n\nM4 shipped the auto-top-up ENGINE and the column it reads, but no way to set it \u2014\nso the feature was unreachable: the engine faithfully checked a flag nothing could\never turn on (\u00a71c.5).\n\n**Eligibility is enforced with the SAME predicate the engine checks**\n(``_is_auto_topup_eligible``, D-M5-28). If the route had its own copy, the API could\npersist ``auto_topup_enabled=True`` for a Free user, the UI would show an armed\ntoggle, and the engine would silently return ``NOT_ELIGIBLE`` for ever \u2014 recreating\nthe exact built-but-unreachable disease this spec exists to cure. Sharing the\npredicate makes that divergence impossible rather than merely unlikely.\n\nTurning OFF is always allowed: a user must be able to disarm automatic spending even\nif their plan lapsed, since the alternative is a charge they cannot switch off.\n\n409 when the caller's plan does not offer it; 404 when billing is disabled.",
+        "description": "Turn Pro auto-top-up on or off for the caller (Spec M5, B1).\n\nM4 shipped the auto-top-up ENGINE and the column it reads, but no way to set it \u2014\nso the feature was unreachable: the engine faithfully checked a flag nothing could\never turn on (\u00a71c.5).\n\n**Eligibility is enforced with the SAME predicate the engine checks**\n(``_is_auto_topup_eligible``, D-M5-28). If the route had its own copy, the API could\npersist ``auto_topup_enabled=True`` for a Free user, the UI would show an armed\ntoggle, and the engine would silently return ``NOT_ELIGIBLE`` for ever \u2014 recreating\nthe exact built-but-unreachable disease this spec exists to cure. Sharing the\npredicate makes that divergence impossible rather than merely unlikely.\n\nTurning OFF is always allowed: a user must be able to disarm automatic spending even\nif their plan lapsed, since the alternative is a charge they cannot switch off.\n\nTurning ON needs ``immediate_start_consent: true`` (422 otherwise, D-OWNER-12-10-b\nruling 7): the request for an immediate start is stored with the time it arrived here,\nand every top-up invoice carries it.\n\n409 when the caller's plan does not offer it; 404 when billing is disabled.",
         "operationId": "set_auto_topup_v1_me_billing_auto_topup_patch",
         "requestBody": {
           "content": {
@@ -5284,7 +5284,7 @@
       "post": {
         "tags": ["billing"],
         "summary": "Create Checkout",
-        "description": "Start a subscribe Checkout Session for the caller's own account (Spec M4, T2b).\n\nResolves the plan's Stripe Price id from config (400 if the plan is not purchasable /\nthe owner has not configured its Price id), reuses-or-creates the caller's ONE Stripe\ncustomer (stored on their own RLS-scoped ``subscription`` row), and returns the hosted\ncheckout url with Stripe Tax on. 404 when billing is disabled; 401 unauthenticated.\nThe session is bound to the caller's customer, so a user can never check out for\nanother tenant.",
+        "description": "Start a subscribe Checkout Session for the caller's own account (Spec M4, T2b).\n\nResolves the plan's Stripe Price id from config (400 if the plan is not purchasable /\nthe owner has not configured its Price id), reuses-or-creates the caller's ONE Stripe\ncustomer (stored on their own RLS-scoped ``subscription`` row), and returns the hosted\ncheckout url with Stripe Tax on. 404 when billing is disabled; 401 unauthenticated.\nThe session is bound to the caller's customer, so a user can never check out for\nanother tenant.\n\nThe body must carry ``immediate_start_consent: true`` (422 otherwise); the request is\nstamped on the session with the time it arrived here (D-OWNER-12-10-b, ruling 7).",
         "operationId": "create_checkout_v1_billing_checkout_post",
         "requestBody": {
           "content": {
@@ -5324,7 +5324,7 @@
       "post": {
         "tags": ["billing"],
         "summary": "Create Pack Checkout",
-        "description": "Start a one-time PAYG dollar-pack Checkout Session for the caller (Spec M4, T4a).\n\nResolves the pack's Price id from config (400 if the owner has not configured it) + its\ncredit amount from the registry, reuses-or-creates the caller's ONE Stripe customer, and\nreturns the hosted checkout url (Stripe Tax on; the card is saved for Pro auto-top-up).\nThe grant happens on ``payment_intent.succeeded`` (T4a webhook handler). 404 when dark;\n401 unauthenticated; scoped to the caller.",
+        "description": "Start a one-time PAYG dollar-pack Checkout Session for the caller (Spec M4, T4a).\n\nResolves the pack's Price id from config (400 if the owner has not configured it) + its\ncredit amount from the registry, reuses-or-creates the caller's ONE Stripe customer, and\nreturns the hosted checkout url (Stripe Tax on; the card is saved for Pro auto-top-up).\nThe grant happens on ``payment_intent.succeeded`` (T4a webhook handler). 404 when dark;\n401 unauthenticated; scoped to the caller. Like a plan, it needs\n``immediate_start_consent: true`` and stamps it on the session (ruling 7).",
         "operationId": "create_pack_checkout_v1_billing_checkout_pack_post",
         "requestBody": {
           "content": {
@@ -5846,13 +5846,18 @@
           "enabled": {
             "type": "boolean",
             "title": "Enabled"
+          },
+          "immediate_start_consent": {
+            "type": "boolean",
+            "title": "Immediate Start Consent",
+            "default": false
           }
         },
         "additionalProperties": false,
         "type": "object",
         "required": ["enabled"],
         "title": "AutoTopupRequest",
-        "description": "Turn Pro auto-top-up on or off for the caller (Spec M5, B1).\n\nCarries the INTENT only. The threshold and the top-up amount are owner-locked\nconstants (D-M4-R5) resolved server-side, never sent by the client \u2014 a client that\ncould name its own top-up amount would be naming its own charge."
+        "description": "Turn Pro auto-top-up on or off for the caller (Spec M5, B1).\n\nCarries the INTENT only. The threshold and the top-up amount are owner-locked\nconstants (D-M4-R5) resolved server-side, never sent by the client \u2014 a client that\ncould name its own top-up amount would be naming its own charge.\n\nArming it asks once for the buyer's request for an immediate start (D-OWNER-12-10-b,\nruling 7): every top-up is a purchase made with nobody present, so the request has to\nbe on record before the first one. Turning it off never needs it."
       },
       "AutoTopupResponse": {
         "properties": {
@@ -6203,13 +6208,17 @@
             "type": "string",
             "enum": ["plus", "pro"],
             "title": "Plan Code"
+          },
+          "immediate_start_consent": {
+            "type": "boolean",
+            "title": "Immediate Start Consent"
           }
         },
         "additionalProperties": false,
         "type": "object",
-        "required": ["plan_code"],
+        "required": ["plan_code", "immediate_start_consent"],
         "title": "CheckoutRequest",
-        "description": "Start a subscribe Checkout Session for a purchasable plan (Spec M4, T2b).\n\n``plan_code`` is the plan to subscribe to \u2014 only ``plus`` / ``pro`` are Stripe\nsubscriptions (``free`` is not purchasable \u2192 400). The plan's Stripe Price id is\nresolved from config (``PERSONA_STRIPE_PRICE_<PLAN>``), never sent by the client."
+        "description": "Start a subscribe Checkout Session for a purchasable plan (Spec M4, T2b).\n\n``plan_code`` is the plan to subscribe to \u2014 only ``plus`` / ``pro`` are Stripe\nsubscriptions (``free`` is not purchasable \u2192 400). The plan's Stripe Price id is\nresolved from config (``PERSONA_STRIPE_PRICE_<PLAN>``), never sent by the client.\n\n``immediate_start_consent`` is required and must be true: the buyer asks for the plan to\nstart now, inside the 14-day withdrawal window (D-OWNER-12-10-b, ruling 7)."
       },
       "CheckoutSessionResponse": {
         "properties": {
@@ -8572,13 +8581,17 @@
             "type": "string",
             "enum": ["5", "10", "25", "50"],
             "title": "Pack"
+          },
+          "immediate_start_consent": {
+            "type": "boolean",
+            "title": "Immediate Start Consent"
           }
         },
         "additionalProperties": false,
         "type": "object",
-        "required": ["pack"],
+        "required": ["pack", "immediate_start_consent"],
         "title": "PackCheckoutRequest",
-        "description": "Start a one-time PAYG dollar-pack Checkout Session (Spec M4, T4a).\n\n``pack`` is the dollar amount ``'5'`` / ``'10'`` / ``'25'`` / ``'50'``; the pack's\nStripe Price id + credit amount are resolved server-side from config + the registry."
+        "description": "Start a one-time PAYG dollar-pack Checkout Session (Spec M4, T4a).\n\n``pack`` is the dollar amount ``'5'`` / ``'10'`` / ``'25'`` / ``'50'``; the pack's\nStripe Price id + credit amount are resolved server-side from config + the registry.\n\n``immediate_start_consent`` is required and must be true (ruling 7, as for a plan)."
       },
       "PaygLotOut": {
         "properties": {

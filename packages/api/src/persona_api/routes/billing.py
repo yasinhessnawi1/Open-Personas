@@ -9,6 +9,7 @@ T2b adds checkout + portal, T3 the webhook — all behind the same gate.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, TypeVar
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -27,6 +28,7 @@ from persona_api.billing.autotopup import (
     AUTO_TOPUP_AMOUNT_CREDITS,
     AUTO_TOPUP_THRESHOLD_CREDITS,
 )
+from persona_api.billing.consent import ImmediateStartConsent
 from persona_api.config import Edition
 from persona_api.errors import BillingProviderUnavailableError
 from persona_api.schemas import (
@@ -154,7 +156,11 @@ async def create_checkout(
     checkout url with Stripe Tax on. 404 when billing is disabled; 401 unauthenticated.
     The session is bound to the caller's customer, so a user can never check out for
     another tenant.
+
+    The body must carry ``immediate_start_consent: true`` (422 otherwise); the request is
+    stamped on the session with the time it arrived here (D-OWNER-12-10-b, ruling 7).
     """
+    consent = ImmediateStartConsent(given_at=datetime.now(UTC))
     gateway = require_billing_gateway(request)
     config = request.app.state.config
     price_id = config.stripe_price_id(body.plan_code)
@@ -177,6 +183,7 @@ async def create_checkout(
             success_url=config.stripe_checkout_success_url,
             cancel_url=config.stripe_checkout_cancel_url,
             user_id=user.id,
+            consent=consent,
         ),
     )
     return CheckoutSessionResponse(url=url)
@@ -194,8 +201,10 @@ async def create_pack_checkout(
     credit amount from the registry, reuses-or-creates the caller's ONE Stripe customer, and
     returns the hosted checkout url (Stripe Tax on; the card is saved for Pro auto-top-up).
     The grant happens on ``payment_intent.succeeded`` (T4a webhook handler). 404 when dark;
-    401 unauthenticated; scoped to the caller.
+    401 unauthenticated; scoped to the caller. Like a plan, it needs
+    ``immediate_start_consent: true`` and stamps it on the session (ruling 7).
     """
+    consent = ImmediateStartConsent(given_at=datetime.now(UTC))
     gateway = require_billing_gateway(request)
     config = request.app.state.config
     pack = get_payg_pack(body.pack)
@@ -220,6 +229,7 @@ async def create_pack_checkout(
             user_id=user.id,
             success_url=config.stripe_checkout_success_url,
             cancel_url=config.stripe_checkout_cancel_url,
+            consent=consent,
         ),
     )
     return CheckoutSessionResponse(url=url)

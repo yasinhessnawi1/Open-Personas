@@ -518,20 +518,40 @@ async def test_pin_factory_loop_carries_the_shared_cost_source(
     assert loop._cost_source is factory._metadata_resolver  # noqa: SLF001
 
 
+@pytest.mark.parametrize(
+    ("policy_setting", "expected"),
+    [
+        # Cloud default: usage accounting AND the paid data policy (D-OWNER-12-10-b item 15).
+        (
+            None,
+            {"usage": {"include": True}, "provider": {"data_collection": "deny"}},
+        ),
+        # Policy off: usage accounting alone, exactly as before the policy.
+        ("false", {"usage": {"include": True}}),
+    ],
+)
 def test_pin_production_passthrough_opts_into_usage_accounting(
     monkeypatch: pytest.MonkeyPatch,
+    policy_setting: str | None,
+    expected: dict[str, object],
 ) -> None:
     """Pin B: delete the ``_openai_extra_body`` usage-include merge → this fails.
 
     Builds the REAL production passthrough (the same ``load_backend`` path a
     persona's ``preferred_model`` rides) and asserts its request payload will
-    carry the D-M2-3 opt-in. No network — payload construction only.
+    carry the D-M2-3 opt-in, beside the paid data policy when that is on. No
+    network — payload construction only.
     """
     monkeypatch.setenv("PERSONA_OPENROUTER_API_KEY", "sk-or-test-not-real")
+    monkeypatch.setenv("PERSONA_EDITION", "cloud")
+    if policy_setting is None:
+        monkeypatch.delenv("PERSONA_OPENROUTER_PAID_DENY_DATA_COLLECTION", raising=False)
+    else:
+        monkeypatch.setenv("PERSONA_OPENROUTER_PAID_DENY_DATA_COLLECTION", policy_setting)
     build_openrouter_passthrough.cache_clear()
     try:
         backend = build_openrouter_passthrough("zz/pin-model")
         assert backend is not None
-        assert backend._openai_extra_body() == {"usage": {"include": True}}  # type: ignore[attr-defined]  # noqa: SLF001
+        assert backend._openai_extra_body() == expected  # type: ignore[attr-defined]  # noqa: SLF001
     finally:
         build_openrouter_passthrough.cache_clear()

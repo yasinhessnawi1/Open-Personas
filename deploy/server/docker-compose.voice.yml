@@ -1,14 +1,22 @@
 # Open Persona production: the VOICE host (Phase B, owner ruling 2026-11-07).
 #
 # Voice and its LiveKit SFU run on Azure, apart from the core host (docker-compose.yml on
-# the Oracle server). NO host profile deploys this file yet: it keeps the reviewed voice
-# and LiveKit definitions for the voice host's kit (task T13), which adds what a separate
-# host needs and this file does not have yet:
-#   * the database link: voice reads and writes Postgres directly (D-V1-4) as an
-#     RLS-enforced role, over a WireGuard tunnel to the core host, never a public port;
+# the Oracle server). The host profile hosts/azure.env (role `voice`) deploys this file
+# through bin/lib/compose.sh: bin/deploy_voice.sh, bin/preflight_voice.sh, bin/compose.sh.
+# What a separate host needs around it (task T13):
+#   * the database link: voice reads and writes Postgres directly (D-V1-4) as persona_voice,
+#     an RLS-enforced member of persona_app (sql/voice_role.sql), over a WireGuard tunnel to
+#     the core host's pglink (bin/voicelink.sh), never a public port. Its DSN is in voice.env;
+#     the bridged `backend` network reaches the tunnel through the host's routing, and
+#     Docker starts after the tunnel at every boot;
 #   * its own Caddy (below, loading Caddyfile.voice) for voice.openpersonas.si and
 #     livekit.openpersonas.si, which the core host's Caddy does not serve;
-#   * its own firewall: 80/443, LiveKit's 7881/tcp and 7882/udp, the tunnel's port.
+#   * its own firewall (bin/provision.sh, role voice): 80/443, LiveKit's 7881/tcp and
+#     7882/udp, 22 from the admin CIDRs. No WireGuard port: this host dials the tunnel.
+#
+# PERSONA_EDITION is pinned to `cloud` in `environment:`, which wins over both env files.
+# The community edition skips voice's auth, ownership and credit checks, so neither an env
+# file nor the host profile may move it (scripts/tests/test_server_kit_voice.py).
 #
 # The voice and livekit definitions below are unchanged from the single-box kit: single
 # instance, every capability dropped, loopback-only published ports, livekit on the host

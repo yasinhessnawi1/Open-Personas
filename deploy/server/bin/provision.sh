@@ -3,7 +3,17 @@
 # any time.
 #
 #   sudo bin/provision.sh --profile oracle [--public-ipv4 <address>]
+#   sudo bin/provision.sh --profile azure --public-ipv4 <address> --ssh-from <cidr>[,<cidr>]
+#        [--console]   (on the serial console: no SSH session to protect from lockout)
 #   sudo bin/provision.sh --only-operator-user
+#
+# THE VOICE HOST (task T13) is an Azure Ubuntu 24.04 x86_64 VM, reached as its admin user
+# (`azureuser`) with sudo. The profile's role (`voice`) changes four things: ufw opens 22
+# ONLY from the admin CIDRs given with --ssh-from (recorded in /etc/open-persona/ssh-from,
+# so a re-run without it keeps them), plus 80, 443 and LiveKit's 7881/tcp and 7882/udp;
+# the only directory is the voice model cache; the only timer is the disk check; and the
+# public IPv4 is required, because LiveKit advertises it and Azure NATs it 1:1 (it is
+# never on the interface). The WireGuard tunnel to the core is bin/voicelink.sh's job.
 #
 # THE CORE HOST (owner ruling 2026-11-07) is an existing Oracle Cloud Ubuntu 24.04 arm64
 # server, reached as `ubuntu` with passwordless sudo. From the checkout, as ubuntu:
@@ -26,7 +36,9 @@
 #     by UUID (nofail) at the profile's mount; nothing else runs without it
 #   * swap on the block volume, a journald size cap
 #   * Oracle's image firewall handed to ufw (lib/oracle_firewall.sh), then ufw default
-#     deny with 22 (limited), 80 and 443 only; LiveKit's ports belong to the voice host
+#     deny with 22 (limited), 80 and 443 only on the core; the voice host adds LiveKit's
+#     7881/tcp and 7882/udp and takes 22 from the admin CIDRs only. The core's WireGuard
+#     port is opened by bin/voicelink.sh, from the voice host's address only
 #   * Docker Engine + compose from Docker's apt repository for this architecture (signing
 #     key checked against the published fingerprint, Docker in unattended upgrades), its
 #     data root on the block volume, and docker.service ordered after that mount
@@ -42,6 +54,8 @@
 #   /srv/open-persona/persona  the api data, owned by the profile's data uid (2001 on Oracle)
 #   /srv/open-persona/restore  the uploaded backup set, during the restore only (deploy)
 #   /srv/open-persona/backups  pre-deploy dumps (deploy) and nightly backups (root)
+#   /srv/open-persona/voice    the voice host only: the Hugging Face model cache, owned by
+#                              the profile's data uid (the voice image's user, 1000)
 #   /var/lib/open-persona/alerts  the alert marker bin/alert.sh writes
 #
 # `deploy` is uid 2000 and the data uid is 2001: neither the operator nor `ubuntu` (uid
@@ -67,10 +81,14 @@ write_file() { install -d -m 0755 "$(dirname "$1")"; cat > "$1"; chmod 0644 "$1"
 
 ONLY_OPERATOR=0
 PUBLIC_IPV4=""
+SSH_FROM=""
+CONSOLE=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --profile) OP_HOST_PROFILE="$2"; export OP_HOST_PROFILE; shift 2 ;;
     --public-ipv4) PUBLIC_IPV4="$2"; shift 2 ;;
+    --ssh-from) SSH_FROM="$2"; shift 2 ;;
+    --console) CONSOLE=1; shift ;;
     --only-operator-user) ONLY_OPERATOR=1; shift ;;
     *) die "unknown argument: $1" ;;
   esac
@@ -79,10 +97,14 @@ done
 . "${SCRIPT_DIR}/lib/profile.sh"
 # shellcheck source=lib/oracle_firewall.sh
 . "${SCRIPT_DIR}/lib/oracle_firewall.sh"
+# shellcheck source=lib/sshguard.sh
+. "${SCRIPT_DIR}/lib/sshguard.sh"
 : "${OP_DATA_UID:?the host profile sets no OP_DATA_UID}"
 : "${OP_EXPECT_ARCH:?the host profile sets no OP_EXPECT_ARCH}"
 : "${OP_SSH_ALLOW_USERS:?the host profile sets no OP_SSH_ALLOW_USERS}"
 OP_DOCKER_DATA_ROOT="${OP_DOCKER_DATA_ROOT:-/var/lib/docker}"
+ROLE="${OP_HOST_ROLE:-core}"
+case "${ROLE}" in core | voice) ;; *) die "the host profile's OP_HOST_ROLE '${ROLE}' is neither core nor voice" ;; esac
 
 # The SSH keys `deploy` starts with: the invoking user's when run through sudo (Oracle:
 # ubuntu, whose key the owner already uses), root's on a box reached as root. Overridable
@@ -129,10 +151,12 @@ setup_operator_user() {
     chown "${OP_USER}:${OP_USER}" "${keys}"
     chmod 0600 "${keys}"
   fi
-  # An account already holding the data uid would own the app's data on the host.
+  # An account already holding the data uid would own the app's data on the host. The voice
+  # host holds no tenant data (only public models), so its uid 1000 may be the admin's.
   local holder
   holder="$(getent passwd "${OP_DATA_UID}" | cut -d: -f1 || true)"
-  [ -z "${holder}" ] || say "WARNING: uid ${OP_DATA_UID} (the data uid) belongs to '${holder}'; it would own the app's data"
+  [ -z "${holder}" ] || [ "${ROLE}" = voice ] \
+    || say "WARNING: uid ${OP_DATA_UID} (the data uid) belongs to '${holder}'; it would own the app's data"
 }
 
 if [ "${ONLY_OPERATOR}" = 1 ]; then
@@ -159,6 +183,27 @@ if [ -n "${PUBLIC_IPV4}" ]; then
   # On OCI the public address is NAT'd to a private one on the interface, so preflight
   # cannot learn it from the routing table: it reads it from here.
   printf '%s\n' "${PUBLIC_IPV4}" > /etc/open-persona/public-ipv4
+fi
+if [ "${ROLE}" = voice ]; then
+  # LiveKit advertises this address; Azure NATs it 1:1, so nothing on the box can learn it.
+  [ -s /etc/open-persona/public-ipv4 ] \
+    || die "the voice host needs --public-ipv4 <the VM's static public IPv4> (LiveKit advertises it)"
+  # SSH from the admin CIDRs only. Given once, recorded, reused by every later run. These
+  # are the owner's own addresses: never in the repository, only on this host.
+  if [ -n "${SSH_FROM}" ]; then
+    for cidr in ${SSH_FROM//,/ }; do
+      printf '%s' "${cidr}" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}(/([0-9]|[12][0-9]|3[0-2]))?$' \
+        || die "--ssh-from: '${cidr}' is not an IPv4 address or CIDR"
+      case "${cidr}" in
+        0.0.0.0* | */0 | */1 | */2 | */3 | */4 | */5 | */6 | */7)
+          die "--ssh-from: '${cidr}' is the whole internet, or near it; give the admin addresses" ;;
+      esac
+    done
+    printf '%s\n' "${SSH_FROM}" > /etc/open-persona/ssh-from
+  fi
+  [ -s /etc/open-persona/ssh-from ] \
+    || die "the voice host admits SSH from the admin CIDRs only: give --ssh-from <cidr>[,<cidr>]"
+  SSH_FROM="$(tr -d '[:space:]' < /etc/open-persona/ssh-from)"
 fi
 chmod 0644 /etc/open-persona/*
 
@@ -378,7 +423,23 @@ fi
 
 ufw default deny incoming
 ufw default allow outgoing
-ufw limit 22/tcp comment 'ssh'
+if [ "${ROLE}" = core ]; then
+  ufw limit 22/tcp comment 'ssh'
+else
+  # The voice host: SSH from the admin CIDRs only. Refused when the session running this
+  # comes from outside them, or cannot be placed (sudo drops SSH_CLIENT; lib/sshguard.sh
+  # looks further): its next login would be locked out.
+  ssh_guard "${SSH_FROM}" "${CONSOLE}" \
+    || die "SSH would be restricted to --ssh-from with this session outside it (see above)"
+  for cidr in ${SSH_FROM//,/ }; do
+    ufw limit proto tcp from "${cidr}" to any port 22 comment 'ssh: admin'
+  done
+  # An SSH rule open to everyone (an earlier run, the image) goes.
+  ufw delete limit 22/tcp >/dev/null 2>&1 || true
+  ufw delete allow 22/tcp >/dev/null 2>&1 || true
+  ufw allow 7881/tcp comment 'livekit: ICE over TCP'
+  ufw allow 7882/udp comment 'livekit: ICE over UDP, the media path'
+fi
 ufw allow 80/tcp comment 'caddy: http, ACME challenge, redirect'
 ufw allow 443/tcp comment 'caddy: https'
 ufw --force enable
@@ -488,10 +549,15 @@ install -d -o "${OP_USER}" -g "${OP_USER}" -m 0700 /opt/open-persona/env
 if [ -d /opt/open-persona/repo ]; then
   chown -R "${OP_USER}:${OP_USER}" /opt/open-persona/repo
 fi
-install -d -o "${OP_DATA_UID}" -g "${OP_DATA_UID}" -m 0750 /srv/open-persona/persona
-for d in backups restore; do
-  install -d -o "${OP_USER}" -g "${OP_USER}" -m 0700 "/srv/open-persona/${d}"
-done
+if [ "${ROLE}" = core ]; then
+  install -d -o "${OP_DATA_UID}" -g "${OP_DATA_UID}" -m 0750 /srv/open-persona/persona
+  for d in backups restore; do
+    install -d -o "${OP_USER}" -g "${OP_USER}" -m 0700 "/srv/open-persona/${d}"
+  done
+else
+  # The voice host: only the Hugging Face model cache (public models, no tenant data).
+  install -d -o "${OP_DATA_UID}" -g "${OP_DATA_UID}" -m 0750 /srv/open-persona/voice
+fi
 install -d -o root -g "${OP_USER}" -m 2770 /var/lib/open-persona/alerts
 
 # --- timers, the failure alert and the login banner -------------------------------------
@@ -505,12 +571,18 @@ install -m 0755 "${KIT_DIR}/systemd/99-open-persona-alerts" /etc/update-motd.d/
 systemctl daemon-reload
 systemctl enable --now open-persona-metadata-block.service
 systemctl restart open-persona-metadata-block.service
-systemctl enable --now open-persona-backup.timer open-persona-diskcheck.timer \
-  open-persona-erasurecheck.timer
+if [ "${ROLE}" = core ]; then
+  systemctl enable --now open-persona-backup.timer open-persona-diskcheck.timer \
+    open-persona-erasurecheck.timer
+else
+  # The voice host holds no database: the backup and the erasure check are the core's.
+  systemctl enable --now open-persona-diskcheck.timer
+fi
 
 say "done. profile ${OP_HOST_PROFILE}; $(docker --version); $(docker compose version)"
 say "time synchronised: $(timedatectl show -p NTPSynchronized --value 2>/dev/null || echo unknown)"
 say "ufw:"; ufw status verbose | sed 's/^/provision:   /'
 [ ! -f /var/run/reboot-required ] || say "a reboot is required (kernel or libc update); reboot now, before any traffic"
 [ "${OP_ORACLE_FIREWALL:-0}" != 1 ] || say "reboot once now and run bin/preflight.sh: it checks the firewall survived the boot"
+[ "${ROLE}" != voice ] || say "next: sudo bin/voicelink.sh keygen (RUNBOOK.md, 'Phase B: the voice host')"
 exit 0

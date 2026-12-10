@@ -162,12 +162,22 @@ async def set_auto_topup(
     Turning OFF is always allowed: a user must be able to disarm automatic spending even
     if their plan lapsed, since the alternative is a charge they cannot switch off.
 
+    Turning ON needs ``immediate_start_consent: true`` (422 otherwise, D-OWNER-12-10-b
+    ruling 7): the request for an immediate start is stored with the time it arrived here,
+    and every top-up invoice carries it.
+
     409 when the caller's plan does not offer it; 404 when billing is disabled.
     """
+    from datetime import UTC  # noqa: PLC0415 — the module imports datetime for annotations
+
     from persona_api.billing.autotopup import (  # noqa: PLC0415 — active path only
         AUTO_TOPUP_AMOUNT_CREDITS,
         AUTO_TOPUP_THRESHOLD_CREDITS,
         _is_auto_topup_eligible,
+    )
+    from persona_api.billing.consent import (  # noqa: PLC0415
+        AUTO_TOPUP_CONSENT_VERSION,
+        ImmediateStartConsent,
     )
 
     if getattr(request.app.state, "stripe_gateway", None) is None:
@@ -178,18 +188,30 @@ async def set_auto_topup(
     engine = request.app.state.rls_engine
     sub = subscription_service.ensure_subscription(engine, user_id=user.id)
 
-    if body.enabled:
+    consent = (
+        ImmediateStartConsent(given_at=datetime.now(UTC), version=AUTO_TOPUP_CONSENT_VERSION)
+        if body.enabled
+        else None
+    )
+    if consent is not None:
         # Ask the ENGINE's own predicate whether this row would be honoured, with the
-        # flag hypothetically on — so "can I arm it?" is answered by the same code that
-        # later decides "is it armed?".
-        probe = {**dict(sub), "auto_topup_enabled": True}
+        # flag (and the consent this request carries) hypothetically stored, so "can I arm
+        # it?" is answered by the same code that later decides "is it armed?".
+        probe = {
+            **dict(sub),
+            "auto_topup_enabled": True,
+            "auto_topup_consent_at": consent.given_at,
+            "auto_topup_consent_version": consent.version,
+        }
         if not _is_auto_topup_eligible(probe):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="auto top-up is available on the Pro plan with an active subscription",
             )
 
-    stored = subscription_service.set_auto_topup(engine, user_id=user.id, enabled=body.enabled)
+    stored = subscription_service.set_auto_topup(
+        engine, user_id=user.id, enabled=body.enabled, consent=consent
+    )
     return AutoTopupResponse(
         enabled=stored,
         threshold_credits=AUTO_TOPUP_THRESHOLD_CREDITS,

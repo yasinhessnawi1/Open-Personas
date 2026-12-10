@@ -25,16 +25,16 @@ Idempotent split-home: on a fresh database ``001_initial``'s ``metadata.create_a
 built the columns, the CHECK and the table from the canonical model; the RLS is (re)applied
 here either way.
 
-Locking (as 057, 058, 069 and 070): ``lock_timeout`` is 5 s, so on a busy table the migration
+Locking (as 057, 058, 069, 070 and 071): ``lock_timeout`` is 5 s, so on a busy table the migration
 fails fast and can be retried. Nullable columns with no default are a catalog-only change; the
 CHECK is added ``NOT VALID`` (every existing row is NULL, so there is nothing to scan) and then
 validated, which takes only a light lock.
 
 Downgrade drops the history table, the CHECK and the three columns, so every recorded answer
-is lost; code before 071 neither reads nor writes them.
+is lost; code before 072 neither reads nor writes them.
 
-Revision ID: 071_sensitive_data_consent
-Revises: 070_inflight_op_boot
+Revision ID: 072_sensitive_data_consent
+Revises: 071_auto_topup_consent
 Create Date: 2026-12-10
 """
 
@@ -45,8 +45,8 @@ from alembic import op
 from persona_api.db.models import sensitive_data_consent_history
 from sqlalchemy import inspect
 
-revision = "071_sensitive_data_consent"
-down_revision = "070_inflight_op_boot"
+revision = "072_sensitive_data_consent"
+down_revision = "071_auto_topup_consent"
 branch_labels = None
 depends_on = None
 

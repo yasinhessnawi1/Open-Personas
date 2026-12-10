@@ -38,7 +38,12 @@ class _Gateway:
         self.calls: list[dict[str, object]] = []
 
     def _record(
-        self, customer_id: str, credit_amount: int, user_id: str, idempotency_key: str
+        self,
+        customer_id: str,
+        credit_amount: int,
+        user_id: str,
+        idempotency_key: str,
+        consent: object,
     ) -> None:
         """Record every argument, so the stubs use what the real gateway is given."""
         self.calls.append(
@@ -47,13 +52,20 @@ class _Gateway:
                 "credit_amount": credit_amount,
                 "user_id": user_id,
                 "idempotency_key": idempotency_key,
+                "consent": consent,
             }
         )
 
     def create_off_session_topup(
-        self, *, customer_id: str, credit_amount: int, user_id: str, idempotency_key: str
+        self,
+        *,
+        customer_id: str,
+        credit_amount: int,
+        user_id: str,
+        idempotency_key: str,
+        consent: object,
     ) -> tuple[str, str]:
-        self._record(customer_id, credit_amount, user_id, idempotency_key)
+        self._record(customer_id, credit_amount, user_id, idempotency_key, consent)
         return (f"pi_{idempotency_key}", "succeeded")
 
 
@@ -61,9 +73,15 @@ class _ThreeDSGateway(_Gateway):
     """The card needs 3DS, which an off-session charge cannot complete."""
 
     def create_off_session_topup(
-        self, *, customer_id: str, credit_amount: int, user_id: str, idempotency_key: str
+        self,
+        *,
+        customer_id: str,
+        credit_amount: int,
+        user_id: str,
+        idempotency_key: str,
+        consent: object,
     ) -> tuple[str, str]:
-        self._record(customer_id, credit_amount, user_id, idempotency_key)
+        self._record(customer_id, credit_amount, user_id, idempotency_key, consent)
         exc = RuntimeError("authentication required")
         exc.code = "authentication_required"  # type: ignore[attr-defined]
         raise exc
@@ -73,9 +91,15 @@ class _DecliningGateway(_Gateway):
     """A plain decline: transient, retried by the next crossing, not the user's problem."""
 
     def create_off_session_topup(
-        self, *, customer_id: str, credit_amount: int, user_id: str, idempotency_key: str
+        self,
+        *,
+        customer_id: str,
+        credit_amount: int,
+        user_id: str,
+        idempotency_key: str,
+        consent: object,
     ) -> tuple[str, str]:
-        self._record(customer_id, credit_amount, user_id, idempotency_key)
+        self._record(customer_id, credit_amount, user_id, idempotency_key, consent)
         raise RuntimeError("card_declined")
 
 
@@ -88,10 +112,13 @@ def _seed(engine: Engine, *, customer: str | None, armed: bool = True) -> None:
         conn.execute(
             text(
                 "INSERT INTO subscription "
-                "(user_id, plan_code, status, stripe_customer_id, auto_topup_enabled) "
-                "VALUES (:u, 'pro', 'active', :c, :a) ON CONFLICT (user_id) DO UPDATE "
+                "(user_id, plan_code, status, stripe_customer_id, auto_topup_enabled, "
+                "auto_topup_consent_at, auto_topup_consent_version) "
+                "VALUES (:u, 'pro', 'active', :c, :a, now(), 'test-wording') "
+                "ON CONFLICT (user_id) DO UPDATE "
                 "SET plan_code='pro', status='active', stripe_customer_id=:c, "
-                "auto_topup_enabled=:a"
+                "auto_topup_enabled=:a, auto_topup_consent_at=now(), "
+                "auto_topup_consent_version='test-wording'"
             ),
             {"u": _UID, "c": customer, "a": armed},
         )

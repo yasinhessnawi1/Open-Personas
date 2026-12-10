@@ -14,9 +14,16 @@
 #   7. up -d, then wait for api /livez and /healthz
 #   8. smoke through Caddy
 #
-# Voice and LiveKit run on the voice host (docker-compose.voice.yml), not here: this
-# script neither builds, starts nor waits for them. Compose is reached through
-# bin/lib/compose.sh, which applies the host profile (hosts/<profile>.env).
+# Voice and LiveKit run on the voice host (docker-compose.voice.yml, bin/deploy_voice.sh),
+# not here: this script neither builds, starts nor waits for them. It starts pglink, the
+# voice host's way to Postgres, only on a host that opted in (/etc/open-persona/voicelink,
+# bin/lib/compose.sh voice_link_wanted); that needs the WireGuard tunnel up first
+# (bin/voicelink.sh). Without the opt-in this deploy is the core's alone, as before the
+# voice host. Compose is reached through bin/lib/compose.sh, which applies the host profile
+# (hosts/<profile>.env).
+#
+# The core migrates BEFORE the voice host deploys: deploy_voice.sh refuses a checkout whose
+# schema head the core's database has not reached.
 #
 # Usage: bin/deploy.sh [--skip-build]
 
@@ -35,6 +42,7 @@ say() { echo "deploy: $*" >&2; }
 
 # shellcheck source=lib/compose.sh
 . "${SCRIPT_DIR}/lib/compose.sh"
+require_role core
 # Every `compose exec` and `compose run` here reads from /dev/null: it reads stdin otherwise,
 # and would swallow the rest of a script fed to bash on stdin (`ssh host bash -s < deploy.sh`).
 # The database, the images and the data live on the block volume: never deploy without it.
@@ -43,6 +51,13 @@ require_data_mount
 # --- 1 ------------------------------------------------------------------------------
 "${SCRIPT_DIR}/preflight.sh" --env-only || die "preflight"
 say "host profile: ${OP_HOST_PROFILE}"
+# pglink publishes on the tunnel's address, so `up` fails without the tunnel. Stop here,
+# before anything is built or migrated, and say both ways on.
+if voice_link_wanted && ! tunnel_carries "${OP_WG_CORE_ADDRESS}"; then
+  die "this host runs pglink (${VOICELINK_FLAG}) but ${OP_WG_INTERFACE} does not carry" \
+    "${OP_WG_CORE_ADDRESS}: bring the tunnel up (sudo systemctl start wg-quick@${OP_WG_INTERFACE})," \
+    "or deploy the core alone for this run with OP_VOICELINK=0 (RUNBOOK.md, 'Phase B: the voice host')"
+fi
 
 # --- 2 ------------------------------------------------------------------------------
 compose up -d postgres

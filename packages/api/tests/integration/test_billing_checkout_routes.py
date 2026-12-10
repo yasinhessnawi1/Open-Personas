@@ -15,16 +15,20 @@ import pytest
 from fastapi.testclient import TestClient
 from persona_api.app import create_app
 from persona_api.auth import AuthenticatedUser
+from persona_api.billing.consent import WITHDRAWAL_CONSENT_VERSION
 from persona_api.config import APIConfig, Edition
 from sqlalchemy import text
 
 if TYPE_CHECKING:
+    from persona_api.billing.consent import ImmediateStartConsent
     from sqlalchemy import Engine
 
 pytestmark = pytest.mark.integration
 
 _DB = "postgresql+psycopg://super@localhost/persona_shell"
 _APP_DB = "postgresql+psycopg://persona_app@localhost/persona_shell"
+#: The ticked box: the buyer asks for an immediate start (D-OWNER-12-10-b, ruling 7).
+_YES = {"immediate_start_consent": True}
 
 
 class _FakeGateway:
@@ -43,7 +47,14 @@ class _FakeGateway:
         return f"cus_{user_id}"
 
     def create_subscription_checkout(
-        self, *, customer_id: str, price_id: str, success_url: str, cancel_url: str, user_id: str
+        self,
+        *,
+        customer_id: str,
+        price_id: str,
+        success_url: str,
+        cancel_url: str,
+        user_id: str,
+        consent: ImmediateStartConsent,
     ) -> str:
         self.checkout_calls.append(
             {
@@ -52,6 +63,7 @@ class _FakeGateway:
                 "success_url": success_url,
                 "cancel_url": cancel_url,
                 "user_id": user_id,
+                "consent_version": consent.version,
             }
         )
         return "https://checkout.stripe.test/session_abc"
@@ -65,9 +77,11 @@ class _FakeGateway:
         user_id: str,
         success_url: str,
         cancel_url: str,
+        consent: ImmediateStartConsent,
     ) -> str:
         self.payg_calls.append(
             {
+                "consent_version": consent.version,
                 "customer_id": customer_id,
                 "price_id": price_id,
                 "credit_amount": credit_amount,
@@ -130,12 +144,15 @@ def test_checkout_returns_session_url_and_stores_the_customer(migrated_engine: E
     client = _make_client(migrated_engine, gateway=gateway)
     _seed_user(migrated_engine, "u1")
 
-    resp = client.post("/v1/billing/checkout", headers=_auth("u1"), json={"plan_code": "plus"})
+    resp = client.post(
+        "/v1/billing/checkout", headers=_auth("u1"), json={"plan_code": "plus", **_YES}
+    )
 
     assert resp.status_code == 200
     assert resp.json()["url"] == "https://checkout.stripe.test/session_abc"
     assert gateway.checkout_calls[0]["price_id"] == "price_plus_test"
     assert gateway.checkout_calls[0]["success_url"] == "https://web/success"
+    assert gateway.checkout_calls[0]["consent_version"] == WITHDRAWAL_CONSENT_VERSION
     # The caller's ONE customer is created + stored on their own subscription row.
     with migrated_engine.begin() as conn:
         cid = conn.execute(
@@ -149,8 +166,8 @@ def test_checkout_reuses_the_existing_customer(migrated_engine: Engine) -> None:
     client = _make_client(migrated_engine, gateway=gateway)
     _seed_user(migrated_engine, "u1")
 
-    client.post("/v1/billing/checkout", headers=_auth("u1"), json={"plan_code": "plus"})
-    client.post("/v1/billing/checkout", headers=_auth("u1"), json={"plan_code": "pro"})
+    client.post("/v1/billing/checkout", headers=_auth("u1"), json={"plan_code": "plus", **_YES})
+    client.post("/v1/billing/checkout", headers=_auth("u1"), json={"plan_code": "pro", **_YES})
 
     # Two checkouts, but the customer is created exactly ONCE (reused thereafter).
     assert gateway.created_customers == [("u1", None)]
@@ -176,7 +193,9 @@ def test_checkout_unpurchasable_plan_when_price_unconfigured_is_400(
     client = _make_client(migrated_engine, gateway=gateway, price_pro="")  # pro price not set
     _seed_user(migrated_engine, "u1")
 
-    resp = client.post("/v1/billing/checkout", headers=_auth("u1"), json={"plan_code": "pro"})
+    resp = client.post(
+        "/v1/billing/checkout", headers=_auth("u1"), json={"plan_code": "pro", **_YES}
+    )
 
     assert resp.status_code == 400
     assert gateway.checkout_calls == []  # nothing created at Stripe
@@ -186,13 +205,15 @@ def test_checkout_rejects_a_nonpurchasable_plan_code_at_the_schema(migrated_engi
     """``free`` is not a Stripe subscription — the request schema rejects it (422)."""
     client = _make_client(migrated_engine, gateway=_FakeGateway())
     _seed_user(migrated_engine, "u1")
-    resp = client.post("/v1/billing/checkout", headers=_auth("u1"), json={"plan_code": "free"})
+    resp = client.post(
+        "/v1/billing/checkout", headers=_auth("u1"), json={"plan_code": "free", **_YES}
+    )
     assert resp.status_code == 422
 
 
 def test_checkout_unauthenticated_is_401(migrated_engine: Engine) -> None:
     client = _make_client(migrated_engine, gateway=_FakeGateway())
-    resp = client.post("/v1/billing/checkout", json={"plan_code": "plus"})  # no auth header
+    resp = client.post("/v1/billing/checkout", json={"plan_code": "plus", **_YES})  # no auth header
     assert resp.status_code == 401
 
 
@@ -200,7 +221,9 @@ def test_checkout_404_when_billing_disabled(migrated_engine: Engine) -> None:
     """Community / flag-off → no gateway → the whole surface 404s."""
     client = _make_client(migrated_engine, gateway=None)
     _seed_user(migrated_engine, "u1")
-    resp = client.post("/v1/billing/checkout", headers=_auth("u1"), json={"plan_code": "plus"})
+    resp = client.post(
+        "/v1/billing/checkout", headers=_auth("u1"), json={"plan_code": "plus", **_YES}
+    )
     assert resp.status_code == 404
 
 
@@ -211,7 +234,7 @@ def test_checkout_is_scoped_to_the_caller(migrated_engine: Engine) -> None:
     _seed_user(migrated_engine, "u1")
     _seed_user(migrated_engine, "u2")
 
-    client.post("/v1/billing/checkout", headers=_auth("u1"), json={"plan_code": "plus"})
+    client.post("/v1/billing/checkout", headers=_auth("u1"), json={"plan_code": "plus", **_YES})
 
     with migrated_engine.begin() as conn:
         u2_row = conn.execute(text("SELECT 1 FROM subscription WHERE user_id = 'u2'")).first()
@@ -226,12 +249,33 @@ def test_pack_checkout_returns_url_with_the_right_credits(migrated_engine: Engin
     client = _make_client(migrated_engine, gateway=gateway)
     _seed_user(migrated_engine, "u1")
 
-    resp = client.post("/v1/billing/checkout/pack", headers=_auth("u1"), json={"pack": "5"})
+    resp = client.post("/v1/billing/checkout/pack", headers=_auth("u1"), json={"pack": "5", **_YES})
 
     assert resp.status_code == 200
     assert resp.json()["url"] == "https://checkout.stripe.test/payg_abc"
     assert gateway.payg_calls[0]["price_id"] == "price_pack_5_test"
     assert gateway.payg_calls[0]["credit_amount"] == 500  # $5 → 500 credits (1:1)
+    assert gateway.payg_calls[0]["consent_version"] == WITHDRAWAL_CONSENT_VERSION
+
+
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [("/v1/billing/checkout", {"plan_code": "plus"}), ("/v1/billing/checkout/pack", {"pack": "5"})],
+)
+def test_a_purchase_without_the_immediate_start_request_is_422(
+    migrated_engine: Engine, path: str, body: dict[str, str]
+) -> None:
+    """Ruling 7: no box ticked, no session, and no customer minted either."""
+    gateway = _FakeGateway()
+    client = _make_client(migrated_engine, gateway=gateway)
+    _seed_user(migrated_engine, "u1")
+
+    resp = client.post(path, headers=_auth("u1"), json=body)
+
+    assert resp.status_code == 422
+    assert gateway.checkout_calls == []
+    assert gateway.payg_calls == []
+    assert gateway.created_customers == []
 
 
 def test_pack_checkout_unconfigured_price_is_400(migrated_engine: Engine) -> None:
@@ -239,7 +283,7 @@ def test_pack_checkout_unconfigured_price_is_400(migrated_engine: Engine) -> Non
     client = _make_client(migrated_engine, gateway=gateway, price_pack_5="")  # $5 price not set
     _seed_user(migrated_engine, "u1")
 
-    resp = client.post("/v1/billing/checkout/pack", headers=_auth("u1"), json={"pack": "5"})
+    resp = client.post("/v1/billing/checkout/pack", headers=_auth("u1"), json={"pack": "5", **_YES})
 
     assert resp.status_code == 400
     assert gateway.payg_calls == []
@@ -248,18 +292,20 @@ def test_pack_checkout_unconfigured_price_is_400(migrated_engine: Engine) -> Non
 def test_pack_checkout_rejects_an_unknown_pack_at_the_schema(migrated_engine: Engine) -> None:
     client = _make_client(migrated_engine, gateway=_FakeGateway())
     _seed_user(migrated_engine, "u1")
-    resp = client.post("/v1/billing/checkout/pack", headers=_auth("u1"), json={"pack": "999"})
+    resp = client.post(
+        "/v1/billing/checkout/pack", headers=_auth("u1"), json={"pack": "999", **_YES}
+    )
     assert resp.status_code == 422
 
 
 def test_pack_checkout_unauthenticated_is_401(migrated_engine: Engine) -> None:
     client = _make_client(migrated_engine, gateway=_FakeGateway())
-    resp = client.post("/v1/billing/checkout/pack", json={"pack": "5"})
+    resp = client.post("/v1/billing/checkout/pack", json={"pack": "5", **_YES})
     assert resp.status_code == 401
 
 
 def test_pack_checkout_404_when_billing_disabled(migrated_engine: Engine) -> None:
     client = _make_client(migrated_engine, gateway=None)
     _seed_user(migrated_engine, "u1")
-    resp = client.post("/v1/billing/checkout/pack", headers=_auth("u1"), json={"pack": "5"})
+    resp = client.post("/v1/billing/checkout/pack", headers=_auth("u1"), json={"pack": "5", **_YES})
     assert resp.status_code == 404

@@ -38,6 +38,7 @@ from typing import TYPE_CHECKING, Any
 
 import openai
 
+from persona.backends.openrouter_data_policy import paid_data_policy_enabled, with_data_policy_body
 from persona.imagegen.errors import (
     ContentRejectedError,
     ImageGenUnavailableError,
@@ -275,6 +276,9 @@ class OpenRouterImageBackend:
         self._model = config.model
         self._timeout = config.request_timeout_s
         self._base_url = config.base_url or _OPENROUTER_IMAGE_BASE_URL
+        # D-OWNER-12-10-b item 15: image requests are not split by plan, so the paid data
+        # policy applies to every one of them while it is on. Read once, like the key.
+        self._deny_data_collection = paid_data_policy_enabled()
         self._client = openai.AsyncOpenAI(
             api_key=config.api_key.get_secret_value(),
             base_url=self._base_url,
@@ -371,6 +375,8 @@ class OpenRouterImageBackend:
             # so the billing path prices the actual (basis ``actual_openrouter``).
             "usage": {"include": True},
         }
+        if self._deny_data_collection:
+            extra_body = with_data_policy_body(extra_body)
 
         started = time.perf_counter()
         try:

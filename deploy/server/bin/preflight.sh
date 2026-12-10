@@ -7,7 +7,11 @@
 #                                 block volume, Docker's data root, the data uid, Oracle's
 #                                 firewall handed to ufw, masked units, swap, clock),
 #                                 alerts, database roles, firewall and listener allowlists,
-#                                 published ports, DNS
+#                                 published ports, DNS, and the voice link when the profile
+#                                 runs pglink (the tunnel, pglink on the tunnel address
+#                                 only, persona_voice)
+#
+# The voice host has its own: bin/preflight_voice.sh.
 #
 # Prints names and states only, never a value. Exit 1 on any failed check.
 
@@ -20,6 +24,7 @@ OP_ALERT_DIR="${OP_ALERT_DIR:-/var/lib/open-persona/alerts}"
 ENV_ONLY=0
 # shellcheck source=lib/compose.sh
 . "${SCRIPT_DIR}/lib/compose.sh"
+require_role core
 [ "${1:-}" = "--env-only" ] && ENV_ONLY=1
 
 fails=0
@@ -80,6 +85,15 @@ for key in PERSONA_CLERK_SECRET_KEY PERSONA_CLERK_WEBHOOK_SECRET; do
 done
 if grep -qE '^(FLY_API_TOKEN|PERSONA_MCP_RUNTIME_FLY_APP)=' "${OP_ENV_DIR}"/*.env 2>/dev/null; then
   bad "a Fly MCP runtime setting is present; its Fly app no longer exists"
+fi
+# The voice link, only where this host opted in: persona_voice's password is generated
+# here (bin/fill_generated.sh). Without the opt-in nothing about the link is checked.
+if voice_link_wanted; then
+  grep -q '^PERSONA_VOICE_DB_PASSWORD=' "${OP_ENV_DIR}/postgres.env" 2>/dev/null \
+    && ok "postgres.env holds persona_voice's password" \
+    || bad "the voice link is enabled (${VOICELINK_FLAG}) but postgres.env lacks PERSONA_VOICE_DB_PASSWORD:" \
+      "add the line PERSONA_VOICE_DB_PASSWORD=__GEN_VOICE_DB_PASSWORD__, then run bin/fill_generated.sh" \
+      "and bin/restore.sh --roles-only (RUNBOOK.md, 'Phase B: the voice host', O4)"
 fi
 
 [ "${ENV_ONLY}" = 1 ] && { [ "${fails}" = 0 ] && exit 0 || exit 1; }
@@ -157,9 +171,29 @@ roles="$(compose exec -T postgres psql -U persona -d persona -X -q -t -A -F '|' 
   -c "SELECT rolname, rolsuper, rolbypassrls FROM pg_roles WHERE rolname IN ('persona_app', 'persona_platform')" 2>/dev/null)"
 has "${roles}" "persona_app|f|f" && ok "persona_app: not superuser, RLS enforced" || bad "persona_app is missing, a superuser, or bypasses RLS"
 has "${roles}" "persona_platform|f|t" && ok "persona_platform: not superuser" || bad "persona_platform is missing or a superuser"
+if voice_link_wanted; then
+  voice_role="$(compose exec -T postgres psql -U persona -d persona -X -q -t -A -F '|' -c \
+    "SELECT rolsuper, rolbypassrls, pg_has_role('persona_voice', 'persona_app', 'MEMBER') FROM pg_roles WHERE rolname = 'persona_voice'" \
+    </dev/null 2>/dev/null)"
+  [ "${voice_role}" = "f|f|t" ] && ok "persona_voice: not superuser, RLS enforced, member of persona_app" \
+    || bad "persona_voice is missing or wrong (bin/restore.sh --roles-only)"
+fi
+
+# --- the voice link: the tunnel, and Docker after it ------------------------------------------
+if voice_link_wanted; then
+  tunnel_carries "${OP_WG_CORE_ADDRESS}" && ok "${OP_WG_INTERFACE} up with ${OP_WG_CORE_ADDRESS}" \
+    || bad "${OP_WG_INTERFACE} is down or lacks ${OP_WG_CORE_ADDRESS} (sudo bin/voicelink.sh up)"
+  systemctl is-enabled --quiet "wg-quick@${OP_WG_INTERFACE}.service" 2>/dev/null \
+    && ok "the tunnel starts at boot" || bad "wg-quick@${OP_WG_INTERFACE} is not enabled"
+  systemctl show -p After docker.service 2>/dev/null | grep -q "wg-quick@${OP_WG_INTERFACE}.service" \
+    && ok "Docker starts after the tunnel" \
+    || bad "docker.service is not ordered after the tunnel: pglink would fail to bind at boot"
+fi
 
 # --- firewall: exactly the allowed rules ---------------------------------------------------
 ALLOWED_UFW="22/tcp 80/tcp 443/tcp"
+# The voice link adds the WireGuard port, from the voice host's address only (checked below).
+voice_link_wanted && ALLOWED_UFW="${ALLOWED_UFW} ${OP_WG_PORT}/udp"
 ufw_out="$(sudo ufw status 2>&1 || true)"
 if has "${ufw_out}" "Status: active"; then
   ok "ufw active"
@@ -169,6 +203,9 @@ if has "${ufw_out}" "Status: active"; then
   # Every rule line starts with its port/proto; anything not on the list is a finding.
   extra="$(awk 'NR>4 && NF {print $1}' <<<"${ufw_out}" | sort -u | grep -vxE "$(tr ' ' '|' <<<"${ALLOWED_UFW}")" || true)"
   [ -z "${extra}" ] && ok "ufw opens nothing else" || bad "ufw opens rules outside the allowlist: $(echo ${extra})"
+  if voice_link_wanted && hasE "${ufw_out}" "^${OP_WG_PORT}/udp( \(v6\))? +ALLOW( IN)? +Anywhere"; then
+    bad "ufw admits the WireGuard port from anywhere: only the voice host's IPv4 (bin/voicelink.sh up)"
+  fi
 else
   bad "ufw is not active"
 fi
@@ -178,9 +215,16 @@ fi
 # ufw does not open) and DHCP clients. Nothing else, rpcbind (111) included.
 ALLOWED_TCP="22 80 443"
 ALLOWED_UDP="68 443 546"
+# The WireGuard socket listens on every address; ufw admits only the voice host to it.
+voice_link_wanted && ALLOWED_UDP="${ALLOWED_UDP} ${OP_WG_PORT}"
+# A listener on the tunnel's own address (pglink) is not public: the tunnel is the only way
+# to it. Checked on its own below.
+tunnel_listener="none:"
+voice_link_wanted && tunnel_listener="${OP_WG_CORE_ADDRESS}:"
 public_ports() {  # public_ports <ss flags>
   ss -H "$1" | awk '{print $4}' \
     | grep -vE '^(127\.[0-9.]+(%lo)?|\[::1\](%lo)?|\[::ffff:127\.[0-9.]+\]):' \
+    | awk -v t="${tunnel_listener}" 'index($0, t) != 1' \
     | sed -E 's/.*:([0-9]+)$/\1/' | sort -un
 }
 for pair in "tcp:-ltn:${ALLOWED_TCP}" "udp:-lun:${ALLOWED_UDP}"; do
@@ -198,9 +242,16 @@ listening() {  # listening <output> <pattern> <label>
 }
 listening "${tcp_out}" '127\.0\.0\.1:8000 ' "api on 127.0.0.1:8000"
 listening "${tcp_out}" ':443 ' "caddy on :443"
+if voice_link_wanted; then
+  pglink_listeners="$(ss -H -ltn "sport = :${OP_PGLINK_PORT}" | awk '{print $4}' | sort -u)"
+  [ "${pglink_listeners}" = "${OP_WG_CORE_ADDRESS}:${OP_PGLINK_PORT}" ] \
+    && ok "pglink on ${OP_WG_CORE_ADDRESS}:${OP_PGLINK_PORT} only" \
+    || bad "pglink listens on '$(echo ${pglink_listeners})', want ${OP_WG_CORE_ADDRESS}:${OP_PGLINK_PORT} only"
+fi
 
 # --- published ports -----------------------------------------------------------------------
 ports_out="$(docker ps --format '{{.Ports}}' 2>&1)" || bad "docker ps failed"
+# Every published port is on loopback or the tunnel's address, never 0.0.0.0 or [::].
 if hasE "${ports_out}" '0\.0\.0\.0:|\[::\]:'; then
   bad "a container publishes on a public address (Docker bypasses ufw)"
 else

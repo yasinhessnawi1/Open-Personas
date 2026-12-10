@@ -544,15 +544,40 @@ class ApprovalDecisionRequest(_Input):
     note: str = Field(default="", max_length=2000)
 
 
+#: The 422 message for a purchase without the buyer's request for an immediate start.
+_IMMEDIATE_START_REQUIRED = (
+    "immediate start consent is required: tick the box that asks for the service to start "
+    "now, which also states the 14-day withdrawal right"
+)
+
+
+def _require_immediate_start(value: bool) -> bool:  # noqa: FBT001 (a validator's value)
+    """Refuse an unticked box with the reason, not a bare type error."""
+    if value is not True:
+        raise ValueError(_IMMEDIATE_START_REQUIRED)
+    return value
+
+
 class AutoTopupRequest(_Input):
     """Turn Pro auto-top-up on or off for the caller (Spec M5, B1).
 
     Carries the INTENT only. The threshold and the top-up amount are owner-locked
     constants (D-M4-R5) resolved server-side, never sent by the client — a client that
     could name its own top-up amount would be naming its own charge.
+
+    Arming it asks once for the buyer's request for an immediate start (D-OWNER-12-10-b,
+    ruling 7): every top-up is a purchase made with nobody present, so the request has to
+    be on record before the first one. Turning it off never needs it.
     """
 
     enabled: bool
+    immediate_start_consent: bool = False
+
+    @model_validator(mode="after")
+    def _arming_asks_for_an_immediate_start(self) -> AutoTopupRequest:
+        if self.enabled and not self.immediate_start_consent:
+            raise ValueError(_IMMEDIATE_START_REQUIRED)
+        return self
 
 
 class CheckoutRequest(_Input):
@@ -561,9 +586,18 @@ class CheckoutRequest(_Input):
     ``plan_code`` is the plan to subscribe to — only ``plus`` / ``pro`` are Stripe
     subscriptions (``free`` is not purchasable → 400). The plan's Stripe Price id is
     resolved from config (``PERSONA_STRIPE_PRICE_<PLAN>``), never sent by the client.
+
+    ``immediate_start_consent`` is required and must be true: the buyer asks for the plan to
+    start now, inside the 14-day withdrawal window (D-OWNER-12-10-b, ruling 7).
     """
 
     plan_code: Literal["plus", "pro"]
+    immediate_start_consent: bool
+
+    @field_validator("immediate_start_consent")
+    @classmethod
+    def _immediate_start_asked(cls, value: bool) -> bool:  # noqa: FBT001 (a validator's value)
+        return _require_immediate_start(value)
 
 
 class PackCheckoutRequest(_Input):
@@ -571,9 +605,17 @@ class PackCheckoutRequest(_Input):
 
     ``pack`` is the dollar amount ``'5'`` / ``'10'`` / ``'25'`` / ``'50'``; the pack's
     Stripe Price id + credit amount are resolved server-side from config + the registry.
+
+    ``immediate_start_consent`` is required and must be true (ruling 7, as for a plan).
     """
 
     pack: Literal["5", "10", "25", "50"]
+    immediate_start_consent: bool
+
+    @field_validator("immediate_start_consent")
+    @classmethod
+    def _immediate_start_asked(cls, value: bool) -> bool:  # noqa: FBT001 (a validator's value)
+        return _require_immediate_start(value)
 
 
 class SetInitiativeHoldRequest(_Input):

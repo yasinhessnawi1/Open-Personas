@@ -50,6 +50,10 @@ from persona.backends.errors import (
     TierNotConfiguredError as ModelsListTierNotConfiguredError,
 )
 from persona.backends.multi_model import MultiModelChatBackend, single_backend_chain
+from persona.backends.openrouter_data_policy import (
+    paid_data_policy_enabled,
+    with_paid_data_policy,
+)
 from persona.backends.retired import filter_retired_models
 from persona.logging import get_logger
 from pydantic import BaseModel, ConfigDict, Field
@@ -527,6 +531,15 @@ def tier_registry_from_env(
     hard error). ``None`` (probe skipped, no key, or paid-mode) is a no-op, so
     existing Spec-20 configurations are unaffected.
 
+    D-OWNER-12-10-b item 15: this is the PAID registry, so every OpenRouter backend it
+    builds (MODELS slot, triplet or single default) asks OpenRouter only for providers
+    that do not store or train on prompts when the policy is on: by default in the cloud
+    edition, not in community, and ``PERSONA_OPENROUTER_PAID_DENY_DATA_COLLECTION``
+    overrides either way (:func:`paid_data_policy_enabled`). It is skipped, with a
+    WARNING, when ``openrouter_subscription_mode`` is ``"free"``: the registry then holds
+    only free OpenRouter models, and every one would 404 under it. Attaching it here,
+    at build time, is what makes every surface that resolves a paid tier follow it.
+
     Args:
         default_prefix: Env prefix for the single-backend fallback.
         openrouter_subscription_mode: Resolved OpenRouter mode (``"free"`` /
@@ -538,6 +551,20 @@ def tier_registry_from_env(
     tiers: dict[str, TierConfig] = {}
     env_snapshot: dict[str, str] = dict(os.environ)
     resolver = ProviderCredentialResolver(env=env_snapshot)
+    deny_data_collection = paid_data_policy_enabled(env_snapshot)
+    if deny_data_collection and openrouter_subscription_mode == "free":
+        # The key is in free mode, so the filter below keeps only free OpenRouter models;
+        # their providers mostly keep or train on prompts, and under the policy every one
+        # of them would 404. Serving nothing is worse than serving without the policy.
+        _logger.warning(
+            "paid tiers: OpenRouter key is in free mode, so they hold only free models; "
+            "the data policy is skipped for them, since every request would 404 under it"
+        )
+        deny_data_collection = False
+    _logger.info(
+        "paid tiers: OpenRouter data policy {policy}",
+        policy="deny data collection" if deny_data_collection else "off",
+    )
     for tier_name, prefix in _TIER_ENV_PREFIXES.items():
         resolution = resolve_tier_config(tier_name, env=env_snapshot)
         if resolution.models is not None:
@@ -561,11 +588,14 @@ def tier_registry_from_env(
                 prefix=prefix,
                 resolution=replace(resolution, models=filtered_models),
                 resolver=resolver,
+                deny_data_collection=deny_data_collection,
             )
         elif resolution.triplet is not None:
             tiers[tier_name] = TierConfig(
                 name=tier_name,
-                backend_config=BackendConfig.from_env(prefix=prefix),
+                backend_config=with_paid_data_policy(
+                    BackendConfig.from_env(prefix=prefix), enabled=deny_data_collection
+                ),
                 metadata=tier_metadata_from_env(prefix=prefix),
             )
         elif f"{prefix}PROVIDER" in env_snapshot:
@@ -577,12 +607,16 @@ def tier_registry_from_env(
             # operators who only set PROVIDER + rely on per-tier env defaults.
             tiers[tier_name] = TierConfig(
                 name=tier_name,
-                backend_config=BackendConfig.from_env(prefix=prefix),
+                backend_config=with_paid_data_policy(
+                    BackendConfig.from_env(prefix=prefix), enabled=deny_data_collection
+                ),
                 metadata=tier_metadata_from_env(prefix=prefix),
             )
 
     if not tiers:
-        single = BackendConfig.from_env(prefix=default_prefix)
+        single = with_paid_data_policy(
+            BackendConfig.from_env(prefix=default_prefix), enabled=deny_data_collection
+        )
         single_metadata = tier_metadata_from_env(prefix=default_prefix)
         for tier_name in _TIER_ENV_PREFIXES:
             tiers[tier_name] = TierConfig(
@@ -649,6 +683,9 @@ def free_tier_registry_from_env(
                 prefix=prefix,
                 resolution=TierResolution(tier=tier_name, models=filtered, triplet=None),
                 resolver=resolver,
+                # The free plan keeps its free models, whose providers may keep or train on
+                # prompts (D-OWNER-12-10-b item 15): never the paid data policy.
+                deny_data_collection=False,
             )
         except (
             MalformedTierModelsError,
@@ -672,6 +709,7 @@ def _tier_config_from_models_list(
     prefix: str,
     resolution: TierResolution,
     resolver: ProviderCredentialResolver,
+    deny_data_collection: bool,
 ) -> TierConfig:
     """Build a :class:`TierConfig` for a MODELS-list tier (D-20-15 + D-20-17).
 
@@ -691,6 +729,9 @@ def _tier_config_from_models_list(
             :func:`resolve_tier_config` with ``models`` populated.
         resolver: Shared :class:`ProviderCredentialResolver` over the same
             env snapshot.
+        deny_data_collection: Whether OpenRouter slots ask only for providers that do
+            not store or train on prompts (the paid registry's policy). Required, not
+            defaulted: each builder states which registry it is building.
 
     Returns:
         A :class:`TierConfig` with ``preconstructed_backend`` populated.
@@ -718,11 +759,14 @@ def _tier_config_from_models_list(
             )
             skipped.append((provider, env_var))
             continue
-        slot_config = BackendConfig(
-            provider=provider,
-            model=model,
-            api_key=creds.api_key,
-            base_url=creds.base_url or None,
+        slot_config = with_paid_data_policy(
+            BackendConfig(
+                provider=provider,
+                model=model,
+                api_key=creds.api_key,
+                base_url=creds.base_url or None,
+            ),
+            enabled=deny_data_collection,
         )
         resolved_backends.append(load_backend(slot_config))
 

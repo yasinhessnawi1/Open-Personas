@@ -1,4 +1,4 @@
-"""Migration ``071_sensitive_data_consent``: the answer history is owner scoped and append-only.
+"""Migration ``072_sensitive_data_consent``: the answer history is owner scoped and append-only.
 
 D-OWNER-12-10-b ruling 8. ``persona_app`` holds blanket DML on every table, so row level
 security is what keeps one tenant's answers from another, and what keeps every answer
@@ -32,8 +32,8 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.integration
 
 _API_DIR = Path(__file__).resolve().parents[2]
-_PRED = "070_inflight_op_boot"
-_HEAD = "071_sensitive_data_consent"
+_PRED = "071_auto_topup_consent"
+_HEAD = "072_sensitive_data_consent"
 _TABLE = "sensitive_data_consent_history"
 _AT = datetime(2026, 12, 10, 9, 0, tzinfo=UTC)
 _FAST = {"connect_timeout": 5, "options": "-c lock_timeout=5000 -c statement_timeout=30000"}

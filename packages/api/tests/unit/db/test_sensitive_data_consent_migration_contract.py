@@ -1,4 +1,4 @@
-"""Migration 071 adds what the model says: the sensitive-data answer on ``users`` (ruling 8)."""
+"""Migration 072 adds what the model says: the sensitive-data answer on ``users`` (ruling 8)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from pathlib import Path
 from types import ModuleType
 
 _MIGRATION = (
-    Path(__file__).resolve().parents[3] / "alembic" / "versions" / "071_sensitive_data_consent.py"
+    Path(__file__).resolve().parents[3] / "alembic" / "versions" / "072_sensitive_data_consent.py"
 )
 _COLUMNS = (
     "sensitive_data_consent",
@@ -18,7 +18,7 @@ _COLUMNS = (
 
 
 def _migration() -> ModuleType:
-    spec = importlib.util.spec_from_file_location("sensitive_data_consent_071", _MIGRATION)
+    spec = importlib.util.spec_from_file_location("sensitive_data_consent_072", _MIGRATION)
     assert spec is not None
     assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -26,13 +26,13 @@ def _migration() -> ModuleType:
     return module
 
 
-def test_071_follows_070() -> None:
+def test_072_follows_071() -> None:
     module = _migration()
-    assert module.revision == "071_sensitive_data_consent"
-    assert module.down_revision == "070_inflight_op_boot"
+    assert module.revision == "072_sensitive_data_consent"
+    assert module.down_revision == "071_auto_topup_consent"
 
 
-def test_071_adds_the_three_nullable_columns_to_users() -> None:
+def test_072_adds_the_three_nullable_columns_to_users() -> None:
     text = _MIGRATION.read_text(encoding="utf-8")
     assert '_TABLE = "users"' in text
     for name in _COLUMNS:
@@ -40,14 +40,14 @@ def test_071_adds_the_three_nullable_columns_to_users() -> None:
     assert "nullable=True" in text
 
 
-def test_071_only_allows_the_two_answers() -> None:
+def test_072_only_allows_the_two_answers() -> None:
     """A stored answer is agreed or declined; anything else is a bug, refused by Postgres."""
     body = inspect.getsource(_migration().upgrade)
     assert "sensitive_data_consent IN ('agreed', 'declined')" in body
 
 
-def test_071_fails_fast_on_a_busy_users_table() -> None:
-    """As 057, 058, 069 and 070: a 5 s lock_timeout, reset afterwards, in both directions."""
+def test_072_fails_fast_on_a_busy_users_table() -> None:
+    """As 057, 058, 069, 070 and 071: a 5 s lock_timeout, reset afterwards, in both directions."""
     module = _migration()
     for step in (module.upgrade, module.downgrade):
         body = inspect.getsource(step)
@@ -55,7 +55,7 @@ def test_071_fails_fast_on_a_busy_users_table() -> None:
         assert body.rstrip().endswith('op.execute("RESET lock_timeout")')
 
 
-def test_071_builds_the_history_owner_scoped_and_append_only() -> None:
+def test_072_builds_the_history_owner_scoped_and_append_only() -> None:
     """Every answer is kept (Article 7(1)); the app may read and add its own, never change one."""
     module = _migration()
     body = inspect.getsource(module.upgrade)
@@ -69,7 +69,7 @@ def test_071_builds_the_history_owner_scoped_and_append_only() -> None:
     assert not [c for c in commands if "UPDATE" in c or "DELETE" in c]
 
 
-def test_071_downgrade_drops_the_history_too() -> None:
+def test_072_downgrade_drops_the_history_too() -> None:
     body = inspect.getsource(_migration().downgrade)
     assert "sensitive_data_consent_history.drop(op.get_bind(), checkfirst=True)" in body
 
