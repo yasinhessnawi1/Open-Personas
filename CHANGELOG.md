@@ -201,6 +201,21 @@ Per-spec entries are added by the close-out phase of each spec.
   behind another instead of overlapping.
 
 ### Security
+- **Paid plans ask OpenRouter only for providers that do not store or train on
+  prompts.** Every OpenRouter request a paid plan sends (chat turns, side calls,
+  compaction, recommenders, initiative, delegated work, voice, the per-persona model
+  and the authoring model) now carries `"provider": {"data_collection": "deny"}`. It is
+  attached where the paid tier backends are built, so no call site has to remember it.
+  OpenRouter image requests, which are not split by plan, carry it too. An operator
+  `extra_body` cannot set `data_collection` back to allow; the setting below is the one
+  way off. A key in OpenRouter free mode leaves only free models in the paid tiers, so
+  the policy is skipped for them with a warning, since every request would fail under
+  it. The free plan keeps its free models unchanged. If no provider of a model meets the
+  policy, OpenRouter answers 404 and the chain moves to its next model rather than
+  ending the turn. It is on by default in the cloud edition and off in the community
+  edition, where the main chains serve every user and may hold free models;
+  `PERSONA_OPENROUTER_PAID_DENY_DATA_COLLECTION` set to true or false overrides either
+  way. See `.env.example`.
 - **`persona.logging.redact_secrets` recognises more credential shapes.** On top
   of Bearer tokens, `sk-` keys (OpenAI, OpenRouter, Anthropic), labelled values
   such as `api_key=` and long opaque runs, it now masks Stripe secret and
