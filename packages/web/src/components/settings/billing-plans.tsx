@@ -159,7 +159,11 @@ export function BillingPlans() {
         </h2>
         <div className="mt-4 flex flex-col gap-3">
           {config.plans.map((plan) => {
-            const current = plan.code === planCode;
+            // Only a live subscription makes a paid plan "yours" (R9-349): a stale row
+            // can still name plus with nothing behind it, and that user is on Free.
+            const current = subscribed
+              ? plan.code === planCode
+              : plan.code === "free";
             const terms = planTerms(plan);
             return (
               <div

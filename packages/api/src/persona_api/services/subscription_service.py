@@ -71,21 +71,21 @@ ENDED_SUBSCRIPTION_STATUSES: frozenset[str] = frozenset({"canceled", "incomplete
 
 
 def has_live_subscription(row: Mapping[str, object] | None) -> bool:
-    """Whether the stored row shows a paid subscription that still exists at Stripe (R9-349).
+    """Whether the stored row holds a subscription that has not ended (R9-349).
 
-    A subscription is there when the row holds a Stripe subscription id OR a paid plan
-    (either one, because the webhooks that write them can arrive in either order:
-    ``checkout.session.completed`` binds the id, ``customer.subscription.updated`` sets
-    the plan), and its status is not an ended one. The status alone says nothing: the
-    table defaults it to ``'active'`` for every row, subscriber or not. A cancellation
-    at period end keeps ``active`` until the period ends; ``customer.subscription.deleted``
-    then drops the row to free with no id (``mark_canceled``), which reads as not live.
+    A stored Stripe subscription id whose status is not an ended one. The plan alone
+    does not count: a late ``customer.subscription.updated`` after ``mark_canceled`` can
+    leave ``plus``/``active`` with no id, and reading that as live would hide every plan
+    button from someone the portal has nothing for. The status alone says nothing
+    either: the table defaults it to ``'active'`` for every row, subscriber or not. A
+    cancellation at period end keeps ``active`` until the period ends;
+    ``customer.subscription.deleted`` then clears the id (``mark_canceled``).
+
+    This is the Billing page's hint and the bind-over alarm's test. The checkout route
+    does not refuse on it: it asks Stripe, which also covers a subscription whose id
+    has not reached the row yet.
     """
-    if row is None:
-        return False
-    bound = bool(row.get("stripe_subscription_id"))
-    paid_plan = str(row.get("plan_code") or "free") != "free"
-    if not (bound or paid_plan):
+    if row is None or not row.get("stripe_subscription_id"):
         return False
     return str(row.get("status") or "") not in ENDED_SUBSCRIPTION_STATUSES
 

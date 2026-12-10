@@ -332,6 +332,28 @@ describe("billing plans", () => {
     ).not.toBeNull();
   });
 
+  it("treats a stale paid plan with no live subscription as Free (R9-349)", async () => {
+    // A late webhook can leave plus on the row after the subscription ended. The server
+    // lets that checkout through, so the page must offer it rather than send the user
+    // to a portal with nothing to manage.
+    setup("plus", CATALOG, false);
+    renderPlans();
+    await waitFor(() =>
+      expect(
+        Array.from(document.querySelectorAll('[data-slot="plan-cta"]')).map(
+          (el) => el.getAttribute("data-plan"),
+        ),
+      ).toEqual(["plus", "pro"]),
+    );
+    expect(document.querySelector('[data-slot="plan-change-note"]')).toBeNull();
+    expect(
+      document.querySelector('[data-plan="free"][data-current="true"]'),
+    ).not.toBeNull();
+    expect(
+      document.querySelector('[data-plan="plus"][data-current="true"]'),
+    ).toBeNull();
+  });
+
   it("offers a free user every paid plan and no plan-change note", async () => {
     setup("free");
     renderPlans();

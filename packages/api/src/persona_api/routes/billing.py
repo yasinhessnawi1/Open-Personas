@@ -43,7 +43,7 @@ from persona_api.schemas import (
 from persona_api.services import subscription_service
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
 _T = TypeVar("_T")
 
@@ -148,6 +148,22 @@ _SECOND_SUBSCRIPTION_DETAIL = (
 )
 
 
+def _row_claims_a_subscription(row: Mapping[str, object] | None) -> bool:
+    """The row says a subscription is still on: a stored id or a paid plan, not ended.
+
+    Wider than ``has_live_subscription`` on purpose: it only decides whether a checkout
+    Stripe lets through is worth a WARNING about the row (a stale paid plan with no id is
+    exactly such a row), never whether to refuse.
+    """
+    if row is None:
+        return False
+    claims = bool(row.get("stripe_subscription_id")) or (
+        str(row.get("plan_code") or "free") != "free"
+    )
+    status_ = str(row.get("status") or "")
+    return claims and status_ not in subscription_service.ENDED_SUBSCRIPTION_STATUSES
+
+
 def _refuse_a_second_subscription(
     request: Request, gateway: StripeGateway, *, user_id: str
 ) -> None:
@@ -178,7 +194,7 @@ def _refuse_a_second_subscription(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT, detail=_SECOND_SUBSCRIPTION_DETAIL
         )
-    if subscription_service.has_live_subscription(row):
+    if _row_claims_a_subscription(row):
         stored = str(row.get("stripe_subscription_id") or "") if row is not None else ""
         _log.warning(
             "checkout: the stored row claims a live subscription Stripe does not have; "

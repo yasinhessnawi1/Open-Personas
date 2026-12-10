@@ -75,13 +75,16 @@ _LIVE = [
     # checkout.session.completed bound the id before customer.subscription.updated set
     # the plan: the row still says free, yet a subscription exists and bills.
     pytest.param(_row(stripe_subscription_id="sub_1"), id="bound-before-plan-lands"),
-    # The other delivery order: the plan landed, the id has not been bound yet.
-    pytest.param(_row(plan_code="pro"), id="plan-before-id-lands"),
     # A status Stripe adds later, or an empty one, fails closed: never a second charge.
     pytest.param(
         _row(plan_code="plus", status="", stripe_subscription_id="sub_1"), id="empty-status"
     ),
 ]
+
+#: A paid plan with no subscription id: a late ``customer.subscription.updated`` after
+#: ``mark_canceled``, or the plan landing before the id. Not live for the page (the portal
+#: has nothing to manage); Stripe still refuses a checkout if a subscription is there.
+_STALE_PAID_PLAN = pytest.param(_row(plan_code="plus"), id="paid-plan-without-id")
 
 _NOT_LIVE = [
     pytest.param(_row(), id="never-subscribed"),
@@ -96,6 +99,7 @@ _NOT_LIVE = [
         _row(plan_code="plus", status="incomplete_expired", stripe_subscription_id="sub_1"),
         id="incomplete-expired",
     ),
+    _STALE_PAID_PLAN,
 ]
 
 
@@ -262,7 +266,7 @@ def test_plan_checkout_is_refused_while_stripe_shows_a_live_subscription(
     assert gateway.checkout_calls == []
 
 
-@pytest.mark.parametrize("row", _NOT_LIVE)
+@pytest.mark.parametrize("row", [p for p in _NOT_LIVE if p is not _STALE_PAID_PLAN])
 def test_plan_checkout_proceeds_when_stripe_and_the_row_show_nothing_live(
     monkeypatch: pytest.MonkeyPatch,
     row: Mapping[str, object],
@@ -278,7 +282,7 @@ def test_plan_checkout_proceeds_when_stripe_and_the_row_show_nothing_live(
     assert route_warnings == []
 
 
-@pytest.mark.parametrize("row", _LIVE)
+@pytest.mark.parametrize("row", [*_LIVE, _STALE_PAID_PLAN])
 def test_a_stale_row_does_not_lock_the_user_out(
     monkeypatch: pytest.MonkeyPatch,
     row: Mapping[str, object],
@@ -320,6 +324,7 @@ def test_a_stripe_error_on_the_list_opens_no_checkout(monkeypatch: pytest.Monkey
     resp = client.post("/v1/billing/checkout", headers=_AUTH, json={"plan_code": "plus", **_YES})
 
     assert resp.status_code == 502
+    assert resp.json()["detail"] == "the payment provider is unavailable; nothing was charged"
     assert gateway.checkout_calls == []
 
 
