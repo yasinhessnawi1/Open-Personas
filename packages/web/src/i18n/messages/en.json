@@ -264,6 +264,8 @@
     "packLabelPriced": "{price} for {credit} to spend",
     "packExpiryNote": "Credits from a pack last {months} months from the day you buy them.",
     "checkoutUnavailable": "We could not open checkout just now. Nothing was charged. Try again in a moment.",
+    "planChangeNote": "To change plans, open Manage subscription. You can cancel there and choose another plan once the current one ends.",
+    "secondSubscriptionRefused": "You already have a subscription, so we did not start a second one. Nothing was charged. Reload this page to see it; plan changes go through Manage subscription.",
     "autoTopupLabel": "Auto top-up",
     "autoTopupExplain": "When your balance drops below {threshold}, we add {amount} automatically so your personas keep working. Turn it off any time.",
     "autoTopupProOnly": "Auto top-up comes with the Pro plan. Until then you can add credits whenever you like.",

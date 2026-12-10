@@ -4,7 +4,7 @@ import { useTranslations } from "next-intl";
 import { useCallback, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
-import { unwrap } from "@/lib/api/client";
+import { ApiError, unwrap } from "@/lib/api/client";
 import type { components } from "@/lib/api/schema";
 import { useApi } from "@/lib/api/use-api";
 import { packTerms, planTerms } from "./billing-terms";
@@ -28,6 +28,11 @@ type BillingConfig = components["schemas"]["BillingConfigResponse"];
  * checkout, so a button would be a dead end by construction. Same discipline for an
  * unconfigured Price — the backend 400s, and the honest error is surfaced rather than
  * left as a dead spinner (D-M5-3's no-dead-affordance rule applied to failure states).
+ *
+ * A subscriber gets no choose-plan button at all (R9-349): a subscribe checkout always
+ * opens a NEW Stripe subscription, so a second one would bill alongside the first. Plan
+ * changes go through Manage subscription; the server 409s a plan checkout from a live
+ * subscriber, and a stale page that still posts one gets that said plainly.
  */
 
 type Busy = {
@@ -74,10 +79,19 @@ export function BillingPlans() {
       try {
         const { url } = await request();
         window.location.assign(url);
-      } catch {
+      } catch (err) {
         // The backend 400s an unconfigured Price. Say so plainly and clear the spinner:
-        // a stuck spinner is the dead end this rule exists to prevent.
-        setError(t("checkoutUnavailable"));
+        // a stuck spinner is the dead end this rule exists to prevent. A 409 on a plan
+        // means a subscription already exists (R9-349), which is not a passing fault.
+        const secondSubscription =
+          next.kind === "plan" && err instanceof ApiError && err.status === 409;
+        setError(
+          t(
+            secondSubscription
+              ? "secondSubscriptionRefused"
+              : "checkoutUnavailable",
+          ),
+        );
         setBusy(null);
       }
     },
@@ -120,6 +134,7 @@ export function BillingPlans() {
   if (config === null) return null;
 
   const packExpiry = config.packs[0]?.expiry_months ?? 0;
+  const subscribed = planCode !== "free";
 
   return (
     <>
@@ -152,8 +167,9 @@ export function BillingPlans() {
                   </p>
                 </div>
                 {/* Free is a tier, not a purchase: the backend 400s it, so it never
-                    gets a button (D-M5-4). The current plan is managed via the portal. */}
-                {plan.monthly_price_credits > 0 && !current ? (
+                    gets a button (D-M5-4). A subscriber manages every plan change via
+                    the portal, never a second checkout (R9-349). */}
+                {plan.monthly_price_credits > 0 && !current && !subscribed ? (
                   <Button
                     disabled={busy !== null}
                     onClick={() => subscribe(plan.code)}
@@ -181,7 +197,16 @@ export function BillingPlans() {
             : t("planRenewalNoteNoPacks")}
         </p>
 
-        {planCode !== "free" ? (
+        {subscribed ? (
+          <p
+            className="type-caption mt-3 text-muted-foreground"
+            data-slot="plan-change-note"
+          >
+            {t("planChangeNote")}
+          </p>
+        ) : null}
+
+        {subscribed ? (
           <Button
             variant="outline"
             className="mt-4 self-start"

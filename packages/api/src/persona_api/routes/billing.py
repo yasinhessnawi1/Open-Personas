@@ -140,6 +140,29 @@ async def get_billing_config(
     )
 
 
+_SECOND_SUBSCRIPTION_DETAIL = (
+    "you already have a subscription; change plans through Manage subscription, "
+    "or cancel it there first"
+)
+
+
+def _refuse_a_second_subscription(request: Request, *, user_id: str) -> None:
+    """409 while the caller already has a live paid subscription (R9-349).
+
+    A subscribe Checkout Session always creates a NEW Stripe subscription on the
+    customer; it never replaces one. Without this a Plus subscriber who picked Pro got
+    a second subscription, ``bind_subscription`` overwrote the stored id, and the first
+    kept billing with nothing in the app pointing at it. Decided from the stored row,
+    before any Stripe call, so a refused request opens nothing. Packs do not come
+    through here: they are one-off payments, never a subscription.
+    """
+    row = subscription_service.get_subscription(request.app.state.rls_engine, user_id=user_id)
+    if subscription_service.has_live_subscription(row):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail=_SECOND_SUBSCRIPTION_DETAIL
+        )
+
+
 @router.post("/checkout", response_model=CheckoutSessionResponse)
 async def create_checkout(
     request: Request,
@@ -151,9 +174,10 @@ async def create_checkout(
     Resolves the plan's Stripe Price id from config (400 if the plan is not purchasable /
     the owner has not configured its Price id), reuses-or-creates the caller's ONE Stripe
     customer (stored on their own RLS-scoped ``subscription`` row), and returns the hosted
-    checkout url with Stripe Tax on. 404 when billing is disabled; 401 unauthenticated.
-    The session is bound to the caller's customer, so a user can never check out for
-    another tenant.
+    checkout url with Stripe Tax on. 404 when billing is disabled; 401 unauthenticated;
+    409 while the caller already has a live subscription (R9-349: plan changes go through
+    the portal). The session is bound to the caller's customer, so a user can never check
+    out for another tenant.
     """
     gateway = require_billing_gateway(request)
     config = request.app.state.config
@@ -163,6 +187,7 @@ async def create_checkout(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"plan {body.plan_code!r} is not purchasable (no Stripe Price configured)",
         )
+    _refuse_a_second_subscription(request, user_id=user.id)
     customer_id = _stripe_call(
         "resolve_customer",
         lambda: subscription_service.resolve_stripe_customer(

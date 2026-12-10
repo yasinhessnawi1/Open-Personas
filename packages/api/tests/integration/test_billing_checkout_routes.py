@@ -9,6 +9,7 @@ community / flag-off → 404; the customer is stored on the CALLER's row only.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import pytest
@@ -16,6 +17,7 @@ from fastapi.testclient import TestClient
 from persona_api.app import create_app
 from persona_api.auth import AuthenticatedUser
 from persona_api.config import APIConfig, Edition
+from persona_api.services import subscription_service
 from sqlalchemy import text
 
 if TYPE_CHECKING:
@@ -216,6 +218,132 @@ def test_checkout_is_scoped_to_the_caller(migrated_engine: Engine) -> None:
     with migrated_engine.begin() as conn:
         u2_row = conn.execute(text("SELECT 1 FROM subscription WHERE user_id = 'u2'")).first()
     assert u2_row is None  # u1's checkout never touched u2
+
+
+# --- one subscription per user (R9-349) ----------------------------------------
+#
+# A subscribe Checkout Session always creates a NEW Stripe subscription. The rows below
+# are written by the same store calls the webhook handlers use, so the route is judged
+# on the states the lifecycle really leaves behind.
+
+
+def _subscribe(engine: Engine, client: TestClient, uid: str = "u1") -> None:
+    """Checkout once, then bind the subscription the way checkout.session.completed does."""
+    assert (
+        client.post(
+            "/v1/billing/checkout", headers=_auth(uid), json={"plan_code": "plus"}
+        ).status_code
+        == 200
+    )
+    subscription_service.bind_subscription(
+        engine, user_id=uid, stripe_subscription_id=f"sub_{uid}", status="active"
+    )
+
+
+def _plan_lands(engine: Engine, *, status: str, cancel_at_period_end: bool = False) -> None:
+    """customer.subscription.updated: the plan, status and period reach the row."""
+    start = datetime(2026, 12, 1, tzinfo=UTC)
+    subscription_service.apply_subscription_update(
+        engine,
+        user_id="u1",
+        plan_code="plus",
+        status=status,
+        current_period_start=start,
+        current_period_end=start + timedelta(days=31),
+        cancel_at_period_end=cancel_at_period_end,
+    )
+
+
+def test_a_subscriber_cannot_check_out_a_second_plan(migrated_engine: Engine) -> None:
+    gateway = _FakeGateway()
+    client = _make_client(migrated_engine, gateway=gateway)
+    _seed_user(migrated_engine, "u1")
+    _subscribe(migrated_engine, client)
+    _plan_lands(migrated_engine, status="active")
+
+    resp = client.post("/v1/billing/checkout", headers=_auth("u1"), json={"plan_code": "pro"})
+
+    assert resp.status_code == 409
+    assert "Manage subscription" in resp.json()["detail"]
+    assert len(gateway.checkout_calls) == 1  # only the first subscription's session
+    with migrated_engine.begin() as conn:
+        bound = conn.execute(
+            text("SELECT stripe_subscription_id FROM subscription WHERE user_id = 'u1'")
+        ).scalar_one()
+    assert bound == "sub_u1"  # the stored subscription was not touched
+
+
+def test_a_second_checkout_is_refused_before_the_plan_lands(migrated_engine: Engine) -> None:
+    """The id is bound but customer.subscription.updated has not set the plan yet."""
+    gateway = _FakeGateway()
+    client = _make_client(migrated_engine, gateway=gateway)
+    _seed_user(migrated_engine, "u1")
+    _subscribe(migrated_engine, client)
+
+    resp = client.post("/v1/billing/checkout", headers=_auth("u1"), json={"plan_code": "pro"})
+
+    assert resp.status_code == 409
+    assert len(gateway.checkout_calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("status", "cancel_at_period_end"),
+    [("past_due", False), ("active", True)],
+    ids=["past-due", "cancelling-at-period-end"],
+)
+def test_a_subscription_that_still_bills_refuses_a_second(
+    migrated_engine: Engine, status: str, cancel_at_period_end: bool
+) -> None:
+    gateway = _FakeGateway()
+    client = _make_client(migrated_engine, gateway=gateway)
+    _seed_user(migrated_engine, "u1")
+    _subscribe(migrated_engine, client)
+    _plan_lands(migrated_engine, status=status, cancel_at_period_end=cancel_at_period_end)
+
+    resp = client.post("/v1/billing/checkout", headers=_auth("u1"), json={"plan_code": "pro"})
+
+    assert resp.status_code == 409
+    assert len(gateway.checkout_calls) == 1
+
+
+def test_checkout_opens_again_once_the_subscription_has_ended(migrated_engine: Engine) -> None:
+    gateway = _FakeGateway()
+    client = _make_client(migrated_engine, gateway=gateway)
+    _seed_user(migrated_engine, "u1")
+    _subscribe(migrated_engine, client)
+    _plan_lands(migrated_engine, status="active")
+    subscription_service.mark_canceled(migrated_engine, user_id="u1")  # .deleted
+
+    resp = client.post("/v1/billing/checkout", headers=_auth("u1"), json={"plan_code": "pro"})
+
+    assert resp.status_code == 200
+    assert gateway.checkout_calls[1]["price_id"] == "price_pro_test"
+
+
+def test_one_users_subscription_does_not_block_another(migrated_engine: Engine) -> None:
+    gateway = _FakeGateway()
+    client = _make_client(migrated_engine, gateway=gateway)
+    _seed_user(migrated_engine, "u1")
+    _seed_user(migrated_engine, "u2")
+    _subscribe(migrated_engine, client, "u1")
+
+    resp = client.post("/v1/billing/checkout", headers=_auth("u2"), json={"plan_code": "plus"})
+
+    assert resp.status_code == 200
+
+
+def test_a_subscriber_can_still_buy_a_pack(migrated_engine: Engine) -> None:
+    """A pack is a one-off top-up for subscribers too; it opens no subscription."""
+    gateway = _FakeGateway()
+    client = _make_client(migrated_engine, gateway=gateway)
+    _seed_user(migrated_engine, "u1")
+    _subscribe(migrated_engine, client)
+    _plan_lands(migrated_engine, status="active")
+
+    resp = client.post("/v1/billing/checkout/pack", headers=_auth("u1"), json={"pack": "5"})
+
+    assert resp.status_code == 200
+    assert gateway.payg_calls[0]["price_id"] == "price_pack_5_test"
 
 
 # --- PAYG pack checkout (T4a) --------------------------------------------------
