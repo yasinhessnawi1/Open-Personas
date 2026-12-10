@@ -207,6 +207,13 @@ def _client(monkeypatch: pytest.MonkeyPatch) -> tuple[TestClient, _RecordingGate
         "resolve_stripe_customer",
         lambda *_a, **_kw: "cus_1",
     )
+    # A caller with no subscription row yet, so the R9-349 one-subscription guard lets
+    # the plan checkout through.
+    monkeypatch.setattr(
+        billing_routes.subscription_service,
+        "get_subscription",
+        lambda *_a, **_kw: None,
+    )
     return TestClient(app), gateway
 
 

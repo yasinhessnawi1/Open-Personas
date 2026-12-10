@@ -29,6 +29,7 @@ __all__ = [
     "bind_subscription",
     "ensure_subscription",
     "get_subscription",
+    "has_live_subscription",
     "mark_canceled",
     "mark_past_due",
     "resolve_stripe_customer",
@@ -59,6 +60,34 @@ def get_subscription(rls_engine: Engine, *, user_id: str) -> Mapping[str, object
     with rls_engine.begin() as conn:
         row = conn.execute(select(_sub_t).where(_sub_t.c.user_id == user_id)).mappings().first()
     return dict(row) if row is not None else None
+
+
+#: Stripe statuses after which a subscription no longer exists and never bills again.
+#: Every other status, including ``unpaid``, ``paused``, ``incomplete`` and any status
+#: Stripe adds later, counts as still there: the wrong answer on that side is a refused
+#: checkout the user can route through Manage subscription, the wrong answer on the
+#: other side is a second subscription charging the same card (R9-349).
+ENDED_SUBSCRIPTION_STATUSES: frozenset[str] = frozenset({"canceled", "incomplete_expired"})
+
+
+def has_live_subscription(row: Mapping[str, object] | None) -> bool:
+    """Whether the stored row holds a subscription that has not ended (R9-349).
+
+    A stored Stripe subscription id whose status is not an ended one. The plan alone
+    does not count: a late ``customer.subscription.updated`` after ``mark_canceled`` can
+    leave ``plus``/``active`` with no id, and reading that as live would hide every plan
+    button from someone the portal has nothing for. The status alone says nothing
+    either: the table defaults it to ``'active'`` for every row, subscriber or not. A
+    cancellation at period end keeps ``active`` until the period ends;
+    ``customer.subscription.deleted`` then clears the id (``mark_canceled``).
+
+    This is the Billing page's hint and the bind-over alarm's test. The checkout route
+    does not refuse on it: it asks Stripe, which also covers a subscription whose id
+    has not reached the row yet.
+    """
+    if row is None or not row.get("stripe_subscription_id"):
+        return False
+    return str(row.get("status") or "") not in ENDED_SUBSCRIPTION_STATUSES
 
 
 def set_stripe_customer(rls_engine: Engine, *, user_id: str, customer_id: str) -> str:

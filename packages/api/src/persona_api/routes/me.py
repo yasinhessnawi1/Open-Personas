@@ -137,6 +137,7 @@ async def get_wallet(
         ),
         cancel_at_period_end=(bool(sub.get("cancel_at_period_end")) if sub is not None else False),
         subscription_status=str(sub.get("status") or "active") if sub is not None else "active",
+        has_live_subscription=subscription_service.has_live_subscription(sub),
     )
 
 

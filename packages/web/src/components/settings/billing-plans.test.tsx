@@ -19,6 +19,7 @@ import { render, screen, waitFor } from "@testing-library/react";
 import { NextIntlClientProvider } from "next-intl";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import messages from "@/i18n/messages/en.json";
+import { ApiError } from "@/lib/api/client";
 import { BillingPlans } from "./billing-plans";
 
 const apiGet = vi.fn();
@@ -71,7 +72,11 @@ function ok(data: unknown) {
   return { response: new Response(null, { status: 200 }), data };
 }
 
-function setup(planCode = "free", catalog: typeof CATALOG = CATALOG) {
+function setup(
+  planCode = "free",
+  catalog: typeof CATALOG = CATALOG,
+  hasLiveSubscription = planCode !== "free",
+) {
   apiGet.mockImplementation((path: string) =>
     Promise.resolve(
       path === "/v1/billing/config"
@@ -80,6 +85,7 @@ function setup(planCode = "free", catalog: typeof CATALOG = CATALOG) {
             total_balance: 500,
             allowance_balance: 500,
             plan_code: planCode,
+            has_live_subscription: hasLiveSubscription,
           }),
     ),
   );
@@ -275,6 +281,156 @@ describe("billing plans", () => {
     expect(
       document.querySelector('[data-slot="plan-cta"][data-plan="pro"]'),
     ).toBeNull();
+  });
+
+  it.each(["plus", "pro"])(
+    "offers a %s subscriber no checkout for another plan (R9-349)",
+    async (planCode) => {
+      // A subscribe checkout always opens a NEW Stripe subscription, so a button here
+      // would bill the subscriber twice. Plan changes go through the portal instead.
+      setup(planCode);
+      renderPlans();
+      await waitFor(() =>
+        expect(
+          document.querySelector('[data-slot="plan-change-note"]')?.textContent,
+        ).toBe(messages.billing.planChangeNote),
+      );
+      expect(document.querySelectorAll('[data-slot="plan-cta"]').length).toBe(
+        0,
+      );
+      expect(
+        document.querySelector('[data-slot="manage-subscription"]'),
+      ).not.toBeNull();
+      // Packs are one-off top-ups, still on offer to a subscriber and still behind
+      // the immediate-start box, which now appears once: beside the packs only.
+      expect(purchaseButtons().length).toBe(CATALOG.packs.length);
+      expect(
+        document.querySelectorAll('[data-slot="immediate-start-consent"]')
+          .length,
+      ).toBe(1);
+      expect(purchaseButtons().every((b) => b.disabled)).toBe(true);
+      tickConsent();
+      await waitFor(() =>
+        expect(purchaseButtons().every((b) => !b.disabled)).toBe(true),
+      );
+    },
+  );
+
+  it("follows the server's live-subscription flag, not the plan code (R9-349)", async () => {
+    // Right after a checkout the row holds the subscription while its plan still reads
+    // free; the server says it is live, so no second checkout is offered.
+    setup("free", CATALOG, true);
+    renderPlans();
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-slot="plan-change-note"]')?.textContent,
+      ).toBe(messages.billing.planChangeNote),
+    );
+    expect(document.querySelectorAll('[data-slot="plan-cta"]').length).toBe(0);
+    expect(
+      document.querySelector('[data-slot="manage-subscription"]'),
+    ).not.toBeNull();
+  });
+
+  it("treats a stale paid plan with no live subscription as Free (R9-349)", async () => {
+    // A late webhook can leave plus on the row after the subscription ended. The server
+    // lets that checkout through, so the page must offer it rather than send the user
+    // to a portal with nothing to manage.
+    setup("plus", CATALOG, false);
+    renderPlans();
+    await waitFor(() =>
+      expect(
+        Array.from(document.querySelectorAll('[data-slot="plan-cta"]')).map(
+          (el) => el.getAttribute("data-plan"),
+        ),
+      ).toEqual(["plus", "pro"]),
+    );
+    expect(document.querySelector('[data-slot="plan-change-note"]')).toBeNull();
+    expect(
+      document.querySelector('[data-plan="free"][data-current="true"]'),
+    ).not.toBeNull();
+    expect(
+      document.querySelector('[data-plan="plus"][data-current="true"]'),
+    ).toBeNull();
+  });
+
+  it("offers a free user every paid plan and no plan-change note", async () => {
+    setup("free");
+    renderPlans();
+    await waitFor(() =>
+      expect(document.querySelectorAll('[data-slot="plan-cta"]').length).toBe(
+        2,
+      ),
+    );
+    expect(
+      Array.from(document.querySelectorAll('[data-slot="plan-cta"]')).map(
+        (el) => el.getAttribute("data-plan"),
+      ),
+    ).toEqual(["plus", "pro"]);
+    expect(document.querySelector('[data-slot="plan-change-note"]')).toBeNull();
+  });
+
+  it("says plainly when the server refuses a second subscription", async () => {
+    // A stale page (the subscription landed after it loaded) can still post a plan
+    // checkout; the server answers 409 and nothing is charged.
+    setup("free");
+    apiPost.mockResolvedValue({
+      response: new Response(null, { status: 409 }),
+      error: { detail: "you already have a subscription" },
+    });
+    renderPlans();
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-slot="plan-cta"][data-plan="pro"]'),
+      ).not.toBeNull(),
+    );
+    tickConsent();
+    (
+      document.querySelector(
+        '[data-slot="plan-cta"][data-plan="pro"]',
+      ) as HTMLButtonElement
+    ).click();
+
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-slot="billing-error"]')?.textContent,
+      ).toBe(messages.billing.secondSubscriptionRefused),
+    );
+    expect(assign).not.toHaveBeenCalled();
+  });
+
+  it("keeps the generic copy for any other checkout failure", async () => {
+    setup("free");
+    apiPost.mockRejectedValue(
+      new ApiError(
+        400,
+        { detail: "not purchasable" },
+        {
+          limit: null,
+          remaining: null,
+          reset: null,
+          retryAfter: null,
+        },
+      ),
+    );
+    renderPlans();
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-slot="plan-cta"][data-plan="plus"]'),
+      ).not.toBeNull(),
+    );
+    tickConsent();
+    (
+      document.querySelector(
+        '[data-slot="plan-cta"][data-plan="plus"]',
+      ) as HTMLButtonElement
+    ).click();
+
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-slot="billing-error"]')?.textContent,
+      ).toBe(messages.billing.checkoutUnavailable),
+    );
   });
 
   it("posts the plan code and the immediate-start request, never a price", async () => {

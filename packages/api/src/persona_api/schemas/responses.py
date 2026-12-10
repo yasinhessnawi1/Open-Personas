@@ -715,6 +715,10 @@ class WalletResponse(_Output):
     #: ``active`` | ``past_due`` | … — the subscription lifecycle state. A caller with
     #: no subscription row reports ``active`` (a free user is not "past due").
     subscription_status: str = "active"
+    #: Whether the stored row holds a subscription id that has not ended (R9-349): the
+    #: Billing page then offers no plan checkout, only Manage subscription. The row-based
+    #: hint; the checkout route asks Stripe itself before it refuses anything.
+    has_live_subscription: bool = False
 
 
 class PlanOut(_Output):

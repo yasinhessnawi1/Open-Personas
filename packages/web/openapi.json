@@ -5284,7 +5284,7 @@
       "post": {
         "tags": ["billing"],
         "summary": "Create Checkout",
-        "description": "Start a subscribe Checkout Session for the caller's own account (Spec M4, T2b).\n\nResolves the plan's Stripe Price id from config (400 if the plan is not purchasable /\nthe owner has not configured its Price id), reuses-or-creates the caller's ONE Stripe\ncustomer (stored on their own RLS-scoped ``subscription`` row), and returns the hosted\ncheckout url with Stripe Tax on. 404 when billing is disabled; 401 unauthenticated.\nThe session is bound to the caller's customer, so a user can never check out for\nanother tenant.\n\nThe body must carry ``immediate_start_consent: true`` (422 otherwise); the request is\nstamped on the session with the time it arrived here (D-OWNER-12-10-b, ruling 7).",
+        "description": "Start a subscribe Checkout Session for the caller's own account (Spec M4, T2b).\n\nResolves the plan's Stripe Price id from config (400 if the plan is not purchasable /\nthe owner has not configured its Price id), reuses-or-creates the caller's ONE Stripe\ncustomer (stored on their own RLS-scoped ``subscription`` row), and returns the hosted\ncheckout url with Stripe Tax on. 404 when billing is disabled; 401 unauthenticated;\n409 while Stripe shows the caller a subscription that can still bill (R9-349; it is\nmanaged or cancelled in the portal). The session is bound to the caller's customer,\nso a user can never check out for another tenant.\n\nThe body must carry ``immediate_start_consent: true`` (422 otherwise); the request is\nstamped on the session with the time it arrived here (D-OWNER-12-10-b, ruling 7). The\n422 comes from the request schema, so it is decided before the 409 guard, whose\nsubscription list is the first Stripe call and comes before any customer or session.",
         "operationId": "create_checkout_v1_billing_checkout_post",
         "requestBody": {
           "content": {
@@ -11135,6 +11135,11 @@
             "type": "string",
             "title": "Subscription Status",
             "default": "active"
+          },
+          "has_live_subscription": {
+            "type": "boolean",
+            "title": "Has Live Subscription",
+            "default": false
           }
         },
         "additionalProperties": false,

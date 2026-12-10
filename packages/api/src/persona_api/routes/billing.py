@@ -43,7 +43,7 @@ from persona_api.schemas import (
 from persona_api.services import subscription_service
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
 _T = TypeVar("_T")
 
@@ -142,6 +142,68 @@ async def get_billing_config(
     )
 
 
+_SECOND_SUBSCRIPTION_DETAIL = (
+    "you already have a subscription; manage or cancel it in Manage subscription "
+    "before choosing a plan here"
+)
+
+
+def _row_claims_a_subscription(row: Mapping[str, object] | None) -> bool:
+    """The row says a subscription is still on: a stored id or a paid plan, not ended.
+
+    Wider than ``has_live_subscription`` on purpose: it only decides whether a checkout
+    Stripe lets through is worth a WARNING about the row (a stale paid plan with no id is
+    exactly such a row), never whether to refuse.
+    """
+    if row is None:
+        return False
+    claims = bool(row.get("stripe_subscription_id")) or (
+        str(row.get("plan_code") or "free") != "free"
+    )
+    status_ = str(row.get("status") or "")
+    return claims and status_ not in subscription_service.ENDED_SUBSCRIPTION_STATUSES
+
+
+def _refuse_a_second_subscription(
+    request: Request, gateway: StripeGateway, *, user_id: str
+) -> None:
+    """409 while the caller already has a subscription that can bill (R9-349).
+
+    A subscribe Checkout Session always creates a NEW Stripe subscription on the
+    customer; it never replaces one. Without this a Plus subscriber who picked Pro got
+    a second subscription, ``bind_subscription`` overwrote the stored id, and the first
+    kept billing with nothing in the app pointing at it.
+
+    Stripe decides, not the stored row: the row lags the webhooks (a refusal from it
+    alone races them) and can go stale (a refusal from it alone could lock a user out
+    for good). So with a stored customer the gateway lists that customer's
+    subscriptions; any one not ended refuses. A row that claims a live subscription
+    Stripe does not have is logged and let through. No customer yet means nothing at
+    Stripe can bill. A Stripe error is the route's usual 502, with no checkout opened.
+    Packs do not come through here: they are one-off payments, never a subscription.
+    """
+    row = subscription_service.get_subscription(request.app.state.rls_engine, user_id=user_id)
+    customer_id = str(row.get("stripe_customer_id") or "") if row is not None else ""
+    if not customer_id:
+        return
+    live = _stripe_call(
+        "list_live_subscriptions",
+        lambda: gateway.list_live_subscription_ids(customer_id=customer_id),
+    )
+    if live:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail=_SECOND_SUBSCRIPTION_DETAIL
+        )
+    if _row_claims_a_subscription(row):
+        stored = str(row.get("stripe_subscription_id") or "") if row is not None else ""
+        _log.warning(
+            "checkout: the stored row claims a live subscription Stripe does not have; "
+            "proceeding (user {user_id}, stored subscription {stored})",
+            user_id=user_id,
+            stored=stored or "none",
+        )
+
+
 @router.post("/checkout", response_model=CheckoutSessionResponse)
 async def create_checkout(
     request: Request,
@@ -153,12 +215,15 @@ async def create_checkout(
     Resolves the plan's Stripe Price id from config (400 if the plan is not purchasable /
     the owner has not configured its Price id), reuses-or-creates the caller's ONE Stripe
     customer (stored on their own RLS-scoped ``subscription`` row), and returns the hosted
-    checkout url with Stripe Tax on. 404 when billing is disabled; 401 unauthenticated.
-    The session is bound to the caller's customer, so a user can never check out for
-    another tenant.
+    checkout url with Stripe Tax on. 404 when billing is disabled; 401 unauthenticated;
+    409 while Stripe shows the caller a subscription that can still bill (R9-349; it is
+    managed or cancelled in the portal). The session is bound to the caller's customer,
+    so a user can never check out for another tenant.
 
     The body must carry ``immediate_start_consent: true`` (422 otherwise); the request is
-    stamped on the session with the time it arrived here (D-OWNER-12-10-b, ruling 7).
+    stamped on the session with the time it arrived here (D-OWNER-12-10-b, ruling 7). The
+    422 comes from the request schema, so it is decided before the 409 guard, whose
+    subscription list is the first Stripe call and comes before any customer or session.
     """
     consent = ImmediateStartConsent(given_at=datetime.now(UTC))
     gateway = require_billing_gateway(request)
@@ -169,6 +234,7 @@ async def create_checkout(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"plan {body.plan_code!r} is not purchasable (no Stripe Price configured)",
         )
+    _refuse_a_second_subscription(request, gateway, user_id=user.id)
     customer_id = _stripe_call(
         "resolve_customer",
         lambda: subscription_service.resolve_stripe_customer(

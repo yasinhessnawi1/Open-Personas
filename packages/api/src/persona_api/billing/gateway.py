@@ -285,6 +285,29 @@ class StripeGateway:
         )
         return session.url or ""
 
+    def list_live_subscription_ids(self, *, customer_id: str) -> list[str]:
+        """The ids of the customer's subscriptions that still exist and can bill (R9-349).
+
+        Stripe, not the stored row, is the authority on whether a subscribe checkout
+        would bill alongside an existing subscription: the row lags the webhooks and can
+        go stale. Lists every status (``status="all"``) and drops only the ended ones,
+        the same rule the account eraser uses, so ``past_due``, ``unpaid``, ``paused``
+        and ``incomplete`` all count. Any SDK error propagates; the route turns it into
+        its 502 and opens no checkout.
+        """
+        from persona_api.services.subscription_service import (  # noqa: PLC0415
+            ENDED_SUBSCRIPTION_STATUSES,
+        )
+
+        listed = self._client.subscriptions.list(
+            params={"customer": customer_id, "status": "all", "limit": 100}
+        )
+        return [
+            sub.id
+            for sub in listed.auto_paging_iter()
+            if sub.status not in ENDED_SUBSCRIPTION_STATUSES
+        ]
+
     def create_portal_session(self, *, customer_id: str, return_url: str) -> str:
         """A Stripe billing-portal session; return its url (Spec M4, T2b).
 
