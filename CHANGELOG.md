@@ -27,10 +27,12 @@ Per-spec entries are added by the close-out phase of each spec.
   sex life or orientation, ethnic origin, union membership, genetic or biometric data),
   that your personas process what you tell them to hold the conversation and remember it,
   and how to delete it. You choose I agree or Not now. Not now still lets you chat, and asks
-  you not to share such information. Your answer, its time and the version of the wording
-  are kept on your account, so deleting your account deletes them too. Settings shows the
-  answer and changes it in one click either way. Telegram and the other connected channels
-  never wait on it. Hosted service only; the community edition does not ask.
+  you not to share such information. Nothing is sent until your answer is known. Your
+  answer, its time and the version of the wording are kept on your account, and every
+  earlier answer is kept beside it, so it shows what you had agreed to at any time; deleting
+  your account deletes all of them. Settings shows the same explanation and your answer,
+  and changes it in one click either way. Telegram and the other connected channels never
+  wait on it. Hosted service only; the community edition does not ask.
 - **Voice runs on Linux arm64 and builds as a linux/arm64 image.** A community edition on a
   Raspberry Pi 5, an Ampere or a Graviton host can now install voice with `uv sync` or
   `pip install persona-voice`. The voice activity detector is the same Silero v5.1 model,

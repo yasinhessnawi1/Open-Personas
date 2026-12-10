@@ -239,6 +239,23 @@ def test_the_sensitive_data_answer_is_stored_read_back_and_changed(client: TestC
     assert withdrawn.json()["sensitive_data_consent"] == "declined"
     assert withdrawn.json()["sensitive_data_consent_at"] >= read["sensitive_data_consent_at"]
 
+    # Both answers are in the history, written through the app role under the caller's RLS.
+    import os
+
+    su = make_rls_engine(os.environ["DATABASE_URL"])
+    try:
+        with su.connect() as conn:
+            history = conn.execute(
+                text(
+                    "SELECT choice FROM sensitive_data_consent_history "
+                    "WHERE owner_id = :u ORDER BY answered_at"
+                ),
+                {"u": uid},
+            ).all()
+    finally:
+        su.dispose()
+    assert [r[0] for r in history] == ["agreed", "declined"]
+
 
 def test_the_database_refuses_any_other_answer(client: TestClient) -> None:
     """The request schema refuses it first; the CHECK is the second, independent guard."""

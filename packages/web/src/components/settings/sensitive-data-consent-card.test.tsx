@@ -7,11 +7,20 @@
  * answer and its date, so the user can see what is on record.
  */
 
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { NextIntlClientProvider } from "next-intl";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import messages from "@/i18n/messages/en.json";
-import { SENSITIVE_DATA_CONSENT_VERSION } from "@/lib/sensitive-data-consent";
+import {
+  publishSensitiveDataAnswer,
+  SENSITIVE_DATA_CONSENT_VERSION,
+} from "@/lib/sensitive-data-consent";
 import { SensitiveDataConsentCard } from "./sensitive-data-consent-card";
 
 const apiGet = vi.fn();
@@ -65,12 +74,12 @@ afterEach(() => {
 });
 
 describe("sensitive-data consent card", () => {
-  it("shows the same explanation the dialog shows", async () => {
+  it("shows the same explanation the dialog shows, Not now note included", async () => {
     apiGet.mockResolvedValue(ok(AGREED));
     renderCard();
     await waitFor(() => expect(card()).not.toBeNull());
     const text = card()?.textContent ?? "";
-    for (const key of ["what", "why", "delete"] as const) {
+    for (const key of ["what", "why", "delete", "notNowNote"] as const) {
       expect(text).toContain(messages.sensitiveData[key]);
     }
   });
@@ -133,9 +142,23 @@ describe("sensitive-data consent card", () => {
       screen.getByRole("button", { name: "Withdraw my consent" }),
     );
 
-    await waitFor(() =>
-      expect(screen.getByText(messages.sensitiveData.saveFailed)).toBeTruthy(),
-    );
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe(messages.sensitiveData.saveFailed);
     expect(card()?.textContent).toMatch(/You agreed on/);
+  });
+
+  it("shows an answer given in the dialog during the same session", async () => {
+    apiGet.mockResolvedValue(ok(profile()));
+    renderCard();
+    await waitFor(() => expect(card()).not.toBeNull());
+    expect(card()?.textContent).toContain(messages.sensitiveData.statusNone);
+
+    act(() => publishSensitiveDataAnswer(AGREED));
+
+    await waitFor(() => expect(card()?.textContent).toMatch(/You agreed on/));
+    expect(
+      screen.getByRole("button", { name: "Withdraw my consent" }),
+    ).toBeTruthy();
+    expect(apiGet).toHaveBeenCalledTimes(1);
   });
 });

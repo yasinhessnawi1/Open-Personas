@@ -8,16 +8,21 @@ answer, its time and the id of the wording the user saw, on the user's own row:
 - the choice and the wording id come from the request; the time is the server's;
 - the profile read returns all three, so the web knows whether to ask;
 - either answer can replace the other in one request (Article 7(3): withdrawing is as
-  easy as giving);
-- an unknown choice or a malformed wording id is a 422 and nothing is written;
-- the record lives on ``users``, so the account erasure's row delete takes it with it.
+  easy as giving), and every answer is appended to a history in the same write, so what
+  the user had agreed to between two answers stays provable (Article 7(1));
+- an unknown choice, or a wording id the server does not know, is a 422 and nothing is
+  written; the web's own id is one the server knows;
+- the latest answer lives on ``users`` and the history cascades from it, so the account
+  erasure's row delete takes both.
 
 No database: the user service is monkeypatched, or run on an in-memory SQLite ``users``.
 """
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -25,17 +30,25 @@ from fastapi.testclient import TestClient
 from persona_api.app import create_app
 from persona_api.auth import AuthenticatedUser
 from persona_api.config import APIConfig
-from persona_api.db.models import metadata, users
+from persona_api.db.community import build_community_metadata
+from persona_api.db.models import sensitive_data_consent_history, users
 from persona_api.routes import me as me_routes
 from persona_api.schemas import SensitiveDataConsentRequest
+from persona_api.sensitive_data import (
+    CURRENT_SENSITIVE_DATA_VERSION,
+    KNOWN_SENSITIVE_DATA_VERSIONS,
+)
 from persona_api.services import user_service
 from pydantic import ValidationError
-from sqlalchemy import DateTime, Text, create_engine, insert
+from sqlalchemy import DateTime, Text, create_engine, insert, select
 
 _DB = "postgresql+psycopg://super@localhost/persona_shell"
 _APP_DB = "postgresql+psycopg://persona_app@localhost/persona_shell"
 _AUTH = {"Authorization": "Bearer u1"}
-_VERSION = "sensitive-data-2026-12-10"
+_VERSION = CURRENT_SENSITIVE_DATA_VERSION
+_WEB_CONSTANT = (
+    Path(__file__).resolve().parents[4] / "web" / "src" / "lib" / "sensitive-data-consent.ts"
+)
 
 
 async def _verify(token: str) -> AuthenticatedUser:
@@ -88,11 +101,12 @@ def test_both_answers_are_accepted(choice: str) -> None:
         {"choice": "agreed", "wording_version": ""},
         {"choice": "agreed", "wording_version": "x" * 41},
         {"choice": "agreed", "wording_version": "Has Spaces"},
+        {"choice": "agreed", "wording_version": "sensitive-data-2020-01-01"},
         {"choice": "agreed", "wording_version": _VERSION, "consent_at": "2020-01-01"},
     ],
 )
 def test_a_malformed_answer_is_refused(body: dict[str, object]) -> None:
-    """The time is never the client's to set, and the wording id is a short slug."""
+    """The time is never the client's to set, and the wording id must be a known one."""
     with pytest.raises(ValidationError):
         SensitiveDataConsentRequest.model_validate(body)
 
@@ -193,7 +207,12 @@ def test_the_profile_read_says_when_no_answer_is_recorded(
 @pytest.fixture
 def sqlite_users() -> Any:  # noqa: ANN401
     engine = create_engine("sqlite://")
-    metadata.create_all(engine, tables=[users])
+    # The community view: SQLite cannot run the Postgres ``gen_random_uuid()`` default.
+    community = build_community_metadata()
+    community.create_all(
+        engine,
+        tables=[community.tables["users"], community.tables["sensitive_data_consent_history"]],
+    )
     with engine.begin() as conn:
         conn.execute(insert(users).values(id="u1", email="u1@x.test"))
         conn.execute(insert(users).values(id="u2", email="u2@x.test"))
@@ -236,9 +255,9 @@ def test_withdrawing_is_one_call_like_giving(sqlite_users: Any) -> None:  # noqa
 # --- where it lives: erased with the account ------------------------------------------------
 
 
-def test_the_record_lives_on_the_users_row_and_nowhere_else() -> None:
-    """The account erasure deletes the ``users`` row (its ``row`` step), so a record kept
-    there goes with the account. A copy in another table would need its own erasure."""
+def test_the_latest_answer_lives_on_the_users_row() -> None:
+    """The account erasure deletes the ``users`` row (its ``row`` step), so the latest
+    answer goes with the account; the history cascades from that row (migration contract)."""
     names = (
         "sensitive_data_consent",
         "sensitive_data_consent_at",
@@ -251,11 +270,79 @@ def test_the_record_lives_on_the_users_row_and_nowhere_else() -> None:
     at_type = users.c["sensitive_data_consent_at"].type
     assert isinstance(at_type, DateTime)
     assert at_type.timezone is True
-    elsewhere = [
-        f"{table.name}.{column.name}"
-        for table in metadata.sorted_tables
-        if table.name != "users"
-        for column in table.columns
-        if column.name.startswith("sensitive_data_consent")
+
+
+# --- the history: every answer, in order (Article 7(1)) ---------------------------------
+
+
+def _history(engine: Any, owner: str) -> list[tuple[str, str, datetime]]:  # noqa: ANN401
+    t = sensitive_data_consent_history.c
+    with engine.connect() as conn:
+        rows = conn.execute(
+            select(t.choice, t.wording_version, t.answered_at)
+            .where(t.owner_id == owner)
+            .order_by(t.answered_at)
+        ).all()
+    return [(r[0], r[1], _moment(r[2])) for r in rows]
+
+
+def test_every_answer_is_kept_in_order_beside_the_latest(sqlite_users: Any) -> None:  # noqa: ANN401
+    """The users row shows only the latest; the history shows the user had agreed between."""
+    times = [datetime(2026, 12, d, 9, 0, tzinfo=UTC) for d in (10, 11, 12)]
+    for choice, at in zip(("agreed", "declined", "agreed"), times, strict=True):
+        user_service.record_sensitive_data_consent(
+            sqlite_users, user_id="u1", choice=choice, wording_version=_VERSION, at=at
+        )
+
+    assert _history(sqlite_users, "u1") == [
+        ("agreed", _VERSION, times[0]),
+        ("declined", _VERSION, times[1]),
+        ("agreed", _VERSION, times[2]),
     ]
-    assert elsewhere == []
+    assert _history(sqlite_users, "u2") == []
+
+
+def test_no_history_is_written_for_a_user_row_that_is_not_there(
+    sqlite_users: Any,  # noqa: ANN401
+) -> None:
+    row = user_service.record_sensitive_data_consent(
+        sqlite_users,
+        user_id="ghost",
+        choice="agreed",
+        wording_version=_VERSION,
+        at=datetime(2026, 12, 10, tzinfo=UTC),
+    )
+    assert row is None
+    assert _history(sqlite_users, "ghost") == []
+
+
+# --- the wording ids: the server knows the one the web shows ---------------------------------
+
+
+def test_the_webs_wording_id_is_one_the_server_accepts() -> None:
+    """The web sends its constant with every answer; were it missing here, every answer from
+    the dialog and the Settings card would be a 422."""
+    source = _WEB_CONSTANT.read_text(encoding="utf-8")
+    match = re.search(r'SENSITIVE_DATA_CONSENT_VERSION = "([^"]+)"', source)
+    assert match is not None, "the web constant moved: update this test's path"
+    assert match.group(1) in KNOWN_SENSITIVE_DATA_VERSIONS
+    assert match.group(1) == CURRENT_SENSITIVE_DATA_VERSION
+
+
+def test_the_route_refuses_an_unknown_wording_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[object] = []
+    monkeypatch.setattr(
+        me_routes.user_service,
+        "record_sensitive_data_consent",
+        lambda *_a, **kw: calls.append(kw),
+    )
+
+    r = _client().put(
+        "/v1/me/sensitive-data-consent",
+        json={"choice": "agreed", "wording_version": "sensitive-data-1999-01-01"},
+        headers=_AUTH,
+    )
+
+    assert r.status_code == 422
+    assert r.json()["error"] == "validation_error"
+    assert calls == []

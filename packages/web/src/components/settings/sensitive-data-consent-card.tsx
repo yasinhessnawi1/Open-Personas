@@ -9,8 +9,10 @@ import { unwrap } from "@/lib/api/client";
 import type { components } from "@/lib/api/schema";
 import { useApi } from "@/lib/api/use-api";
 import {
+  publishSensitiveDataAnswer,
   SENSITIVE_DATA_CONSENT_VERSION,
   type SensitiveDataChoice,
+  subscribeSensitiveDataAnswer,
 } from "@/lib/sensitive-data-consent";
 
 type Profile = components["schemas"]["UserProfileResponse"];
@@ -48,6 +50,27 @@ export function SensitiveDataConsentCard() {
     };
   }, [api]);
 
+  // An answer recorded elsewhere in this session (the first-message dialog) shows here at
+  // once, and so does this card's own: both publish what the api recorded.
+  useEffect(
+    () =>
+      subscribeSensitiveDataAnswer((record) =>
+        setProfile((current) =>
+          current === null
+            ? current
+            : {
+                ...current,
+                sensitive_data_consent: record.sensitive_data_consent ?? null,
+                sensitive_data_consent_at:
+                  record.sensitive_data_consent_at ?? null,
+                sensitive_data_consent_version:
+                  record.sensitive_data_consent_version ?? null,
+              },
+        ),
+      ),
+    [],
+  );
+
   const answer = useCallback(
     async (choice: SensitiveDataChoice) => {
       setBusy(true);
@@ -59,6 +82,7 @@ export function SensitiveDataConsentCard() {
           }),
         );
         setProfile(updated);
+        publishSensitiveDataAnswer(updated);
       } catch {
         setError(t("saveFailed"));
       } finally {
@@ -120,7 +144,11 @@ export function SensitiveDataConsentCard() {
         ) : null}
       </div>
       {error !== null ? (
-        <p className="type-caption mt-3" data-slot="sensitive-data-card-error">
+        <p
+          className="type-caption mt-3"
+          role="alert"
+          data-slot="sensitive-data-card-error"
+        >
           {error}
         </p>
       ) : null}

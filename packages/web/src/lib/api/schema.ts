@@ -5724,7 +5724,9 @@ export interface components {
      *     ``choice`` is ``agreed`` (explicit consent under GDPR Article 9(2)(a)) or ``declined``
      *     (the "Not now" button: the user may still chat and is asked not to share such data).
      *     ``wording_version`` is the id of the explanation the web showed, so the record names
-     *     exactly what was consented to. The time is the server's, never the client's.
+     *     exactly what was consented to; only an id in
+     *     :data:`persona_api.sensitive_data.KNOWN_SENSITIVE_DATA_VERSIONS` is accepted, so a record
+     *     never names a wording that does not exist. The time is the server's, never the client's.
      */
     SensitiveDataConsentRequest: {
       /**

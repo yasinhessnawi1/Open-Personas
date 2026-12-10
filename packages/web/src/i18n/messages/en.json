@@ -17,7 +17,7 @@
     "saveFailed": "We could not save your choice just now. Nothing changed. Try again in a moment.",
     "settingsLabel": "Sensitive information",
     "statusAgreed": "You agreed on {date}.",
-    "statusDeclined": "You chose Not now on {date}. Please don't share sensitive information with your personas.",
+    "statusDeclined": "You chose Not now on {date}.",
     "statusNone": "You have not answered yet.",
     "withdraw": "Withdraw my consent"
   },

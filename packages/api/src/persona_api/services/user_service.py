@@ -17,10 +17,12 @@ own app step, our DB the source of truth (Clerk auth-only). The name is optional
 from __future__ import annotations
 
 import unicodedata
+import uuid
 from typing import TYPE_CHECKING
 
-from sqlalchemy import text
+from sqlalchemy import insert, text
 
+from persona_api.db.models import sensitive_data_consent_history
 from persona_api.errors import AccountErasedError
 
 if TYPE_CHECKING:
@@ -195,18 +197,33 @@ def record_sensitive_data_consent(
 
     D-OWNER-12-10-b ruling 8. ``choice`` is ``agreed`` or ``declined`` (validated at the
     request boundary, and by a CHECK on Postgres); ``at`` is the server's time of the
-    answer and ``wording_version`` the id of the explanation shown. A later answer replaces
-    an earlier one in the same single write, so withdrawing is exactly as easy as giving
-    (GDPR Article 7(3)). Kept on the ``users`` row, so erasing the account erases it.
-    Dialect-safe (``UPDATE`` then re-``SELECT``) and scoped to ``WHERE id = :id``.
+    answer and ``wording_version`` the id of the explanation shown. The ``users`` columns
+    take the latest answer, so withdrawing is exactly as easy as giving (GDPR Article 7(3)),
+    and the same transaction appends it to ``sensitive_data_consent_history``, so what the
+    user had agreed to at any earlier time stays provable (Article 7(1)): both are written
+    or neither is. Both go with the account (the row, and the history's cascade).
+    Dialect-safe (``UPDATE``, ``INSERT`` with a client id, then re-``SELECT``); an absent
+    user row writes nothing.
     """
-    stmt = text(
+    latest = text(
         "UPDATE users SET sensitive_data_consent = :choice, "
         "sensitive_data_consent_at = :at, sensitive_data_consent_version = :version "
         "WHERE id = :id"
     )
     with engine.begin() as conn:
-        conn.execute(stmt, {"choice": choice, "at": at, "version": wording_version, "id": user_id})
+        updated = conn.execute(
+            latest, {"choice": choice, "at": at, "version": wording_version, "id": user_id}
+        ).rowcount
+        if updated:
+            conn.execute(
+                insert(sensitive_data_consent_history).values(
+                    id=str(uuid.uuid4()),
+                    owner_id=user_id,
+                    choice=choice,
+                    wording_version=wording_version,
+                    answered_at=at,
+                )
+            )
     return get_user_profile(engine, user_id=user_id)
 
 

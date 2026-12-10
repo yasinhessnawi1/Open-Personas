@@ -5,6 +5,7 @@ import { useTranslations } from "next-intl";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useAuth } from "@/auth";
 import type { AvatarPersona } from "@/components/persona/persona-avatar";
+import { useSensitiveDataReady } from "@/components/profile/sensitive-data-consent-gate";
 import { useMeEvent } from "@/components/providers/me-events-provider";
 import { useNotify } from "@/components/providers/notification-provider";
 import { buttonVariants } from "@/components/ui/button";
@@ -99,6 +100,9 @@ export function ChatWindow({
   personaLanguage?: string | null;
 }) {
   const t = useTranslations("chat");
+  // D-OWNER-12-10-b ruling 8: false while the hosted app has not yet learned the answer to
+  // the sensitive-data question (the gate's dialog asks it); always true where nothing asks.
+  const sensitiveDataReady = useSensitiveDataReady();
   // Every chat notification routes through useNotify (the single façade, D-35-10):
   // consequential events (a document landed / failed) persist in the bell;
   // transient validation passes persist:false so it toasts without the bell.
@@ -275,6 +279,8 @@ export function ChatWindow({
   async function submit() {
     const value = input.trim();
     if (!value || streaming) return;
+    // D-OWNER-12-10-b ruling 8: nothing is sent before the sensitive-data answer is known.
+    if (!sensitiveDataReady) return;
     if (attachmentsBlockSend(attach.attachedImages)) return;
 
     // Collect ImageRef[] from the success-state attachments. The mediaType
@@ -331,7 +337,10 @@ export function ChatWindow({
   const retryAllowed = turnRetryAllowed(turnError);
 
   const sendBlocked =
-    streaming || !input.trim() || attachmentsBlockSend(attach.attachedImages);
+    streaming ||
+    !sensitiveDataReady ||
+    !input.trim() ||
+    attachmentsBlockSend(attach.attachedImages);
 
   const onDocumentRemove = useCallback(
     async (docRef: string) => {

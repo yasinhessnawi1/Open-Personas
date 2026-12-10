@@ -14,7 +14,7 @@ import type { ReactNode } from "react";
 import { EDITION } from "@/auth/server";
 import { ToastProvider } from "@/components/patterns/toast";
 import { NameNudge } from "@/components/profile/name-nudge";
-import { SensitiveDataConsentDialog } from "@/components/profile/sensitive-data-consent-dialog";
+import { SensitiveDataConsentGate } from "@/components/profile/sensitive-data-consent-gate";
 import { ConfirmProvider } from "@/components/providers/confirm-provider";
 import { MeEventsProvider } from "@/components/providers/me-events-provider";
 import { MeLiveRefresh } from "@/components/providers/me-live-refresh";
@@ -85,48 +85,50 @@ export async function AppShell({
               untouched). Tracks in-progress detached chat turns so the
               conversation row + the global ActiveWorkBar advertise resumable work. */}
               <ActiveWorkProvider>
-                <div
-                  className={cn("flex min-h-svh", className)}
-                  data-slot="app-shell"
-                >
-                  <Sidebar data={data} />
-                  <div className="flex min-w-0 flex-1 flex-col">
-                    <ShellHeader data={data} />
-                    <main
-                      className="flex flex-1 flex-col"
-                      data-slot="app-shell-main"
-                    >
-                      {children}
-                    </main>
-                  </div>
-                  {/* F2 T23: single toast surface for the auth'd app. */}
-                  <ToastProvider />
-                  {/* Spec P6 (P6-D-6): low-balance-at-load — headless; reads
+                {/* D-OWNER-12-10-b ruling 8: the one-time sensitive-data question, asked
+                before the first message on the hosted service. The gate holds the composer
+                until the answer is known and opens its dialog while there is none to the
+                current wording; it never blocks a connector channel. */}
+                <SensitiveDataConsentGate enabled={EDITION === "cloud"}>
+                  <div
+                    className={cn("flex min-h-svh", className)}
+                    data-slot="app-shell"
+                  >
+                    <Sidebar data={data} />
+                    <div className="flex min-w-0 flex-1 flex-col">
+                      <ShellHeader data={data} />
+                      <main
+                        className="flex flex-1 flex-col"
+                        data-slot="app-shell-main"
+                      >
+                        {children}
+                      </main>
+                    </div>
+                    {/* F2 T23: single toast surface for the auth'd app. */}
+                    <ToastProvider />
+                    {/* Spec P6 (P6-D-6): low-balance-at-load — headless; reads
                 /v1/me/credits once per session and warns via useNotify(). */}
-                  <LowBalanceWatcher />
-                  {/* Spec 35 D-35-14: the ⌘K command palette, mounted once for the app. */}
-                  <CommandPalette data={data} />
-                  {/* Spec K6 (T5): the optional "what should we call you?" nudge —
+                    <LowBalanceWatcher />
+                    {/* Spec 35 D-35-14: the ⌘K command palette, mounted once for the app. */}
+                    <CommandPalette data={data} />
+                    {/* Spec K6 (T5): the optional "what should we call you?" nudge —
                 shown only when our DB has no name for the caller; skippable, no
                 dark pattern; dismissed for the session. */}
-                  <NameNudge />
-                  {/* D-OWNER-12-10-b ruling 8: the one-time sensitive-data question, asked
-                before the first message on the hosted service. Opens only while there is
-                no answer to the current wording; never blocks a connector channel. */}
-                  {EDITION === "cloud" ? <SensitiveDataConsentDialog /> : null}
-                  {/* Spec V7 D-V7-2: the persistent mini call-bar — hidden until a call is
+                    <NameNudge />
+                    {/* Spec V7 D-V7-2: the persistent mini call-bar — hidden until a call is
                 active; binds the hoisted session, never owns a Room. */}
-                  <MiniCallBar />
-                  {/* Spec P1 D-P1-v7-indicator: the global "working — return to it" bar,
+                    <MiniCallBar />
+                    {/* Spec P1 D-P1-v7-indicator: the global "working — return to it" bar,
                 alongside the call pill (additive). Hidden unless a chat turn runs. */}
-                  <ActiveWorkBar />
-                  {/* Spec V7 D-V7-4: the end-and-switch confirm — shown only when a call is
+                    <ActiveWorkBar />
+                    {/* Spec V7 D-V7-4: the end-and-switch confirm — shown only when a call is
                 requested while a different one is active. */}
-                  <SwitchCallDialog />
-                  {/* Spec V7 D-V7-3: the resume-after-reload prompt — shown only when a
+                    <SwitchCallDialog />
+                    {/* Spec V7 D-V7-3: the resume-after-reload prompt — shown only when a
                 recent call is found in sessionStorage on load. */}
-                  <ResumeCallPrompt />
-                </div>
+                    <ResumeCallPrompt />
+                  </div>
+                </SensitiveDataConsentGate>
               </ActiveWorkProvider>
             </CallSessionProvider>
           </ConfirmProvider>

@@ -293,13 +293,28 @@ def _consents(engine: Engine) -> dict[str, tuple[str, str]]:
     return {r[0]: (r[1], r[2]) for r in rows}
 
 
+def _consent_history(engine: Engine) -> dict[str, list[str]]:
+    """Every answer in the append-only history, by owner, in order."""
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text(
+                "SELECT owner_id, choice FROM sensitive_data_consent_history "
+                "ORDER BY owner_id, answered_at"
+            )
+        ).all()
+    history: dict[str, list[str]] = {}
+    for owner, choice in rows:
+        history.setdefault(owner, []).append(choice)
+    return history
+
+
 def test_the_sensitive_data_consent_goes_with_the_account(
     seeded: Seeded,
     platform: Engine,
     embedder: Any,  # noqa: ANN401
 ) -> None:
     """Ruling 8 as the orchestrator extended it: erasing the account erases the answer to
-    the sensitive-data question, and the neighbour's answer stays."""
+    the sensitive-data question and its whole history, and the neighbour's stay."""
     with seeded.engine.begin() as conn:
         for owner, choice in ((OWNER, "agreed"), (OTHER_OWNER, "declined")):
             conn.execute(
@@ -310,12 +325,25 @@ def test_the_sensitive_data_consent_goes_with_the_account(
                 ),
                 {"c": choice, "o": owner},
             )
+            for n, earlier in enumerate(("agreed", "declined", choice)):
+                conn.execute(
+                    text(
+                        "INSERT INTO sensitive_data_consent_history "
+                        "(id, owner_id, choice, wording_version, answered_at) "
+                        "VALUES (:i, :o, :c, 'sensitive-data-test', "
+                        "now() - make_interval(days => :d))"
+                    ),
+                    {"i": f"h-{owner}-{n}", "o": owner, "c": earlier, "d": 3 - n},
+                )
     assert set(_consents(seeded.engine)) == {OWNER, OTHER_OWNER}
+    assert set(_consent_history(seeded.engine)) == {OWNER, OTHER_OWNER}
     erasure = ae.begin_account_erasure(platform, owner_id=OWNER, origin=ae.ORIGIN_ROUTE)
 
     ae.erase_account(_deps(seeded, platform, embedder), erasure)
 
     assert _consents(seeded.engine) == {OTHER_OWNER: ("declined", "sensitive-data-test")}
+    # The history goes too (the users cascade); the neighbour's every answer stays.
+    assert _consent_history(seeded.engine) == {OTHER_OWNER: ["agreed", "declined", "declined"]}
     assert _naming(seeded.engine, OWNER) == {}
 
 

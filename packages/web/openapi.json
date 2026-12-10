@@ -9826,7 +9826,7 @@
           },
           "wording_version": {
             "type": "string",
-            "pattern": "^[a-z0-9][a-z0-9-]{0,39}$",
+            "maxLength": 40,
             "title": "Wording Version"
           }
         },
@@ -9834,7 +9834,7 @@
         "type": "object",
         "required": ["choice", "wording_version"],
         "title": "SensitiveDataConsentRequest",
-        "description": "The user's answer to the sensitive-data question (D-OWNER-12-10-b, ruling 8).\n\n``choice`` is ``agreed`` (explicit consent under GDPR Article 9(2)(a)) or ``declined``\n(the \"Not now\" button: the user may still chat and is asked not to share such data).\n``wording_version`` is the id of the explanation the web showed, so the record names\nexactly what was consented to. The time is the server's, never the client's."
+        "description": "The user's answer to the sensitive-data question (D-OWNER-12-10-b, ruling 8).\n\n``choice`` is ``agreed`` (explicit consent under GDPR Article 9(2)(a)) or ``declined``\n(the \"Not now\" button: the user may still chat and is asked not to share such data).\n``wording_version`` is the id of the explanation the web showed, so the record names\nexactly what was consented to; only an id in\n:data:`persona_api.sensitive_data.KNOWN_SENSITIVE_DATA_VERSIONS` is accepted, so a record\nnever names a wording that does not exist. The time is the server's, never the client's."
       },
       "SetConsentRequest": {
         "properties": {

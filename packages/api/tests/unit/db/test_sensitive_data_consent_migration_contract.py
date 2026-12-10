@@ -53,3 +53,45 @@ def test_071_fails_fast_on_a_busy_users_table() -> None:
         body = inspect.getsource(step)
         assert "SET lock_timeout = '5s'" in body
         assert body.rstrip().endswith('op.execute("RESET lock_timeout")')
+
+
+def test_071_builds_the_history_owner_scoped_and_append_only() -> None:
+    """Every answer is kept (Article 7(1)); the app may read and add its own, never change one."""
+    module = _migration()
+    body = inspect.getsource(module.upgrade)
+    assert "sensitive_data_consent_history.create(op.get_bind(), checkfirst=True)" in body
+    assert "ENABLE ROW LEVEL SECURITY" in body
+    assert "FORCE ROW LEVEL SECURITY" in body
+    commands = [create for _name, create in module.POLICIES]
+    assert [c.split(" FOR ")[1].split(" ")[0] for c in commands] == ["SELECT", "INSERT"]
+    for create in commands:
+        assert "current_setting('app.current_user_id', true)" in create
+    assert not [c for c in commands if "UPDATE" in c or "DELETE" in c]
+
+
+def test_071_downgrade_drops_the_history_too() -> None:
+    body = inspect.getsource(_migration().downgrade)
+    assert "sensitive_data_consent_history.drop(op.get_bind(), checkfirst=True)" in body
+
+
+def test_the_history_goes_with_the_account() -> None:
+    """The account erasure deletes the users row; the history cascades from it, on an index."""
+    from persona_api.db.models import sensitive_data_consent_history as history  # noqa: PLC0415
+
+    fks = {
+        column.name: [(fk.column.table.name, fk.ondelete) for fk in column.foreign_keys]
+        for column in history.columns
+        if column.foreign_keys
+    }
+    assert fks == {"owner_id": [("users", "CASCADE")]}
+    assert any([c.name for c in index.columns][0] == "owner_id" for index in history.indexes), (
+        "the cascade has an index to run on"
+    )
+    assert {c.name for c in history.columns} == {
+        "id",
+        "owner_id",
+        "choice",
+        "wording_version",
+        "answered_at",
+    }
+    assert all(not history.c[name].nullable for name in ("choice", "wording_version"))
