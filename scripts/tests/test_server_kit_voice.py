@@ -1002,6 +1002,33 @@ def test_the_ssh_guard_still_fails_closed_when_every_lookup_fails() -> None:
     assert "provision: died" in result.stderr
 
 
+#: Plain `who -m` on a tty, Ubuntu 24.04 (no --ips): the host or address in brackets.
+WHO_TTY = "azureuser pts/0        2026-12-10 10:00 ({})\n"
+
+
+@needs_bash
+@pytest.mark.parametrize(
+    ("cidrs", "allowed", "said"),
+    [
+        ("88.91.142.181/32", True, "88.91.142.181 is inside --ssh-from"),
+        ("10.0.0.0/8", False, "comes from 88.91.142.181, outside --ssh-from"),
+    ],
+)
+def test_the_ssh_guard_reads_plain_who_m_alone(cidrs: str, allowed: bool, said: str) -> None:
+    """No --ips and no established peer from ss: plain `who -m` alone places the session."""
+    result = _ssh_guard_strict(cidrs, who=WHO_TTY.format("88.91.142.181"))
+    assert (result.returncode == 0) is allowed, result.stderr
+    assert said in result.stderr
+
+
+@needs_bash
+def test_the_ssh_guard_never_takes_a_hostname_from_plain_who_m() -> None:
+    result = _ssh_guard_strict("88.91.142.181/32", who=WHO_TTY.format("admin.example.net"))
+    assert result.returncode == 1, result.stderr
+    assert "cannot tell where this SSH session comes from" in result.stderr
+    assert "provision: died" in result.stderr
+
+
 def test_provision_runs_the_ssh_guard_before_restricting_ssh() -> None:
     provision = _text("bin/provision.sh")
     assert "--console) CONSOLE=1; shift ;;" in provision
