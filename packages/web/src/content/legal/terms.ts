@@ -5,12 +5,14 @@ import type { LegalDocument } from "./types";
  *
  * Every product claim here must be true of the code and config. MAINTAINING.md lists
  * the files each section depends on. Text marked [[OWNER: ...]] is a fact only the
- * owner can supply; it stays visible on purpose until it is filled in.
+ * owner can supply: the legal entity name, the registered address, the organisation
+ * number and the contact email (D-OWNER-12-10-b (1) and (2)). It stays visible on
+ * purpose until the owner fills it in.
  */
 export const TERMS_OF_SERVICE: LegalDocument = {
   title: "Terms of Service",
   version: "1.0.0",
-  lastUpdated: "2026-11-18",
+  lastUpdated: "2026-12-10",
   intro: `These terms are the agreement between you and [[OWNER: legal entity name]] ("we", "us") for using Open Persona, the hosted service at openpersonas.si. Please read them with the [Privacy Policy](/legal/privacy), which explains what we do with your data.
 
 If you run the open source Open Persona software on your own machine, these terms do not apply to that install. The software license that comes with the code does.`,
@@ -26,7 +28,7 @@ You can reach us at [[OWNER: contact email]].`,
       id: "your-account",
       heading: "Your account",
       body: `- You need an account to use Open Persona. You sign up with an email address and a password, and you confirm the address with a code we send to it.
-- You must be at least [[OWNER: minimum age]] years old to create an account.
+- You must be at least 18 years old to create an account.
 - Keep your password to yourself. You are responsible for what happens under your account, including what your personas do on your behalf.
 - Give us a real email address and keep it current, so we can reach you about your account and your payments.`,
     },
@@ -89,7 +91,7 @@ You must also follow the rules of every service you connect (for example the ter
 
 **Auto top-up.** On plans that offer it, you can turn on auto top-up. When your balance drops below the amount shown on the Billing page, we charge your saved card for a pack so your personas keep working. You can turn it off at any time.
 
-**Payment and tax.** Payments are handled by Stripe. We do not see or store your full card number. Stripe works out any VAT or sales tax from the billing address you give at checkout, and checkout shows it before you pay. [[OWNER: confirm whether the prices on the Billing page include or exclude VAT.]]
+**Payment and tax.** Payments are handled by Stripe. We do not see or store your full card number. The prices on the Billing page include VAT. Stripe works out the VAT or sales tax that applies from the billing address you give at checkout, and checkout shows it before you pay.
 
 **When a payment fails.** If a renewal payment does not go through, your plan is put on hold and its monthly credit does not renew until the payment is sorted.
 
@@ -99,9 +101,9 @@ You must also follow the rules of every service you connect (for example the ter
       id: "cancellation-and-refunds",
       heading: "Cancelling and refunds",
       body: `- **Cancelling a plan.** You can cancel a paid plan at any time from the Billing page (Manage subscription). It stays active until the end of the period you paid for, then it stops renewing.
-- **Unused credit.** Unused monthly credit, and unused pack credit, is not refunded, except where the law requires it.
-- **Deleting your account.** Deleting your account ends your plan at once. Unused days and unused prepaid credit are not refunded. If you want a refund, contact us before you delete your account.
-- **Your right of withdrawal.** If you are a consumer in the EEA, the law may give you a right to withdraw from a purchase within 14 days. [[OWNER: confirm how the right of withdrawal applies to plans and credit packs, and whether checkout asks for consent to immediate performance.]]
+- **Unused credit.** Unused monthly credit, and unused pack credit, is not refunded, except under your right of withdrawal below or where the law requires it.
+- **Deleting your account.** Deleting your account ends your plan at once. Unused days and unused prepaid credit are not refunded. If you want a refund, or you are still within the 14 days below, contact us before you delete your account.
+- **Your right of withdrawal.** If you are a consumer in the EEA, you can withdraw from a plan or a credit pack within 14 days of buying it, without giving a reason. Credits are ready to use as soon as you pay, so checkout asks you to confirm that you want the service to start right away. You cannot complete the purchase without that confirmation, and we keep a record of it with your purchase. If you withdraw within the 14 days, we refund the credits of a pack that you have not used, and for a plan we refund its price pro rata, keeping only the part for what you received before you withdrew. To withdraw, tell us by email at [[OWNER: contact email]]; any clear statement is enough. We refund you within 14 days of receiving it, with the payment method you used.
 - **Mistakes.** If we charged you in error, contact us and we will put it right.`,
     },
     {
@@ -126,14 +128,14 @@ You must also follow the rules of every service you connect (for example the ter
       body: `- If you are a consumer, you keep every right the law gives you, and nothing in these terms takes those rights away.
 - We are responsible for harm we cause on purpose or through gross negligence, and for anything else the law does not let us exclude.
 - Apart from that, we are not responsible for loss caused by relying on what a persona said, by actions you approved or allowed a persona to take, or by services you connected.
-- [[OWNER: any cap on liability for business users, to be checked by a lawyer.]]`,
+- **If you use Open Persona for your business**, and not as a consumer, our total liability to you for all claims together is limited to the fees you paid us in the 12 months before the event that caused the claim. This limit never applies to harm we cause on purpose or through gross negligence, or where the law does not allow a limit.`,
     },
     {
       id: "law",
       heading: "Law and disputes",
       body: `These terms are governed by Norwegian law. If you are a consumer living in another country, you also keep the protection of the mandatory consumer laws of that country.
 
-If something goes wrong, contact us first at [[OWNER: contact email]] and we will try to solve it. Disputes go to the Norwegian courts, [[OWNER: venue, for example Oslo District Court]], but as a consumer you can also bring a claim in the courts where you live. Consumers in Norway can also contact Forbrukerrådet (the Norwegian Consumer Council).`,
+If something goes wrong, contact us first at [[OWNER: contact email]] and we will try to solve it. Disputes go to the Norwegian courts, with Oslo District Court (Oslo tingrett) as the agreed venue, but if you are a consumer, you can also bring a claim in the courts where you live, and you keep any right the law gives you to be sued only there. Consumers in Norway can also contact Forbrukerrådet (the Norwegian Consumer Council).`,
     },
     {
       id: "changes",

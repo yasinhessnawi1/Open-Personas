@@ -5,12 +5,14 @@ import type { LegalDocument } from "./types";
  *
  * Every product claim here must be true of the code and config. MAINTAINING.md lists
  * the files each section depends on. Text marked [[OWNER: ...]] is a fact only the
- * owner can supply; it stays visible on purpose until it is filled in.
+ * owner can supply: the legal entity name, the registered address and the privacy
+ * contact email (D-OWNER-12-10-b (1) and (2)). It stays visible on purpose until the
+ * owner fills it in.
  */
 export const PRIVACY_POLICY: LegalDocument = {
   title: "Privacy Policy",
   version: "1.0.0",
-  lastUpdated: "2026-11-18",
+  lastUpdated: "2026-12-10",
   intro: `This policy explains what personal data Open Persona collects, why, who else gets it, how long we keep it, and how you can see, change or delete it. It covers the hosted service at openpersonas.si. The [Terms of Service](/legal/terms) cover how you may use the service.
 
 If you run the open source Open Persona software yourself, this policy does not cover that install. Whoever runs it decides what happens to the data.`,
@@ -20,7 +22,7 @@ If you run the open source Open Persona software yourself, this policy does not 
       heading: "Who is responsible for your data",
       body: `The controller of your personal data is [[OWNER: legal entity name]], a business registered in Norway, at [[OWNER: registered address]] ("we", "us").
 
-For any question about your data, or to use any of your rights, write to [[OWNER: privacy contact email]]. [[OWNER: name a data protection officer here if one is appointed, or remove this sentence.]]`,
+For any question about your data, or to use any of your rights, write to [[OWNER: privacy contact email]].`,
     },
     {
       id: "what-we-collect",
@@ -36,9 +38,11 @@ For any question about your data, or to use any of your rights, write to [[OWNER
 - tasks, schedules and reminders, the results of runs, and the approvals you give or refuse;
 - the services you connect, and the messages a persona reads or sends through them.
 
-**Voice.** When you use voice, your speech is turned into text and the persona's reply is turned into speech. We keep the text of what was said, not the recording. See "Voice" below.
+**Voice.** Voice is not available yet. When it launches and you use it, your speech is turned into text and the persona's reply is turned into speech. We keep the text of what was said, not the recording. See "Voice" below.
 
-**Payments.** If you buy a plan or a credit pack: your name, email, billing address, the plan you are on, your payments and invoices. Your card details go straight to Stripe. We never see or store your full card number.
+**Payments.** If you buy a plan or a credit pack: your name, email, billing address, the plan you are on, your payments and invoices, and your request at checkout that the service start right away (kept with the checkout record at Stripe). Your card details go straight to Stripe. We never see or store your full card number.
+
+**Your consent to sensitive data.** Whether you agreed that we may process sensitive information you share (see the next section), and when you gave or changed that answer.
 
 **Usage.** For each turn and task: the time, which model answered, how much text it read and wrote, and what it cost. We use this to charge credits correctly and to show you your usage in Settings.
 
@@ -56,7 +60,7 @@ For any question about your data, or to use any of your rights, write to [[OWNER
 - **To provide the service you signed up for** (performance of a contract, GDPR Article 6(1)(b)): your account, your personas, conversations, memory, files, tasks, connected services, voice and usage data.
 - **To meet legal duties** (legal obligation, Article 6(1)(c)): keeping invoices and payment records under Norwegian bookkeeping law.
 - **To keep the service secure and working** (legitimate interests, Article 6(1)(f)): request logs, abuse prevention, and the audit records that show what changed in your account and when. Our interest is a service that works and is safe; you can object (see "Your rights").
-- **Sensitive information you choose to share** (Article 9): you may tell a persona about your health or other special categories of data. We process it on the basis of your explicit consent (Article 9(2)(a)), which you give by choosing to share it, and only to give you the service you asked for. The wellbeing rules below limit what a persona does with it. You can withdraw that consent at any time by forgetting the memory or deleting the persona. [[OWNER: the app shows no consent statement at the point where a user shares sensitive information. Decide whether to add one, and have a lawyer confirm Article 9(2)(a) is the right condition.]]
+- **Sensitive information you choose to share** (Article 9): you may tell a persona about your health or other special categories of data, such as your sex life or sexual orientation, your religious or philosophical beliefs, your political opinions, trade union membership, or racial or ethnic origin. We process it only with your explicit consent (Article 9(2)(a)), and only to give you the service you asked for. Before your first message, the app explains what sensitive data is, why we process it and how you can delete it, and asks once whether you agree. We record your answer and when you gave it. If you do not agree, you can still chat, but we ask you not to share such information. You can change your answer at any time in Settings. Withdrawing consent does not affect what was done before; to remove sensitive information you already shared, forget the memory, delete the conversation or delete the persona (see "Deleting your data"). The wellbeing rules below limit what a persona does with it.
 
 We do not sell your data. We do not use it for advertising. We do not use your content to train AI models.
 
@@ -72,27 +76,25 @@ Models are also called for other work the service does for you, and each call ge
 - building and updating your personas' memory from your conversations;
 - reading text out of files you upload;
 - writing and refreshing conversation titles;
-- making a persona's avatar picture;
 - running your tasks, and preparing the actions you are asked to approve.
 
-- We send these requests through **OpenRouter**, which passes them to the company that runs the chosen model (for example Anthropic, Google, OpenAI, DeepSeek, Moonshot, Z.ai, Qwen or others). Which company serves a turn depends on the model and on availability.
-- On paid plans, some requests go directly to **NVIDIA** (NVIDIA NIM) instead.
+- We send all of these requests through **OpenRouter**, which passes them to the company that runs the chosen model (for example Anthropic, Google, OpenAI, DeepSeek, Moonshot, Z.ai, Qwen, NVIDIA or others). Which company serves a turn depends on the model and on availability.
 - We do not send your email address or your account id with these requests. The persona's instructions can include the name you gave us, so it can address you by it.
-- **Free models.** The free plan uses free models offered through OpenRouter. The companies that offer free models may keep prompts and use them to improve their models, under their own terms.
-- Each provider handles the data under its own terms. We do not use your content to train models ourselves, and we do not give it to anyone for that purpose. [[OWNER: decide whether to set OpenRouter's data policy so that only providers which do not store or train on prompts are used. Until it is set, this paragraph must not promise more.]]
+- **Paid plans.** On a paid plan, we ask OpenRouter to send your requests only to companies that, under their own published policies, do not store your prompts or use them for training.
+- **Free plan.** The free plan uses free models offered through OpenRouter. The companies that offer free models may keep your prompts and use them to train or improve their models, under their own terms. If that matters to you, do not share anything on the free plan that you would not want them to see, or use a paid plan.
+- Each provider handles the data under its own terms. We do not use your content to train models ourselves, and we do not give it to anyone for that purpose.
 
 Memory search runs on our own servers. The models that find relevant memories, and the one that spots signs of a crisis, run on our own servers too, and your text does not leave them for those steps.`,
     },
     {
       id: "voice",
       heading: "Voice",
-      body: `Voice runs on our own voice server in the EU, which streams the audio of a call over LiveKit.
+      body: `Voice (calls, reading a reply aloud, and dictating a message) is not available on the hosted service yet. When voice launches, it will work like this, and we will update this section if anything changes:
 
-- **Speech to text.** Your audio is streamed to a speech recognition provider, which returns the text. [[OWNER: name the production speech to text provider (the code default is Deepgram; Gladia is the other option) and confirm where it processes audio.]]
-- **Text to speech.** The persona's reply text is sent to **ElevenLabs**, which returns the audio. Open Persona also supports **Cartesia**, which we do not use in production today. If we start using it, it will get the same reply text and we will add it here.
-- We keep the transcript of a call as part of the conversation. We do not keep the audio recording.
-
-[[OWNER: voice is not yet live on the hosted service. Confirm this section, and the voice host (planned: Microsoft Azure, Germany West Central), when it launches.]]`,
+- Voice will run on our own voice server in the EU, hosted by **Microsoft Azure** in Germany (Germany West Central), which streams the audio of a call over LiveKit.
+- **Speech to text.** Your audio is streamed to **Gladia**, which returns the text.
+- **Text to speech.** The persona's reply text is sent to **ElevenLabs**, which returns the audio. Open Persona also supports **Cartesia**, which we will not use when voice launches. If we start using it, it will get the same reply text and we will add it here.
+- We keep the transcript of a call as part of the conversation. We do not keep the audio recording.`,
     },
     {
       id: "sharing",
@@ -102,22 +104,27 @@ Memory search runs on our own servers. The models that find relevant memories, a
 | Company | What it does for us | What it gets | Where |
 | --- | --- | --- | --- |
 | Oracle Cloud | Hosts our servers, database, files and nightly backups | Everything stored in Open Persona | EU (Frankfurt, Germany) |
-| Vercel | Hosts the web app | Your requests to the web app, including your IP address | The app runs in Frankfurt, Germany; pages are delivered through Vercel's worldwide network |
-| Clerk | Sign-in and account security | Your email and password at sign-up, sign-in sessions and devices, and a name only if you enter one in Clerk's profile screen | United States [[OWNER: confirm]] |
-| Stripe | Payments, invoices and tax | Name, email, billing address, card details, payments | [[OWNER: confirm]] |
+| Vercel | Hosts the web app | Your requests to the web app, including your IP address | The app runs in Frankfurt, Germany; pages are delivered through Vercel's worldwide network, and Vercel, a US company, may also process data in the United States |
+| Clerk | Sign-in and account security | Your email and password at sign-up, sign-in sessions and devices, and a name only if you enter one in Clerk's profile screen | United States |
+| Stripe | Payments, invoices and tax | Name, email, billing address, card details, payments | EU (Stripe Payments Europe, Ireland), with transfers to the United States and other countries where Stripe operates |
 | OpenRouter | Routes requests to AI models | The content of each model request (see above) | United States |
 | AI model companies, through OpenRouter | Write the replies | The content of each model request | Mostly United States, some elsewhere |
-| NVIDIA | Writes replies on paid plans | The content of each model request | [[OWNER: confirm]] |
-| [[OWNER: list any of these the production config enables, or remove this row: Anthropic, DeepSeek, Groq, Cloudflare Workers AI, a custom model provider]] | Write replies when a model is called directly instead of through OpenRouter | The content of each model request | [[OWNER: confirm]] |
-| ElevenLabs | Turns replies into speech, when you use voice | The text of the persona's spoken replies | [[OWNER: confirm]] |
+| Cloudflare (Workers AI) | Makes images: a persona's avatar picture when you create it, and images a persona makes for you | The image prompt, which is built from the persona's description or from your request | The United States and other countries where Cloudflare operates |
+| Tavily | Web search, when a persona searches the web | The search words the persona chose | United States |
+| E2B | Runs code in an isolated sandbox, when a persona runs code | The code and the files it needs | United States |
+| Postmark | Carries email, if you connect the email channel | Sender, recipient, subject and text of each email | United States |
+| Twilio | Will carry SMS and WhatsApp messages, once those channels open (they show as coming soon today) | The messages a persona sends there and the messages you write there, with your phone number | United States |
+| Microsoft Azure | Will host our voice server, when voice launches | The audio and text of a voice call while it runs | EU (Germany West Central) |
+| Gladia | Will turn speech into text, when voice launches | The audio of what you say | France (EU), and other countries where it operates |
+| ElevenLabs | Will turn replies into speech, when voice launches | The text of the persona's spoken replies | United States |
 
-**Only when you use them.** These get data only if you turn the feature on or ask for it:
+**Only when you use them.** Apart from hosting, sign-in, payments and the AI models, the companies above get data only when you use the feature they serve. In more detail:
 
-- **Messaging and email you connect**: Telegram, Discord and Slack get the messages a persona sends there and send us the messages you write there. For the email channel, Postmark carries the emails in both directions (sender, recipient, subject, text).
-- **Web search**: when a persona searches the web, the search words it chose go to Brave Search. [[OWNER: confirm Brave or Tavily is the production search provider.]]
+- **Messaging and email you connect**: Telegram, Discord and Slack get the messages a persona sends there and send us the messages you write there, under their own terms. For the email channel, Postmark carries the emails in both directions.
+- **Web search**: when a persona searches the web, the search words it chose go to Tavily.
 - **Web pages**: when a persona reads a web page, our server fetches that page from its website.
-- **Running code**: when a persona runs code, the code and the files it needs go to E2B, which runs it in an isolated sandbox. [[OWNER: confirm E2B is enabled in production.]]
-- **Image generation**: your image prompt goes to the image model, through OpenRouter. [[OWNER: confirm the production image provider.]]
+- **Running code**: when a persona runs code, the code and the files it needs go to E2B.
+- **Images**: when you create a persona, its avatar picture is made from a prompt built from its description; when a persona makes an image for you, your image prompt goes to the image model. Both go to Cloudflare Workers AI.
 - **Tools you add**: if you connect a tool or server, it gets what the persona sends it. For example, if you connect GitHub (you sign in to GitHub to allow it), GitHub gets the requests the persona makes there.
 
 **Loaded by your browser.** When you open a PDF in the app, your browser loads the PDF viewer from unpkg.com, which sees your IP address.
@@ -127,9 +134,10 @@ Memory search runs on our own servers. The models that find relevant memories, a
     {
       id: "transfers",
       heading: "Data sent outside the EEA",
-      body: `Our servers and database are in the EU. Some processors above are based in the United States or reach the US, mainly the AI model companies, OpenRouter and the voice providers. When data goes to a country without an EU adequacy decision, the transfer relies on the European Commission's Standard Contractual Clauses, or on the EU-US Data Privacy Framework where the company is certified under it.
+      body: `Our servers and database are in the EU. Some processors above are based in the United States or reach it, mainly OpenRouter and the AI model companies, Clerk, Cloudflare, Tavily, E2B, Postmark and, when voice launches, ElevenLabs. Each processor works for us under a data processing agreement. When data goes to a country without an EU adequacy decision, the transfer relies on the EU-US Data Privacy Framework where the company is certified under it, and otherwise on the European Commission's Standard Contractual Clauses in our data processing agreement with that company.
 
-[[OWNER: confirm for each US processor which mechanism applies (Data Privacy Framework certification or Standard Contractual Clauses in its data processing agreement), and that a data processing agreement is in place with each.]]
+- **Data Privacy Framework**: Oracle, Vercel, Clerk, Stripe, Cloudflare, Microsoft, Postmark, Twilio and ElevenLabs state that they are certified under it.
+- **Standard Contractual Clauses**: OpenRouter, Tavily and E2B, and any company above when its certification does not cover a transfer.
 
 You can ask us for a copy of the safeguards that apply.`,
     },
@@ -153,7 +161,7 @@ You can ask us for a copy of the safeguards that apply.`,
       heading: "Deleting your data",
       body: `**Correct or forget a memory.** You can open your personas' memory, see what they keep, correct a memory, or forget it. Forgetting removes the memory, anything merged into it, and the conversation memory it came from; you see what will go before you confirm. A forgotten memory is removed, not hidden.
 
-**Delete a conversation.** Deleting a conversation removes its messages. You can also tick the option to forget the conversation's memory. That also removes the facts a persona learned only from that conversation, and removes the conversation as a source of facts it also learned elsewhere; the dialog shows how many facts go before you confirm. A fact kept because you also said it elsewhere can still contain wording from the deleted conversation. Correct or forget it in Memory to remove that too.
+**Delete a conversation.** Deleting a conversation removes its messages. You can also tick the option to forget the conversation's memory. That also removes the facts a persona learned only from that conversation, and removes the conversation as a source of facts that something else in Memory also supports; the dialog shows how many facts go before you confirm. A fact that stays because something else also supports it can still contain wording from the deleted conversation. Correct or forget it in Memory to remove that too.
 
 **Delete a persona.** Deleting a persona removes it at once, with its conversations, its files, its tasks, its wellbeing markers and the memories that came only from it. Memories your other personas also hold stay with them, without the deleted persona's part. Activity records about it (without their content) stay until you delete your account. It cannot be undone.
 
@@ -166,7 +174,7 @@ You can ask us for a copy of the safeguards that apply.`,
 - Activity records, with your account id replaced and their content removed, with no end date.
 - The record that the deletion happened (ids, dates and counts).
 
-**Backups.** Deleted data can stay in our nightly backups, and in the database copy we make before each update, for about 14 days, until those copies are deleted. Backups are only used to recover the service after a failure. [[OWNER: the decision is to re-apply every deletion after a restore from an off-site list; that list is not built yet. Add the sentence "If we restore a backup, we delete again everything that was deleted after it was made" once it is.]]`,
+**Backups.** Deleted data can stay in our nightly backups, and in the database copy we make before each update, for about 14 days, until those copies are deleted. Backups are only used to recover the service after a failure.`,
     },
     {
       id: "wellbeing",
@@ -175,7 +183,7 @@ You can ask us for a copy of the safeguards that apply.`,
 
 - **Sensitive areas.** The areas we treat as sensitive are: self harm and suicide, eating disorders, a mental health crisis, abuse and violence, and addiction. Serious illness, grief and ordinary health information are not treated this way.
 - **Care with those memories.** A memory in a sensitive area is labelled with its area. A persona's memory never keeps details about means or methods of harm.
-- **No initiative after a disclosure.** A persona never starts something on its own (a message or a suggestion you did not ask for) that draws on a memory in a sensitive area. And once you have shared something in a sensitive area in a conversation, the persona takes no initiative in that conversation. This stays in place even if you delete that memory, because deleting it is not a sign that it is fine to bring it up. Only deleting the persona or your account removes the marker. You can also tell us, from the conversation's menu, that it is fine for the persona to bring that conversation up again: it may then draw on the memories it learned there when it reaches out to you, but never on a memory in a sensitive area, on the conversation's own messages or on tasks you started there, and sharing something sensitive there again holds it back again. You can undo this at any time. A message caught by the crisis check below does not, on its own, turn this on.
+- **No initiative after a disclosure.** A persona never starts something on its own (a message or a suggestion you did not ask for) that draws on a memory in a sensitive area. And once you have shared something in a sensitive area in a conversation, the persona takes no initiative in that conversation. This stays in place even if you delete that memory, because deleting it is not a sign that it is fine to bring it up. Only deleting the persona or your account removes the marker. You can also tell us, from the conversation's menu, that it is fine for the persona to bring that conversation up again: it may then draw on the memories it learned there when it reaches out to you, but never on a memory in a sensitive area, on the conversation's own messages or on tasks you started there, and sharing something sensitive there again holds it back again. You can undo this at any time. Turning it on or off adds an activity record that says only that a conversation setting changed, with the time. If you delete the persona or your account, that record is kept, like other activity records, but holds only the action, an account id and the time, not which conversation or persona it was about. A message caught by the crisis check below does not, on its own, turn this on.
 - **Crisis.** If a message shows clear signs of a crisis, the persona does not answer in character. Instead you get a fixed message that says it is an AI and points you to a crisis line (findahelpline.com lists one for your country) and to your local emergency number. Softer signs of distress tell the persona to answer gently and put your safety first. This check runs on our own servers. It cannot catch every case.
 
 Open Persona is not a medical or emergency service. If you are in danger, contact your local emergency number.`,
@@ -206,7 +214,7 @@ To use any right, write to [[OWNER: privacy contact email]]. We answer within on
 - **A language cookie** that remembers the language you picked.
 - **Browser storage** on your device that remembers display choices (theme, sidebar, how a file is shown), your recent searches in the command menu, and your most recent notifications so they show without a reload. It stays in your browser, and clearing the site's data in your browser removes it.
 
-We do not use advertising or analytics cookies, and we do not track you across other websites. [[OWNER: confirm no analytics are added on the marketing site at openpersonas.si, which is a separate site.]]`,
+We do not use advertising or analytics cookies or scripts, in the app or on our website at openpersonas.si, and we do not track you across other websites.`,
     },
     {
       id: "security",
@@ -218,7 +226,7 @@ No system is perfectly secure. If a breach puts your data at risk, we will tell 
     {
       id: "children",
       heading: "Children",
-      body: `Open Persona is not meant for children. You must be at least [[OWNER: minimum age]] years old to create an account. If you think a child has given us personal data, write to us and we will delete it.`,
+      body: `Open Persona is not meant for children. You must be at least 18 years old to create an account. If you think someone under 18 has given us personal data, write to us and we will delete it.`,
     },
     {
       id: "changes",
