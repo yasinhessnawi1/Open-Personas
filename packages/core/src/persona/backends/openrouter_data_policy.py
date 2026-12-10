@@ -86,9 +86,12 @@ def with_paid_data_policy(config: BackendConfig, *, enabled: bool) -> BackendCon
     """``config`` with OpenRouter asked for providers that do not store or train on prompts.
 
     Only an OpenRouter config changes; any other provider, or ``enabled=False``, returns
-    ``config`` itself. The input is never mutated. Provider preferences the operator set
-    in ``extra_body`` are kept beside the policy (D-20-3: the operator's keys win), so an
-    operator who wants routing order keeps it.
+    ``config`` itself. The input is never mutated. Every provider preference the operator
+    set in ``extra_body`` (``order``, ``allow_fallbacks`` and so on) is kept, as D-20-3
+    says operator keys win, with one exception: ``data_collection`` is always ``deny``.
+    The privacy page promises it on paid plans, so a stray ``"allow"`` in an operator's
+    ``extra_body`` must not quietly undo it; the one way to turn the policy off is
+    ``PERSONA_OPENROUTER_PAID_DENY_DATA_COLLECTION``.
 
     Args:
         config: The backend config about to be built.
@@ -102,7 +105,7 @@ def with_paid_data_policy(config: BackendConfig, *, enabled: bool) -> BackendCon
     configured: dict[str, Any] = dict(config.extra_body or {})
     operator_prefs = configured.get("provider")
     provider_prefs: dict[str, Any] = {
-        "data_collection": "deny",
         **(operator_prefs if isinstance(operator_prefs, dict) else {}),
+        "data_collection": "deny",  # after the operator's keys: the policy wins here
     }
     return config.model_copy(update={"extra_body": {**configured, "provider": provider_prefs}})

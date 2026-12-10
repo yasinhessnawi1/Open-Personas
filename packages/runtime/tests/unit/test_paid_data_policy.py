@@ -185,6 +185,31 @@ def test_a_triplet_configured_openrouter_tier_carries_the_policy(
     assert (_sent_extra_body(member) or {}).get("provider") == _DENY
 
 
+def test_a_provider_only_legacy_tier_carries_the_policy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The defensive branch: PROVIDER is set but the resolver saw neither MODELS nor a triplet."""
+    import persona_runtime.tier as tier_module
+    from persona.backends.credentials import TierResolution
+
+    monkeypatch.setenv("PERSONA_FRONTIER_PROVIDER", "openrouter")
+    monkeypatch.setenv("PERSONA_FRONTIER_MODEL", _MODEL)
+    monkeypatch.setenv("PERSONA_FRONTIER_API_KEY", "sk-or-dummy")
+    resolved: list[str] = []
+
+    def _unconfigured(tier_name: str, *, env: dict[str, str]) -> TierResolution:  # noqa: ARG001
+        resolved.append(tier_name)
+        return TierResolution(tier=tier_name, models=None, triplet=None)
+
+    monkeypatch.setattr(tier_module, "resolve_tier_config", _unconfigured)
+    registry = tier_registry_from_env()
+    assert "frontier" in resolved
+    assert registry.configured_tier_names == ("frontier",)
+    (member,) = _members(registry, "frontier")
+    assert member.provider_name == "openrouter"
+    assert (_sent_extra_body(member) or {}).get("provider") == _DENY
+
+
 def test_the_single_default_openrouter_backend_carries_the_policy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

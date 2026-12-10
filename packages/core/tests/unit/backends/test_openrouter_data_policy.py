@@ -159,6 +159,15 @@ class TestConfigTransform:
             "reasoning": {"x": 1},
         }
 
+    def test_the_policy_wins_over_an_operator_data_collection_allow(self) -> None:
+        config = with_paid_data_policy(
+            _config(extra_body={"provider": {"data_collection": "allow", "order": ["a", "b"]}}),
+            enabled=True,
+        )
+        assert config.extra_body == {
+            "provider": {"data_collection": "deny", "order": ["a", "b"]},
+        }
+
     def test_everything_else_about_the_config_is_kept(self) -> None:
         original = _config(base_url="https://proxy.example/v1/", request_timeout_s=12.0)
         config = with_paid_data_policy(original, enabled=True)
