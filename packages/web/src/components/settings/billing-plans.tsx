@@ -50,6 +50,9 @@ export function BillingPlans() {
   const api = useApi();
   const [config, setConfig] = useState<BillingConfig | null>(null);
   const [planCode, setPlanCode] = useState<string>("free");
+  // The server's row-based rule (R9-349), not `planCode !== "free"`: right after a
+  // checkout the row can hold a subscription while its plan still reads free.
+  const [subscribed, setSubscribed] = useState(false);
   const [busy, setBusy] = useState<Busy | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [immediateStart, setImmediateStart] = useState(false);
@@ -65,6 +68,7 @@ export function BillingPlans() {
         if (cancelled) return;
         setConfig(cfg);
         setPlanCode(wallet.plan_code);
+        setSubscribed(wallet.has_live_subscription);
       } catch {
         // Billing disabled (404) or unreachable: render nothing at all rather than a
         // broken purchase surface. The page's own unmetered copy covers the community
@@ -146,7 +150,6 @@ export function BillingPlans() {
   if (config === null) return null;
 
   const packExpiry = config.packs[0]?.expiry_months ?? 0;
-  const subscribed = planCode !== "free";
 
   return (
     <>
@@ -229,7 +232,7 @@ export function BillingPlans() {
           </p>
         ) : null}
 
-        {subscribed ? (
+        {subscribed || planCode !== "free" ? (
           <Button
             variant="outline"
             className="mt-4 self-start"

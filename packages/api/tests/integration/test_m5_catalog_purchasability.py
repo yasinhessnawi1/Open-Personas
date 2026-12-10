@@ -53,6 +53,10 @@ class _FakeGateway:
         self.customer_calls.append({"user_id": user_id, "email": email})
         return f"cus_{user_id}"
 
+    def list_live_subscription_ids(self, *, customer_id: str) -> list[str]:  # noqa: ARG002
+        """No subscription exists at this fake Stripe, so no checkout is refused (R9-349)."""
+        return []
+
     def create_subscription_checkout(
         self,
         *,

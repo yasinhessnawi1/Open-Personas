@@ -116,6 +116,8 @@ def test_free_user_reports_no_renewal_and_active_status(
         assert body["current_period_end"] is None
         assert body["cancel_at_period_end"] is False
         assert body["subscription_status"] == "active"
+        # R9-349: the Billing page offers a free user the plan checkout.
+        assert body["has_live_subscription"] is False
     finally:
         c.__exit__(None, None, None)
 
@@ -135,6 +137,8 @@ def test_subscribed_user_reports_when_the_allowance_renews(
         assert body["current_period_end"] is not None
         assert body["cancel_at_period_end"] is False
         assert body["subscription_status"] == "active"
+        # R9-349: a subscriber is offered Manage subscription, not a second checkout.
+        assert body["has_live_subscription"] is True
     finally:
         # NB: never dispose ``migrated_engine`` — it is session-scoped and TRUNCATEd
         # per test by the fixture, so disposing it here would break every later test.
@@ -159,6 +163,8 @@ def test_cancelling_subscription_is_visible_before_it_lapses(
         body = c.get("/v1/me/wallet", headers=_auth(uid)).json()
         assert body["cancel_at_period_end"] is True
         assert body["current_period_end"] is not None
+        # Still billing until the period ends, so still no second checkout (R9-349).
+        assert body["has_live_subscription"] is True
     finally:
         # NB: never dispose ``migrated_engine`` — it is session-scoped and TRUNCATEd
         # per test by the fixture, so disposing it here would break every later test.

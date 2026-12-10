@@ -2807,12 +2807,15 @@ export interface paths {
      *     Resolves the plan's Stripe Price id from config (400 if the plan is not purchasable /
      *     the owner has not configured its Price id), reuses-or-creates the caller's ONE Stripe
      *     customer (stored on their own RLS-scoped ``subscription`` row), and returns the hosted
-     *     checkout url with Stripe Tax on. 404 when billing is disabled; 401 unauthenticated.
-     *     The session is bound to the caller's customer, so a user can never check out for
-     *     another tenant.
+     *     checkout url with Stripe Tax on. 404 when billing is disabled; 401 unauthenticated;
+     *     409 while Stripe shows the caller a subscription that can still bill (R9-349; it is
+     *     managed or cancelled in the portal). The session is bound to the caller's customer,
+     *     so a user can never check out for another tenant.
      *
      *     The body must carry ``immediate_start_consent: true`` (422 otherwise); the request is
-     *     stamped on the session with the time it arrived here (D-OWNER-12-10-b, ruling 7).
+     *     stamped on the session with the time it arrived here (D-OWNER-12-10-b, ruling 7). The
+     *     422 comes from the request schema, so it is decided before the 409 guard, whose
+     *     subscription list is the first Stripe call and comes before any customer or session.
      */
     post: operations["create_checkout_v1_billing_checkout_post"];
     delete?: never;
@@ -6342,6 +6345,11 @@ export interface components {
        * @default active
        */
       subscription_status: string;
+      /**
+       * Has Live Subscription
+       * @default false
+       */
+      has_live_subscription: boolean;
     };
     /**
      * WorkDispatchResponse

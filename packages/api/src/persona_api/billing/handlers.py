@@ -164,14 +164,46 @@ def _cancelled_for_an_erased_account(
     )
 
 
+def _flag_a_replaced_subscription(
+    context: WebhookContext, *, user_id: str, subscription_id: str
+) -> None:
+    """ERROR when a new subscription is bound over a different one that is still live (R9-349).
+
+    The checkout route refuses a second subscription, so this should never fire; if it
+    does, the old id is about to vanish from the row while that subscription may still
+    bill. Both ids are logged for alerting. Nothing is cancelled automatically: which
+    one the customer meant to keep is a human call.
+    """
+    row = subscription_service.get_subscription(context.rls_engine, user_id=user_id)
+    stored = str(row.get("stripe_subscription_id") or "") if row is not None else ""
+    if stored and stored != subscription_id and subscription_service.has_live_subscription(row):
+        _log.error(
+            "stripe webhook: a second subscription is bound over a live one; the first may "
+            "still bill (user {user_id}, stored {stored_subscription_id}, new "
+            "{new_subscription_id})",
+            user_id=user_id,
+            stored_subscription_id=stored,
+            new_subscription_id=subscription_id,
+        )
+
+
 def handle_checkout_completed(event: stripe.Event, context: WebhookContext) -> None:
-    """``checkout.session.completed`` — bind the subscription id + mark active."""
+    """``checkout.session.completed``: bind the subscription id and mark it active.
+
+    Only a subscribe session carries a subscription. A pack session (``mode=payment``)
+    completes here too and has none; it returns at once, because binding ``""`` and
+    ``active`` would erase a subscriber's id and turn ``past_due`` into ``active``. A
+    pack's credits are granted on ``payment_intent.succeeded``, never on this path.
+    """
     session = _obj(event)
     subscription_id = str(_field(session, "subscription") or "")
+    if not subscription_id:
+        return
     if _cancelled_for_an_erased_account(context, session, subscription_id):
         return
 
     def _write(user_id: str) -> None:
+        _flag_a_replaced_subscription(context, user_id=user_id, subscription_id=subscription_id)
         subscription_service.bind_subscription(
             context.rls_engine,
             user_id=user_id,

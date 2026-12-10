@@ -160,3 +160,39 @@ def test_payg_checkout_turns_adaptive_pricing_off() -> None:
 
     params = gateway._client.checkout.sessions.create.call_args.kwargs["params"]  # noqa: SLF001
     assert params["adaptive_pricing"] == {"enabled": False}
+
+
+def test_live_subscriptions_are_every_status_but_the_ended_ones() -> None:
+    """R9-349: Stripe decides whether a second subscribe checkout would double-bill."""
+    from types import SimpleNamespace
+
+    gateway = _gateway_with_mock_client()
+    listed = MagicMock()
+    listed.auto_paging_iter.return_value = [
+        SimpleNamespace(id=f"sub_{status}", status=status)
+        for status in (
+            "active",
+            "trialing",
+            "past_due",
+            "unpaid",
+            "paused",
+            "incomplete",
+            "canceled",
+            "incomplete_expired",
+        )
+    ]
+    gateway._client.subscriptions.list.return_value = listed  # noqa: SLF001
+
+    live = gateway.list_live_subscription_ids(customer_id="cus_1")
+
+    assert live == [
+        "sub_active",
+        "sub_trialing",
+        "sub_past_due",
+        "sub_unpaid",
+        "sub_paused",
+        "sub_incomplete",
+    ]
+    params = gateway._client.subscriptions.list.call_args.kwargs["params"]  # noqa: SLF001
+    assert params["customer"] == "cus_1"
+    assert params["status"] == "all"

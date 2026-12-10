@@ -43,6 +43,13 @@ class _FakeGateway:
         self.checkout_calls: list[dict[str, str]] = []
         self.payg_calls: list[dict[str, object]] = []
         self.portal_calls: list[dict[str, str]] = []
+        #: What this fake Stripe holds: the live subscription ids per customer (R9-349).
+        self.live: dict[str, list[str]] = {}
+        self.list_calls: list[str] = []
+
+    def list_live_subscription_ids(self, *, customer_id: str) -> list[str]:
+        self.list_calls.append(customer_id)
+        return list(self.live.get(customer_id, []))
 
     def create_customer(self, *, user_id: str, email: str | None) -> str:
         self.created_customers.append((user_id, email))
@@ -245,19 +252,20 @@ def test_checkout_is_scoped_to_the_caller(migrated_engine: Engine) -> None:
 
 # --- one subscription per user (R9-349) ----------------------------------------
 #
-# A subscribe Checkout Session always creates a NEW Stripe subscription. The rows below
-# are written by the same store calls the webhook handlers use, so the route is judged
-# on the states the lifecycle really leaves behind.
+# A subscribe Checkout Session always creates a NEW Stripe subscription. Stripe (the fake
+# gateway's ``live`` map) decides whether one already exists; the rows are written by the
+# same store calls the webhook handlers use, so a stale or lagging row is a real state.
 
 
-def _subscribe(engine: Engine, client: TestClient, uid: str = "u1") -> None:
-    """Checkout once, then bind the subscription the way checkout.session.completed does."""
+def _subscribe(engine: Engine, client: TestClient, gateway: _FakeGateway, uid: str = "u1") -> None:
+    """Checkout once; Stripe now holds the subscription and the webhook binds it."""
     assert (
         client.post(
             "/v1/billing/checkout", headers=_auth(uid), json={"plan_code": "plus", **_YES}
         ).status_code
         == 200
     )
+    gateway.live[f"cus_{uid}"] = [f"sub_{uid}"]
     subscription_service.bind_subscription(
         engine, user_id=uid, stripe_subscription_id=f"sub_{uid}", status="active"
     )
@@ -277,11 +285,18 @@ def _plan_lands(engine: Engine, *, status: str, cancel_at_period_end: bool = Fal
     )
 
 
+def _bound(engine: Engine) -> str | None:
+    with engine.begin() as conn:
+        return conn.execute(
+            text("SELECT stripe_subscription_id FROM subscription WHERE user_id = 'u1'")
+        ).scalar_one()
+
+
 def test_a_subscriber_cannot_check_out_a_second_plan(migrated_engine: Engine) -> None:
     gateway = _FakeGateway()
     client = _make_client(migrated_engine, gateway=gateway)
     _seed_user(migrated_engine, "u1")
-    _subscribe(migrated_engine, client)
+    _subscribe(migrated_engine, client, gateway)
     _plan_lands(migrated_engine, status="active")
 
     resp = client.post(
@@ -290,42 +305,20 @@ def test_a_subscriber_cannot_check_out_a_second_plan(migrated_engine: Engine) ->
 
     assert resp.status_code == 409
     assert "Manage subscription" in resp.json()["detail"]
+    assert gateway.list_calls[-1] == "cus_u1"
     assert len(gateway.checkout_calls) == 1  # only the first subscription's session
-    with migrated_engine.begin() as conn:
-        bound = conn.execute(
-            text("SELECT stripe_subscription_id FROM subscription WHERE user_id = 'u1'")
-        ).scalar_one()
-    assert bound == "sub_u1"  # the stored subscription was not touched
+    assert _bound(migrated_engine) == "sub_u1"  # the stored subscription was not touched
 
 
-def test_a_second_checkout_is_refused_before_the_plan_lands(migrated_engine: Engine) -> None:
-    """The id is bound but customer.subscription.updated has not set the plan yet."""
-    gateway = _FakeGateway()
-    client = _make_client(migrated_engine, gateway=gateway)
-    _seed_user(migrated_engine, "u1")
-    _subscribe(migrated_engine, client)
-
-    resp = client.post(
-        "/v1/billing/checkout", headers=_auth("u1"), json={"plan_code": "pro", **_YES}
-    )
-
-    assert resp.status_code == 409
-    assert len(gateway.checkout_calls) == 1
-
-
-@pytest.mark.parametrize(
-    ("status", "cancel_at_period_end"),
-    [("past_due", False), ("active", True)],
-    ids=["past-due", "cancelling-at-period-end"],
-)
-def test_a_subscription_that_still_bills_refuses_a_second(
-    migrated_engine: Engine, status: str, cancel_at_period_end: bool
+def test_a_second_checkout_is_refused_before_any_webhook_lands(
+    migrated_engine: Engine,
 ) -> None:
+    """The race: Stripe holds the subscription, the row still says free with no id."""
     gateway = _FakeGateway()
     client = _make_client(migrated_engine, gateway=gateway)
     _seed_user(migrated_engine, "u1")
-    _subscribe(migrated_engine, client)
-    _plan_lands(migrated_engine, status=status, cancel_at_period_end=cancel_at_period_end)
+    client.post("/v1/billing/checkout", headers=_auth("u1"), json={"plan_code": "plus", **_YES})
+    gateway.live["cus_u1"] = ["sub_u1"]  # paid; no webhook delivered yet
 
     resp = client.post(
         "/v1/billing/checkout", headers=_auth("u1"), json={"plan_code": "pro", **_YES}
@@ -333,14 +326,32 @@ def test_a_subscription_that_still_bills_refuses_a_second(
 
     assert resp.status_code == 409
     assert len(gateway.checkout_calls) == 1
+
+
+def test_a_stale_row_does_not_lock_the_user_out(migrated_engine: Engine) -> None:
+    """The row claims a live subscription that Stripe no longer has: checkout proceeds."""
+    gateway = _FakeGateway()
+    client = _make_client(migrated_engine, gateway=gateway)
+    _seed_user(migrated_engine, "u1")
+    _subscribe(migrated_engine, client, gateway)
+    _plan_lands(migrated_engine, status="active")
+    gateway.live["cus_u1"] = []  # ended at Stripe; the .deleted webhook never arrived
+
+    resp = client.post(
+        "/v1/billing/checkout", headers=_auth("u1"), json={"plan_code": "pro", **_YES}
+    )
+
+    assert resp.status_code == 200
+    assert gateway.checkout_calls[1]["price_id"] == "price_pro_test"
 
 
 def test_checkout_opens_again_once_the_subscription_has_ended(migrated_engine: Engine) -> None:
     gateway = _FakeGateway()
     client = _make_client(migrated_engine, gateway=gateway)
     _seed_user(migrated_engine, "u1")
-    _subscribe(migrated_engine, client)
+    _subscribe(migrated_engine, client, gateway)
     _plan_lands(migrated_engine, status="active")
+    gateway.live["cus_u1"] = []
     subscription_service.mark_canceled(migrated_engine, user_id="u1")  # .deleted
 
     resp = client.post(
@@ -351,12 +362,26 @@ def test_checkout_opens_again_once_the_subscription_has_ended(migrated_engine: E
     assert gateway.checkout_calls[1]["price_id"] == "price_pro_test"
 
 
+def test_a_first_checkout_asks_stripe_nothing(migrated_engine: Engine) -> None:
+    """No customer yet: nothing at Stripe can bill, so there is nothing to list."""
+    gateway = _FakeGateway()
+    client = _make_client(migrated_engine, gateway=gateway)
+    _seed_user(migrated_engine, "u1")
+
+    resp = client.post(
+        "/v1/billing/checkout", headers=_auth("u1"), json={"plan_code": "plus", **_YES}
+    )
+
+    assert resp.status_code == 200
+    assert gateway.list_calls == []
+
+
 def test_one_users_subscription_does_not_block_another(migrated_engine: Engine) -> None:
     gateway = _FakeGateway()
     client = _make_client(migrated_engine, gateway=gateway)
     _seed_user(migrated_engine, "u1")
     _seed_user(migrated_engine, "u2")
-    _subscribe(migrated_engine, client, "u1")
+    _subscribe(migrated_engine, client, gateway, "u1")
 
     resp = client.post(
         "/v1/billing/checkout", headers=_auth("u2"), json={"plan_code": "plus", **_YES}
@@ -370,7 +395,7 @@ def test_a_subscriber_can_still_buy_a_pack(migrated_engine: Engine) -> None:
     gateway = _FakeGateway()
     client = _make_client(migrated_engine, gateway=gateway)
     _seed_user(migrated_engine, "u1")
-    _subscribe(migrated_engine, client)
+    _subscribe(migrated_engine, client, gateway)
     _plan_lands(migrated_engine, status="active")
 
     resp = client.post("/v1/billing/checkout/pack", headers=_auth("u1"), json={"pack": "5", **_YES})

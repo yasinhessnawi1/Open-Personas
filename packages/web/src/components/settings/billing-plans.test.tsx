@@ -72,7 +72,11 @@ function ok(data: unknown) {
   return { response: new Response(null, { status: 200 }), data };
 }
 
-function setup(planCode = "free", catalog: typeof CATALOG = CATALOG) {
+function setup(
+  planCode = "free",
+  catalog: typeof CATALOG = CATALOG,
+  hasLiveSubscription = planCode !== "free",
+) {
   apiGet.mockImplementation((path: string) =>
     Promise.resolve(
       path === "/v1/billing/config"
@@ -81,6 +85,7 @@ function setup(planCode = "free", catalog: typeof CATALOG = CATALOG) {
             total_balance: 500,
             allowance_balance: 500,
             plan_code: planCode,
+            has_live_subscription: hasLiveSubscription,
           }),
     ),
   );
@@ -310,6 +315,22 @@ describe("billing plans", () => {
       );
     },
   );
+
+  it("follows the server's live-subscription flag, not the plan code (R9-349)", async () => {
+    // Right after a checkout the row holds the subscription while its plan still reads
+    // free; the server says it is live, so no second checkout is offered.
+    setup("free", CATALOG, true);
+    renderPlans();
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-slot="plan-change-note"]')?.textContent,
+      ).toBe(messages.billing.planChangeNote),
+    );
+    expect(document.querySelectorAll('[data-slot="plan-cta"]').length).toBe(0);
+    expect(
+      document.querySelector('[data-slot="manage-subscription"]'),
+    ).not.toBeNull();
+  });
 
   it("offers a free user every paid plan and no plan-change note", async () => {
     setup("free");
