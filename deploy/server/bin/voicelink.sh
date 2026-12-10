@@ -47,8 +47,11 @@ IF="${OP_WG_INTERFACE:?the host profile sets no OP_WG_INTERFACE}"
 : "${OP_WG_CORE_ADDRESS:?the host profile sets no OP_WG_CORE_ADDRESS}"
 : "${OP_WG_VOICE_ADDRESS:?the host profile sets no OP_WG_VOICE_ADDRESS}"
 : "${OP_PGLINK_PORT:?the host profile sets no OP_PGLINK_PORT}"
-KEY="/etc/wireguard/${IF}.key"
-CONF="/etc/wireguard/${IF}.conf"
+# Always /etc/wireguard on a host (the config's PostUp reads the key from there); the tests
+# point OP_WG_DIR at a temporary directory to run keygen without root.
+WG_DIR="${OP_WG_DIR:-/etc/wireguard}"
+KEY="${WG_DIR}/${IF}.key"
+CONF="${WG_DIR}/${IF}.conf"
 PEER_RECORD="/etc/open-persona/voicelink-peer-ipv4"
 DOCKER_DROPIN="/etc/systemd/system/docker.service.d/20-open-persona-voicelink.conf"
 if [ "${ROLE}" = core ]; then
@@ -65,7 +68,7 @@ keygen() {
     say "installing wireguard-tools"
     DEBIAN_FRONTEND=noninteractive apt-get install -y -q wireguard-tools >/dev/null
   fi
-  install -d -m 0700 /etc/wireguard
+  install -d -m 0700 "${WG_DIR}"
   if [ -s "${KEY}" ]; then
     say "${KEY} exists; kept (delete it by hand only to rotate, then run up again on both hosts)"
   else
@@ -118,9 +121,15 @@ up() {
   printf '[Unit]\nWants=wg-quick@%s.service\nAfter=wg-quick@%s.service\n' "${IF}" "${IF}" \
     > "${DOCKER_DROPIN}"
   chmod 0644 "${DOCKER_DROPIN}"
+  # The container firewall (bin/container_firewall.sh, run by the metadata-block unit at
+  # every Docker start): on the core, traffic arriving on the tunnel reaches pglink's port
+  # and no other container port. Reinstalled here so a host provisioned before it gets it.
+  install -m 0644 "${KIT_DIR}/systemd/open-persona-metadata-block.service" /etc/systemd/system/
   systemctl daemon-reload
   systemctl enable "wg-quick@${IF}.service" >/dev/null
   systemctl restart "wg-quick@${IF}.service"
+  systemctl restart open-persona-metadata-block.service \
+    || say "WARNING: open-persona-metadata-block.service did not restart (is Docker running?)"
   tunnel_carries "${MY_ADDRESS}" || die "${IF} came up without ${MY_ADDRESS}"
   say "${IF} up with ${MY_ADDRESS}; it starts at every boot, before Docker"
   wg show "${IF}"

@@ -212,6 +212,9 @@ if docker image inspect "${probe_image}" >/dev/null 2>&1; then
     probe "import socket, sys; s = socket.socket(); s.settimeout(3); sys.exit(0 if s.connect_ex(('169.254.169.254', 80)) != 0 else 1)" \
       && ok "a container cannot reach the metadata service" \
       || bad "a container reaches 169.254.169.254:80 (open-persona-metadata-block.service)"
+    probe "import socket, sys; s = socket.socket(); s.settimeout(3); sys.exit(0 if s.connect_ex(('168.63.129.16', 80)) != 0 else 1)" \
+      && ok "a container cannot reach Azure's WireServer" \
+      || bad "a container reaches 168.63.129.16:80 (bin/container_firewall.sh)"
     docker network rm "${probe_net}" >/dev/null 2>&1 || warn "could not remove the probe network ${probe_net}"
   else
     bad "could not create a probe network"

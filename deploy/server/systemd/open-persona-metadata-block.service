@@ -7,6 +7,10 @@
 # No ExecStop, on purpose: nothing removes the rules, so the block holds while dockerd is
 # stopped or restarting under live-restore. Each start inserts the new set first and then
 # deletes older copies, so there is never a moment without the drop.
+#
+# Then bin/container_firewall.sh, the per-role rules in the same chain: on the core, the
+# WireGuard tunnel reaches pglink's port only; on the Azure voice host, containers cannot
+# reach the WireServer (168.63.129.16) on 80 and 32526.
 [Unit]
 Description=Drop container traffic to 169.254.0.0/16, DNS to 169.254.169.254 excepted
 After=docker.service
@@ -16,6 +20,7 @@ PartOf=docker.service
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/opt/open-persona/repo/deploy/server/bin/metadata_block.sh
+ExecStart=/opt/open-persona/repo/deploy/server/bin/container_firewall.sh
 
 [Install]
 WantedBy=docker.service

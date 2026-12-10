@@ -29,6 +29,7 @@ import shutil
 import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 import pytest
 import yaml
@@ -529,6 +530,14 @@ def test_restore_applies_and_checks_the_voice_role() -> None:
     roles_only = restore[restore.index('if [ "${ROLES_ONLY}" = 1 ]; then') :]
     roles_only = roles_only[: roles_only.index("\nfi\n")]
     assert roles_only.index("apply_voice_role") < roles_only.index("check_voice_role")
+    # The full restore too: the role right after the others (before any data), the check
+    # after the verification and before the api volume.
+    full = restore[restore.index("# --- 2. the database is up and empty") :]
+    steps = {"apply_roles", "apply_voice_role", "apply_platform_grants", "check_voice_role"}
+    calls = [line.strip() for line in _code(full).splitlines() if line.strip() in steps]
+    assert calls == ["apply_roles", "apply_voice_role", "apply_platform_grants", "check_voice_role"]
+    assert full.index("\napply_voice_role\n") < full.index("# --- 5. data")
+    assert full.index("\ncheck_voice_role\n") < full.index("# --- 8. the api volume")
     assert '[ "${attrs}" = "f|f|t|t" ]' in restore
     assert "SET ROLE persona_voice;" in restore
     # The password goes in on stdin as a psql variable, read from postgres.env, hex only.
@@ -614,8 +623,10 @@ def test_the_speech_providers_are_gladia_and_elevenlabs() -> None:
     assert "PERSONA_STT_PROVIDER=gladia" in template
     assert "PERSONA_TTS_PROVIDER=elevenlabs" in template
     brief = (ROOT / "deploy" / "azure-voice" / "REQUIREMENTS.md").read_text(encoding="utf-8")
-    assert "api.gladia.io" in brief
-    assert "api.elevenlabs.io" in brief
+    # The outbound table names hosts in backticks: compare parsed hostnames exactly.
+    tokens = re.findall(r"`([^`\s]+)`", brief)
+    hosts = {urlsplit(f"https://{token}").hostname for token in tokens}
+    assert {"api.gladia.io", "api.elevenlabs.io"} <= hosts
 
 
 # --- the edition: cloud, and nothing can move it ---------------------------------------------
@@ -721,3 +732,213 @@ def test_provision_gives_the_voice_host_its_own_layout() -> None:
     voice_timers = provision[provision.index("  # The voice host holds no database") :]
     first = voice_timers.splitlines()[1].strip()
     assert first == "systemctl enable --now open-persona-diskcheck.timer"
+
+
+# --- review and mutation findings on PR #84 ---------------------------------------------------
+
+
+def _voice_env_dir(tmp_path: Path, *, edition: bool) -> Path:
+    env = tmp_path / "env"
+    env.mkdir()
+    dsn = "postgresql+psycopg://persona_voice:" + "ab" * 32 + "@10.213.0.1:6432/persona"
+    files = {
+        "common.env": "PERSONA_LOG_LEVEL='info'\n",
+        "voice.env": f"PERSONA_VOICE_DATABASE_URL='{dsn}'\n",
+        "livekit.env": "LIVEKIT_PORT='7880'\n",
+        "caddy.env": "ACME_EMAIL='ops@example.org'\n",
+        "alert.env": "OP_ALERT_WEBHOOK_URL=''\n",
+    }
+    if edition:
+        files["common.env"] += "PERSONA_EDITION='community'\n"
+    for name, text in files.items():
+        path = env / name
+        path.write_text(text, encoding="utf-8", newline="\n")
+        path.chmod(0o600)
+    return env
+
+
+def _preflight_voice_env_only(env: Path) -> subprocess.CompletedProcess[str]:
+    return _bash(
+        f'bash "{(BIN / "preflight_voice.sh").as_posix()}" --env-only',
+        OP_HOST_PROFILE="azure",
+        OP_ENV_DIR=env.as_posix(),
+        OP_COMPOSE_PROFILES="",
+    )
+
+
+@needs_bash
+@pytest.mark.parametrize("edition", [False, True], ids=["no-edition", "edition-set"])
+def test_preflight_voice_refuses_an_env_file_that_sets_the_edition(
+    tmp_path: Path, edition: bool
+) -> None:
+    """Mutation survivor (a): the check must run, not only exist."""
+    env = _voice_env_dir(tmp_path, edition=edition)
+    result = _preflight_voice_env_only(env)
+    if edition:
+        assert "FAIL  an env file sets PERSONA_EDITION" in result.stderr
+        assert result.returncode == 1
+    else:
+        assert "ok    no env file sets PERSONA_EDITION" in result.stdout
+        assert "PERSONA_EDITION" not in result.stderr
+        # Where the file system keeps modes (not Windows), every other check passes too.
+        if (env / "voice.env").stat().st_mode & 0o777 == 0o600:
+            assert result.returncode == 0, result.stderr
+
+
+_WG_STUBS = (
+    "id() { echo 0; }; "
+    'wg() { case "$1" in genkey) echo NEWKEY ;; pubkey) printf "PUB:"; cat ;; esac; }; '
+    # install -d -m 0700 cannot chmod a temporary directory on Windows: make it plainly.
+    'install() { mkdir -p "${@: -1}"; }; '
+    "export -f id wg install; "
+)
+
+
+def _keygen(wg_dir: Path) -> subprocess.CompletedProcess[str]:
+    script = _WG_STUBS + f'bash "{(BIN / "voicelink.sh").as_posix()}" keygen'
+    return _bash(script, OP_HOST_PROFILE="oracle", OP_WG_DIR=wg_dir.as_posix())
+
+
+@needs_bash
+def test_keygen_keeps_an_existing_key(tmp_path: Path) -> None:
+    """Mutation survivor (b): a rerun must never rotate the key behind the peer's back."""
+    key = tmp_path / "opvoice.key"
+    key.write_text("EXISTING\n", encoding="utf-8", newline="\n")
+    result = _keygen(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert key.read_text(encoding="utf-8") == "EXISTING\n"
+    assert result.stdout.strip() == "PUB:EXISTING"
+    assert "exists; kept" in result.stderr
+
+
+@needs_bash
+def test_keygen_makes_a_key_only_when_there_is_none(tmp_path: Path) -> None:
+    result = _keygen(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "opvoice.key").read_text(encoding="utf-8") == "NEWKEY\n"
+    assert result.stdout.strip() == "PUB:NEWKEY"
+    assert "NEWKEY" not in result.stderr, "the private key is never printed"
+
+
+#: DOCKER-USER in a file, one rule per line, top first: -C (exact match) and -I 1.
+_FAKE_IPTABLES = r"""#!/usr/bin/env bash
+state="${FAKE_CHAIN:?}"
+touch "${state}"
+op="$1"; chain="$2"; shift 2
+[ "${chain}" = DOCKER-USER ] || exit 3
+case "${op}" in
+  -C) grep -Fxq -- "$*" "${state}" ;;
+  -I) [ "$1" = 1 ] && shift
+      { printf '%s\n' "$*"; cat "${state}"; } > "${state}.new"; mv "${state}.new" "${state}" ;;
+  *) exit 4 ;;
+esac
+"""
+
+
+def _container_firewall(tmp_path: Path, profile: str, runs: int = 1) -> list[str]:
+    bindir = tmp_path / "bin"
+    bindir.mkdir(exist_ok=True)
+    fake = bindir / "iptables"
+    fake.write_text(_FAKE_IPTABLES, encoding="utf-8", newline="\n")
+    fake.chmod(0o755)
+    chain = tmp_path / "chain"
+    for _ in range(runs):
+        result = subprocess.run(
+            [BASH or "bash", (BIN / "container_firewall.sh").as_posix()],
+            capture_output=True,
+            text=True,
+            check=False,
+            env={
+                "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}",
+                "FAKE_CHAIN": chain.as_posix(),
+                "OP_HOST_PROFILE": profile,
+            },
+        )
+        assert result.returncode == 0, result.stderr
+    return chain.read_text(encoding="utf-8").splitlines()
+
+
+@needs_bash
+def test_the_tunnel_reaches_pglinks_port_and_no_other_container(tmp_path: Path) -> None:
+    """Review finding 3: the core drops tunnel traffic to anything but tcp 6432, once."""
+    expected = [
+        "-i opvoice -p tcp ! --dport 6432 -j DROP",
+        "-i opvoice ! -p tcp -j DROP",
+    ]
+    assert _container_firewall(tmp_path, "oracle") == expected
+    assert _container_firewall(tmp_path, "oracle", runs=2) == expected
+    # pglink's port inside its container is what the rule lets through.
+    assert _pglink()["ports"][0].endswith(":6432")
+
+
+@needs_bash
+def test_containers_on_the_voice_vm_cannot_reach_the_wireserver(tmp_path: Path) -> None:
+    """Review finding 4: 168.63.129.16 on 80 and 32526 dropped; DNS (53) untouched."""
+    expected = [
+        "-d 168.63.129.16/32 -p tcp --dport 32526 -j DROP",
+        "-d 168.63.129.16/32 -p tcp --dport 80 -j DROP",
+    ]
+    assert _container_firewall(tmp_path, "azure", runs=2) == expected
+    assert "--dport 53" not in _text("bin/container_firewall.sh")
+
+
+def test_the_container_firewall_runs_after_the_metadata_block_at_every_docker_start() -> None:
+    unit = _text("systemd/open-persona-metadata-block.service")
+    starts = [line for line in unit.splitlines() if line.startswith("ExecStart=")]
+    assert starts == [
+        "ExecStart=/opt/open-persona/repo/deploy/server/bin/metadata_block.sh",
+        "ExecStart=/opt/open-persona/repo/deploy/server/bin/container_firewall.sh",
+    ]
+    assert "PartOf=docker.service" in unit
+    voicelink = _text("bin/voicelink.sh")
+    assert 'systemd/open-persona-metadata-block.service" /etc/systemd/system/' in voicelink
+    assert "systemctl restart open-persona-metadata-block.service" in voicelink
+    assert "168.63.129.16', 80" in _text("bin/preflight_voice.sh")
+
+
+#: An established SSH peer outside the admin CIDRs, as `ss -Htn state established` prints it.
+OUTSIDE_PEER = "0 0 10.0.0.4:22 198.51.100.9:4000\n"
+
+
+def _ssh_guard(
+    cidrs: str, *, console: str = "0", who: str = "", ss: str = "", **env: str
+) -> subprocess.CompletedProcess[str]:
+    script = (
+        f'. "{(LIB / "sshguard.sh").as_posix()}"; '
+        'who() { printf "%s" "$WHO_OUT"; }; ss() { printf "%s" "$SS_OUT"; }; '
+        'ssh_guard "$CIDRS" "$CONSOLE"'
+    )
+    return _bash(script, CIDRS=cidrs, CONSOLE=console, WHO_OUT=who, SS_OUT=ss, **env)
+
+
+@needs_bash
+@pytest.mark.parametrize(
+    ("kwargs", "allowed"),
+    [
+        ({"SSH_CLIENT": "203.0.113.5 50000 22"}, True),
+        ({"SSH_CLIENT": "198.51.100.9 50000 22"}, False),
+        # Under sudo: no SSH_CLIENT, so who -m.
+        ({"who": "azureuser pts/0 2026-12-10 12:00 203.0.113.5\n"}, True),
+        ({"who": "azureuser pts/0 2026-12-10 12:00 (198.51.100.9)\n"}, False),
+        # Nor who -m: the established peers on port 22, one inside is enough.
+        ({"ss": f"{OUTSIDE_PEER}0 0 10.0.0.4:22 [::ffff:203.0.113.7]:4001\n"}, True),
+        ({"ss": OUTSIDE_PEER}, False),
+        # Nothing to go on: closed, unless the operator is on the console.
+        ({}, False),
+        ({"console": "1"}, True),
+        # --console never overrides a session found outside.
+        ({"console": "1", "SSH_CLIENT": "198.51.100.9 50000 22"}, False),
+    ],
+)
+def test_the_ssh_lockout_guard_survives_sudo(kwargs: dict[str, str], allowed: bool) -> None:
+    """Review finding 1: sudo's env_reset drops SSH_CLIENT; the guard must not skip."""
+    result = _ssh_guard("203.0.113.0/24,192.0.2.10", **kwargs)
+    assert (result.returncode == 0) is allowed, result.stderr
+
+
+def test_provision_runs_the_ssh_guard_before_restricting_ssh() -> None:
+    provision = _text("bin/provision.sh")
+    assert "--console) CONSOLE=1; shift ;;" in provision
+    guard = provision.index('ssh_guard "${SSH_FROM}" "${CONSOLE}"')
+    assert guard < provision.index("ufw limit proto tcp from")
+    assert "python3 -c 'import ipaddress" not in provision

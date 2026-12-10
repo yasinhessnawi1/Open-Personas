@@ -4,6 +4,7 @@
 #
 #   sudo bin/provision.sh --profile oracle [--public-ipv4 <address>]
 #   sudo bin/provision.sh --profile azure --public-ipv4 <address> --ssh-from <cidr>[,<cidr>]
+#        [--console]   (on the serial console: no SSH session to protect from lockout)
 #   sudo bin/provision.sh --only-operator-user
 #
 # THE VOICE HOST (task T13) is an Azure Ubuntu 24.04 x86_64 VM, reached as its admin user
@@ -81,11 +82,13 @@ write_file() { install -d -m 0755 "$(dirname "$1")"; cat > "$1"; chmod 0644 "$1"
 ONLY_OPERATOR=0
 PUBLIC_IPV4=""
 SSH_FROM=""
+CONSOLE=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --profile) OP_HOST_PROFILE="$2"; export OP_HOST_PROFILE; shift 2 ;;
     --public-ipv4) PUBLIC_IPV4="$2"; shift 2 ;;
     --ssh-from) SSH_FROM="$2"; shift 2 ;;
+    --console) CONSOLE=1; shift ;;
     --only-operator-user) ONLY_OPERATOR=1; shift ;;
     *) die "unknown argument: $1" ;;
   esac
@@ -94,6 +97,8 @@ done
 . "${SCRIPT_DIR}/lib/profile.sh"
 # shellcheck source=lib/oracle_firewall.sh
 . "${SCRIPT_DIR}/lib/oracle_firewall.sh"
+# shellcheck source=lib/sshguard.sh
+. "${SCRIPT_DIR}/lib/sshguard.sh"
 : "${OP_DATA_UID:?the host profile sets no OP_DATA_UID}"
 : "${OP_EXPECT_ARCH:?the host profile sets no OP_EXPECT_ARCH}"
 : "${OP_SSH_ALLOW_USERS:?the host profile sets no OP_SSH_ALLOW_USERS}"
@@ -422,14 +427,10 @@ if [ "${ROLE}" = core ]; then
   ufw limit 22/tcp comment 'ssh'
 else
   # The voice host: SSH from the admin CIDRs only. Refused when the session running this
-  # comes from outside them: its next login would be locked out.
-  if [ -n "${SSH_CLIENT:-}" ]; then
-    python3 -c 'import ipaddress, sys
-ip = ipaddress.ip_address(sys.argv[1])
-sys.exit(0 if any(ip in ipaddress.ip_network(c, strict=False) for c in sys.argv[2].split(",")) else 1)' \
-      "${SSH_CLIENT%% *}" "${SSH_FROM}" \
-      || die "this SSH session comes from ${SSH_CLIENT%% *}, outside --ssh-from: it would be locked out"
-  fi
+  # comes from outside them, or cannot be placed (sudo drops SSH_CLIENT; lib/sshguard.sh
+  # looks further): its next login would be locked out.
+  ssh_guard "${SSH_FROM}" "${CONSOLE}" \
+    || die "SSH would be restricted to --ssh-from with this session outside it (see above)"
   for cidr in ${SSH_FROM//,/ }; do
     ufw limit proto tcp from "${cidr}" to any port 22 comment 'ssh: admin'
   done

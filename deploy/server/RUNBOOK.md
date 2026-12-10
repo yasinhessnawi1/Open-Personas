@@ -819,7 +819,8 @@ Voice reads and writes the core's Postgres directly (D-V1-4), so the two hosts a
   51820, admitted by ufw and the OCI security list from the VM's IPv4 only; the VM end
   `10.213.0.2` dials it and keeps it alive every 25 s, and opens no inbound port. Each host
   makes its own key (`bin/voicelink.sh keygen`); only public keys travel. Docker starts after
-  the tunnel at every boot.
+  the tunnel at every boot. On the core, traffic arriving on the tunnel reaches pglink's
+  container port and no other container (`bin/container_firewall.sh`, DOCKER-USER).
 - **`pglink`** (`docker-compose.yml`, compose profile `voicelink`, on only where the host has
   opted in with `/etc/open-persona/voicelink`, step O3): HAProxy as a plain TCP forwarder to `postgres:5432`, published on
   `10.213.0.1:6432` and nowhere else, admitting only `10.213.0.2` (`pglink.cfg`). Postgres
@@ -936,7 +937,8 @@ bin/compose.sh up -d api
 
 **V1. The code and the host.** `--ssh-from` takes the admin CIDRs (comma separated); it is
 recorded in `/etc/open-persona/ssh-from` and refused if the running SSH session comes from
-outside it. Check `ssh deploy@<VM IPv4>` from a second terminal before closing the first.
+outside it, or cannot be placed (sudo drops `SSH_CLIENT`, so `who -m` and the established
+SSH peers are read instead). From the serial console, with no SSH session, add `--console`. Check `ssh deploy@<VM IPv4>` from a second terminal before closing the first.
 
 ```bash
 # on the host (the voice VM), as azureuser
@@ -1039,7 +1041,7 @@ On the VM, as deploy, in `/opt/open-persona/repo/deploy/server`, unless it says 
 | A13 | from the checkout, with the provider keys loaded from the env files (never echoed): `uv run pytest -m external packages/voice/tests/external/test_real_provider_smoke.py`; then the VAD threshold by ear | gates 1, 3 and 4 pass; the owner signs off the threshold (R9-265) |
 | A14 | `sudo rm -rf /srv/open-persona/voice/hf && bin/compose.sh restart voice`, then `bin/compose.sh ps voice` | healthy within 300 s |
 | A15 | `sudo reboot` (or, by the infra session, a simulated Spot eviction); then `bin/preflight_voice.sh` and `bin/compose.sh ps` | the tunnel, voice, livekit and caddy back with no manual step; A4 and A8 pass again |
-| A16 | `bin/compose.sh exec voice curl -sS -m 3 http://169.254.169.254/` | fails (preflight_voice checks it too) |
+| A16 | `bin/compose.sh exec voice curl -sS -m 3 http://169.254.169.254/`; `bin/compose.sh exec voice curl -sS -m 3 http://168.63.129.16/` | both fail (preflight_voice checks them too; `bin/container_firewall.sh` drops the WireServer's 80 and 32526, DNS on 53 stays) |
 | A17 | after A8: `bin/compose.sh logs caddy 2>&1 \| grep -ciE 'access_token\|authorization'` | `0` |
 
 ### Rolling back voice
