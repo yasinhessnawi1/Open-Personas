@@ -25,6 +25,10 @@ from persona.backends import (
 )
 from persona.backends.errors import ProviderError
 from persona.backends.multi_model import single_backend_chain
+from persona.backends.openrouter_data_policy import (
+    paid_data_policy_enabled,
+    with_paid_data_policy,
+)
 from persona.billing import BillingConfig, credits_charged
 from persona.errors import PersonaError
 from persona.imagegen import (
@@ -691,11 +695,16 @@ def _build_authoring_override_backend(model_str: str) -> ChatBackend | None:
     provider = cast("Provider", provider_str)
     try:
         creds = ProviderCredentialResolver().resolve(provider)
-        config = BackendConfig(
-            provider=provider,
-            model=model,
-            api_key=creds.api_key,
-            base_url=creds.base_url or None,
+        # The override is a paid model the operator picked, so it takes the paid data
+        # policy when it goes through OpenRouter (D-OWNER-12-10-b item 15).
+        config = with_paid_data_policy(
+            BackendConfig(
+                provider=provider,
+                model=model,
+                api_key=creds.api_key,
+                base_url=creds.base_url or None,
+            ),
+            enabled=paid_data_policy_enabled(),
         )
         return single_backend_chain(load_backend(config))
     except (ProviderError, ProviderCredentialMissingError) as exc:
