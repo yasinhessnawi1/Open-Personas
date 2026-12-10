@@ -94,6 +94,13 @@ DSN = re.compile(
     r"^postgresql\+psycopg://(persona|persona_app|persona_platform):__GEN_[A-Z_]+__"
     r"@postgres:5432/persona$"
 )
+#: The voice host's DSN (task T13): persona_voice at pglink on the core's tunnel address,
+#: with libpq keepalives only. scripts/tests/test_server_kit_voice.py ties it to the profiles.
+VOICE_DSN = re.compile(
+    r"^postgresql\+psycopg://persona_voice:__GEN_VOICE_DB_PASSWORD__"
+    r"@10\.213\.0\.1:6432/persona"
+    r"\?keepalives=1&keepalives_idle=\d+&keepalives_interval=\d+&keepalives_count=\d+$"
+)
 FIXED_VALUES = {
     "",  # alert.env OP_ALERT_CMD: empty means the on-box marker only
     "0",
@@ -197,6 +204,7 @@ def test_every_template_value_is_a_token_or_a_reviewed_fixed_value() -> None:
             ok = (
                 TOKEN.match(value)
                 or DSN.match(value)
+                or VOICE_DSN.match(value)
                 or value in FIXED_VALUES
                 or re.fullmatch(r"(__GEN_[A-Z0-9_]+__)(: __GEN_[A-Z0-9_]+__)?", value)
             )
@@ -222,7 +230,7 @@ def test_only_the_migration_holds_the_superuser_dsn() -> None:
     migrate = dict(_template("migrate"))
     assert "//persona_platform:" in api["DATABASE_URL"]
     assert "//persona_app:" in api["APP_DATABASE_URL"]
-    assert "//persona_app:" in voice["PERSONA_VOICE_DATABASE_URL"]
+    assert "//persona_voice:" in voice["PERSONA_VOICE_DATABASE_URL"]
     assert "//persona:" in migrate["DATABASE_URL"]
     holders = [
         name
@@ -311,8 +319,13 @@ def test_the_daemon_forbids_new_privileges_and_keeps_containers_across_upgrades(
 
 
 def test_app_ports_are_published_on_loopback_only() -> None:
+    """Loopback only, except pglink, on the WireGuard tunnel's address only (task T13)."""
+    tunnel = "${OP_WG_CORE_ADDRESS:?the host profile names no core tunnel address}:"
     for name, (_, service) in _all_services().items():
         for port in service.get("ports", []):
+            if name == "core:pglink":
+                assert str(port).startswith(tunnel), f"{name} publishes {port} past the tunnel"
+                continue
             assert str(port).startswith("127.0.0.1:"), f"{name} publishes {port} past ufw"
 
 
@@ -841,11 +854,26 @@ def test_the_key_placeholder_never_passes_for_a_key() -> None:
     assert "^(ssh-(ed25519|rsa)|ecdsa-sha2-|sk-)" in provision
 
 
+def _ufw_rules(block: str) -> set[str]:
+    """What each `ufw allow|limit` line in ``block`` opens: its port, or `22 from <var>`."""
+    rules = set()
+    for line in re.findall(r"^\s*ufw (?:allow|limit) (.+)$", block, re.M):
+        source = re.match(r'proto tcp from "\$\{(\w+)\}" to any port (\d+)', line)
+        rules.add(f"{source.group(2)} from {source.group(1)}" if source else line.split()[0])
+    return rules
+
+
 def test_provision_opens_exactly_the_public_ports() -> None:
-    """The core host serves ssh and Caddy only; LiveKit's media ports belong to the voice host."""
+    """The core host serves ssh and Caddy only; LiveKit's media ports belong to the voice host,
+    which takes SSH from the admin CIDRs only (task T13)."""
     provision = (KIT / "bin" / "provision.sh").read_text(encoding="utf-8")
-    opened = set(re.findall(r"^ufw (?:allow|limit) (\S+)", provision, re.M))
-    assert opened == {"22/tcp", "80/tcp", "443/tcp"}
+    firewall = provision[provision.index("ufw default deny incoming") :]
+    firewall = firewall[: firewall.index("ufw --force enable")]
+    split, end = firewall.index("\nelse\n"), firewall.index("\nfi\n")
+    core, voice, both = firewall[:split], firewall[split:end], firewall[end:]
+    assert _ufw_rules(core) == {"22/tcp"}
+    assert _ufw_rules(voice) == {"22 from cidr", "7881/tcp", "7882/udp"}
+    assert _ufw_rules(both) == {"80/tcp", "443/tcp"}
 
 
 def test_the_backup_service_runs_the_kit_from_the_provisioned_checkout() -> None:

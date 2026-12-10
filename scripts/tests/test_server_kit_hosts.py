@@ -2,10 +2,11 @@
 
 Owner ruling 2026-11-07: production runs on two hosts. The CORE host (an Oracle Always
 Free arm64 server, 2 OCPU and 12 GB, shared with the owner's other work) runs postgres,
-the migrate step, the api and Caddy. The VOICE host (Azure, Phase B) runs voice and
-LiveKit. So the core compose file holds no voice service, and every size the core host
-depends on is a setting of its host profile (``hosts/<profile>.env``), adjustable without
-editing the compose file.
+the migrate step, the api, Caddy and pglink (the voice host's way to Postgres). The VOICE
+host (Azure, task T13) runs voice, LiveKit and its own Caddy. So the core compose file
+holds no voice service, and every size a host depends on is a setting of its host profile
+(``hosts/<profile>.env``), adjustable without editing the compose file. A profile's role
+(``OP_HOST_ROLE``) says which compose file it deploys.
 
 Pinned here:
 
@@ -35,7 +36,9 @@ ROOT = Path(__file__).resolve().parents[2]
 KIT = ROOT / "deploy" / "server"
 HOSTS = KIT / "hosts"
 PROFILES = sorted(p.stem for p in HOSTS.glob("*.env"))
-CORE_SERVICES = {"postgres", "migrate", "api", "caddy"}
+CORE_SERVICES = {"postgres", "migrate", "api", "caddy", "pglink"}
+#: The compose file each role deploys (bin/lib/compose.sh compose_file).
+ROLE_FILES = {"core": "docker-compose.yml", "voice": "docker-compose.voice.yml"}
 #: Interpolated by the scripts themselves, not by a profile.
 SCRIPT_VARS = {"OP_ENV_DIR", "OP_DATA_DIR", "OP_IMAGE_TAG"}
 _INTERPOLATION = re.compile(r"\$\{(OP_[A-Z0-9_]+)(?::-([^}]*))?\}")
@@ -80,6 +83,14 @@ def gib(size: str) -> float:
     return number * {"": 1 / 1024**3, "k": 1 / 1024**2, "m": 1 / 1024, "g": 1}[unit]
 
 
+def compose_file(name: str) -> str:
+    """The compose file the profile's role deploys; a profile without a role is a core one."""
+    return ROLE_FILES[profile(name).get("OP_HOST_ROLE", "core")]
+
+
+CORE_PROFILES = [name for name in PROFILES if compose_file(name) == "docker-compose.yml"]
+
+
 def _pg_setting(command: list[str], name: str, values: dict[str, str]) -> str:
     for item in command:
         resolved = resolve(item, values)
@@ -96,8 +107,7 @@ def test_the_core_host_runs_no_voice() -> None:
 
 
 def test_voice_and_livekit_live_in_the_voice_hosts_file() -> None:
-    assert {"voice", "livekit"} <= set(_yaml("docker-compose.voice.yml")["services"])
-    assert not CORE_SERVICES - {"caddy"} & set(_yaml("docker-compose.voice.yml")["services"])
+    assert set(_yaml("docker-compose.voice.yml")["services"]) == {"voice", "livekit", "caddy"}
 
 
 def test_caddy_is_pinned_by_digest() -> None:
@@ -108,23 +118,31 @@ def test_caddy_is_pinned_by_digest() -> None:
 # --- profiles --------------------------------------------------------------------------------
 
 
-def test_there_is_an_oracle_profile() -> None:
+def test_there_is_an_oracle_profile_and_an_azure_one() -> None:
     assert "oracle" in PROFILES
+    assert "azure" in PROFILES
+    assert compose_file("oracle") == "docker-compose.yml"
+    assert compose_file("azure") == "docker-compose.voice.yml"
+
+
+#: ``${OP_X:?message}``: compose refuses to start without the value.
+_REQUIRED = re.compile(r"\$\{(OP_[A-Z0-9_]+):\?[^}]*\}")
 
 
 @pytest.mark.parametrize("name", PROFILES)
 def test_every_interpolated_setting_has_a_value_in_the_profile(name: str) -> None:
-    # The voice file is deployed by no profile yet (task T13 adds the voice host's).
     values = profile(name)
-    for var, _default in _INTERPOLATION.findall(_text("docker-compose.yml")):
-        if var not in SCRIPT_VARS:
-            assert var in values, f"hosts/{name}.env does not set {var}"
+    text = _text(compose_file(name))
+    found = {var for var, _ in _INTERPOLATION.findall(text)} | set(_REQUIRED.findall(text))
+    assert found, "nothing interpolated: the pattern is broken"
+    for var in found - SCRIPT_VARS:
+        assert var in values, f"hosts/{name}.env does not set {var}"
 
 
 @pytest.mark.parametrize("name", PROFILES)
 def test_the_memory_limits_fit_the_host_with_its_reserve(name: str) -> None:
     values = profile(name)
-    services = _yaml("docker-compose.yml")["services"]
+    services = _yaml(compose_file(name))["services"]
     total = sum(gib(resolve(s["mem_limit"], values)) for s in services.values() if "mem_limit" in s)
     room = float(values["OP_HOST_RAM_GB"]) - float(values["OP_HOST_RESERVED_GB"])
     assert total <= room, f"{name}: limits {total:.2f} GiB, room {room:.2f} GiB"
@@ -132,7 +150,7 @@ def test_the_memory_limits_fit_the_host_with_its_reserve(name: str) -> None:
     assert {n for n, s in services.items() if "mem_limit" not in s} <= {"migrate"}
 
 
-@pytest.mark.parametrize("name", PROFILES)
+@pytest.mark.parametrize("name", CORE_PROFILES)
 def test_postgres_never_swaps_and_its_cache_fits_its_limit(name: str) -> None:
     values = profile(name)
     postgres = _yaml("docker-compose.yml")["services"]["postgres"]
@@ -179,6 +197,7 @@ def test_scripts_reach_compose_only_through_the_helper() -> None:
 def test_the_helper_applies_the_host_profile() -> None:
     lib = LIB.read_text(encoding="utf-8") + (LIB.parent / "profile.sh").read_text(encoding="utf-8")
     assert '--env-file "${KIT_DIR}/hosts/${OP_HOST_PROFILE}.env"' in lib
+    assert '-f "${KIT_DIR}/${file}"' in lib
     assert "/etc/open-persona/host-profile" in lib
     # A profile name is a file name under hosts/: nothing that could climb out of it.
     assert "^[a-z0-9-]+$" in lib

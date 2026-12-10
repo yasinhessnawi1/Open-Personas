@@ -8,6 +8,11 @@
 # again is safe: a value already generated is reused, never replaced, so the database
 # password in postgres.env and in the DSNs of api.env and voice.env always agree.
 #
+# One value crosses hosts: VOICE_DB_PASSWORD, persona_voice's password. It is generated on
+# the CORE host (the one with postgres.env) and copied once into the VOICE host's .generated
+# (RUNBOOK.md, "Phase B: the voice host"); here, on a host without postgres.env, it is refused rather
+# than generated, because a second value would never match the role's.
+#
 # It prints names only, never values.
 #
 # Usage: bin/fill_generated.sh            (OP_ENV_DIR defaults to /opt/open-persona/env)
@@ -26,11 +31,14 @@ chmod 600 "${STORE}"
 hex() { openssl rand -hex "$1"; }
 
 public_ipv4() {
-  # Only the voice host's LiveKit needs it (NODE_IP). The source address the kernel uses
-  # for the internet is the public one where it sits on the interface itself (no NAT); on
-  # OCI it is a private address (the public one is NAT'd), refused below: set NODE_IP by hand.
+  # Only the voice host's LiveKit needs it (NODE_IP). First the address provision.sh
+  # --public-ipv4 recorded (on Azure, as on OCI, the public address is NAT'd 1:1 and never
+  # on the interface). Else the source address the kernel uses for the internet, which is
+  # the public one only where it sits on the interface itself; a private one is refused
+  # below: set NODE_IP by hand.
   local ip
-  ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}')"
+  ip="$(tr -d '[:space:]' < /etc/open-persona/public-ipv4 2>/dev/null || true)"
+  [ -n "${ip}" ]     || ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}')"
   printf '%s' "${ip}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' || return 1
   case "${ip}" in
     10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[0-1].*) return 1 ;;
@@ -41,6 +49,10 @@ public_ipv4() {
 generate() {
   case "$1" in
     POSTGRES_PASSWORD|APP_DB_PASSWORD|PLATFORM_DB_PASSWORD) hex 32 ;;
+    VOICE_DB_PASSWORD)
+      [ -f "${OP_ENV_DIR}/postgres.env" ]         || die "VOICE_DB_PASSWORD is the core host's: copy its line from the core's .generated into ${STORE} (RUNBOOK.md, 'Voice host'), then run this again"
+      hex 32
+      ;;
     LIVEKIT_API_KEY) printf 'API%s' "$(hex 8)" ;;
     LIVEKIT_API_SECRET) hex 32 ;;
     NODE_IP) public_ipv4 || die "could not determine the public IPv4; set it by hand in ${STORE} as NODE_IP=<ip>" ;;

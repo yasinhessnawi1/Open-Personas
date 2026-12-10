@@ -1,6 +1,12 @@
 # Azure voice host: requirements for the infrastructure (Terraform) session
 
 Status: DRAFT, 2026-11-07, written from the code on `feat/voice-arm`, rebased onto `2399c703` (`main` with the Oracle kit).
+Updated 2026-12-10 with task T13 (the kit's voice host profile, the database link and the
+`persona_voice` role are built: `deploy/server/RUNBOOK.md`, "Phase B: the voice host") and the infra
+session's facts: a Spot Standard_D4as_v5 whose eviction deallocates it and a Logic App
+starts again, a static public IPv4 that survives eviction, DNS at Namecheap. To the kit an
+eviction is a reboot (acceptance A15). Speech is Gladia (STT) and ElevenLabs (TTS) since
+the V14 flip.
 Audience: someone provisioning the Azure side who has never seen this codebase.
 This file states requirements only. It contains no Terraform and no secret values.
 
@@ -35,9 +41,9 @@ the LiveKit media server, `packages/livekit`) runs on one Azure x86_64 VM; every
 (the api, its in-process worker and connectors, Postgres) runs on an Oracle ARM server. The
 web app is on Vercel.
 
-Three containers on the Azure VM, defined in `deploy/server/docker-compose.voice.yml`. No host profile deploys
-that file yet (task T13 adds the voice profile, the tunnel DSN and this host's firewall,
-`deploy/server/docker-compose.voice.yml:3-11`):
+Three containers on the Azure VM, defined in `deploy/server/docker-compose.voice.yml` and
+deployed by the host profile `deploy/server/hosts/azure.env` (task T13) with
+`deploy/server/bin/deploy_voice.sh`:
 
 | Container | Image | Role |
 |---|---|---|
@@ -54,7 +60,7 @@ Flows (all verified in code):
  voice agent      --WSS + UDP--> LIVEKIT_HOST (its own public address)  joins each call as the persona
  api (Oracle)     --HTTPS--> VOICE_HOST:443   GET /v1/voices, POST /v1/tts, POST /v1/stt (user's bearer forwarded)
  voice            --WireGuard (UDP) --> Oracle host --> pglink --> Postgres   every read and write voice makes
- voice            --HTTPS/WSS--> Deepgram, Cartesia, model providers, Hugging Face
+ voice            --HTTPS/WSS--> Gladia, ElevenLabs, model providers, Hugging Face
 ```
 
 Facts behind the arrows:
@@ -224,9 +230,8 @@ egress allowlist would break calls silently. For reference, the hosts the code n
 | Destination | Port | Why | Evidence |
 |---|---|---|---|
 | The Oracle host's WireGuard endpoint | UDP 51820 | the tunnel that carries every voice read and write to `pglink` and Postgres (4.4) | `config.py:112-115` |
-| `api.deepgram.com` (WSS) | 443 | streaming STT, default provider | `stt/config.py:147`, `stt/deepgram_backend.py:9` |
-| Cartesia API (WSS) | 443 | streaming TTS, default provider | `tts/config.py:129` |
-| `api.gladia.io`, `api.elevenlabs.io` | 443 | only if those providers are selected | `stt/gladia_backend.py:101-103`, `tts/elevenlabs_backend.py:91-92` |
+| `api.gladia.io` (WSS) | 443 | streaming STT, the production provider since the V14 flip (`PERSONA_STT_PROVIDER=gladia`) | `stt/config.py`, `stt/gladia_backend.py` |
+| `api.elevenlabs.io` (WSS) | 443 | streaming TTS, the production provider since the V14 flip (`PERSONA_TTS_PROVIDER=elevenlabs`) | `tts/config.py`, `tts/elevenlabs_backend.py` |
 | `openrouter.ai` and any provider in the model chains (`api.anthropic.com`, `api.deepseek.com`, `api.groq.com`, `integrate.api.nvidia.com`, `api.cloudflare.com`) | 443 | the persona's replies; the OpenRouter catalogue probe at boot | `packages/core/src/persona/backends/config.py:43-63`, `agent/openrouter_mode.py:1-20` |
 | `huggingface.co` and the storage hosts it redirects to | 443 | first-boot download of the three models in 2.1 into the persistent cache | `deploy/server/docker-compose.voice.yml:55-59`, `packages/voice/fly.toml:82-89` |
 | `LIVEKIT_HOST` (this VM's own public IP) | 443, 7881, 7882/UDP | the agent joins calls | section 1 |
@@ -253,11 +258,12 @@ unchanged", first paragraph). The split ruled on 2026-11-07 does exactly that fo
    host. On the Oracle side a small TCP proxy, `pglink`, forwards to Postgres and is published
    **only on the Oracle host's tunnel address**; Postgres itself is never on a public address.
    Requirements on this side:
-   * WireGuard on the host (kernel module, `wg-quick` or systemd-networkd), started at boot,
-     before the voice container. Outbound UDP 51820 to the Oracle host, which opens that port
-     only to this VM's address (`deploy/server/RUNBOOK.md:639-642`); this VM
-     needs **no inbound** WireGuard port if it is the side that initiates
-     (`PersistentKeepalive` set, see item 4).
+   * WireGuard on the host (`wg-quick@opvoice`, set up by `deploy/server/bin/voicelink.sh`),
+     started at boot, before Docker and so before the voice container. Outbound UDP 51820 to
+     the Oracle host, which opens that port only to this VM's address; this VM initiates
+     (`PersistentKeepalive = 25`) and needs **no inbound** WireGuard port.
+   * Tunnel addresses (`deploy/server/hosts/*.env`): the Oracle end `10.213.0.1`, this VM
+     `10.213.0.2`; `pglink` listens on `10.213.0.1:6432`.
    * The tunnel's private key is a secret of this VM (secret store, never in the repo). The
      peer's public key and endpoint are configuration.
    * The voice container reaches the tunnel address over the host's routing (the bridged
@@ -331,16 +337,16 @@ Secrets and per-deployment settings:
 
 | Name | Notes | Evidence |
 |---|---|---|
-| `PERSONA_VOICE_DATABASE_URL` | psycopg URL: role `persona_voice`, host = the Oracle tunnel address, port = `pglink`'s port, optional keepalive parameters (4.4) | `voice.env.example:9-10` (task T13 changes it to the tunnel, `:2`), `config.py:115` |
+| `PERSONA_VOICE_DATABASE_URL` | psycopg URL: role `persona_voice`, host `10.213.0.1` (the Oracle tunnel address), port `6432` (`pglink`), libpq keepalives (4.4). The password is generated on the Oracle host and copied once into this VM's `.generated` | `deploy/server/env/voice.env.example`, `config.py:115` |
 | WireGuard private key of this VM (host secret, not a container env) | the tunnel (4.4) | |
 | `PERSONA_VOICE_JWT_PUBLIC_KEY` | Clerk production PEM | `voice.env.example:12-14` |
 | `PERSONA_VOICE_CORS_ORIGINS` | `WEB_ORIGINS` (section 0) | `voice.env.example:15-16` |
 | `PERSONA_VOICE_LIVEKIT_URL` | `wss://LIVEKIT_HOST` | `voice.env.example:18-26` |
 | `PERSONA_VOICE_LIVEKIT_API_KEY`, `PERSONA_VOICE_LIVEKIT_API_SECRET` | LiveKit key pair | `voice.env.example:27-28` |
 | `PERSONA_VOICE_GRAPH_MEMORY_ENABLED`, `PERSONA_VOICE_DELEGATION_ENABLED` | feature switches | `voice.env.example:31-32`, `config.py:164,175` |
-| `PERSONA_STT_PROVIDER`, `PERSONA_STT_MODEL`, `PERSONA_STT_API_KEY`, `PERSONA_GLADIA_API_KEY` | speech to text | `common.env.example:48-52`, `stt/config.py:147-168` |
+| `PERSONA_STT_PROVIDER` (`gladia`), `PERSONA_STT_MODEL`, `PERSONA_STT_API_KEY`, `PERSONA_GLADIA_API_KEY` | speech to text | `common.env.example:48-52`, `stt/config.py:147-168` |
 | `PERSONA_STT_SILERO_ACTIVATION_THRESHOLD`, `PERSONA_STT_SILERO_MIN_SPEECH_DURATION_MS` | VAD tuning, see A13 | `voice.env.example:33-34`, `stt/config.py:199-201` |
-| `PERSONA_TTS_PROVIDER`, `PERSONA_TTS_MODEL`, `PERSONA_TTS_API_KEY`, `PERSONA_TTS_VOICE_DEFAULT`, `PERSONA_ELEVENLABS_API_KEY` | speech synthesis | `common.env.example:53-57`, `tts/config.py:129-168` |
+| `PERSONA_TTS_PROVIDER` (`elevenlabs`), `PERSONA_TTS_MODEL`, `PERSONA_TTS_API_KEY`, `PERSONA_TTS_VOICE_DEFAULT`, `PERSONA_ELEVENLABS_API_KEY` | speech synthesis | `common.env.example:53-57`, `tts/config.py:129-168` |
 | The seven shared settings: `PERSONA_FRONTIER_MODELS`, `PERSONA_MID_MODELS`, `PERSONA_SMALL_MODELS`, `PERSONA_FREE_FRONTIER_MODELS`, `PERSONA_FREE_MID_MODELS`, `PERSONA_FREE_SMALL_MODELS`, `PERSONA_OPENROUTER_SUBSCRIPTION_MODE` | model chains | `common.env.example:21-28` |
 | `PERSONA_OPENROUTER_API_KEY`, `PERSONA_OPENROUTER_BASE_URL`, `PERSONA_ANTHROPIC_API_KEY`, `PERSONA_DEEPSEEK_API_KEY`, `PERSONA_GROQ_API_KEY`, `PERSONA_NVIDIA_API_KEY`, `PERSONA_CLOUDFLARE_ACCOUNT_ID`, `PERSONA_CLOUDFLARE_API_KEY`, `PERSONA_PROVIDER`, `PERSONA_MODEL`, `PERSONA_API_KEY` | provider credentials | `common.env.example:30-42` |
 | `PERSONA_WEB_SEARCH_PROVIDER`, `PERSONA_WEB_SEARCH_API_KEY` | the voice tool set | `common.env.example:44-46` |
@@ -500,11 +506,13 @@ infrastructure is not accepted until they pass.
 ## 13. Open items for the owner and the code side
 
 1. Decided: `eu-frankfurt-1` and `germanywestcentral` (section 10); WireGuard plus `pglink` plus
-   `persona_voice` (4.4). Open: which session owns the WireGuard peer on each side and the
-   `persona_voice` role creation (the Oracle side, per the Oracle plan).
-2. Where images are built: on the VM or in CI with a registry (GHCR or ACR).
-3. Code side, not Terraform: the `VOICE_HOST` body limit is 12 MB on `/v1/stt` only (section 5);
-   task T13 gives the kit its voice profile (`deploy/server/docker-compose.voice.yml:3-11`): the tunnel DSN, the
-   `persona_voice` role and this host's firewall.
+   `persona_voice` (4.4). Built by task T13: the orchestrator applies the Oracle side
+   (WireGuard, `pglink`, the role), the infra session hands back this VM's IPv4, its
+   WireGuard public key and the admin CIDRs (`deploy/server/RUNBOOK.md`, "Phase B: the voice host").
+2. Decided: images are built on the VM, like the core's (`bin/deploy_voice.sh` keeps the
+   running images as `:previous` for rollback). A registry is a follow-up.
+3. Done in code: the `VOICE_HOST` body limit is 12 MB on `/v1/stt` only (section 5); the voice
+   profile `deploy/server/hosts/azure.env`, the tunnel DSN, the `persona_voice` role
+   (`deploy/server/sql/voice_role.sql`) and this host's firewall (`bin/provision.sh`, role voice).
 4. Scale past one voice process is not designed; if N_CALLS must exceed what A12 shows, that is
    a code spec, not a bigger VM.

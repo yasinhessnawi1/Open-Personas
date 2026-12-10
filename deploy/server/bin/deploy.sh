@@ -14,9 +14,14 @@
 #   7. up -d, then wait for api /livez and /healthz
 #   8. smoke through Caddy
 #
-# Voice and LiveKit run on the voice host (docker-compose.voice.yml), not here: this
-# script neither builds, starts nor waits for them. Compose is reached through
-# bin/lib/compose.sh, which applies the host profile (hosts/<profile>.env).
+# Voice and LiveKit run on the voice host (docker-compose.voice.yml, bin/deploy_voice.sh),
+# not here: this script neither builds, starts nor waits for them. It does start pglink,
+# the voice host's way to Postgres, when the profile runs it: that needs the WireGuard
+# tunnel up first (bin/voicelink.sh). Compose is reached through bin/lib/compose.sh, which
+# applies the host profile (hosts/<profile>.env).
+#
+# The core migrates BEFORE the voice host deploys: deploy_voice.sh refuses a checkout whose
+# schema head the core's database has not reached.
 #
 # Usage: bin/deploy.sh [--skip-build]
 
@@ -35,6 +40,7 @@ say() { echo "deploy: $*" >&2; }
 
 # shellcheck source=lib/compose.sh
 . "${SCRIPT_DIR}/lib/compose.sh"
+require_role core
 # Every `compose exec` and `compose run` here reads from /dev/null: it reads stdin otherwise,
 # and would swallow the rest of a script fed to bash on stdin (`ssh host bash -s < deploy.sh`).
 # The database, the images and the data live on the block volume: never deploy without it.
@@ -43,6 +49,13 @@ require_data_mount
 # --- 1 ------------------------------------------------------------------------------
 "${SCRIPT_DIR}/preflight.sh" --env-only || die "preflight"
 say "host profile: ${OP_HOST_PROFILE}"
+# pglink publishes on the tunnel's address, so `up` fails without the tunnel. Stop here,
+# before anything is built or migrated, and say both ways on.
+if voice_link_wanted && ! tunnel_carries "${OP_WG_CORE_ADDRESS}"; then
+  die "the profile runs pglink but ${OP_WG_INTERFACE} does not carry ${OP_WG_CORE_ADDRESS}:" \
+    "bring the tunnel up (sudo systemctl start wg-quick@${OP_WG_INTERFACE}; RUNBOOK.md, 'Voice host')," \
+    "or deploy the core alone with an empty profile list for this run (RUNBOOK.md, 'Voice host')"
+fi
 
 # --- 2 ------------------------------------------------------------------------------
 compose up -d postgres
