@@ -103,7 +103,8 @@ class ChromaBackend:
         self.persist_path = persist_path
         self.embedder = embedder
         self.persist_path.mkdir(parents=True, exist_ok=True)
-        # Before the client: Chroma sizes its index pool when the first client is made (R9-345).
+        # Before the client: Chroma sizes its index pool each time it creates a System for a path
+        # and its settings, which the first client on that path does (R9-345).
         widen_index_pool()
         self._client = chromadb.PersistentClient(path=str(self.persist_path))
         _log.info("ChromaBackend ready path={path}", path=str(self.persist_path))

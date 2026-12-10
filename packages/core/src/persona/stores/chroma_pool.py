@@ -23,8 +23,16 @@ from __future__ import annotations
 
 import functools
 import sys
+from typing import TYPE_CHECKING, Protocol
 
 from persona.logging import get_logger
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
+    # (name, how to load it, the limit wanted). Loaded one at a time, so a runtime that cannot
+    # be loaded costs only its own raise.
+    CrtLoader = tuple[str, Callable[[], "_Crt"], int]
 
 _log = get_logger("stores.chroma")
 
@@ -47,22 +55,47 @@ def widen_index_pool() -> None:
     _raise_open_file_limit()
 
 
-def _raise_windows_stdio_limits() -> None:
+class _Crt(Protocol):
+    """The two calls of a C runtime this module uses (a ``ctypes`` library, or a fake in tests)."""
+
+    def _getmaxstdio(self) -> int: ...
+    def _setmaxstdio(self, new_max: int, /) -> int: ...
+
+
+def _windows_crt_loaders() -> tuple[CrtLoader, ...]:
+    if sys.platform != "win32":
+        return ()
+    import ctypes  # noqa: PLC0415 - Windows only
+
+    # ucrt opens the index files; msvcrt is the one Chroma reads to size its pool.
+    return (
+        ("ucrt", lambda: ctypes.cdll.ucrtbase, WANTED_FILE_HANDLES),
+        ("msvcrt", lambda: ctypes.windll.msvcrt, WINDOWS_MSVCRT_CEILING),
+    )
+
+
+def _raise_windows_stdio_limits(loaders: Sequence[CrtLoader] | None = None) -> None:
     # The platform checks are returns, not if/else around calls, so mypy skips each body on the
     # other system instead of flagging names that exist only on one.
     if sys.platform != "win32":
         return
-    import ctypes  # noqa: PLC0415 - Windows only
-
-    # ucrt opens the index files; msvcrt is the one Chroma reads to size its pool.
-    for name, crt, wanted in (
-        ("ucrt", ctypes.cdll.ucrtbase, WANTED_FILE_HANDLES),
-        ("msvcrt", ctypes.windll.msvcrt, WINDOWS_MSVCRT_CEILING),
-    ):
-        current = int(crt._getmaxstdio())
-        if current >= wanted:
+    for name, load, wanted in _windows_crt_loaders() if loaders is None else loaders:
+        # Nothing here may stop the backend from starting: Chroma then runs as it did before.
+        try:
+            crt = load()
+            current = int(crt._getmaxstdio())
+            if current >= wanted:
+                continue
+            raised = crt._setmaxstdio(wanted) != -1
+        except (OSError, AttributeError, ValueError) as exc:
+            _log.warning(
+                "could not raise the {name} file limit for Chroma's index pool (error={error}); "
+                "a query may fail with 'Nothing found on disk'",
+                name=name,
+                error=str(exc),
+            )
             continue
-        if crt._setmaxstdio(wanted) == -1:
+        if not raised:
             _log.warning(
                 "could not raise the {name} file limit for Chroma's index pool "
                 "(have={current}, wanted={wanted}); a query may fail with 'Nothing found on disk'",
@@ -81,6 +114,13 @@ def _raise_open_file_limit() -> None:
     wanted = WANTED_FILE_HANDLES
     if hard != resource.RLIM_INFINITY:
         wanted = min(wanted, hard)
+    if wanted < WANTED_FILE_HANDLES:
+        _log.info(
+            "the hard open-file limit caps Chroma's index pool (hard={hard}, wanted={wanted}); "
+            "raise the hard limit to give the pool more room",
+            hard=hard,
+            wanted=WANTED_FILE_HANDLES,
+        )
     if soft == resource.RLIM_INFINITY or soft >= wanted:
         return
     try:
