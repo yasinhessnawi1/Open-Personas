@@ -71,7 +71,13 @@ class _FakeGateway:
         self.topups: list[dict[str, object]] = []
 
     def create_off_session_topup(
-        self, *, customer_id: str, credit_amount: int, user_id: str, idempotency_key: str
+        self,
+        *,
+        customer_id: str,
+        credit_amount: int,
+        user_id: str,
+        idempotency_key: str,
+        consent: object,
     ) -> tuple[str, str]:
         self.topups.append(
             {
@@ -79,6 +85,7 @@ class _FakeGateway:
                 "credit_amount": credit_amount,
                 "user_id": user_id,
                 "idempotency_key": idempotency_key,
+                "consent": consent,
             }
         )
         return (f"pi_{idempotency_key}", "succeeded")
@@ -183,9 +190,12 @@ def _arm(su: Engine, *, plan: str = "pro", customer: str | None = "cus_img") -> 
         conn.execute(
             text(
                 "INSERT INTO subscription "
-                "(user_id, plan_code, status, stripe_customer_id, auto_topup_enabled) "
-                "VALUES (:u, :p, 'active', :c, true) ON CONFLICT (user_id) DO UPDATE "
-                "SET plan_code = :p, stripe_customer_id = :c, auto_topup_enabled = true"
+                "(user_id, plan_code, status, stripe_customer_id, auto_topup_enabled, "
+                "auto_topup_consent_at, auto_topup_consent_version) "
+                "VALUES (:u, :p, 'active', :c, true, now(), 'test-wording') "
+                "ON CONFLICT (user_id) DO UPDATE "
+                "SET plan_code = :p, stripe_customer_id = :c, auto_topup_enabled = true, "
+                "auto_topup_consent_at = now(), auto_topup_consent_version = 'test-wording'"
             ),
             {"u": _USER, "p": plan, "c": customer},
         )

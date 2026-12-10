@@ -35,6 +35,8 @@ pytestmark = pytest.mark.integration
 _DB = "postgresql+psycopg://super@localhost/persona_shell"
 _APP_DB = "postgresql+psycopg://persona_app@localhost/persona_shell"
 _UID = "u_m5_toggle"
+#: Arming asks for an immediate start (D-OWNER-12-10-b, ruling 7); the checkbox's answer.
+_ARM = {"enabled": True, "immediate_start_consent": True}
 
 
 class _FakeGateway:
@@ -46,7 +48,13 @@ class _FakeGateway:
         self.topups: list[dict[str, object]] = []
 
     def create_off_session_topup(
-        self, *, customer_id: str, credit_amount: int, user_id: str, idempotency_key: str
+        self,
+        *,
+        customer_id: str,
+        credit_amount: int,
+        user_id: str,
+        idempotency_key: str,
+        consent: object,
     ) -> tuple[str, str]:
         self.topups.append(
             {
@@ -54,6 +62,7 @@ class _FakeGateway:
                 "credit_amount": credit_amount,
                 "user_id": user_id,
                 "idempotency_key": idempotency_key,
+                "consent": consent,
             }
         )
         # Stripe returns the SAME PaymentIntent for a repeated idempotency key, which is
@@ -112,7 +121,7 @@ def test_a_pro_user_can_arm_auto_topup(migrated_engine: Engine) -> None:
     client = _client(migrated_engine, _FakeGateway())
     _seed_plan(migrated_engine, "pro")
 
-    resp = client.patch("/v1/me/billing/auto-topup", json={"enabled": True}, headers=_auth())
+    resp = client.patch("/v1/me/billing/auto-topup", json=_ARM, headers=_auth())
     assert resp.status_code == 200
     assert resp.json()["enabled"] is True
     assert _stored_flag(migrated_engine) is True
@@ -127,7 +136,7 @@ def test_the_response_states_what_it_armed(migrated_engine: Engine) -> None:
 
     client = _client(migrated_engine, _FakeGateway())
     _seed_plan(migrated_engine, "pro")
-    body = client.patch("/v1/me/billing/auto-topup", json={"enabled": True}, headers=_auth()).json()
+    body = client.patch("/v1/me/billing/auto-topup", json=_ARM, headers=_auth()).json()
     assert body["threshold_credits"] == AUTO_TOPUP_THRESHOLD_CREDITS
     assert body["amount_credits"] == AUTO_TOPUP_AMOUNT_CREDITS
 
@@ -137,7 +146,7 @@ def test_a_free_user_cannot_arm_it(migrated_engine: Engine) -> None:
     client = _client(migrated_engine, _FakeGateway())
     _seed_plan(migrated_engine, "free")
 
-    resp = client.patch("/v1/me/billing/auto-topup", json={"enabled": True}, headers=_auth())
+    resp = client.patch("/v1/me/billing/auto-topup", json=_ARM, headers=_auth())
     assert resp.status_code == 409
     assert _stored_flag(migrated_engine) is False
 
@@ -147,7 +156,7 @@ def test_a_past_due_pro_user_cannot_arm_it(migrated_engine: Engine) -> None:
     client = _client(migrated_engine, _FakeGateway())
     _seed_plan(migrated_engine, "pro", status="past_due")
 
-    resp = client.patch("/v1/me/billing/auto-topup", json={"enabled": True}, headers=_auth())
+    resp = client.patch("/v1/me/billing/auto-topup", json=_ARM, headers=_auth())
     assert resp.status_code == 409
     assert _stored_flag(migrated_engine) is False
 
@@ -159,7 +168,7 @@ def test_disarming_is_always_allowed(migrated_engine: Engine) -> None:
     """
     client = _client(migrated_engine, _FakeGateway())
     _seed_plan(migrated_engine, "pro")
-    client.patch("/v1/me/billing/auto-topup", json={"enabled": True}, headers=_auth())
+    client.patch("/v1/me/billing/auto-topup", json=_ARM, headers=_auth())
     _seed_plan(migrated_engine, "pro", status="past_due")  # plan lapses while armed
 
     resp = client.patch("/v1/me/billing/auto-topup", json={"enabled": False}, headers=_auth())
@@ -172,7 +181,7 @@ def test_community_has_no_toggle(migrated_engine: Engine) -> None:
     """No card, no charge, nothing to arm — the surface is absent, not merely disabled."""
     client = _client(migrated_engine, None)
     _seed_plan(migrated_engine, "pro")
-    resp = client.patch("/v1/me/billing/auto-topup", json={"enabled": True}, headers=_auth())
+    resp = client.patch("/v1/me/billing/auto-topup", json=_ARM, headers=_auth())
     assert resp.status_code == 404
 
 
@@ -202,7 +211,7 @@ def test_what_the_route_arms_the_engine_honours(migrated_engine: Engine) -> None
     client = _client(migrated_engine, gateway)
     _seed_plan(migrated_engine, "pro", customer="cus_toggle")
 
-    client.patch("/v1/me/billing/auto-topup", json={"enabled": True}, headers=_auth())
+    client.patch("/v1/me/billing/auto-topup", json=_ARM, headers=_auth())
 
     outcome = maybe_auto_topup(
         rls_engine=migrated_engine,
@@ -215,12 +224,54 @@ def test_what_the_route_arms_the_engine_honours(migrated_engine: Engine) -> None
     assert len(gateway.topups) == 1
 
 
+def test_arming_without_the_immediate_start_request_is_refused(migrated_engine: Engine) -> None:
+    """Ruling 7: no request on record, no armed row, so no off-session charge later."""
+    client = _client(migrated_engine, _FakeGateway())
+    _seed_plan(migrated_engine, "pro")
+
+    resp = client.patch("/v1/me/billing/auto-topup", json={"enabled": True}, headers=_auth())
+    assert resp.status_code == 422
+    assert _stored_flag(migrated_engine) is False
+
+
+def test_the_request_the_route_stores_rides_the_charge(migrated_engine: Engine) -> None:
+    """The time and wording the route stores are what the engine hands to the invoice."""
+    from persona_api.billing.consent import AUTO_TOPUP_CONSENT_VERSION
+
+    gateway = _FakeGateway()
+    client = _client(migrated_engine, gateway)
+    _seed_plan(migrated_engine, "pro", customer="cus_toggle")
+
+    client.patch("/v1/me/billing/auto-topup", json=_ARM, headers=_auth())
+    with migrated_engine.begin() as conn:
+        stored_at, stored_version = conn.execute(
+            text(
+                "SELECT auto_topup_consent_at, auto_topup_consent_version "
+                "FROM subscription WHERE user_id = :u"
+            ),
+            {"u": _UID},
+        ).one()
+    maybe_auto_topup(
+        rls_engine=migrated_engine,
+        gateway=gateway,  # type: ignore[arg-type]
+        user_id=_UID,
+        old_balance=250,
+        new_balance=150,
+    )
+
+    assert stored_version == AUTO_TOPUP_CONSENT_VERSION
+    (topup,) = gateway.topups
+    consent = topup["consent"]
+    assert consent.given_at == stored_at  # type: ignore[attr-defined]
+    assert consent.version == AUTO_TOPUP_CONSENT_VERSION  # type: ignore[attr-defined]
+
+
 def test_what_the_route_disarms_the_engine_refuses(migrated_engine: Engine) -> None:
     gateway = _FakeGateway()
     client = _client(migrated_engine, gateway)
     _seed_plan(migrated_engine, "pro", customer="cus_toggle")
 
-    client.patch("/v1/me/billing/auto-topup", json={"enabled": True}, headers=_auth())
+    client.patch("/v1/me/billing/auto-topup", json=_ARM, headers=_auth())
     client.patch("/v1/me/billing/auto-topup", json={"enabled": False}, headers=_auth())
 
     outcome = maybe_auto_topup(
@@ -251,7 +302,7 @@ def test_concurrent_triggers_produce_one_charge(migrated_engine: Engine) -> None
     gateway = _FakeGateway()
     client = _client(migrated_engine, gateway)
     _seed_plan(migrated_engine, "pro", customer="cus_toggle")
-    client.patch("/v1/me/billing/auto-topup", json={"enabled": True}, headers=_auth())
+    client.patch("/v1/me/billing/auto-topup", json=_ARM, headers=_auth())
 
     now = datetime.now(UTC)
 
@@ -282,7 +333,7 @@ def test_a_second_crossing_in_the_same_hour_does_not_double_charge(
     gateway = _FakeGateway()
     client = _client(migrated_engine, gateway)
     _seed_plan(migrated_engine, "pro", customer="cus_toggle")
-    client.patch("/v1/me/billing/auto-topup", json={"enabled": True}, headers=_auth())
+    client.patch("/v1/me/billing/auto-topup", json=_ARM, headers=_auth())
 
     now = datetime.now(UTC)
     for _ in range(3):
@@ -305,7 +356,13 @@ class _DecliningGateway(_FakeGateway):
     """The card is declined / the network is down on every attempt."""
 
     def create_off_session_topup(
-        self, *, customer_id: str, credit_amount: int, user_id: str, idempotency_key: str
+        self,
+        *,
+        customer_id: str,
+        credit_amount: int,
+        user_id: str,
+        idempotency_key: str,
+        consent: object,
     ) -> tuple[str, str]:
         self.topups.append(
             {
@@ -313,6 +370,7 @@ class _DecliningGateway(_FakeGateway):
                 "credit_amount": credit_amount,
                 "user_id": user_id,
                 "idempotency_key": idempotency_key,
+                "consent": consent,
             }
         )
         raise RuntimeError("card_declined")
@@ -322,7 +380,13 @@ class _ThreeDSGateway(_FakeGateway):
     """The card needs 3DS, which an off-session charge cannot complete."""
 
     def create_off_session_topup(
-        self, *, customer_id: str, credit_amount: int, user_id: str, idempotency_key: str
+        self,
+        *,
+        customer_id: str,
+        credit_amount: int,
+        user_id: str,
+        idempotency_key: str,
+        consent: object,
     ) -> tuple[str, str]:
         self.topups.append(
             {
@@ -330,6 +394,7 @@ class _ThreeDSGateway(_FakeGateway):
                 "credit_amount": credit_amount,
                 "user_id": user_id,
                 "idempotency_key": idempotency_key,
+                "consent": consent,
             }
         )
         exc = RuntimeError("authentication required")
@@ -346,7 +411,7 @@ def test_a_declined_card_fails_soft_and_does_not_retry(migrated_engine: Engine) 
     gateway = _DecliningGateway()
     client = _client(migrated_engine, gateway)
     _seed_plan(migrated_engine, "pro", customer="cus_toggle")
-    client.patch("/v1/me/billing/auto-topup", json={"enabled": True}, headers=_auth())
+    client.patch("/v1/me/billing/auto-topup", json=_ARM, headers=_auth())
 
     outcome = maybe_auto_topup(
         rls_engine=migrated_engine,
@@ -369,7 +434,7 @@ def test_a_card_needing_3ds_asks_for_a_human_instead_of_retrying(
     gateway = _ThreeDSGateway()
     client = _client(migrated_engine, gateway)
     _seed_plan(migrated_engine, "pro", customer="cus_toggle")
-    client.patch("/v1/me/billing/auto-topup", json={"enabled": True}, headers=_auth())
+    client.patch("/v1/me/billing/auto-topup", json=_ARM, headers=_auth())
 
     outcome = maybe_auto_topup(
         rls_engine=migrated_engine,
@@ -387,7 +452,7 @@ def test_an_armed_user_with_no_saved_card_reports_no_customer(migrated_engine: E
     gateway = _FakeGateway()
     client = _client(migrated_engine, gateway)
     _seed_plan(migrated_engine, "pro", customer=None)
-    client.patch("/v1/me/billing/auto-topup", json={"enabled": True}, headers=_auth())
+    client.patch("/v1/me/billing/auto-topup", json=_ARM, headers=_auth())
 
     outcome = maybe_auto_topup(
         rls_engine=migrated_engine,

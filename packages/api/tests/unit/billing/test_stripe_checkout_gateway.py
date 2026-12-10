@@ -8,9 +8,15 @@ integration test with a fake gateway.)
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from unittest.mock import MagicMock
 
 from persona_api.billing import StripeGateway
+from persona_api.billing.consent import ImmediateStartConsent
+
+#: The buyer's request for an immediate start (ruling 7); its own file pins the metadata.
+_CONSENT = ImmediateStartConsent(given_at=datetime(2026, 12, 10, 9, 0, tzinfo=UTC))
+_CONSENT_META = _CONSENT.as_metadata()
 
 
 def _gateway_with_mock_client() -> StripeGateway:
@@ -33,6 +39,7 @@ def test_subscription_checkout_enables_stripe_tax_in_subscription_mode() -> None
         success_url="s_url",
         cancel_url="c_url",
         user_id="u1",
+        consent=_CONSENT,
     )
 
     assert url == "https://checkout.stripe/session_1"
@@ -47,8 +54,8 @@ def test_subscription_checkout_enables_stripe_tax_in_subscription_mode() -> None
     assert params["success_url"] == "s_url"
     assert params["cancel_url"] == "c_url"
     # T3b tripwire: user_id stamped on the session AND the subscription metadata.
-    assert params["metadata"] == {"user_id": "u1"}
-    assert params["subscription_data"]["metadata"] == {"user_id": "u1"}
+    assert params["metadata"] == {"user_id": "u1", **_CONSENT_META}
+    assert params["subscription_data"]["metadata"] == {"user_id": "u1", **_CONSENT_META}
 
 
 def test_create_customer_is_idempotent_on_the_user() -> None:
@@ -79,6 +86,7 @@ def test_payg_checkout_is_payment_mode_with_saved_card_and_stamped_credits() -> 
         user_id="u1",
         success_url="s_url",
         cancel_url="c_url",
+        consent=_CONSENT,
     )
 
     assert url == "https://checkout.stripe/payg_1"
@@ -89,8 +97,9 @@ def test_payg_checkout_is_payment_mode_with_saved_card_and_stamped_credits() -> 
     # setup_future_usage is VALID in payment mode → the card is saved (Pro auto-top-up).
     assert params["payment_intent_data"]["setup_future_usage"] == "off_session"
     # The exact (tax-free) credits + user are stamped on session AND payment_intent.
-    assert params["metadata"] == {"user_id": "u1", "payg_credits": "500"}
-    assert params["payment_intent_data"]["metadata"] == {"user_id": "u1", "payg_credits": "500"}
+    meta = {"user_id": "u1", "payg_credits": "500", **_CONSENT_META}
+    assert params["metadata"] == meta
+    assert params["payment_intent_data"]["metadata"] == meta
 
 
 def test_portal_session_returns_url_with_customer_and_return_url() -> None:
@@ -122,6 +131,7 @@ def test_payg_checkout_collects_the_address_stripe_tax_needs() -> None:
         credit_amount=1000,
         success_url="s_url",
         cancel_url="c_url",
+        consent=_CONSENT,
     )
 
     params = gateway._client.checkout.sessions.create.call_args.kwargs["params"]  # noqa: SLF001
@@ -145,6 +155,7 @@ def test_payg_checkout_turns_adaptive_pricing_off() -> None:
         credit_amount=1000,
         success_url="s_url",
         cancel_url="c_url",
+        consent=_CONSENT,
     )
 
     params = gateway._client.checkout.sessions.create.call_args.kwargs["params"]  # noqa: SLF001

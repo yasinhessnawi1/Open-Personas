@@ -838,6 +838,11 @@ subscription = Table(
     # the trigger). When ON and the balance CROSSES below $2, a background off-session $10
     # charge tops up via the ``payment_intent.succeeded`` webhook (idempotent on the PI id).
     Column("auto_topup_enabled", Boolean, nullable=False, server_default=text("false")),
+    # D-OWNER-12-10-b ruling 7 (migration 071): when the user asked for auto top-up to start
+    # at once, and the id of the wording they saw. Written with the flag when it is armed;
+    # each top-up invoice carries both, and the engine refuses an armed row without them.
+    Column("auto_topup_consent_at", DateTime(timezone=True)),
+    Column("auto_topup_consent_version", Text),
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     # One Stripe subscription id maps to one user (partial-unique — NULL for Free users).

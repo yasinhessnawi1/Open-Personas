@@ -107,9 +107,10 @@ export interface paths {
      * @description Recommend a ranked tool subset for a persona description (spec 26 T09).
      *
      *     Authoring-time assist: given the natural-language description, a single
-     *     mid-tier call (D-26-2) returns up to 10 catalog-valid tool recommendations,
+     *     authoring-tier call returns up to 10 catalog-valid tool recommendations,
      *     highest-confidence first. Reuses the description-only ``AuthorPersonaRequest``
-     *     body. Deducts the flat authoring credit (a mid-tier LLM call).
+     *     body. Runs on the caller's plan and charges as :func:`_run_recommender` says
+     *     (R9-339).
      */
     post: operations["recommend_tools_v1_personas_recommend_tools_post"];
     delete?: never;
@@ -131,10 +132,10 @@ export interface paths {
      * Recommend Capabilities
      * @description Recommend a unified, provider-tagged capability set (spec 27 T10).
      *
-     *     The D-26-10 generalisation of ``/recommend-tools``: one mid-tier call ranks
-     *     built-in tools, skills, and MCP servers together (each tagged with its
-     *     provider), capped at the combined maximum (D-27-13). Deducts the same flat
-     *     authoring credit (a mid-tier LLM call).
+     *     The D-26-10 generalisation of ``/recommend-tools``: one authoring-tier call
+     *     ranks built-in tools, skills, and MCP servers together (each tagged with its
+     *     provider), capped at the combined maximum (D-27-13). Plan and charge exactly as
+     *     ``/recommend-tools`` (R9-339).
      */
     post: operations["recommend_capabilities_v1_personas_recommend_capabilities_post"];
     delete?: never;
@@ -908,6 +909,10 @@ export interface paths {
      *
      *     Turning OFF is always allowed: a user must be able to disarm automatic spending even
      *     if their plan lapsed, since the alternative is a charge they cannot switch off.
+     *
+     *     Turning ON needs ``immediate_start_consent: true`` (422 otherwise, D-OWNER-12-10-b
+     *     ruling 7): the request for an immediate start is stored with the time it arrived here,
+     *     and every top-up invoice carries it.
      *
      *     409 when the caller's plan does not offer it; 404 when billing is disabled.
      */
@@ -2805,6 +2810,9 @@ export interface paths {
      *     checkout url with Stripe Tax on. 404 when billing is disabled; 401 unauthenticated.
      *     The session is bound to the caller's customer, so a user can never check out for
      *     another tenant.
+     *
+     *     The body must carry ``immediate_start_consent: true`` (422 otherwise); the request is
+     *     stamped on the session with the time it arrived here (D-OWNER-12-10-b, ruling 7).
      */
     post: operations["create_checkout_v1_billing_checkout_post"];
     delete?: never;
@@ -2830,7 +2838,8 @@ export interface paths {
      *     credit amount from the registry, reuses-or-creates the caller's ONE Stripe customer, and
      *     returns the hosted checkout url (Stripe Tax on; the card is saved for Pro auto-top-up).
      *     The grant happens on ``payment_intent.succeeded`` (T4a webhook handler). 404 when dark;
-     *     401 unauthenticated; scoped to the caller.
+     *     401 unauthenticated; scoped to the caller. Like a plan, it needs
+     *     ``immediate_start_consent: true`` and stamps it on the session (ruling 7).
      */
     post: operations["create_pack_checkout_v1_billing_checkout_pack_post"];
     delete?: never;
@@ -3155,10 +3164,19 @@ export interface components {
      *     Carries the INTENT only. The threshold and the top-up amount are owner-locked
      *     constants (D-M4-R5) resolved server-side, never sent by the client — a client that
      *     could name its own top-up amount would be naming its own charge.
+     *
+     *     Arming it asks once for the buyer's request for an immediate start (D-OWNER-12-10-b,
+     *     ruling 7): every top-up is a purchase made with nobody present, so the request has to
+     *     be on record before the first one. Turning it off never needs it.
      */
     AutoTopupRequest: {
       /** Enabled */
       enabled: boolean;
+      /**
+       * Immediate Start Consent
+       * @default false
+       */
+      immediate_start_consent: boolean;
     };
     /**
      * AutoTopupResponse
@@ -3406,6 +3424,9 @@ export interface components {
      *     ``plan_code`` is the plan to subscribe to — only ``plus`` / ``pro`` are Stripe
      *     subscriptions (``free`` is not purchasable → 400). The plan's Stripe Price id is
      *     resolved from config (``PERSONA_STRIPE_PRICE_<PLAN>``), never sent by the client.
+     *
+     *     ``immediate_start_consent`` is required and must be true: the buyer asks for the plan to
+     *     start now, inside the 14-day withdrawal window (D-OWNER-12-10-b, ruling 7).
      */
     CheckoutRequest: {
       /**
@@ -3413,6 +3434,8 @@ export interface components {
        * @enum {string}
        */
       plan_code: "plus" | "pro";
+      /** Immediate Start Consent */
+      immediate_start_consent: boolean;
     };
     /**
      * CheckoutSessionResponse
@@ -4991,6 +5014,8 @@ export interface components {
      *
      *     ``pack`` is the dollar amount ``'5'`` / ``'10'`` / ``'25'`` / ``'50'``; the pack's
      *     Stripe Price id + credit amount are resolved server-side from config + the registry.
+     *
+     *     ``immediate_start_consent`` is required and must be true (ruling 7, as for a plan).
      */
     PackCheckoutRequest: {
       /**
@@ -4998,6 +5023,8 @@ export interface components {
        * @enum {string}
        */
       pack: "5" | "10" | "25" | "50";
+      /** Immediate Start Consent */
+      immediate_start_consent: boolean;
     };
     /**
      * PaygLotOut
