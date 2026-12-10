@@ -24,6 +24,7 @@ Community / flag-off boots pass ``gateway=None`` ⇒ ``DISABLED`` (no plans, no 
 
 from __future__ import annotations
 
+from datetime import datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
@@ -33,11 +34,12 @@ from persona.billing.plans import PlanCode, get_plan
 from persona_api.services import subscription_service
 
 if TYPE_CHECKING:
-    from datetime import datetime
+    from collections.abc import Mapping
 
     from sqlalchemy import Engine
 
     from persona_api.billing import StripeGateway
+    from persona_api.billing.consent import ImmediateStartConsent
 
 __all__ = [
     "AUTO_TOPUP_AMOUNT_CREDITS",
@@ -172,6 +174,10 @@ def maybe_auto_topup(
     if sub is None or not _is_auto_topup_eligible(sub):
         return AutoTopupOutcome.NOT_ELIGIBLE
 
+    consent = _stored_consent(sub)
+    if consent is None:  # unreachable past _is_auto_topup_eligible; narrows the type
+        return AutoTopupOutcome.NOT_ELIGIBLE
+
     customer_id = sub.get("stripe_customer_id")
     if not customer_id or not isinstance(customer_id, str):
         # Opted in but no saved card/customer — can't charge off-session; prompt on-session.
@@ -187,6 +193,7 @@ def maybe_auto_topup(
             credit_amount=AUTO_TOPUP_AMOUNT_CREDITS,
             user_id=user_id,
             idempotency_key=_hourly_idempotency_key(user_id, now),
+            consent=consent,
         )
     except Exception as exc:  # noqa: BLE001 — a billing side effect must NEVER break the turn
         # The gateway raises ``OffSessionAuthenticationRequiredError`` for 3DS; it carries
@@ -213,11 +220,31 @@ def maybe_auto_topup(
     return AutoTopupOutcome.CHARGED
 
 
+def _stored_consent(sub: Mapping[str, object]) -> ImmediateStartConsent | None:
+    """The request for an immediate start stored when the row was armed, if there is one."""
+    from persona_api.billing.consent import ImmediateStartConsent  # noqa: PLC0415
+
+    given_at = sub.get("auto_topup_consent_at")
+    version = sub.get("auto_topup_consent_version")
+    if not isinstance(given_at, datetime) or given_at.tzinfo is None:
+        return None
+    if not isinstance(version, str) or not version:
+        return None
+    return ImmediateStartConsent(given_at=given_at, version=version)
+
+
 def _is_auto_topup_eligible(sub: object) -> bool:
-    """True iff the subscription row is a Pro plan that offers auto-top-up, opted IN, active."""
+    """True iff the row is a Pro plan that offers auto-top-up, opted IN, active, and consented.
+
+    The last condition is ruling 7 (D-OWNER-12-10-b): a top-up is a purchase made with
+    nobody present, so a row with no stored request for an immediate start never charges.
+    Migration 071 disarmed the rows armed before that request existed.
+    """
     if not isinstance(sub, dict):
         return False
     if not bool(sub.get("auto_topup_enabled")):
+        return False
+    if _stored_consent(sub) is None:
         return False
     if str(sub.get("status") or "active") != "active":
         return False

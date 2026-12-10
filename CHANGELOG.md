@@ -57,6 +57,16 @@ Per-spec entries are added by the close-out phase of each spec.
   never printed: the line says `withheld` or `malformed` instead.
 
 ### Changed
+- **Before you buy a plan or a credit pack, you ask for it to start right away, and you are
+  told you can still withdraw within 14 days.** A required box on the Billing page states
+  the rule: a credit pack is refunded for its unused credits, and a plan pro rata, by
+  whichever is smaller of the unused part of the billing period and the unused part of its
+  included credits. The buy buttons stay off until the box is ticked, the api refuses a
+  purchase without it, and the request (with its time and the version of the wording) is
+  kept on the Stripe checkout. Turning on auto top-up asks the same once, and every top-up
+  invoice carries that record. No price changed. **If you had auto top-up on, it is now
+  off:** it was armed before the request existed, so turn it on again on the Billing page
+  and tick the box.
 - **On a paid plan, a suggestion your persona makes because something happened now costs
   credits, the way its daily look for things to suggest always has (R9-317).** This
   changes what paid users pay. When a watch you set fires (a message arrives, a task
