@@ -47,6 +47,8 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
                 monkeypatch.delenv(f"{prefix}{tier}_{suffix}", raising=False)
     for name in ("PERSONA_PROVIDER", "PERSONA_MODEL", "PERSONA_API_KEY", PAID_DATA_POLICY_ENV):
         monkeypatch.delenv(name, raising=False)
+    # The hosted product: the edition whose default is on. Community is tested below.
+    monkeypatch.setenv("PERSONA_EDITION", "cloud")
 
 
 def _members(registry: TierRegistry, tier: str) -> list[OpenAICompatibleBackend]:
@@ -159,6 +161,18 @@ def test_the_off_switch_removes_the_policy_from_the_paid_tiers(
     monkeypatch.setenv("PERSONA_MID_MODELS", f"openrouter/{_MODEL}")
     (member,) = _members(tier_registry_from_env(), "mid")
     assert "provider" not in (_sent_extra_body(member) or {})
+
+
+def test_the_community_edition_defaults_off_and_the_setting_turns_it_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PERSONA_EDITION", "community")
+    monkeypatch.setenv("PERSONA_MID_MODELS", f"openrouter/{_MODEL}")
+    (member,) = _members(tier_registry_from_env(), "mid")
+    assert "provider" not in (_sent_extra_body(member) or {})
+    monkeypatch.setenv(PAID_DATA_POLICY_ENV, "true")
+    (member,) = _members(tier_registry_from_env(), "mid")
+    assert (_sent_extra_body(member) or {}).get("provider") == _DENY
 
 
 def test_a_triplet_configured_openrouter_tier_carries_the_policy(

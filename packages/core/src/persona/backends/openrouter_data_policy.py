@@ -16,8 +16,11 @@ initiative scan, delegated run and voice turn on those backends carries it witho
 remembering to. The free plan's registry never applies it: its free models are served by
 providers that may keep or train on prompts, and the privacy page says so.
 
-``PERSONA_OPENROUTER_PAID_DENY_DATA_COLLECTION`` turns it off (default on). Each process
-that builds backends (api, connector service, voice) reads its own copy.
+The default follows the edition: on in the cloud edition (``PERSONA_EDITION=cloud``),
+off in the community edition, where the paid tiers serve every user of a self-hosted
+install and may hold ``:free`` models. ``PERSONA_OPENROUTER_PAID_DENY_DATA_COLLECTION``
+overrides that default either way. Each process that builds backends (api, connector
+service, voice) reads its own copy.
 """
 
 from __future__ import annotations
@@ -34,11 +37,18 @@ if TYPE_CHECKING:
 
 __all__ = ["PAID_DATA_POLICY_ENV", "paid_data_policy_enabled", "with_paid_data_policy"]
 
-#: The setting that turns the policy off. Unset means on.
+#: The explicit setting. Unset means the edition's default.
 PAID_DATA_POLICY_ENV: Final = "PERSONA_OPENROUTER_PAID_DENY_DATA_COLLECTION"
 
+#: The open-core edition switch every process reads (Spec 33). persona-core is MIT and
+#: may not import persona-api's ``Edition`` enum, so this reads the same variable the way
+#: voice and the connector service do (``VoiceConfig.is_cloud``): ``cloud`` after strip
+#: and lower-casing is the cloud edition, anything else (default) is community.
+_EDITION_ENV: Final = "PERSONA_EDITION"
+_CLOUD: Final = "cloud"
+
 _OPENROUTER: Final = "openrouter"
-_TRUE: Final = frozenset({"", "1", "true", "yes", "on"})
+_TRUE: Final = frozenset({"1", "true", "yes", "on"})
 _FALSE: Final = frozenset({"0", "false", "no", "off"})
 
 _LOG = get_logger("backends.openrouter_data_policy")
@@ -47,8 +57,8 @@ _LOG = get_logger("backends.openrouter_data_policy")
 def paid_data_policy_enabled(env: Mapping[str, str] | None = None) -> bool:
     """Whether paid OpenRouter requests ask for providers that do not collect data.
 
-    On unless the setting says off. A value that is neither a true nor a false word
-    keeps the policy on with a WARNING: a typo must not quietly drop a privacy promise.
+    The explicit setting wins either way. Unset (or unreadable, with a WARNING) it is
+    the edition's default: on in the cloud edition, off in the community edition.
 
     Args:
         env: The environment to read; the process environment when ``None``.
@@ -58,14 +68,18 @@ def paid_data_policy_enabled(env: Mapping[str, str] | None = None) -> bool:
     """
     source = os.environ if env is None else env
     raw = source.get(PAID_DATA_POLICY_ENV, "").strip().lower()
+    if raw in _TRUE:
+        return True
     if raw in _FALSE:
         return False
-    if raw not in _TRUE:
+    edition_default = source.get(_EDITION_ENV, "").strip().lower() == _CLOUD
+    if raw:
         _LOG.warning(
-            "{env} has an unreadable value; the paid data policy stays on",
+            "{env} has an unreadable value; using the edition default ({state})",
             env=PAID_DATA_POLICY_ENV,
+            state="on" if edition_default else "off",
         )
-    return True
+    return edition_default
 
 
 def with_paid_data_policy(config: BackendConfig, *, enabled: bool) -> BackendConfig:

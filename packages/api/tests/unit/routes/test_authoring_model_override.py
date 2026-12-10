@@ -69,6 +69,7 @@ def test_override_via_openrouter_takes_the_paid_data_policy(
 ) -> None:
     """D-OWNER-12-10-b item 15: the override is a paid model, so it asks for no data collection."""
     monkeypatch.setenv("PERSONA_OPENROUTER_API_KEY", "sk-or-test")
+    monkeypatch.setenv("PERSONA_EDITION", "cloud")
     if setting is None:
         monkeypatch.delenv("PERSONA_OPENROUTER_PAID_DENY_DATA_COLLECTION", raising=False)
     else:

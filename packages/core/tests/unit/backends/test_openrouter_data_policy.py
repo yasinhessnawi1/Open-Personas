@@ -80,31 +80,52 @@ def _policy_404() -> openai.NotFoundError:
     return openai.NotFoundError(_POLICY_404, response=response, body=None)
 
 
+_CLOUD = {"PERSONA_EDITION": "cloud"}
+_COMMUNITY = {"PERSONA_EDITION": "community"}
+
+
 class TestSetting:
-    """The off switch: on unless the operator says off."""
+    """The default follows the edition; the explicit setting overrides it either way."""
 
-    def test_unset_is_on(self) -> None:
-        assert paid_data_policy_enabled({}) is True
+    def test_cloud_edition_defaults_on(self) -> None:
+        assert paid_data_policy_enabled(_CLOUD) is True
 
-    @pytest.mark.parametrize("raw", ["", "true", "1", "yes", "on", "TRUE", " On "])
-    def test_true_values_are_on(self, raw: str) -> None:
-        assert paid_data_policy_enabled({PAID_DATA_POLICY_ENV: raw}) is True
+    @pytest.mark.parametrize("edition", [_COMMUNITY, {}, {"PERSONA_EDITION": ""}])
+    def test_community_edition_defaults_off(self, edition: dict[str, str]) -> None:
+        # An unset PERSONA_EDITION is community, as in every other process.
+        assert paid_data_policy_enabled(edition) is False
+
+    @pytest.mark.parametrize("edition", ["cloud", "Cloud", " CLOUD "])
+    def test_cloud_is_read_like_voice_and_connectors_read_it(self, edition: str) -> None:
+        assert paid_data_policy_enabled({"PERSONA_EDITION": edition}) is True
+
+    @pytest.mark.parametrize("raw", ["true", "1", "yes", "on", "TRUE", " On "])
+    @pytest.mark.parametrize("edition", [_CLOUD, _COMMUNITY])
+    def test_explicit_on_wins_in_either_edition(self, raw: str, edition: dict[str, str]) -> None:
+        assert paid_data_policy_enabled({**edition, PAID_DATA_POLICY_ENV: raw}) is True
 
     @pytest.mark.parametrize("raw", ["false", "0", "no", "off", "FALSE", " Off "])
-    def test_false_values_are_off(self, raw: str) -> None:
-        assert paid_data_policy_enabled({PAID_DATA_POLICY_ENV: raw}) is False
+    @pytest.mark.parametrize("edition", [_CLOUD, _COMMUNITY])
+    def test_explicit_off_wins_in_either_edition(self, raw: str, edition: dict[str, str]) -> None:
+        assert paid_data_policy_enabled({**edition, PAID_DATA_POLICY_ENV: raw}) is False
 
-    def test_an_unreadable_value_keeps_the_policy_on(self) -> None:
-        # A typo must not quietly drop a privacy promise: it fails toward "on".
-        assert paid_data_policy_enabled({PAID_DATA_POLICY_ENV: "flase"}) is True
+    @pytest.mark.parametrize(("edition", "expected"), [(_CLOUD, True), (_COMMUNITY, False)])
+    def test_an_empty_or_unreadable_value_uses_the_edition_default(
+        self, edition: dict[str, str], *, expected: bool
+    ) -> None:
+        for raw in ("", "  ", "flase"):
+            assert paid_data_policy_enabled({**edition, PAID_DATA_POLICY_ENV: raw}) is expected
 
     def test_reads_the_process_environment_by_default(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        monkeypatch.setenv("PERSONA_EDITION", "cloud")
         monkeypatch.setenv(PAID_DATA_POLICY_ENV, "false")
         assert paid_data_policy_enabled() is False
         monkeypatch.delenv(PAID_DATA_POLICY_ENV)
         assert paid_data_policy_enabled() is True
+        monkeypatch.setenv("PERSONA_EDITION", "community")
+        assert paid_data_policy_enabled() is False
 
 
 class TestConfigTransform:
@@ -229,6 +250,7 @@ class TestPassthrough:
     @pytest.fixture(autouse=True)
     def _key(self, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         monkeypatch.setenv(OPENROUTER_KEY_ENV, "test-key-not-real")
+        monkeypatch.setenv("PERSONA_EDITION", "cloud")
         build_openrouter_passthrough.cache_clear()
         yield
         build_openrouter_passthrough.cache_clear()

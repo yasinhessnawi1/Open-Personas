@@ -533,8 +533,9 @@ def tier_registry_from_env(
 
     D-OWNER-12-10-b item 15: this is the PAID registry, so every OpenRouter backend it
     builds (MODELS slot, triplet or single default) asks OpenRouter only for providers
-    that do not store or train on prompts, unless
-    ``PERSONA_OPENROUTER_PAID_DENY_DATA_COLLECTION`` turns that off. Attaching it here,
+    that do not store or train on prompts when the policy is on: by default in the cloud
+    edition, not in community, and ``PERSONA_OPENROUTER_PAID_DENY_DATA_COLLECTION``
+    overrides either way (:func:`paid_data_policy_enabled`). Attaching it here,
     at build time, is what makes every surface that resolves a paid tier follow it.
 
     Args:
