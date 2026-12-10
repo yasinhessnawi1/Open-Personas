@@ -936,6 +936,99 @@ def test_the_ssh_lockout_guard_survives_sudo(kwargs: dict[str, str], allowed: bo
     assert (result.returncode == 0) is allowed, result.stderr
 
 
+#: The established peer the guard saw on the Azure voice VM (Ubuntu 24.04), as ss prints it.
+AZURE_PEER = "0  68  10.231.0.4:22 88.91.142.181:4910\n"
+
+
+def _ssh_guard_strict(
+    cidrs: str, *, who: str = "", ss: str = "", ss_fails: bool = False
+) -> subprocess.CompletedProcess[str]:
+    """The guard the way provision.sh runs it: `set -euo pipefail`, `ssh_guard ... || die`.
+
+    The `who` stub is Ubuntu 24.04's coreutils: no --ips ("unrecognized option", exit 1);
+    plain `who -m` prints WHO_OUT. The `ss` stub prints SS_OUT, or fails when asked to.
+    """
+    script = (
+        "set -euo pipefail; "
+        f'. "{(LIB / "sshguard.sh").as_posix()}"; '
+        "who() { "
+        'for a in "$@"; do if [ "$a" = --ips ]; then '
+        "echo \"who: unrecognized option '--ips'\" >&2; return 1; fi; done; "
+        'printf "%s" "$WHO_OUT"; }; '
+        'ss() { if [ "$SS_FAILS" = 1 ]; then echo "ss: no netlink" >&2; return 1; fi; '
+        'printf "%s" "$SS_OUT"; }; '
+        'ssh_guard "$CIDRS" 0 || { echo "provision: died" >&2; exit 1; }'
+    )
+    return _bash(script, CIDRS=cidrs, WHO_OUT=who, SS_OUT=ss, SS_FAILS="1" if ss_fails else "0")
+
+
+@needs_bash
+@pytest.mark.parametrize(
+    ("cidrs", "who", "allowed", "said"),
+    [
+        # A non-tty ssh command: plain who -m prints nothing, so the established peer decides.
+        ("88.91.142.181/32", "", True, "88.91.142.181 is inside --ssh-from"),
+        ("203.0.113.0/24", "", False, "comes from 88.91.142.181, outside --ssh-from"),
+        # A tty: plain who -m's parenthesised field, when it is an IPv4 address.
+        (
+            "88.91.142.181/32",
+            "azureuser pts/0 2026-12-10 12:00 (88.91.142.181)\n",
+            True,
+            "88.91.142.181 is inside --ssh-from",
+        ),
+        # A hostname there is no address: on to ss.
+        (
+            "88.91.142.181/32",
+            "azureuser pts/0 2026-12-10 12:00 (vpn.example.net)\n",
+            True,
+            "88.91.142.181 is inside --ssh-from",
+        ),
+    ],
+)
+def test_the_ssh_guard_finds_the_session_when_who_has_no_ips(
+    cidrs: str, who: str, allowed: bool, said: str
+) -> None:
+    """Seen live on the Azure VM: `who -m --ips` failed and set -e skipped the ss fallback."""
+    result = _ssh_guard_strict(cidrs, who=who, ss=AZURE_PEER)
+    assert (result.returncode == 0) is allowed, result.stderr
+    assert said in result.stderr
+
+
+@needs_bash
+def test_the_ssh_guard_still_fails_closed_when_every_lookup_fails() -> None:
+    result = _ssh_guard_strict("88.91.142.181/32", ss_fails=True)
+    assert result.returncode == 1, result.stderr
+    assert "cannot tell where this SSH session comes from" in result.stderr
+    assert "provision: died" in result.stderr
+
+
+#: Plain `who -m` on a tty, Ubuntu 24.04 (no --ips): the host or address in brackets.
+WHO_TTY = "azureuser pts/0        2026-12-10 10:00 ({})\n"
+
+
+@needs_bash
+@pytest.mark.parametrize(
+    ("cidrs", "allowed", "said"),
+    [
+        ("88.91.142.181/32", True, "88.91.142.181 is inside --ssh-from"),
+        ("10.0.0.0/8", False, "comes from 88.91.142.181, outside --ssh-from"),
+    ],
+)
+def test_the_ssh_guard_reads_plain_who_m_alone(cidrs: str, allowed: bool, said: str) -> None:
+    """No --ips and no established peer from ss: plain `who -m` alone places the session."""
+    result = _ssh_guard_strict(cidrs, who=WHO_TTY.format("88.91.142.181"))
+    assert (result.returncode == 0) is allowed, result.stderr
+    assert said in result.stderr
+
+
+@needs_bash
+def test_the_ssh_guard_never_takes_a_hostname_from_plain_who_m() -> None:
+    result = _ssh_guard_strict("88.91.142.181/32", who=WHO_TTY.format("admin.example.net"))
+    assert result.returncode == 1, result.stderr
+    assert "cannot tell where this SSH session comes from" in result.stderr
+    assert "provision: died" in result.stderr
+
+
 def test_provision_runs_the_ssh_guard_before_restricting_ssh() -> None:
     provision = _text("bin/provision.sh")
     assert "--console) CONSOLE=1; shift ;;" in provision
