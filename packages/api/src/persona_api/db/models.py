@@ -101,6 +101,7 @@ __all__ = [
     "user_mcp_servers",
     "users",
     "wellbeing_disclosures",
+    "worker_job_types",
 ]
 
 # bge-small-en-v1.5 (architecture §4.3). The column is hard-coded to this dim;
@@ -2013,6 +2014,22 @@ platform_controls = Table(
     Column("enabled", Boolean, nullable=False, server_default=text("false")),
     Column("actor", Text, nullable=True),  # who last toggled it (audit-on-the-row + the audit_log)
     Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+)
+
+# R9-347 (migration 073): which job types a live worker can run. The worker upserts one row
+# per job type its registry carries at startup and refreshes ``last_seen_at`` from its poll
+# loop (``persona.jobs.worker_presence``, in core so voice shares the statements). Voice asks
+# whether ``delegated_turn`` was seen recently before it enqueues one, so a call with no worker
+# behind it hears at once that the task could not be set up. Ownerless platform state with no
+# user data (job type names and a time), so NOT RLS-scoped, nothing to erase, and cloud-only
+# (``db.community._CLOUD_ONLY_TABLES``). ``last_seen_at`` is the database's ``now()``, never a
+# host clock. ``persona_app`` (and ``persona_voice``, its member) reads it through the blanket
+# grant ``release.py`` re-applies; the worker writes it on its dispatch engine.
+worker_job_types = Table(
+    "worker_job_types",
+    metadata,
+    Column("job_type", Text, primary_key=True),
+    Column("last_seen_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
 )
 
 # Spec A6 (A6-D-8, Ruling 1) — the per-owner autonomy pause. Presence-based, like

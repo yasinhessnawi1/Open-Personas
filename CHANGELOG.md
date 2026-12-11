@@ -279,6 +279,15 @@ Per-spec entries are added by the close-out phase of each spec.
   with a clear error instead of being written elsewhere on the machine.
 
 ### Fixed
+- **When nothing can run a task you ask for on a voice call, the persona tells you right away
+  (R9-347).** Voice used to queue the task and say it was being set up, even when no
+  background worker was running to carry it out, so it waited in the queue for ever. Every
+  worker now records which kinds of work it can run, and refreshes that about once a minute,
+  in a new table, `worker_job_types` (migration 073; it holds no user data). Before voice
+  queues a task it checks that a worker able to run it was seen in the last five minutes. If
+  none was, nothing is queued and the persona says on the call that the task could not be
+  set up. If the check itself fails, for example while the database is not yet migrated,
+  voice queues the task as before.
 - **On Windows, a persona's memory no longer stops answering searches now and then on the
   local memory store (R9-345).** Chroma, which holds memory on the community edition's
   legacy SQLite mode, the CLI and the community connectors service, sized its pool of loaded

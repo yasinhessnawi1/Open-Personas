@@ -2,10 +2,10 @@
 
 Voice turns a confirmed spoken ask into a durable ``delegated_turn`` job and enqueues it from
 its own process. It cannot ask this process whether anything will run the job: persona_voice
-does not import persona_api, and the worker's job types are not published anywhere voice
-reads (R9-347 tracks that). So the producer-side gate the avatar routes have
-(``avatar_queue_available``) does not exist for voice, and the api, which knows whether it
-started a worker that carries the ``delegated_turn`` handler, is the side that has to say so.
+does not import persona_api. Since R9-347 every worker publishes its job types to
+``worker_job_types`` and voice checks it before it enqueues, so a call with no worker behind it
+hears at once that the task could not be set up. This boot alert stays: it tells the operator,
+once, what the per-call check can only tell each caller.
 
 The realistic case is no worker at all: the in-process worker is off, the boot is keyless,
 there is no tier registry, or the engine is not Postgres. The jobs are not dead-lettered then;
