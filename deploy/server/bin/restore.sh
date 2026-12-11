@@ -17,6 +17,9 @@
 #      * persona_platform: the api's long-running cross-tenant role (admin, dispatch and
 #        JIT-provisioning engines). BYPASSRLS but NOT a superuser, DML only, no DDL, so
 #        a compromised api cannot COPY TO PROGRAM, alter roles or read server files.
+#      * persona_voice: the voice host's role (sql/voice_role.sql), a member of
+#        persona_app, RLS enforced. Only when postgres.env holds its password (a host
+#        with the voice link, task T13); checked, like persona_app, against RLS.
 #   4. Installs pgvector BEFORE the data (the dump's CREATE EXTENSION needs it).
 #   5. pg_restore in one transaction, stopping at the first error.
 #   6. persona_platform's DML grants and default privileges (packages/api/release.py
@@ -33,12 +36,13 @@
 # Usage on the host (from the checkout's deploy/server directory):
 #   bin/restore.sh --backup-dir /srv/open-persona/restore
 #   bin/restore.sh --roles-only     (re)apply step 3 and 6 to an existing database, e.g.
-#                                   after a password rotation; touches no data
+#                                   after a password rotation, or to add persona_voice
+#                                   (RUNBOOK.md, "Phase B: the voice host"); touches no data
 #   bin/restore.sh --backup-dir DIR --volume-only
 #                                   steps 1 and 8 alone: the database is not touched
 # Rehearsal against a throwaway container (no compose, no volume):
 #   bin/restore.sh --backup-dir DIR --container NAME --password-dir DIR --db-only
-#   (--password-dir holds files app_pw and platform_pw)
+#   (--password-dir holds files app_pw and platform_pw, and voice_pw for persona_voice)
 #
 # Never paste pg_restore's error output anywhere public: a failed COPY can echo row data.
 #
@@ -75,7 +79,7 @@ while [ $# -gt 0 ]; do
     --db-only) DB_ONLY=1; shift ;;
     --roles-only) ROLES_ONLY=1; shift ;;
     --volume-only) VOLUME_ONLY=1; shift ;;
-    -h|--help) sed -n '2,46p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,49p' "$0"; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
 done
@@ -155,6 +159,56 @@ ALTER ROLE persona_platform WITH LOGIN NOSUPERUSER BYPASSRLS NOCREATEROLE NOCREA
 SQL
 }
 
+# persona_voice (sql/voice_role.sql), when this host holds its password: postgres.env's
+# PERSONA_VOICE_DB_PASSWORD, or voice_pw in --password-dir. Absent, nothing happens (a core
+# host without the voice link). Present but not a generated hex value: refused.
+voice_password_present() {
+  if [ -n "${PASSWORD_DIR}" ]; then
+    [ -f "${PASSWORD_DIR}/voice_pw" ]
+  else
+    grep -q '^PERSONA_VOICE_DB_PASSWORD=' "${OP_ENV_DIR}/postgres.env" 2>/dev/null
+  fi
+}
+
+apply_voice_role() {
+  voice_password_present || { say "persona_voice: no password in postgres.env, skipped"; return 0; }
+  local voice_pw limit="${OP_VOICE_DB_CONNECTION_LIMIT:-25}"
+  printf '%s' "${limit}" | grep -Eq '^[0-9]{1,3}$' || die "OP_VOICE_DB_CONNECTION_LIMIT is not a number"
+  voice_pw="$(read_password PERSONA_VOICE_DB_PASSWORD voice_pw)"
+  say "role: persona_voice (member of persona_app, RLS enforced, at most ${limit} connections)"
+  # The password travels on stdin as a psql variable, never on a command line.
+  { printf '\\set voice_pw %s\n\\set voice_conn_limit %s\n' "${voice_pw}" "${limit}"
+    cat "${KIT_DIR}/sql/voice_role.sql"; } \
+    | pg_exec psql -U persona -d persona -v ON_ERROR_STOP=1 -X -q >/dev/null \
+    || die "sql/voice_role.sql failed"
+}
+
+# persona_voice as acceptance A6b wants it: not a superuser, not bypassing RLS, a member of
+# persona_app, and, once the tables exist, failing closed with no user set.
+check_voice_role() {
+  voice_password_present || return 0
+  local attrs leak
+  attrs="$(psql_q -F '|' -c "SELECT rolsuper, rolbypassrls, rolcanlogin,
+      pg_has_role('persona_voice', 'persona_app', 'MEMBER')
+      FROM pg_roles WHERE rolname = 'persona_voice'")" \
+    || die "could not read persona_voice"
+  [ "${attrs}" = "f|f|t|t" ] \
+    || die "persona_voice must log in, be no superuser, not bypass RLS and be a member of persona_app (got '${attrs}')"
+  # Every policy applies to PUBLIC (no `TO` clause), so persona_voice meets each one exactly
+  # as persona_app does. A policy written for one role would silently skip the other.
+  [ "$(psql_q -c "SELECT count(*) FROM pg_policies WHERE schemaname = 'public' AND roles <> '{public}'::name[]")" = "0" ] \
+    || die "a policy names its roles: it may not apply to persona_voice as it does to persona_app"
+  if [ "$(psql_q -c "SELECT to_regclass('public.personas') IS NOT NULL")" = "t" ]; then
+    leak="$(pg_exec psql -U persona -d persona -v ON_ERROR_STOP=1 -X -q -t -A <<'SQL'
+SET ROLE persona_voice;
+SELECT count(*) FROM personas;
+SQL
+)" || die "the RLS probe as persona_voice failed (does it inherit persona_app's grants?)"
+    [ "${leak}" = "0" ] || die "persona_voice saw ${leak} personas with no user set; RLS is not enforcing"
+  fi
+  say "persona_voice check passed: no superuser, RLS enforced, member of persona_app"
+}
+
 # Step 6. The same statements packages/api/release.py runs on every deploy.
 apply_platform_grants() {
   say "persona_platform: DML on every table and sequence, and the default privileges"
@@ -171,7 +225,9 @@ SQL
 if [ "${ROLES_ONLY}" = 1 ]; then
   wait_for_postgres
   apply_roles
+  apply_voice_role
   apply_platform_grants
+  check_voice_role
   say "roles and grants applied; no data touched"
   exit 0
 fi
@@ -264,6 +320,7 @@ for attr in NOSUPERUSER NOBYPASSRLS LOGIN NOCREATEROLE NOCREATEDB NOREPLICATION;
 done
 grep -Eq '^CREATE ROLE persona;' "${GLOBALS}" || die "globals.sql does not define role persona"
 apply_roles
+apply_voice_role
 
 # --- 4. pgvector before data ------------------------------------------------------------
 say "installing pgvector"
@@ -338,6 +395,7 @@ SQL
 printf '%s' "${platform_ddl}" | grep -q 'permission denied' \
   || die "persona_platform could create a table; it must have DML only"
 say "platform check passed: persona_platform has no DDL"
+check_voice_role
 
 # --- 8. the api volume ----------------------------------------------------------------
 if [ "${DB_ONLY}" = 1 ]; then

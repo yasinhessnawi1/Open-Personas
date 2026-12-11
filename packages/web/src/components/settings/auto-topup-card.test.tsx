@@ -11,6 +11,9 @@
  * 3. **The numbers come from the API.** The copy states the real threshold and amount
  *    (D-M4-R5) rather than a hardcoded "$2/$10" that would drift the moment the owner
  *    changes them.
+ * 4. **Arming asks for an immediate start, once** (D-OWNER-12-10-b, ruling 7). The switch
+ *    cannot be turned on until the box is ticked, and the request travels with the
+ *    intent. Turning it off stays one click with no box (the anti-dark-pattern rule).
  */
 
 import { render, screen, waitFor } from "@testing-library/react";
@@ -53,23 +56,61 @@ function theSwitch(): HTMLButtonElement {
   ) as HTMLButtonElement;
 }
 
+/** Tick the immediate-start box shown beside a disarmed switch. */
+function tickConsent() {
+  (
+    document.querySelector(
+      '[data-slot="auto-topup-consent"] input',
+    ) as HTMLInputElement
+  ).click();
+}
+
 afterEach(() => {
   apiPatch.mockReset();
 });
 
 describe("auto top-up toggle", () => {
-  it("posts ONLY the intent, never an amount", async () => {
+  it("posts the intent and the immediate-start request, never an amount", async () => {
     apiPatch.mockResolvedValue(
       ok({ enabled: true, threshold_credits: 200, amount_credits: 1000 }),
     );
     renderCard();
+    tickConsent();
+    await waitFor(() => expect(theSwitch().disabled).toBe(false));
     theSwitch().click();
 
     await waitFor(() => expect(apiPatch).toHaveBeenCalled());
     const [path, init] = apiPatch.mock.calls[0];
     expect(path).toBe("/v1/me/billing/auto-topup");
-    // Exactly one key. Any economics in this body would be a money bug.
-    expect(init.body).toEqual({ enabled: true });
+    // The intent and the ticked box. Any economics in this body would be a money bug.
+    expect(init.body).toEqual({ enabled: true, immediate_start_consent: true });
+  });
+
+  it("cannot be armed until the immediate-start box is ticked", async () => {
+    renderCard();
+    expect(theSwitch().disabled).toBe(true);
+    theSwitch().click();
+    expect(apiPatch).not.toHaveBeenCalled();
+    const box = document.querySelector('[data-slot="auto-topup-consent"]');
+    expect(box?.textContent).toBe(messages.billing.autoTopupConsent);
+    expect(box?.textContent).toMatch(/14 days/);
+  });
+
+  it("turns off in one click, with no box to tick", async () => {
+    apiPatch.mockResolvedValue(
+      ok({ enabled: false, threshold_credits: 200, amount_credits: 1000 }),
+    );
+    renderCard({ initialEnabled: true });
+    expect(
+      document.querySelector('[data-slot="auto-topup-consent"]'),
+    ).toBeNull();
+    theSwitch().click();
+
+    await waitFor(() => expect(apiPatch).toHaveBeenCalled());
+    expect(apiPatch.mock.calls[0][1].body).toEqual({
+      enabled: false,
+      immediate_start_consent: false,
+    });
   });
 
   it("arms the switch when the server confirms", async () => {
@@ -77,6 +118,8 @@ describe("auto top-up toggle", () => {
       ok({ enabled: true, threshold_credits: 200, amount_credits: 1000 }),
     );
     renderCard();
+    tickConsent();
+    await waitFor(() => expect(theSwitch().disabled).toBe(false));
     theSwitch().click();
     await waitFor(() =>
       expect(theSwitch().getAttribute("aria-checked")).toBe("true"),
@@ -90,6 +133,8 @@ describe("auto top-up toggle", () => {
       ok({ enabled: false, threshold_credits: 200, amount_credits: 1000 }),
     );
     renderCard();
+    tickConsent();
+    await waitFor(() => expect(theSwitch().disabled).toBe(false));
     theSwitch().click();
     await waitFor(() => expect(apiPatch).toHaveBeenCalled());
     expect(theSwitch().getAttribute("aria-checked")).toBe("false");
@@ -144,6 +189,8 @@ describe("auto top-up toggle", () => {
       }),
     );
     renderCard();
+    tickConsent();
+    await waitFor(() => expect(theSwitch().disabled).toBe(false));
     theSwitch().click();
 
     await waitFor(() => expect(theSwitch().disabled).toBe(true));

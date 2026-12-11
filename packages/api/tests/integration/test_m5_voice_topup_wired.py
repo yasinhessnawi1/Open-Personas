@@ -51,7 +51,13 @@ class _FakeGateway:
         self.topups: list[dict[str, object]] = []
 
     def create_off_session_topup(
-        self, *, customer_id: str, credit_amount: int, user_id: str, idempotency_key: str
+        self,
+        *,
+        customer_id: str,
+        credit_amount: int,
+        user_id: str,
+        idempotency_key: str,
+        consent: object,
     ) -> tuple[str, str]:
         self.topups.append(
             {
@@ -59,6 +65,7 @@ class _FakeGateway:
                 "credit_amount": credit_amount,
                 "user_id": user_id,
                 "idempotency_key": idempotency_key,
+                "consent": consent,
             }
         )
         return (f"pi_{idempotency_key}", "succeeded")
@@ -74,8 +81,9 @@ def seeded(migrated_engine: Engine) -> Engine:
         conn.execute(
             text(
                 "INSERT INTO subscription "
-                "(user_id, plan_code, status, stripe_customer_id, auto_topup_enabled) "
-                "VALUES (:o, 'pro', 'active', 'cus_voice_topup', true)"
+                "(user_id, plan_code, status, stripe_customer_id, auto_topup_enabled, "
+                "auto_topup_consent_at, auto_topup_consent_version) "
+                "VALUES (:o, 'pro', 'active', 'cus_voice_topup', true, now(), 'test-wording')"
             ),
             {"o": _OWNER},
         )
@@ -226,8 +234,9 @@ def test_an_ineligible_caller_drains_but_never_reaches_stripe(
         )
         conn.execute(
             text(
-                "INSERT INTO subscription (user_id, plan_code, status, auto_topup_enabled) "
-                "VALUES (:o, 'free', 'active', true)"
+                "INSERT INTO subscription (user_id, plan_code, status, auto_topup_enabled, "
+                "auto_topup_consent_at, auto_topup_consent_version) "
+                "VALUES (:o, 'free', 'active', true, now(), 'test-wording')"
             ),
             {"o": _OWNER},
         )

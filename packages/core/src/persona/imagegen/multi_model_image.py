@@ -68,10 +68,6 @@ __all__ = [
 
 _LOG = get_logger("persona.imagegen.multi_model_image")
 
-#: Providers whose SDK retries on its own with no switch to turn it off (fal_client
-#: retries its HTTP calls up to ten times). A lone backend for one of these stays bare,
-#: so it never runs two retry layers; its own fix is tracked on its own (R9-336).
-_SELF_RETRYING_PROVIDERS: Final[frozenset[str]] = frozenset({"fal"})
 # D-20-10 lock — one bounded same-model retry then fallback.
 _DEFAULT_MAX_RETRIES_PER_BACKEND: Final[int] = 1
 # D-20-9 row 3 — Retry-After > 2s skips N=1 and falls back immediately.
@@ -590,8 +586,9 @@ def single_image_chain(backend: ImageBackend, *, tier_name: str | None = None) -
     the chain raises the member's own error, as the bare backend did, so the API's
     502 / 503 mapping and the image tool's error result are unchanged.
 
-    Left as it is: a chain (never nested) and a provider whose SDK retries on its own
-    (fal), so no call runs two retry layers.
+    Left as it is: a chain (never nested). fal is wrapped like the others since
+    R9-337: its backend sends one queue submit per attempt, so the chain is its only
+    retry layer too.
 
     Args:
         backend: The image backend to wrap.
@@ -600,10 +597,7 @@ def single_image_chain(backend: ImageBackend, *, tier_name: str | None = None) -
     Returns:
         A one-member :class:`MultiModelImageBackend`, or ``backend`` itself.
     """
-    if (
-        isinstance(backend, MultiModelImageBackend)
-        or backend.provider_name in _SELF_RETRYING_PROVIDERS
-    ):
+    if isinstance(backend, MultiModelImageBackend):
         return backend
     return MultiModelImageBackend(
         [backend],

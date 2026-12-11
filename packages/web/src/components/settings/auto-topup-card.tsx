@@ -6,6 +6,7 @@ import { Card } from "@/components/ui/card";
 import { unwrap } from "@/lib/api/client";
 import { useApi } from "@/lib/api/use-api";
 import { usdFromCredits } from "@/lib/money";
+import { ImmediateStartConsent } from "./immediate-start-consent";
 
 /**
  * Spec M5 (T4a) — the auto-top-up toggle (B1).
@@ -22,6 +23,10 @@ import { usdFromCredits } from "@/lib/money";
  *
  * The switch reflects the STORED state the server returns, so a refused change snaps
  * back instead of leaving the UI claiming something the engine will not honour.
+ *
+ * Arming asks once for an immediate start (D-OWNER-12-10-b, ruling 7): every top-up is a
+ * purchase made with nobody present, so a disarmed switch shows a required box and stays
+ * disabled until it is ticked. Disarming is one click with no box.
  */
 export interface AutoTopupCardProps {
   /** The caller's plan, from the wallet — decides whether the control is offered. */
@@ -47,6 +52,7 @@ export function AutoTopupCard({
   const [enabled, setEnabled] = useState(initialEnabled);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [immediateStart, setImmediateStart] = useState(false);
 
   useEffect(() => setEnabled(initialEnabled), [initialEnabled]);
 
@@ -57,12 +63,15 @@ export function AutoTopupCard({
       try {
         const result = await unwrap(
           await api.PATCH("/v1/me/billing/auto-topup", {
-            body: { enabled: next },
+            // Arming carries the ticked box; disarming says no request is being made.
+            body: { enabled: next, immediate_start_consent: next },
           }),
         );
         // Trust the STORED value, not the requested one: if the server refused or
         // clamped, the switch must show what is actually armed.
         setEnabled(result.enabled);
+        // A later re-arm asks again: each arming is its own request on record.
+        setImmediateStart(false);
       } catch {
         setError(t("autoTopupFailed"));
         setEnabled(initialEnabled);
@@ -110,13 +119,22 @@ export function AutoTopupCard({
           role="switch"
           aria-checked={enabled}
           aria-label={t("autoTopupLabel")}
-          disabled={busy}
+          disabled={busy || (!enabled && !immediateStart)}
           onClick={() => toggle(!enabled)}
           className="v-toggle"
           data-on={enabled ? "true" : "false"}
           data-slot="auto-topup-switch"
         />
       </div>
+      {enabled ? null : (
+        <ImmediateStartConsent
+          label={t("autoTopupConsent")}
+          checked={immediateStart}
+          disabled={busy}
+          onChange={setImmediateStart}
+          slot="auto-topup-consent"
+        />
+      )}
       {error !== null ? (
         <p className="type-caption mt-3" data-slot="auto-topup-error">
           {error}

@@ -1,0 +1,22 @@
+# Open Persona: the voice link, VOICE host end (Azure; ruling D6, task T13).
+#
+# TEMPLATE. bin/voicelink.sh up renders it into /etc/wireguard/<interface>.conf (mode 0600)
+# with the host profile's addresses, the core host's PUBLIC key and its public IPv4. No
+# private key is ever written into it: wg-quick loads this host's key from its own file
+# (made on this host by bin/voicelink.sh keygen) once the interface exists.
+#
+# This end dials and keeps the tunnel alive every 25 s, under Azure's 4 minute idle timeout
+# on public IP flows; it listens on no fixed port and opens no inbound one (the replies come
+# back on the flow it started). The voice container reaches the core's tunnel address over
+# the host's routing: Docker masquerades it to this end's tunnel address.
+
+[Interface]
+Address = __WG_VOICE_ADDRESS__/32
+PostUp = wg set %i private-key /etc/wireguard/%i.key
+
+[Peer]
+# The core host (Oracle). Only its tunnel address is routed into the tunnel: pglink there.
+PublicKey = __WG_PEER_PUBLIC_KEY__
+Endpoint = __WG_PEER_IPV4__:__WG_PORT__
+AllowedIPs = __WG_CORE_ADDRESS__/32
+PersistentKeepalive = 25

@@ -7,9 +7,9 @@ error-mapping branches (auth / rate limit / input moderation / transient
 provenance using :class:`httpx.MockTransport` (mirror of the Spec 13
 fixture pattern). No real network calls; no real fal credentials.
 
-The fal SDK is real (installed via ``fal-client>=1.0,<2``); we
-``patch.object`` :meth:`FalImageBackend._subscribe` to inject canned
-responses without touching the upstream queue.
+We ``patch.object`` :meth:`FalImageBackend._subscribe` to inject canned
+responses without touching the upstream queue. The queue round trip itself
+(one submit, polls, cancel) is pinned in ``test_fal_queue.py`` (R9-337).
 """
 
 from __future__ import annotations
@@ -572,64 +572,6 @@ class TestErrorMapping:
         assert exc_info.value.context["reason"] == "transient"
 
     @pytest.mark.asyncio
-    async def test_fal_client_timeout_error_by_name(self, valid_config: ImageBackendConfig) -> None:
-        # Class-name-based dispatch — synthesise an exception with the
-        # SDK class name without importing the SDK module.
-        class FalClientTimeoutError(Exception):
-            pass
-
-        backend = FalImageBackend(valid_config)
-
-        async def fake_subscribe(_arguments: dict[str, Any]) -> dict[str, Any]:
-            raise FalClientTimeoutError("timed out")
-
-        with (
-            patch.object(backend, "_subscribe", new=fake_subscribe),
-            pytest.raises(ImageProviderError) as exc_info,
-        ):
-            await backend.generate("a cat")
-        assert exc_info.value.context["reason"] == "timeout"
-
-    @pytest.mark.asyncio
-    async def test_fal_client_http_401_by_name(self, valid_config: ImageBackendConfig) -> None:
-        class FalClientHTTPError(Exception):
-            def __init__(self, msg: str, status_code: int) -> None:
-                super().__init__(msg)
-                self.status_code = status_code
-
-        backend = FalImageBackend(valid_config)
-
-        async def fake_subscribe(_arguments: dict[str, Any]) -> dict[str, Any]:
-            raise FalClientHTTPError("auth", 401)
-
-        with (
-            patch.object(backend, "_subscribe", new=fake_subscribe),
-            pytest.raises(ImageGenUnavailableError) as exc_info,
-        ):
-            await backend.generate("a cat")
-        assert exc_info.value.context["reason"] == "auth"
-
-    @pytest.mark.asyncio
-    async def test_fal_client_http_422_by_name(self, valid_config: ImageBackendConfig) -> None:
-        class FalClientHTTPError(Exception):
-            def __init__(self, msg: str, status_code: int) -> None:
-                super().__init__(msg)
-                self.status_code = status_code
-
-        backend = FalImageBackend(valid_config)
-
-        async def fake_subscribe(_arguments: dict[str, Any]) -> dict[str, Any]:
-            raise FalClientHTTPError("content policy", 422)
-
-        with (
-            patch.object(backend, "_subscribe", new=fake_subscribe),
-            pytest.raises(ContentRejectedError) as exc_info,
-        ):
-            await backend.generate("a cat")
-        assert exc_info.value.context["reason"] == "provider_moderation"
-        assert exc_info.value.context["stage"] == "input"
-
-    @pytest.mark.asyncio
     async def test_unsupported_size_raises_before_subscribe(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -699,17 +641,17 @@ class TestResponseShapeValidation:
     ) -> None:
         backend = FalImageBackend(valid_config)
 
-        async def fake_subscribe_raw(
-            _application: str,
+        async def fake_run(
+            _self: object,
             _arguments: dict[str, Any],
             **_kwargs: object,
         ) -> list[str]:
             return ["not-a-dict"]
 
-        # Patch the SDK-level subscribe_async so backend._subscribe runs
-        # against the bad shape directly.
+        # Patch the queue round trip so backend._subscribe runs against the
+        # bad shape directly.
         with (
-            patch("fal_client.subscribe_async", new=fake_subscribe_raw),
+            patch("persona.imagegen.fal_image.FalQueueClient.run", new=fake_run),
             pytest.raises(ImageProviderError) as exc_info,
         ):
             await backend.generate("a cat")

@@ -4,10 +4,11 @@ import { useTranslations } from "next-intl";
 import { useCallback, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
-import { unwrap } from "@/lib/api/client";
+import { ApiError, unwrap } from "@/lib/api/client";
 import type { components } from "@/lib/api/schema";
 import { useApi } from "@/lib/api/use-api";
 import { packTerms, planTerms } from "./billing-terms";
+import { ImmediateStartConsent } from "./immediate-start-consent";
 
 type BillingConfig = components["schemas"]["BillingConfigResponse"];
 
@@ -28,6 +29,15 @@ type BillingConfig = components["schemas"]["BillingConfigResponse"];
  * checkout, so a button would be a dead end by construction. Same discipline for an
  * unconfigured Price — the backend 400s, and the honest error is surfaced rather than
  * left as a dead spinner (D-M5-3's no-dead-affordance rule applied to failure states).
+ *
+ * A subscriber gets no choose-plan button at all (R9-349): a subscribe checkout always
+ * opens a NEW Stripe subscription, so a second one would bill alongside the first. Plan
+ * changes go through Manage subscription; the server 409s a plan checkout from a live
+ * subscriber, and a stale page that still posts one gets that said plainly.
+ *
+ * Every plan and pack purchase first asks for an immediate start (D-OWNER-12-10-b, ruling
+ * 7): a required box beside each card's buttons, one shared answer, and the buttons stay
+ * disabled until it is ticked. The portal is not a purchase, so it is never gated.
  */
 
 type Busy = {
@@ -40,8 +50,12 @@ export function BillingPlans() {
   const api = useApi();
   const [config, setConfig] = useState<BillingConfig | null>(null);
   const [planCode, setPlanCode] = useState<string>("free");
+  // The server's row-based rule (R9-349), not `planCode !== "free"`: right after a
+  // checkout the row can hold a subscription while its plan still reads free.
+  const [subscribed, setSubscribed] = useState(false);
   const [busy, setBusy] = useState<Busy | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [immediateStart, setImmediateStart] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -54,6 +68,7 @@ export function BillingPlans() {
         if (cancelled) return;
         setConfig(cfg);
         setPlanCode(wallet.plan_code);
+        setSubscribed(wallet.has_live_subscription);
       } catch {
         // Billing disabled (404) or unreachable: render nothing at all rather than a
         // broken purchase surface. The page's own unmetered copy covers the community
@@ -74,10 +89,19 @@ export function BillingPlans() {
       try {
         const { url } = await request();
         window.location.assign(url);
-      } catch {
+      } catch (err) {
         // The backend 400s an unconfigured Price. Say so plainly and clear the spinner:
-        // a stuck spinner is the dead end this rule exists to prevent.
-        setError(t("checkoutUnavailable"));
+        // a stuck spinner is the dead end this rule exists to prevent. A 409 on a plan
+        // means a subscription already exists (R9-349), which is not a passing fault.
+        const secondSubscription =
+          next.kind === "plan" && err instanceof ApiError && err.status === 409;
+        setError(
+          t(
+            secondSubscription
+              ? "secondSubscriptionRefused"
+              : "checkoutUnavailable",
+          ),
+        );
         setBusy(null);
       }
     },
@@ -89,7 +113,10 @@ export function BillingPlans() {
       go({ kind: "plan", code }, async () =>
         unwrap(
           await api.POST("/v1/billing/checkout", {
-            body: { plan_code: code as "plus" | "pro" },
+            body: {
+              plan_code: code as "plus" | "pro",
+              immediate_start_consent: true,
+            },
           }),
         ),
       ),
@@ -101,7 +128,10 @@ export function BillingPlans() {
       go({ kind: "pack", code }, async () =>
         unwrap(
           await api.POST("/v1/billing/checkout/pack", {
-            body: { pack: code as "5" | "10" | "25" | "50" },
+            body: {
+              pack: code as "5" | "10" | "25" | "50",
+              immediate_start_consent: true,
+            },
           }),
         ),
       ),
@@ -129,7 +159,11 @@ export function BillingPlans() {
         </h2>
         <div className="mt-4 flex flex-col gap-3">
           {config.plans.map((plan) => {
-            const current = plan.code === planCode;
+            // Only a live subscription makes a paid plan "yours" (R9-349): a stale row
+            // can still name plus with nothing behind it, and that user is on Free.
+            const current = subscribed
+              ? plan.code === planCode
+              : plan.code === "free";
             const terms = planTerms(plan);
             return (
               <div
@@ -152,10 +186,11 @@ export function BillingPlans() {
                   </p>
                 </div>
                 {/* Free is a tier, not a purchase: the backend 400s it, so it never
-                    gets a button (D-M5-4). The current plan is managed via the portal. */}
-                {plan.monthly_price_credits > 0 && !current ? (
+                    gets a button (D-M5-4). A subscriber manages every plan change via
+                    the portal, never a second checkout (R9-349). */}
+                {plan.monthly_price_credits > 0 && !current && !subscribed ? (
                   <Button
-                    disabled={busy !== null}
+                    disabled={busy !== null || !immediateStart}
                     onClick={() => subscribe(plan.code)}
                     data-slot="plan-cta"
                     data-plan={plan.code}
@@ -180,8 +215,28 @@ export function BillingPlans() {
             ? t("planRenewalNote", { months: packExpiry })
             : t("planRenewalNoteNoPacks")}
         </p>
+        {/* A subscriber has no plan to buy here (R9-349), so the plans card asks
+            nothing; the packs card keeps its own box for the packs. */}
+        {subscribed ? null : (
+          <ImmediateStartConsent
+            label={t("immediateStartConsent")}
+            checked={immediateStart}
+            disabled={busy !== null}
+            onChange={setImmediateStart}
+            slot="immediate-start-consent"
+          />
+        )}
 
-        {planCode !== "free" ? (
+        {subscribed ? (
+          <p
+            className="type-caption mt-3 text-muted-foreground"
+            data-slot="plan-change-note"
+          >
+            {t("planChangeNote")}
+          </p>
+        ) : null}
+
+        {subscribed || planCode !== "free" ? (
           <Button
             variant="outline"
             className="mt-4 self-start"
@@ -201,6 +256,13 @@ export function BillingPlans() {
         <p className="type-caption mt-2 text-muted-foreground">
           {t("packsHint")}
         </p>
+        <ImmediateStartConsent
+          label={t("immediateStartConsent")}
+          checked={immediateStart}
+          disabled={busy !== null}
+          onChange={setImmediateStart}
+          slot="immediate-start-consent"
+        />
         <div className="mt-4 flex flex-wrap gap-2">
           {config.packs.map((pack) => {
             const terms = packTerms(pack);
@@ -208,7 +270,7 @@ export function BillingPlans() {
               <Button
                 key={pack.code}
                 variant="outline"
-                disabled={busy !== null}
+                disabled={busy !== null || !immediateStart}
                 onClick={() => buyPack(pack.code)}
                 data-slot="pack-cta"
                 data-pack={pack.code}

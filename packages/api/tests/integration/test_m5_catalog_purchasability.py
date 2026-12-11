@@ -34,6 +34,8 @@ pytestmark = pytest.mark.integration
 
 _DB = "postgresql+psycopg://super@localhost/persona_shell"
 _APP_DB = "postgresql+psycopg://persona_app@localhost/persona_shell"
+#: The ticked box (D-OWNER-12-10-b, ruling 7), so each refusal below is for its own reason.
+_YES = {"immediate_start_consent": True}
 
 
 class _FakeGateway:
@@ -51,8 +53,19 @@ class _FakeGateway:
         self.customer_calls.append({"user_id": user_id, "email": email})
         return f"cus_{user_id}"
 
+    def list_live_subscription_ids(self, *, customer_id: str) -> list[str]:  # noqa: ARG002
+        """No subscription exists at this fake Stripe, so no checkout is refused (R9-349)."""
+        return []
+
     def create_subscription_checkout(
-        self, *, customer_id: str, price_id: str, success_url: str, cancel_url: str, user_id: str
+        self,
+        *,
+        customer_id: str,
+        price_id: str,
+        success_url: str,
+        cancel_url: str,
+        user_id: str,
+        consent: object,
     ) -> str:
         self.checkout_calls.append(
             {
@@ -61,6 +74,7 @@ class _FakeGateway:
                 "success_url": success_url,
                 "cancel_url": cancel_url,
                 "user_id": user_id,
+                "consent": consent,
             }
         )
         return "https://checkout.stripe.test/sub"
@@ -74,6 +88,7 @@ class _FakeGateway:
         user_id: str,
         success_url: str,
         cancel_url: str,
+        consent: object,
     ) -> str:
         self.payg_calls.append(
             {
@@ -83,6 +98,7 @@ class _FakeGateway:
                 "user_id": user_id,
                 "success_url": success_url,
                 "cancel_url": cancel_url,
+                "consent": consent,
             }
         )
         return "https://checkout.stripe.test/payg"
@@ -145,7 +161,7 @@ def test_every_served_pack_code_reaches_a_checkout_session(migrated_engine: Engi
 
     for pack in catalog["packs"]:
         resp = client.post(
-            "/v1/billing/checkout/pack", json={"pack": pack["code"]}, headers=_auth()
+            "/v1/billing/checkout/pack", json={"pack": pack["code"], **_YES}, headers=_auth()
         )
         assert resp.status_code == 200, f"pack {pack['code']} is served but not purchasable"
         assert resp.json()["url"].startswith("https://")
@@ -165,7 +181,7 @@ def test_every_purchasable_served_plan_reaches_a_checkout_session(
     assert paid, "the catalog serves no purchasable plan"
     for plan in paid:
         resp = client.post(
-            "/v1/billing/checkout", json={"plan_code": plan["code"]}, headers=_auth()
+            "/v1/billing/checkout", json={"plan_code": plan["code"], **_YES}, headers=_auth()
         )
         assert resp.status_code == 200, f"plan {plan['code']} is served but not purchasable"
 
@@ -183,7 +199,7 @@ def test_free_is_served_as_a_tier_but_is_not_purchasable(migrated_engine: Engine
     catalog = client.get("/v1/billing/config", headers=_auth()).json()
     assert any(p["code"] == "free" for p in catalog["plans"])
 
-    resp = client.post("/v1/billing/checkout", json={"plan_code": "free"}, headers=_auth())
+    resp = client.post("/v1/billing/checkout", json={"plan_code": "free", **_YES}, headers=_auth())
     assert resp.status_code == 422  # not in the Literal — rejected at the boundary
     assert gateway.checkout_calls == []
 
@@ -201,7 +217,7 @@ def test_pack_credit_amount_comes_from_the_registry_not_the_request(
     for pack in PAYG_PACKS:
         gateway.payg_calls.clear()
         code = payg_pack_code(pack)
-        client.post("/v1/billing/checkout/pack", json={"pack": code}, headers=_auth())
+        client.post("/v1/billing/checkout/pack", json={"pack": code, **_YES}, headers=_auth())
         assert gateway.payg_calls[0]["credit_amount"] == pack.granted_credits
 
 
@@ -215,17 +231,17 @@ def test_a_client_supplied_price_is_rejected_not_honoured(migrated_engine: Engin
     client = _client(migrated_engine, gateway)
 
     for body in (
-        {"pack": "5", "credit_amount": 999_999},
-        {"pack": "5", "price_credits": 1},
-        {"pack": "5", "price_id": "price_attacker_controlled"},
+        {"pack": "5", "credit_amount": 999_999, **_YES},
+        {"pack": "5", "price_credits": 1, **_YES},
+        {"pack": "5", "price_id": "price_attacker_controlled", **_YES},
     ):
         resp = client.post("/v1/billing/checkout/pack", json=body, headers=_auth())
         assert resp.status_code == 422, f"smuggled field accepted: {body}"
     assert gateway.payg_calls == []
 
     for plan_body in (
-        {"plan_code": "pro", "monthly_price_credits": 1},
-        {"plan_code": "pro", "price_id": "price_attacker_controlled"},
+        {"plan_code": "pro", "monthly_price_credits": 1, **_YES},
+        {"plan_code": "pro", "price_id": "price_attacker_controlled", **_YES},
     ):
         resp = client.post("/v1/billing/checkout", json=plan_body, headers=_auth())
         assert resp.status_code == 422, f"smuggled field accepted: {plan_body}"
@@ -236,7 +252,9 @@ def test_an_unknown_pack_code_never_reaches_stripe(migrated_engine: Engine) -> N
     """A code outside the registry is refused at the boundary, before any Stripe call."""
     gateway = _FakeGateway()
     client = _client(migrated_engine, gateway)
-    resp = client.post("/v1/billing/checkout/pack", json={"pack": "1000000"}, headers=_auth())
+    resp = client.post(
+        "/v1/billing/checkout/pack", json={"pack": "1000000", **_YES}, headers=_auth()
+    )
     assert resp.status_code == 422
     assert gateway.payg_calls == []
 
@@ -255,10 +273,14 @@ def test_price_ids_are_owner_config_never_client_input(migrated_engine: Engine) 
     }
 
     for plan in (p for p in all_plans() if p.monthly_price_credits > 0):
-        client.post("/v1/billing/checkout", json={"plan_code": str(plan.code)}, headers=_auth())
+        client.post(
+            "/v1/billing/checkout", json={"plan_code": str(plan.code), **_YES}, headers=_auth()
+        )
     for pack in PAYG_PACKS:
         client.post(
-            "/v1/billing/checkout/pack", json={"pack": payg_pack_code(pack)}, headers=_auth()
+            "/v1/billing/checkout/pack",
+            json={"pack": payg_pack_code(pack), **_YES},
+            headers=_auth(),
         )
 
     sent = {str(c["price_id"]) for c in gateway.checkout_calls} | {
@@ -300,7 +322,7 @@ def test_an_unconfigured_price_is_an_honest_400_not_a_dead_spinner(
             )
         )
 
-    resp = client.post("/v1/billing/checkout", json={"plan_code": "plus"}, headers=_auth())
+    resp = client.post("/v1/billing/checkout", json={"plan_code": "plus", **_YES}, headers=_auth())
     assert resp.status_code == 400
     assert gateway.checkout_calls == []
 
@@ -322,7 +344,14 @@ class _ExplodingGateway(_FakeGateway):
         raise RuntimeError("stripe is down")
 
     def create_subscription_checkout(
-        self, *, customer_id: str, price_id: str, success_url: str, cancel_url: str, user_id: str
+        self,
+        *,
+        customer_id: str,
+        price_id: str,
+        success_url: str,
+        cancel_url: str,
+        user_id: str,
+        consent: object,
     ) -> str:
         self.checkout_calls.append(
             {
@@ -331,6 +360,7 @@ class _ExplodingGateway(_FakeGateway):
                 "success_url": success_url,
                 "cancel_url": cancel_url,
                 "user_id": user_id,
+                "consent": consent,
             }
         )
         raise RuntimeError("stripe is down")
@@ -344,6 +374,7 @@ class _ExplodingGateway(_FakeGateway):
         user_id: str,
         success_url: str,
         cancel_url: str,
+        consent: object,
     ) -> str:
         self.payg_calls.append(
             {
@@ -353,6 +384,7 @@ class _ExplodingGateway(_FakeGateway):
                 "user_id": user_id,
                 "success_url": success_url,
                 "cancel_url": cancel_url,
+                "consent": consent,
             }
         )
         raise RuntimeError("stripe is down")
@@ -379,8 +411,8 @@ def test_a_stripe_outage_is_a_clean_502_on_every_billing_route(
     client = _client(migrated_engine, _ExplodingGateway())
 
     for path, body in (
-        ("/v1/billing/checkout", {"plan_code": "pro"}),
-        ("/v1/billing/checkout/pack", {"pack": "10"}),
+        ("/v1/billing/checkout", {"plan_code": "pro", **_YES}),
+        ("/v1/billing/checkout/pack", {"pack": "10", **_YES}),
         ("/v1/billing/portal", None),
     ):
         resp = (

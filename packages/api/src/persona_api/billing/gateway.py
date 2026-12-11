@@ -21,6 +21,8 @@ from persona.logging import get_logger
 if TYPE_CHECKING:
     import stripe
 
+    from persona_api.billing.consent import ImmediateStartConsent
+
 __all__ = [
     "AUTO_TOPUP_SOURCE",
     "AutoTopupPriceNotConfiguredError",
@@ -182,7 +184,14 @@ class StripeGateway:
         return customer.id
 
     def create_subscription_checkout(
-        self, *, customer_id: str, price_id: str, success_url: str, cancel_url: str, user_id: str
+        self,
+        *,
+        customer_id: str,
+        price_id: str,
+        success_url: str,
+        cancel_url: str,
+        user_id: str,
+        consent: ImmediateStartConsent,
     ) -> str:
         """A subscribe Checkout Session; return its hosted url (Spec M4, T2b/T3b).
 
@@ -196,7 +205,12 @@ class StripeGateway:
         ``metadata.user_id`` is stamped on both the session AND the subscription
         (``subscription_data.metadata``) — the T3b webhook tripwire cross-checks it against
         the DB customer→user resolution (a mismatch → refuse).
+
+        ``consent`` is the buyer's request for an immediate start (D-OWNER-12-10-b, ruling
+        7): its flag, time and wording version ride the session and the subscription, so the
+        record sits on the object a pro rata refund is later made against.
         """
+        meta = {"user_id": user_id, **consent.as_metadata()}
         session = self._client.checkout.sessions.create(
             params={
                 "mode": "subscription",
@@ -210,8 +224,8 @@ class StripeGateway:
                 # without both, every first purchase failed with a 502.
                 "billing_address_collection": "required",
                 "customer_update": {"address": "auto", "name": "auto"},
-                "metadata": {"user_id": user_id},
-                "subscription_data": {"metadata": {"user_id": user_id}},
+                "metadata": meta,
+                "subscription_data": {"metadata": meta},
             }
         )
         return session.url or ""
@@ -225,6 +239,7 @@ class StripeGateway:
         user_id: str,
         success_url: str,
         cancel_url: str,
+        consent: ImmediateStartConsent,
     ) -> str:
         """A one-time PAYG dollar-pack Checkout Session; return its url (Spec M4, T4a).
 
@@ -234,8 +249,15 @@ class StripeGateway:
         stamped on BOTH the session AND the ``payment_intent`` — the ``payment_intent.succeeded``
         handler reads ``payg_credits`` (the exact credits to grant, tax-free) + cross-checks
         ``user_id`` against the DB customer→user resolution (the tripwire).
+
+        ``consent`` (ruling 7, D-OWNER-12-10-b) rides the same two objects, so the
+        request for an immediate start is on record wherever the pack is refunded from.
         """
-        meta = {"user_id": user_id, "payg_credits": str(credit_amount)}
+        meta = {
+            "user_id": user_id,
+            "payg_credits": str(credit_amount),
+            **consent.as_metadata(),
+        }
         session = self._client.checkout.sessions.create(
             params={
                 "mode": "payment",
@@ -263,6 +285,29 @@ class StripeGateway:
         )
         return session.url or ""
 
+    def list_live_subscription_ids(self, *, customer_id: str) -> list[str]:
+        """The ids of the customer's subscriptions that still exist and can bill (R9-349).
+
+        Stripe, not the stored row, is the authority on whether a subscribe checkout
+        would bill alongside an existing subscription: the row lags the webhooks and can
+        go stale. Lists every status (``status="all"``) and drops only the ended ones,
+        the same rule the account eraser uses, so ``past_due``, ``unpaid``, ``paused``
+        and ``incomplete`` all count. Any SDK error propagates; the route turns it into
+        its 502 and opens no checkout.
+        """
+        from persona_api.services.subscription_service import (  # noqa: PLC0415
+            ENDED_SUBSCRIPTION_STATUSES,
+        )
+
+        listed = self._client.subscriptions.list(
+            params={"customer": customer_id, "status": "all", "limit": 100}
+        )
+        return [
+            sub.id
+            for sub in listed.auto_paging_iter()
+            if sub.status not in ENDED_SUBSCRIPTION_STATUSES
+        ]
+
     def create_portal_session(self, *, customer_id: str, return_url: str) -> str:
         """A Stripe billing-portal session; return its url (Spec M4, T2b).
 
@@ -277,7 +322,13 @@ class StripeGateway:
     # --- T7b: Pro auto-top-up (off-session TAXED invoice on the saved card) ----
 
     def create_off_session_topup(
-        self, *, customer_id: str, credit_amount: int, user_id: str, idempotency_key: str
+        self,
+        *,
+        customer_id: str,
+        credit_amount: int,
+        user_id: str,
+        idempotency_key: str,
+        consent: ImmediateStartConsent,
     ) -> tuple[str, str]:
         """Bill the pack OFF-SESSION as a taxed Invoice; return ``(invoice_id, status)``.
 
@@ -303,6 +354,10 @@ class StripeGateway:
         webhook grants the PAYG lot idempotent on the invoice id. The invoice's own
         ``payment_intent.succeeded`` is left alone by that handler (same ``source`` stamp),
         so the credits land exactly once.
+
+        ``consent`` is the request for an immediate start the user gave when they armed
+        auto top-up (D-OWNER-12-10-b, ruling 7). Each invoice is its own purchase, so the
+        record rides the invoice, its line and its PaymentIntent with the rest of the stamp.
 
         ``idempotency_key`` (the hourly-bucketed ``autotopup:{user}:{YYYY-MM-DD-HH}``) roots
         every request in the chain (``:invoice`` / ``:item`` / ``:finalize`` / ``:pi-meta``
@@ -331,6 +386,7 @@ class StripeGateway:
             "user_id": user_id,
             "payg_credits": str(credit_amount),
             "source": AUTO_TOPUP_SOURCE,
+            **consent.as_metadata(),
         }
 
         invoice = self._client.invoices.create(

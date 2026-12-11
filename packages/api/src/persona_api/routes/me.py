@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime  # noqa: TC003 — used in cast() + Query at runtime
+from datetime import UTC, datetime
 from typing import cast
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -29,6 +29,7 @@ from persona_api.schemas import (
     NotificationMarkReadResult,
     NotificationOut,
     PaygLotOut,
+    SensitiveDataConsentRequest,
     UpdateProfileRequest,
     UsageEntry,
     UserProfileResponse,
@@ -136,6 +137,7 @@ async def get_wallet(
         ),
         cancel_at_period_end=(bool(sub.get("cancel_at_period_end")) if sub is not None else False),
         subscription_status=str(sub.get("status") or "active") if sub is not None else "active",
+        has_live_subscription=subscription_service.has_live_subscription(sub),
     )
 
 
@@ -161,12 +163,22 @@ async def set_auto_topup(
     Turning OFF is always allowed: a user must be able to disarm automatic spending even
     if their plan lapsed, since the alternative is a charge they cannot switch off.
 
+    Turning ON needs ``immediate_start_consent: true`` (422 otherwise, D-OWNER-12-10-b
+    ruling 7): the request for an immediate start is stored with the time it arrived here,
+    and every top-up invoice carries it.
+
     409 when the caller's plan does not offer it; 404 when billing is disabled.
     """
+    from datetime import UTC  # noqa: PLC0415 — the module imports datetime for annotations
+
     from persona_api.billing.autotopup import (  # noqa: PLC0415 — active path only
         AUTO_TOPUP_AMOUNT_CREDITS,
         AUTO_TOPUP_THRESHOLD_CREDITS,
         _is_auto_topup_eligible,
+    )
+    from persona_api.billing.consent import (  # noqa: PLC0415
+        AUTO_TOPUP_CONSENT_VERSION,
+        ImmediateStartConsent,
     )
 
     if getattr(request.app.state, "stripe_gateway", None) is None:
@@ -177,18 +189,30 @@ async def set_auto_topup(
     engine = request.app.state.rls_engine
     sub = subscription_service.ensure_subscription(engine, user_id=user.id)
 
-    if body.enabled:
+    consent = (
+        ImmediateStartConsent(given_at=datetime.now(UTC), version=AUTO_TOPUP_CONSENT_VERSION)
+        if body.enabled
+        else None
+    )
+    if consent is not None:
         # Ask the ENGINE's own predicate whether this row would be honoured, with the
-        # flag hypothetically on — so "can I arm it?" is answered by the same code that
-        # later decides "is it armed?".
-        probe = {**dict(sub), "auto_topup_enabled": True}
+        # flag (and the consent this request carries) hypothetically stored, so "can I arm
+        # it?" is answered by the same code that later decides "is it armed?".
+        probe = {
+            **dict(sub),
+            "auto_topup_enabled": True,
+            "auto_topup_consent_at": consent.given_at,
+            "auto_topup_consent_version": consent.version,
+        }
         if not _is_auto_topup_eligible(probe):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="auto top-up is available on the Pro plan with an active subscription",
             )
 
-    stored = subscription_service.set_auto_topup(engine, user_id=user.id, enabled=body.enabled)
+    stored = subscription_service.set_auto_topup(
+        engine, user_id=user.id, enabled=body.enabled, consent=consent
+    )
     return AutoTopupResponse(
         enabled=stored,
         threshold_credits=AUTO_TOPUP_THRESHOLD_CREDITS,
@@ -339,6 +363,33 @@ async def update_profile(
     _validate_quiet_hours(provided)
     row = user_service.update_user_profile(
         request.app.state.rls_engine, user_id=user.id, **provided
+    )
+    if row is None:  # pragma: no cover - ensure_user guarantees the row exists
+        raise HTTPException(status_code=404, detail="user profile not found")
+    return UserProfileResponse.model_validate(row)
+
+
+@router.put("/sensitive-data-consent", response_model=UserProfileResponse)
+async def set_sensitive_data_consent(
+    request: Request,
+    body: SensitiveDataConsentRequest,
+    user: AuthenticatedUser = Depends(get_current_user),
+) -> UserProfileResponse:
+    """Record the caller's answer to the sensitive-data question (D-OWNER-12-10-b, ruling 8).
+
+    Before the first message the web explains what sensitive data is (GDPR Article 9), why
+    personas process it and how to delete it, and asks: agree, or not now. This stores the
+    answer with the server's time and the id of the wording shown, and returns the profile.
+    The same call changes the answer later from Settings, so withdrawing is as easy as
+    giving (Article 7(3)). Nothing else reads it to gate a turn: connector channels
+    (Telegram and the rest) never block on it, and a ``declined`` user still chats.
+    """
+    row = user_service.record_sensitive_data_consent(
+        request.app.state.rls_engine,
+        user_id=user.id,
+        choice=body.choice,
+        wording_version=body.wording_version,
+        at=datetime.now(UTC),
     )
     if row is None:  # pragma: no cover - ensure_user guarantees the row exists
         raise HTTPException(status_code=404, detail="user profile not found")

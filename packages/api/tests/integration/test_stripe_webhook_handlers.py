@@ -247,6 +247,39 @@ def test_checkout_completed_binds_ids(webhook: tuple[TestClient, Engine, list[st
     assert row["status"] == "active"
 
 
+def test_a_pack_session_leaves_a_subscribers_row_alone(
+    webhook: tuple[TestClient, Engine, list[str]],
+) -> None:
+    """A pack checkout (mode=payment) completes with no subscription (R9-349 review).
+
+    It used to bind ``""`` and ``active``: the subscriber's id vanished and a past-due
+    subscription read as paid. Its credits ride ``payment_intent.succeeded`` instead.
+    """
+    client, engine, _ = webhook
+    _seed(engine, "user_a", _CUS_A)
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "UPDATE subscription SET stripe_subscription_id = 'sub_1', "
+                "status = 'past_due', plan_code = 'plus' WHERE user_id = 'user_a'"
+            )
+        )
+    obj = {
+        "object": "checkout.session",
+        "mode": "payment",
+        "customer": _CUS_A,
+        "subscription": None,
+        "payment_intent": "pi_pack_1",
+    }
+
+    assert _post(client, _event("checkout.session.completed", obj)).status_code == 200  # type: ignore[attr-defined]
+
+    row = _sub_row(engine, "user_a")
+    assert row["stripe_subscription_id"] == "sub_1"
+    assert row["status"] == "past_due"
+    assert row["plan_code"] == "plus"
+
+
 def test_subscription_updated_sets_plan_and_period(
     webhook: tuple[TestClient, Engine, list[str]],
 ) -> None:

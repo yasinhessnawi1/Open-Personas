@@ -23,6 +23,17 @@ Per-spec entries are added by the close-out phase of each spec.
 
 ### Added
 - **A Privacy Policy and Terms of Service for the hosted service.** `/legal/privacy` and `/legal/terms` render the two documents from one content module each (`packages/web/src/content/legal/`). The sign-up line already pointed at those paths and now lands on real pages; the account menu links both in the cloud edition. `MAINTAINING.md` next to the text lists the code and decisions each section depends on, and `pnpm check:copy` gates the text like the message catalogue. Owner facts (legal entity, address, contact, minimum age) are visible `[[OWNER: ...]]` placeholders until supplied.
+- **Before your first conversation, the web app asks once about sensitive information.** It
+  says in plain words what counts as sensitive (your health, beliefs, political opinions,
+  sex life or orientation, ethnic origin, union membership, genetic or biometric data),
+  that your personas process what you tell them to hold the conversation and remember it,
+  and how to delete it. You choose I agree or Not now. Not now still lets you chat, and asks
+  you not to share such information. Nothing is sent until your answer is known. Your
+  answer, its time and the version of the wording are kept on your account, and every
+  earlier answer is kept beside it, so it shows what you had agreed to at any time; deleting
+  your account deletes all of them. Settings shows the same explanation and your answer,
+  and changes it in one click either way. Telegram and the other connected channels never
+  wait on it. Hosted service only; the community edition does not ask.
 - **Voice runs on Linux arm64 and builds as a linux/arm64 image.** A community edition on a
   Raspberry Pi 5, an Ampere or a Graviton host can now install voice with `uv sync` or
   `pip install persona-voice`. The voice activity detector is the same Silero v5.1 model,
@@ -58,6 +69,16 @@ Per-spec entries are added by the close-out phase of each spec.
   never printed: the line says `withheld` or `malformed` instead.
 
 ### Changed
+- **Before you buy a plan or a credit pack, you ask for it to start right away, and you are
+  told you can still withdraw within 14 days.** A required box on the Billing page states
+  the rule: a credit pack is refunded for its unused credits, and a plan pro rata, by
+  whichever is smaller of the unused part of the billing period and the unused part of its
+  included credits. The buy buttons stay off until the box is ticked, the api refuses a
+  purchase without it, and the request (with its time and the version of the wording) is
+  kept on the Stripe checkout. Turning on auto top-up asks the same once, and every top-up
+  invoice carries that record. No price changed. **If you had auto top-up on, it is now
+  off:** it was armed before the request existed, so turn it on again on the Billing page
+  and tick the box.
 - **On a paid plan, a suggestion your persona makes because something happened now costs
   credits, the way its daily look for things to suggest always has (R9-317).** This
   changes what paid users pay. When a watch you set fires (a message arrives, a task
@@ -202,6 +223,21 @@ Per-spec entries are added by the close-out phase of each spec.
   behind another instead of overlapping.
 
 ### Security
+- **Paid plans ask OpenRouter only for providers that do not store or train on
+  prompts.** Every OpenRouter request a paid plan sends (chat turns, side calls,
+  compaction, recommenders, initiative, delegated work, voice, the per-persona model
+  and the authoring model) now carries `"provider": {"data_collection": "deny"}`. It is
+  attached where the paid tier backends are built, so no call site has to remember it.
+  OpenRouter image requests, which are not split by plan, carry it too. An operator
+  `extra_body` cannot set `data_collection` back to allow; the setting below is the one
+  way off. A key in OpenRouter free mode leaves only free models in the paid tiers, so
+  the policy is skipped for them with a warning, since every request would fail under
+  it. The free plan keeps its free models unchanged. If no provider of a model meets the
+  policy, OpenRouter answers 404 and the chain moves to its next model rather than
+  ending the turn. It is on by default in the cloud edition and off in the community
+  edition, where the main chains serve every user and may hold free models;
+  `PERSONA_OPENROUTER_PAID_DENY_DATA_COLLECTION` set to true or false overrides either
+  way. See `.env.example`.
 - **`persona.logging.redact_secrets` recognises more credential shapes.** On top
   of Bearer tokens, `sk-` keys (OpenAI, OpenRouter, Anthropic), labelled values
   such as `api_key=` and long opaque runs, it now masks Stripe secret and
