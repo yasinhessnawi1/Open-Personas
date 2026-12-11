@@ -545,3 +545,40 @@ async def test_close_is_idempotent_and_closes_both_sources() -> None:
     assert vad.closed is True
     # Second close — must not raise.
     await adapter.close()
+
+
+# ---------- R9-117: audio dropped during an STT outage is not billed --------
+
+
+class _OutageBackend(_FakeBackend):
+    """A backend that reports whether it is accepting audio (the resilient wrapper)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.up = True
+
+    def accepts_audio(self) -> bool:
+        return self.up
+
+
+@pytest.mark.asyncio
+async def test_frames_dropped_during_an_stt_outage_are_not_counted_or_sent() -> None:
+    """The streamed seconds are the STT cost basis. While the stream is down the
+    frames never reach the provider, so they must not be billed; the VAD still
+    hears every frame so turn taking keeps working."""
+    backend = _OutageBackend()
+    vad = _FakeVAD()
+    adapter = V1STTStreamSeamAdapter(backend=backend, vad=vad)  # type: ignore[arg-type]
+    frame = b"\x01\x02" * 256
+
+    await adapter.push_audio(frame, 16_000)
+    backend.up = False
+    await adapter.push_audio(frame, 16_000)
+    await adapter.push_audio(frame, 16_000)
+    backend.up = True
+    await adapter.push_audio(frame, 16_000)
+
+    assert adapter.streamed_seconds == pytest.approx(2 * 256 / 16_000)
+    assert len(backend.pushed) == 2
+    assert len(vad.pushed) == 4
+    await adapter.close()

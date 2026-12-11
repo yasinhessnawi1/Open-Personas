@@ -823,16 +823,45 @@ class StreamingLoop:
         Returns:
             ``True`` if any audio reached the rail during this turn.
         """
+        return await self._speak_line(
+            TURN_FAILED_SPOKEN_LINE, already_speaking=already_speaking, in_turn=True
+        )
+
+    async def speak_fixed_line(self, text: str) -> bool:
+        """Say one fixed line through V3 outside any turn; return whether it played.
+
+        R9-117: the speech-to-text outage lines (the persona cannot hear the caller
+        for the moment, and the goodbye when it does not come back). The SAME
+        mechanism as the turn-failed line: straight to V3, bounded by
+        :data:`_FALLBACK_SPEECH_TIMEOUT_S`, never through the model and never through
+        the turn meter. It is not part of a turn, so V4's floor is left alone.
+        Never raises.
+        """
+        if self._tts is None:
+            return False
+        try:
+            await self._ensure_outbound_published()
+        except Exception as exc:  # noqa: BLE001 - the line must never raise
+            _LOG.warning("voice fixed line could not be published: {err}", err=repr(exc)[:200])
+            return False
+        return await self._speak_line(text, already_speaking=False, in_turn=False)
+
+    async def _speak_line(self, text: str, *, already_speaking: bool, in_turn: bool) -> bool:
+        """Synthesize ``text`` onto the outbound rail, bounded and best effort.
+
+        ``in_turn`` lines notify V4 of the turn's first audio (the turn-failed line);
+        out-of-turn lines do not, because no turn owns the floor.
+        """
         if self._tts is None:
             return already_speaking
         spoke = already_speaking
         try:
             async with asyncio.timeout(_FALLBACK_SPEECH_TIMEOUT_S):
-                async for chunk in self._tts.synthesize(_single_text(TURN_FAILED_SPOKEN_LINE)):
+                async for chunk in self._tts.synthesize(_single_text(text)):
                     await self._push_audio_chunk(chunk)
                     if not spoke:
                         spoke = True
-                        if self._orchestrator is not None:
+                        if in_turn and self._orchestrator is not None:
                             await self._orchestrator.notify_model_first_audio()
         except Exception as exc:  # noqa: BLE001 — the fallback must never raise
             _LOG.warning("voice fallback line could not be spoken: {err}", err=repr(exc)[:200])

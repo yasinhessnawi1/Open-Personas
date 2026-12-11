@@ -906,3 +906,38 @@ async def test_a_healthy_handshake_is_not_retried(
     await backend.push_audio(b"\x00\x00" * 320, 16000)
 
     assert flaky.attempts == 1
+
+
+# ---------- R9-117: the background reconnect opens a stream without a frame --
+
+
+@pytest.mark.asyncio
+async def test_connect_opens_the_stream_once_before_any_frame(
+    fake_connection: _FakeConnection,
+) -> None:
+    """The resilient wrapper reconnects while audio is being dropped, so it cannot
+    wait for a frame to open the replacement stream."""
+    from persona_voice.stt.protocol import SupportsConnect
+
+    backend = DeepgramStreamingSTT(StreamingSTTConfig(provider="deepgram", api_key="dg-secret"))
+    assert isinstance(backend, SupportsConnect)
+
+    await backend.connect()
+    await backend.connect()
+    await backend.push_audio(b"\x00\x00" * 320, 16000)
+
+    assert len(fake_connection.start_calls) == 1
+    assert fake_connection.sent == [b"\x00\x00" * 320]
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_connect_after_close_fails_instead_of_reopening(
+    fake_connection: _FakeConnection,
+) -> None:
+    backend = DeepgramStreamingSTT(StreamingSTTConfig(provider="deepgram", api_key="dg-secret"))
+    await backend.close()
+
+    with pytest.raises(STTStreamFailureError):
+        await backend.connect()
+    assert fake_connection.start_calls == []
