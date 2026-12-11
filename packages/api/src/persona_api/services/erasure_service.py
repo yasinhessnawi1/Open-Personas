@@ -22,7 +22,8 @@ tombstones (their persona reference is cleared), and ``audit_log`` rows with the
 removed. What goes: memory in K8-D-14 order (evidence before what was derived from it, the core
 block last), stored and local files, the tool audit and its ``{persona}.tools.jsonl``, and the
 schedules, jobs, notifications and notices that name the persona, and the synthesis markers
-of its conversations (R9-303).
+of its conversations (R9-303): joined through them in the row step, and by the captured ids
+again in ``late_writes`` for one a synthesis wrote after the row went.
 """
 
 from __future__ import annotations
@@ -36,7 +37,7 @@ from persona.stores import EpisodicStore, IdentityStore, SelfFactsStore, Worldvi
 from persona.stores.core_memory import CORE_MEMORY_KIND, CoreMemoryStore
 from persona.stores.document_store import DocumentStore
 from persona.tools._sandbox import require_path_segment
-from sqlalchemy import delete, inspect, or_, select, update
+from sqlalchemy import delete, or_, select, update
 
 from persona_api.db.models import audit_log as audit_log_t
 from persona_api.db.models import conversations as conversations_t
@@ -50,7 +51,6 @@ from persona_api.db.models import personas as personas_t
 from persona_api.db.models import runs as runs_t
 from persona_api.db.models import schedule_tombstones as schedule_tombstones_t
 from persona_api.db.models import schedules as schedules_t
-from persona_api.db.models import synthesis_markers as synthesis_markers_t
 from persona_api.db.models import tasks as tasks_t
 from persona_api.db.models import tool_audit_events as tool_audit_events_t
 from persona_api.errors import ErasureRecordError
@@ -65,6 +65,7 @@ from persona_api.services.erasure_graph import erase_persona_graph
 from persona_api.services.erasure_ledger import ErasureLedger, ErasureState, SubjectKind
 from persona_api.services.erasure_lock import erasure_lock
 from persona_api.services.persona_service import delete_persona_row, remove_persona_folder
+from persona_api.services.synthesis_marker_cleanup import delete_conversation_markers
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -321,21 +322,29 @@ def _delete_synthesis_markers(conn: Connection, *, owner_id: str, persona_id: st
 
     The table has no persona column and no foreign key to the conversation, so the cascade
     never reaches it: its rows are found through the conversations, which must still be there.
-    Cloud only; the legacy SQLite schema has no such table.
     """
-    if not inspect(conn).has_table(synthesis_markers_t.name):
-        return
-    markers = synthesis_markers_t.c
     theirs = select(conversations_t.c.id).where(
         conversations_t.c.persona_id == persona_id, conversations_t.c.owner_id == owner_id
     )
-    conn.execute(
-        delete(synthesis_markers_t).where(
-            markers.owner_id == owner_id,
-            markers.interaction_kind == "conversation",
-            markers.interaction_id.in_(theirs),
+    delete_conversation_markers(conn, owner_id=owner_id, conversation_ids=theirs)
+
+
+def _sweep_synthesis_markers(engine: Engine, erasure: Erasure) -> dict[str, int]:
+    """The markers of every captured conversation, again, by id (R9-303 review MEDIUM-2).
+
+    A synthesis that saw its conversation before the row step can still write its marker after
+    it, when there is no conversation left to join through. The ledger's conversation ids are
+    complete (:func:`delete_row_capturing` records any it finds under the row lock), so they
+    reach such a marker, and a resumed erasure deletes what landed while it was failed.
+    """
+    conversations = sorted(erasure.captured.get("conversations", []))
+    if not conversations:
+        return {"synthesis_markers": 0}
+    with engine.begin() as conn:
+        deleted = delete_conversation_markers(
+            conn, owner_id=erasure.owner_id, conversation_ids=conversations
         )
-    )
+    return {"synthesis_markers": deleted}
 
 
 def _step_row(deps: PersonaEraseDeps, erasure: Erasure) -> dict[str, int]:
@@ -494,6 +503,7 @@ def _step_late_writes(deps: PersonaEraseDeps, erasure: Erasure) -> dict[str, int
         **_step_memory(deps, erasure),
         **_step_graph(deps, erasure),
         **fence_persona(deps.engine, erasure),
+        **_sweep_synthesis_markers(deps.engine, erasure),
     }
 
 

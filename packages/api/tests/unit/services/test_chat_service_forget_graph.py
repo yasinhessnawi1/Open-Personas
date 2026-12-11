@@ -63,6 +63,17 @@ def _no_messages(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(chat_service, "_conversation_message_texts", lambda *_a: [])
 
 
+@pytest.fixture(autouse=True)
+def _markers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """R9-303: the marker delete, logged where it runs (the real one needs a real database)."""
+
+    def _delete_markers(conn: _Conn, *, owner_id: str, conversation_ids: list[str]) -> int:  # noqa: ARG001
+        conn._engine.log.append(("markers", ",".join(conversation_ids), id(conn)))  # noqa: SLF001
+        return 0
+
+    monkeypatch.setattr(chat_service, "delete_conversation_markers", _delete_markers)
+
+
 def _delete(engine: _Engine, graph_forget: Any, *, forget: bool = True) -> dict[str, int]:  # noqa: ANN401
     return chat_service.delete_conversation(
         rls_engine=engine,  # type: ignore[arg-type]
@@ -85,7 +96,11 @@ def test_the_graph_step_runs_in_the_row_deletes_transaction_before_the_delete() 
     counts = _delete(engine, _forget)
 
     assert counts == {"nodes_deleted": 3}
-    assert [entry[:2] for entry in engine.log] == [("graph", "forget"), ("execute", "DELETE")]
+    assert [entry[:2] for entry in engine.log] == [
+        ("graph", "forget"),
+        ("execute", "DELETE"),
+        ("markers", "c1"),
+    ]
     assert {entry[2] for entry in engine.log} == set(seen), "one connection: one transaction"
     assert engine.committed == 1
 
@@ -139,7 +154,7 @@ def test_a_plain_delete_never_runs_the_graph_step() -> None:
     assert _delete(engine, ran.append, forget=False) == {}
 
     assert ran == []
-    assert [entry[1] for entry in engine.log] == ["DELETE"]
+    assert [entry[:2] for entry in engine.log] == [("execute", "DELETE"), ("markers", "c1")]
 
 
 def test_a_conversation_that_is_not_there_is_not_found_and_rolls_the_graph_back() -> None:

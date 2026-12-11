@@ -26,6 +26,7 @@ from persona.schema.chunks import ChunkProvenance, PersonaChunk, WriteSource
 from persona.stores.chroma import ChromaBackend
 from persona_api.db.community import create_community_schema, make_community_engine
 from persona_api.db.models import metadata
+from persona_api.services import chat_service
 from persona_api.storage import LocalFileStorage
 from sqlalchemy import JSON, Boolean, DateTime, Float, Integer, insert, inspect, select
 
@@ -323,23 +324,50 @@ def _persona_rows(conn: Connection, owner: str, pid: str) -> None:
     persona_markers(conn, owner, pid)
 
 
-def persona_markers(conn: Connection, owner: str, pid: str) -> None:
-    """R9-303: the synthesis marker of the persona's conversation: its id and a count.
+def deleted_conversation_of(persona_id: str) -> str:
+    """R9-303: the persona's conversation the user deletes before the erasure."""
+    return f"delconv_{persona_id[-6:]}"
 
-    Cloud only, like the disclosure facts. The table has no persona column and no foreign key
-    to the conversation, so only the erasure's own delete can reach it.
+
+def persona_markers(conn: Connection, owner: str, pid: str) -> None:
+    """R9-303: the synthesis markers of the persona's conversations: their ids and a count.
+
+    One is on the live conversation, one on a conversation that
+    :func:`delete_marked_conversations` deletes before any erasure. Cloud only, like the
+    disclosure facts. The table has no persona column and no foreign key to the conversation,
+    so only a delete that names it can reach it.
     """
     if not inspect(conn).has_table("synthesis_markers"):
         return
-    row(
-        conn,
-        "synthesis_markers",
-        id=f"marker_{pid[-6:]}",
-        owner_id=owner,
-        interaction_kind="conversation",
-        interaction_id=conversation_of(pid),
-        synthesised_up_to=4,
-    )
+    gone = deleted_conversation_of(pid)
+    row(conn, "conversations", id=gone, owner_id=owner, persona_id=pid, title="t", origin="chat")
+    for marker, conversation, count in (
+        (f"marker_{pid[-6:]}", conversation_of(pid), 4),
+        (f"markergone_{pid[-6:]}", gone, 2),
+    ):
+        row(
+            conn,
+            "synthesis_markers",
+            id=marker,
+            owner_id=owner,
+            interaction_kind="conversation",
+            interaction_id=conversation,
+            synthesised_up_to=count,
+        )
+
+
+def delete_marked_conversations(engine: Engine) -> None:
+    """R9-303: delete each persona's marked conversation the way the user does, as a commit.
+
+    Its marker must go with it: once the conversation is gone, a later persona erasure finds
+    the persona's markers through the conversations that are left, and would never reach it.
+    """
+    if not inspect(engine).has_table("synthesis_markers"):
+        return
+    for pid in (PERSONA, SIBLING, STRANGER):
+        chat_service.delete_conversation(
+            rls_engine=engine, conversation_id=deleted_conversation_of(pid)
+        )
 
 
 #: When the seeded release was given (D-ORCH-11-18-u).
@@ -460,6 +488,7 @@ def seed_into(engine: Engine, memory: Backend, tmp_path: Path) -> Seeded:
         _persona_rows(conn, OWNER, PERSONA)
         _persona_rows(conn, OWNER, SIBLING)
         _persona_rows(conn, OTHER_OWNER, STRANGER)
+    delete_marked_conversations(engine)
     for owner, pid in ((OWNER, PERSONA), (OWNER, SIBLING), (OTHER_OWNER, STRANGER)):
         _persona_memory(seeded.memory, pid)
         _persona_files(seeded, owner, pid)
@@ -681,9 +710,10 @@ PERSONA_TABLES: dict[str, str] = {
     # R9-311: the forgotten-conversation mark, read by the memory owner guard.
     "forgotten_conversations": "cascade",
     # R9-303: no persona column, so the schema scan cannot find it; named here by hand. Its
-    # rows are keyed by conversation id, and the row step deletes those of the persona's
-    # conversations in the transaction that deletes the row, before the cascade takes them.
-    "synthesis_markers": "the row step, through the persona's conversations",
+    # rows are keyed by conversation id: a conversation's delete takes its marker, the row step
+    # deletes those of the persona's conversations in the transaction that deletes the row,
+    # before the cascade takes them, and late_writes again by the captured ids.
+    "synthesis_markers": "a conversation delete, the row step and late_writes",
 }
 
 JSON_COLUMNS: dict[str, str] = {
