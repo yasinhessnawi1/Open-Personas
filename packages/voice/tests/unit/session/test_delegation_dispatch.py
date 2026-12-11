@@ -17,7 +17,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 from loguru import logger
-from persona.jobs.worker_presence import SEEN_RECENTLY_SQL
+from persona.jobs import DELEGATED_TURN_JOB_TYPE
+from persona.jobs.worker_presence import PRESENCE_FRESHNESS_SECONDS, SEEN_RECENTLY_SQL
 from persona_voice.model.origination_gate import DelegatedTurnIntent
 from persona_voice.session.delegation_dispatch import DelegationDispatcher
 from sqlalchemy.exc import OperationalError, ProgrammingError
@@ -63,6 +64,7 @@ class _Conn:
     seen: object
     check_error: Exception | None
     statements: list[object] = field(default_factory=list)
+    params: list[object] = field(default_factory=list)
 
     def __enter__(self) -> _Conn:
         return self
@@ -72,6 +74,7 @@ class _Conn:
 
     def execute(self, stmt: object, _params: object = None) -> _R:
         self.statements.append(stmt)
+        self.params.append(_params)
         if stmt is SEEN_RECENTLY_SQL:
             if self.check_error is not None:
                 raise self.check_error
@@ -162,6 +165,19 @@ async def test_the_check_asks_before_the_enqueue_in_its_own_transaction() -> Non
     await _dispatch(engine)
     assert len(engine.opened) == 2, "the enqueue does not reuse the check's transaction"
     assert [c.statements[0] is SEEN_RECENTLY_SQL for c in engine.opened] == [True, False]
+
+
+async def test_the_check_asks_about_the_delegated_turn_type_within_the_freshness_window() -> None:
+    """The question is about the job voice is about to enqueue, not another type."""
+    engine = _Engine(seen=True)
+    await _dispatch(engine)
+    check = engine.opened[0]
+    assert check.statements[0] is SEEN_RECENTLY_SQL
+    assert check.params[0] == {
+        "job_type": DELEGATED_TURN_JOB_TYPE,
+        "window_seconds": PRESENCE_FRESHNESS_SECONDS,
+    }
+    assert DELEGATED_TURN_JOB_TYPE == "delegated_turn"
 
 
 @pytest.mark.parametrize(
