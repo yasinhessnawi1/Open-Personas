@@ -355,14 +355,27 @@ class GladiaStreamingSTT:
                 await ws.send(json.dumps({"type": "stop_recording"}))
         task = self._session_task
         if task is not None and not task.done():
-            with contextlib.suppress(TimeoutError, asyncio.CancelledError, Exception):
-                await asyncio.wait_for(asyncio.shield(task), timeout=_CLOSE_DRAIN_TIMEOUT_S)
+            if ws is None:
+                # Never connected: there is nothing to drain, so do not spend the wait.
+                task.cancel()
+            else:
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), timeout=_CLOSE_DRAIN_TIMEOUT_S)
+                except asyncio.CancelledError:
+                    current = asyncio.current_task()
+                    if current is not None and current.cancelling():
+                        # The caller is being cancelled (a hang-up, or a bound on this
+                        # close). Finish the close and let the cancellation through:
+                        # swallowing it kept a reconnect loop running after the call.
+                        task.cancel()
+                        self._terminate_iterators()
+                        raise
+                except Exception:  # noqa: BLE001, S110 - the drain is best effort
+                    pass
             if not task.done():
-                # R9-117: the drain was cut short, by its own timeout or by a caller
-                # that bounds this close (the resilient wrapper does). The shield
-                # kept the receiver alive through that, so end it here: a closed
-                # backend must not keep a task, or go on to open a socket that
-                # nobody will close.
+                # R9-117: the drain was cut short. The shield kept the receiver alive
+                # through that, so end it here: a closed backend must not keep a task,
+                # or go on to open a socket that nobody will close.
                 task.cancel()
         self._terminate_iterators()
 

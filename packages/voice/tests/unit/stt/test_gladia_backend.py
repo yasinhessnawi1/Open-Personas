@@ -709,3 +709,53 @@ async def test_close_ends_a_session_the_server_never_closes(
 
     assert session.done(), "the receiver task outlived the close"
     assert [t async for t in backend.transcripts()] == []
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_close_lets_the_cancellation_through_and_ends_the_receiver() -> None:
+    """A hang-up cancels whoever is closing the stream. Swallowing that kept the
+    reconnect loop building new sessions after the call was over."""
+    ws = _FakeGladiaWS()
+    backend = _backend(_FakeGladia([ws]))
+    await backend.connect()
+    session = backend._session_task  # noqa: SLF001
+    assert session is not None
+    ws.send_should_raise = RuntimeError("socket half dead")  # the drain will not finish
+
+    closing = asyncio.create_task(backend.close())
+    await _turns()
+    assert not closing.done()
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+    await _turns()
+
+    assert session.done(), "the receiver task outlived the close"
+    assert [t async for t in backend.transcripts()] == []
+
+
+@pytest.mark.asyncio
+async def test_closing_a_session_that_never_connected_does_not_wait() -> None:
+    hang = asyncio.Event()
+
+    async def _hung_open() -> tuple[str, str]:
+        await hang.wait()
+        return ("sid", "wss://fake/1")
+
+    backend = GladiaStreamingSTT(
+        _config(),
+        open_session=_hung_open,
+        ws_connect=_FakeGladia([_FakeGladiaWS()]).ws_connect,  # type: ignore[arg-type]
+    )
+    attempt = asyncio.create_task(backend.connect())
+    await _turns()
+    session = backend._session_task  # noqa: SLF001
+    attempt.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await attempt
+
+    await asyncio.wait_for(backend.close(), timeout=0.5)  # the drain wait is 10 s
+    await _turns()
+
+    assert session is not None
+    assert session.done()
