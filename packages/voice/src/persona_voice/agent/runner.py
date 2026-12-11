@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import uuid
 from typing import TYPE_CHECKING, cast
 
@@ -66,6 +67,7 @@ from persona_voice.agent.language import (
     tts_is_utterance_level,
 )
 from persona_voice.agent.openrouter_mode import resolve_voice_openrouter_mode
+from persona_voice.agent.stt_outage import STTOutageResponder, floor_allows_notice
 from persona_voice.agent.warmup import start_embedder_warmup
 from persona_voice.billing import VoiceExhaustionCutoff, VoiceTurnBillingMeter
 from persona_voice.billing.topup_enqueue import enqueue_auto_topup
@@ -94,6 +96,7 @@ from persona_voice.session.lifecycle_audit import SessionLifecycleAuditor
 from persona_voice.session.state_machine import SessionStateMachine, make_session_rls_engine
 from persona_voice.stt import StreamingSTTConfig, load_streaming_stt
 from persona_voice.stt.cost_gate import DEFAULT_REOPEN_PREROLL_MS, IdleAwareGate
+from persona_voice.stt.resilient import ResilientStreamingSTT
 from persona_voice.stt.seam_adapter import V1STTStreamSeamAdapter
 from persona_voice.stt.vad_silero import SileroVADAdapter
 from persona_voice.tokens.issuer import mint_room_access_token
@@ -968,7 +971,16 @@ async def build_agent_session(
     # route for it; the incumbent (Deepgram) path is byte-identical. Rollback =
     # flip the provider back.
     stt_config = maybe_apply_stt_route(stt_config, language_plan.stt)
-    stt_backend = load_streaming_stt(stt_config)
+    # R9-117: a provider failure that outlives the handshake retries used to escape
+    # into the inbound audio task and end the call. The wrapper contains it for either
+    # provider: audio is dropped while the stream is down, a fresh backend reconnects
+    # in the background under a bounded budget, and the outage listener (bound below,
+    # once the loop exists) tells the caller and, past the budget, ends the call.
+    # The first backend is built here so a missing key still fails fast.
+    stt_backend = ResilientStreamingSTT(
+        initial=load_streaming_stt(stt_config),
+        factory=functools.partial(load_streaming_stt, stt_config),
+    )
     # TTS-mute-window is opt-in (default OFF — D-V8-X-bargein-during-speech-fix,
     # operator-pass 2026-06-23). A hard mute blocks a *real* barge-in onset from
     # reaching the orchestrator, so the persona can't be interrupted while speaking
@@ -1244,9 +1256,10 @@ async def build_agent_session(
     # teardown: the call-record finalizes + the LiveKit infra tick bills). On a
     # delete_room failure it falls back to the agent-leave path (``ended.set`` →
     # run() unblocks → ``_teardown``). Reached only through the REAL deduct chain.
+    # The room deletion is shared with the R9-117 STT outage end below.
     _cutoff_room_name = agent_token.room_name
 
-    async def _delete_room_on_exhaustion() -> None:
+    async def _delete_call_room() -> None:
         lk = api.LiveKitAPI(
             config.livekit_url,
             config.livekit_api_key.get_secret_value(),
@@ -1305,12 +1318,30 @@ async def build_agent_session(
     if config.is_cloud:
         turn_billing_meter.set_on_exhausted(
             VoiceExhaustionCutoff(
-                delete_room=_delete_room_on_exhaustion,
+                delete_room=_delete_call_room,
                 speak_notice=_speak_exhaustion_notice,
                 on_fallback=ended.set,
                 on_triggered=_note_exhausted,
             ).trigger
         )
+
+    # R9-117: the speech-to-text outage listener. Lost: the persona says one fixed
+    # line (the turn-failed line's mechanism, so no new charge) once the floor is
+    # free. Not back within the budget: a short goodbye, then the room is deleted
+    # so the normal disconnect path finalises the record and the bill exactly as
+    # for a hang-up (the agent leaves on its own if the deletion fails). Every
+    # edition: a deaf persona is a failure on any deployment.
+    def _note_stt_lost() -> None:
+        if agent_session_holder:
+            agent_session_holder[0].mark_end_reason("error")
+
+    stt_backend.listener = STTOutageResponder(
+        speak_line=loop.speak_fixed_line,
+        floor_is_free=lambda: floor_allows_notice(orchestrator.state),
+        delete_room=_delete_call_room,
+        on_fallback=ended.set,
+        on_triggered=_note_stt_lost,
+    )
 
     # --- V9 (V9-D-5): the durable call-record writer over a DEDICATED RLS engine ---
     # Separate from the session engine on purpose: the clean-hangup path fires

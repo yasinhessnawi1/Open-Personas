@@ -602,3 +602,42 @@ async def test_close_stops_the_keepalive() -> None:
     sent_after_close = len(ws.sent)
     await asyncio.sleep(0.06)
     assert len(ws.sent) == sent_after_close, "keepalive kept sending after close"
+
+
+# ---------- R9-117: the background reconnect opens a session without a frame --
+
+
+@pytest.mark.asyncio
+async def test_connect_opens_the_session_once_before_any_frame() -> None:
+    from persona_voice.stt.protocol import SupportsConnect
+
+    ws = _FakeGladiaWS()
+    fake = _FakeGladia([ws])
+    backend = _backend(fake)
+    assert isinstance(backend, SupportsConnect)
+
+    await backend.connect()
+    await backend.connect()
+    frame = b"\x01\x02" * 320
+    await backend.push_audio(frame, 16000)
+
+    assert fake.open_calls == 1
+    assert ws.sent == [frame]
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_connect_surfaces_a_session_failure() -> None:
+    backend = _backend(_FakeGladia([], open_error=RuntimeError("boom")))
+    with pytest.raises(STTStreamFailureError):
+        await backend.connect()
+
+
+@pytest.mark.asyncio
+async def test_connect_after_close_fails_instead_of_reopening() -> None:
+    fake = _FakeGladia([_FakeGladiaWS()])
+    backend = _backend(fake)
+    await backend.close()
+    with pytest.raises(STTStreamFailureError):
+        await backend.connect()
+    assert fake.open_calls == 0

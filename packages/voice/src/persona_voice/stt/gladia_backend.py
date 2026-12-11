@@ -279,6 +279,22 @@ class GladiaStreamingSTT:
             except Exception:  # noqa: BLE001 — map the ORIGINAL send failure
                 self._raise_mapped(first_exc)
 
+    async def connect(self) -> None:
+        """Open the session + socket now instead of on the first frame.
+
+        Idempotent while connected. Used by the background reconnect of
+        :class:`persona_voice.stt.resilient.ResilientStreamingSTT` (R9-117), which
+        must not wait for a frame while audio is being dropped. Bounded by the same
+        connect timeout as the first :meth:`push_audio`.
+
+        Raises:
+            STTStreamFailureError: the backend is closed, or the session could not
+                be established within the timeout.
+            STTAuthenticationError: provider rejected the key (401/403).
+            STTRateLimitError: provider returned 429.
+        """
+        await self._ensure_connected()
+
     def transcripts(self) -> AsyncIterator[Transcript]:
         """Yield :class:`Transcript` records as Gladia emits them.
 
