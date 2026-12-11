@@ -21,7 +21,8 @@ What stays, by the ruling: the store audit (ids and labels; its free-text ``reas
 tombstones (their persona reference is cleared), and ``audit_log`` rows with their content keys
 removed. What goes: memory in K8-D-14 order (evidence before what was derived from it, the core
 block last), stored and local files, the tool audit and its ``{persona}.tools.jsonl``, and the
-schedules, jobs, notifications and notices that name the persona.
+schedules, jobs, notifications and notices that name the persona, and the synthesis markers
+of its conversations (R9-303).
 """
 
 from __future__ import annotations
@@ -35,7 +36,7 @@ from persona.stores import EpisodicStore, IdentityStore, SelfFactsStore, Worldvi
 from persona.stores.core_memory import CORE_MEMORY_KIND, CoreMemoryStore
 from persona.stores.document_store import DocumentStore
 from persona.tools._sandbox import require_path_segment
-from sqlalchemy import delete, or_, select, update
+from sqlalchemy import delete, inspect, or_, select, update
 
 from persona_api.db.models import audit_log as audit_log_t
 from persona_api.db.models import conversations as conversations_t
@@ -49,6 +50,7 @@ from persona_api.db.models import personas as personas_t
 from persona_api.db.models import runs as runs_t
 from persona_api.db.models import schedule_tombstones as schedule_tombstones_t
 from persona_api.db.models import schedules as schedules_t
+from persona_api.db.models import synthesis_markers as synthesis_markers_t
 from persona_api.db.models import tasks as tasks_t
 from persona_api.db.models import tool_audit_events as tool_audit_events_t
 from persona_api.errors import ErasureRecordError
@@ -277,8 +279,10 @@ def delete_row_capturing(
     Under the row's lock nothing new can be created for the persona (a conversation insert
     takes a key share on it), so the conversations read there are all there will ever be,
     including one started after the claim (review L2): its documents are keyed by its id, and
-    without it they would outlive the erasure. When there are new ones the delete is rolled
-    back, they are recorded, and it tries again, so the row never goes with an id unrecorded.
+    without it they would outlive the erasure. Their synthesis markers go in the same
+    transaction, before the cascade takes the conversations they are found through (R9-303).
+    When there are new ones the delete is rolled back, they are recorded, and it tries again,
+    so the row never goes with an id unrecorded.
     ``ledger_engine`` is where the ledger is written when ``engine`` cannot (the route deletes
     on the caller's RLS engine). Returns the rows deleted (0 or 1).
     """
@@ -304,11 +308,34 @@ def delete_row_capturing(
                 - known
             )
             if not new:
+                _delete_synthesis_markers(conn, owner_id=owner, persona_id=pid)
                 return delete_persona_row(conn, owner_id=owner, persona_id=pid)
         ledger.add_captured(erasure.id, "conversations", sorted(new))
         known |= new
     # Not a refusal: the next attempt may find them all (review L2).
     raise ErasureRaceError("conversations kept appearing under the row lock")
+
+
+def _delete_synthesis_markers(conn: Connection, *, owner_id: str, persona_id: str) -> None:
+    """The synthesis markers of the persona's conversations (R9-303). Run before the row goes.
+
+    The table has no persona column and no foreign key to the conversation, so the cascade
+    never reaches it: its rows are found through the conversations, which must still be there.
+    Cloud only; the legacy SQLite schema has no such table.
+    """
+    if not inspect(conn).has_table(synthesis_markers_t.name):
+        return
+    markers = synthesis_markers_t.c
+    theirs = select(conversations_t.c.id).where(
+        conversations_t.c.persona_id == persona_id, conversations_t.c.owner_id == owner_id
+    )
+    conn.execute(
+        delete(synthesis_markers_t).where(
+            markers.owner_id == owner_id,
+            markers.interaction_kind == "conversation",
+            markers.interaction_id.in_(theirs),
+        )
+    )
 
 
 def _step_row(deps: PersonaEraseDeps, erasure: Erasure) -> dict[str, int]:

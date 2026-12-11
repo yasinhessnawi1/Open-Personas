@@ -62,6 +62,8 @@ _TABLES = (
     "tool_audit_events",
     # R9-253: seeded on a live conversation and on one already gone; both go with the persona.
     "wellbeing_disclosures",
+    # R9-303: keyed by conversation id, with no persona column; the row step deletes it.
+    "synthesis_markers",
 )
 
 
@@ -188,6 +190,9 @@ def test_nothing_of_the_persona_remains_on_postgres_and_its_neighbours_keep_all(
     assert _memory_of(seeded.engine, PERSONA) == 7
     assert len(ids_naming(seeded.engine, "wellbeing_disclosures", PERSONA[-6:])) == 2
     assert released_facts(seeded.engine, PERSONA) == 1, "one of them released (D-ORCH-11-18-u)"
+    assert ids_naming(seeded.engine, "synthesis_markers", PERSONA[-6:]) == [
+        f"marker_{PERSONA[-6:]}"
+    ]
 
     _erase(seeded, platform, embedder)
 

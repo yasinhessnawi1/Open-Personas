@@ -320,6 +320,26 @@ def _persona_rows(conn: Connection, owner: str, pid: str) -> None:
             params={},
         )
     _persona_disclosures(conn, owner, pid)
+    persona_markers(conn, owner, pid)
+
+
+def persona_markers(conn: Connection, owner: str, pid: str) -> None:
+    """R9-303: the synthesis marker of the persona's conversation: its id and a count.
+
+    Cloud only, like the disclosure facts. The table has no persona column and no foreign key
+    to the conversation, so only the erasure's own delete can reach it.
+    """
+    if not inspect(conn).has_table("synthesis_markers"):
+        return
+    row(
+        conn,
+        "synthesis_markers",
+        id=f"marker_{pid[-6:]}",
+        owner_id=owner,
+        interaction_kind="conversation",
+        interaction_id=conversation_of(pid),
+        synthesised_up_to=4,
+    )
 
 
 #: When the seeded release was given (D-ORCH-11-18-u).
@@ -660,6 +680,10 @@ PERSONA_TABLES: dict[str, str] = {
     "wellbeing_disclosures": "cascade",
     # R9-311: the forgotten-conversation mark, read by the memory owner guard.
     "forgotten_conversations": "cascade",
+    # R9-303: no persona column, so the schema scan cannot find it; named here by hand. Its
+    # rows are keyed by conversation id, and the row step deletes those of the persona's
+    # conversations in the transaction that deletes the row, before the cascade takes them.
+    "synthesis_markers": "the row step, through the persona's conversations",
 }
 
 JSON_COLUMNS: dict[str, str] = {
