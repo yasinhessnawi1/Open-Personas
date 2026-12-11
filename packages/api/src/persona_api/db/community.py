@@ -87,6 +87,8 @@ _CLOUD_ONLY_TABLES = frozenset(
         "synthesis_markers",
         "wellbeing_disclosures",
         "forgotten_conversations",
+        # R9-347: only the Postgres worker writes it and only cloud voice reads it.
+        "worker_job_types",
     }
 )
 

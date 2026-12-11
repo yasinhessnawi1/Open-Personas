@@ -32,6 +32,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 from persona.jobs import MEDIUM_LEASE, JobRegistry
+from persona.jobs.worker_presence import PRESENCE_REFRESH_SECONDS, publish_job_types
 from persona.logging import get_logger
 from sqlalchemy import text
 
@@ -145,6 +146,9 @@ class Worker:
         self._maintenance_hooks = tuple(maintenance_hooks)
         self._rls_engine = rls_engine
         self._worker_id = worker_id or make_worker_id()
+        # R9-347: the job types this worker can run, published to ``worker_job_types`` so a
+        # producer in another process (voice) can see a live handler before it enqueues.
+        self._job_types = tuple(registry.types())
         self._queue = JobQueue(dispatch_engine)
         self._executor = JobExecutor(
             queue=self._queue,
@@ -216,6 +220,9 @@ class Worker:
         self._last_dead_leg_sweep: float | None = None
         self._last_revival_sweep: float | None = None
         self._last_title_backfill: float | None = None
+        # R9-347: None = "never published" -> publish on the first loop turn (startup), then
+        # refresh at most every PRESENCE_REFRESH_SECONDS.
+        self._last_job_types_publish: float | None = None
         # R9-093 observability: wall-clock of the last completed loop iteration.
         # ``None`` until the loop first turns. A dead loop leaves this frozen,
         # which is what makes "the background half stopped" OBSERVABLE — the
@@ -305,6 +312,7 @@ class Worker:
             # turning even while a slow sweep runs. Stamping after would let a
             # long-but-healthy sweep look like a stall.
             self._last_beat_at = datetime.now(UTC)
+            self._maybe_publish_job_types()
             self._maybe_run_maintenance()
             self._maybe_run_scheduler_tick()
             await self._maybe_run_catalog_sync()
@@ -412,6 +420,35 @@ class Worker:
             await asyncio.gather(*still_running, return_exceptions=True)
         else:
             _log.info("drained cleanly", finished=len(done))
+
+    def publish_job_types(self) -> None:
+        """Upsert this worker's job types to ``worker_job_types`` with the database's clock.
+
+        Written on the dispatch engine (cross-tenant platform state, no user data). Voice
+        reads it before it enqueues a delegated turn (R9-347); the run loop calls this at
+        startup and then about once a minute (:meth:`_maybe_publish_job_types`).
+        """
+        with self._dispatch_engine.begin() as conn:
+            publish_job_types(conn, self._job_types)
+
+    def _maybe_publish_job_types(self) -> None:
+        """Publish on the first loop turn, then refresh once per ``PRESENCE_REFRESH_SECONDS``.
+
+        Guarded like the other periodic work in this loop: a failure (the database down, or
+        the table missing before migration 073) is logged and never stops the worker, and the
+        cadence clock advances anyway, so a failing publish is retried at the next refresh
+        rather than on every poll.
+        """
+        if (
+            self._last_job_types_publish is not None
+            and time.monotonic() - self._last_job_types_publish < PRESENCE_REFRESH_SECONDS
+        ):
+            return
+        try:
+            self.publish_job_types()
+        except Exception:  # noqa: BLE001 - a publish failure must not crash the worker loop
+            _log.exception("worker job types publish failed", worker_id=self._worker_id)
+        self._last_job_types_publish = time.monotonic()
 
     def _maybe_run_maintenance(self) -> None:
         """Run the maintenance sweep if its cadence has elapsed (monotonic clock).

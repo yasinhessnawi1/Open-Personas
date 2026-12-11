@@ -757,6 +757,13 @@ If that deploy ran a migration the old code cannot live with, restore the pre-de
 into an emptied database with `pg_restore` (the same commands `bin/restore.sh` uses) before
 starting the old image.
 
+**With voice running:** migration 073 (`worker_job_types`, R9-347) is one the old api can
+live with, but voice cannot live with the old api on top of it. An api from before 073 does
+not refresh that table, so within five minutes voice answers every delegated task with its
+"could not set it up" line and enqueues nothing, although the old worker would run the job.
+When an api rollback goes back past 073 while voice runs code that has R9-347, roll voice
+back in the same sitting ('Rolling back voice', below).
+
 **Losing the host:** a new instance, the block volume reattached (or a new one), steps 2 to
 6 with the newest off-site nightly backup as `--backup-dir`. A nightly backup carries
 `facts.txt`, so `restore.sh` checks the schema shape against that night's own facts.
