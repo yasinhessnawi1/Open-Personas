@@ -47,13 +47,16 @@ class _FakeBackend:
         push_error: Exception | None = None,
         connect_error: Exception | None = None,
         connect_gate: asyncio.Event | None = None,
+        close_gate: asyncio.Event | None = None,
     ) -> None:
         self.pushed: list[bytes] = []
+        self.push_calls = 0
         self.closed = False
         self.connect_calls = 0
         self.push_error = push_error
         self._connect_error = connect_error
         self._connect_gate = connect_gate
+        self._close_gate = close_gate
         self._transcripts: asyncio.Queue[Transcript | None] = asyncio.Queue()
         self._activity: asyncio.Queue[SpeechStartedEvent | SpeechEndedEvent | None] = (
             asyncio.Queue()
@@ -68,6 +71,7 @@ class _FakeBackend:
         return "fake-model"
 
     async def push_audio(self, pcm: bytes, sample_rate: int) -> None:  # noqa: ARG002
+        self.push_calls += 1
         if self.closed:
             return
         if self.push_error is not None:
@@ -106,6 +110,8 @@ class _FakeBackend:
     async def close(self) -> None:
         if self.closed:
             return
+        if self._close_gate is not None:
+            await self._close_gate.wait()
         self.closed = True
         self._transcripts.put_nowait(None)
         self._activity.put_nowait(None)
@@ -161,6 +167,28 @@ class _SpyListener:
 
     async def on_stt_gave_up(self) -> None:
         self.events.append("gave_up")
+
+
+class _SlowListener(_SpyListener):
+    """Its "I can't hear you" line keeps playing until ``finish`` is set."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.finish = asyncio.Event()
+
+    async def on_stt_lost(self) -> None:
+        self.events.append("lost")
+        await self.finish.wait()
+
+
+class _BrokenListener(_SpyListener):
+    """Both hooks raise, with a message that must never reach a log line."""
+
+    async def on_stt_lost(self) -> None:
+        raise RuntimeError(_PROVIDER_TEXT)
+
+    async def on_stt_gave_up(self) -> None:
+        raise RuntimeError(_PROVIDER_TEXT)
 
 
 def _wrapper(
@@ -273,7 +301,62 @@ async def test_audio_during_the_outage_is_dropped_never_queued() -> None:
     await stt.push_audio(b"\x01\x00" * 320, 16_000)
 
     assert initial.pushed == []
+    assert initial.push_calls == 1, "a frame during the outage must not reach the dead stream"
     assert replacement.pushed == [b"\x01\x00" * 320], "outage audio must not be replayed"
+    await stt.close()
+
+
+async def test_one_failure_seen_twice_is_one_outage() -> None:
+    """A dead provider socket shows up twice: the push raises, and the transcript
+    stream ends when the dead stream is released. That is one outage, not two."""
+    initial = _FakeBackend(push_error=STTStreamFailureError("down"))
+    gate = asyncio.Event()
+    replacement = _FakeBackend(connect_gate=gate)
+    factory = _Factory([replacement])
+    listener = _SpyListener()
+    stt = _wrapper(initial, factory, listener=listener)
+
+    async def _consume() -> None:
+        async for _ in stt.transcripts():
+            pass
+
+    consumer = asyncio.create_task(_consume())
+    await _ticks()
+    await stt.push_audio(_FRAME, 16_000)  # the first sign: the push raises
+    await _ticks()  # the second sign: the released stream ends, mid-outage
+    assert initial.closed
+    assert stt.accepts_audio() is False, "the second sign must not end or restart the outage"
+    recovery = stt._reconnect_task  # noqa: SLF001
+    gate.set()
+    await _settle(stt)
+    await _ticks()
+
+    assert stt._reconnect_task is recovery, "a second recovery was started"  # noqa: SLF001
+    assert factory.built == [replacement]
+    assert listener.events == ["lost"]
+    assert stt.accepts_audio() is True
+    await stt.close()
+    await asyncio.wait_for(consumer, timeout=2.0)
+
+
+async def test_a_second_outage_does_not_repeat_a_notice_that_is_still_playing() -> None:
+    initial = _FakeBackend(push_error=STTStreamFailureError("down"))
+    second = _FakeBackend()
+    third = _FakeBackend()
+    listener = _SlowListener()
+    stt = _wrapper(initial, _Factory([second, third]), listener=listener)
+
+    await stt.push_audio(_FRAME, 16_000)
+    await _settle(stt)  # back on ``second`` while the line is still playing
+    second.push_error = STTStreamFailureError("down again")
+    await stt.push_audio(_FRAME, 16_000)
+    await _settle(stt)
+
+    assert listener.events == ["lost"]
+    assert third.connect_calls == 1
+    assert stt.accepts_audio() is True
+    listener.finish.set()
+    await _ticks()
     await stt.close()
 
 
@@ -439,6 +522,24 @@ async def test_close_during_the_outage_cancels_the_reconnect_and_leaves_no_task(
     assert "gave_up" not in listener.events, "a hang-up is not a give-up"
 
 
+async def test_a_dead_stream_that_will_not_close_does_not_stall_the_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The release of the dead stream is bounded: a close that hangs must not leave
+    the call deaf with no reconnect and no goodbye."""
+    monkeypatch.setattr(resilient_module, "_CLOSE_TIMEOUT_S", 0.01)
+    initial = _FakeBackend(push_error=STTStreamFailureError("down"), close_gate=asyncio.Event())
+    replacement = _FakeBackend()
+    stt = _wrapper(initial, _Factory([replacement]))
+
+    await stt.push_audio(_FRAME, 16_000)
+    await _settle(stt)
+
+    assert replacement.connect_calls == 1
+    assert stt.accepts_audio() is True
+    await stt.close()
+
+
 async def test_push_after_close_is_a_no_op() -> None:
     initial = _FakeBackend()
     stt = _wrapper(initial, _Factory([]))
@@ -466,6 +567,30 @@ async def test_one_warning_on_loss_and_one_info_on_return(
     assert levels.count("INFO") == 1
     assert "ERROR" not in levels
     assert any("STTStreamFailureError" in message for _, message in records)
+    assert not any("private detail" in message for _, message in records)
+    await stt.close()
+
+
+async def test_a_listener_that_raises_never_breaks_the_recovery(
+    records: list[tuple[str, str]],
+) -> None:
+    initial = _FakeBackend(push_error=STTStreamFailureError("down"))
+    stt = _wrapper(initial, _FailingFactory(), listener=_BrokenListener())
+
+    await stt.push_audio(_FRAME, 16_000)
+    await _settle(stt)
+    await _ticks()
+
+    recovery, notice = stt._reconnect_task, stt._notice_task  # noqa: SLF001
+    assert recovery is not None
+    assert recovery.done()
+    assert recovery.exception() is None
+    assert notice is not None
+    assert notice.done()
+    assert notice.exception() is None
+    failed = [m for level, m in records if level == "WARNING" and "listener" in m]
+    assert len(failed) == 2, "one line per hook that raised"
+    assert all("RuntimeError" in m for m in failed)
     assert not any("private detail" in message for _, message in records)
     await stt.close()
 

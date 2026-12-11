@@ -58,10 +58,14 @@ class _Call:
         self.floor_free = floor_free
         self.delete_error = delete_error
         self.delete_hangs = False
+        self.speak_error: Exception | None = None
+        self.reason_error: Exception | None = None
 
     async def speak(self, text: str) -> bool:
         self.spoken.append(text)
         self.events.append("speak")
+        if self.speak_error is not None:
+            raise self.speak_error
         return True
 
     def floor(self) -> bool:
@@ -79,6 +83,8 @@ class _Call:
 
     def triggered(self) -> None:
         self.events.append("reason")
+        if self.reason_error is not None:
+            raise self.reason_error
 
 
 def _responder(
@@ -183,6 +189,32 @@ async def test_a_hung_room_deletion_is_bounded_and_falls_back() -> None:
     )
 
     assert call.events[-1] == "ended"
+
+
+async def test_a_goodbye_that_cannot_be_spoken_still_ends_the_call() -> None:
+    """A dead speech output must not keep a deaf call connected."""
+    call = _Call()
+    call.speak_error = RuntimeError("speech output down")
+    await _responder(call).on_stt_gave_up()
+
+    assert call.events == ["reason", "speak", "delete_room"]
+
+
+async def test_a_notice_that_cannot_be_spoken_is_silence_not_a_crash() -> None:
+    call = _Call()
+    call.speak_error = RuntimeError("speech output down")
+    await _responder(call).on_stt_lost()
+
+    assert call.events == ["speak"]
+
+
+async def test_an_end_reason_that_cannot_be_recorded_still_ends_the_call() -> None:
+    call = _Call()
+    call.reason_error = RuntimeError("no call record")
+    await _responder(call).on_stt_gave_up()
+
+    assert call.spoken == [STT_GOODBYE_SPOKEN_LINE]
+    assert call.events == ["reason", "speak", "delete_room"]
 
 
 async def test_the_call_is_ended_once() -> None:
