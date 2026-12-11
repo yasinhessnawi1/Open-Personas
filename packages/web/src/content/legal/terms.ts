@@ -12,7 +12,7 @@ import type { LegalDocument } from "./types";
 export const TERMS_OF_SERVICE: LegalDocument = {
   title: "Terms of Service",
   version: "1.0.0",
-  lastUpdated: "2026-12-10",
+  lastUpdated: "2026-12-12",
   intro: `These terms are the agreement between you and [[OWNER: legal entity name]] ("we", "us") for using Open Persona, the hosted service at openpersonas.si. Please read them with the [Privacy Policy](/legal/privacy), which explains what we do with your data.
 
 If you run the open source Open Persona software on your own machine, these terms do not apply to that install. The software license that comes with the code does.`,
@@ -85,7 +85,7 @@ You must also follow the rules of every service you connect (for example the ter
 
 **How a call is charged.** Most things a persona does call a language model. Each call is charged at the price of the model that actually served it, for the amount of text it read and wrote. If a call fails and the model still used tokens (for example it returned an empty or broken answer), that attempt is charged too, at the price of the model that made it. A failed attempt that used no tokens costs nothing. Other services have their own price, such as image generation, voice and running code. The usage list in Settings shows what each turn cost.
 
-**Plans.** There is a free plan and paid plans. Each plan gives you an amount of credit to spend every month. That monthly amount refreshes each month and what you do not use does not carry over. The current plans, their prices and their monthly amounts are on the Billing page. A paid plan renews every month until you cancel it.
+**Plans.** There is a free plan and paid plans. Each plan gives you an amount of credit to spend every month. That monthly amount refreshes each month and what you do not use does not carry over. The current plans, their prices and their monthly amounts are on the Billing page. A paid plan renews every month until you cancel it. You can have one paid plan at a time. To change plans, manage or cancel your current plan in Manage subscription on the Billing page. Once it has ended, you can choose another plan there.
 
 **Credit packs.** You can buy a one-time credit pack at any time. Pack credit lasts for the number of months shown on the Billing page, counted from the day you buy it, and expires after that. Packs are spent oldest first.
 
@@ -93,7 +93,7 @@ You must also follow the rules of every service you connect (for example the ter
 
 **Payment and tax.** Payments are handled by Stripe. We do not see or store your full card number. The prices on the Billing page include VAT. Stripe works out the VAT or sales tax that applies from the billing address you give at checkout, and checkout shows it before you pay.
 
-**When a payment fails.** If a renewal payment does not go through, your plan is put on hold and its monthly credit does not renew until the payment is sorted.
+**When a payment fails.** If a renewal payment does not go through, your plan is put on hold and its monthly credit does not renew until the payment is sorted. While it is on hold, you use the free plan's models and monthly amount.
 
 **If you run out.** When your balance runs out, you cannot use what costs credits until you add more or your monthly amount refreshes.`,
     },
@@ -103,7 +103,7 @@ You must also follow the rules of every service you connect (for example the ter
       body: `- **Cancelling a plan.** You can cancel a paid plan at any time from the Billing page (Manage subscription). It stays active until the end of the period you paid for, then it stops renewing.
 - **Unused credit.** Unused monthly credit, and unused pack credit, is not refunded, except under your right of withdrawal below or where the law requires it.
 - **Deleting your account.** Deleting your account ends your plan at once. Unused days and unused prepaid credit are not refunded. If you want a refund, or you are still within the 14 days below, contact us before you delete your account.
-- **Your right of withdrawal.** If you are a consumer in the EEA, you can withdraw from a plan or a credit pack within 14 days of buying it, without giving a reason. Credits are ready to use as soon as you pay, so checkout asks you to confirm that you want the service to start right away. You cannot complete the purchase without that confirmation, and we keep a record of it with your purchase. If you withdraw within the 14 days, we refund the credits of a pack that you have not used, and for a plan we refund part of its price: the unused share of the billing period or the unused share of the plan's monthly credits, whichever is smaller. For example, if you withdraw after 3 days of a 30 day period but have used half of the plan's credits, we refund half the price. To withdraw, tell us by email at [[OWNER: contact email]]; any clear statement is enough. We refund you within 14 days of receiving it, with the payment method you used.
+- **Your right of withdrawal.** If you are a consumer in the EEA, you can withdraw from a plan or a credit pack within 14 days of buying it, without giving a reason. Credits are ready to use as soon as you pay, so before checkout the Billing page asks you to confirm that you want the service to start right away. You cannot buy without that confirmation, and we keep a record of it, with the time and the wording you saw, with your purchase. If you withdraw within the 14 days, we refund the credits of a pack that you have not used, and for a plan we refund part of its price: the unused share of the billing period or the unused share of the plan's monthly credits, whichever is smaller. For example, if you withdraw after 3 days of a 30 day period but have used half of the plan's credits, we refund half the price. To withdraw, tell us by email at [[OWNER: contact email]]; any clear statement is enough. We refund you within 14 days of receiving it, with the payment method you used.
 - **Mistakes.** If we charged you in error, contact us and we will put it right.`,
     },
     {

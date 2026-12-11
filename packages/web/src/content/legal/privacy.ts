@@ -12,7 +12,7 @@ import type { LegalDocument } from "./types";
 export const PRIVACY_POLICY: LegalDocument = {
   title: "Privacy Policy",
   version: "1.0.0",
-  lastUpdated: "2026-12-10",
+  lastUpdated: "2026-12-12",
   intro: `This policy explains what personal data Open Persona collects, why, who else gets it, how long we keep it, and how you can see, change or delete it. It covers the hosted service at openpersonas.si. The [Terms of Service](/legal/terms) cover how you may use the service.
 
 If you run the open source Open Persona software yourself, this policy does not cover that install. Whoever runs it decides what happens to the data.`,
@@ -40,7 +40,7 @@ For any question about your data, or to use any of your rights, write to [[OWNER
 
 **Voice.** Voice is not available yet. When it launches and you use it, your speech is turned into text and the persona's reply is turned into speech. We keep the text of what was said, not the recording. See "Voice" below.
 
-**Payments.** If you buy a plan or a credit pack: your name, email, billing address, the plan you are on, your payments and invoices, and your request at checkout that the service start right away (kept with the checkout record at Stripe). Your card details go straight to Stripe. We never see or store your full card number.
+**Payments.** If you buy a plan or a credit pack: your name, email, billing address, the plan you are on, your payments and invoices, and your request that a purchase start right away, with the time you made it and which version of the wording you saw. That request is kept with the purchase at Stripe. If you turn on auto top-up, we also keep your request with your plan in our database, and copy it onto each top-up invoice at Stripe. Your card details go straight to Stripe. We never see or store your full card number.
 
 **Your consent to sensitive data.** Each answer you give about whether we may process sensitive information you share (see the next section): the answer, when you gave it, and which version of the wording you saw. We keep the history of your answers, and erase all of it with your account.
 
@@ -60,7 +60,7 @@ For any question about your data, or to use any of your rights, write to [[OWNER
 - **To provide the service you signed up for** (performance of a contract, GDPR Article 6(1)(b)): your account, your personas, conversations, memory, files, tasks, connected services, voice and usage data.
 - **To meet legal duties** (legal obligation, Article 6(1)(c)): keeping invoices and payment records under Norwegian bookkeeping law.
 - **To keep the service secure and working** (legitimate interests, Article 6(1)(f)): request logs, abuse prevention, and the audit records that show what changed in your account and when. Our interest is a service that works and is safe; you can object (see "Your rights").
-- **Sensitive information you choose to share** (Article 9): you may tell a persona about your health or other special categories of data, such as your sex life or sexual orientation, your religious or philosophical beliefs, your political opinions, trade union membership, or racial or ethnic origin. We process it only with your explicit consent (Article 9(2)(a)), and only to give you the service you asked for. Before your first message, the app explains what sensitive data is, why we process it and how you can delete it, and asks once whether you agree. We record each answer, when you gave it and which version of the wording you saw, and erase all of them when you delete your account. If you do not agree, you can still chat, but we ask you not to share such information. You can change your answer at any time in Settings. Withdrawing consent does not affect what was done before; to remove sensitive information you already shared, forget the memory, delete the conversation or delete the persona (see "Deleting your data"). The wellbeing rules below limit what a persona does with it.
+- **Sensitive information you choose to share** (Article 9): you may tell a persona about your health or other special categories of data, such as your sex life or sexual orientation, your religious or philosophical beliefs, your political opinions, trade union membership, racial or ethnic origin, or genetic or biometric data. We ask for your explicit consent (Article 9(2)(a)) before we process it, and use it only to give you the service you asked for. The web app explains what sensitive data is, why we process it and how you can delete it, and asks whether you agree before you chat there. It asks again if we change that wording. Messages you send through a connected app are not held back while you have not answered. We record each answer, when you gave it and which version of the wording you saw, and erase all of them when you delete your account. If you do not agree, you can still chat, but please do not share such information: a persona reads and remembers every message the same way, so if you share it anyway, forget the memory or delete the conversation (see "Deleting your data"). You can change your answer at any time in Settings. Withdrawing consent does not affect what was done before; to remove sensitive information you already shared, forget the memory, delete the conversation or delete the persona (see "Deleting your data"). The wellbeing rules below limit what a persona does with it.
 
 We do not sell your data. We do not use it for advertising. We do not use your content to train AI models.
 
@@ -80,8 +80,8 @@ Models are also called for other work the service does for you, and each call ge
 
 - We send all of these requests through **OpenRouter**, which passes them to the company that runs the chosen model (for example Anthropic, Google, OpenAI, DeepSeek, Moonshot, Z.ai, Qwen, NVIDIA or others). Which company serves a turn depends on the model and on availability.
 - We do not send your email address or your account id with these requests. The persona's instructions can include the name you gave us, so it can address you by it.
-- **Paid plans.** On a paid plan, we ask OpenRouter to send your requests only to companies that, under their own published policies, do not store your prompts or use them for training.
-- **Free plan.** The free plan uses free models offered through OpenRouter. The companies that offer free models may keep your prompts and use them to train or improve their models, under their own terms. If that matters to you, do not share anything on the free plan that you would not want them to see, or use a paid plan.
+- **Paid plans.** While you are on a paid plan and its payment is up to date, we ask OpenRouter to send your requests only to companies that, under their own published policies, do not store your prompts or use them for training.
+- **Free plan.** The free plan uses free models offered through OpenRouter. This also applies if you buy a credit pack without a paid plan, and while a paid plan is on hold after a failed payment. The companies that offer free models may keep your prompts and use them to train or improve their models, under their own terms. If that matters to you, do not share anything on the free plan that you would not want them to see, or use a paid plan.
 - Each provider handles the data under its own terms. We do not use your content to train models ourselves, and we do not give it to anyone for that purpose.
 
 Memory search runs on our own servers. The models that find relevant memories, and the one that spots signs of a crisis, run on our own servers too, and your text does not leave them for those steps.`,
@@ -91,7 +91,7 @@ Memory search runs on our own servers. The models that find relevant memories, a
       heading: "Voice",
       body: `Voice (calls, reading a reply aloud, and dictating a message) is not available on the hosted service yet. When voice launches, it will work like this, and we will update this section if anything changes:
 
-- Voice will run on our own voice server in the EU, hosted by **Microsoft Azure** in Germany (Germany West Central), which streams the audio of a call over LiveKit.
+- Voice will run on our own voice server in the EU, hosted by **Microsoft Azure** in Belgium (Belgium Central), which streams the audio of a call over our own LiveKit server.
 - **Speech to text.** Your audio is streamed to **Gladia**, which returns the text.
 - **Text to speech.** The persona's reply text is sent to **ElevenLabs**, which returns the audio. Open Persona also supports **Cartesia**, which we will not use when voice launches. If we start using it, it will get the same reply text and we will add it here.
 - We keep the transcript of a call as part of the conversation. We do not keep the audio recording.`,
@@ -114,7 +114,7 @@ Memory search runs on our own servers. The models that find relevant memories, a
 | E2B | Runs code in an isolated sandbox, when a persona runs code | The code and the files it needs | United States |
 | Postmark | Carries email, if you connect the email channel | Sender, recipient, subject and text of each email | United States |
 | Twilio | Will carry SMS and WhatsApp messages, once those channels open (they show as coming soon today) | The messages a persona sends there and the messages you write there, with your phone number | United States |
-| Microsoft Azure | Will host our voice server, when voice launches | The audio and text of a voice call while it runs | EU (Germany West Central) |
+| Microsoft Azure | Will host our voice server, when voice launches | The audio and text of a voice call while it runs, and the persona, memories and conversation the call needs, read from our database over an encrypted link | EU (Belgium Central) |
 | Gladia | Will turn speech into text, when voice launches | The audio of what you say | France (EU), and other countries where it operates |
 | ElevenLabs | Will turn replies into speech, when voice launches | The text of the persona's spoken replies | United States |
 
@@ -151,6 +151,8 @@ You can ask us for a copy of the safeguards that apply.`,
 | Per-turn usage records | Until you delete the conversation, the persona or your account |
 | Activity records | Until you delete your account. After that they are kept with no end date, without their content and with your account id replaced |
 | The wellbeing marker | Until you delete the persona or your account |
+| Your answers about sensitive information, and their history | Until you delete your account |
+| Your request that a purchase or an automatic top-up start right away | With the purchase at Stripe, for as long as invoices and payment records are kept. The auto top-up request is also kept with your plan until you delete your account |
 | Server request logs | No fixed period. They are rotated by size (at most 250 MB per service, and 500 MB of system log), so older entries are overwritten as new ones arrive |
 | Nightly backups, and the database copy made before each update | About 14 days, then deleted |
 | Invoices and payment records | At least 5 years from the end of the financial year they belong to, as Norwegian bookkeeping law requires, even after you delete your account |
