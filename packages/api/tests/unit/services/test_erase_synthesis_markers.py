@@ -114,14 +114,16 @@ def _markers(engine: Engine) -> list[tuple[str, str]]:
     return sorted((str(owner), str(interaction)) for owner, interaction in rows)
 
 
-def _marker(engine: Engine, marker_id: str, owner: str, conversation: str) -> None:
+def _marker(
+    engine: Engine, marker_id: str, owner: str, conversation: str, kind: str = "conversation"
+) -> None:
     with engine.begin() as conn:
         row(
             conn,
             "synthesis_markers",
             id=marker_id,
             owner_id=owner,
-            interaction_kind="conversation",
+            interaction_kind=kind,
             interaction_id=conversation,
         )
 
@@ -149,6 +151,23 @@ def test_a_conversation_delete_leaves_another_owners_marker_naming_the_same_id(
 
     assert (OTHER_OWNER, conversation_of(SIBLING)) in _markers(engine)
     assert (OWNER, conversation_of(SIBLING)) not in _markers(engine)
+
+
+def test_a_marker_of_another_kind_naming_the_same_id_stays(engine: Engine) -> None:
+    """Only a conversation marker is the conversation's: a run that carries the same id
+    keeps its own."""
+    _marker(engine, "marker_run", OWNER, conversation_of(SIBLING), kind="agentic_run")
+
+    chat_service.delete_conversation(rls_engine=engine, conversation_id=conversation_of(SIBLING))
+
+    t = synthesis_markers
+    with engine.connect() as conn:
+        left = conn.execute(
+            select(t.c.interaction_kind).where(
+                t.c.owner_id == OWNER, t.c.interaction_id == conversation_of(SIBLING)
+            )
+        ).all()
+    assert [str(kind) for (kind,) in left] == ["agentic_run"]
 
 
 def test_a_conversation_that_is_not_there_deletes_no_marker(engine: Engine) -> None:

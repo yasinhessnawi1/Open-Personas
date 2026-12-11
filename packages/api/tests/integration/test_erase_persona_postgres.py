@@ -63,7 +63,8 @@ _TABLES = (
     "tool_audit_events",
     # R9-253: seeded on a live conversation and on one already gone; both go with the persona.
     "wellbeing_disclosures",
-    # R9-303: keyed by conversation id, with no persona column; the row step deletes it.
+    # R9-303: keyed by conversation id, with no persona column. The row step deletes it, a
+    # conversation delete takes its own, and late_writes sweeps one written late.
     "synthesis_markers",
 )
 
