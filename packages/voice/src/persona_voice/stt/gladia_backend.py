@@ -339,7 +339,9 @@ class GladiaStreamingSTT:
         Sends ``{"type": "stop_recording"}`` so Gladia finalizes pending audio
         and emits a trailing final, waits (bounded) for the receiver to drain +
         observe the server's 1000 close, then terminates both iterators via
-        sentinels. A second call is a no-op.
+        sentinels. A receiver that is still running after that wait is
+        cancelled, so no task or socket outlives the close (R9-117). A second
+        call is a no-op.
         """
         if self._closed:
             return
@@ -355,6 +357,13 @@ class GladiaStreamingSTT:
         if task is not None and not task.done():
             with contextlib.suppress(TimeoutError, asyncio.CancelledError, Exception):
                 await asyncio.wait_for(asyncio.shield(task), timeout=_CLOSE_DRAIN_TIMEOUT_S)
+            if not task.done():
+                # R9-117: the drain was cut short, by its own timeout or by a caller
+                # that bounds this close (the resilient wrapper does). The shield
+                # kept the receiver alive through that, so end it here: a closed
+                # backend must not keep a task, or go on to open a socket that
+                # nobody will close.
+                task.cancel()
         self._terminate_iterators()
 
     # ------------------------------------------------------------------

@@ -25,6 +25,7 @@ socket.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 
 import httpx
@@ -641,3 +642,70 @@ async def test_connect_after_close_fails_instead_of_reopening() -> None:
     with pytest.raises(STTStreamFailureError):
         await backend.connect()
     assert fake.open_calls == 0
+
+
+# ---------- a close never leaves the receiver task behind (R9-117) ----------
+
+
+async def _turns(n: int = 5) -> None:
+    for _ in range(n):
+        await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_a_bounded_close_ends_a_session_that_is_still_connecting() -> None:
+    """The resilient wrapper bounds every release. A reconnect attempt that hung in
+    the session request used to keep its shielded receiver task running after that,
+    free to open a socket nobody would ever close."""
+    hang = asyncio.Event()
+    ws = _FakeGladiaWS()
+
+    async def _hung_open() -> tuple[str, str]:
+        await hang.wait()
+        return ("sid", "wss://fake/1")
+
+    backend = GladiaStreamingSTT(
+        _config(),
+        open_session=_hung_open,
+        ws_connect=_FakeGladia([ws]).ws_connect,  # type: ignore[arg-type]
+    )
+    attempt = asyncio.create_task(backend.connect())
+    await _turns()
+    session = backend._session_task  # noqa: SLF001 - white-box: the receiver task
+    assert session is not None
+    assert not session.done()
+    attempt.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await attempt
+
+    with contextlib.suppress(TimeoutError):
+        async with asyncio.timeout(0.05):
+            await backend.close()
+    await _turns()
+
+    assert session.done(), "the receiver task outlived the close"
+    hang.set()
+    await _turns()
+    assert ws.entered is False, "a closed backend must never open its socket"
+    assert [t async for t in backend.transcripts()] == []
+
+
+@pytest.mark.asyncio
+async def test_close_ends_a_session_the_server_never_closes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The drain wait is bounded; when it runs out the receiver is ended, not left
+    pumping a socket that the closed backend no longer owns."""
+    monkeypatch.setattr("persona_voice.stt.gladia_backend._CLOSE_DRAIN_TIMEOUT_S", 0.05)
+    ws = _FakeGladiaWS()
+    backend = _backend(_FakeGladia([ws]))
+    await backend.connect()
+    session = backend._session_task  # noqa: SLF001
+    assert session is not None
+    ws.send_should_raise = RuntimeError("socket half dead")  # stop_recording never lands
+
+    await backend.close()
+    await _turns()
+
+    assert session.done(), "the receiver task outlived the close"
+    assert [t async for t in backend.transcripts()] == []
