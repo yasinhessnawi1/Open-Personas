@@ -104,6 +104,17 @@ def _no_messages(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(chat_service, "_conversation_message_texts", lambda *_a: [])
 
 
+@pytest.fixture(autouse=True)
+def _markers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """R9-303: the marker delete, logged where it runs (the real one needs a real database)."""
+
+    def _delete_markers(conn: _Conn, *, owner_id: str, conversation_ids: list[str]) -> int:  # noqa: ARG001
+        conn._engine.log.append(("markers", ",".join(conversation_ids), id(conn)))  # noqa: SLF001
+        return 0
+
+    monkeypatch.setattr(chat_service, "delete_conversation_markers", _delete_markers)
+
+
 def _delete(engine: _Engine, store: _Store, plan: MemoryForgetPlan | None = None) -> None:
     extra: dict[str, Any] = {} if plan is None else {"memory_plan": plan}
     chat_service.delete_conversation(
@@ -152,7 +163,9 @@ def test_a_durable_forget_is_recorded_in_the_row_delete_transaction_before_the_d
     kinds = [entry[:2] for entry in engine.log]
     assert ("record", ["s1", "s2"]) in kinds
     record_at = kinds.index(("record", ["s1", "s2"]))
-    assert kinds[record_at + 1 :] == [("execute", "DELETE")], "recorded, then the row goes"
+    assert kinds[record_at + 1 :] == [("execute", "DELETE"), ("markers", _CONV)], (
+        "recorded, then the row and its synthesis marker go"
+    )
     assert len({entry[2] for entry in engine.log}) == 1, "one connection: one transaction"
     assert engine.committed == 1
     assert store.chunks == [], "the forget still runs at once when it can"
@@ -203,5 +216,5 @@ def test_a_plain_delete_never_records_or_forgets() -> None:
     )
 
     assert engine.statements() == ["DELETE"]
-    assert [entry[0] for entry in engine.log] == ["execute"]
+    assert [entry[0] for entry in engine.log] == ["execute", "markers"]
     assert [c.id for c in store.chunks] == ["s1"]
