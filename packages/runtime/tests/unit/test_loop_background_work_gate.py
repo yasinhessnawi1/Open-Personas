@@ -163,6 +163,19 @@ async def test_the_refused_proposal_stays_pending_so_a_later_yes_sets_it_up() ->
     assert len([e for e in events if e.type == "task_originated"]) == 1
 
 
+async def test_a_reply_that_is_not_a_yes_never_asks_the_gate() -> None:
+    """Only a confirmation would queue work. Any other reply to a pending proposal is an
+    ordinary turn: no query, and no refusal in place of the persona's answer."""
+    backend = ScriptedBackend([ScriptedRound(text="No problem, I'll leave it.")])
+    gate = _Gate(answer=_REFUSAL)
+
+    text, events = await _turn(_loop(backend, gate=gate), _pending_proposal(), "no, leave it")
+
+    assert gate.calls == 0
+    assert _REFUSAL not in text
+    assert [e for e in events if e.type == "task_originated"] == []
+
+
 async def test_a_live_worker_confirms_as_before() -> None:
     backend = ScriptedBackend([ScriptedRound(text="never generated")])
     gate = _Gate(answer=None)
