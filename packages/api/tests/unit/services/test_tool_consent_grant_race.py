@@ -299,3 +299,49 @@ def test_on_postgres_the_read_takes_the_row_lock(only_complete: bool) -> None:  
     assert len(conn.sql) == 1, "no BEGIN IMMEDIATE outside SQLite"
     assert conn.sql[0].rstrip().endswith("FOR UPDATE")
     assert ("create_complete" in conn.sql[0]) is only_complete
+
+
+def test_granting_a_tool_already_granted_changes_nothing(db_path: Path, tmp_path: Path) -> None:
+    """The no-op answer is ``False``: no second entry in the list and no consent record."""
+    chunks = _Chunks()
+    engine = make_community_engine(db_path)
+    try:
+        granted = _grant(engine, chunks, tmp_path, "calculator")
+    finally:
+        engine.dispose()
+
+    assert granted is False
+    assert _stored(db_path)["tools"] == ["web_search", "calculator"]
+    assert chunks.rows == {}
+
+
+def test_a_stored_document_that_is_not_a_mapping_is_refused(db_path: Path, tmp_path: Path) -> None:
+    engine = make_community_engine(db_path)
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                update(personas_t).where(personas_t.c.id == _PERSONA).values(yaml="- not a map\n")
+            )
+        with pytest.raises(persona_service.PersonaNotFoundError, match="malformed"):
+            _grant(engine, _Chunks(), tmp_path, "datetime")
+    finally:
+        engine.dispose()
+
+
+def test_a_voice_is_set_on_a_persona_whose_create_has_not_finished(db_path: Path) -> None:
+    """The create-time voice hook runs before the row is marked complete; a grant does not."""
+    engine = make_community_engine(db_path)
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                update(personas_t).where(personas_t.c.id == _PERSONA).values(create_complete=False)
+            )
+        persona_service.set_voice(
+            rls_engine=engine, persona_id=_PERSONA, provider="elevenlabs", voice_id="v-new"
+        )
+    finally:
+        engine.dispose()
+
+    identity = _stored(db_path)["identity"]
+    assert isinstance(identity, dict)
+    assert identity["voice"] == "elevenlabs:v-new"
