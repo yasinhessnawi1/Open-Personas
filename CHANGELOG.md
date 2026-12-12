@@ -279,6 +279,16 @@ Per-spec entries are added by the close-out phase of each spec.
   with a clear error instead of being written elsewhere on the machine.
 
 ### Fixed
+- **An approval you give while background work is not running now says the task will carry
+  on later (R9-358).** A yes to a pending approval, in the web chat or on the approvals
+  page, carries out the action and queues the task's next step. With no background worker
+  running, the approval showed as done and the task then stood still without a word. The
+  approval itself is unchanged: the action still runs at once and the next step is still
+  queued, so a worker that comes back picks it up. Afterwards the same record the other
+  checks read (`worker_job_types`) is asked, and when no worker that runs task steps was seen
+  in the last five minutes you are also told the action is done and the task will carry on
+  once background work is running again. If the check fails, nothing extra is said. A
+  declined approval and an ordinary message ask nothing, and nothing you pay changes.
 - **In the web chat and on Telegram and the other connected channels, the persona tells you
   right away when background work cannot run (R9-353).** It used to confirm a task, book a
   one-off on your calendar, accept one of its own proposals, or pick up or resume a task

@@ -1,5 +1,8 @@
 """The chat doors' worker gate: no live worker, no queued work, a plain sentence (R9-353).
 
+R9-358 adds the approval's reading of the same check: asked after an approved action ran and
+its leg was queued, it adds a note rather than refusing (the tests at the end).
+
 ``no_live_worker_refusal`` is the api's one reading of the shared, fail-open
 ``persona.jobs.worker_presence.worker_readiness``: the note a chat door hands back when no live
 worker carries the job types its work needs, or ``None`` to queue as before (a live worker, or
@@ -9,22 +12,32 @@ a check that failed). Fake engines, no database; the integration test pins it to
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
 from loguru import logger
 from persona.jobs.worker_presence import (
+    APPROVAL_DONE_NO_LIVE_WORKER_NOTE,
     NO_LIVE_WORKER_NOTE,
     PRESENCE_FRESHNESS_SECONDS,
     SEEN_RECENTLY_SQL,
 )
 from persona_api.services.worker_gate import (
+    APPROVAL_DONE_NO_LIVE_WORKER,
     SCHEDULED_TASK_WORK,
     TASK_LEG_WORK,
     no_live_worker_refusal,
+    queued_leg_gate,
+    queued_leg_note,
     worker_gate,
 )
 from persona_api.tasks.handler import TASK_LEG_JOB_TYPE
+from persona_api.tasks.hold import (
+    APPROVAL_HELD_AT_THE_CAP,
+    APPROVAL_HELD_WHILE_PAUSED,
+    APPROVAL_HOLD_FAILED,
+)
 from persona_api.tasks.scheduled_fire import TASK_SCHEDULED_FIRE_JOB_TYPE
 from sqlalchemy.exc import ProgrammingError
 
@@ -117,3 +130,68 @@ def test_a_gate_asks_only_when_called() -> None:
     assert engine.asked == []
     assert gate() is None
     assert len(engine.asked) == 1
+
+
+# --- R9-358: an approval carried out while no worker runs task legs ------------------------
+
+
+def test_an_approval_with_no_worker_on_record_gets_the_note_and_one_warning(
+    warnings: list[str],
+) -> None:
+    """Asked after the action ran and the leg was queued: a note, never a refusal."""
+    engine = _Engine(live=frozenset())
+    assert queued_leg_note(engine) == APPROVAL_DONE_NO_LIVE_WORKER  # type: ignore[arg-type]
+    assert [a["job_type"] for a in engine.asked] == list(TASK_LEG_WORK)
+    assert {a["window_seconds"] for a in engine.asked} == {PRESENCE_FRESHNESS_SECONDS}
+    assert len(warnings) == 1
+    assert TASK_LEG_JOB_TYPE in warnings[0]
+    assert "queues nothing" not in warnings[0], "the leg was queued; the log must not deny it"
+
+
+def test_an_approval_with_a_live_worker_adds_no_note(warnings: list[str]) -> None:
+    engine = _Engine(live=frozenset({TASK_LEG_JOB_TYPE}))
+    assert queued_leg_note(engine) is None  # type: ignore[arg-type]
+    assert warnings == []
+
+
+def test_an_approval_whose_check_fails_adds_no_note_and_warns_once(warnings: list[str]) -> None:
+    error = ProgrammingError("SELECT", {}, Exception('relation "worker_job_types" does not exist'))
+    engine = _Engine(error=error)
+    assert queued_leg_note(engine) is None  # type: ignore[arg-type]
+    assert len(warnings) == 1
+    assert "readiness" in warnings[0]
+
+
+def test_the_approval_gate_asks_only_when_called() -> None:
+    engine = _Engine(live=frozenset())
+    gate = queued_leg_gate(engine)  # type: ignore[arg-type]
+    assert engine.asked == []
+    assert gate() == APPROVAL_DONE_NO_LIVE_WORKER
+    assert len(engine.asked) == 1
+
+
+def test_the_note_is_a_code_apart_from_the_web_s_other_held_notes() -> None:
+    assert APPROVAL_DONE_NO_LIVE_WORKER == "held_no_worker"
+    assert APPROVAL_DONE_NO_LIVE_WORKER not in {
+        APPROVAL_HELD_WHILE_PAUSED,
+        APPROVAL_HELD_AT_THE_CAP,
+        APPROVAL_HOLD_FAILED,
+    }
+
+
+def test_the_web_shows_the_sentence_kept_beside_the_other_outage_wording() -> None:
+    """The web renders the resolver's note codes from its own catalogue (``approvals.held``);
+    its copy of this one is the core sentence, word for word."""
+    import json
+
+    import persona_api
+
+    repo = Path(persona_api.__file__).resolve().parents[4]
+    catalogue = json.loads(
+        (repo / "packages/web/src/i18n/messages/en.json").read_text(encoding="utf-8")
+    )
+    assert catalogue["approvals"]["held"]["heldNoWorker"] == APPROVAL_DONE_NO_LIVE_WORKER_NOTE
+    assert chr(0x2014) not in APPROVAL_DONE_NO_LIVE_WORKER_NOTE
+    assert chr(0x2013) not in APPROVAL_DONE_NO_LIVE_WORKER_NOTE
+    assert "done" in APPROVAL_DONE_NO_LIVE_WORKER_NOTE
+    assert "background work" in APPROVAL_DONE_NO_LIVE_WORKER_NOTE

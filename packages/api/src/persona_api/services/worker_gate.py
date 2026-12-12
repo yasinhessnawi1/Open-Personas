@@ -19,6 +19,12 @@ Each asks only when it is about to queue work, never on every turn. A check that
 database error, the table missing on an old deployment, the community edition without it)
 lets the work queue as before and logs one warning: the check must never be the reason a
 working system refuses work.
+
+R9-358: one more door reads the same check, the other way round. An approval answered in the
+web chat or on the inbox card runs the approved action and queues the task's next leg; that
+is never refused or delayed. Only afterwards does the resolver ask :func:`queued_leg_note`,
+and when no live worker runs ``task_leg`` its note (:data:`APPROVAL_DONE_NO_LIVE_WORKER`) tells
+the user the task carries on once background work is running again.
 """
 
 from __future__ import annotations
@@ -44,10 +50,13 @@ if TYPE_CHECKING:
     from sqlalchemy import Engine
 
 __all__ = [
+    "APPROVAL_DONE_NO_LIVE_WORKER",
     "SCHEDULED_TASK_WORK",
     "TASK_LEG_WORK",
     "WorkerGate",
     "no_live_worker_refusal",
+    "queued_leg_gate",
+    "queued_leg_note",
     "worker_gate",
 ]
 
@@ -63,6 +72,17 @@ TASK_LEG_WORK: tuple[str, ...] = (TASK_LEG_JOB_TYPE,)
 #: accepted initiative proposal): the scheduler's fire bridge and the leg it starts.
 SCHEDULED_TASK_WORK: tuple[str, ...] = (TASK_SCHEDULED_FIRE_JOB_TYPE, TASK_LEG_JOB_TYPE)
 
+#: The resolver's note for an approval carried out, and its next leg queued, while no live
+#: worker runs legs (R9-358). A code like the resolver's other notes (``held_paused``,
+#: ``hold_failed``): the web renders it on the inbox card and in chat from its own catalogue,
+#: whose copy is :data:`~persona.jobs.worker_presence.APPROVAL_DONE_NO_LIVE_WORKER_NOTE`.
+APPROVAL_DONE_NO_LIVE_WORKER = "held_no_worker"
+
+
+def _no_live_worker(engine: Engine, job_types: Sequence[str]) -> bool:
+    """Whether the check worked and found no live worker for ``job_types`` (fails open)."""
+    return worker_readiness(engine, job_types) is WorkerReadiness.NOT_SEEN
+
 
 def no_live_worker_refusal(engine: Engine, job_types: Sequence[str]) -> str | None:
     """:data:`NO_LIVE_WORKER_NOTE` when no live worker carries ``job_types``, else ``None``.
@@ -70,7 +90,7 @@ def no_live_worker_refusal(engine: Engine, job_types: Sequence[str]) -> str | No
     ``None`` also when the check itself failed (``worker_readiness`` logged it): the work
     queues as before. A refusal is logged once here, with no user content in it.
     """
-    if worker_readiness(engine, job_types) is not WorkerReadiness.NOT_SEEN:
+    if not _no_live_worker(engine, job_types):
         return None
     _log.warning(
         "no worker that runs {job_types} was seen in the last {window}s; "
@@ -84,3 +104,27 @@ def no_live_worker_refusal(engine: Engine, job_types: Sequence[str]) -> str | No
 def worker_gate(engine: Engine, job_types: Sequence[str]) -> WorkerGate:
     """A gate bound to ``engine`` and ``job_types``; it queries only when called."""
     return partial(no_live_worker_refusal, engine, tuple(job_types))
+
+
+def queued_leg_note(engine: Engine) -> str | None:
+    """:data:`APPROVAL_DONE_NO_LIVE_WORKER` when no live worker runs task legs, else ``None``.
+
+    Asked only after an approved action ran and its next leg was queued, so the answer adds
+    a note and never takes the approval back. ``None`` also when the check itself failed
+    (``worker_readiness`` logged it): nothing extra is said. A missing worker is logged once
+    here, with no user content in it.
+    """
+    if not _no_live_worker(engine, TASK_LEG_WORK):
+        return None
+    _log.warning(
+        "an approval was carried out and its leg queued, but no worker that runs {job_types} "
+        "was seen in the last {window}s; the user is told the task carries on later",
+        job_types=",".join(TASK_LEG_WORK),
+        window=PRESENCE_FRESHNESS_SECONDS,
+    )
+    return APPROVAL_DONE_NO_LIVE_WORKER
+
+
+def queued_leg_gate(engine: Engine) -> Callable[[], str | None]:
+    """The resolver's after-approval check bound to ``engine``; it queries only when called."""
+    return partial(queued_leg_note, engine)

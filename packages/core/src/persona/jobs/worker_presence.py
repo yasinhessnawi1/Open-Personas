@@ -18,7 +18,9 @@ R9-353: the web chat and the chat connectors queue the same kinds of work (task 
 scheduled-fire bridge), so the fail-open question voice asked is answered once, here:
 :func:`worker_readiness` reads a sequence of job types in one short transaction and never
 raises. What the user is then told lives beside it: :data:`NO_LIVE_WORKER_NOTE` for a chat
-reply or a tool result, :data:`TASK_NOT_SET_UP_SPOKEN_INSTRUCTION` for voice.
+reply or a tool result, :data:`TASK_NOT_SET_UP_SPOKEN_INSTRUCTION` for voice, and (R9-358)
+:data:`APPROVAL_DONE_NO_LIVE_WORKER_NOTE` for an approval carried out while no worker runs the
+task's next leg.
 """
 
 from __future__ import annotations
@@ -36,6 +38,7 @@ if TYPE_CHECKING:
     from sqlalchemy import Connection, Engine
 
 __all__ = [
+    "APPROVAL_DONE_NO_LIVE_WORKER_NOTE",
     "NO_LIVE_WORKER_NOTE",
     "PRESENCE_FRESHNESS_SECONDS",
     "PRESENCE_REFRESH_SECONDS",
@@ -81,6 +84,14 @@ SEEN_RECENTLY_SQL = text(
 NO_LIVE_WORKER_NOTE = (
     "Background work can't run right now, so I couldn't start that. "
     "Please try again a little later."
+)
+
+#: What the user is told when they approved an action while no worker runs task legs (R9-358).
+#: The approval is never refused: the action has run and the next leg is queued, and a worker
+#: that comes back picks it up. The web renders the resolver's note code from its own
+#: catalogue (``approvals.held.heldNoWorker``), whose copy is this sentence word for word.
+APPROVAL_DONE_NO_LIVE_WORKER_NOTE = (
+    "The action is done, and the task will carry on once background work is running again."
 )
 
 #: What voice's fail-soft narration asks the persona to say when a delegated task could not be
