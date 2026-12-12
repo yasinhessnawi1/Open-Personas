@@ -17,10 +17,19 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import messages from "@/i18n/messages/en.json";
 import { BillingWallet } from "./billing-wallet";
 
-const walletGet = vi.fn();
+// R9-269: the client must keep ONE identity across renders, as the real `useApi` does
+// (it is memoised on Clerk's stable `getToken`). A fresh `{ GET }` per render made
+// `load` a new function on every render, so the mount effect ran again after the first
+// balance rendered and read the wallet a second time. Whether that second read landed
+// before or after the old test took its baseline depended on whether React's passive
+// effects or RTL's 0 ms drain ran first, which is why it failed only on busy runners.
+const { walletGet, api } = vi.hoisted(() => {
+  const get = vi.fn();
+  return { walletGet: get, api: { GET: get } };
+});
 
 vi.mock("@/lib/api/use-api", () => ({
-  useApi: () => ({ GET: walletGet }),
+  useApi: () => api,
 }));
 
 /** An openapi-fetch success result, the shape `unwrap` actually consumes. */
@@ -188,6 +197,10 @@ describe("billing wallet", () => {
   });
 
   it("does not poll at all on a normal visit", async () => {
+    // R9-269: one visit is exactly one read. The count is absolute, not "no more than
+    // when the balance first showed", so a second read on mount fails here as surely
+    // as a poll that was switched on by mistake (which, at the 5 ms test interval,
+    // would read several times in the 60 ms wait).
     walletGet.mockResolvedValue(wallet());
     renderWallet();
     await waitFor(() =>
@@ -195,8 +208,25 @@ describe("billing wallet", () => {
         document.querySelector('[data-slot="billing-wallet"]'),
       ).not.toBeNull(),
     );
-    const afterLoad = walletGet.mock.calls.length;
     await new Promise((r) => setTimeout(r, 60));
-    expect(walletGet.mock.calls.length).toBe(afterLoad);
+    expect(walletGet).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not read the wallet again when the page re-renders", async () => {
+    // A parent re-render (the billing page updating around it) is not a new visit.
+    walletGet.mockResolvedValue(wallet());
+    const { rerender } = renderWallet();
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-slot="billing-wallet"]'),
+      ).not.toBeNull(),
+    );
+    rerender(
+      <NextIntlClientProvider locale="en" messages={messages}>
+        <BillingWallet pollIntervalMs={5} />
+      </NextIntlClientProvider>,
+    );
+    await new Promise((r) => setTimeout(r, 60));
+    expect(walletGet).toHaveBeenCalledTimes(1);
   });
 });
