@@ -200,7 +200,7 @@ describe("billing wallet", () => {
     // R9-269: one visit is exactly one read. The count is absolute, not "no more than
     // when the balance first showed", so a second read on mount fails here as surely
     // as a poll that was switched on by mistake (which, at the 5 ms test interval,
-    // would read about a dozen times in the 60 ms wait).
+    // would read several times in the 60 ms wait).
     walletGet.mockResolvedValue(wallet());
     renderWallet();
     await waitFor(() =>
