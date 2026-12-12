@@ -73,6 +73,10 @@ class VoiceConfig(BaseSettings):
     # the window cancels the end. The window is not billed: the bill already stops
     # at the departure (R9-202).
     caller_left_grace_s: float = Field(default=60.0, gt=0.0)
+    # A call whose caller never joins (a closed tab, a denied microphone) ends after
+    # this many seconds; a caller joining inside the window cancels it. LiveKit's
+    # empty_timeout cannot do it: the agent is in the room, so it is never empty.
+    caller_never_joined_s: float = Field(default=300.0, gt=0.0)
     # The longest one call may run, the backstop for a call nobody ends. At the limit
     # the persona says one fixed goodbye if anyone is there and the call ends. Two
     # hours, the same as the billing ceiling above, so a call is never billed for

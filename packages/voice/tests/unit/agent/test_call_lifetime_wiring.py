@@ -62,7 +62,10 @@ def test_the_guard_ends_calls_through_the_cutoff_path_with_the_configured_bounds
     # The bounds come from configuration, not a constant the env cannot move.
     assert passed["caller_left_grace_s"] == "config.caller_left_grace_s"
     assert passed["max_call_s"] == "config.max_call_minutes * 60"
+    assert passed["caller_never_joined_s"] == "config.caller_never_joined_s"
     assert "on_max_duration" in passed
+    # The closing line plays out before the room is deleted.
+    assert passed["wait_for_playout"] == "voice_room.wait_for_outbound_playout"
 
 
 def test_the_agent_identity_is_the_one_the_guard_ignores() -> None:

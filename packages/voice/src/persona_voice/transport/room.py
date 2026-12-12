@@ -386,6 +386,17 @@ class VoiceRoom:
         # the real rtc.Room satisfies it structurally (mirrors publish_track).
         await self._room.local_participant.publish_data(payload, **kwargs)  # type: ignore[attr-defined]
 
+    async def wait_for_outbound_playout(self) -> None:
+        """Wait until the queued outbound audio has played out (R9-204).
+
+        A spoken line returns once its last frame is queued, which is up to
+        ``queue_size_ms`` before it is heard; the call lifetime guard waits here
+        (under its own bound) before deleting the room, so the closing line is not
+        cut off. A no-op before :meth:`publish_outbound`.
+        """
+        if self._outbound_source is not None:
+            await self._outbound_source.wait_for_playout()
+
     def clear_outbound(self) -> None:
         """Drop any queued-but-unplayed outbound audio (Spec V3 D-V3-5 step 4).
 

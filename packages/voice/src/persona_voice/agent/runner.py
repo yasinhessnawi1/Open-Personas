@@ -1403,7 +1403,10 @@ async def build_agent_session(
             orchestrator.state in (ConversationalState.LISTENING, ConversationalState.USER_SPEAKING)
         ),
         on_max_duration=_note_max_duration,
+        # The closing line plays out before the room is deleted.
+        wait_for_playout=voice_room.wait_for_outbound_playout,
         caller_left_grace_s=config.caller_left_grace_s,
+        caller_never_joined_s=config.caller_never_joined_s,
         max_call_s=config.max_call_minutes * 60,
     )
 

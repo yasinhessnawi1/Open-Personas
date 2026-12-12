@@ -24,6 +24,7 @@ from sqlalchemy import Engine, create_engine, select
 pytestmark = [pytest.mark.asyncio]
 
 _GRACE_S = 60.0
+_NEVER_JOINED_S = 300.0
 _MAX_S = 7200.0
 _CALLER = ("PA_caller", "user_1")
 
@@ -171,6 +172,7 @@ class _Harness:
             floor_is_free=lambda: True,
             on_max_duration=lambda: holder[0].mark_end_reason("shutdown"),
             caller_left_grace_s=_GRACE_S,
+            caller_never_joined_s=_NEVER_JOINED_S,
             max_call_s=_MAX_S,
             sleep=self.timers.sleep,
         )
@@ -342,3 +344,37 @@ async def test_the_guard_hears_the_room_before_the_agent_connects() -> None:
 
     h.ended.set()
     await asyncio.wait_for(task, timeout=5)
+
+
+async def test_a_call_nobody_joined_ends_after_the_window_and_is_billed_as_before() -> None:
+    """What a call nobody joined is billed (R9-204 follow up).
+
+    The persona greets on connect whether or not anyone is there, and the greeting
+    is a committed turn, so the billable window's end is the greeting (R9-202),
+    not the moment the call ends. Before the never joined window the same call ran
+    to the two hour limit; it was billed the greeting's seconds then, and it is
+    billed the same seconds now that it ends after five minutes.
+    """
+    billed: list[list[int]] = []
+    for end_after_s, fire in ((_NEVER_JOINED_S, _NEVER_JOINED_S), (_MAX_S, _MAX_S)):
+        h = _Harness(present=[])
+        task = await h.start()
+        h.clock.advance(8)
+        h.window.note_turn_committed()  # the greeting, spoken to an empty room
+        h.clock.advance(end_after_s - 8)
+        if fire == _MAX_S:
+            # The pre-change shape: no never joined window, the time limit ends it.
+            for s_, fut in h.timers.pending:
+                if s_ == _NEVER_JOINED_S:
+                    fut.cancel()
+        await h.timers.fire(fire)
+        await asyncio.wait_for(task, timeout=5)
+        assert h.events.count("delete_room") == 1
+        assert h.spoken == []
+        assert _lifetime_tasks() == []
+        billed.append(h.meter.infra_billed)
+        row = h.row()
+        assert row.duration_s == 8
+        assert (row.ended_at - row.started_at).total_seconds() == end_after_s
+
+    assert billed == [[8], [8]]

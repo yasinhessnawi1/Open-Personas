@@ -198,6 +198,23 @@ def test_clear_outbound_is_a_noop_before_publish() -> None:
 
 
 @pytest.mark.asyncio
+async def test_wait_for_outbound_playout_waits_on_the_source() -> None:
+    """R9-204: the closing line is played out before the room is deleted."""
+    vr = VoiceRoom(_FakeRoom())
+    fake_source = MagicMock()
+    fake_source.wait_for_playout = AsyncMock(return_value=None)
+    vr._outbound_source = fake_source  # noqa: SLF001 - test setup
+    await vr.wait_for_outbound_playout()
+    fake_source.wait_for_playout.assert_awaited_once_with()
+
+
+@pytest.mark.asyncio
+async def test_wait_for_outbound_playout_is_a_noop_before_publish() -> None:
+    vr = VoiceRoom(_FakeRoom())
+    await vr.wait_for_outbound_playout()
+
+
+@pytest.mark.asyncio
 async def test_disconnect_tears_down_outbound_source_and_calls_substrate() -> None:
     room = _FakeRoom()
     vr = VoiceRoom(room)

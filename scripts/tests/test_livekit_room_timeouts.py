@@ -3,10 +3,12 @@
 Neither config had a ``room:`` section, so nothing in the repo said how long a
 room may stay open with nobody in it, and production once held a room for
 sixteen days. The agent now leaves when the call ends and deletes the room, and
-these settings are the server side backstop: a room nobody joined, or one the
-deletion missed, closes within minutes. The keys are the LiveKit server's own
-(``RoomConfig.EmptyTimeout`` / ``DepartureTimeout``, yaml ``empty_timeout`` /
-``departure_timeout``, in seconds) at the pinned v1.13.1.
+these settings are the server side backstop: a room nobody joined at all (not
+even the agent), or one the deletion missed, closes within minutes. A call whose
+caller never joins is not an empty room to the server, because the agent is in
+it; the agent ends that call itself (``caller_never_joined_s``). The keys are the
+LiveKit server's own (``RoomConfig.EmptyTimeout`` / ``DepartureTimeout``, yaml
+``empty_timeout`` / ``departure_timeout``, in seconds) at the pinned v1.13.1.
 
 ``packages/livekit/livekit.yaml`` is baked into the image both the Fly app and
 the voice host's ``livekit`` service run (deploy/server/docker-compose.voice.yml
@@ -31,7 +33,7 @@ def test_an_empty_room_closes_within_minutes(path: Path) -> None:
     room = yaml.safe_load(path.read_text(encoding="utf-8")).get("room")
 
     assert isinstance(room, dict), f"{path.name} has no room section"
-    # Nobody ever joined: five minutes, long enough for a slow microphone prompt.
+    # Nobody joined at all, not even the agent: five minutes.
     assert room.get("empty_timeout") == 300
     # Everyone left (the agent last): the server's own short default, made explicit.
     assert room.get("departure_timeout") == 20

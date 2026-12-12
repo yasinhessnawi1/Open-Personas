@@ -15,6 +15,8 @@ from loguru import logger as _loguru_logger
 from persona_voice.agent.call_lifetime import (
     AGENT_IDENTITY_PREFIX,
     DEFAULT_CALLER_LEFT_GRACE_S,
+    DEFAULT_CALLER_NEVER_JOINED_S,
+    DEFAULT_PLAYOUT_WAIT_S,
     MAX_DURATION_CLOSING_LINE,
     CallLifetimeGuard,
 )
@@ -27,6 +29,7 @@ if TYPE_CHECKING:
 pytestmark = [pytest.mark.asyncio]
 
 _GRACE_S = 60.0
+_NEVER_JOINED_S = 300.0
 _MAX_S = 7200.0
 
 
@@ -78,9 +81,16 @@ async def _settle() -> None:
 class _Call:
     """The collaborators the guard drives, recorded in order."""
 
-    def __init__(self, *, delete_fails: bool = False, floor: Iterator[bool] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        delete_fails: bool = False,
+        floor: Iterator[bool] | None = None,
+        playout_fails: bool = False,
+    ) -> None:
         self.events: list[str] = []
         self.delete_fails = delete_fails
+        self.playout_fails = playout_fails
         self._floor = floor
 
     async def delete_room(self) -> None:
@@ -104,6 +114,12 @@ class _Call:
     def on_max_duration(self) -> None:
         self.events.append("mark_max_duration")
 
+    async def wait_for_playout(self) -> None:
+        self.events.append("playout")
+        if self.playout_fails:
+            msg = "audio source closed"
+            raise RuntimeError(msg)
+
 
 def _guard(
     call: _Call, timers: _Timers, *, delete_room_timeout_s: float = 5.0
@@ -115,7 +131,9 @@ def _guard(
         speak_line=call.speak_line,
         floor_is_free=call.floor_is_free,
         on_max_duration=call.on_max_duration,
+        wait_for_playout=call.wait_for_playout,
         caller_left_grace_s=_GRACE_S,
+        caller_never_joined_s=_NEVER_JOINED_S,
         max_call_s=_MAX_S,
         sleep=timers.sleep,
         delete_room_timeout_s=delete_room_timeout_s,
@@ -235,16 +253,137 @@ async def test_a_caller_who_left_during_the_handshake_starts_the_window_at_start
     await guard.aclose()
 
 
-async def test_a_room_nobody_ever_joined_is_left_to_the_time_limit() -> None:
-    """The ruling starts the window when the last human LEAVES; a caller who has not
-    arrived yet (a slow microphone prompt) is not cut off by it."""
+async def test_a_caller_already_there_who_left_before_start_opens_the_window() -> None:
+    """A caller in the room before the agent connected produces no join event; if
+    they leave between connect and start, their departure is the only sign of
+    them, and it must still open the grace window (not leave the call to the time
+    limit)."""
+    call, timers = _Call(), _Timers()
+    guard = _guard(call, timers)
+    guard.participant_left(*_CALLER)
+    await _settle()
+
+    guard.start([])
+    await _settle()
+
+    assert timers.waiting(_GRACE_S) == 1
+    assert timers.waiting(_NEVER_JOINED_S) == 0
+    await timers.fire(_GRACE_S)
+    assert call.events == ["delete_room", "ended"]
+    await guard.aclose()
+
+
+# ---------- the never joined window ----------------------------------------
+
+
+async def test_a_call_nobody_joined_ends_after_the_never_joined_window() -> None:
+    """The agent is a participant, so LiveKit never sees the room empty; a call
+    whose caller never arrived (a closed tab, a denied microphone) must end on its
+    own, without a closing line because nobody is there to hear it."""
     call, timers = _Call(), _Timers()
     guard = _guard(call, timers)
     guard.start([])
     await _settle()
     assert timers.waiting(_GRACE_S) == 0
-    assert timers.waiting(_MAX_S) == 1
+    assert timers.waiting(_NEVER_JOINED_S) == 1
+    assert call.events == []
+
+    await timers.fire(_NEVER_JOINED_S)
+
+    assert call.events == ["delete_room", "ended"]
+    # The time limit is cancelled with it and ends nothing a second time.
     await guard.aclose()
+    await timers.fire(_MAX_S)
+    assert call.events.count("ended") == 1
+
+
+async def test_a_caller_joining_inside_the_never_joined_window_keeps_the_call() -> None:
+    call, timers = _Call(), _Timers()
+    guard = _guard(call, timers)
+    guard.start([])
+    await _settle()
+
+    guard.participant_joined(*_CALLER)
+    await _settle()
+    assert timers.waiting(_NEVER_JOINED_S) == 0
+    await timers.fire(_NEVER_JOINED_S)
+    assert call.events == []
+
+    # From here the call goes on as normal: the caller leaving opens the grace window.
+    guard.participant_left(*_CALLER)
+    await _settle()
+    assert timers.waiting(_GRACE_S) == 1
+    await timers.fire(_GRACE_S)
+    assert call.events == ["delete_room", "ended"]
+    await guard.aclose()
+
+
+async def test_an_agent_joining_does_not_cancel_the_never_joined_window() -> None:
+    call, timers = _Call(), _Timers()
+    guard = _guard(call, timers)
+    guard.start([_AGENT])
+    await _settle()
+    assert timers.waiting(_NEVER_JOINED_S) == 1
+
+    guard.participant_joined("PA_agent_2", f"{AGENT_IDENTITY_PREFIX}s2")
+    await _settle()
+    await timers.fire(_NEVER_JOINED_S)
+    assert call.events == ["delete_room", "ended"]
+    await guard.aclose()
+
+
+async def test_a_caller_already_there_opens_no_never_joined_window() -> None:
+    call, timers = _Call(), _Timers()
+    guard = _guard(call, timers)
+    guard.participant_joined(*_CALLER)  # seen during the handshake
+    guard.start([])
+    await _settle()
+    assert timers.waiting(_NEVER_JOINED_S) == 0
+
+    guard2 = _guard(_Call(), timers)
+    guard2.start([_CALLER])
+    await _settle()
+    assert timers.waiting(_NEVER_JOINED_S) == 0
+    await guard.aclose()
+    await guard2.aclose()
+
+
+async def test_the_never_joined_window_logs_its_start_and_its_end_without_user_content(
+    logs: list[tuple[str, str]],
+) -> None:
+    call, timers = _Call(), _Timers()
+    guard = _guard(call, timers)
+    guard.start([_AGENT])
+    await _settle()
+    await timers.fire(_NEVER_JOINED_S)
+
+    infos = [m for level, m in logs if level == "INFO"]
+    assert len(infos) == 2
+    assert "no caller" in infos[0]
+    assert "no caller" in infos[1]
+    assert "ending" in infos[1]
+    assert all("call_test" in m for m in infos)
+    assert not any(level == "WARNING" for level, _ in logs)
+    assert not any(AGENT_IDENTITY_PREFIX in m for _, m in logs)
+    await guard.aclose()
+
+
+async def test_aclose_cancels_the_never_joined_window() -> None:
+    call, timers = _Call(), _Timers()
+    guard = _guard(call, timers)
+    guard.start([])
+    await _settle()
+    assert len(_guard_tasks()) == 2  # the never joined window and the time limit
+
+    await guard.aclose()
+
+    assert _guard_tasks() == []
+    await timers.fire(_NEVER_JOINED_S)
+    assert call.events == []
+
+
+async def test_the_default_never_joined_window_is_five_minutes() -> None:
+    assert DEFAULT_CALLER_NEVER_JOINED_S == 300.0
 
 
 async def test_the_default_grace_window_is_sixty_seconds() -> None:
@@ -265,6 +404,7 @@ async def test_the_time_limit_says_goodbye_then_ends_a_call_with_a_caller_presen
     assert call.events == [
         "mark_max_duration",
         f"say:{MAX_DURATION_CLOSING_LINE}",
+        "playout",
         "delete_room",
         "ended",
     ]
@@ -299,8 +439,100 @@ async def test_the_closing_line_waits_for_a_reply_in_flight_to_finish() -> None:
     assert call.events == ["mark_max_duration"]
     await timers.fire(0.25)
 
-    assert call.events[1:] == [f"say:{MAX_DURATION_CLOSING_LINE}", "delete_room", "ended"]
+    assert call.events[1:] == [
+        f"say:{MAX_DURATION_CLOSING_LINE}",
+        "playout",
+        "delete_room",
+        "ended",
+    ]
     await guard.aclose()
+
+
+async def test_the_closing_line_plays_out_before_the_room_is_deleted() -> None:
+    """The line returns once its last frame is queued; deleting the room at once
+    would cut off up to a second of it, so the end waits for the audio to play."""
+    call, timers = _Call(), _Timers()
+    gate: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+    async def _playout() -> None:
+        call.events.append("playout")
+        await gate
+
+    guard = CallLifetimeGuard(
+        call_id="call_test",
+        delete_room=call.delete_room,
+        on_ended=call.on_ended,
+        speak_line=call.speak_line,
+        floor_is_free=call.floor_is_free,
+        wait_for_playout=_playout,
+        caller_left_grace_s=_GRACE_S,
+        max_call_s=_MAX_S,
+        sleep=timers.sleep,
+    )
+    guard.start([_CALLER])
+    await _settle()
+    await timers.fire(_MAX_S)
+    assert call.events == [f"say:{MAX_DURATION_CLOSING_LINE}", "playout"]
+
+    gate.set_result(None)
+    await _settle()
+    assert call.events[2:] == ["delete_room", "ended"]
+    await guard.aclose()
+
+
+async def test_a_playout_wait_that_hangs_is_bounded_and_the_room_still_goes() -> None:
+    call, timers = _Call(), _Timers()
+
+    async def _hangs() -> None:
+        call.events.append("playout")
+        await asyncio.get_running_loop().create_future()
+
+    guard = CallLifetimeGuard(
+        call_id="call_test",
+        delete_room=call.delete_room,
+        on_ended=call.on_ended,
+        speak_line=call.speak_line,
+        floor_is_free=call.floor_is_free,
+        wait_for_playout=_hangs,
+        caller_left_grace_s=_GRACE_S,
+        max_call_s=_MAX_S,
+        sleep=timers.sleep,
+        playout_timeout_s=0,
+    )
+    guard.start([_CALLER])
+    await _settle()
+    await timers.fire(_MAX_S)
+
+    assert call.events == [f"say:{MAX_DURATION_CLOSING_LINE}", "playout", "delete_room", "ended"]
+    await guard.aclose()
+
+
+async def test_a_playout_wait_that_fails_is_swallowed_and_the_room_still_goes() -> None:
+    call, timers = _Call(playout_fails=True), _Timers()
+    guard = _guard(call, timers)
+    guard.start([_CALLER])
+    await _settle()
+    await timers.fire(_MAX_S)
+
+    assert call.events[-3:] == ["playout", "delete_room", "ended"]
+    await guard.aclose()
+
+
+async def test_no_playout_wait_when_no_line_was_spoken() -> None:
+    """The grace end says nothing, so it has nothing to wait for."""
+    call, timers = _Call(), _Timers()
+    guard = _guard(call, timers)
+    guard.start([_CALLER])
+    guard.participant_left(*_CALLER)
+    await _settle()
+    await timers.fire(_GRACE_S)
+
+    assert call.events == ["delete_room", "ended"]
+    await guard.aclose()
+
+
+async def test_the_playout_wait_is_bounded_at_about_two_seconds() -> None:
+    assert DEFAULT_PLAYOUT_WAIT_S == 2.0
 
 
 async def test_the_time_limit_logs_one_warning_without_user_content(
