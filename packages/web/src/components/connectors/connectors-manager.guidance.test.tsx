@@ -27,9 +27,11 @@ vi.mock("@/components/patterns/toast", () => ({ useToast: () => toastSpies }));
 vi.mock("@/components/providers/confirm-provider", () => ({
   useConfirm: () => vi.fn(),
 }));
-vi.mock("@/lib/api/use-api", () => ({
-  useApi: () => ({ POST: vi.fn(), DELETE: vi.fn() }),
-}));
+vi.mock("@/lib/api/use-api", () => {
+  // R9-361: one client for every render, as the real `useApi` gives.
+  const api = { POST: vi.fn(), DELETE: vi.fn() };
+  return { useApi: () => api };
+});
 vi.mock("@/lib/connectors/use-connectors", () => ({
   useConnectors: () => ({
     connections: [],

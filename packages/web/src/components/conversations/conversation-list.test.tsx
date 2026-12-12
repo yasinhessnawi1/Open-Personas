@@ -9,7 +9,13 @@
  * (from `GET .../forget-preview`), and a delete the API refuses (409 while
  * Memory is being reorganised) says so instead of claiming it worked.
  */
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { useSearchParams } from "next/navigation";
 import { NextIntlClientProvider } from "next-intl";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -31,9 +37,11 @@ const h = vi.hoisted(() => ({
   refresh: vi.fn(),
 }));
 
-vi.mock("@/lib/api/use-api", () => ({
-  useApi: () => ({ DELETE: h.del, GET: h.get }),
-}));
+vi.mock("@/lib/api/use-api", () => {
+  // R9-361: one client for every render, as the real `useApi` gives.
+  const api = { DELETE: h.del, GET: h.get };
+  return { useApi: () => api };
+});
 vi.mock("@/components/providers/notification-provider", () => ({
   useNotify: () => ({ notify: h.notify }),
 }));
@@ -180,6 +188,17 @@ describe("ConversationList: the forget's Memory fact count (R9-304)", () => {
     );
   });
 
+  it("asks the preview endpoint once per opened dialog", async () => {
+    // R9-361: the real `useApi` keeps one client, so showing the count (a re-render)
+    // does not read the preview again.
+    renderList();
+    await openDeleteDialog();
+    await screen.findByText("No facts in Memory were learned only here.");
+    // Let any effect the last render scheduled run before counting.
+    await act(async () => {});
+    expect(h.preview).toHaveBeenCalledTimes(1);
+  });
+
   it("says how many facts go and how many stay", async () => {
     h.preview.mockResolvedValue({ data: { facts_removed: 3, facts_kept: 1 } });
     renderList();
@@ -230,11 +249,11 @@ describe("ConversationList: the forget's Memory fact count (R9-304)", () => {
     });
     renderList();
     await openDeleteDialog();
-    await waitFor(() => expect(h.preview).toHaveBeenCalled());
+    await waitFor(() => expect(h.preview).toHaveBeenCalledTimes(1));
 
     expect(screen.queryByText(/from Memory/)).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Delete" }));
-    await waitFor(() => expect(h.del).toHaveBeenCalled());
+    await waitFor(() => expect(h.del).toHaveBeenCalledTimes(1));
   });
 
   it("a refused delete says it failed, not that it worked", async () => {

@@ -9,6 +9,7 @@
  * reported, not retried.
  */
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -29,9 +30,11 @@ const h = vi.hoisted(() => ({
   refresh: vi.fn(),
 }));
 
-vi.mock("@/lib/api/use-api", () => ({
-  useApi: () => ({ GET: h.get, PUT: h.put, DELETE: h.del }),
-}));
+vi.mock("@/lib/api/use-api", () => {
+  // R9-361: one client for every render, as the real `useApi` gives.
+  const api = { GET: h.get, PUT: h.put, DELETE: h.del };
+  return { useApi: () => api };
+});
 vi.mock("@/components/providers/notification-provider", () => ({
   useNotify: () => ({ notify: h.notify }),
 }));
@@ -105,12 +108,26 @@ describe("ConversationList: the fine to bring this up control", () => {
     });
   });
 
+  it("reads the control once per opened menu", async () => {
+    // R9-361: the real `useApi` keeps one client, so the item showing what it read
+    // (a re-render) does not read the control again.
+    h.get.mockResolvedValue(hold("held"));
+    renderList();
+    openMenu();
+    await screen.findByRole("menuitem", {
+      name: "Let Astrid Berg bring this up again",
+    });
+    // Let any effect the last render scheduled run before counting.
+    await act(async () => {});
+    expect(h.get).toHaveBeenCalledTimes(1);
+  });
+
   it("shows no item for a conversation nothing holds", async () => {
     h.get.mockResolvedValue(hold("not_held", ""));
     renderList();
     openMenu();
     await screen.findByRole("menuitem", { name: /Delete/ });
-    await waitFor(() => expect(h.get).toHaveBeenCalled());
+    await waitFor(() => expect(h.get).toHaveBeenCalledTimes(1));
     expect(screen.queryByRole("menuitem", { name: /bring this up/ })).toBe(
       null,
     );
