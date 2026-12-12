@@ -468,8 +468,9 @@ Belgium Central, which did. The rule above still stands: the database round trip
 from Brussels to Frankfurt instead of staying in one metro, and it has not been measured yet. Acceptance A6 measures it; if it is above 10 ms, moving the VM to
 Germany West Central once the size is offered there is the fix.
 
-Acceptance A6 records the measured VM to Postgres round trip through the tunnel (expect single
-digit milliseconds; investigate anything above 10 ms), and A11 is the binding check.
+Acceptance A6 records the measured VM to Postgres round trip through the tunnel (single digit
+milliseconds was the expectation for one metro; from Brussels it is a guess until measured;
+investigate anything above 10 ms), and A11 is the binding check.
 
 ## 11. Security summary
 
