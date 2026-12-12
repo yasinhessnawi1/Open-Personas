@@ -29,7 +29,9 @@ for retry is not billed. The run that closes the window is: a readable run, or t
 run. A later turn's job has its own billing key (the message count is in it), and while a
 window is unread that job reads it again and bills its own run in full; billing the failed
 run too would charge the window twice. A provider error bills nothing either, so the two
-kinds of failed run are treated alike.
+kinds of failed run are treated alike. An unbilled run still counts on the free-model
+daily meter, because it was a real request. A run that finds its conversation deleted
+after the model call is billed like any other closing run, without advancing the marker.
 """
 
 from __future__ import annotations
@@ -54,7 +56,10 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from persona_api.db.models import conversations, messages, synthesis_markers
-from persona_api.services.background_billing import bill_background_llm
+from persona_api.services.background_billing import (
+    bill_background_llm,
+    meter_background_free_model,
+)
 from persona_api.services.llm_usage_collector import UsageTotals, collect_llm_usage
 
 if TYPE_CHECKING:
@@ -229,6 +234,7 @@ class SynthesisHandler:
                     "interaction_id": payload.interaction_id,
                     "candidates": str(len(outcomes)),
                     **({"extraction": unreadable.failure.value} if unreadable else {}),
+                    **({"billed": "no, left for retry"} if retry_later else {}),
                 },
             )
             # R9-284 review H2: the conversation (or its persona) can be erased while the
@@ -255,6 +261,18 @@ class SynthesisHandler:
         # same ON CONFLICT gate instead of charging twice. Outside the connection block
         # (see ``billable`` above); fail-soft inside the helper. A run that leaves its
         # window for retry is not billed (R9-254): the run that closes the window is.
+        # An unbilled run was still a real request: it counts on the free-model daily
+        # meter exactly as a billed run does (inside ``bill_background_llm``).
+        if billable is not None and retry_later and self._credits_policy is not None:
+            meter_background_free_model(
+                rls_engine=self._rls_engine,
+                provider=billable.provider,
+                model=billable.model,
+                prompt_tokens=billable.prompt_tokens,
+                completion_tokens=billable.completion_tokens,
+                cost_usd=billable.cost_usd,
+                failed_tries=billable.failed_tries,
+            )
         if billable is not None and not retry_later:
             bill_background_llm(
                 credits_policy=self._credits_policy,

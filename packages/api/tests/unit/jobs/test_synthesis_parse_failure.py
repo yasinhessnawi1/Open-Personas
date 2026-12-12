@@ -446,6 +446,73 @@ async def test_a_window_given_up_on_is_charged_for_the_give_up_run_only() -> Non
     assert store.merges == []
 
 
+@pytest.mark.asyncio
+async def test_every_run_counts_on_the_free_model_meter_billed_or_not(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A run left for retry is not billed, but it was a real request and spends the same
+    account-wide free-model cap: two retried runs and the closing run count three times."""
+    served: list[tuple[str, str]] = []
+
+    class _Counter:
+        @classmethod
+        def from_env(cls, _engine: object) -> _Counter:
+            return cls()
+
+        def record_served(self, *, provider: str, model: str) -> None:
+            served.append((provider, model))
+
+    monkeypatch.setattr("persona_api.services.background_billing.FreeModelDailyCounter", _Counter)
+    backend = _ScriptedBackend(
+        [(_CUT_OFF, _MAX_TOKENS, 0.02), ("still not json", 40, 0.03), (_ONE_FACT, 80, 0.01)]
+    )
+    store, repo, policy = _MemoryStore(), _Repo(), _OnConflictPolicy()
+    handler = _handler(backend, store, repo, policy=policy)
+
+    for attempt in (1, 2):
+        with pytest.raises(ExtractionOutputError):
+            await handler.handle(_payload(), _Context(attempt=attempt))
+    assert len(served) == 2
+    await handler.handle(_payload(), _Context(attempt=3))
+
+    assert len(served) == 3
+    assert len(policy.ledger) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_spend_row_says_what_went_wrong_and_whether_the_run_was_billed() -> None:
+    """The visibility row of a run: a retried run names its failure and says it was not
+    billed; the give-up run names its failure; a readable run carries neither."""
+    backend = _ScriptedBackend(
+        [(_CUT_OFF, _MAX_TOKENS, 0.02), ("still not json", 40, 0.03), ("nor this", 40, 0.04)]
+    )
+    handler = _handler(backend, _MemoryStore(), _Repo(), policy=_OnConflictPolicy())
+    first, last = _Context(attempt=1), _Context(attempt=3)
+
+    with pytest.raises(ExtractionOutputError):
+        await handler.handle(_payload(), first)
+    with pytest.raises(ExtractionOutputError):
+        await handler.handle(_payload(), _Context(attempt=2))
+    await handler.handle(_payload(), last)
+
+    (retried,), (gave_up,) = first.meters, last.meters
+    assert retried is not None
+    assert gave_up is not None
+    assert retried["extraction"] == "cut_off"
+    assert retried["billed"] == "no, left for retry"
+    assert gave_up["extraction"] == "unparseable"
+    assert "billed" not in gave_up
+
+    readable = _Context(attempt=1)
+    await _handler(_ScriptedBackend([(_ONE_FACT, 80, 0.01)]), _MemoryStore(), _Repo()).handle(
+        _payload(), readable
+    )
+    (detail,) = readable.meters
+    assert detail is not None
+    assert "extraction" not in detail
+    assert "billed" not in detail
+
+
 class _GrowingRepo(_Repo):
     """The marker store over a conversation that gets another turn between two jobs."""
 
