@@ -277,7 +277,8 @@ def build_morning_digest(
 ) -> MorningDigest:
     """Compose the owner's morning digest from durable A0–A5 state (RLS-scoped per source).
 
-    ``deferred`` is the already-consumed over-cap chatter (a secondary input, folded into "done").
+    ``deferred`` is the undelivered over-cap chatter (a secondary input, folded into "done"); the
+    caller marks it delivered only after this build returns (R9-360).
     Pure composition over the RLS engine + ``config`` (for occurrences) — no RuntimeFactory.
 
     ``wellbeing`` is the initiative subject check (R9-249 review HIGH-A): a held initiative
