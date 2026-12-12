@@ -3,8 +3,14 @@
 The floor-model-friendly half of the structured-output contract (D-10-1): no
 provider ``response_format`` dependency — the model returns JSON text and this
 parses it. **Lenient and never-raising** (the authoring-parse posture): a
-malformed candidate is dropped, unparseable output yields an empty tuple. Better
+malformed candidate is dropped, unparseable output yields no candidates. Better
 to extract nothing than to crash an off-critical-path synthesis pass.
+
+R9-254: "parsed and held no candidates" and "could not be parsed" are different
+results. :func:`parse_extraction` says which one it was (``ParsedExtraction.parsed``),
+so the extractor can report unreadable output as a failure instead of an empty answer
+and synthesis does not mark an unread window as synthesised. :func:`parse_candidates`
+keeps the old lenient shape for callers that only want the candidates.
 
 The grounded-extraction invariant rides for free: ``ExtractionCandidate`` requires
 a non-empty ``evidence_span`` at construction, so an ungrounded item raises
@@ -14,6 +20,7 @@ a non-empty ``evidence_span`` at construction, so an ungrounded item raises
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from typing import Any
 
 from persona.extraction import EntityMention, ExtractionCandidate, ProposedRelation
@@ -23,7 +30,7 @@ from persona.logging import get_logger
 from persona.wellbeing import WellbeingCategory
 from pydantic import ValidationError
 
-__all__ = ["parse_candidates"]
+__all__ = ["ParsedExtraction", "parse_candidates", "parse_extraction"]
 
 _logger = get_logger("extraction.parse")
 
@@ -132,30 +139,24 @@ def _build_candidate(obj: dict[str, Any]) -> ExtractionCandidate | None:
         return None
 
 
-def parse_candidates(text: str) -> tuple[ExtractionCandidate, ...]:
-    """Parse the extractor's JSON output into candidates. Never raises.
+@dataclass(frozen=True)
+class ParsedExtraction:
+    """What the parser made of the extractor's output (R9-254).
 
-    Accepts ``{"candidates": [...]}`` (preferred) or a bare top-level array.
-    Markdown code fences are stripped. Malformed candidates are dropped; on any
-    parse failure the result is an empty tuple.
+    Attributes:
+        parsed: ``True`` when the output was JSON, whatever it held. ``False`` when it
+            was empty or not JSON, which includes JSON cut off part way through.
+        candidates: The well-formed candidates; always empty when ``parsed`` is false.
     """
-    body = _strip_code_fences(text)
-    if not body:
-        return ()
-    try:
-        parsed: Any = json.loads(body)
-    except (json.JSONDecodeError, ValueError):
-        return ()
 
-    if isinstance(parsed, dict):
-        raw_items = parsed.get("candidates")
-    elif isinstance(parsed, list):
-        raw_items = parsed
-    else:
-        raw_items = None
-    if not isinstance(raw_items, list):
-        return ()
+    parsed: bool
+    candidates: tuple[ExtractionCandidate, ...] = ()
 
+
+_UNPARSED = ParsedExtraction(parsed=False)
+
+
+def _build_all(raw_items: list[Any]) -> tuple[ExtractionCandidate, ...]:
     built: list[ExtractionCandidate] = []
     for item in raw_items:
         if not isinstance(item, dict):
@@ -164,3 +165,40 @@ def parse_candidates(text: str) -> tuple[ExtractionCandidate, ...]:
         if candidate is not None:
             built.append(candidate)
     return tuple(built)
+
+
+def parse_extraction(text: str) -> ParsedExtraction:
+    """Parse the extractor's JSON output, saying whether it could be read. Never raises.
+
+    Accepts ``{"candidates": [...]}`` (preferred) or a bare top-level array.
+    Markdown code fences are stripped. Malformed candidates are dropped. Empty or
+    non-JSON output is ``parsed=False``; valid JSON of any other shape is a readable
+    answer that held no candidates (``parsed=True``, as before R9-254).
+    """
+    body = _strip_code_fences(text)
+    if not body:
+        return _UNPARSED
+    try:
+        loaded: Any = json.loads(body)
+    except (json.JSONDecodeError, ValueError):
+        return _UNPARSED
+
+    if isinstance(loaded, dict):
+        raw_items = loaded.get("candidates")
+    elif isinstance(loaded, list):
+        raw_items = loaded
+    else:
+        raw_items = None
+    if not isinstance(raw_items, list):
+        return ParsedExtraction(parsed=True)
+    return ParsedExtraction(parsed=True, candidates=_build_all(raw_items))
+
+
+def parse_candidates(text: str) -> tuple[ExtractionCandidate, ...]:
+    """Parse the extractor's JSON output into candidates. Never raises.
+
+    The lenient view of :func:`parse_extraction`: an empty tuple both when the output
+    held no candidates and when it could not be parsed. Synthesis must not use it to
+    decide whether a window was read (R9-254); the extractor uses ``parse_extraction``.
+    """
+    return parse_extraction(text).candidates

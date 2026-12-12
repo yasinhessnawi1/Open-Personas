@@ -34,11 +34,20 @@ class WorkerJobContext:
     worker loop and is deliberately absent here.
     """
 
-    def __init__(self, *, owner_id: str, rls_engine: Engine, job_id: str, job_type: str) -> None:
+    def __init__(
+        self,
+        *,
+        owner_id: str,
+        rls_engine: Engine,
+        job_id: str,
+        job_type: str,
+        attempt: int = 1,
+    ) -> None:
         self._owner_id = owner_id
         self._rls_engine = rls_engine
         self._job_id = job_id
         self._job_type = job_type
+        self._attempt = attempt
 
     @property
     def owner_id(self) -> str:
@@ -47,6 +56,11 @@ class WorkerJobContext:
     @property
     def job_id(self) -> str:
         return self._job_id
+
+    @property
+    def attempt(self) -> int:
+        """This run's number, the claim count the queue keeps (R9-254)."""
+        return self._attempt
 
     def connection(self) -> AbstractContextManager[Connection]:
         """Yield an owner-scoped ``persona_app`` connection (transaction-scoped GUC)."""

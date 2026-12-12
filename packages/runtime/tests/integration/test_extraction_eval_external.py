@@ -24,6 +24,7 @@ import pytest
 from _extraction_eval import aggregate, load_corpus, score_entry
 from persona.backends import BackendConfig, load_backend
 from persona.extraction import ExtractionInput, InteractionKind
+from persona_runtime.extraction.errors import ExtractionOutputError
 from persona_runtime.extraction.pipeline import LlmExtractor
 
 _CORPUS = Path(__file__).resolve().parents[1] / "fixtures" / "extraction_corpus.yaml"
@@ -48,14 +49,19 @@ async def test_grounded_extraction_gate() -> None:
 
     scores = []
     for entry in corpus:
-        candidates = await extractor.extract(
-            ExtractionInput(
-                interaction_kind=InteractionKind.CONVERSATION,
-                interaction_id=entry.id,
-                persona_id="eval",
-                content=entry.interaction,
+        try:
+            candidates = await extractor.extract(
+                ExtractionInput(
+                    interaction_kind=InteractionKind.CONVERSATION,
+                    interaction_id=entry.id,
+                    persona_id="eval",
+                    content=entry.interaction,
+                )
             )
-        )
+        except ExtractionOutputError:
+            # R9-254: unreadable output now raises; the eval scores it as it always
+            # did, as an answer with no candidates.
+            candidates = ()
         scores.append(score_entry(candidates, entry))
 
     report = aggregate(scores)
