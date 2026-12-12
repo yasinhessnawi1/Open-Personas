@@ -15,7 +15,7 @@
  *    14-day withdrawal right and the refund rule, and the request travels in the body.
  */
 
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import { NextIntlClientProvider } from "next-intl";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import messages from "@/i18n/messages/en.json";
@@ -174,7 +174,8 @@ describe("billing plans", () => {
     await waitFor(() =>
       expect(purchaseButtons().every((b) => !b.disabled)).toBe(true),
     );
-    await new Promise((r) => setTimeout(r, 60));
+    // Let any effect the last render scheduled run before counting.
+    await act(async () => {});
     expect(apiGet.mock.calls.map(([path]) => path).sort()).toEqual([
       "/v1/billing/config",
       "/v1/me/wallet",

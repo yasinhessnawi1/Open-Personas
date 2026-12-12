@@ -8,7 +8,13 @@
  * 3. A refused delete stays signed in and says so.
  */
 
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { NextIntlClientProvider } from "next-intl";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import messages from "@/i18n/messages/en.json";
@@ -194,17 +200,34 @@ describe("delete account card", () => {
   });
 
   it("reads the confirmation and the wallet once per opening", async () => {
-    // R9-361: the real `useApi` keeps one client, so the form's re-renders (an answer
-    // arriving, a key typed) do not cancel and repeat a read still in flight.
+    // R9-361: the real `useApi` keeps one client, so the form's re-renders (here a key
+    // typed) do not cancel and repeat a read still in flight. Both reads are held open
+    // until the user has typed; a mock that built a new client per render would read twice.
     expects("ann@example.test");
+    const answer = apiGet.getMockImplementation() as (
+      path: string,
+    ) => Promise<unknown>;
+    const held: Array<() => void> = [];
+    apiGet.mockImplementation(
+      (path: string) =>
+        new Promise((resolve) => {
+          held.push(() => resolve(answer(path)));
+        }),
+    );
     renderCard();
-    await openAndType("ann@example.test");
+    fireEvent.click(slot("delete-account-start"));
+    await waitFor(() => expect(apiGet).toHaveBeenCalledTimes(2));
+    fireEvent.change(slot("delete-account-confirm"), {
+      target: { value: "ann@example.test" },
+    });
+    await act(async () => {
+      for (const release of held.splice(0)) release();
+    });
     await waitFor(() =>
       expect(
         (slot("delete-account-submit") as HTMLButtonElement).disabled,
       ).toBe(false),
     );
-    await new Promise((r) => setTimeout(r, 60));
     expect(apiGet.mock.calls.map(([path]) => path).sort()).toEqual([
       "/v1/me/erase",
       "/v1/me/wallet",

@@ -33,7 +33,7 @@ if (!DISCORD) throw new Error("discord missing from catalogue");
 afterEach(() => vi.restoreAllMocks());
 
 describe("ConnectFlow — deferred-mount / unavailable", () => {
-  it("renders the honest unavailable voice + retry, not a broken button, on a 503", async () => {
+  it("renders the honest unavailable voice + retry, not a broken button, on a 503, after one link request", async () => {
     render(
       <NextIntlClientProvider locale="en" messages={en}>
         <ConnectFlow
@@ -57,9 +57,8 @@ describe("ConnectFlow — deferred-mount / unavailable", () => {
     expect(
       screen.queryByRole("link", { name: /Continue to Discord/ }),
     ).not.toBeInTheDocument();
-    // R9-361: one opening issues one link. The real `useApi` keeps one client, so the
-    // flow's own re-renders while it initiates do not issue a second link.
-    await new Promise((r) => setTimeout(r, 60));
+    // One opening issues one link: the flow's reducer starts the link once, and the
+    // failed state reached above means that one request has already settled.
     expect(h.post).toHaveBeenCalledTimes(1);
   });
 });

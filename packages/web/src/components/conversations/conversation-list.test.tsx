@@ -9,7 +9,13 @@
  * (from `GET .../forget-preview`), and a delete the API refuses (409 while
  * Memory is being reorganised) says so instead of claiming it worked.
  */
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { useSearchParams } from "next/navigation";
 import { NextIntlClientProvider } from "next-intl";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -188,7 +194,8 @@ describe("ConversationList: the forget's Memory fact count (R9-304)", () => {
     renderList();
     await openDeleteDialog();
     await screen.findByText("No facts in Memory were learned only here.");
-    await new Promise((r) => setTimeout(r, 60));
+    // Let any effect the last render scheduled run before counting.
+    await act(async () => {});
     expect(h.preview).toHaveBeenCalledTimes(1);
   });
 

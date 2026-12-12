@@ -4,7 +4,14 @@
  * viewer and a task leg its task by `interaction_id` and `interaction_kind`; any other
  * source shows no link, and every id is encoded as one path segment.
  */
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { NextIntlClientProvider } from "next-intl";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import en from "@/i18n/messages/en.json";
@@ -112,10 +119,34 @@ describe("PersonaMemoriesModal source links (R9-331)", () => {
   });
 
   it("reads the memories once per opening", async () => {
-    // R9-361: the real `useApi` keeps one client, so the dialog's own re-renders while
-    // it opens do not cancel and repeat the read.
-    await openWith([item("one", {})]);
-    await new Promise((r) => setTimeout(r, 60));
+    // R9-361: the real `useApi` keeps one client, so a re-render while the read is still
+    // in flight does not cancel and repeat it. The read is held open until the dialog has
+    // re-rendered; a mock that built a new client per render would issue a second read.
+    let release: (value: unknown) => void = () => undefined;
+    h.get.mockReturnValue(
+      new Promise((resolve) => {
+        release = resolve;
+      }),
+    );
+    const one = [item("one", {})];
+    const tree = () => (
+      <NextIntlClientProvider locale="en" messages={en}>
+        <PersonaMemoriesModal
+          personaId="p1"
+          count={one.length}
+          trigger={<button type="button">Memories</button>}
+        />
+      </NextIntlClientProvider>
+    );
+    const { rerender } = render(tree());
+    fireEvent.click(screen.getByRole("button", { name: "Memories" }));
+    await waitFor(() => expect(h.get).toHaveBeenCalled());
+    rerender(tree());
+    rerender(tree());
+    await act(async () => {
+      release({ data: { available: true, total: one.length, items: one } });
+    });
+    await screen.findByText("Memory one");
     expect(h.get).toHaveBeenCalledTimes(1);
   });
 

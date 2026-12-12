@@ -9,6 +9,7 @@
  * reported, not retried.
  */
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -116,7 +117,8 @@ describe("ConversationList: the fine to bring this up control", () => {
     await screen.findByRole("menuitem", {
       name: "Let Astrid Berg bring this up again",
     });
-    await new Promise((r) => setTimeout(r, 60));
+    // Let any effect the last render scheduled run before counting.
+    await act(async () => {});
     expect(h.get).toHaveBeenCalledTimes(1);
   });
 
