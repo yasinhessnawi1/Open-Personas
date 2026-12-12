@@ -813,7 +813,7 @@ Expect chat latency to be the model provider's plus about 0.2 to 0.4 s of local 
 
 Voice and LiveKit run on an Azure VM (task T13; the requirements are
 `deploy/azure-voice/REQUIREMENTS.md`): a **Spot** Standard_D4as_v5, x86_64, Ubuntu 24.04, in
-germanywestcentral, with a static public IPv4 that survives an eviction. Its profile is
+belgiumcentral, with a static public IPv4 that survives an eviction. Its profile is
 `hosts/azure.env` (role `voice`): `bin/compose.sh` there runs `docker-compose.voice.yml`
 (voice, livekit, its own Caddy), `bin/deploy_voice.sh` deploys it and
 `bin/preflight_voice.sh` checks it. `bin/deploy.sh` and `bin/preflight.sh` refuse to run there,
