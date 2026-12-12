@@ -279,6 +279,17 @@ Per-spec entries are added by the close-out phase of each spec.
   with a clear error instead of being written elsewhere on the machine.
 
 ### Fixed
+- **In the web chat and on Telegram and the other connected channels, the persona tells you
+  right away when background work cannot run (R9-353).** It used to confirm a task, book a
+  one-off on your calendar, accept one of its own proposals, or pick up or resume a task
+  even when no background worker was running, so you were told the work was set up and then
+  heard nothing. Before any of these it now checks the same record voice checks
+  (`worker_job_types`, R9-347). If no worker able to run the work was seen in the last five
+  minutes, nothing is created or queued and the persona says that background work can't run
+  right now and to try again a little later; a confirmed task stays proposed, so a yes later
+  sets it up. If the check itself fails, the work goes ahead as before. The check runs only
+  when a turn is about to hand work over, never on an ordinary message, and nothing you pay
+  changes.
 - **When nothing can run a task you ask for on a voice call, the persona tells you right away
   (R9-347).** Voice used to queue the task and say it was being set up, even when no
   background worker was running to carry it out, so it waited in the queue for ever. Every

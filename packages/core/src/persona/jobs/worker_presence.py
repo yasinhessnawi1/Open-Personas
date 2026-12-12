@@ -13,28 +13,43 @@ model and migration 073 live in persona_api); the statements live here, in core,
 (the api worker) and the reader (voice) share one copy. ``last_seen_at`` is written with the
 database's ``now()`` and compared with the database's ``now()``, so the worker's and voice's
 host clocks never meet.
+
+R9-353: the web chat and the chat connectors queue the same kinds of work (task legs, the
+scheduled-fire bridge), so the fail-open question voice asked is answered once, here:
+:func:`worker_readiness` reads a sequence of job types in one short transaction and never
+raises. What the user is then told lives beside it: :data:`NO_LIVE_WORKER_NOTE` for a chat
+reply or a tool result, :data:`TASK_NOT_SET_UP_SPOKEN_INSTRUCTION` for voice.
 """
 
 from __future__ import annotations
 
+from enum import Enum
 from typing import TYPE_CHECKING
 
 from sqlalchemy import text
 
-if TYPE_CHECKING:
-    from collections.abc import Iterable
+from persona.logging import get_logger
 
-    from sqlalchemy import Connection
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Sequence
+
+    from sqlalchemy import Connection, Engine
 
 __all__ = [
+    "NO_LIVE_WORKER_NOTE",
     "PRESENCE_FRESHNESS_SECONDS",
     "PRESENCE_REFRESH_SECONDS",
     "PUBLISH_SQL",
     "SEEN_RECENTLY_SQL",
+    "TASK_NOT_SET_UP_SPOKEN_INSTRUCTION",
     "WORKER_JOB_TYPES_TABLE",
+    "WorkerReadiness",
     "publish_job_types",
+    "worker_readiness",
     "worker_seen_recently",
 ]
+
+_logger = get_logger("jobs.worker_presence")
 
 #: The api-owned table (``persona_api.db.models.worker_job_types``, migration 073).
 WORKER_JOB_TYPES_TABLE = "worker_job_types"
@@ -61,6 +76,29 @@ SEEN_RECENTLY_SQL = text(
     "AND last_seen_at >= now() - CAST(:window_seconds AS integer) * interval '1 second')"
 )
 
+#: What a chat persona tells the user when a turn would hand work to a worker that is not
+#: there (R9-353): a fixed reply on the confirm paths, a tool result the model reports as given.
+NO_LIVE_WORKER_NOTE = (
+    "Background work can't run right now, so I haven't set that up. "
+    "Please try again a little later."
+)
+
+#: What voice's fail-soft narration asks the persona to say when a delegated task could not be
+#: set up: no live worker (R9-347) or a failed enqueue (Spec A9, T10). Kept beside the chat
+#: wording so the two answers to the same outage are read and changed in one place.
+TASK_NOT_SET_UP_SPOKEN_INSTRUCTION = (
+    "A task the user just asked for by voice could not be set up. In one "
+    "short, kind sentence, let them know you weren't able to set it up."
+)
+
+
+class WorkerReadiness(Enum):
+    """What the presence check found."""
+
+    SEEN = "seen"
+    NOT_SEEN = "not_seen"
+    UNKNOWN = "unknown"
+
 
 def publish_job_types(conn: Connection, job_types: Iterable[str]) -> None:
     """Upsert one row per job type with the database's ``now()`` (the worker's side).
@@ -86,3 +124,43 @@ def worker_seen_recently(
         SEEN_RECENTLY_SQL, {"job_type": job_type, "window_seconds": window_seconds}
     ).scalar()
     return bool(seen)
+
+
+def worker_readiness(engine: Engine, job_types: Sequence[str]) -> WorkerReadiness:
+    """Whether a live worker carries every job type the work about to be queued needs.
+
+    Asked by a producer right before it queues work, never on every turn. One short
+    transaction of its own, so a failure rolls back there and the enqueue that follows starts
+    a fresh one on a clean pooled connection. Blocking: an async caller runs it off its loop.
+
+    Three answers:
+
+    * :attr:`WorkerReadiness.SEEN`: every type was seen within the freshness window; queue.
+    * :attr:`WorkerReadiness.NOT_SEEN`: the check worked and at least one type has no live
+      worker; the producer does not queue and says so (it logs its own refusal).
+    * :attr:`WorkerReadiness.UNKNOWN`: the check itself failed (a database error, the table
+      missing because the api has not migrated, or an edition without it). Logged once as a
+      warning; the producer queues as before. The check exists to answer the user honestly
+      sooner, never to make background work less available.
+
+    Raises:
+        ValueError: ``job_types`` is empty (a mis-wired caller, never a vacuous yes).
+    """
+    if not job_types:
+        msg = "worker_readiness needs at least one job type to ask about"
+        raise ValueError(msg)
+    try:
+        with engine.begin() as conn:
+            for job_type in job_types:
+                if not worker_seen_recently(
+                    conn, job_type, window_seconds=PRESENCE_FRESHNESS_SECONDS
+                ):
+                    return WorkerReadiness.NOT_SEEN
+    except Exception as exc:  # noqa: BLE001 - a failed check fails open, never blocks the work
+        _logger.warning(
+            "worker readiness check for {job_types} failed ({error}); queueing as before",
+            job_types=",".join(job_types),
+            error=type(exc).__name__,
+        )
+        return WorkerReadiness.UNKNOWN
+    return WorkerReadiness.SEEN

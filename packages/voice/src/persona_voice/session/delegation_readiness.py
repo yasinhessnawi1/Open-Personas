@@ -16,32 +16,23 @@ Three answers:
   exists to answer the caller honestly sooner, never to make delegation less available.
 
 The check runs in its own short transaction, so a failure rolls back there and the enqueue
-that follows starts a fresh one on a clean pooled connection.
+that follows starts a fresh one on a clean pooled connection. Since R9-353 the web chat and the
+connectors ask the same question before they queue task work, so the fail-open check itself is
+:func:`persona.jobs.worker_presence.worker_readiness`, shared; this module names the job type
+voice asks about.
 """
 
 from __future__ import annotations
 
-from enum import Enum
 from typing import TYPE_CHECKING
 
 from persona.jobs import DELEGATED_TURN_JOB_TYPE
-from persona.jobs.worker_presence import PRESENCE_FRESHNESS_SECONDS, worker_seen_recently
-from persona.logging import get_logger
+from persona.jobs.worker_presence import WorkerReadiness, worker_readiness
 
 if TYPE_CHECKING:
     from sqlalchemy import Engine
 
 __all__ = ["WorkerReadiness", "delegated_turn_worker_readiness"]
-
-_logger = get_logger("voice.delegation_readiness")
-
-
-class WorkerReadiness(Enum):
-    """What the presence check found."""
-
-    SEEN = "seen"
-    NOT_SEEN = "not_seen"
-    UNKNOWN = "unknown"
 
 
 def delegated_turn_worker_readiness(engine: Engine) -> WorkerReadiness:
@@ -50,15 +41,4 @@ def delegated_turn_worker_readiness(engine: Engine) -> WorkerReadiness:
     Blocking (one short query); the dispatcher calls it off the event loop. Never raises: a
     failed check is :attr:`WorkerReadiness.UNKNOWN`, logged once as a warning.
     """
-    try:
-        with engine.begin() as conn:
-            seen = worker_seen_recently(
-                conn, DELEGATED_TURN_JOB_TYPE, window_seconds=PRESENCE_FRESHNESS_SECONDS
-            )
-    except Exception as exc:  # noqa: BLE001 - a failed check fails open, never blocks delegation
-        _logger.warning(
-            "delegated-turn worker readiness check failed ({error}); enqueuing as before",
-            error=type(exc).__name__,
-        )
-        return WorkerReadiness.UNKNOWN
-    return WorkerReadiness.SEEN if seen else WorkerReadiness.NOT_SEEN
+    return worker_readiness(engine, (DELEGATED_TURN_JOB_TYPE,))

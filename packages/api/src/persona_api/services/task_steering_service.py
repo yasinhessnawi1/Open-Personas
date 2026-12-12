@@ -35,6 +35,7 @@ if TYPE_CHECKING:
 
     from persona_api.services.origination_service import FailureNotifier
     from persona_api.services.task_control_service import ControlOutcome
+    from persona_api.services.worker_gate import WorkerGate
 
 __all__ = ["ControlSteeringPort", "TaskMutator", "TaskSteeringService"]
 
@@ -152,10 +153,14 @@ class ControlSteeringPort:
     use, so the persona's reply can say what happened (D-ORCH-11-18-d (4)). The owner is the
     request's RLS scope, read when the verb is applied; off-request there is no owner and the
     task is not found, exactly as the pickup port behaves.
+
+    ``worker_gate`` (R9-353): a resume that would put a leg back with no live worker to run
+    it is refused, and the reply carries the gate's sentence. ``None`` resumes as before.
     """
 
-    def __init__(self, engine: Engine) -> None:
+    def __init__(self, engine: Engine, *, worker_gate: WorkerGate | None = None) -> None:
         self._engine = engine
+        self._worker_gate = worker_gate
 
     def steer(self, verb: SteeringVerb, task_id: str) -> SteeringOutcome:
         from persona_api.middleware.rls_context import current_user_id
@@ -164,7 +169,7 @@ class ControlSteeringPort:
         owner = current_user_id.get()
         if not owner:
             raise TaskNotFoundError("no task context", context={"id": task_id})
-        mutator = TaskControlMutator(self._engine)
+        mutator = TaskControlMutator(self._engine, worker_gate=self._worker_gate)
         now = datetime.now(UTC)
         if verb is SteeringVerb.PAUSE:
             return _steered(mutator.pause(owner, task_id, now=now))
