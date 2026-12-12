@@ -79,7 +79,7 @@ SEEN_RECENTLY_SQL = text(
 #: What a chat persona tells the user when a turn would hand work to a worker that is not
 #: there (R9-353): a fixed reply on the confirm paths, a tool result the model reports as given.
 NO_LIVE_WORKER_NOTE = (
-    "Background work can't run right now, so I haven't set that up. "
+    "Background work can't run right now, so I couldn't start that. "
     "Please try again a little later."
 )
 

@@ -298,7 +298,7 @@ class _NoWorkerBookingPort(_FakeBookingPort):
         from persona.errors import BackgroundWorkUnavailableError
 
         raise BackgroundWorkUnavailableError(
-            "Background work can't run right now, so I haven't set that up.",
+            "Background work can't run right now, so I couldn't start that.",
             context={"job_types": "task_scheduled_fire,task_leg"},
         )
 
@@ -311,5 +311,5 @@ async def test_with_no_live_worker_the_tool_says_so_and_claims_no_booking() -> N
     )
 
     assert result.is_error is True
-    assert result.content == "Background work can't run right now, so I haven't set that up."
+    assert result.content == "Background work can't run right now, so I couldn't start that."
     assert "Booked" not in result.content

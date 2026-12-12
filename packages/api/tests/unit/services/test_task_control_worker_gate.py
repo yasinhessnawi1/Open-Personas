@@ -37,7 +37,7 @@ if TYPE_CHECKING:
 _NOW = datetime(2026, 12, 12, 9, 0, tzinfo=UTC)
 _OWNER = "user_gate"
 _PERSONA = "persona_gate"
-_REFUSAL = "Background work can't run right now, so I haven't set that up."
+_REFUSAL = "Background work can't run right now, so I couldn't start that."
 
 
 class _Gate:

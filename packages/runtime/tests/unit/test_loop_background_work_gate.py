@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.asyncio
 
 _CFG = BackendConfig(provider="anthropic", model="m", api_key=None)  # type: ignore[arg-type]
-_REFUSAL = "Background work can't run right now, so I haven't set that up."
+_REFUSAL = "Background work can't run right now, so I couldn't start that."
 
 
 class _OrdinaryRecognizer:
