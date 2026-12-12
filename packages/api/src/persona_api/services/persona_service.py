@@ -59,6 +59,7 @@ __all__ = [
     "get_persona",
     "list_personas",
     "load_persona_from_yaml",
+    "lock_persona_yaml",
     "notify_persona_ready",
     "persona_display_name",
     "persona_exists",
@@ -558,6 +559,36 @@ def set_avatar_url(
     notify_persona_ready(rls_engine=rls_engine, persona_id=persona_id)
 
 
+def lock_persona_yaml(
+    conn: Connection, persona_id: str, *, only_complete: bool = True
+) -> str | None:
+    """Read a persona's stored YAML and hold its row's lock until the transaction ends (R9-272).
+
+    Every read-modify-write of the ``yaml`` column reads through this, in the same transaction
+    as its write, so two writers never both write from the same old document: the second
+    waits for the first to commit and then reads what it wrote. Without it a grant racing
+    another grant lost one, and a grant racing a revoke wrote the revoked tool back.
+
+    The lock is the budget gate's (``BudgetEnforcer._row_lock``): ``SELECT ... FOR UPDATE``
+    on Postgres, where row level security still scopes the read to the caller's rows, and on
+    SQLite, which renders no ``FOR UPDATE`` and whose driver begins a transaction only at the
+    first write, ``BEGIN IMMEDIATE`` first, so this must be the transaction's first
+    statement there. The wait is bounded by the engine's ``statement_timeout`` on Postgres
+    and the driver's busy timeout on SQLite. Callers hold it across nothing but local YAML
+    work: no model, network call or user input runs inside the transaction.
+
+    Returns ``None`` when there is no such row (or, with ``only_complete``, its create has
+    not finished), and then holds no row lock.
+    """
+    if conn.dialect.name == "sqlite":
+        conn.exec_driver_sql("BEGIN IMMEDIATE")
+    query = select(personas_t.c.yaml).where(personas_t.c.id == persona_id)
+    if only_complete:
+        query = query.where(persona_complete)
+    row = conn.execute(query.with_for_update()).first()
+    return None if row is None else str(row[0])
+
+
 def set_voice(*, rls_engine: Engine, persona_id: str, provider: str, voice_id: str) -> None:
     """Inject ``identity.voice`` into a persona's stored YAML (Issue 1, narrow write).
 
@@ -582,12 +613,15 @@ def set_voice(*, rls_engine: Engine, persona_id: str, provider: str, voice_id: s
     the full YAML via :func:`update_persona`, which records the same memory via
     :func:`_remember_voice_by_provider` so the memory stays complete regardless
     of which surface set the voice.
+
+    R9-272: the read holds the row's lock (:func:`lock_persona_yaml`), so a tool grant that
+    commits while this runs is kept rather than overwritten from the older document.
     """
     with rls_engine.begin() as conn:
-        row = conn.execute(select(personas_t.c.yaml).where(personas_t.c.id == persona_id)).first()
-        if row is None:
+        stored = lock_persona_yaml(conn, persona_id, only_complete=False)
+        if stored is None:
             return
-        raw = yaml.safe_load(row[0])
+        raw = yaml.safe_load(stored)
         if not isinstance(raw, dict) or not isinstance(raw.get("identity"), dict):
             return
         raw["identity"]["voice"] = f"{provider}:{voice_id}"
