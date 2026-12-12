@@ -23,7 +23,11 @@ re-queues the job with backoff under :data:`SYNTHESIS_RETRY`. On the run that po
 dead-letter, the handler gives up on the window instead: it advances the marker and logs one
 WARNING (ids, window bounds and attempt, no text), so one poisoned window cannot hold a
 conversation's synthesis for ever. Every run of the job bills under the job's one key, so
-the ledger's ``ON CONFLICT`` gate keeps the first run's charge and a retry charges nothing.
+the ledger's ``ON CONFLICT`` gate keeps the first run's charge and a retry of the SAME job
+charges nothing. A later turn's job has its own key (the message count is in it): if it runs
+while the window is still unread, it reads that window again and bills its own run in full.
+That second charge for the window is an open pay question for the owner (R9-254 review),
+pinned by ``test_a_later_turns_job_does_not_charge_the_unread_window_again``.
 """
 
 from __future__ import annotations
@@ -266,7 +270,8 @@ class SynthesisHandler:
             )
 
         # R9-254: an unreadable window is retried by the executor (billed above under the
-        # job's one key, so a retry hits the ON CONFLICT gate and charges nothing more).
+        # job's one key, so a retry of this job hits the ON CONFLICT gate and charges
+        # nothing more; a later turn's job is keyed apart, see the module docstring).
         if unreadable is not None and retry_later:
             raise unreadable
 

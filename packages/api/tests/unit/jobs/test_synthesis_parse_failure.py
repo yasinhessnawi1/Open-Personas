@@ -422,3 +422,61 @@ async def test_the_user_is_charged_at_most_once_for_the_window() -> None:
     assert charged["cost_cents"] == pytest.approx(2.0), "not the first run's (today's) cost"
     assert charged["reason"].startswith("synthesis:")
     assert repo.advanced == [3]
+
+
+class _GrowingRepo(_Repo):
+    """The marker store over a conversation that gets another turn between two jobs."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.transcript: tuple[tuple[str, str], ...] = (
+            ("user", "I'm a nurse"),
+            ("assistant", "ok"),
+            ("user", "I work nights"),
+        )
+
+    def read(
+        self, conn: object, *, owner_id: str, payload: SynthesisJobPayload
+    ) -> InteractionData | None:
+        return InteractionData(
+            synthesised_up_to=self.up_to, messages=self.transcript, compacted_summary=""
+        )
+
+
+def _payload_at(high_water_mark: int) -> SynthesisJobPayload:
+    return SynthesisJobPayload(
+        interaction_kind="conversation",
+        interaction_id="conv-1",
+        persona_id="p1",
+        high_water_mark=high_water_mark,
+    )
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "Open pay question for the owner (R9-254 review): the next turn's job re-reads the"
+        " unread window and bills it under its own key. Keeping one charge per window means"
+        " not billing a run that leaves its window for retry, which changes what users pay."
+    ),
+)
+@pytest.mark.asyncio
+async def test_a_later_turns_job_does_not_charge_the_unread_window_again() -> None:
+    """Job A (3 messages) is cut off on attempt 1 and left for retry. The user finishes
+    another turn and job B (5 messages) runs before A's retry. B reads messages 0..5,
+    including A's window, so the window must not also stay charged from A's failed run."""
+    backend = _ScriptedBackend([(_CUT_OFF, _MAX_TOKENS, 0.02), (_ONE_FACT, 80, 0.01)])
+    store, repo, policy = _MemoryStore(), _GrowingRepo(), _OnConflictPolicy()
+    handler = _handler(backend, store, repo, policy=policy)
+
+    with pytest.raises(ExtractionOutputError):
+        await handler.handle(_payload_at(3), _Context(attempt=1))
+    repo.transcript = (*repo.transcript, ("user", "next turn"), ("assistant", "sure"))
+    await handler.handle(_payload_at(5), _Context(attempt=1))
+    await handler.handle(_payload_at(3), _Context(attempt=2))  # A's retry: nothing left
+
+    assert repo.advanced == [5]
+    assert len(store.merges) == 1
+    assert list(policy.ledger) == [synthesis_idempotency_key(_payload_at(5))], (
+        "messages 0..3 were charged in job A's failed run and again inside job B's run"
+    )
