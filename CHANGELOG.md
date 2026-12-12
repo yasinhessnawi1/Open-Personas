@@ -284,11 +284,16 @@ Per-spec entries are added by the close-out phase of each spec.
   chat, or a voice set, after the page was opened was then dropped by its next save, or a
   tool you had removed came back. The page now sends the `updated_at` it loaded as the new
   optional `expected_updated_at` on `PATCH /v1/personas/{id}`. When that is no longer the
-  stored value the save writes nothing and answers 409 `persona_changed_elsewhere`; the page
-  keeps your edits on screen, says the persona was changed somewhere else, and offers to
-  reload (losing the edits) or keep editing. A save without the field works as before. When
-  only something outside the persona's definition changed (its consent setting, its avatar),
-  the page saves again once with the fresh value, so your own toggles do not cause it. Every
+  stored value the save writes nothing and answers 409 `persona_changed_elsewhere`. The page
+  then fetches the stored persona and combines the two: a field only you changed keeps your
+  value, a field only the other change touched (a voice picked in the background, a tool
+  allowed in chat) takes the new value and shows it on screen, and the combined persona is
+  saved once more. Only when both changed the same field in different ways does the page
+  keep your edits on screen, say the persona was changed somewhere else, and offer to reload
+  (losing the edits) or keep editing. Only that error code counts; any other 409 is shown as
+  an ordinary error. A save's answer is the version that save wrote, taken while the
+  persona was locked, so a tool allowed in chat just after a save is never hidden from the
+  next one. A save without the field works as before. Every
   writer of the definition (the page's save, a tool grant, setting a voice) now moves
   `updated_at` to a microsecond value past the stored one in the same write; on the
   community edition the old whole-second stamp could stay the same. The value travels as

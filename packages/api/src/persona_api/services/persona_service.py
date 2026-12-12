@@ -493,8 +493,8 @@ def update_persona(
     memory_backend: Backend | None = None,
     audit_logger: AuditLogger | None = None,
     expected_updated_at: datetime | None = None,
-) -> datetime:
-    """Replace a persona's YAML (re-validated) and re-index its memory; return the new stamp.
+) -> dict[str, object]:
+    """Replace a persona's YAML (re-validated) and re-index its memory; return the row written.
 
     ``avatar_url`` is updated only when provided (``None`` leaves it untouched —
     a PATCH semantics for the presentation field). When a new ``avatar_url`` is
@@ -520,8 +520,12 @@ def update_persona(
     since (a tool grant, a voice, another save) and the editor's whole document would write
     over it, so nothing is written and :class:`PersonaChangedElsewhereError` is raised. When
     it is absent the save goes through as before (older clients). The write sets
-    ``updated_at`` to :func:`next_updated_at`, which this returns: the editor's next save
-    sends it.
+    ``updated_at`` to :func:`next_updated_at`.
+
+    The row returned is the one this write stored, read by the ``UPDATE`` itself inside the
+    locked transaction: its YAML and its stamp are this save's. The re-index runs after the
+    lock is released, so a tool granted in chat meanwhile is not in it, and the editor's
+    next save, sending this stamp, is refused rather than dropping the grant.
     """
     persona = load_persona_from_yaml(yaml_str, persona_id=persona_id, owner_id=owner_id)
     persona, yaml_str = _guard_safety(persona, yaml_str)
@@ -550,17 +554,21 @@ def update_persona(
         if avatar_url is not None:
             values["avatar_url"] = avatar_url
             values["avatar_source"] = "uploaded"
-        result = conn.execute(
-            update(personas_t)
-            .where(personas_t.c.id == persona_id, persona_complete)
-            .values(**values)
-            .returning(personas_t.c.id)
+        written = (
+            conn.execute(
+                update(personas_t)
+                .where(personas_t.c.id == persona_id, persona_complete)
+                .values(**values)
+                .returning(*personas_t.c)
+            )
+            .mappings()
+            .first()
         )
-        if result.first() is None:
+        if written is None:
             raise PersonaNotFoundError("persona not found", context={"id": persona_id})
     registry = _build_registry(rls_engine, embedder, audit_root, memory_backend, audit_logger)
     registry.load_persona(persona)
-    return stamp
+    return dict(written)
 
 
 def set_avatar_url(

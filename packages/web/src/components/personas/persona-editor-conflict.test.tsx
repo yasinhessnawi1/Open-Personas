@@ -142,4 +142,40 @@ describe("PersonaEditor: a save refused as changed elsewhere (R9-359)", () => {
     expect(await findByText(/bad field/)).toBeInTheDocument();
     expect(queryByText(copy.conflictTitle)).not.toBeInTheDocument();
   });
+
+  it("autosave: a rebased save puts the values taken from elsewhere on screen and keeps the typing", async () => {
+    const taken = [
+      { path: ["tools"], value: ["datetime"], was: [] },
+      { path: ["identity", "voice"], value: "cartesia:c-new" },
+    ];
+    const onSave = vi.fn(async (_yaml: string) => ({ taken }));
+    const onSaveStatus = vi.fn();
+    const onDocChange = vi.fn();
+    const { getByDisplayValue, queryByText } = renderEditor({
+      onSave,
+      onSaveStatus,
+      onDocChange,
+      autosave: true,
+    });
+
+    fireEvent.change(getByDisplayValue("Astrid"), {
+      target: { value: "Astrid Renamed" },
+    });
+
+    await waitFor(
+      () => expect(onSaveStatus).toHaveBeenLastCalledWith("saved"),
+      { timeout: 3000 },
+    );
+    const shown = onDocChange.mock.lastCall?.[0] as PersonaDoc;
+    expect(shown.tools).toEqual(["datetime"]);
+    expect(shown.identity).toMatchObject({
+      name: "Astrid Renamed",
+      voice: "cartesia:c-new",
+    });
+    expect(getByDisplayValue("Astrid Renamed")).toBeInTheDocument();
+    expect(queryByText(copy.conflictTitle)).not.toBeInTheDocument();
+    // The merged values are already stored: showing them saves nothing more.
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    expect(onSave).toHaveBeenCalledTimes(1);
+  });
 });

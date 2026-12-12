@@ -362,7 +362,7 @@
       "patch": {
         "tags": ["personas"],
         "summary": "Update Persona",
-        "description": "Replace a persona's YAML (re-validated) and re-index its memory.\n\nR9-359: with ``expected_updated_at`` (the ``updated_at`` the editor loaded), a save over\na persona changed elsewhere since answers 409 ``persona_changed_elsewhere`` and writes\nnothing. The response's ``updated_at`` is the stamp the editor's next save sends.",
+        "description": "Replace a persona's YAML (re-validated) and re-index its memory.\n\nR9-359: with ``expected_updated_at`` (the ``updated_at`` the editor loaded), a save over\na persona changed elsewhere since answers 409 ``persona_changed_elsewhere`` and writes\nnothing. The response is the version this save wrote (its YAML and its ``updated_at``),\ntaken inside the save's locked transaction, never a later read: a tool granted in chat\nafter the save would otherwise hand the editor the grant's stamp with a document that\nhas no grant. The editor's next save sends this ``updated_at``.",
         "operationId": "update_persona_v1_personas__persona_id__patch",
         "parameters": [
           {

@@ -2,7 +2,8 @@
 
 import { redirect } from "next/navigation";
 import { serverApi } from "@/lib/api/server";
-import { readPreferredModel, yamlToDoc } from "@/lib/persona-draft";
+import { docToYaml, readPreferredModel, yamlToDoc } from "@/lib/persona-draft";
+import { type RebaseResult, rebasePersona } from "@/lib/persona-rebase";
 import type { InlineSaveResult, SaveBase } from "@/lib/persona-save-version";
 
 interface PydanticError {
@@ -53,12 +54,15 @@ export async function savePersona(
  * the status bar.
  *
  * R9-359: `base` is the version the editor edits. Its `updatedAt` goes out
- * as `expected_updated_at`, exactly the string the API gave, and the saved
- * version comes back for the next save. A 409 means the persona changed
- * somewhere else. When the stored YAML is still the one the editor started
- * from, only something outside the YAML moved the stamp (the page's own
- * consent toggle, a new avatar), so the save is retried once with the fresh
- * stamp. Otherwise it is a conflict, and nothing was written.
+ * as `expected_updated_at`, exactly the string the API gave, and the version
+ * the save wrote comes back for the next save. A 409 with the code
+ * `persona_changed_elsewhere` means the persona changed somewhere else (a tool
+ * allowed in chat, a voice picked in the background). The stored version is
+ * then fetched and the editor's document rebased onto it (`rebasePersona`).
+ * When nothing collides the merged document is saved once more with the fresh
+ * stamp, and the values taken from elsewhere come back as `taken` so the editor
+ * can show them. When something collides, or the second save is refused too,
+ * it is a conflict, and nothing was written. Any other 409 is a plain error.
  */
 export async function savePersonaInline(
   personaId: string,
@@ -67,30 +71,67 @@ export async function savePersonaInline(
   base?: SaveBase | null,
 ): Promise<InlineSaveResult> {
   const api = await serverApi();
-  const patch = (expected: string | undefined) =>
+  const patch = (body: string, expected: string | undefined) =>
     api.PATCH("/v1/personas/{persona_id}", {
       params: { path: { persona_id: personaId } },
       body: {
-        yaml,
+        yaml: body,
         avatar_url: avatarUrl ?? null,
         ...(expected !== undefined ? { expected_updated_at: expected } : {}),
       },
     });
-  let res = await patch(base?.updatedAt);
-  if (res.response.status === 409 && base) {
-    const current = await api.GET("/v1/personas/{persona_id}", {
-      params: { path: { persona_id: personaId } },
-    });
-    if (current.data !== undefined && current.data.yaml === base.yaml) {
-      res = await patch(current.data.updated_at);
-    }
-  }
-  if (res.error !== undefined || res.data === undefined) {
+  type PatchResult = Awaited<ReturnType<typeof patch>>;
+  const failure = (res: PatchResult): InlineSaveResult => {
     const body = (res.error ?? {}) as { error?: string; detail?: unknown };
     const error = formatDetail(body.detail, body.error ?? "save_failed");
-    return res.response.status === 409 ? { error, conflict: true } : { error };
+    return isChangedElsewhere(res) ? { error, conflict: true } : { error };
+  };
+
+  const first = await patch(yaml, base?.updatedAt);
+  if (first.error === undefined && first.data !== undefined) {
+    return {
+      saved: { yaml: first.data.yaml, updatedAt: first.data.updated_at },
+    };
   }
-  return { saved: { yaml: res.data.yaml, updatedAt: res.data.updated_at } };
+  if (!base || !isChangedElsewhere(first)) return failure(first);
+
+  const current = await api.GET("/v1/personas/{persona_id}", {
+    params: { path: { persona_id: personaId } },
+  });
+  if (current.data === undefined) return failure(first);
+  let rebased: RebaseResult;
+  try {
+    rebased = rebasePersona(
+      yamlToDoc(base.yaml),
+      yamlToDoc(yaml),
+      yamlToDoc(current.data.yaml),
+    );
+  } catch {
+    return failure(first);
+  }
+  if (rebased.conflicts.length > 0) return failure(first);
+
+  // One retry only: a second refusal is shown as the conflict, never looped.
+  const second = await patch(
+    docToYaml(rebased.merged),
+    current.data.updated_at,
+  );
+  if (second.error !== undefined || second.data === undefined) {
+    return failure(second);
+  }
+  return {
+    saved: { yaml: second.data.yaml, updatedAt: second.data.updated_at },
+    taken: rebased.taken,
+  };
+}
+
+/** A refusal because the persona changed elsewhere, told by its code, not just its 409. */
+function isChangedElsewhere(res: {
+  error?: unknown;
+  response: Response;
+}): boolean {
+  const code = (res.error as { error?: unknown } | undefined)?.error;
+  return res.response.status === 409 && code === "persona_changed_elsewhere";
 }
 
 /**

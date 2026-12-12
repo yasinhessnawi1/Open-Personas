@@ -203,7 +203,10 @@ export interface paths {
      *
      *     R9-359: with ``expected_updated_at`` (the ``updated_at`` the editor loaded), a save over
      *     a persona changed elsewhere since answers 409 ``persona_changed_elsewhere`` and writes
-     *     nothing. The response's ``updated_at`` is the stamp the editor's next save sends.
+     *     nothing. The response is the version this save wrote (its YAML and its ``updated_at``),
+     *     taken inside the save's locked transaction, never a later read: a tool granted in chat
+     *     after the save would otherwise hand the editor the grant's stamp with a document that
+     *     has no grant. The editor's next save sends this ``updated_at``.
      */
     patch: operations["update_persona_v1_personas__persona_id__patch"];
     trace?: never;

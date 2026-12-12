@@ -1344,9 +1344,12 @@ async def update_persona(
 
     R9-359: with ``expected_updated_at`` (the ``updated_at`` the editor loaded), a save over
     a persona changed elsewhere since answers 409 ``persona_changed_elsewhere`` and writes
-    nothing. The response's ``updated_at`` is the stamp the editor's next save sends.
+    nothing. The response is the version this save wrote (its YAML and its ``updated_at``),
+    taken inside the save's locked transaction, never a later read: a tool granted in chat
+    after the save would otherwise hand the editor the grant's stamp with a document that
+    has no grant. The editor's next save sends this ``updated_at``.
     """
-    persona_service.update_persona(
+    written = persona_service.update_persona(
         rls_engine=request.app.state.rls_engine,
         embedder=request.app.state.embedder,
         audit_root=request.app.state.audit_root,
@@ -1367,10 +1370,7 @@ async def update_persona(
         action="persona.update",
         target=persona_id,
     )
-    row = persona_service.get_persona(
-        rls_engine=request.app.state.rls_engine, persona_id=persona_id
-    )
-    return _persona_detail(row, tier_registry=_tier_registry(request))
+    return _persona_detail(written, tier_registry=_tier_registry(request))
 
 
 @router.patch("/{persona_id}/consent", response_model=PersonaDetail)

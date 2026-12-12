@@ -9,18 +9,22 @@
  * milliseconds and the stamp has microseconds, so parsing it would lose them
  * and every save would be refused.
  */
+import type { TakenValue } from "@/lib/persona-rebase";
 
 /** The version a save edits: the YAML it started from and its `updated_at`. */
 export type SaveBase = { yaml: string; updatedAt: string };
 
-/** A save's outcome: the version it stored, or an error (a conflict says so). */
+/** A save's outcome: the version it stored, or an error (a conflict says so).
+ * `taken` lists the values a rebased save took from a change made elsewhere. */
 export type InlineSaveResult =
-  | { saved: SaveBase }
+  | { saved: SaveBase; taken?: TakenValue[] }
   | { error: string; conflict?: boolean };
 
-/** What the editor gets back: nothing on success, else the error. */
+/** What the editor gets back: nothing on a plain success, the values a rebased
+ * save took from elsewhere (to show them), or the error. */
 export type EditorSaveResult =
   | { error: string; conflict?: boolean }
+  | { taken: TakenValue[] }
   | undefined;
 
 /**
@@ -45,7 +49,7 @@ export function versionedSaver(
       const result = await save(yaml, avatarUrl ?? null, base);
       if ("saved" in result) {
         base = result.saved;
-        return undefined;
+        return result.taken?.length ? { taken: result.taken } : undefined;
       }
       return result;
     });

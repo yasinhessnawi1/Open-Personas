@@ -186,3 +186,79 @@ def test_a_stamp_that_is_not_a_time_is_a_422(client: TestClient) -> None:
     resp = _patch(client, _renamed("Astrid Renamed"), "yesterday")
 
     assert resp.status_code == 422  # type: ignore[attr-defined]
+
+
+class _Chunks:
+    """An in-memory chunk transport for the grant's consent audit."""
+
+    def __init__(self) -> None:
+        self.rows: dict[str, object] = {}
+
+    def upsert(self, *, persona_id: str, store_kind: str, chunks: list[object]) -> None:
+        _ = (persona_id, store_kind)
+        self.rows.update({getattr(chunk, "id", str(i)): chunk for i, chunk in enumerate(chunks)})
+
+    def get_by_logical_ids(
+        self, *, persona_id: str, store_kind: str, logical_ids: list[str]
+    ) -> list[object]:
+        _ = (persona_id, store_kind, logical_ids)
+        return []
+
+
+def test_the_response_is_the_version_this_save_wrote_even_when_a_grant_lands_after_it(
+    client: TestClient, engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A grant that commits after the save's lock is released is not in the save's answer.
+
+    The re-index runs after the save's transaction. A tool granted in chat in that gap must
+    not show up in the response: the editor would keep the grant's stamp with a document
+    that has no grant, and its next save would be accepted and drop the grant.
+    """
+    from persona.audit import MemoryAuditLogger
+    from persona_api.services import tool_consent_service
+
+    granted: list[bool] = []
+
+    class _GrantingRegistry:
+        def load_persona(self, persona: Persona) -> None:
+            _ = persona
+            granted.append(
+                tool_consent_service.grant_tool_consent(
+                    rls_engine=engine,
+                    embedder=None,  # type: ignore[arg-type]
+                    audit_root=tmp_path,
+                    persona_id=_PERSONA,
+                    owner_id=_OWNER,
+                    tool_name="datetime",
+                    written_by=_OWNER,
+                    now=datetime(2026, 12, 12, 21, 0, 6, tzinfo=UTC),
+                    memory_backend=_Chunks(),  # type: ignore[arg-type]
+                    audit_logger=MemoryAuditLogger(),
+                )
+            )
+
+    loaded = _detail(client)["updated_at"]
+    renamed = _renamed("Astrid Renamed")
+    monkeypatch.setattr(persona_service, "_build_registry", lambda *_a, **_k: _GrantingRegistry())
+    resp = _patch(client, renamed, loaded)
+    monkeypatch.setattr(persona_service, "_build_registry", lambda *_a, **_k: _Registry())
+
+    assert resp.status_code == 200, resp.text  # type: ignore[attr-defined]
+    assert granted == [True], "the grant ran inside the re-index"
+    saved = resp.json()  # type: ignore[attr-defined]
+    assert "datetime" not in yaml.safe_load(saved["yaml"])["tools"], "the save's own YAML"
+    current = _detail(client)
+    assert saved["updated_at"] != current["updated_at"], "the save's stamp, not the grant's"
+
+    # The editor's next save: its document (no grant) with the stamp the save answered.
+    again = _patch(client, _renamed("Astrid Again"), saved["updated_at"])
+
+    assert again.status_code == 409, again.text  # type: ignore[attr-defined]
+    assert again.json()["error"] == "persona_changed_elsewhere"  # type: ignore[attr-defined]
+    with engine.connect() as conn:
+        stored = conn.execute(
+            select(personas_t.c.yaml).where(personas_t.c.id == _PERSONA)
+        ).scalar_one()
+    doc = yaml.safe_load(stored)
+    assert "datetime" in doc["tools"], "the grant is still stored"
+    assert doc["identity"]["name"] == "Astrid Renamed"

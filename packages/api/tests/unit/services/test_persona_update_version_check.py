@@ -111,7 +111,8 @@ def _editor_doc(*, name: str = "Astrid Renamed") -> dict[str, object]:
 
 
 def _save(engine: Engine, doc: dict[str, object], expected: datetime | None) -> datetime:
-    return persona_service.update_persona(
+    """Save as the editor does; the stamp of the row the save returns (the one it wrote)."""
+    written = persona_service.update_persona(
         rls_engine=engine,
         embedder=None,  # type: ignore[arg-type]  # the stub registry never embeds
         audit_root=None,  # type: ignore[arg-type]
@@ -120,6 +121,9 @@ def _save(engine: Engine, doc: dict[str, object], expected: datetime | None) -> 
         yaml_str=_dump(doc),
         expected_updated_at=expected,
     )
+    stamp = written["updated_at"]
+    assert isinstance(stamp, datetime)
+    return _utc(stamp)
 
 
 def _grant(engine: Engine, tmp_path: Path, tool: str) -> bool:

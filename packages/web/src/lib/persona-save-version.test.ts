@@ -95,4 +95,27 @@ describe("versionedSaver", () => {
     await expect(onSave("b", null)).rejects.toThrow("network");
     await expect(onSave("c", null)).resolves.toBeUndefined();
   });
+
+  it("hands the editor the values a rebased save took, and moves to its stamp", async () => {
+    const taken = [{ path: ["tools"], value: ["datetime"], was: [] }];
+    const save = vi
+      .fn<
+        (
+          y: string,
+          a: string | null,
+          b: SaveBase | null,
+        ) => Promise<InlineSaveResult>
+      >()
+      .mockResolvedValueOnce({
+        saved: { yaml: "merged", updatedAt: "s2" },
+        taken,
+      })
+      .mockResolvedValueOnce({ saved: { yaml: "c", updatedAt: "s3" } });
+    const onSave = versionedSaver(save, LOADED);
+
+    await expect(onSave("b", null)).resolves.toEqual({ taken });
+    await onSave("c", null);
+
+    expect(save.mock.calls[1][2]).toEqual({ yaml: "merged", updatedAt: "s2" });
+  });
 });
