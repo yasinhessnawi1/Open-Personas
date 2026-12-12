@@ -5,7 +5,8 @@ When a user accepts a runtime tool-gap offer (T10), this service:
 1. Adds the tool to the persona's ``tools`` allow-list in the ``personas.yaml``
    TEXT column (the existing storage; NO migration — D-26-X-T12-turnlog-no-migration
    / T11 ruling). The mutation is targeted (re-serialise the YAML with the tool
-   appended); it does NOT re-index memory.
+   appended); it does NOT re-index memory. The read and the write are one transaction
+   holding the persona row's lock (R9-272), so a concurrent writer is never overwritten.
 2. Records the grant as a ``persona_self`` write in the versioned ``self_facts``
    store — append-only + rollback-capable (Spec 01). Per
    D-26-X-self-facts-consent-write-contract the write MUST pass ``force=True`` +
@@ -30,11 +31,11 @@ from persona.stores import SelfFactsStore
 from persona.stores.postgres import PostgresBackend
 from persona.tools import known_tool_names
 from persona.tools.mcp.catalog import known_mcp_server_names
-from sqlalchemy import select, update
+from sqlalchemy import update
 
 from persona_api.db.models import persona_complete
 from persona_api.db.models import personas as personas_t
-from persona_api.services.persona_service import load_persona_from_yaml
+from persona_api.services.persona_service import load_persona_from_yaml, lock_persona_yaml
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -71,6 +72,25 @@ def _is_valid_consent_target(tool_name: str) -> bool:
         server = parts[1] if len(parts) >= 2 else ""
         return bool(server) and server in known_mcp_server_names()
     return False
+
+
+def _with_tool(stored_yaml: str, tool_name: str, *, persona_id: str, owner_id: str) -> str | None:
+    """The persona YAML with ``tool_name`` appended to ``tools``, or ``None`` if already there.
+
+    Local work only (parse, append, dump, re-validate), since it runs under the row lock.
+    """
+    raw = yaml.safe_load(stored_yaml)
+    if not isinstance(raw, dict):
+        raise PersonaNotFoundError("persona yaml malformed", context={"id": persona_id})
+    tools = list(raw.get("tools") or [])
+    if tool_name in tools:
+        return None
+    new_yaml = yaml.safe_dump(
+        {**raw, "tools": [*tools, tool_name]}, sort_keys=False, allow_unicode=True
+    )
+    # Re-validate before persisting (fail fast on a malformed result).
+    load_persona_from_yaml(new_yaml, persona_id=persona_id, owner_id=owner_id)
+    return new_yaml
 
 
 def grant_tool_consent(
@@ -120,32 +140,18 @@ def grant_tool_consent(
             context={"tool": tool_name, "persona_id": persona_id},
         )
 
-    # Load the current YAML under the RLS scope.
+    # 1. Targeted allow-list mutation, persisted to the YAML column (no re-index). The read
+    #    and the write are one transaction holding the persona row's lock (R9-272): another
+    #    grant or a voice write waits for this commit and then reads it, and this waits for
+    #    theirs, so neither change is lost and a revoke committed first is never written back
+    #    from a stale read. Under the RLS scope, so only the owner's row can be read or locked.
     with rls_engine.begin() as conn:
-        row = (
-            conn.execute(
-                select(personas_t.c.yaml).where(personas_t.c.id == persona_id, persona_complete)
-            )
-            .mappings()
-            .first()
-        )
-    if row is None:
-        raise PersonaNotFoundError("persona not found", context={"id": persona_id})
-
-    raw = yaml.safe_load(str(row["yaml"]))
-    if not isinstance(raw, dict):
-        raise PersonaNotFoundError("persona yaml malformed", context={"id": persona_id})
-    tools = list(raw.get("tools") or [])
-    if tool_name in tools:
-        return False  # idempotent — already granted
-
-    # 1. Targeted allow-list mutation, persisted to the YAML column (no re-index).
-    tools.append(tool_name)
-    raw["tools"] = tools
-    new_yaml = yaml.safe_dump(raw, sort_keys=False, allow_unicode=True)
-    # Re-validate before persisting (fail fast on a malformed result).
-    load_persona_from_yaml(new_yaml, persona_id=persona_id, owner_id=owner_id)
-    with rls_engine.begin() as conn:
+        stored = lock_persona_yaml(conn, persona_id)
+        if stored is None:
+            raise PersonaNotFoundError("persona not found", context={"id": persona_id})
+        new_yaml = _with_tool(stored, tool_name, persona_id=persona_id, owner_id=owner_id)
+        if new_yaml is None:
+            return False  # idempotent: already granted, as of the latest commit
         result = conn.execute(
             update(personas_t)
             .where(personas_t.c.id == persona_id, persona_complete)
