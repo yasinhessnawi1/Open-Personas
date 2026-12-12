@@ -204,6 +204,20 @@ describe("ApprovalCard", () => {
     ).toBeTruthy();
   });
 
+  it("says the task carries on once background work runs again (R9-358)", () => {
+    const { getByText } = renderCard({
+      outcome: "approve",
+      status: "consumed",
+      note: "held_no_worker",
+    });
+    expect(getByText("Approved.")).toBeTruthy();
+    expect(
+      getByText(
+        "The action is done, and the task will carry on once background work is running again.",
+      ),
+    ).toBeTruthy();
+  });
+
   it("adds nothing for an approval whose task carried straight on", () => {
     const { container } = renderCard({
       outcome: "approve",

@@ -31,6 +31,7 @@ orchestration is testable against real stores with fakes for the edges.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from dataclasses import dataclass
 from enum import StrEnum
@@ -58,7 +59,7 @@ from persona.tasks import (
 from persona_runtime.interaction_scope import bind_interaction, reset_interaction
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
     from datetime import datetime
 
     from persona.approvals import ReplyInterpreter, ResolvedReply
@@ -189,8 +190,13 @@ class ApprovalResolver:
         executor: ActionExecutor,
         notifier: ApprovalNotifier,
         hold: TaskHold | None = None,
+        leg_worker_note: Callable[[], str | None] | None = None,
     ) -> None:
         self._hold = hold
+        # R9-358: asked only after an approved action ran and its next leg was queued; a note
+        # code when no live worker runs legs, else None. None here (every harness, and an
+        # edition with the presence check off): nothing is asked.
+        self._leg_worker_note = leg_worker_note
         self._approvals = approvals
         self._tasks = tasks
         self._checkpoints = checkpoints
@@ -401,6 +407,8 @@ class ApprovalResolver:
             now=now,
         )
         resumed, note = self._resume_or_hold(owner_id, proposal.task_id, reply, now)
+        if resumed:
+            note = await self._note_if_no_live_worker(proposal.task_id)
         _log.info(
             "approved action executed",
             proposal_id=proposal.proposal_id,
@@ -472,6 +480,29 @@ class ApprovalResolver:
                 return False, held_approval_note(reason)
         self._continuation.resume(owner_id, task_id, UserReply(reply=reply), now=now)
         return True, ""
+
+    async def _note_if_no_live_worker(self, task_id: str) -> str:
+        """The note for an approval whose leg was queued while no live worker runs legs (R9-358).
+
+        The action has run and the leg is queued by now, and neither is taken back: a worker
+        that comes back picks the leg up. This only decides whether the user is also told the
+        task carries on once background work is running again. A check that failed answers
+        ``None`` (it logged its own warning), so nothing extra is said. The check is blocking,
+        so it runs off the loop; anything it raises is logged and answered with no note, since
+        an approval that was carried out must never come back as an error.
+        """
+        if self._leg_worker_note is None:
+            return ""
+        try:
+            note = await asyncio.to_thread(self._leg_worker_note)
+        except Exception as exc:  # noqa: BLE001 - the approval ran; answer, never a 500
+            _log.warning(
+                "worker presence check after an approval failed ({error}); no note added",
+                task_id=task_id,
+                error=type(exc).__name__,
+            )
+            return ""
+        return note or ""
 
     def _write_resolution_checkpoint(
         self,
