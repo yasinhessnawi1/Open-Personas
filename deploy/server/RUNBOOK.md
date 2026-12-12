@@ -813,7 +813,7 @@ Expect chat latency to be the model provider's plus about 0.2 to 0.4 s of local 
 
 Voice and LiveKit run on an Azure VM (task T13; the requirements are
 `deploy/azure-voice/REQUIREMENTS.md`): a **Spot** Standard_D4as_v5, x86_64, Ubuntu 24.04, in
-germanywestcentral, with a static public IPv4 that survives an eviction. Its profile is
+belgiumcentral, with a static public IPv4 that survives an eviction. Its profile is
 `hosts/azure.env` (role `voice`): `bin/compose.sh` there runs `docker-compose.voice.yml`
 (voice, livekit, its own Caddy), `bin/deploy_voice.sh` deploys it and
 `bin/preflight_voice.sh` checks it. `bin/deploy.sh` and `bin/preflight.sh` refuse to run there,
@@ -1037,7 +1037,7 @@ On the VM, as deploy, in `/opt/open-persona/repo/deploy/server`, unless it says 
 | A3 | from an outside, non-admin address: `for p in 22 7880 8001 2375 5432 51820; do nc -vz -w3 <VM IPv4> $p; done` | all refused or timed out |
 | A4 | `curl -sS -o /dev/null -w '%{http_code}\n' https://voice.openpersonas.si/v1/voices; curl -sS -o /dev/null -w '%{http_code}\n' https://livekit.openpersonas.si/; echo \| openssl s_client -connect voice.openpersonas.si:443 -servername voice.openpersonas.si 2>/dev/null \| openssl x509 -noout -issuer` | `401`, `200`, a Let's Encrypt production issuer |
 | A5 | `sudo ss -ulpn \| grep 7882; sudo ss -ltnp \| grep -E ':(7880\|7881\|8001) '; sudo ufw status verbose` | listening; 8001 on 127.0.0.1; ufw allows 22 (admin CIDRs only), 80, 443, 7881/tcp, 7882/udp and nothing else |
-| A6 | `sudo wg show opvoice; bin/voicelink.sh check` here and on Oracle; from an outside host `nc -vz -w3 <Oracle IPv4> 6432` | handshake under 2 minutes; the median of 20 `SELECT 1` recorded (single digit ms expected); 6432 not reachable on Oracle's public address |
+| A6 | `sudo wg show opvoice; bin/voicelink.sh check` here and on Oracle; from an outside host `nc -vz -w3 <Oracle IPv4> 6432` | handshake under 2 minutes; the median of 20 `SELECT 1` recorded (single digit ms hoped for; Brussels to Frankfurt is not measured yet); 6432 not reachable on Oracle's public address |
 | A6b | `bin/voicelink.sh check` (the line `role persona_voice: ...`) | `rolsuper=False rolbypassrls=False member_of_persona_app=True`; then a call reads and writes (A9) |
 | A7 | `bin/compose.sh logs livekit \| grep -m1 'advertising node_ip'` | the VM's public IPv4 |
 | A8 | a real call in Chrome with `chrome://webrtc-internals` | the selected pair's remote candidate is the VM IPv4, port 7882, udp |

@@ -21,7 +21,7 @@ Decided (from the Oracle deployment plan, 2026-11-07):
 | Input | Value | Where it matters |
 |---|---|---|
 | `ORACLE_REGION` | `eu-frankfurt-1` (OCI Frankfurt): the api and Postgres | section 10 |
-| `AZURE_REGION` | `germanywestcentral` (Azure Frankfurt), chosen by the rule in section 10 | section 10 |
+| `AZURE_REGION` | `belgiumcentral` (Azure Brussels): the rule in section 10 chose `germanywestcentral`, which did not offer the VM size | section 10 |
 | `VOICE_HOST` | `voice.openpersonas.si` (`deploy/server/Caddyfile.voice:39`) | sections 1 and 5 |
 | `LIVEKIT_HOST` | `livekit.openpersonas.si` (`deploy/server/Caddyfile.voice:58`) | sections 1 and 5 |
 | `WEB_ORIGINS` | `https://openpersonas.si`, `https://app.openpersonas.si`, `https://www.openpersonas.si` (`deploy/server/env/voice.env.example:16`, read by `packages/voice/src/persona_voice/config.py:143`) | section 6 |
@@ -455,15 +455,22 @@ Rule: **choose `AZURE_REGION` to minimise the round trip to Postgres first, and 
 second**, because the database trips repeat inside every turn while the user's media trip is
 paid once per direction. Concretely:
 
-**Decision: `germanywestcentral` (Azure Frankfurt).** OCI `eu-frankfurt-1` and Azure Germany West
-Central are in the same metro, so the tunnel round trip should be a few milliseconds, paid many
-times per turn. The cost is the user's media path: Frankfurt to Oslo is roughly 20 to 30 ms each
-way instead of about 10 to 15 ms from Sweden Central, paid once per direction. Sweden Central or
-Norway East would cut that but put a Frankfurt to Scandinavia round trip on every database query,
-which is the worse trade. Confirm Dasv5 capacity in Germany West Central when provisioning.
+**First choice by the rule: `germanywestcentral` (Azure Frankfurt).** OCI `eu-frankfurt-1` and
+Azure Germany West Central are in the same metro, so the tunnel round trip should be a few
+milliseconds, paid many times per turn. The cost is the user's media path: Frankfurt to Oslo is
+roughly 20 to 30 ms each way instead of about 10 to 15 ms from Sweden Central, paid once per
+direction. Sweden Central or Norway East would cut that but put a Frankfurt to Scandinavia round
+trip on every database query, which is the worse trade.
 
-Acceptance A6 records the measured VM to Postgres round trip through the tunnel (expect single
-digit milliseconds; investigate anything above 10 ms), and A11 is the binding check.
+**What was built (2026-12-10): `belgiumcentral` (Azure Brussels).** When the VM was provisioned,
+Germany West Central did not offer Standard_D4as_v5 to the subscription, so the VM went to
+Belgium Central, which did. The rule above still stands: the database round trip now crosses
+from Brussels to Frankfurt instead of staying in one metro, and it has not been measured yet. Acceptance A6 measures it; if it is above 10 ms, moving the VM to
+Germany West Central once the size is offered there is the fix.
+
+Acceptance A6 records the measured VM to Postgres round trip through the tunnel (single digit
+milliseconds was the expectation for one metro; from Brussels it is a guess until measured;
+investigate anything above 10 ms), and A11 is the binding check.
 
 ## 11. Security summary
 
@@ -505,7 +512,7 @@ infrastructure is not accepted until they pass.
 
 ## 13. Open items for the owner and the code side
 
-1. Decided: `eu-frankfurt-1` and `germanywestcentral` (section 10); WireGuard plus `pglink` plus
+1. Decided: `eu-frankfurt-1` and, as built, `belgiumcentral` (section 10); WireGuard plus `pglink` plus
    `persona_voice` (4.4). Built by task T13: the orchestrator applies the Oracle side
    (WireGuard, `pglink`, the role), the infra session hands back this VM's IPv4, its
    WireGuard public key and the admin CIDRs (`deploy/server/RUNBOOK.md`, "Phase B: the voice host").
