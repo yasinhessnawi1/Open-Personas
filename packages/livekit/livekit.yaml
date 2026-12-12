@@ -64,5 +64,20 @@ rtc:
 # (PERSONA_VOICE_LIVEKIT_API_KEY / _API_SECRET), so tokens validate here.
 # key_file is set by the entrypoint at boot.
 
+# Room lifetime (R9-204). The keys are livekit-server's RoomConfig at the pinned
+# v1.13.1 (empty_timeout / departure_timeout, seconds). The agent ends its call
+# and deletes the room itself (a grace window after the caller leaves, a window
+# for a caller who never joins, and a maximum call length); these close any room
+# it misses. Before R9-204 there was no room section and the agent never left, so
+# a room once lived sixteen days.
+room:
+  # Nobody joined at all, not even the agent (it failed to start): five minutes.
+  # A call whose CALLER never joins is not this case: the agent is in the room, so
+  # to the server it is not empty; the agent ends that call itself
+  # (PERSONA_VOICE_CALLER_NEVER_JOINED_S, five minutes).
+  empty_timeout: 300
+  # Everyone left, the agent last: the server's own default, pinned so it is seen.
+  departure_timeout: 20
+
 logging:
   level: info

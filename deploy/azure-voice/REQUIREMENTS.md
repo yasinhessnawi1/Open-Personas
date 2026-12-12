@@ -352,7 +352,7 @@ Secrets and per-deployment settings:
 | `PERSONA_WEB_SEARCH_PROVIDER`, `PERSONA_WEB_SEARCH_API_KEY` | the voice tool set | `common.env.example:44-46` |
 | `PERSONA_RECALL_UNIFIED_ENABLED`, `PERSONA_RECALL_RERANK_ENABLED`, `PERSONA_CREDIT_MARKUP` | recall and billing | `common.env.example:59-62` |
 | `CREDITS_MAX_PER_DAY` | per-user daily cap, unprefixed | `config.py:47-55` |
-| Optional tuning, defaults are fine: `PERSONA_VOICE_LIVEKIT_TOKEN_TTL_S`, `PERSONA_VOICE_MAX_BILLABLE_CALL_MINUTES`, `PERSONA_VOICE_TURN_FIRST_AUDIO_TIMEOUT_S`, `PERSONA_VOICE_GREET_WARMUP_TIMEOUT_S`, `PERSONA_VOICE_GREET_TIMEOUT_S`, `PERSONA_VOICE_ASYNC_ARTIFACT_CONCURRENCY`, `PERSONA_SAFETY_*` | | `config.py:67,101,183-193`, `model/async_lane.py:51`, `packages/runtime/src/persona_runtime/safety_intercept.py:92` |
+| Optional tuning, defaults are fine: `PERSONA_VOICE_LIVEKIT_TOKEN_TTL_S`, `PERSONA_VOICE_MAX_BILLABLE_CALL_MINUTES`, `PERSONA_VOICE_CALLER_LEFT_GRACE_S`, `PERSONA_VOICE_MAX_CALL_MINUTES`, `PERSONA_VOICE_TURN_FIRST_AUDIO_TIMEOUT_S`, `PERSONA_VOICE_GREET_WARMUP_TIMEOUT_S`, `PERSONA_VOICE_GREET_TIMEOUT_S`, `PERSONA_VOICE_ASYNC_ARTIFACT_CONCURRENCY`, `PERSONA_SAFETY_*` | | `config.py:67,101,183-193`, `model/async_lane.py:51`, `packages/runtime/src/persona_runtime/safety_intercept.py:92` |
 
 The full list of names lives in `deploy/server/env/common.env.example` and
 `deploy/server/env/voice.env.example`; those files win over this table if they differ.

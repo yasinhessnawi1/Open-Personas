@@ -59,6 +59,7 @@ from persona_runtime.tier import tier_registry_from_env
 from sqlalchemy import text
 
 from persona_voice.agent.audit_sink import VoiceAuditSink, build_voice_audit_sink
+from persona_voice.agent.call_lifetime import AGENT_IDENTITY_PREFIX, CallLifetimeGuard
 from persona_voice.agent.language import (
     maybe_apply_stt_route,
     maybe_apply_tts_route,
@@ -454,6 +455,7 @@ class AgentSession:
         on_call_complete: Callable[[], None] | None = None,
         turn_billing_meter: VoiceTurnBillingMeter | None = None,
         billing_window: CallBillingWindow | None = None,
+        lifetime_guard: CallLifetimeGuard | None = None,
     ) -> None:
         self._voice_room = voice_room
         self._loop = loop
@@ -486,6 +488,10 @@ class AgentSession:
         # cannot bill the gap. ``None`` means unmetered wiring (a test, or a
         # session built without billing), and teardown then behaves as before.
         self._billing_window = billing_window
+        # R9-204: ends the call after its caller left for good, or at the time
+        # limit, through the same room deletion the credit cutoff uses. ``None``
+        # means nothing ends the call but the room (tests, and the pre-R9-204 shape).
+        self._lifetime_guard = lifetime_guard
         # Why this call ended (V9-D-5). The default is the honest fallback: the
         # room ended and we never saw the caller leave. Every other value is set
         # by the exit path that knows better, through ``mark_end_reason``
@@ -526,6 +532,10 @@ class AgentSession:
                 self._voice_room.set_participant_left_handler(
                     self._billing_window.note_participant_left
                 )
+            # R9-204: the lifetime guard hears joins and departures from the same
+            # moment, for the same reason.
+            if self._lifetime_guard is not None:
+                self._voice_room.set_presence_listener(self._lifetime_guard)
             # Prewarm the Silero ONNX session before the first frame
             # (D-V2-X-silero pillar #3 — never first-frame).
             await self._stt_seam.load()
@@ -536,6 +546,9 @@ class AgentSession:
             # active (best-effort — never breaks the call).
             if self._call_recorder is not None:
                 self._call_recorder.open()
+            # R9-204: arm the time limit, seeded with whoever joined before us.
+            if self._lifetime_guard is not None:
+                self._lifetime_guard.start(self._voice_room.remote_participants())
             # Greet-first (Spec 32 A3): kick turn 0 off the run() path so the
             # session immediately awaits disconnect while the persona greets.
             if self._greet is not None:
@@ -569,6 +582,11 @@ class AgentSession:
         RLS engine + releases the advisory lock). Every step is suppressed so one
         failing teardown never strands the others.
         """
+        # R9-204: stop the lifetime timers first, so neither can start a second end
+        # while this one runs, and no timer task outlives the call.
+        if self._lifetime_guard is not None:
+            with contextlib.suppress(Exception):
+                await self._lifetime_guard.aclose()
         # V10 (V10-D-4/5): cancel any in-flight async-artifact production FIRST,
         # so no off-turn task outlives the call (and none narrates into a torn-down
         # orchestrator). Best-effort, like every teardown step.
@@ -1231,7 +1249,7 @@ async def build_agent_session(
         api_secret=config.livekit_api_secret.get_secret_value(),
         livekit_url=config.livekit_url,
         session_id=session_id,
-        user_id=f"agent:{session_id}",
+        user_id=f"{AGENT_IDENTITY_PREFIX}{session_id}",
         persona_id=persona_id,
         conversation_id=conversation_id,
         ttl_s=config.livekit_token_ttl_s,
@@ -1246,7 +1264,7 @@ async def build_agent_session(
     # run() unblocks → ``_teardown``). Reached only through the REAL deduct chain.
     _cutoff_room_name = agent_token.room_name
 
-    async def _delete_room_on_exhaustion() -> None:
+    async def _delete_call_room() -> None:
         lk = api.LiveKitAPI(
             config.livekit_url,
             config.livekit_api_key.get_secret_value(),
@@ -1305,7 +1323,7 @@ async def build_agent_session(
     if config.is_cloud:
         turn_billing_meter.set_on_exhausted(
             VoiceExhaustionCutoff(
-                delete_room=_delete_room_on_exhaustion,
+                delete_room=_delete_call_room,
                 speak_notice=_speak_exhaustion_notice,
                 on_fallback=ended.set,
                 on_triggered=_note_exhausted,
@@ -1364,6 +1382,34 @@ async def build_agent_session(
         finally:
             eng.dispose()
 
+    # R9-204: the call ends on its own when the caller left for good (after a grace
+    # window a reload can rejoin inside) or at the time limit, through the same room
+    # deletion as the credit cutoff, so teardown finalises the record and the bill
+    # exactly once. The closing line at the limit is a fixed line (no model, no turn
+    # meter). Every edition: an abandoned room holds resources on any deployment.
+    def _note_max_duration() -> None:
+        if agent_session_holder:
+            # The house ended the call, not the caller; no reason of its own exists
+            # in the stored vocabulary, and 'shutdown' is the house ending a call.
+            agent_session_holder[0].mark_end_reason("shutdown")
+
+    lifetime_guard = CallLifetimeGuard(
+        call_id=call_record_id,
+        delete_room=_delete_call_room,
+        on_ended=ended.set,
+        speak_line=loop.speak_fixed_line,
+        # No reply in flight, so the line cannot cut one off.
+        floor_is_free=lambda: (
+            orchestrator.state in (ConversationalState.LISTENING, ConversationalState.USER_SPEAKING)
+        ),
+        on_max_duration=_note_max_duration,
+        # The closing line plays out before the room is deleted.
+        wait_for_playout=voice_room.wait_for_outbound_playout,
+        caller_left_grace_s=config.caller_left_grace_s,
+        caller_never_joined_s=config.caller_never_joined_s,
+        max_call_s=config.max_call_minutes * 60,
+    )
+
     # mcp_clients accumulated by build_default_toolbox are closed at teardown.
     agent_session = AgentSession(
         voice_room=voice_room,
@@ -1385,6 +1431,7 @@ async def build_agent_session(
         on_call_complete=_on_call_complete,
         turn_billing_meter=turn_billing_meter,
         billing_window=billing_window,
+        lifetime_guard=lifetime_guard,
     )
     agent_session_holder.append(agent_session)
     return agent_session
