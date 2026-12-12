@@ -41,6 +41,12 @@ def generation_cost_cents(
     A cost the call reported or that its token usage prices is returned unchanged. Only
     the per-image registry fallback is scaled, by ``len(result.images)``. ``unpriced``
     comes back as ``(0.0, "unpriced")`` and the caller keeps its floor.
+
+    The per-token leg runs with its unpriced warning off (R9-351). A miss there is not an
+    unpriced charge: the per-image row prices it next, and when that misses too every
+    caller logs its own "billed at the floor" warning naming the provider and model. Left
+    on, a priced Cloudflare avatar logged "turn recorded unpriced" in the same second its
+    ledger row recorded the price. The price itself is unchanged.
     """
     cost_cents, basis = compute_turn_cost(
         provider=result.provider,
@@ -49,6 +55,7 @@ def generation_cost_cents(
         completion_tokens=result.completion_tokens,
         actual_cost_usd=result.cost_usd,
         source=cost_source,
+        warn_unpriced=False,
     )
     if basis != "unpriced":
         return cost_cents, basis

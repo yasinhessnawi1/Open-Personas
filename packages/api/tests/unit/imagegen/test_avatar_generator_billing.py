@@ -12,13 +12,17 @@ reports the charged cost to the job meter.
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
+from loguru import logger as _loguru_logger
 from persona.imagegen import ContentRejectedError, GeneratedImage, GenerationResult
 from persona_api.imagegen import service as imagegen_service
 from persona_api.imagegen.service import ImagegenAvatarGenerator
 from persona_api.services import avatar_billing, persona_service
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 _OWNER = "u_bill"
 _PERSONA = "persona_bill"
@@ -278,6 +282,71 @@ def test_an_avatar_call_that_returned_two_images_costs_twice_one() -> None:
     assert two is not None
     assert two.cost_cents == pytest.approx(2 * one.cost_cents), "two avatar images billed as one"
     assert ledger.deducts[-1]["amount"] == 9
+
+
+@pytest.fixture
+def captured_warnings(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
+    """Every WARNING logged while the test runs, with the warn-once guard emptied.
+
+    ``compute_turn_cost`` warns once per (provider, model) per process, so a pair another
+    test already warned about would stay silent here and hide the warning under test.
+    """
+    from persona_runtime import cost as cost_module
+
+    monkeypatch.setattr(cost_module, "_warned_unpriced", set())
+    captured: list[str] = []
+    sink_id = _loguru_logger.add(lambda msg: captured.append(str(msg)), level="WARNING")
+    try:
+        yield captured
+    finally:
+        _loguru_logger.remove(sink_id)
+
+
+def _cloudflare_avatar() -> GenerationResult:
+    """The production avatar of R9-351: Cloudflare flux, no tokens and no reported cost."""
+    return _generation(cost_usd=None).model_copy(
+        update={
+            "provider": "cloudflare",
+            "model": "@cf/black-forest-labs/flux-1-schnell",
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+        }
+    )
+
+
+def test_a_priced_cloudflare_avatar_logs_no_unpriced_warning(
+    captured_warnings: list[str],
+) -> None:
+    """R9-351: the avatar's ledger row was priced from the registry, and in the same second
+    the per-token leg logged "no pricing metadata; turn recorded unpriced" for it. The
+    charge was priced, so the warning was false, and it trains a reader to skip the line
+    that matters for a chat model."""
+    charge, ledger = _bill(_cloudflare_avatar())
+
+    assert [line for line in captured_warnings if "no pricing metadata" in line] == []
+    assert [line for line in captured_warnings if "billed at the floor" in line] == []
+    # The ledger row is exactly what production wrote before the fix: no change in pay.
+    assert charge is not None
+    deduct = ledger.deducts[-1]
+    assert deduct["reason"] == "avatar_gen:estimate_static"
+    assert deduct["cost_basis"] == "estimate_static"
+    assert deduct["cost_cents"] == pytest.approx(0.06336)
+    assert deduct["amount"] == 1
+
+
+def test_an_avatar_no_row_can_price_still_says_so(captured_warnings: list[str]) -> None:
+    """NVIDIA publishes no per-image price, so its avatar floors and the gap stays loud,
+    named by the avatar's own warning rather than the per-token leg's."""
+    unpriced = _cloudflare_avatar().model_copy(
+        update={"provider": "nvidia", "model": "nvidia/flux.2-klein-4b"}
+    )
+    charge, ledger = _bill(unpriced)
+
+    assert charge is not None
+    assert ledger.deducts[-1]["reason"] == "avatar_gen:unpriced"
+    floor_lines = [line for line in captured_warnings if "avatar billed at the floor" in line]
+    assert len(floor_lines) == 1
+    assert "nvidia/flux.2-klein-4b" in floor_lines[0]
 
 
 def test_an_avatar_actual_for_the_whole_call_is_not_multiplied() -> None:
