@@ -4,6 +4,10 @@ Drives the real app with a fake verifier + scripted loop + a LOW per-minute
 message limit, and asserts the (limit+1)th request is 429 with X-RateLimit-*
 headers, while allowed responses carry the headers too. Also exercises the
 PostgresRateLimitStore (backend="postgres") against the real buckets table.
+
+The limiter's clock is held at one instant (R9-356): on the wall clock the
+minute could turn between the third and fourth request, and the fourth then
+opened a fresh window and got 200.
 """
 
 from __future__ import annotations
@@ -29,6 +33,10 @@ if TYPE_CHECKING:
     from tests.conftest import HashEmbedder384
 
 pytestmark = pytest.mark.integration
+
+# Mid-minute, so the held window resets 30 seconds later (R9-356).
+_HELD = datetime(2026, 5, 28, 12, 0, 30, tzinfo=UTC)
+_HELD_RESET = int(datetime(2026, 5, 28, 12, 1, 0, tzinfo=UTC).timestamp())
 
 _YAML = """\
 schema_version: "1.0"
@@ -97,6 +105,9 @@ def client(
         app.state.verify_token = _verify
         app.state.embedder = embedder
         app.state.build_conversation_loop = _build_loop
+        # Same Postgres store and limits, but every check reads one instant,
+        # so all four messages count in one window (R9-356).
+        app.state.rate_limiter = app.state.rate_limiter.with_clock(lambda: _HELD)
         # Drop the lifespan-installed TierRegistry so the persona-detail
         # capabilities surface doesn't lazily instantiate a real chat backend
         # (AuthenticationError("missing API key") on CI without ANTHROPIC_API_KEY).
@@ -133,16 +144,17 @@ def test_exceeding_message_limit_returns_429_with_headers(
 ) -> None:
     c, uid, conv = client
     h = {"Authorization": f"Bearer {uid}"}
-    # limit is 3: first 3 allowed, 4th → 429
-    for i in range(3):
+    # limit is 3 and the clock is held: exactly the 4th is refused with 429
+    for i, remaining in enumerate(["2", "1", "0"]):
         r = c.post(f"/v1/conversations/{conv}/messages", json={"content": f"m{i}"}, headers=h)
         assert r.status_code == 200, f"request {i} unexpectedly {r.status_code}"
         assert r.headers["X-RateLimit-Limit"] == "3"
-        assert "X-RateLimit-Remaining" in r.headers
-        assert "X-RateLimit-Reset" in r.headers
+        assert r.headers["X-RateLimit-Remaining"] == remaining
+        assert r.headers["X-RateLimit-Reset"] == str(_HELD_RESET)
     r = c.post(f"/v1/conversations/{conv}/messages", json={"content": "over"}, headers=h)
     assert r.status_code == 429
     assert r.json()["error"] == "rate_limit_exceeded"
     assert r.headers["X-RateLimit-Limit"] == "3"
     assert r.headers["X-RateLimit-Remaining"] == "0"
-    assert "Retry-After" in r.headers
+    assert r.headers["X-RateLimit-Reset"] == str(_HELD_RESET)
+    assert r.headers["Retry-After"] == "30"
