@@ -22,12 +22,14 @@ anything. The handler then leaves the marker where it was and re-raises, so A0's
 re-queues the job with backoff under :data:`SYNTHESIS_RETRY`. On the run that policy would
 dead-letter, the handler gives up on the window instead: it advances the marker and logs one
 WARNING (ids, window bounds and attempt, no text), so one poisoned window cannot hold a
-conversation's synthesis for ever. Every run of the job bills under the job's one key, so
-the ledger's ``ON CONFLICT`` gate keeps the first run's charge and a retry of the SAME job
-charges nothing. A later turn's job has its own key (the message count is in it): if it runs
-while the window is still unread, it reads that window again and bills its own run in full.
-That second charge for the window is an open pay question for the owner (R9-254 review),
-pinned by ``test_a_later_turns_job_does_not_charge_the_unread_window_again``.
+conversation's synthesis for ever.
+
+**One charge per window: the run that closes it (R9-254).** A run that leaves its window
+for retry is not billed. The run that closes the window is: a readable run, or the give-up
+run. A later turn's job has its own billing key (the message count is in it), and while a
+window is unread that job reads it again and bills its own run in full; billing the failed
+run too would charge the window twice. A provider error bills nothing either, so the two
+kinds of failed run are treated alike.
 """
 
 from __future__ import annotations
@@ -251,8 +253,9 @@ class SynthesisHandler:
         # Spec M3 (T5): owner-bill the extractor's real cost, keyed on the job's own
         # idempotency key so a re-delivered synthesis re-runs the extractor and hits the
         # same ON CONFLICT gate instead of charging twice. Outside the connection block
-        # (see ``billable`` above); fail-soft inside the helper.
-        if billable is not None:
+        # (see ``billable`` above); fail-soft inside the helper. A run that leaves its
+        # window for retry is not billed (R9-254): the run that closes the window is.
+        if billable is not None and not retry_later:
             bill_background_llm(
                 credits_policy=self._credits_policy,
                 rls_engine=self._rls_engine,
@@ -269,9 +272,7 @@ class SynthesisHandler:
                 floor=self._floor,
             )
 
-        # R9-254: an unreadable window is retried by the executor (billed above under the
-        # job's one key, so a retry of this job hits the ON CONFLICT gate and charges
-        # nothing more; a later turn's job is keyed apart, see the module docstring).
+        # R9-254: an unreadable window is retried by the executor, unbilled (see above).
         if unreadable is not None and retry_later:
             raise unreadable
 

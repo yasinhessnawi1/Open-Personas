@@ -402,9 +402,8 @@ async def test_the_registered_retry_policy_bounds_the_retries_of_a_poisoned_wind
 
 @pytest.mark.asyncio
 async def test_the_user_is_charged_at_most_once_for_the_window() -> None:
-    """Today one run per window is charged, unparseable or not. A retry after a parse
-    failure re-runs the model under the SAME billing key, so the ledger's ON CONFLICT gate
-    keeps the first attempt's row: the one today's single run would have written."""
+    """One run per window is charged: the one that closes it. The runs that left the
+    window for retry are not billed, so the ledger holds the closing run's cost."""
     backend = _ScriptedBackend(
         [(_CUT_OFF, _MAX_TOKENS, 0.02), ("still not json", 40, 0.03), (_ONE_FACT, 80, 0.01)]
     )
@@ -416,12 +415,35 @@ async def test_the_user_is_charged_at_most_once_for_the_window() -> None:
             await handler.handle(_payload(), _Context(attempt=attempt))
     await handler.handle(_payload(), _Context(attempt=3))
 
-    assert {a["billing_key"] for a in policy.attempts} == {synthesis_idempotency_key(_payload())}
+    assert [a["billing_key"] for a in policy.attempts] == [synthesis_idempotency_key(_payload())]
     assert len(policy.ledger) == 1, "the window was charged more than once"
     (charged,) = policy.ledger.values()
-    assert charged["cost_cents"] == pytest.approx(2.0), "not the first run's (today's) cost"
+    assert charged["cost_cents"] == pytest.approx(1.0), "not the closing run's cost"
     assert charged["reason"].startswith("synthesis:")
     assert repo.advanced == [3]
+
+
+@pytest.mark.asyncio
+async def test_a_window_given_up_on_is_charged_for_the_give_up_run_only() -> None:
+    """Three unreadable runs: the first two leave the window for retry and are not billed,
+    the third closes it (gives up) and is the one charge."""
+    backend = _ScriptedBackend(
+        [(_CUT_OFF, _MAX_TOKENS, 0.02), ("still not json", 40, 0.03), ("nor this", 40, 0.04)]
+    )
+    store, repo, policy = _MemoryStore(), _Repo(), _OnConflictPolicy()
+    handler = _handler(backend, store, repo, policy=policy)
+
+    for attempt in (1, 2):
+        with pytest.raises(ExtractionOutputError):
+            await handler.handle(_payload(), _Context(attempt=attempt))
+    assert policy.attempts == []
+    await handler.handle(_payload(), _Context(attempt=3))
+
+    assert list(policy.ledger) == [synthesis_idempotency_key(_payload())]
+    (charged,) = policy.ledger.values()
+    assert charged["cost_cents"] == pytest.approx(4.0)
+    assert repo.advanced == [3]
+    assert store.merges == []
 
 
 class _GrowingRepo(_Repo):
@@ -452,14 +474,6 @@ def _payload_at(high_water_mark: int) -> SynthesisJobPayload:
     )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Open pay question for the owner (R9-254 review): the next turn's job re-reads the"
-        " unread window and bills it under its own key. Keeping one charge per window means"
-        " not billing a run that leaves its window for retry, which changes what users pay."
-    ),
-)
 @pytest.mark.asyncio
 async def test_a_later_turns_job_does_not_charge_the_unread_window_again() -> None:
     """Job A (3 messages) is cut off on attempt 1 and left for retry. The user finishes
