@@ -8,12 +8,15 @@ otherwise unchanged.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 import pytest
 from _fakes import FakeStore, ScriptedBackend  # type: ignore[import-not-found]
+from persona.autonomy import AUTONOMY_LOGICAL_ID, AUTONOMY_METADATA_KEY
 from persona.backends import BackendConfig, ChatResponse
 from persona.backends.types import TokenUsage
+from persona.schema.chunks import ChunkProvenance, PersonaChunk, WriteSource
 from persona.schema.persona import Persona, PersonaIdentity
 from persona.schema.tools import ToolResult
 from persona.skills import SkillInjector
@@ -154,3 +157,42 @@ class TestDedup:
         assert len([e for e in events if e.type == "asking_user"]) == 1  # deduped
         ask_steps = [s for s in run.steps if s.type is StepType.ASK_USER]  # type: ignore[attr-defined]
         assert len(ask_steps) == 2  # both still consume a step
+
+
+class TestAutonomyChainRead:
+    @pytest.mark.asyncio
+    async def test_the_learned_level_is_read_without_embeddings(self) -> None:
+        """R9-208: the autonomy chain is metadata, so the run reads it without vectors.
+
+        The persona's default is cautious (cap 5); the learned chain says decisive (cap 1). The
+        cap that applies is still the learned one, so the read answers what it always did.
+        """
+        script = [
+            _resp("[ASK_USER] First question?"),
+            _resp("[ASK_USER] Second different question?"),
+            _resp("[FINAL] done"),
+        ]
+        loop = _make_loop(script, persona=_persona("cautious"))
+        self_facts: FakeStore = loop._stores["self_facts"]  # type: ignore[assignment]  # noqa: SLF001
+        self_facts._all.append(_learned("decisive"))  # noqa: SLF001
+
+        _run_obj, events = await _run(loop, "t")
+
+        assert len([e for e in events if e.type == "asking_user"]) == 1
+        assert self_facts.get_all_asks == [(True, False)]
+
+
+def _learned(level: str) -> PersonaChunk:
+    now = datetime(2026, 12, 12, 9, 0, tzinfo=UTC)
+    return PersonaChunk(
+        id="astrid::self_facts::autonomy",
+        text=f"autonomy {level}",
+        metadata={AUTONOMY_METADATA_KEY: level},
+        created_at=now,
+        provenance=ChunkProvenance(
+            source=WriteSource.PERSONA_SELF,
+            logical_id=AUTONOMY_LOGICAL_ID,
+            version=1,
+            written_at=now,
+        ),
+    )

@@ -29,7 +29,13 @@ class _SpyStore:
         self.calls.append("write")
         self.chunks.extend(chunks)
 
-    def get_all(self, persona_id: str, *, include_superseded: bool = False) -> list[PersonaChunk]:
+    def get_all(
+        self,
+        persona_id: str,
+        *,
+        include_superseded: bool = False,
+        include_embeddings: bool = True,  # noqa: ARG002 - R9-208, a fake holds no vectors
+    ) -> list[PersonaChunk]:
         self.calls.append("get_all")
         return list(self.chunks)
 

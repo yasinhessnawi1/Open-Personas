@@ -51,8 +51,13 @@ class _FailingStore:
     def __init__(self, store: EpisodicStore) -> None:
         self._store = store
 
-    def get_all(self, persona_id: str) -> list[PersonaChunk]:
-        return self._store.get_all(persona_id)
+    def get_all(
+        self,
+        persona_id: str,
+        *,
+        include_embeddings: bool = True,
+    ) -> list[PersonaChunk]:
+        return self._store.get_all(persona_id, include_embeddings=include_embeddings)
 
     def remove_documents(self, persona_id: str, doc_ids: list[str]) -> None:  # noqa: ARG002
         msg = "the memory store is unavailable"

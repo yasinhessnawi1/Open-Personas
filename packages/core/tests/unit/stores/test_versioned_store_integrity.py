@@ -105,7 +105,13 @@ class _IdKeyedBackend:
                 update={"provenance": chunk.provenance.model_copy(update={"superseded_by": target})}
             )
 
-    def get_all(self, *, persona_id: str, store_kind: str) -> list[PersonaChunk]:
+    def get_all(
+        self,
+        *,
+        persona_id: str,
+        store_kind: str,
+        include_embeddings: bool = True,  # noqa: ARG002 - R9-208, a fake holds no vectors
+    ) -> list[PersonaChunk]:
         return list(self._bucket(persona_id, store_kind).values())
 
     def get_by_logical_ids(

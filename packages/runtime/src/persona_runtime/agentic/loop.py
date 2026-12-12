@@ -440,7 +440,10 @@ class AgenticLoop:
         self._summary_failures = 0
         level = resolve_autonomy(
             self._persona,
-            self._stores["self_facts"].get_all(persona_id, include_superseded=True),
+            # A chain read of metadata; the vectors stay in the database (R9-208).
+            self._stores["self_facts"].get_all(
+                persona_id, include_superseded=True, include_embeddings=False
+            ),
         )
         self._question_cap = policy_for(level).questions_per_run
         run_id = ""  # set once we build the Run below

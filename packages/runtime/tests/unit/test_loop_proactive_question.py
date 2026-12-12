@@ -14,8 +14,10 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 from _fakes import FakeStore, ScriptedBackend, ScriptedRound  # type: ignore[import-not-found]
+from persona.autonomy import AUTONOMY_LOGICAL_ID, AUTONOMY_METADATA_KEY
 from persona.backends import BackendConfig
 from persona.history import ConversationHistoryManager
+from persona.schema.chunks import ChunkProvenance, PersonaChunk, WriteSource
 from persona.schema.conversation import Conversation, ConversationMessage
 from persona.schema.persona import Persona, PersonaIdentity
 from persona.schema.tools import ToolResult
@@ -273,3 +275,38 @@ class TestMemoryRecallEmission:
 
         assert [e for e in events if e.type == "asking_user"]
         assert not [e for e in events if e.type == "memory_recall"]
+
+
+class TestAutonomyChainRead:
+    @pytest.mark.asyncio
+    async def test_the_learned_level_is_read_without_embeddings(self) -> None:
+        """R9-208: the autonomy chain is metadata, so the turn reads it without vectors.
+
+        The persona's default is cautious, which asks on a vague scope; the learned chain says
+        decisive, which does not. The turn still follows the learned level.
+        """
+        backend = ScriptedBackend([ScriptedRound(text="Here is a draft.")])
+        loop, stores = _make_loop(backend, persona=_persona("cautious"))
+        stores["self_facts"]._all.append(_learned("decisive"))  # noqa: SLF001
+
+        _chunks, events = await _collect(loop, _conv(), "draft a complaint")
+
+        assert not [e for e in events if e.type == "asking_user"]
+        assert backend.chat_stream_calls == 1
+        assert stores["self_facts"].get_all_asks == [(True, False)]
+
+
+def _learned(level: str) -> PersonaChunk:
+    now = datetime(2026, 12, 12, 9, 0, tzinfo=UTC)
+    return PersonaChunk(
+        id="astrid::self_facts::autonomy",
+        text=f"autonomy {level}",
+        metadata={AUTONOMY_METADATA_KEY: level},
+        created_at=now,
+        provenance=ChunkProvenance(
+            source=WriteSource.PERSONA_SELF,
+            logical_id=AUTONOMY_LOGICAL_ID,
+            version=1,
+            written_at=now,
+        ),
+    )

@@ -81,9 +81,12 @@ class _Store:
     chunks: list[_Chunk]
     fail: bool = False
     removed: list[list[str]] = field(default_factory=list)
+    #: ``include_embeddings`` of every read (R9-208).
+    asked: list[bool] = field(default_factory=list)
 
-    def get_all(self, persona_id: str) -> list[_Chunk]:
+    def get_all(self, persona_id: str, *, include_embeddings: bool = True) -> list[_Chunk]:
         assert persona_id == _PERSONA
+        self.asked.append(include_embeddings)
         return list(self.chunks)
 
     def remove_documents(self, persona_id: str, doc_ids: list[str]) -> None:
@@ -135,6 +138,18 @@ def _recording_plan(
         return list(late)
 
     return MemoryForgetPlan(durable=durable, record=_record)  # type: ignore[arg-type]
+
+
+def test_the_forget_reads_the_store_without_embeddings() -> None:
+    """R9-208: the forget needs ids and metadata, so it leaves the vectors in the database."""
+    engine = _Engine()
+    store = _Store(chunks=[_stamped("s1"), _stamped("s2"), _stamped("other", "c2")])
+
+    _delete(engine, store)
+
+    assert store.removed == [["s1", "s2"]]
+    assert {c.id for c in store.chunks} == {"other"}
+    assert store.asked == [False]
 
 
 def test_a_failed_episodic_forget_leaves_the_conversation_for_a_retry() -> None:

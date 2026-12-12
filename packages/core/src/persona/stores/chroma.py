@@ -362,7 +362,18 @@ class ChromaBackend:
 
     # -- read ---------------------------------------------------------------
 
-    def get_all(self, *, persona_id: str, store_kind: str) -> list[PersonaChunk]:
+    def get_all(
+        self,
+        *,
+        persona_id: str,
+        store_kind: str,
+        include_embeddings: bool = True,  # noqa: ARG002 - nothing to leave out here (R9-208)
+    ) -> list[PersonaChunk]:
+        """Every chunk of the kind, all versions.
+
+        Chroma returns vectors only when ``include`` names them, and this read never does, so
+        ``include_embeddings`` has nothing to leave out. It is accepted for the protocol.
+        """
         collection = self._collection(persona_id, store_kind)
         raw = collection.get(include=["documents", "metadatas"])
         return _materialise_get(raw)

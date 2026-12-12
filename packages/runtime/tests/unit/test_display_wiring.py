@@ -27,7 +27,13 @@ def _chunk(cid: str, *, band: int = 0, member_ids: tuple[str, ...] = ()) -> Pers
 
 
 class _EmptyStore:
-    def get_all(self, persona_id: str, *, include_superseded: bool = False) -> list[PersonaChunk]:
+    def get_all(
+        self,
+        persona_id: str,
+        *,
+        include_superseded: bool = False,
+        include_embeddings: bool = True,  # noqa: ARG002 - R9-208, a fake holds no vectors
+    ) -> list[PersonaChunk]:
         return []
 
     def query(self, persona_id: str, q: str, top_k: int) -> list[PersonaChunk]:

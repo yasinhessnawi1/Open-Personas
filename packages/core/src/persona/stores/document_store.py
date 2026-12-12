@@ -150,9 +150,11 @@ class DocumentStore:
         enumerate every attached document, not just the chunks retrieved
         this turn.
         """
+        # Text and metadata only; the vectors stay in the database (R9-208).
         results = self._backend.get_all(
             persona_id=conversation_id,
             store_kind=DOCUMENT_STORE_KIND,
+            include_embeddings=False,
         )
         return [DocumentChunk.from_persona_chunk(c) for c in results]
 
@@ -165,7 +167,9 @@ class DocumentStore:
         deleted (co-landing with Spec 13's T12 image-cascade per
         D-14-X-cascade-coordination).
         """
-        existing = self._backend.get_all(persona_id=conversation_id, store_kind=DOCUMENT_STORE_KIND)
+        existing = self._backend.get_all(
+            persona_id=conversation_id, store_kind=DOCUMENT_STORE_KIND, include_embeddings=False
+        )
         self._backend.delete_persona(conversation_id, DOCUMENT_STORE_KIND)
         return len(existing)
 
@@ -191,6 +195,7 @@ class DocumentStore:
         all_chunks = self._backend.get_all(
             persona_id=conversation_id,
             store_kind=DOCUMENT_STORE_KIND,
+            include_embeddings=False,
         )
         prefix = f"{conversation_id}::{DOCUMENT_STORE_KIND}::{doc_ref}::"
         matching_ids = [c.id for c in all_chunks if c.id.startswith(prefix)]
