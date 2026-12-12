@@ -353,7 +353,8 @@ async def test_a_call_nobody_joined_ends_after_the_window_and_is_billed_as_befor
     is a committed turn, so the billable window's end is the greeting (R9-202),
     not the moment the call ends. Before the never joined window the same call ran
     to the two hour limit; it was billed the greeting's seconds then, and it is
-    billed the same seconds now that it ends after five minutes.
+    billed the same seconds now that it ends after five minutes. That holds when
+    the greeting committed a turn; the next test pins the case where it did not.
     """
     billed: list[list[int]] = []
     for end_after_s, fire in ((_NEVER_JOINED_S, _NEVER_JOINED_S), (_MAX_S, _MAX_S)):
@@ -378,3 +379,33 @@ async def test_a_call_nobody_joined_ends_after_the_window_and_is_billed_as_befor
         assert (row.ended_at - row.started_at).total_seconds() == end_after_s
 
     assert billed == [[8], [8]]
+
+
+async def test_a_call_nobody_joined_whose_greeting_failed_is_billed_the_window() -> None:
+    """The one charge R9-204 lowers: no caller, and no committed turn either.
+
+    When the greeting fails (the model call errors, or no audio comes out) no turn
+    is ever committed, so the billable window has no end of its own and the bill
+    falls back to the wall clock. Before the never joined window that call ran to
+    the two hour limit and was billed all of it; now it ends after five minutes
+    and is billed those five minutes.
+    """
+    billed: list[list[int]] = []
+    for end_after_s, fire in ((_NEVER_JOINED_S, _NEVER_JOINED_S), (_MAX_S, _MAX_S)):
+        h = _Harness(present=[])
+        task = await h.start()
+        h.clock.advance(end_after_s)  # no note_turn_committed: the greeting failed
+        if fire == _MAX_S:
+            # The pre-change shape: no never joined window, the time limit ends it.
+            for s_, fut in h.timers.pending:
+                if s_ == _NEVER_JOINED_S:
+                    fut.cancel()
+        await h.timers.fire(fire)
+        await asyncio.wait_for(task, timeout=5)
+        assert h.events.count("delete_room") == 1
+        assert h.spoken == []
+        assert _lifetime_tasks() == []
+        billed.append(h.meter.infra_billed)
+        assert h.row().duration_s == end_after_s
+
+    assert billed == [[int(_NEVER_JOINED_S)], [int(_MAX_S)]]
