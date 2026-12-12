@@ -305,18 +305,24 @@ def _remember_voice_by_provider(
     ``None``), unaffected.
 
     Idempotent + churn-free, mirroring :func:`_guard_safety`'s shape: a
-    voiceless persona, or one whose merged memory already matches what the
+    voiceless persona with no stored memory, or one whose merged memory already matches what the
     incoming YAML itself declares, is returned unchanged (same object, same
     YAML string) — only an actual new fact (a new pick, or memory recovered
     from the stored row that the incoming YAML didn't carry) triggers a
     re-dump.
+
+    R9-359: where the stored map and the incoming one disagree, the stored entry wins. The
+    editor has no control for this map; it sends back the copy it loaded, which a
+    ``set_voice`` since may have made stale. Its one fact here is the voice it saves, which
+    still wins for that voice's provider. A voiceless save keeps the stored map too.
     """
     voice = persona.identity.voice
-    if voice is None:
+    if voice is None and not stored_by_provider:
         return persona, yaml_str
     declared = persona.identity.voice_by_provider or {}
-    merged = {**(stored_by_provider or {}), **declared}
-    updated = {**merged, voice.provider: voice.voice_id}
+    updated = {**declared, **(stored_by_provider or {})}
+    if voice is not None:
+        updated[voice.provider] = voice.voice_id
     if updated == declared:
         return persona, yaml_str
     remembered_identity = persona.identity.model_copy(update={"voice_by_provider": updated})
@@ -498,17 +504,20 @@ def update_persona(
     in the database — not just what the PATCH body happens to declare (the
     manual re-pick path's PATCH usually declares none, which previously
     clobbered the memory instead of merging into it).
+
+    R9-359: that read holds the row's lock (:func:`lock_persona_yaml`), so a ``set_voice``,
+    a tool grant or another save waits for this commit, and this waits for theirs, then
+    reads what they wrote. Every field of the document is the editor's and is written as
+    sent (last write wins), except the voice memory, where the stored entries win.
     """
     persona = load_persona_from_yaml(yaml_str, persona_id=persona_id, owner_id=owner_id)
     persona, yaml_str = _guard_safety(persona, yaml_str)
     persona, yaml_str = _guard_default_capabilities(persona, yaml_str)
     with rls_engine.begin() as conn:
-        current = conn.execute(
-            select(personas_t.c.yaml).where(personas_t.c.id == persona_id, persona_complete)
-        ).first()
-        if current is None:
+        stored = lock_persona_yaml(conn, persona_id)
+        if stored is None:
             raise PersonaNotFoundError("persona not found", context={"id": persona_id})
-        stored_by_provider = _stored_voice_by_provider(current[0])
+        stored_by_provider = _stored_voice_by_provider(stored)
         persona, yaml_str = _remember_voice_by_provider(
             persona, yaml_str, stored_by_provider=stored_by_provider
         )
