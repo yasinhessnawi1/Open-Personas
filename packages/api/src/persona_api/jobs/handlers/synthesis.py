@@ -15,6 +15,15 @@ enqueue-time message count, so a continued conversation re-keys to a new job).
 The concrete ``Synthesizer`` (extractor on the small/mid tier, entity registry,
 graph store) is composed at the worker root (T8c); this handler depends only on the
 ``SynthesisRunner`` + ``SynthesisRepository`` ports, so it is unit-testable with fakes.
+
+**An unreadable reply is not an empty one (R9-254).** When the extractor's output could
+not be parsed or was cut off, the runner raises ``ExtractionOutputError`` before writing
+anything. The handler then leaves the marker where it was and re-raises, so A0's executor
+re-queues the job with backoff under :data:`SYNTHESIS_RETRY`. On the run that policy would
+dead-letter, the handler gives up on the window instead: it advances the marker and logs one
+WARNING (ids, window bounds and attempt, no text), so one poisoned window cannot hold a
+conversation's synthesis for ever. Every run of the job bills under the job's one key, so
+the ledger's ``ON CONFLICT`` gate keeps the first run's charge and a retry charges nothing.
 """
 
 from __future__ import annotations
@@ -32,6 +41,7 @@ from persona.jobs import (
 )
 from persona.jobs.synthesis import CHANNEL_CHAT
 from persona.logging import get_logger
+from persona_runtime.extraction.errors import ExtractionOutputError
 from persona_runtime.extraction.windowing import build_window
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
@@ -48,6 +58,7 @@ if TYPE_CHECKING:
     from persona.graph.protocol import MergeOutcome
     from persona.jobs import JobContext, JobRegistry
     from persona_runtime.cost import CostSource
+    from persona_runtime.extraction.windowing import Window
     from sqlalchemy import Connection, Engine
 
     from persona_api.editions.credits_policy import CreditsPolicy
@@ -59,6 +70,7 @@ if TYPE_CHECKING:
 # so existing ``from persona_api.jobs.handlers.synthesis import ...`` imports still work.
 __all__ = [
     "SYNTHESIS_JOB_TYPE",
+    "SYNTHESIS_RETRY",
     "InteractionData",
     "PgSynthesisRepository",
     "SynthesisHandler",
@@ -74,6 +86,11 @@ _logger = get_logger("jobs.synthesis")
 
 # Roles whose text forms the synthesis transcript (the grounding source).
 _TRANSCRIPT_ROLES = ("user", "assistant")
+
+#: The synthesis job's retry policy. The executor re-queues a raising run with backoff and
+#: dead-letters on ``is_exhausted(attempt)``; the handler reads the same policy to give up
+#: on an unreadable window on that last run rather than raise (R9-254).
+SYNTHESIS_RETRY = RetryPolicy(max_attempts=3)
 
 
 class InteractionData(BaseModel):
@@ -141,8 +158,10 @@ class SynthesisHandler:
         rls_engine: Engine | None = None,
         cost_source: CostSource | None = None,
         floor: int = 1,
+        retry: RetryPolicy = SYNTHESIS_RETRY,
     ) -> None:
         self._runner = runner
+        self._retry = retry
         self._repo = repository
         self._enqueue_consolidation = enqueue_consolidation
         #: Spec M3 (T5): the K2 extractor is a real model call made on the owner's behalf
@@ -163,6 +182,8 @@ class SynthesisHandler:
         #: (which ``title_refresh`` deliberately does not). Adding a second connection
         #: inside that window would widen a pool problem rather than pay a cost.
         billable: UsageTotals | None = None
+        unreadable: ExtractionOutputError | None = None
+        retry_later = False
         with context.connection() as conn:
             data = self._repo.read(conn, owner_id=context.owner_id, payload=payload)
             if data is None:
@@ -180,7 +201,15 @@ class SynthesisHandler:
                 return  # nothing new past the marker — the idempotency no-op.
 
             with collect_llm_usage() as usage:
-                outcomes = await self._runner.synthesise(context.owner_id, window.input)
+                try:
+                    outcomes = await self._runner.synthesise(context.owner_id, window.input)
+                except ExtractionOutputError as exc:
+                    # R9-254: nothing was written; the window stays unread unless this
+                    # is the last run (see the module docstring).
+                    unreadable, outcomes = exc, []
+                    retry_later = self._retry_later(
+                        exc, context=context, window=window, read_from=data.synthesised_up_to
+                    )
             billable = usage.totals()
 
             # Spec-08 cost visibility. amount_micros is attribution-not-deduct here
@@ -193,12 +222,16 @@ class SynthesisHandler:
                     "surface": "synthesis",
                     "interaction_id": payload.interaction_id,
                     "candidates": str(len(outcomes)),
+                    **({"extraction": unreadable.failure.value} if unreadable else {}),
                 },
             )
             # R9-284 review H2: the conversation (or its persona) can be erased while the
             # model call is awaited. The synthesizer checks the persona before each merge;
-            # this is the handler's own look, before it writes the marker.
-            if not self._repo.exists(conn, owner_id=context.owner_id, payload=payload):
+            # this is the handler's own look, before it writes the marker. A window to be
+            # retried (R9-254) is not marked at all.
+            if retry_later:
+                pass  # left unread: the raise below hands it to the executor's retry
+            elif not self._repo.exists(conn, owner_id=context.owner_id, payload=payload):
                 _logger.info(
                     "synthesis interaction deleted during the model call",
                     interaction_id=payload.interaction_id,
@@ -232,6 +265,11 @@ class SynthesisHandler:
                 floor=self._floor,
             )
 
+        # R9-254: an unreadable window is retried by the executor (billed above under the
+        # job's one key, so a retry hits the ON CONFLICT gate and charges nothing more).
+        if unreadable is not None and retry_later:
+            raise unreadable
+
         # Synthesis-tail consolidation trigger (K7-D-5): only when knowledge was
         # written (the graph got dirty). Outside the job transaction — a best-effort
         # enqueue must never fail or roll back the completed synthesis.
@@ -240,6 +278,32 @@ class SynthesisHandler:
                 self._enqueue_consolidation(context.owner_id)
             except Exception:  # noqa: BLE001 — the enqueue is best-effort, off the critical path
                 _logger.warning("consolidation enqueue failed", owner_id=context.owner_id)
+
+    def _retry_later(
+        self,
+        unreadable: ExtractionOutputError,
+        *,
+        context: JobContext,
+        window: Window,
+        read_from: int,
+    ) -> bool:
+        """Whether an unreadable window is left for a later run; on the last run, say so.
+
+        ``False`` on the run :data:`SYNTHESIS_RETRY` would dead-letter: the caller then
+        advances the marker past the window, after one WARNING that carries ids, bounds
+        and counts only, never the transcript or the model's reply.
+        """
+        if not self._retry.is_exhausted(context.attempt):
+            return True
+        _logger.warning(
+            "synthesis gave up on a window whose extraction could not be read",
+            interaction_id=unreadable.interaction_id,
+            window_from=read_from,
+            window_to=window.high_water_mark,
+            attempt=context.attempt,
+            failure=unreadable.failure.value,
+        )
+        return False
 
 
 class PgSynthesisRepository:
@@ -353,7 +417,7 @@ def register_synthesis_handler(
                 floor=floor,
             ),
             idempotency_key=synthesis_idempotency_key,
-            retry=RetryPolicy(max_attempts=3),
+            retry=SYNTHESIS_RETRY,
             lease=MEDIUM_LEASE,
         )
     )
