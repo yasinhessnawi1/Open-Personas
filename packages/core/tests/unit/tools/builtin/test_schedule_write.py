@@ -289,3 +289,27 @@ async def test_off_request_removal_fails_closed() -> None:
 
     assert result.is_error is True
     assert "calendar access" in result.content
+
+
+class _NoWorkerBookingPort(_FakeBookingPort):
+    """The create door refuses: no live worker would ever fire the booking (R9-353)."""
+
+    def book_once(self, *, subject: str, fire_at: datetime, idempotency_key: str) -> BookedSchedule:  # noqa: ARG002 - the port's signature
+        from persona.errors import BackgroundWorkUnavailableError
+
+        raise BackgroundWorkUnavailableError(
+            "Background work can't run right now, so I couldn't start that.",
+            context={"job_types": "task_scheduled_fire,task_leg"},
+        )
+
+
+@pytest.mark.asyncio
+async def test_with_no_live_worker_the_tool_says_so_and_claims_no_booking() -> None:
+    """The model reads the refusal as the result, so the user hears it plainly (R9-353)."""
+    result = await _book_tool(_NoWorkerBookingPort()).execute(
+        goal="Redraw the Gantt chart", when="in one hour"
+    )
+
+    assert result.is_error is True
+    assert result.content == "Background work can't run right now, so I couldn't start that."
+    assert "Booked" not in result.content
