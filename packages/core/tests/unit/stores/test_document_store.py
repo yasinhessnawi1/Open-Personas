@@ -78,7 +78,13 @@ class _InMemoryBackend:
             result.append(chunk.model_copy(update={"distance": 0.1 * (i + 1)}))
         return result
 
-    def get_all(self, *, persona_id: str, store_kind: str) -> list[PersonaChunk]:
+    def get_all(
+        self,
+        *,
+        persona_id: str,
+        store_kind: str,
+        include_embeddings: bool = True,  # noqa: ARG002 - R9-208, a fake holds no vectors
+    ) -> list[PersonaChunk]:
         self.call_log.append(("get_all", persona_id, store_kind))
         return list(self.store.get((persona_id, store_kind), []))
 

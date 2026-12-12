@@ -275,3 +275,22 @@ def test_set_bands_and_histogram_round_trip_on_postgres(backend: PostgresBackend
     assert got[b.id].band == 0
     assert got[a.id].content_hash == a.content_hash
     assert backend.band_histogram(persona_id="p1", store_kind="episodic") == {0: 1, 1: 1}
+
+
+def test_get_all_without_embeddings_returns_the_same_chunks(backend: PostgresBackend) -> None:
+    """R9-208: the vector column is left out of the SELECT and nothing a caller reads changes."""
+    store = SelfFactsStore(backend=backend, audit_logger=MemoryAuditLogger())
+    first = _chunk("p1::self_facts::0001")
+    store.write("p1", [first], source=WriteSource.USER)
+    second = _chunk(
+        "p1::self_facts::0002",
+        minutes=1,
+        logical_id=first.provenance.logical_id,  # type: ignore[union-attr]
+    )
+    store.write("p1", [second], source=WriteSource.USER)
+
+    with_vectors = backend.get_all(persona_id="p1", store_kind="self_facts")
+    without = backend.get_all(persona_id="p1", store_kind="self_facts", include_embeddings=False)
+
+    assert len(with_vectors) == 2  # noqa: PLR2004
+    assert sorted(without, key=lambda c: c.id) == sorted(with_vectors, key=lambda c: c.id)

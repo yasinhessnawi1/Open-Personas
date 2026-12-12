@@ -451,8 +451,13 @@ class TypedStore:
         persona_id: str,
         *,
         include_superseded: bool = False,
+        include_embeddings: bool = True,
     ) -> list[PersonaChunk]:
-        all_chunks = self._backend.get_all(persona_id=persona_id, store_kind=self.STORE_KIND)
+        all_chunks = self._backend.get_all(
+            persona_id=persona_id,
+            store_kind=self.STORE_KIND,
+            include_embeddings=include_embeddings,
+        )
         if include_superseded:
             return all_chunks
         # ``current_view`` rather than a plain superseded filter (Spec K13, D-K13-8): a chain
@@ -478,7 +483,10 @@ class TypedStore:
 
     def delete(self, persona_id: str) -> int:
         """Remove every row of this store for the persona, and return how many there were."""
-        existing = self._backend.get_all(persona_id=persona_id, store_kind=self.STORE_KIND)
+        # Ids for the count and the audit only, so no vectors (R9-208).
+        existing = self._backend.get_all(
+            persona_id=persona_id, store_kind=self.STORE_KIND, include_embeddings=False
+        )
         self._backend.delete_persona(persona_id, self.STORE_KIND)
         if existing:
             self._emit_audit(
@@ -701,7 +709,12 @@ class TypedStore:
     def _chains(self, persona_id: str) -> dict[str, list[PersonaChunk]]:
         """Every logical chain this store holds for the persona, keyed by logical id."""
         chains: dict[str, list[PersonaChunk]] = {}
-        for chunk in self._backend.get_all(persona_id=persona_id, store_kind=self.STORE_KIND):
+        # Diagnosis reads provenance and repair moves pointers (``relink``), so neither needs
+        # or writes a vector (R9-208).
+        rows = self._backend.get_all(
+            persona_id=persona_id, store_kind=self.STORE_KIND, include_embeddings=False
+        )
+        for chunk in rows:
             if chunk.provenance is None:
                 continue  # unversioned rows belong to no chain
             chains.setdefault(chunk.provenance.logical_id, []).append(chunk)

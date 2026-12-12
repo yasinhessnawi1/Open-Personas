@@ -89,12 +89,17 @@ class MemoryStore(Protocol):
         persona_id: str,
         *,
         include_superseded: bool = False,
+        include_embeddings: bool = True,
     ) -> list[PersonaChunk]:
         """Return every chunk for ``persona_id``.
 
         With ``include_superseded=False`` (the default), only the current
         head of each logical chain is returned. With ``True``, the full
         history is returned (oldest first, grouped by ``logical_id``).
+
+        ``include_embeddings=False`` asks the transport not to read the stored
+        vectors (R9-208, see :meth:`persona.stores.backend.Backend.get_all`).
+        The chunks returned are the same either way.
         """
         ...
 

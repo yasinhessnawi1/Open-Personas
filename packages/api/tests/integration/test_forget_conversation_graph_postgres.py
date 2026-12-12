@@ -194,7 +194,12 @@ def graph(app_engine: Engine, migrated_engine: Engine, embedder: Any) -> Postgre
 class _NoChunks:
     """An episodic store with nothing in it: the forget's memory half has no chunks to remove."""
 
-    def get_all(self, persona_id: str) -> list[Any]:  # noqa: ARG002
+    def get_all(
+        self,
+        persona_id: str,  # noqa: ARG002
+        *,
+        include_embeddings: bool = True,  # noqa: ARG002 - R9-208, a fake holds no vectors
+    ) -> list[Any]:
         return []
 
     def remove_documents(self, persona_id: str, doc_ids: list[str]) -> None:  # noqa: ARG002

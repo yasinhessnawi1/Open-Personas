@@ -85,6 +85,7 @@ class TaskEpisodicSink:
         persona_id: str,  # noqa: ARG002 — protocol signature
         *,
         include_superseded: bool = False,  # noqa: ARG002 — protocol signature
+        include_embeddings: bool = True,  # noqa: ARG002 - protocol signature; holds no vectors
     ) -> list[PersonaChunk]:
         return list(self._buffer)
 

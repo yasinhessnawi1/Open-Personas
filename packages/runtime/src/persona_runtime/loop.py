@@ -2037,7 +2037,10 @@ class ConversationLoop:
 
         level = resolve_autonomy(
             self._persona,
-            self._stores["self_facts"].get_all(persona_id, include_superseded=True),
+            # A chain read of metadata; the vectors stay in the database (R9-208).
+            self._stores["self_facts"].get_all(
+                persona_id, include_superseded=True, include_embeddings=False
+            ),
         )
         policy = policy_for(level)
         if not should_ask(signal, policy):

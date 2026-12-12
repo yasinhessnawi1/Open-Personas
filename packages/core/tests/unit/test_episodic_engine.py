@@ -79,7 +79,13 @@ class _SpyBackend:
         for c in chunks:
             bucket[c.id] = c
 
-    def get_all(self, *, persona_id: str, store_kind: str) -> list[PersonaChunk]:
+    def get_all(
+        self,
+        *,
+        persona_id: str,
+        store_kind: str,
+        include_embeddings: bool = True,  # noqa: ARG002 - R9-208, a fake holds no vectors
+    ) -> list[PersonaChunk]:
         self.touches.append(("get_all", store_kind))
         return list(self.rows.get((persona_id, store_kind), {}).values())
 

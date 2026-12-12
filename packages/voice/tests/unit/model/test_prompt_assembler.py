@@ -55,7 +55,13 @@ class _FakeStore:
         self.query_calls += 1
         return list(self._query[:top_k])
 
-    def get_all(self, persona_id: str, *, include_superseded: bool = False) -> list[PersonaChunk]:
+    def get_all(
+        self,
+        persona_id: str,
+        *,
+        include_superseded: bool = False,
+        include_embeddings: bool = True,  # noqa: ARG002 - R9-208, a fake holds no vectors
+    ) -> list[PersonaChunk]:
         self.get_all_calls += 1
         return list(self._all)
 

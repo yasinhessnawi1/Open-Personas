@@ -107,7 +107,7 @@ def idempotency_key(payload: ConversationMemoryForgetPayload) -> str:
 class EpisodicForgetStore(Protocol):
     """The two calls the forget makes on a :class:`persona.stores.episodic.EpisodicStore`."""
 
-    def get_all(self, persona_id: str) -> Sequence[_Chunk]: ...
+    def get_all(self, persona_id: str, *, include_embeddings: bool = True) -> Sequence[_Chunk]: ...
 
     def remove_documents(self, persona_id: str, doc_ids: list[str]) -> None: ...
 
@@ -149,7 +149,8 @@ def episodic_ids(
     conversation is never swept in for a similar text, and one stamped with this conversation
     is already in the exact set. Reads only.
     """
-    chunks = store.get_all(persona_id)
+    # Ids and metadata only: the stored vectors stay in the database (R9-208).
+    chunks = store.get_all(persona_id, include_embeddings=False)
     exact = {c.id for c in chunks if c.metadata.get("conversation_id") == conversation_id}
     legacy: set[str] = set()
     if message_texts and match_texts is not None:

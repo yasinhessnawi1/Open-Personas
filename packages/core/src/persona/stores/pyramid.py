@@ -164,8 +164,14 @@ class EpisodicPyramid:
     # ----- read / drill -----------------------------------------------------
 
     def gists(self, persona_id: str) -> list[PersonaChunk]:
-        """Every gist row for the persona."""
-        return self._backend.get_all(persona_id=persona_id, store_kind=GIST_KIND)
+        """Every gist row for the persona, read without the stored vectors (R9-208).
+
+        Every caller reads ids, member ids, text or timestamps, and none writes a gist back
+        from this read: a new gist goes through :meth:`write_gist`, which embeds its text.
+        """
+        return self._backend.get_all(
+            persona_id=persona_id, store_kind=GIST_KIND, include_embeddings=False
+        )
 
     def query(self, persona_id: str, query: str, top_k: int) -> list[PersonaChunk]:
         """Dense recall over the gist rows — K9's gist leg (the RAPTOR collapsed pool).
