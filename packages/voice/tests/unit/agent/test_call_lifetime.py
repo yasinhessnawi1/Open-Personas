@@ -694,3 +694,119 @@ async def test_start_twice_runs_one_time_limit() -> None:
     await _settle()
     assert timers.waiting(_MAX_S) == 1
     await guard.aclose()
+
+
+# ----- gaps the orchestrator's mutation test found ------------------------
+
+
+async def test_an_agent_leaving_a_call_nobody_joined_opens_no_grace_window() -> None:
+    call, timers = _Call(), _Timers()
+    guard = _guard(call, timers)
+    guard.start([_AGENT])
+    await _settle()
+
+    guard.participant_left(*_AGENT)
+    await _settle()
+
+    # An agent is not a caller: its departure proves nobody was there.
+    assert timers.waiting(_GRACE_S) == 0
+    assert timers.waiting(_NEVER_JOINED_S) == 1
+    await guard.aclose()
+
+
+async def test_a_departure_seen_twice_opens_one_grace_window() -> None:
+    call, timers = _Call(), _Timers()
+    guard = _guard(call, timers)
+    guard.start([_CALLER])
+    guard.participant_left(*_CALLER)
+    guard.participant_left(*_CALLER)
+    await _settle()
+
+    assert timers.waiting(_GRACE_S) == 1
+    await timers.fire(_GRACE_S)
+    assert call.events == ["delete_room", "ended"]
+    await guard.aclose()
+
+
+async def test_the_time_limit_reached_while_the_grace_end_is_running_ends_once() -> None:
+    call, timers = _Call(), _Timers()
+    release = asyncio.Event()
+
+    async def _slow_delete() -> None:
+        call.events.append("delete_room")
+        await release.wait()
+
+    guard = CallLifetimeGuard(
+        call_id="call_test",
+        delete_room=_slow_delete,
+        on_ended=call.on_ended,
+        speak_line=call.speak_line,
+        floor_is_free=call.floor_is_free,
+        on_max_duration=call.on_max_duration,
+        caller_left_grace_s=_GRACE_S,
+        max_call_s=_MAX_S,
+        sleep=timers.sleep,
+    )
+    guard.start([_CALLER])
+    guard.participant_left(*_CALLER)
+    await _settle()
+    await timers.fire(_GRACE_S)
+    assert call.events == ["delete_room"]  # the grace end is deleting the room
+
+    await timers.fire(_MAX_S)
+    release.set()
+    await _settle()
+
+    assert call.events.count("delete_room") == 1
+    assert call.events.count("ended") == 1
+    await guard.aclose()
+
+
+async def test_the_time_limit_cancels_a_grace_window_that_is_still_open() -> None:
+    call, timers = _Call(), _Timers()
+    guard = _guard(call, timers)
+    guard.start([_CALLER])
+    guard.participant_left(*_CALLER)
+    await _settle()
+    assert timers.waiting(_GRACE_S) == 1
+
+    await timers.fire(_MAX_S)
+
+    # The end took the open window with it: no timer waits on after the call ended.
+    assert timers.waiting(_GRACE_S) == 0
+    assert call.events.count("ended") == 1
+    await guard.aclose()
+
+
+async def test_a_floor_that_never_frees_does_not_hold_the_closing_line_for_ever() -> None:
+    call, timers = _Call(floor=iter([False] * 10_000)), _Timers()
+    now = [0.0]
+
+    async def _poll(seconds: float) -> None:
+        # The time limit goes through the hand-fired timers; a floor poll moves the clock.
+        if seconds == _MAX_S:
+            await timers.sleep(seconds)
+            return
+        now[0] += seconds
+        await asyncio.sleep(0)
+
+    guard = CallLifetimeGuard(
+        call_id="call_test",
+        delete_room=call.delete_room,
+        on_ended=call.on_ended,
+        speak_line=call.speak_line,
+        floor_is_free=call.floor_is_free,
+        caller_left_grace_s=_GRACE_S,
+        max_call_s=_MAX_S,
+        sleep=_poll,
+        clock=lambda: now[0],
+    )
+    guard.start([_CALLER])
+    await _settle()
+    await timers.fire(_MAX_S)
+    for _ in range(20):
+        await _settle()
+
+    assert call.events == [f"say:{MAX_DURATION_CLOSING_LINE}", "delete_room", "ended"]
+    assert now[0] <= 15.0  # the wait for the floor is bounded
+    await guard.aclose()
