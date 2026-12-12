@@ -23,6 +23,7 @@ import yaml as _yaml
 from persona.config import PersonaCoreConfig
 from persona.initiative import InitiativeSettings, prompt_version_deliverable
 from persona.initiative.restraint import why_now_lapsed
+from persona.logging import get_logger
 from persona.tasks import TaskState
 from persona.tasks.reports import build_completion_report, build_stuck_report
 from persona_runtime.initiative import HeldSubject, held_notice_subject
@@ -65,6 +66,8 @@ __all__ = [
     "build_morning_digest",
     "render_digest_message",
 ]
+
+_log = get_logger("api.digest.builder")
 
 #: Per-section item caps — the under-a-minute bound (A6-R-1). Over the cap → an honest overflow.
 _SECTION_CAP = {"waiting": 6, "stuck": 6, "done": 6, "initiatives": 3}
@@ -240,6 +243,28 @@ def _listable(
     return held_notice_subject(wellbeing, owner_id, candidate) is HeldSubject.CLEAR
 
 
+def _initiative_zone(engine: Engine, owner_id: str) -> str | None:
+    """The user's zone for the initiative lapse, or ``None`` when it cannot be read (R9-262).
+
+    The zone is an optional detail of one section, so a failed read never takes the
+    review down. It fails CLOSED: no initiative is listed rather than one judged in a
+    guessed zone, because the lapse exists so a notice whose moment has passed is never
+    served, and a guess (UTC) would still show one that has lapsed for a user east of
+    UTC. The held notices stay held; the flush delivers or expires them as before.
+    """
+    default_timezone = PersonaCoreConfig().default_timezone
+    try:
+        reader = ApiUserContextReader(engine, default_timezone=default_timezone)
+        return reader.user_context(owner_id).timezone
+    except Exception as exc:  # noqa: BLE001 (the review answers without its initiatives)
+        _log.warning(
+            "user-context read failed for the review ({}); initiatives not listed, owner={}",
+            type(exc).__name__,
+            owner_id,
+        )
+        return None
+
+
 def build_morning_digest(
     engine: Engine,
     *,
@@ -257,7 +282,8 @@ def build_morning_digest(
 
     ``wellbeing`` is the initiative subject check (R9-249 review HIGH-A): a held initiative
     is listed only when the flush could deliver it (its prompt version is current and its
-    subject is clear). Without the check, no initiative is listed (fail closed).
+    subject is clear). Without the check, no initiative is listed (fail closed); the same
+    when the user's zone cannot be read for the lapse (R9-262, :func:`_initiative_zone`).
     ``hold_max_days`` is the flush's hold-age bound (default: the configured setting).
     """
     if hold_max_days is None:
@@ -337,18 +363,16 @@ def build_morning_digest(
     # R9-256: a held initiative reads as its user-facing reason ("you"), never the
     # grounding observation written about "the user".
     held = InitiativeLedger(engine).held_for_owner(owner_id)
-    zone = (
-        ApiUserContextReader(engine, default_timezone=PersonaCoreConfig().default_timezone)
-        .user_context(owner_id)
-        .timezone
-        if held
-        else "UTC"
+    zone = _initiative_zone(engine, owner_id) if held else None
+    initiatives = (
+        []
+        if zone is None
+        else [
+            DigestItem(persona_id=n.persona_id, title=_line(n.candidate.why_now))
+            for n in held
+            if _listable(n, owner_id, wellbeing, now=now, hold_max_days=hold_max_days, zone=zone)
+        ]
     )
-    initiatives = [
-        DigestItem(persona_id=n.persona_id, title=_line(n.candidate.why_now))
-        for n in held
-        if _listable(n, owner_id, wellbeing, now=now, hold_max_days=hold_max_days, zone=zone)
-    ]
 
     occ = occurrences_service.list_occurrences(
         engine, owner_id=owner_id, from_=now, to=now + _UPCOMING_HORIZON, config=config

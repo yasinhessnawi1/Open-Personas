@@ -242,6 +242,12 @@ class ApiUserContextReader:
             ).first()
         stored_tz = row[0] if row is not None else None
         timezone = resolve_timezone(stored_tz, default=self._default_timezone)
+        if stored_tz and timezone != stored_tz:
+            # R9-262: a stored zone that is not a known zone reads as the default
+            # (A8-D-9); say so once per read. The stored value itself is not logged.
+            _log.warning(
+                "stored timezone is not a known zone; using the default, owner={}", owner_id
+            )
         quiet: QuietHours | None = None
         if row is not None and row[1] is not None and row[2] is not None and row[1] != row[2]:
             quiet = QuietHours(start_minute=int(row[1]), end_minute=int(row[2]))
