@@ -110,7 +110,10 @@ class _Deferred:
     def __init__(self, engine: object) -> None:
         self._engine = engine
 
-    def consume_undelivered(self, owner_id: str, *, now: datetime) -> list[DeferredDigestItem]:
+    def mark_delivered(self, owner_id: str, ids: object, *, now: datetime) -> int:
+        return 0
+
+    def read_undelivered(self, owner_id: str) -> list[DeferredDigestItem]:
         return [
             DeferredDigestItem(
                 id="d1",
@@ -276,6 +279,56 @@ class _Connection:
 def _stored_zone(monkeypatch: pytest.MonkeyPatch, zone: str | None) -> None:
     row = (zone, None, None)
     monkeypatch.setattr(pipeline_wiring, "rls_connection", lambda *_a: _Connection(row))
+
+
+@pytest.fixture(autouse=True)
+def _fresh_bad_zone_memory(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The bad-zone warning is once per owner per process (R9-360); each test starts afresh."""
+    monkeypatch.setattr(
+        pipeline_wiring,
+        "_BAD_ZONE_WARNED",
+        pipeline_wiring._OncePerKey(limit=pipeline_wiring._BAD_ZONE_WARNED_LIMIT),
+    )
+
+
+def test_a_bad_stored_zone_warns_once_per_owner_however_often_it_is_read(
+    monkeypatch: pytest.MonkeyPatch, warnings: list[str]
+) -> None:
+    """R9-360: one background scan reads the user context several times; one bad row
+    must not log on every read. Once per owner per process, then again for another."""
+    _stored_zone(monkeypatch, "Mars/Olympus_Mons")
+    reader = ApiUserContextReader(object(), default_timezone="UTC")  # type: ignore[arg-type]
+
+    for _ in range(5):
+        assert reader.user_context(_OWNER).timezone == "UTC"
+    assert len([w for w in warnings if "timezone" in w]) == 1
+
+    other = "owner-r9-360-other"
+    for _ in range(3):
+        assert reader.user_context(other).timezone == "UTC"
+    relevant = [w for w in warnings if "timezone" in w]
+    assert len(relevant) == 2
+    assert other in relevant[1]
+    assert all("Mars" not in w for w in relevant)
+
+
+def test_the_once_per_owner_memory_is_bounded() -> None:
+    """The memory keeps at most ``limit`` owners: the oldest is forgotten first (so at
+    worst an owner is warned about again), and the process never grows it without end."""
+    memory = pipeline_wiring._OncePerKey(limit=2)
+
+    assert memory.first("a") is True
+    assert memory.first("a") is False
+    assert memory.first("b") is True
+    assert memory.first("c") is True  # "a" is forgotten to make room
+    assert len(memory) == 2
+    assert memory.first("b") is False
+    assert memory.first("a") is True
+
+
+def test_the_once_per_owner_memory_rejects_a_limit_below_one() -> None:
+    with pytest.raises(ValueError, match="limit"):
+        pipeline_wiring._OncePerKey(limit=0)
 
 
 def test_a_malformed_stored_zone_reads_as_the_default_with_one_warning(

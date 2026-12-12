@@ -8,6 +8,8 @@ the SQL lives in the T3 stores and the graph/users reads.
 
 from __future__ import annotations
 
+import threading
+from collections import OrderedDict
 from typing import TYPE_CHECKING
 
 from persona.initiative import MAX_CITED_NODE_READS, CitationKind
@@ -57,6 +59,40 @@ __all__ = [
 
 
 _log = get_logger("api.initiative.pipeline_wiring")
+
+
+class _OncePerKey:
+    """Remembers the keys already seen, at most ``limit`` of them (the oldest forgotten first).
+
+    ``first(key)`` is True the first time a key is seen and False after, until the key is
+    forgotten to make room. Thread-safe: the user-context read runs on worker threads.
+    """
+
+    def __init__(self, *, limit: int) -> None:
+        if limit < 1:
+            raise ValueError(f"limit must be at least 1, got {limit}")
+        self._limit = limit
+        self._seen: OrderedDict[str, None] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def first(self, key: str) -> bool:
+        with self._lock:
+            if key in self._seen:
+                return False
+            if len(self._seen) >= self._limit:
+                self._seen.popitem(last=False)
+            self._seen[key] = None
+            return True
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._seen)
+
+
+#: How many owners the bad-zone warning remembers per process (R9-360). A bad stored zone
+#: is rare; past this many, the oldest owner may be warned about once more.
+_BAD_ZONE_WARNED_LIMIT = 1024
+_BAD_ZONE_WARNED = _OncePerKey(limit=_BAD_ZONE_WARNED_LIMIT)
 
 
 def initiative_model_backend(
@@ -242,9 +278,10 @@ class ApiUserContextReader:
             ).first()
         stored_tz = row[0] if row is not None else None
         timezone = resolve_timezone(stored_tz, default=self._default_timezone)
-        if stored_tz and timezone != stored_tz:
+        if stored_tz and timezone != stored_tz and _BAD_ZONE_WARNED.first(owner_id):
             # R9-262: a stored zone that is not a known zone reads as the default
-            # (A8-D-9); say so once per read. The stored value itself is not logged.
+            # (A8-D-9); R9-360: say so once per owner per process, not on every read
+            # (one scan reads it several times). The stored value itself is not logged.
             _log.warning(
                 "stored timezone is not a known zone; using the default, owner={}", owner_id
             )
