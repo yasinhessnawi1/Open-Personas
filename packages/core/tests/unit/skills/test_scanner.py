@@ -407,9 +407,14 @@ def budget_warnings() -> Iterator[list[dict[str, Any]]]:
         if record["level"].name == "WARNING" and "over its injection budget" in record["message"]:
             captured.append(record)
 
+    from persona.skills import budget_check
+
+    # The WARNING is once per process: each test starts with nothing reported yet.
+    budget_check._warned_over_budget.clear()
     sink_id = logger.add(_sink, level="WARNING")
     yield captured
     logger.remove(sink_id)
+    budget_check._warned_over_budget.clear()
 
 
 class TestInjectionBudgetCheck:
@@ -480,14 +485,25 @@ class TestInjectionBudgetCheck:
         assert [r["extra"]["skill"] for r in budget_warnings] == ["tight"]
         assert budget_warnings[0]["extra"]["budget"] == 50
 
-    def test_one_warning_per_skill_per_scan(
+    def test_a_repeat_scan_of_the_same_skill_does_not_warn_again(
         self, tmp_path: Path, budget_warnings: list[dict[str, Any]]
     ) -> None:
+        # The scan runs on every turn: one WARNING per process, not one per turn.
         _budget_skill(tmp_path, "long_skill", _body_of_tokens(2500))
         scanner = SkillScanner([tmp_path])
         scanner.scan(["long_skill"])
         scanner.scan(["long_skill"])
+        assert len(budget_warnings) == 1
+
+    def test_an_edited_skill_that_is_still_over_budget_warns_again(
+        self, tmp_path: Path, budget_warnings: list[dict[str, Any]]
+    ) -> None:
+        _budget_skill(tmp_path, "long_skill", _body_of_tokens(2500))
+        SkillScanner([tmp_path]).scan(["long_skill"])
+        _budget_skill(tmp_path, "long_skill", _body_of_tokens(2700))
+        SkillScanner([tmp_path]).scan(["long_skill"])
         assert len(budget_warnings) == 2
+        assert budget_warnings[0]["extra"]["tokens"] != budget_warnings[1]["extra"]["tokens"]
 
     def test_the_check_tokenises_each_body_once(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

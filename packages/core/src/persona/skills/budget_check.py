@@ -2,9 +2,9 @@
 
 Before this, ``token_budget`` was read from front matter and compared with nothing, so a
 skill over its injection budget was found only at injection time, by being truncated. The
-scanner now calls :func:`warn_if_over_budget` once per skill per scan: one WARNING naming
-the skill, its tokens and the budget (never body text). The skill itself is not rejected,
-dropped or changed, so injection behaves exactly as before.
+scanner now calls :func:`warn_if_over_budget` once per skill per scan: a WARNING naming
+the skill, its tokens and the budget (never body text), once per process per skill version.
+The skill itself is not rejected, dropped or changed, so injection behaves exactly as before.
 
 **One source.** The counter is :func:`persona.skills._tokens.count_tokens` and the budget is
 :func:`persona.skills.injector.skill_budget` (the per-skill ``token_budget`` or
@@ -39,6 +39,9 @@ __all__ = ["injection_token_count", "over_injection_budget", "warn_if_over_budge
 
 _logger = get_logger("skills.budget_check")
 
+# (skill name, tokens, budget) already reported at WARNING by this process.
+_warned_over_budget: set[tuple[str, int, int]] = set()
+
 # Both fidelity variants: whichever a deployment resolves to must fit.
 _FIDELITY_VARIANTS = (True, False)
 
@@ -60,12 +63,20 @@ def over_injection_budget(skill: SkillSpec) -> bool:
 
 
 def warn_if_over_budget(skill: SkillSpec) -> None:
-    """Log one WARNING when ``skill`` is over its injection budget; otherwise do nothing."""
+    """Report a skill that is over its injection budget; otherwise do nothing.
+
+    The scan runs on every loop build and every catalog request, so the WARNING is logged
+    once per process for each (skill, tokens, budget); a repeat is logged at DEBUG. An
+    edited skill, or a changed budget, warns again.
+    """
     tokens = injection_token_count(skill)
     budget = skill_budget(skill)
     if tokens <= budget:
         return
-    _logger.warning(
+    key = (skill.name, tokens, budget)
+    log = _logger.debug if key in _warned_over_budget else _logger.warning
+    _warned_over_budget.add(key)
+    log(
         "skill is over its injection budget; the injector will summarise or truncate it "
         "on every activation. Shorten it, split it, or raise its token_budget.",
         skill=skill.name,

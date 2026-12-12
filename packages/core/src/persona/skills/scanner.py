@@ -13,7 +13,7 @@ For each name in ``declared_skills``, the scanner:
    provided); missing tools log a WARNING but the skill is still returned.
 5. Compares the body's token count with the budget the injector will apply
    (R9-152, :mod:`persona.skills.budget_check`); an over-budget skill logs one
-   WARNING per scan but is still returned unchanged.
+   WARNING per process but is still returned unchanged.
 
 Per D-04-4, the scan is **warn-and-skip** for any per-skill failure:
 
