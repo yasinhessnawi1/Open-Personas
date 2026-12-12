@@ -142,13 +142,14 @@ def test_an_explicit_now_still_wins_over_the_clock() -> None:
 
 
 def test_with_clock_keeps_the_store_and_the_limits() -> None:
-    original = RateLimiter(InMemoryRateLimitStore(), default_limit=60, per_endpoint={"messages": 3})
+    # 45, not the constructor's own default of 60: a copy that dropped it would show.
+    original = RateLimiter(InMemoryRateLimitStore(), default_limit=45, per_endpoint={"messages": 3})
     original.check("u", "messages", now=_T0)
     original.check("u", "messages", now=_T0)
     held = original.with_clock(lambda: _T0)
     assert held is not original
     assert held.limit_for("messages") == 3
-    assert held.limit_for("anything_else") == 60
+    assert held.limit_for("anything_else") == 45
     assert held.check("u", "messages").remaining == 0  # third in the shared bucket
     with pytest.raises(RateLimitExceededError):
         held.check("u", "messages")
