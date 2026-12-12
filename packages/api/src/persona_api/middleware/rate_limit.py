@@ -103,8 +103,18 @@ class RateLimitDecision:
         }
 
 
+def _wall_clock() -> datetime:
+    return datetime.now(UTC)
+
+
 class RateLimiter:
-    """Per-user, per-endpoint, per-minute fixed-window limiter (§6)."""
+    """Per-user, per-endpoint, per-minute fixed-window limiter (§6).
+
+    The window is the calendar minute of ``clock()``, so a burst that straddles
+    a minute boundary can be counted in two windows. ``clock`` defaults to the
+    wall clock; tests hold it still (R9-356) so a request count cannot be split
+    by the minute turning mid-test.
+    """
 
     def __init__(
         self,
@@ -112,22 +122,34 @@ class RateLimiter:
         *,
         default_limit: int = 60,
         per_endpoint: dict[str, int] | None = None,
+        clock: Callable[[], datetime] = _wall_clock,
     ) -> None:
         self._store = store
         self._default = default_limit
-        self._limits = per_endpoint or {}
+        self._limits = dict(per_endpoint or {})
+        self._clock = clock
 
     def limit_for(self, endpoint: str) -> int:
         return self._limits.get(endpoint, self._default)
+
+    def with_clock(self, clock: Callable[[], datetime]) -> RateLimiter:
+        """A new limiter with the same store and limits that reads ``clock``."""
+        return RateLimiter(
+            self._store,
+            default_limit=self._default,
+            per_endpoint=self._limits,
+            clock=clock,
+        )
 
     def check(
         self, user_id: str, endpoint: str, *, now: datetime | None = None
     ) -> RateLimitDecision:
         """Count this request; raise :class:`RateLimitExceededError` if over limit.
 
-        Returns the :class:`RateLimitDecision` (headers) when allowed.
+        Returns the :class:`RateLimitDecision` (headers) when allowed. ``now``
+        overrides the limiter's clock for this one check.
         """
-        moment = now or datetime.now(UTC)
+        moment = now or self._clock()
         window_start = moment.replace(second=0, microsecond=0)
         reset_epoch = int(window_start.timestamp()) + _WINDOW_SECONDS
         limit = self.limit_for(endpoint)

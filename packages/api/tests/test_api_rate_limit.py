@@ -1,20 +1,29 @@
 """Rate limiter unit tests (spec 08, T09, §6).
 
-No DB: the InMemory store + the RateLimiter window/limit logic. The Postgres
-store contract is exercised in the integration suite (it needs a real DB).
+No DB: the InMemory store + the RateLimiter window/limit logic, its clock and
+the ``rate_limit`` route dependency. The Postgres store contract is exercised
+in the integration suite (it needs a real DB).
 """
 
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import TYPE_CHECKING
 
 import pytest
-from persona_api.errors import RateLimitExceededError
+from fastapi import Depends, FastAPI
+from fastapi.testclient import TestClient
+from persona_api.auth import AuthenticatedUser, get_current_user
+from persona_api.errors import RateLimitExceededError, register_exception_handlers
 from persona_api.middleware.rate_limit import (
     InMemoryRateLimitStore,
     RateLimiter,
     RateLimitStore,
+    rate_limit,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 _T0 = datetime(2026, 5, 28, 12, 0, 30, tzinfo=UTC)  # mid-minute
 
@@ -82,3 +91,106 @@ def test_separate_endpoints_have_separate_buckets() -> None:
     # a different endpoint for the same user is independent
     d = limiter.check("u", "runs", now=_T0)
     assert d.remaining == 0
+
+
+# R9-356: the limiter reads its clock on every check. A test that sends
+# limit + 1 requests against the wall clock fails whenever the minute turns
+# between the last allowed request and the one that should be refused.
+
+_LAST_SECOND = datetime(2026, 5, 28, 12, 0, 59, 900_000, tzinfo=UTC)
+_NEXT_MINUTE = datetime(2026, 5, 28, 12, 1, 0, 100_000, tzinfo=UTC)
+_T0_RESET = int(datetime(2026, 5, 28, 12, 1, 0, tzinfo=UTC).timestamp())
+
+
+def _stepping_clock(*moments: datetime) -> Callable[[], datetime]:
+    """A clock that answers each moment in turn (one per check)."""
+    pending = iter(moments)
+    return lambda: next(pending)
+
+
+def _crossing_clock() -> Callable[[], datetime]:
+    """Three reads in the last tenth of a minute, the fourth just after it turns."""
+    return _stepping_clock(_LAST_SECOND, _LAST_SECOND, _LAST_SECOND, _NEXT_MINUTE)
+
+
+def test_a_minute_turning_before_the_fourth_request_lets_it_through() -> None:
+    """The R9-356 cause: the fourth of four requests opens a fresh window."""
+    limiter = RateLimiter(
+        InMemoryRateLimitStore(), per_endpoint={"messages": 3}, clock=_crossing_clock()
+    )
+    for _ in range(3):
+        limiter.check("u", "messages")
+    fourth = limiter.check("u", "messages")  # allowed: count 1 of the next minute
+    assert fourth.remaining == 2
+
+
+def test_a_held_clock_refuses_exactly_the_fourth_request() -> None:
+    limiter = RateLimiter(InMemoryRateLimitStore(), per_endpoint={"messages": 3}, clock=lambda: _T0)
+    remaining = [limiter.check("u", "messages").remaining for _ in range(3)]
+    assert remaining == [2, 1, 0]
+    with pytest.raises(RateLimitExceededError) as exc:
+        limiter.check("u", "messages")
+    assert exc.value.context["reset"] == str(_T0_RESET)
+    assert exc.value.context["retry_after"] == "30"
+
+
+def test_an_explicit_now_still_wins_over_the_clock() -> None:
+    limiter = RateLimiter(InMemoryRateLimitStore(), default_limit=3, clock=lambda: _T0)
+    decision = limiter.check("u", "messages", now=_NEXT_MINUTE)
+    next_reset = int(datetime(2026, 5, 28, 12, 2, 0, tzinfo=UTC).timestamp())
+    assert decision.reset_epoch == next_reset
+
+
+def test_with_clock_keeps_the_store_and_the_limits() -> None:
+    original = RateLimiter(InMemoryRateLimitStore(), default_limit=60, per_endpoint={"messages": 3})
+    original.check("u", "messages", now=_T0)
+    original.check("u", "messages", now=_T0)
+    held = original.with_clock(lambda: _T0)
+    assert held is not original
+    assert held.limit_for("messages") == 3
+    assert held.limit_for("anything_else") == 60
+    assert held.check("u", "messages").remaining == 0  # third in the shared bucket
+    with pytest.raises(RateLimitExceededError):
+        held.check("u", "messages")
+
+
+def _limited_app(limiter: RateLimiter) -> TestClient:
+    """A bare app with one route behind the real ``rate_limit`` dependency."""
+    app = FastAPI()
+    register_exception_handlers(app)
+    app.state.rate_limiter = limiter
+
+    @app.post("/limited", dependencies=[Depends(rate_limit("messages"))])
+    async def _limited() -> dict[str, bool]:
+        return {"ok": True}
+
+    async def _user() -> AuthenticatedUser:
+        return AuthenticatedUser(id="u", email=None)
+
+    app.dependency_overrides[get_current_user] = _user
+    return TestClient(app)
+
+
+def test_route_answers_200_to_the_fourth_request_when_the_minute_turns() -> None:
+    """The CI symptom of R9-356, reproduced through the route dependency."""
+    limiter = RateLimiter(
+        InMemoryRateLimitStore(), per_endpoint={"messages": 3}, clock=_crossing_clock()
+    )
+    with _limited_app(limiter) as c:
+        codes = [c.post("/limited").status_code for _ in range(4)]
+    assert codes == [200, 200, 200, 200]
+
+
+def test_route_refuses_exactly_the_fourth_request_on_a_held_clock() -> None:
+    limiter = RateLimiter(InMemoryRateLimitStore(), per_endpoint={"messages": 3}, clock=lambda: _T0)
+    with _limited_app(limiter) as c:
+        allowed = [c.post("/limited") for _ in range(3)]
+        refused = c.post("/limited")
+    assert [r.status_code for r in allowed] == [200, 200, 200]
+    assert [r.headers["X-RateLimit-Remaining"] for r in allowed] == ["2", "1", "0"]
+    assert refused.status_code == 429
+    assert refused.json()["error"] == "rate_limit_exceeded"
+    assert refused.headers["X-RateLimit-Limit"] == "3"
+    assert refused.headers["X-RateLimit-Remaining"] == "0"
+    assert refused.headers["X-RateLimit-Reset"] == str(_T0_RESET)
+    assert refused.headers["Retry-After"] == "30"
