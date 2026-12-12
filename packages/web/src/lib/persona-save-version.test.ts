@@ -5,6 +5,7 @@
  * autosave never races the page's own earlier save into a false conflict.
  */
 import { describe, expect, it, vi } from "vitest";
+import { yamlToDoc } from "./persona-draft";
 import type { InlineSaveResult, SaveBase } from "./persona-save-version";
 import { versionedSaver } from "./persona-save-version";
 
@@ -97,6 +98,8 @@ describe("versionedSaver", () => {
   });
 
   it("hands the editor the values a rebased save took, and moves to its stamp", async () => {
+    const loaded = { yaml: "name: A\ntools: []\n", updatedAt: "s1" };
+    const merged = "name: B\ntools:\n  - datetime\n";
     const taken = [{ path: ["tools"], value: ["datetime"], was: [] }];
     const save = vi
       .fn<
@@ -107,15 +110,78 @@ describe("versionedSaver", () => {
         ) => Promise<InlineSaveResult>
       >()
       .mockResolvedValueOnce({
-        saved: { yaml: "merged", updatedAt: "s2" },
+        saved: { yaml: merged, updatedAt: "s2" },
         taken,
       })
       .mockResolvedValueOnce({ saved: { yaml: "c", updatedAt: "s3" } });
-    const onSave = versionedSaver(save, LOADED);
+    const onSave = versionedSaver(save, loaded);
 
-    await expect(onSave("b", null)).resolves.toEqual({ taken });
-    await onSave("c", null);
+    const first = await onSave("name: B\ntools: []\n", null);
+    expect(first).toEqual({ taken, stored: merged, lineage: 1 });
+    // The editor took the values: its next document is on the new lineage.
+    await onSave("name: C\ntools:\n  - datetime\n", null, 1);
 
-    expect(save.mock.calls[1][2]).toEqual({ yaml: "merged", updatedAt: "s2" });
+    expect(save.mock.calls[1][0]).toBe("name: C\ntools:\n  - datetime\n");
+    expect(save.mock.calls[1][2]).toEqual({ yaml: merged, updatedAt: "s2" });
+  });
+
+  it("rebases a save built before the editor took the values, so it keeps them", async () => {
+    const loaded = { yaml: "name: A\ntools: []\n", updatedAt: "s1" };
+    const merged = "name: B\ntools:\n  - datetime\n";
+    const save = vi
+      .fn<
+        (
+          y: string,
+          a: string | null,
+          b: SaveBase | null,
+        ) => Promise<InlineSaveResult>
+      >()
+      .mockResolvedValueOnce({
+        saved: { yaml: merged, updatedAt: "s2" },
+        taken: [{ path: ["tools"], value: ["datetime"], was: [] }],
+      })
+      .mockImplementationOnce(async (yaml) => ({
+        saved: { yaml, updatedAt: "s3" },
+      }));
+    const onSave = versionedSaver(save, loaded);
+
+    const first = onSave("name: B\ntools: []\n", null);
+    const second = onSave("name: C\ntools: []\n", null);
+    await first;
+
+    await expect(second).resolves.toMatchObject({
+      taken: [{ path: ["tools"], value: ["datetime"] }],
+      lineage: 2,
+    });
+    expect(yamlToDoc(save.mock.calls[1][0])).toEqual({
+      name: "C",
+      tools: ["datetime"],
+    });
+  });
+
+  it("refuses, without sending, a queued save that changed the taken path differently", async () => {
+    const loaded = { yaml: "name: A\ntools: []\n", updatedAt: "s1" };
+    const save = vi
+      .fn<
+        (
+          y: string,
+          a: string | null,
+          b: SaveBase | null,
+        ) => Promise<InlineSaveResult>
+      >()
+      .mockResolvedValueOnce({
+        saved: { yaml: "name: B\ntools:\n  - datetime\n", updatedAt: "s2" },
+        taken: [{ path: ["tools"], value: ["datetime"], was: [] }],
+      });
+    const onSave = versionedSaver(save, loaded);
+
+    void onSave("name: B\ntools: []\n", null);
+    const second = onSave("name: B\ntools:\n  - web_fetch\n", null);
+
+    await expect(second).resolves.toEqual({
+      error: "persona_changed_elsewhere",
+      conflict: true,
+    });
+    expect(save).toHaveBeenCalledTimes(1);
   });
 });

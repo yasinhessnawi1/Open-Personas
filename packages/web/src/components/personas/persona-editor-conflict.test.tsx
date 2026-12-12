@@ -8,8 +8,16 @@ import { fireEvent, render, waitFor } from "@testing-library/react";
 import { NextIntlClientProvider } from "next-intl";
 import { describe, expect, it, vi } from "vitest";
 import messages from "@/i18n/messages/en.json";
-import type { PersonaDoc } from "@/lib/persona-draft";
+import { savePersonaInline } from "@/lib/persona-actions";
+import { docToYaml, type PersonaDoc, yamlToDoc } from "@/lib/persona-draft";
+import { versionedSaver } from "@/lib/persona-save-version";
 import { PersonaEditor } from "./persona-editor";
+
+const api = vi.hoisted(() => ({ PATCH: vi.fn(), GET: vi.fn() }));
+vi.mock("@/lib/api/server", () => ({
+  serverApi: async () => ({ PATCH: api.PATCH, GET: api.GET }),
+}));
+vi.mock("next/navigation", () => ({ redirect: vi.fn() }));
 
 vi.mock("@clerk/nextjs", () => ({
   useAuth: () => ({ getToken: async () => null }),
@@ -144,11 +152,24 @@ describe("PersonaEditor: a save refused as changed elsewhere (R9-359)", () => {
   });
 
   it("autosave: a rebased save puts the values taken from elsewhere on screen and keeps the typing", async () => {
+    const stored = docToYaml({
+      ...DOC,
+      identity: {
+        ...(DOC.identity as object),
+        name: "Astrid Renamed",
+        voice: "cartesia:c-new",
+      },
+      tools: ["datetime"],
+    });
     const taken = [
       { path: ["tools"], value: ["datetime"], was: [] },
       { path: ["identity", "voice"], value: "cartesia:c-new" },
     ];
-    const onSave = vi.fn(async (_yaml: string) => ({ taken }));
+    const onSave = vi.fn(async (_yaml: string) => ({
+      taken,
+      stored,
+      lineage: 1,
+    }));
     const onSaveStatus = vi.fn();
     const onDocChange = vi.fn();
     const { getByDisplayValue, queryByText } = renderEditor({
@@ -177,5 +198,101 @@ describe("PersonaEditor: a save refused as changed elsewhere (R9-359)", () => {
     // The merged values are already stored: showing them saves nothing more.
     await new Promise((resolve) => setTimeout(resolve, 1000));
     expect(onSave).toHaveBeenCalledTimes(1);
+  });
+
+  it("typing during a rebased save: the next PATCH still carries the grant and the new typing", async () => {
+    // The stand-in API keeps a stamp and refuses a stale one, as the route does.
+    // A tool was granted in chat after the page loaded: the stored version moved.
+    const stored = {
+      yaml: docToYaml({ ...DOC, tools: ["web_search"] }),
+      stamp: 1,
+    };
+    const written: PersonaDoc[] = [];
+    let release: () => void = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let patches = 0;
+    api.PATCH.mockReset();
+    api.GET.mockReset();
+    api.PATCH.mockImplementation(
+      async (
+        _path: string,
+        init: { body: { yaml: string; expected_updated_at?: string } },
+      ) => {
+        patches += 1;
+        if (patches === 2) await held; // the rebased save is in flight
+        const { yaml, expected_updated_at } = init.body;
+        if (expected_updated_at !== `s${stored.stamp}`) {
+          return {
+            data: undefined,
+            error: { error: "persona_changed_elsewhere", detail: "changed" },
+            response: new Response(null, { status: 409 }),
+          };
+        }
+        written.push(yamlToDoc(yaml));
+        stored.yaml = yaml;
+        stored.stamp += 1;
+        return {
+          data: { yaml, updated_at: `s${stored.stamp}` },
+          error: undefined,
+          response: new Response(null, { status: 200 }),
+        };
+      },
+    );
+    api.GET.mockImplementation(async () => ({
+      data: { yaml: stored.yaml, updated_at: `s${stored.stamp}` },
+      error: undefined,
+      response: new Response(null, { status: 200 }),
+    }));
+    const versioned = versionedSaver(
+      (yaml, avatar, base) =>
+        savePersonaInline("persona_1", yaml, avatar, base),
+      { yaml: docToYaml(DOC), updatedAt: "s0" },
+    );
+    const onSave = vi.fn(versioned);
+    const onSaveStatus = vi.fn();
+    const onDocChange = vi.fn();
+    const { getByDisplayValue, queryByText } = renderEditor({
+      onSave,
+      onSaveStatus,
+      onDocChange,
+      autosave: true,
+    });
+
+    fireEvent.change(getByDisplayValue("Astrid"), {
+      target: { value: "Astrid Renamed" },
+    });
+    await waitFor(() => expect(patches).toBe(2), { timeout: 3000 });
+    fireEvent.change(getByDisplayValue("Astrid Renamed"), {
+      target: { value: "Astrid Renamed Again" },
+    });
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(2), {
+      timeout: 3000,
+    });
+    release();
+
+    await waitFor(() => expect(written).toHaveLength(2), { timeout: 3000 });
+    expect(written[0]).toMatchObject({
+      identity: { name: "Astrid Renamed" },
+      tools: ["web_search"],
+    });
+    expect(written[1]).toMatchObject({
+      identity: { name: "Astrid Renamed Again" },
+      tools: ["web_search"],
+    });
+    await waitFor(() =>
+      expect(
+        (onDocChange.mock.lastCall?.[0] as PersonaDoc | undefined)?.tools,
+      ).toEqual(["web_search"]),
+    );
+    expect(getByDisplayValue("Astrid Renamed Again")).toBeInTheDocument();
+    expect(queryByText(copy.conflictTitle)).not.toBeInTheDocument();
+    // Nothing more is saved, and what is stored has both.
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    expect(yamlToDoc(stored.yaml)).toMatchObject({
+      identity: { name: "Astrid Renamed Again" },
+      tools: ["web_search"],
+    });
   });
 });

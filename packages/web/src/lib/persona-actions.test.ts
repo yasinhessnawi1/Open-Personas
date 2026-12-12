@@ -16,7 +16,8 @@ vi.mock("@/lib/api/server", () => ({
 vi.mock("next/navigation", () => ({ redirect: vi.fn() }));
 
 import { savePersonaInline } from "./persona-actions";
-import { yamlToDoc } from "./persona-draft";
+import { docToYaml, yamlToDoc } from "./persona-draft";
+import { type SaveBase, versionedSaver } from "./persona-save-version";
 
 const LOADED = {
   yaml: "identity:\n  name: Astrid\n",
@@ -171,5 +172,135 @@ describe("savePersonaInline (R9-359)", () => {
 
     expect(result).toEqual({ error: "bad field" });
     expect(GET).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * R9-359, the save queue and the save together, against a stand-in API that keeps a
+ * stamp and refuses a stale one, as the real route does. The probe: the editor has
+ * tools [] and a name edit; a tool is granted elsewhere; save 1 is refused, rebased
+ * and writes tools [web_search] with the name. While it is in flight the user types
+ * again, and save 2 is queued with the editor's document as it was then (tools []).
+ * Save 2 must still carry the grant, never write it away.
+ */
+describe("versionedSaver with savePersonaInline (R9-359)", () => {
+  type Stored = { yaml: string; stamp: number };
+  const doc = (name: string, tools: string[]) =>
+    docToYaml({ identity: { name }, tools });
+
+  function fakeApi(initial: Stored) {
+    const stored = { ...initial };
+    const history: Array<Record<string, unknown>> = [];
+    let hold: Promise<void> | null = null;
+    PATCH.mockImplementation(
+      async (
+        _path: string,
+        init: { body: { yaml: string; expected_updated_at?: string } },
+      ) => {
+        const gate = hold;
+        hold = null;
+        if (gate) await gate;
+        const { yaml, expected_updated_at } = init.body;
+        if (
+          expected_updated_at !== undefined &&
+          expected_updated_at !== `s${stored.stamp}`
+        ) {
+          return conflict();
+        }
+        history.push(yamlToDoc(yaml));
+        stored.yaml = yaml;
+        stored.stamp += 1;
+        return ok(yaml, `s${stored.stamp}`);
+      },
+    );
+    GET.mockImplementation(async () => ok(stored.yaml, `s${stored.stamp}`));
+    return {
+      stored,
+      history,
+      /** The next PATCH waits for the returned release. */
+      holdNext(): () => void {
+        let release: () => void = () => {};
+        hold = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        return release;
+      },
+    };
+  }
+
+  beforeEach(() => {
+    PATCH.mockReset();
+    GET.mockReset();
+  });
+
+  function saver(loaded: SaveBase) {
+    return versionedSaver(
+      (yaml, avatar, base) =>
+        savePersonaInline("persona_1", yaml, avatar, base),
+      loaded,
+    );
+  }
+
+  it("a save queued behind a rebased save keeps the grant the rebase took", async () => {
+    const loaded = { yaml: doc("Astrid", []), updatedAt: "s0" };
+    const api = fakeApi({ yaml: loaded.yaml, stamp: 0 });
+    // A tool is granted in chat: the stored version moves on.
+    api.stored.yaml = doc("Astrid", ["web_search"]);
+    api.stored.stamp = 1;
+    const onSave = saver(loaded);
+
+    // Save 1 is refused, rebased, and its second PATCH is held in flight.
+    PATCH.mockImplementationOnce(async () => conflict());
+    const release = api.holdNext();
+    const first = onSave(doc("Astrid Renamed", []), null);
+    // The user typed again meanwhile; save 2 has the editor's tools as they were.
+    const second = onSave(doc("Astrid Renamed Again", []), null);
+    await vi.waitFor(() => expect(GET).toHaveBeenCalledTimes(1));
+    release();
+    const [one, two] = await Promise.all([first, second]);
+
+    expect(api.history).toEqual([
+      { identity: { name: "Astrid Renamed" }, tools: ["web_search"] },
+      { identity: { name: "Astrid Renamed Again" }, tools: ["web_search"] },
+    ]);
+    expect(yamlToDoc(api.stored.yaml)).toEqual({
+      identity: { name: "Astrid Renamed Again" },
+      tools: ["web_search"],
+    });
+    expect(one).toMatchObject({ taken: [{ path: ["tools"] }] });
+    expect(two).toMatchObject({ taken: [{ path: ["tools"] }] });
+  });
+
+  it("a removal the user makes after the grant is on screen is kept, not undone", async () => {
+    const loaded = { yaml: doc("Astrid", []), updatedAt: "s0" };
+    const api = fakeApi({ yaml: doc("Astrid", ["web_search"]), stamp: 1 });
+    const onSave = saver(loaded);
+    PATCH.mockImplementationOnce(async () => conflict());
+
+    const first = await onSave(doc("Astrid Renamed", []), null);
+    if (!first || !("taken" in first)) throw new Error("expected a rebase");
+    // The editor showed the grant, the user removed it again: a later lineage.
+    await onSave(doc("Astrid Renamed", []), null, first.lineage);
+
+    expect(yamlToDoc(api.stored.yaml)).toEqual({
+      identity: { name: "Astrid Renamed" },
+      tools: [],
+    });
+  });
+
+  it("a queued save that changed the same thing differently is a conflict, and nothing is sent", async () => {
+    const loaded = { yaml: doc("Astrid", []), updatedAt: "s0" };
+    const api = fakeApi({ yaml: doc("Astrid", ["web_search"]), stamp: 1 });
+    const onSave = saver(loaded);
+    PATCH.mockImplementationOnce(async () => conflict());
+
+    const first = onSave(doc("Astrid Renamed", []), null);
+    const second = onSave(doc("Astrid Renamed", ["datetime"]), null);
+    await first;
+    const sentBefore = PATCH.mock.calls.length;
+
+    await expect(second).resolves.toMatchObject({ conflict: true });
+    expect(PATCH.mock.calls.length).toBe(sentBefore);
+    expect(yamlToDoc(api.stored.yaml).tools).toEqual(["web_search"]);
   });
 });

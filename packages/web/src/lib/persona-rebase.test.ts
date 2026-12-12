@@ -6,7 +6,7 @@
  * list (such as tools) and a scalar are one value each.
  */
 import { describe, expect, it } from "vitest";
-import { applyTheirs, rebasePersona } from "./persona-rebase";
+import { rebasePersona } from "./persona-rebase";
 
 const BASE = {
   schema_version: "1.0",
@@ -127,41 +127,5 @@ describe("rebasePersona", () => {
 
     expect(result.conflicts).toEqual([]);
     expect("schema_version" in result.merged).toBe(false);
-  });
-});
-
-describe("applyTheirs", () => {
-  it("puts the values taken from elsewhere on screen and leaves the rest", () => {
-    const now = clone(BASE);
-    now.identity.name = "Astrid Typing";
-
-    const next = applyTheirs(now, [
-      {
-        path: ["tools"],
-        value: ["web_search", "calculator", "datetime"],
-        was: ["web_search", "calculator"],
-      },
-    ]);
-
-    expect(next.tools).toEqual(["web_search", "calculator", "datetime"]);
-    expect(next.identity).toMatchObject({ name: "Astrid Typing" });
-    expect(now.tools).toEqual(["web_search", "calculator"]); // not mutated
-  });
-
-  it("does not touch a field the user changed since the save", () => {
-    const now = clone(BASE);
-    now.identity.voice = "cartesia:c-picked-just-now";
-
-    const next = applyTheirs(now, [
-      {
-        path: ["identity", "voice"],
-        value: "cartesia:c-new",
-        was: "cartesia:c-loaded",
-      },
-    ]);
-
-    expect(next.identity).toMatchObject({
-      voice: "cartesia:c-picked-just-now",
-    });
   });
 });

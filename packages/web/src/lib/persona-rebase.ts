@@ -105,39 +105,3 @@ export function rebasePersona(
   const merged = mergeAt([], base, mine, theirs, taken, conflicts);
   return { merged: isMapping(merged) ? merged : {}, taken, conflicts };
 }
-
-function readAt(doc: unknown, path: DocPath): unknown {
-  let node = doc;
-  for (const key of path) {
-    if (!isMapping(node)) return undefined;
-    node = node[key];
-  }
-  return node;
-}
-
-function writeAt(doc: Mapping, path: DocPath, value: unknown): Mapping {
-  const [key, ...rest] = path;
-  if (key === undefined) return doc;
-  const out: Mapping = { ...doc };
-  if (rest.length === 0) {
-    if (value === undefined) delete out[key];
-    else out[key] = value;
-    return out;
-  }
-  const child = isMapping(doc[key]) ? (doc[key] as Mapping) : {};
-  out[key] = writeAt(child, rest, value);
-  return out;
-}
-
-/**
- * Put the values taken from elsewhere into the editor's document as it is now.
- * A path the user changed since the save started (its value is no longer what
- * it was) is left as the user has it.
- */
-export function applyTheirs(doc: PersonaDoc, taken: TakenValue[]): PersonaDoc {
-  let next: Mapping = doc;
-  for (const { path, value, was } of taken) {
-    if (sameValue(readAt(next, path), was)) next = writeAt(next, path, value);
-  }
-  return next;
-}

@@ -32,8 +32,12 @@ import {
   writeStringList,
   yamlToDoc,
 } from "@/lib/persona-draft";
-import { applyTheirs, type TakenValue } from "@/lib/persona-rebase";
-import type { EditorSaveResult } from "@/lib/persona-save-version";
+import { rebasePersona } from "@/lib/persona-rebase";
+import {
+  type EditorSaveResult,
+  LOADED_LINEAGE,
+  type TakenResult,
+} from "@/lib/persona-save-version";
 import { cn } from "@/lib/utils";
 import { AvatarEditor } from "./avatar-editor";
 import { ByoMcpManager } from "./byo-mcp-manager";
@@ -152,7 +156,13 @@ export function PersonaEditor({
   // The persona's avatar is carried on the YAML save's `avatar_url` field; the
   // editor tracks it out-of-band from the doc (it's a presentation field, not
   // schema). Absent in the author/new flow (the avatar auto-generates at create).
-  onSave: (yaml: string, avatarUrl?: string | null) => Promise<SaveResult>;
+  // R9-359: `lineage` names the stored version this document descends from
+  // (the loaded one until a rebased save hands back a new one with `taken`).
+  onSave: (
+    yaml: string,
+    avatarUrl?: string | null,
+    lineage?: number,
+  ) => Promise<SaveResult>;
   saveLabel: string;
   refinement?: Refinement;
   initialConsent?: boolean | null;
@@ -189,6 +199,10 @@ export function PersonaEditor({
   // R9-359: a save refused because the persona changed somewhere else. The
   // edits stay; the user reloads (losing them) or keeps editing.
   const [conflict, setConflict] = useState(false);
+  // R9-359: the stored version the document descends from, sent with each save
+  // so the saver can rebase a document built before a rebased save's values
+  // were put on screen. Changes only together with the document.
+  const [lineage, setLineage] = useState(LOADED_LINEAGE);
   // Consent is a DB-backed tri-state persisted out-of-band from the YAML save
   // (PATCH /consent); autonomy rides the doc → YAML save like any other field.
   const [consent, setConsent] = useState<boolean | null>(
@@ -313,9 +327,13 @@ export function PersonaEditor({
     avatarUrlOverride !== undefined ? avatarUrlOverride : avatarUrl;
 
   // R9-359: a save refused because the persona changed elsewhere, rebased and
-  // saved, hands back the values it took from that change (a voice picked in
-  // the background, a tool allowed in chat). They go on screen so the next save
-  // keeps them; a field the user changed since the save started is left alone.
+  // saved, hands back the version it stored, which has values taken from that
+  // change (a voice picked in the background, a tool allowed in chat). The
+  // document on screen is rebased onto it (base: what that save sent, mine: the
+  // document now, theirs: what it stored), so the values go on screen and what
+  // the user typed since stays. When the user changed one of those same values
+  // since, in another way, that is a real conflict: the conflict choice shows
+  // and nothing is put on screen. Returns whether it was a conflict.
   const docRef = useRef(doc);
   docRef.current = doc;
   const yamlTextRef = useRef(yamlText);
@@ -326,17 +344,33 @@ export function PersonaEditor({
   // stored, so autosave skips it.
   const quietYaml = useRef<string | null>(null);
   const showTaken = useCallback(
-    (taken: TakenValue[], sentYaml: string) => {
+    (result: TakenResult, sentYaml: string): boolean => {
       // Half typed YAML in the raw editor is the user's text; never replace it.
-      if (taken.length === 0 || yamlErrorRef.current) return;
-      const now = docRef.current;
-      const next = applyTheirs(now, taken);
-      if (next === now) return;
+      // The document stays on its lineage, so the saver rebases its next save.
+      if (yamlErrorRef.current) return false;
+      let rebased: ReturnType<typeof rebasePersona>;
+      try {
+        rebased = rebasePersona(
+          yamlToDoc(sentYaml),
+          docRef.current,
+          yamlToDoc(result.stored),
+        );
+      } catch {
+        return false;
+      }
+      if (rebased.conflicts.length > 0) {
+        setConflict(true);
+        return true;
+      }
+      setLineage(result.lineage);
+      if (rebased.taken.length === 0) return false; // already on screen
+      const next = rebased.merged;
       const nextYaml = docToYaml(next);
       if (yamlTextRef.current === sentYaml) quietYaml.current = nextYaml;
       setDoc(next);
       setYamlText(nextYaml);
       onDocChange?.(next);
+      return false;
     },
     [onDocChange],
   );
@@ -347,8 +381,8 @@ export function PersonaEditor({
     setSaveError(null);
     try {
       const sent = yamlText;
-      const result = await onSave(sent, effectiveAvatar);
-      if (result && "taken" in result) showTaken(result.taken, sent);
+      const result = await onSave(sent, effectiveAvatar, lineage);
+      if (result && "taken" in result) showTaken(result, sent);
       else if (result?.conflict) setConflict(true);
       else if (result?.error) setSaveError(result.error);
     } catch {
@@ -381,16 +415,24 @@ export function PersonaEditor({
     if (yamlError) return; // never persist a doc that doesn't parse
     if (quiet !== null && quiet === yamlText) return; // already stored (R9-359)
     const seq = ++saveSeq.current;
+    const sentLineage = lineage; // the lineage of this very document
     onSaveStatusRef.current?.("saving");
     const timer = setTimeout(() => {
       void (async () => {
         try {
-          const result = await onSaveRef.current(yamlText, effectiveAvatar);
+          const result = await onSaveRef.current(
+            yamlText,
+            effectiveAvatar,
+            sentLineage,
+          );
+          let clash = false;
           if (result && "taken" in result)
-            showTakenRef.current(result.taken, yamlText);
+            clash = showTakenRef.current(result, yamlText);
           else if (result?.conflict) setConflict(true);
           if (saveSeq.current !== seq) return; // a newer edit superseded this save
-          if (result && "taken" in result) onSaveStatusRef.current?.("saved");
+          if (clash) onSaveStatusRef.current?.("error", t("conflictStatus"));
+          else if (result && "taken" in result)
+            onSaveStatusRef.current?.("saved");
           else if (result?.conflict)
             onSaveStatusRef.current?.("error", t("conflictStatus"));
           else if (result?.error)

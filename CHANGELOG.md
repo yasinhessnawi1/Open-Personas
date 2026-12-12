@@ -294,11 +294,14 @@ Per-spec entries are added by the close-out phase of each spec.
   an ordinary error. A save's answer is the version that save wrote, taken while the
   persona was locked, so a tool allowed in chat just after a save is never hidden from the
   next one. A save without the field works as before. Every
-  writer of the definition (the page's save, a tool grant, setting a voice) now moves
-  `updated_at` to a microsecond value past the stored one in the same write; on the
-  community edition the old whole-second stamp could stay the same. The value travels as
-  the ISO 8601 string the API gives, with every microsecond. No migration, and nothing you
-  pay changes.
+  write of a persona (the page's save, a tool grant, setting a voice, the consent switch,
+  the avatar, the initiative setting) now moves `updated_at` past the stored value in the
+  same write, so it never repeats and never goes back; on the community edition a
+  whole-second stamp could be set back to the one an open page had loaded, and that page's
+  save then dropped a tool you had allowed. A save the page had waiting while a combined
+  save was in flight is combined with what that save took too, so typing during a save
+  never writes an allowed tool away. The value travels as the ISO 8601 string the API
+  gives, with every microsecond. No migration, and nothing you pay changes.
 - **An approval you give while background work is not running now says the task will carry
   on later (R9-358).** A yes to a pending approval, in the web chat or on the approvals
   page, carries out the action and queues the task's next step. With no background worker
