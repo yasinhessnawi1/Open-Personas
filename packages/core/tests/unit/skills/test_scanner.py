@@ -485,6 +485,26 @@ class TestInjectionBudgetCheck:
         assert [r["extra"]["skill"] for r in budget_warnings] == ["tight"]
         assert budget_warnings[0]["extra"]["budget"] == 50
 
+    def test_a_skill_exactly_at_its_budget_is_not_over(
+        self, tmp_path: Path, budget_warnings: list[dict[str, Any]]
+    ) -> None:
+        from persona.skills.budget_check import over_injection_budget
+
+        body = _body_of_tokens(300)
+        _budget_skill(tmp_path, "probe", body)
+        [probe] = SkillScanner([tmp_path]).scan(["probe"])
+        exact = probe.content_token_count
+
+        # The injector injects a skill whole when it is at its budget, so the scan agrees.
+        _budget_skill(tmp_path, "at_budget", body, token_budget=exact)
+        _budget_skill(tmp_path, "one_over", body, token_budget=exact - 1)
+        at_budget, one_over = SkillScanner([tmp_path]).scan(["at_budget", "one_over"])
+
+        assert at_budget.content_token_count == exact
+        assert over_injection_budget(at_budget) is False
+        assert over_injection_budget(one_over) is True
+        assert [r["extra"]["skill"] for r in budget_warnings] == ["one_over"]
+
     def test_a_repeat_scan_of_the_same_skill_does_not_warn_again(
         self, tmp_path: Path, budget_warnings: list[dict[str, Any]]
     ) -> None:
