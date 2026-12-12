@@ -34,6 +34,7 @@ import {
 } from "@/lib/persona-actions";
 import { type PersonaDoc, readIdentity } from "@/lib/persona-draft";
 import { personaIdentityStyle } from "@/lib/persona-identity";
+import { type SaveBase, versionedSaver } from "@/lib/persona-save-version";
 import { cn } from "@/lib/utils";
 
 type SaveStatus = "saved" | "saving" | "error";
@@ -68,6 +69,7 @@ export function PersonaPage({
   createdAt,
   initialArtifacts,
   newTaskAction,
+  initialVersion = null,
 }: {
   personaId: string;
   initialDoc: PersonaDoc;
@@ -86,6 +88,10 @@ export function PersonaPage({
   createdAt: string | null;
   initialArtifacts: ArtifactListResponse;
   newTaskAction: (formData: FormData) => void | Promise<void>;
+  /** R9-359: the YAML and `updated_at` this page loaded. Each save sends the
+   * stamp of the version it edits, so a save over a change made elsewhere
+   * (a tool allowed in chat, a new voice) is refused, not applied. */
+  initialVersion?: SaveBase | null;
 }) {
   const t = useTranslations("personaPage");
   // next-intl's formatter is pinned to the active locale on both server + client,
@@ -103,6 +109,13 @@ export function PersonaPage({
   const [saveError, setSaveError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [filesOpen, setFilesOpen] = useState(false);
+  // One saver for the page's life: it carries the version from save to save.
+  const [savePersonaVersioned] = useState(() =>
+    versionedSaver(
+      (yaml, avatar, base) => savePersonaInline(personaId, yaml, avatar, base),
+      initialVersion,
+    ),
+  );
 
   const onDocChange = useCallback((doc: PersonaDoc) => {
     setIdentity(readIdentity(doc));
@@ -276,7 +289,7 @@ export function PersonaPage({
           mcpConnections={mcpConnections}
           mcpCapabilities={mcpCapabilities}
           personaId={personaId}
-          onSave={(yaml, avatar) => savePersonaInline(personaId, yaml, avatar)}
+          onSave={savePersonaVersioned}
           saveLabel=""
           autosave
           nav={false}

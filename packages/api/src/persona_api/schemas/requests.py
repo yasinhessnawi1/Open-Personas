@@ -114,10 +114,18 @@ class CreatePersonaRequest(_Input):
 
 
 class UpdatePersonaRequest(_Input):
-    """Replace a persona's YAML (re-validated against the v1.0 schema)."""
+    """Replace a persona's YAML (re-validated against the v1.0 schema).
+
+    ``expected_updated_at`` (R9-359) is the ``updated_at`` the editor loaded, sent back as
+    the ISO 8601 string ``PersonaDetail`` gave it (every microsecond; a client keeps it as a
+    string, never a millisecond clock). When it is not the stored stamp the save is refused
+    with 409 ``persona_changed_elsewhere`` and nothing is written. Absent, the save goes
+    through as before.
+    """
 
     yaml: str
     avatar_url: str | None = None
+    expected_updated_at: datetime | None = None
 
 
 class SetConsentRequest(_Input):

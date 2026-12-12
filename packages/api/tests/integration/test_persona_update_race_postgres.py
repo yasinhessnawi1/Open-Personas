@@ -148,7 +148,7 @@ def test_a_voice_set_while_the_editor_saves_stays_remembered(
         lambda: _save(app_engine, _with_voice("openai:o-picked", {"cartesia": "c-loaded"})),
     )
 
-    assert result == {"value": None}
+    assert "error" not in result, result.get("error")
     identity = _identity(migrated_engine)
     assert identity["voice"] == "openai:o-picked", "the editor's voice pick is saved as sent"
     assert identity["voice_by_provider"] == {

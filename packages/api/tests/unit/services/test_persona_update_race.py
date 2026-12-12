@@ -286,8 +286,9 @@ def test_fields_the_editor_owns_are_saved_as_sent(db_path: Path) -> None:
     """A voice write and a tool grant commit during the save; the editor's fields still win.
 
     The name, the voice and the tool list are all changed in the editor by the user, so the
-    save that commits last decides them. The tool list stays last write wins here: a stale
-    editor cannot be told apart from one where the user removed the tool (R9-359, open).
+    save that commits last decides them. The tool list stays last write wins here, for a save
+    that sends no ``expected_updated_at``; one that sends the stamp it loaded is refused
+    instead (``test_persona_update_version_check.py``).
     """
     meanwhile = yaml.safe_load(_voice_set_elsewhere("elevenlabs", "e-fresh"))
     meanwhile["tools"] = ["web_search", "calculator", "datetime"]

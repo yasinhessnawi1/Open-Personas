@@ -3,6 +3,7 @@
 import { redirect } from "next/navigation";
 import { serverApi } from "@/lib/api/server";
 import { readPreferredModel, yamlToDoc } from "@/lib/persona-draft";
+import type { InlineSaveResult, SaveBase } from "@/lib/persona-save-version";
 
 interface PydanticError {
   msg?: string;
@@ -50,24 +51,46 @@ export async function savePersona(
  * `savePersona`, WITHOUT the redirect (the user is already on the page; a
  * debounced field edit must never navigate). Returns the structured error for
  * the status bar.
+ *
+ * R9-359: `base` is the version the editor edits. Its `updatedAt` goes out
+ * as `expected_updated_at`, exactly the string the API gave, and the saved
+ * version comes back for the next save. A 409 means the persona changed
+ * somewhere else. When the stored YAML is still the one the editor started
+ * from, only something outside the YAML moved the stamp (the page's own
+ * consent toggle, a new avatar), so the save is retried once with the fresh
+ * stamp. Otherwise it is a conflict, and nothing was written.
  */
 export async function savePersonaInline(
   personaId: string,
   yaml: string,
   avatarUrl?: string | null,
-): Promise<{ error: string } | undefined> {
+  base?: SaveBase | null,
+): Promise<InlineSaveResult> {
   const api = await serverApi();
-  const res = await api.PATCH("/v1/personas/{persona_id}", {
-    params: { path: { persona_id: personaId } },
-    body: { yaml, avatar_url: avatarUrl ?? null },
-  });
-  if (res.error !== undefined) {
-    const body = res.error as { error?: string; detail?: unknown };
-    return {
-      error: formatDetail(body.detail, body.error ?? "save_failed"),
-    };
+  const patch = (expected: string | undefined) =>
+    api.PATCH("/v1/personas/{persona_id}", {
+      params: { path: { persona_id: personaId } },
+      body: {
+        yaml,
+        avatar_url: avatarUrl ?? null,
+        ...(expected !== undefined ? { expected_updated_at: expected } : {}),
+      },
+    });
+  let res = await patch(base?.updatedAt);
+  if (res.response.status === 409 && base) {
+    const current = await api.GET("/v1/personas/{persona_id}", {
+      params: { path: { persona_id: personaId } },
+    });
+    if (current.data !== undefined && current.data.yaml === base.yaml) {
+      res = await patch(current.data.updated_at);
+    }
   }
-  return undefined;
+  if (res.error !== undefined || res.data === undefined) {
+    const body = (res.error ?? {}) as { error?: string; detail?: unknown };
+    const error = formatDetail(body.detail, body.error ?? "save_failed");
+    return res.response.status === 409 ? { error, conflict: true } : { error };
+  }
+  return { saved: { yaml: res.data.yaml, updatedAt: res.data.updated_at } };
 }
 
 /**

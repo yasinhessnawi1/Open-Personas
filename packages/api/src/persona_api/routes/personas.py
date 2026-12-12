@@ -1340,7 +1340,12 @@ async def update_persona(
     request: Request,
     user: AuthenticatedUser = Depends(get_current_user),
 ) -> PersonaDetail:
-    """Replace a persona's YAML (re-validated) and re-index its memory."""
+    """Replace a persona's YAML (re-validated) and re-index its memory.
+
+    R9-359: with ``expected_updated_at`` (the ``updated_at`` the editor loaded), a save over
+    a persona changed elsewhere since answers 409 ``persona_changed_elsewhere`` and writes
+    nothing. The response's ``updated_at`` is the stamp the editor's next save sends.
+    """
     persona_service.update_persona(
         rls_engine=request.app.state.rls_engine,
         embedder=request.app.state.embedder,
@@ -1349,6 +1354,7 @@ async def update_persona(
         persona_id=persona_id,
         yaml_str=body.yaml,
         avatar_url=body.avatar_url,
+        expected_updated_at=body.expected_updated_at,
         # Edition's typed-memory backend (Chroma community / Postgres cloud) — see
         # create_persona; never a hardcoded PostgresBackend on the SQLite path.
         memory_backend=getattr(request.app.state, "memory_backend", None),

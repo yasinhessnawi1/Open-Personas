@@ -32,6 +32,7 @@ import {
   writeStringList,
   yamlToDoc,
 } from "@/lib/persona-draft";
+import type { EditorSaveResult } from "@/lib/persona-save-version";
 import { cn } from "@/lib/utils";
 import { AvatarEditor } from "./avatar-editor";
 import { ByoMcpManager } from "./byo-mcp-manager";
@@ -80,7 +81,8 @@ const YAMLEditor = dynamic(() => import("./yaml-editor"), {
   loading: () => <Skeleton className="h-[440px] w-full rounded-md" />,
 });
 
-type SaveResult = { error: string } | undefined;
+/** R9-359: `conflict` marks a save refused because the persona changed elsewhere. */
+type SaveResult = EditorSaveResult;
 
 /**
  * The clarifying-questions + refinement seam (spec 10, D-10-2 / D-10-5). Present
@@ -124,6 +126,7 @@ export function PersonaEditor({
   avatarUrlOverride,
   nav = true,
   sectionsOpen = false,
+  onReload,
 }: {
   initialDoc: PersonaDoc;
   tools: string[];
@@ -169,6 +172,9 @@ export function PersonaEditor({
   /** R11-B6 (owner-ruled): open every section card by default (Advanced stays
    * folded). The consolidated page sets this; the wizard keeps staged reveal. */
   sectionsOpen?: boolean;
+  /** R9-359: the reload a save conflict offers (loads the latest version and
+   * drops the edits here). Defaults to reloading the page. */
+  onReload?: () => void;
 }) {
   const t = useTranslations("author");
   const [doc, setDoc] = useState<PersonaDoc>(initialDoc);
@@ -177,6 +183,9 @@ export function PersonaEditor({
   const [showYaml, setShowYaml] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  // R9-359: a save refused because the persona changed somewhere else. The
+  // edits stay; the user reloads (losing them) or keeps editing.
+  const [conflict, setConflict] = useState(false);
   // Consent is a DB-backed tri-state persisted out-of-band from the YAML save
   // (PATCH /consent); autonomy rides the doc → YAML save like any other field.
   const [consent, setConsent] = useState<boolean | null>(
@@ -306,7 +315,8 @@ export function PersonaEditor({
     setSaveError(null);
     try {
       const result = await onSave(yamlText, effectiveAvatar);
-      if (result?.error) setSaveError(result.error);
+      if (result?.conflict) setConflict(true);
+      else if (result?.error) setSaveError(result.error);
     } catch {
       setSaveError(t("saveFailed"));
     } finally {
@@ -337,8 +347,12 @@ export function PersonaEditor({
       void (async () => {
         try {
           const result = await onSaveRef.current(yamlText, effectiveAvatar);
+          if (result?.conflict) setConflict(true);
           if (saveSeq.current !== seq) return; // a newer edit superseded this save
-          if (result?.error) onSaveStatusRef.current?.("error", result.error);
+          if (result?.conflict)
+            onSaveStatusRef.current?.("error", t("conflictStatus"));
+          else if (result?.error)
+            onSaveStatusRef.current?.("error", result.error);
           else onSaveStatusRef.current?.("saved");
         } catch {
           if (saveSeq.current === seq)
@@ -358,6 +372,37 @@ export function PersonaEditor({
       >
         {nav ? <SectionTimelineNav /> : null}
         <div className="flex min-w-0 flex-col gap-5">
+          {conflict ? (
+            <div
+              role="alert"
+              className="flex flex-col gap-3 rounded-lg border border-destructive/50 bg-destructive/5 p-4"
+            >
+              <p className="type-body font-medium">{t("conflictTitle")}</p>
+              <p className="text-sm text-muted-foreground">
+                {t("conflictBody")}
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onReload ? onReload() : window.location.reload()
+                  }
+                  className={cn(buttonVariants({ size: "sm" }))}
+                >
+                  {t("conflictReload")}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConflict(false)}
+                  className={cn(
+                    buttonVariants({ variant: "outline", size: "sm" }),
+                  )}
+                >
+                  {t("conflictKeepEditing")}
+                </button>
+              </div>
+            </div>
+          ) : null}
           {/* Avatar — existing-persona edit only (upload needs a persisted id). */}
           {personaId && !hideAvatar ? (
             <AvatarEditor

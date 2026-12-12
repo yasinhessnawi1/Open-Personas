@@ -14,6 +14,7 @@ Postgres (D-08-8). Episodic starts empty (runtime-written).
 from __future__ import annotations
 
 import shutil
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal
 
 import yaml
@@ -39,6 +40,7 @@ from persona_api.db.models import connector_channels as connector_channels_t
 from persona_api.db.models import conversations as conversations_t
 from persona_api.db.models import persona_complete
 from persona_api.db.models import personas as personas_t
+from persona_api.errors import PersonaChangedElsewhereError
 from persona_api.schemas import PersonaSummary
 from persona_api.services import audit_service, notifications_service
 from persona_api.workspace_paths import is_persona_id, new_persona_id, persona_root
@@ -59,7 +61,9 @@ __all__ = [
     "get_persona",
     "list_personas",
     "load_persona_from_yaml",
+    "lock_persona_row",
     "lock_persona_yaml",
+    "next_updated_at",
     "notify_persona_ready",
     "persona_display_name",
     "persona_exists",
@@ -488,8 +492,9 @@ def update_persona(
     avatar_url: str | None = None,
     memory_backend: Backend | None = None,
     audit_logger: AuditLogger | None = None,
-) -> None:
-    """Replace a persona's YAML (re-validated) and re-index its memory.
+    expected_updated_at: datetime | None = None,
+) -> datetime:
+    """Replace a persona's YAML (re-validated) and re-index its memory; return the new stamp.
 
     ``avatar_url`` is updated only when provided (``None`` leaves it untouched —
     a PATCH semantics for the presentation field). When a new ``avatar_url`` is
@@ -505,24 +510,43 @@ def update_persona(
     manual re-pick path's PATCH usually declares none, which previously
     clobbered the memory instead of merging into it).
 
-    R9-359: that read holds the row's lock (:func:`lock_persona_yaml`), so a ``set_voice``,
+    R9-359: that read holds the row's lock (:func:`lock_persona_row`), so a ``set_voice``,
     a tool grant or another save waits for this commit, and this waits for theirs, then
     reads what they wrote. Every field of the document is the editor's and is written as
     sent (last write wins), except the voice memory, where the stored entries win.
+
+    R9-359, the version check: ``expected_updated_at`` is the ``updated_at`` the editor
+    loaded. When it is given and is not the stored one, something else wrote the persona
+    since (a tool grant, a voice, another save) and the editor's whole document would write
+    over it, so nothing is written and :class:`PersonaChangedElsewhereError` is raised. When
+    it is absent the save goes through as before (older clients). The write sets
+    ``updated_at`` to :func:`next_updated_at`, which this returns: the editor's next save
+    sends it.
     """
     persona = load_persona_from_yaml(yaml_str, persona_id=persona_id, owner_id=owner_id)
     persona, yaml_str = _guard_safety(persona, yaml_str)
     persona, yaml_str = _guard_default_capabilities(persona, yaml_str)
     with rls_engine.begin() as conn:
-        stored = lock_persona_yaml(conn, persona_id)
-        if stored is None:
+        row = lock_persona_row(conn, persona_id)
+        if row is None:
             raise PersonaNotFoundError("persona not found", context={"id": persona_id})
+        stored, stored_at = row
+        if expected_updated_at is not None and _as_utc(expected_updated_at) != _as_utc(stored_at):
+            raise PersonaChangedElsewhereError(
+                "this persona changed somewhere else after it was loaded",
+                context={"id": persona_id},
+            )
         stored_by_provider = _stored_voice_by_provider(stored)
         persona, yaml_str = _remember_voice_by_provider(
             persona, yaml_str, stored_by_provider=stored_by_provider
         )
         _warn_if_language_unserviceable(persona)
-        values: dict[str, object] = {"yaml": yaml_str, "schema_version": persona.schema_version}
+        stamp = next_updated_at(stored_at)
+        values: dict[str, object] = {
+            "yaml": yaml_str,
+            "schema_version": persona.schema_version,
+            "updated_at": stamp,
+        }
         if avatar_url is not None:
             values["avatar_url"] = avatar_url
             values["avatar_source"] = "uploaded"
@@ -536,6 +560,7 @@ def update_persona(
             raise PersonaNotFoundError("persona not found", context={"id": persona_id})
     registry = _build_registry(rls_engine, embedder, audit_root, memory_backend, audit_logger)
     registry.load_persona(persona)
+    return stamp
 
 
 def set_avatar_url(
@@ -568,10 +593,41 @@ def set_avatar_url(
     notify_persona_ready(rls_engine=rls_engine, persona_id=persona_id)
 
 
+def _as_utc(stamp: datetime) -> datetime:
+    """An ``updated_at`` as an aware UTC instant.
+
+    Postgres hands the column back with its zone; SQLite stores it without one, in UTC (its
+    ``CURRENT_TIMESTAMP`` is UTC and :func:`next_updated_at` writes UTC), and an editor sends
+    back whichever form it was given.
+    """
+    return stamp.replace(tzinfo=UTC) if stamp.tzinfo is None else stamp.astimezone(UTC)
+
+
+def next_updated_at(stored: datetime) -> datetime:
+    """The ``updated_at`` a write of the persona's YAML sets: now, and past the stored one.
+
+    R9-359: the editor's version check compares stamps, so every YAML write must leave one
+    no earlier write had. The column's ``onupdate=now()`` does not: SQLite's
+    ``CURRENT_TIMESTAMP`` has whole seconds, so a write in the same second as the editor's
+    load left the stamp unchanged. This is the app clock to the microsecond, and at least one
+    microsecond past the stored stamp, so a clock behind the stored one still moves it.
+    Writers set it in the same ``UPDATE`` as the YAML, under :func:`lock_persona_row`.
+    """
+    return max(datetime.now(UTC), _as_utc(stored) + timedelta(microseconds=1))
+
+
 def lock_persona_yaml(
     conn: Connection, persona_id: str, *, only_complete: bool = True
 ) -> str | None:
-    """Read a persona's stored YAML and hold its row's lock until the transaction ends (R9-272).
+    """The stored YAML from :func:`lock_persona_row`, for a writer that needs no stamp."""
+    row = lock_persona_row(conn, persona_id, only_complete=only_complete)
+    return None if row is None else row[0]
+
+
+def lock_persona_row(
+    conn: Connection, persona_id: str, *, only_complete: bool = True
+) -> tuple[str, datetime] | None:
+    """Read a persona's stored YAML and ``updated_at``, holding the row's lock (R9-272).
 
     Every read-modify-write of the ``yaml`` column reads through this, in the same transaction
     as its write, so two writers never both write from the same old document: the second
@@ -591,11 +647,11 @@ def lock_persona_yaml(
     """
     if conn.dialect.name == "sqlite":
         conn.exec_driver_sql("BEGIN IMMEDIATE")
-    query = select(personas_t.c.yaml).where(personas_t.c.id == persona_id)
+    query = select(personas_t.c.yaml, personas_t.c.updated_at).where(personas_t.c.id == persona_id)
     if only_complete:
         query = query.where(persona_complete)
     row = conn.execute(query.with_for_update()).first()
-    return None if row is None else str(row[0])
+    return None if row is None else (str(row[0]), row[1])
 
 
 def set_voice(*, rls_engine: Engine, persona_id: str, provider: str, voice_id: str) -> None:
@@ -623,13 +679,16 @@ def set_voice(*, rls_engine: Engine, persona_id: str, provider: str, voice_id: s
     :func:`_remember_voice_by_provider` so the memory stays complete regardless
     of which surface set the voice.
 
-    R9-272: the read holds the row's lock (:func:`lock_persona_yaml`), so a tool grant that
+    R9-272: the read holds the row's lock (:func:`lock_persona_row`), so a tool grant that
     commits while this runs is kept rather than overwritten from the older document.
+    R9-359: the write moves ``updated_at`` (:func:`next_updated_at`), so an editor that
+    loaded before it is refused rather than writing the old voice back.
     """
     with rls_engine.begin() as conn:
-        stored = lock_persona_yaml(conn, persona_id, only_complete=False)
-        if stored is None:
+        row = lock_persona_row(conn, persona_id, only_complete=False)
+        if row is None:
             return
+        stored, stored_at = row
         raw = yaml.safe_load(stored)
         if not isinstance(raw, dict) or not isinstance(raw.get("identity"), dict):
             return
@@ -640,7 +699,11 @@ def set_voice(*, rls_engine: Engine, persona_id: str, provider: str, voice_id: s
         by_provider[provider] = voice_id
         raw["identity"]["voice_by_provider"] = by_provider
         new_yaml = yaml.safe_dump(raw, sort_keys=False, allow_unicode=True)
-        conn.execute(update(personas_t).where(personas_t.c.id == persona_id).values(yaml=new_yaml))
+        conn.execute(
+            update(personas_t)
+            .where(personas_t.c.id == persona_id)
+            .values(yaml=new_yaml, updated_at=next_updated_at(stored_at))
+        )
 
 
 def get_persona(*, rls_engine: Engine, persona_id: str) -> dict[str, object]:

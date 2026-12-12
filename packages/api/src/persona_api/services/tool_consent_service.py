@@ -35,7 +35,11 @@ from sqlalchemy import update
 
 from persona_api.db.models import persona_complete
 from persona_api.db.models import personas as personas_t
-from persona_api.services.persona_service import load_persona_from_yaml, lock_persona_yaml
+from persona_api.services.persona_service import (
+    load_persona_from_yaml,
+    lock_persona_row,
+    next_updated_at,
+)
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -146,16 +150,19 @@ def grant_tool_consent(
     #    theirs, so neither change is lost and a revoke committed first is never written back
     #    from a stale read. Under the RLS scope, so only the owner's row can be read or locked.
     with rls_engine.begin() as conn:
-        stored = lock_persona_yaml(conn, persona_id)
-        if stored is None:
+        row = lock_persona_row(conn, persona_id)
+        if row is None:
             raise PersonaNotFoundError("persona not found", context={"id": persona_id})
+        stored, stored_at = row
         new_yaml = _with_tool(stored, tool_name, persona_id=persona_id, owner_id=owner_id)
         if new_yaml is None:
             return False  # idempotent: already granted, as of the latest commit
         result = conn.execute(
             update(personas_t)
             .where(personas_t.c.id == persona_id, persona_complete)
-            .values(yaml=new_yaml)
+            # R9-359: a new stamp with the YAML, so an editor that loaded before this grant is
+            # refused rather than saving its tool list (without the grant) over it.
+            .values(yaml=new_yaml, updated_at=next_updated_at(stored_at))
             .returning(personas_t.c.id)
         )
         if result.first() is None:
