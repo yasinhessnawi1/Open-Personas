@@ -14,10 +14,14 @@ warnings, we build ad-hoc trees per test.
 from __future__ import annotations
 
 from pathlib import Path  # noqa: TC003 — used in fixture helpers at runtime
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from persona.schema.skills import SkillSpec
 from persona.skills.scanner import SkillScanner
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 _FIXTURE_DIR = Path(__file__).parent / "_fixtures"
 
@@ -372,3 +376,264 @@ class TestTrustAndProvenance:
             spec.provenance.content_hash == hashlib.sha256(spec.content.encode("utf-8")).hexdigest()
         )
         assert spec.provenance.source == "builtin"
+
+
+# Section: injection budget check at scan time (R9-152, spec S4 T6)
+
+
+def _body_of_tokens(n: int) -> str:
+    """A body that tokenises to roughly ``n`` tokens under cl100k_base."""
+    return "word " * n
+
+
+def _budget_skill(base: Path, name: str, body: str, *, token_budget: int | None = None) -> None:
+    budget_md = f"metadata:\n  token_budget: {token_budget}\n" if token_budget else ""
+    _make_skill(
+        base,
+        name,
+        f"---\nname: {name}\ndescription: A budget test skill.\n{budget_md}---\n\n{body}\n",
+    )
+
+
+@pytest.fixture
+def budget_warnings() -> Iterator[list[dict[str, Any]]]:
+    """Capture the scanner's over-budget WARNING records (house pattern: a loguru sink)."""
+    from loguru import logger
+
+    captured: list[dict[str, Any]] = []
+
+    def _sink(message: Any) -> None:
+        record = message.record
+        if record["level"].name == "WARNING" and "over its injection budget" in record["message"]:
+            captured.append(record)
+
+    from persona.skills import budget_check
+
+    # The WARNING is once per process: each test starts with nothing reported yet.
+    budget_check._warned_over_budget.clear()
+    sink_id = logger.add(_sink, level="WARNING")
+    yield captured
+    logger.remove(sink_id)
+    budget_check._warned_over_budget.clear()
+
+
+class TestInjectionBudgetCheck:
+    """R9-152 / S4 T6: an over-budget skill is found at scan time, not by being truncated."""
+
+    def test_over_budget_skill_warns_once_with_name_tokens_and_budget(
+        self, tmp_path: Path, budget_warnings: list[dict[str, Any]]
+    ) -> None:
+        from persona.skills.injector import SkillInjector
+
+        secret_line = "The tail sentence that must never reach a log line."
+        _budget_skill(tmp_path, "long_skill", _body_of_tokens(2500) + secret_line)
+        [spec] = SkillScanner([tmp_path]).scan(["long_skill"])
+
+        assert len(budget_warnings) == 1
+        record = budget_warnings[0]
+        assert record["extra"]["skill"] == "long_skill"
+        assert record["extra"]["tokens"] == spec.content_token_count
+        assert record["extra"]["budget"] == SkillInjector.TOKEN_BUDGET
+        rendered = record["message"] + " " + repr(record["extra"])
+        assert secret_line not in rendered
+        assert "word word" not in rendered
+
+    def test_the_over_budget_fact_is_exposed_on_the_scanned_spec(self, tmp_path: Path) -> None:
+        from persona.skills._tokens import count_tokens
+        from persona.skills.budget_check import injection_token_count, over_injection_budget
+
+        _budget_skill(tmp_path, "long_skill", _body_of_tokens(2500))
+        _budget_skill(tmp_path, "short_skill", _body_of_tokens(100))
+        long_spec, short_spec = SkillScanner([tmp_path]).scan(["long_skill", "short_skill"])
+
+        assert long_spec.content_token_count == count_tokens(long_spec.content)
+        assert injection_token_count(long_spec) == long_spec.content_token_count
+        assert over_injection_budget(long_spec) is True
+        assert over_injection_budget(short_spec) is False
+
+    def test_an_over_budget_skill_is_kept_whole_and_injects_as_before(self, tmp_path: Path) -> None:
+        import asyncio
+
+        from persona.skills.injector import MARKER, SkillInjector
+
+        body = _body_of_tokens(2500) + "Closing line."
+        _budget_skill(tmp_path, "long_skill", body)
+        [spec] = SkillScanner([tmp_path]).scan(["long_skill"])
+
+        # Not rejected, not dropped, not cut at scan: the body is the whole file body.
+        assert spec.content.strip() == body.strip()
+        injected = asyncio.run(SkillInjector().inject(spec))
+        assert injected.endswith(MARKER)
+        assert spec.content.startswith(injected[: -len(MARKER)])
+
+    def test_under_budget_skill_is_silent(
+        self, tmp_path: Path, budget_warnings: list[dict[str, Any]]
+    ) -> None:
+        _budget_skill(tmp_path, "short_skill", _body_of_tokens(100))
+        SkillScanner([tmp_path]).scan(["short_skill"])
+        assert budget_warnings == []
+
+    def test_a_per_skill_budget_is_the_budget_checked(
+        self, tmp_path: Path, budget_warnings: list[dict[str, Any]]
+    ) -> None:
+        # Tightened: 100 tokens against a declared 50 is over.
+        _budget_skill(tmp_path, "tight", _body_of_tokens(100), token_budget=50)
+        # Loosened: 2500 tokens against a declared 3000 is not.
+        _budget_skill(tmp_path, "loose", _body_of_tokens(2500), token_budget=3000)
+        SkillScanner([tmp_path]).scan(["tight", "loose"])
+
+        assert [r["extra"]["skill"] for r in budget_warnings] == ["tight"]
+        assert budget_warnings[0]["extra"]["budget"] == 50
+
+    def test_a_skill_exactly_at_its_budget_is_not_over(
+        self, tmp_path: Path, budget_warnings: list[dict[str, Any]]
+    ) -> None:
+        from persona.skills.budget_check import over_injection_budget
+
+        body = _body_of_tokens(300)
+        _budget_skill(tmp_path, "probe", body)
+        [probe] = SkillScanner([tmp_path]).scan(["probe"])
+        exact = probe.content_token_count
+
+        # The injector injects a skill whole when it is at its budget, so the scan agrees.
+        _budget_skill(tmp_path, "at_budget", body, token_budget=exact)
+        _budget_skill(tmp_path, "one_over", body, token_budget=exact - 1)
+        at_budget, one_over = SkillScanner([tmp_path]).scan(["at_budget", "one_over"])
+
+        assert at_budget.content_token_count == exact
+        assert over_injection_budget(at_budget) is False
+        assert over_injection_budget(one_over) is True
+        assert [r["extra"]["skill"] for r in budget_warnings] == ["one_over"]
+
+    def test_a_repeat_scan_of_the_same_skill_does_not_warn_again(
+        self, tmp_path: Path, budget_warnings: list[dict[str, Any]]
+    ) -> None:
+        # The scan runs on every turn: one WARNING per process, not one per turn.
+        _budget_skill(tmp_path, "long_skill", _body_of_tokens(2500))
+        scanner = SkillScanner([tmp_path])
+        scanner.scan(["long_skill"])
+        scanner.scan(["long_skill"])
+        assert len(budget_warnings) == 1
+
+    def test_an_edited_skill_that_is_still_over_budget_warns_again(
+        self, tmp_path: Path, budget_warnings: list[dict[str, Any]]
+    ) -> None:
+        _budget_skill(tmp_path, "long_skill", _body_of_tokens(2500))
+        SkillScanner([tmp_path]).scan(["long_skill"])
+        _budget_skill(tmp_path, "long_skill", _body_of_tokens(2700))
+        SkillScanner([tmp_path]).scan(["long_skill"])
+        assert len(budget_warnings) == 2
+        assert budget_warnings[0]["extra"]["tokens"] != budget_warnings[1]["extra"]["tokens"]
+
+    def test_the_check_tokenises_each_body_once(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from persona.skills import _tokens, budget_check
+        from persona.skills import scanner as scanner_module
+
+        calls: list[int] = []
+        real = _tokens.count_tokens
+
+        def _counting(text: str) -> int:
+            calls.append(len(text))
+            return real(text)
+
+        monkeypatch.setattr(scanner_module, "count_tokens", _counting)
+        monkeypatch.setattr(budget_check, "count_tokens", _counting)
+        _budget_skill(tmp_path, "long_skill", _body_of_tokens(2500))
+        _budget_skill(tmp_path, "short_skill", _body_of_tokens(100))
+        SkillScanner([tmp_path]).scan(["long_skill", "short_skill"])
+        assert len(calls) == 2
+
+
+_FENCED_DOCGEN = """\
+---
+name: document_generation
+description: A fenced test skill.
+metadata:
+  token_budget: {budget}
+---
+
+{common}
+<!--fidelity:full-->
+{full}
+<!--fidelity:else-->
+{other}
+<!--fidelity:end-->
+"""
+
+
+class TestFidelityFencedBudgetCheck:
+    """The document skill ships two variants and the injector only ever sees one of them.
+
+    The raw file is longer than either variant, so measuring the raw body would warn about
+    a skill that is never truncated. The check measures the larger delivered variant.
+    """
+
+    def test_raw_over_but_each_variant_under_is_silent(
+        self, tmp_path: Path, budget_warnings: list[dict[str, Any]]
+    ) -> None:
+        from persona.skills.budget_check import over_injection_budget
+
+        text = _FENCED_DOCGEN.format(
+            budget=1000,
+            common=_body_of_tokens(400),
+            full=_body_of_tokens(400),
+            other=_body_of_tokens(400),
+        )
+        _make_skill(tmp_path, "document_generation", text)
+        [spec] = SkillScanner([tmp_path]).scan(["document_generation"])
+
+        assert spec.content_token_count > 1000  # the raw body, both variants included
+        assert over_injection_budget(spec) is False
+        assert budget_warnings == []
+
+    def test_a_variant_over_budget_warns_with_the_variant_count(
+        self, tmp_path: Path, budget_warnings: list[dict[str, Any]]
+    ) -> None:
+        from persona.skills.budget_check import injection_token_count
+        from persona.skills.document_generation.fidelity import apply_docgen_fidelity
+
+        text = _FENCED_DOCGEN.format(
+            budget=1000,
+            common=_body_of_tokens(400),
+            full=_body_of_tokens(700),
+            other=_body_of_tokens(100),
+        )
+        _make_skill(tmp_path, "document_generation", text)
+        [spec] = SkillScanner([tmp_path]).scan(["document_generation"])
+
+        full = apply_docgen_fidelity(spec, full_fidelity=True)
+        assert injection_token_count(spec) == full.content_token_count
+        assert len(budget_warnings) == 1
+        assert budget_warnings[0]["extra"]["tokens"] == full.content_token_count
+
+    def test_the_variant_count_is_not_redone_on_every_scan(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The scan runs on every chat turn; the variant measure must not add tokeniser work
+        # to every turn once a body has been measured.
+        from persona.skills import _tokens, budget_check
+        from persona.skills import scanner as scanner_module
+
+        text = _FENCED_DOCGEN.format(
+            budget=1000,
+            common=_body_of_tokens(300),
+            full=_body_of_tokens(37),
+            other=_body_of_tokens(41),
+        )
+        _make_skill(tmp_path, "document_generation", text)
+        scanner = SkillScanner([tmp_path])
+        scanner.scan(["document_generation"])
+
+        calls: list[int] = []
+        real = _tokens.count_tokens
+
+        def _counting(t: str) -> int:
+            calls.append(len(t))
+            return real(t)
+
+        monkeypatch.setattr(scanner_module, "count_tokens", _counting)
+        monkeypatch.setattr(budget_check, "count_tokens", _counting)
+        scanner.scan(["document_generation"])
+        assert len(calls) == 1  # the scan's own count of the body, nothing more
