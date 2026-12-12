@@ -67,6 +67,19 @@ class VoiceConfig(BaseSettings):
     # that a stuck session costs a couple of dollars. ``0`` disables the ceiling.
     max_billable_call_minutes: int = Field(default=120, ge=0)
 
+    # --- R9-204 call lifetime ---
+    # When the last human leaves, the agent waits this many seconds for them to come
+    # back (a page reload, an app restart) before it ends the call; a rejoin inside
+    # the window cancels the end. The window is not billed: the bill already stops
+    # at the departure (R9-202).
+    caller_left_grace_s: float = Field(default=60.0, gt=0.0)
+    # The longest one call may run, the backstop for a call nobody ends. At the limit
+    # the persona says one fixed goodbye if anyone is there and the call ends. Two
+    # hours, the same as the billing ceiling above, so a call is never billed for
+    # time it could not have. Not disabled by 0: a backstop that can be switched off
+    # is how a room came to live sixteen days.
+    max_call_minutes: int = Field(default=120, gt=0)
+
     # --- Voice graph query pool (R9-323) ---
     # Workers in the small pool the per-turn graph query runs on, kept apart from
     # the default executor so it never queues ahead of the turn's store read. A
