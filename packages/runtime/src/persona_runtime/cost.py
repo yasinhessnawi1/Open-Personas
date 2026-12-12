@@ -149,6 +149,7 @@ def compute_turn_cost(
     completion_tokens: int,
     actual_cost_usd: float | None = None,
     source: CostSource | None = None,
+    warn_unpriced: bool = True,
 ) -> tuple[float, CostBasis]:
     """Price one turn: ``(cost_cents, cost_basis)`` (D-M2-1 / D-M2-3).
 
@@ -170,6 +171,11 @@ def compute_turn_cost(
             them).
         source: The provenance-carrying resolver chain, or ``None`` for the
             zero-network static-only default (bare / CLI / test loops).
+        warn_unpriced: Log the once-per-pair warning on a full miss. ``False``
+            only for a caller that prices the miss another way and reports its
+            own miss (an image call priced per image, R9-351): there the miss is
+            not an unpriced charge. A silenced miss does not use up the pair's
+            one warning, so a real unpriced turn for it is still reported.
 
     Returns:
         ``(cost_cents, cost_basis)`` — cents as float (estimates keep the raw
@@ -189,7 +195,7 @@ def compute_turn_cost(
     hit = chain.resolve_with_source(_canonical_model_id(provider, model), allow_fetch=False)
     if hit is None:
         key = (provider, model)
-        if key not in _warned_unpriced:
+        if warn_unpriced and key not in _warned_unpriced:
             _warned_unpriced.add(key)
             _logger.warning(
                 "no pricing metadata; turn recorded unpriced provider={provider} model={model}",
