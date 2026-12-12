@@ -15,9 +15,11 @@ type MemoryItem = components["schemas"]["PersonaMemoryItem"];
 
 const h = vi.hoisted(() => ({ get: vi.fn() }));
 
-vi.mock("@/lib/api/use-api", () => ({
-  useApi: () => ({ GET: h.get }),
-}));
+vi.mock("@/lib/api/use-api", () => {
+  // R9-361: one client for every render, as the real `useApi` gives.
+  const api = { GET: h.get };
+  return { useApi: () => api };
+});
 
 function item(id: string, origin: Partial<MemoryItem>): MemoryItem {
   return {
@@ -107,6 +109,14 @@ describe("PersonaMemoriesModal source links (R9-331)", () => {
 
     expect(within(rowOf("voice")).queryByRole("link")).toBeNull();
     expect(within(rowOf("none")).queryByRole("link")).toBeNull();
+  });
+
+  it("reads the memories once per opening", async () => {
+    // R9-361: the real `useApi` keeps one client, so the dialog's own re-renders while
+    // it opens do not cancel and repeat the read.
+    await openWith([item("one", {})]);
+    await new Promise((r) => setTimeout(r, 60));
+    expect(h.get).toHaveBeenCalledTimes(1);
   });
 
   it("encodes the id as one path segment", async () => {

@@ -12,14 +12,18 @@ import { CONNECTOR_CATALOGUE } from "@/lib/connectors/catalogue";
  */
 
 // The proxy POST returns a 503 (as the fail-soft front-door does when the upstream is absent).
-vi.mock("@/lib/api/use-api", () => ({
-  useApi: () => ({
-    POST: async () => ({
-      error: { error: "connector_unavailable" },
-      response: { status: 503, headers: new Headers() },
-    }),
-  }),
+const h = vi.hoisted(() => ({
+  post: vi.fn(async () => ({
+    error: { error: "connector_unavailable" },
+    response: { status: 503, headers: new Headers() },
+  })),
 }));
+
+vi.mock("@/lib/api/use-api", () => {
+  // R9-361: one client for every render, as the real `useApi` gives.
+  const api = { POST: h.post };
+  return { useApi: () => api };
+});
 
 import { ConnectFlow } from "./connect-flow";
 
@@ -53,5 +57,9 @@ describe("ConnectFlow — deferred-mount / unavailable", () => {
     expect(
       screen.queryByRole("link", { name: /Continue to Discord/ }),
     ).not.toBeInTheDocument();
+    // R9-361: one opening issues one link. The real `useApi` keeps one client, so the
+    // flow's own re-renders while it initiates do not issue a second link.
+    await new Promise((r) => setTimeout(r, 60));
+    expect(h.post).toHaveBeenCalledTimes(1);
   });
 });

@@ -22,12 +22,16 @@ import messages from "@/i18n/messages/en.json";
 import { ApiError } from "@/lib/api/client";
 import { BillingPlans } from "./billing-plans";
 
-const apiGet = vi.fn();
-const apiPost = vi.fn();
-
-vi.mock("@/lib/api/use-api", () => ({
-  useApi: () => ({ GET: apiGet, POST: apiPost }),
+const { apiGet, apiPost } = vi.hoisted(() => ({
+  apiGet: vi.fn(),
+  apiPost: vi.fn(),
 }));
+
+vi.mock("@/lib/api/use-api", () => {
+  // R9-361: one client for every render, as the real `useApi` gives.
+  const api = { GET: apiGet, POST: apiPost };
+  return { useApi: () => api };
+});
 
 const CATALOG = {
   enabled: true,
@@ -158,6 +162,23 @@ describe("billing plans", () => {
         3,
       ),
     );
+  });
+
+  it("reads the catalog and the wallet once per visit, however often it re-renders", async () => {
+    // R9-361: the real `useApi` keeps one client, so the load effect runs once. Ticking
+    // the box re-renders the card; that is not a new visit and must not read again.
+    setup();
+    renderPlans();
+    await waitFor(() => expect(purchaseButtons().length).toBe(4));
+    tickConsent();
+    await waitFor(() =>
+      expect(purchaseButtons().every((b) => !b.disabled)).toBe(true),
+    );
+    await new Promise((r) => setTimeout(r, 60));
+    expect(apiGet.mock.calls.map(([path]) => path).sort()).toEqual([
+      "/v1/billing/config",
+      "/v1/me/wallet",
+    ]);
   });
 
   it("says what each plan gives in dollars, with the extra over its price", async () => {
@@ -449,7 +470,7 @@ describe("billing plans", () => {
       ) as HTMLButtonElement
     ).click();
 
-    await waitFor(() => expect(apiPost).toHaveBeenCalled());
+    await waitFor(() => expect(apiPost).toHaveBeenCalledTimes(1));
     const [path, init] = apiPost.mock.calls[0];
     expect(path).toBe("/v1/billing/checkout");
     // The code and the ticked box, nothing else. Any economics here would be a money bug.
@@ -475,7 +496,7 @@ describe("billing plans", () => {
       ) as HTMLButtonElement
     ).click();
 
-    await waitFor(() => expect(apiPost).toHaveBeenCalled());
+    await waitFor(() => expect(apiPost).toHaveBeenCalledTimes(1));
     const [path, init] = apiPost.mock.calls[0];
     expect(path).toBe("/v1/billing/checkout/pack");
     expect(init.body).toEqual({ pack: "10", immediate_start_consent: true });
