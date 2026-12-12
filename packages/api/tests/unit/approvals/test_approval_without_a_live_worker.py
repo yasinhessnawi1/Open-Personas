@@ -330,7 +330,7 @@ async def test_a_failed_check_says_nothing_extra_refuses_nothing_and_warns_once(
 
 @pytest.mark.asyncio
 async def test_a_gate_that_raises_never_turns_a_carried_out_approval_into_an_error(
-    engine: Engine, enqueued: list[str]
+    engine: Engine, enqueued: list[str], warnings: list[str]
 ) -> None:
     _waiting_on_an_approval(engine)
     executor, gate = _Executor(), _Gate(error=RuntimeError("presence check broke"))
@@ -339,6 +339,10 @@ async def test_a_gate_that_raises_never_turns_a_carried_out_approval_into_an_err
 
     assert (outcome.executed, outcome.resumed, outcome.note) == (True, True, "")
     assert (executor.calls, enqueued, gate.calls) == (1, _QUEUED, 1)
+    # One warning names the kind of error and never its text.
+    assert len(warnings) == 1
+    assert "RuntimeError" in warnings[0]
+    assert "presence check broke" not in warnings[0]
 
 
 @pytest.mark.asyncio
