@@ -336,3 +336,18 @@ def test_a_missing_user_row_reads_as_the_default_without_raising(
 
     assert context.timezone == "UTC"
     assert warnings == []
+
+
+def test_with_nothing_held_the_zone_is_never_read(
+    no_database: None, monkeypatch: pytest.MonkeyPatch, warnings: list[str]
+) -> None:
+    """The zone only serves the lapse of held notices: with none held there is no read,
+    so a failing read costs nothing and warns about nothing."""
+    monkeypatch.setattr(_Ledger, "held_for_owner", lambda _self, _owner: [])
+    monkeypatch.setattr(builder_mod, "ApiUserContextReader", _reader_that(_raise))
+
+    digest = _review()
+
+    assert _titles(digest, "done") == [_DEFERRED_LINE]
+    assert _titles(digest, "initiatives") == []
+    assert [w for w in warnings if "review" in w] == []
