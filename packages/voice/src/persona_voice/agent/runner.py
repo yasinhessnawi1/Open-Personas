@@ -42,6 +42,7 @@ from persona.billing.plans import entitled_plan_code
 from persona.config import PersonaCoreConfig
 from persona.errors import PersonaNotFoundError
 from persona.history import ConversationHistoryManager
+from persona.jobs.worker_presence import TASK_NOT_SET_UP_SPOKEN_INSTRUCTION
 from persona.logging import get_logger
 from persona.schema.conversation import Conversation
 from persona.schema.persona import Persona
@@ -1172,10 +1173,8 @@ async def build_agent_session(
             await orchestrator.notify_artifact_ready(
                 Transcript(
                     is_final=True,
-                    text=(
-                        "A task the user just asked for by voice could not be set up. In one "
-                        "short, kind sentence, let them know you weren't able to set it up."
-                    ),
+                    # Beside the chat wording for the same outage (R9-353), in core.
+                    text=TASK_NOT_SET_UP_SPOKEN_INSTRUCTION,
                     confidence=1.0,
                 )
             )

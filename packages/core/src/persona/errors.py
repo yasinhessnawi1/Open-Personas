@@ -21,6 +21,7 @@ import errno
 __all__ = [
     "AuditWriteError",
     "AuthenticationError",
+    "BackgroundWorkUnavailableError",
     "BrokenVersionChainError",
     "CalculatorError",
     "ChainConflictError",
@@ -578,6 +579,16 @@ class UnknownJobTypeError(PersonaError):
 
     Spec A0 (D-A0-2). ``context`` carries the requested ``type`` and the
     ``known`` registered types so the miss is debuggable.
+    """
+
+
+class BackgroundWorkUnavailableError(PersonaError):
+    """Raised by a chat door that will not queue work no live worker could run (R9-353).
+
+    The worker publishes the job types it runs (``persona.jobs.worker_presence``); a door
+    that finds none of them live refuses before it writes anything. The message is the
+    sentence the user is told (``NO_LIVE_WORKER_NOTE``); ``context`` carries the
+    ``job_types`` the door asked about. A failed check never raises this: it fails open.
     """
 
 

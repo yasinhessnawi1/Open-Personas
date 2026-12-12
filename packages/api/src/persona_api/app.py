@@ -772,6 +772,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 # Fly configured + ack). The factory resolves a persona's assigned
                 # image-runtime servers through it to per-tenant /mcp URLs (acceptance #4).
                 mcp_runtime=mcp_runtime,
+                # R9-353: a chat door that hands work to the worker first asks whether a live
+                # worker runs it (fails open where ``worker_job_types`` is missing).
+                check_worker_presence=True,
             )
             app.state.tier_registry = tier_registry
             # R9-096: the free-plan registry travels WITH the paid one everywhere the paid
