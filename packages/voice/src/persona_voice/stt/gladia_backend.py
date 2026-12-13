@@ -279,6 +279,22 @@ class GladiaStreamingSTT:
             except Exception:  # noqa: BLE001 — map the ORIGINAL send failure
                 self._raise_mapped(first_exc)
 
+    async def connect(self) -> None:
+        """Open the session + socket now instead of on the first frame.
+
+        Idempotent while connected. Used by the background reconnect of
+        :class:`persona_voice.stt.resilient.ResilientStreamingSTT` (R9-117), which
+        must not wait for a frame while audio is being dropped. Bounded by the same
+        connect timeout as the first :meth:`push_audio`.
+
+        Raises:
+            STTStreamFailureError: the backend is closed, or the session could not
+                be established within the timeout.
+            STTAuthenticationError: provider rejected the key (401/403).
+            STTRateLimitError: provider returned 429.
+        """
+        await self._ensure_connected()
+
     def transcripts(self) -> AsyncIterator[Transcript]:
         """Yield :class:`Transcript` records as Gladia emits them.
 
@@ -323,7 +339,9 @@ class GladiaStreamingSTT:
         Sends ``{"type": "stop_recording"}`` so Gladia finalizes pending audio
         and emits a trailing final, waits (bounded) for the receiver to drain +
         observe the server's 1000 close, then terminates both iterators via
-        sentinels. A second call is a no-op.
+        sentinels. A receiver that is still running after that wait is
+        cancelled, so no task or socket outlives the close (R9-117). A second
+        call is a no-op.
         """
         if self._closed:
             return
@@ -337,8 +355,28 @@ class GladiaStreamingSTT:
                 await ws.send(json.dumps({"type": "stop_recording"}))
         task = self._session_task
         if task is not None and not task.done():
-            with contextlib.suppress(TimeoutError, asyncio.CancelledError, Exception):
-                await asyncio.wait_for(asyncio.shield(task), timeout=_CLOSE_DRAIN_TIMEOUT_S)
+            if ws is None:
+                # Never connected: there is nothing to drain, so do not spend the wait.
+                task.cancel()
+            else:
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), timeout=_CLOSE_DRAIN_TIMEOUT_S)
+                except asyncio.CancelledError:
+                    current = asyncio.current_task()
+                    if current is not None and current.cancelling():
+                        # The caller is being cancelled (a hang-up, or a bound on this
+                        # close). Finish the close and let the cancellation through:
+                        # swallowing it kept a reconnect loop running after the call.
+                        task.cancel()
+                        self._terminate_iterators()
+                        raise
+                except Exception:  # noqa: BLE001, S110 - the drain is best effort
+                    pass
+            if not task.done():
+                # R9-117: the drain was cut short. The shield kept the receiver alive
+                # through that, so end it here: a closed backend must not keep a task,
+                # or go on to open a socket that nobody will close.
+                task.cancel()
         self._terminate_iterators()
 
     # ------------------------------------------------------------------

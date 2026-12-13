@@ -221,6 +221,10 @@ Per-spec entries are added by the close-out phase of each spec.
   run from another branch. Runs of the whole Deploy workflow now queue one
   behind another instead of overlapping.
 
+### Removed
+- **persona-core (MIT): the `persona run` CLI command is gone (R9-032).** It was a stub that
+  only printed an install hint; agentic runs live in persona-runtime, and core does not depend on it.
+
 ### Security
 - **Paid plans ask OpenRouter only for providers that do not store or train on
   prompts.** Every OpenRouter request a paid plan sends (chat turns, side calls,

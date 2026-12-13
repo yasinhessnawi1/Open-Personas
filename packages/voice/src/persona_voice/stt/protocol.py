@@ -48,7 +48,46 @@ if TYPE_CHECKING:
     from persona_voice.loop.streaming import Transcript
     from persona_voice.stt.types import SpeechEndedEvent, SpeechStartedEvent
 
-__all__ = ["SpeechActivityListener", "StreamGate", "StreamingSTT"]
+__all__ = [
+    "AudioAvailability",
+    "SpeechActivityListener",
+    "StreamGate",
+    "StreamingSTT",
+    "SupportsConnect",
+]
+
+
+@runtime_checkable
+class SupportsConnect(Protocol):
+    """A backend that can open its provider stream before the first frame (R9-117).
+
+    Both shipped backends connect lazily on the first :meth:`StreamingSTT.push_audio`.
+    The background reconnect of
+    :class:`persona_voice.stt.resilient.ResilientStreamingSTT` must not wait for a
+    frame (audio is being dropped while the stream is down), so it opens the
+    replacement stream through this method. A backend without it is treated as
+    ready on construction and the next frame surfaces any failure.
+    """
+
+    async def connect(self) -> None:
+        """Open the provider stream now. Idempotent while open.
+
+        Raises:
+            STTError: the stream could not be opened (mapped provider error).
+        """
+
+
+@runtime_checkable
+class AudioAvailability(Protocol):
+    """Whether a backend currently forwards audio to the billed provider (R9-117).
+
+    The seam adapter counts streamed seconds (the STT cost basis) only for frames
+    the provider actually receives. While a resilient backend is reconnecting it
+    drops audio, so the seam must not count those frames.
+    """
+
+    def accepts_audio(self) -> bool:
+        """``True`` iff the next frame would reach the provider. A pure state read."""
 
 
 @runtime_checkable

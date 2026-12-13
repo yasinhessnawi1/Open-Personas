@@ -58,6 +58,8 @@ import contextlib
 from collections import deque
 from typing import TYPE_CHECKING
 
+from persona_voice.stt.protocol import AudioAvailability
+
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
@@ -124,6 +126,11 @@ class V1STTStreamSeamAdapter:
                 every existing call site is unchanged.
         """
         self._backend = backend
+        # R9-117: a backend that can be down (the resilient wrapper) says so per
+        # frame; one that cannot is always up. Resolved once, not per frame.
+        self._availability: AudioAvailability | None = (
+            backend if isinstance(backend, AudioAvailability) else None
+        )
         self._vad = vad
         self._listener: SpeechActivityListener | None = listener
         self._gate: StreamGate | None = gate
@@ -209,6 +216,11 @@ class V1STTStreamSeamAdapter:
         now_open = self._gate is None or self._gate.is_open()
         backend_frames = self._resolve_backend_frames(pcm, sample_rate, now_open=now_open)
         self._gate_was_open = now_open
+        if self._availability is not None and not self._availability.accepts_audio():
+            # R9-117: the STT stream is down and the backend drops every frame, so
+            # none of this audio reaches the provider. It is not billed (the count
+            # below is the STT cost basis) and not sent; the VAD still hears it.
+            backend_frames = []
         # Count what the billed backend actually receives (D-V8-X-cost-rebase):
         # PCM16 mono ⇒ 2 bytes/sample; seconds = bytes / (2 * sample_rate).
         for f_pcm, f_sr in backend_frames:
