@@ -15,6 +15,7 @@ import { ArtifactGallery } from "@/components/artifacts/artifact-gallery";
 import { EpisodicManagerModal } from "@/components/memory/episodic-manager-modal";
 import { AvatarModal } from "@/components/persona/avatar-modal";
 import { PersonaMemoriesModal } from "@/components/persona/persona-memories-modal";
+import { useAvatarEdits } from "@/components/persona/use-avatar-edits";
 import type { McpConnectionStatus } from "@/components/personas/mcp-connection-label";
 import { PersonaEditor } from "@/components/personas/persona-editor";
 import {
@@ -104,17 +105,10 @@ export function PersonaPage({
   const { notify } = useNotify();
 
   const [identity, setIdentity] = useState(() => readIdentity(initialDoc));
-  const [avatarUrl, setAvatarUrl] = useState<string | null>(initialAvatarUrl);
-  // R9-359: the avatar the editor's save carries: only one uploaded on this
-  // page. A regenerated one is already stored, so it is shown, never sent back.
-  const [avatarEdit, setAvatarEdit] = useState<string | null>(initialAvatarUrl);
-  const onAvatarChange = useCallback(
-    (url: string | null, how?: "uploaded" | "stored") => {
-      setAvatarUrl(url);
-      if (how !== "stored") setAvatarEdit(url);
-    },
-    [],
-  );
+  // R9-359: an uploaded avatar rides the editor's save; a regenerated one is
+  // already stored, so it is shown, never sent, and replaces a pending upload.
+  const avatar = useAvatarEdits(initialAvatarUrl);
+  const avatarUrl = avatar.shown;
   const [status, setStatus] = useState<SaveStatus>("saved");
   const [saveError, setSaveError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -242,7 +236,7 @@ export function PersonaPage({
           personaId={personaId}
           name={identity.name}
           avatarUrl={avatarUrl}
-          onChange={onAvatarChange}
+          onChange={avatar.onChange}
         />
         <div className="min-w-0 flex-1">
           <h1 className="truncate font-heading text-3xl font-semibold tracking-tight">
@@ -305,7 +299,8 @@ export function PersonaPage({
           nav={false}
           sectionsOpen
           hideAvatar
-          avatarUrlOverride={avatarEdit}
+          avatarUrlOverride={avatar.edit}
+          storedAvatarUrl={avatar.stored}
           onDocChange={onDocChange}
           onSaveStatus={onSaveStatus}
           initialConsent={initialConsent}

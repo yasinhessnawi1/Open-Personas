@@ -19,10 +19,14 @@ describe("versionedSaver", () => {
   it("sends the loaded stamp first and the saved stamp after, and hands back what was stored", async () => {
     const save = vi.fn<Save>(async (yaml) => ({
       saved: { yaml: `${yaml}+stored`, updatedAt: `stamp-${yaml}` },
+      sent: `${yaml}+sent`,
     }));
     const onSave = versionedSaver(save, LOADED);
 
-    await expect(onSave("b", null)).resolves.toEqual({ stored: "b+stored" });
+    await expect(onSave("b", null)).resolves.toEqual({
+      stored: "b+stored",
+      sent: "b+sent",
+    });
     await onSave("c", null);
 
     expect(save.mock.calls[0][2]).toEqual(LOADED);
@@ -48,15 +52,40 @@ describe("versionedSaver", () => {
     expect(save.mock.calls[1][2]).toEqual(LOADED);
   });
 
+  it("passes a race through and keeps the stamp it had", async () => {
+    const save = vi
+      .fn<Save>()
+      .mockResolvedValueOnce({ error: "changed", raced: true })
+      .mockResolvedValueOnce({
+        saved: { yaml: "c", updatedAt: "s" },
+        sent: "c",
+      });
+    const onSave = versionedSaver(save, LOADED);
+
+    await expect(onSave("b", null)).resolves.toEqual({
+      error: "changed",
+      raced: true,
+    });
+    await onSave("c", null);
+
+    expect(save.mock.calls[1][2]).toEqual(LOADED);
+  });
+
   it("keeps the stamp after a save that threw", async () => {
     const save = vi
       .fn<Save>()
       .mockRejectedValueOnce(new Error("network"))
-      .mockResolvedValueOnce({ saved: { yaml: "c", updatedAt: "s" } });
+      .mockResolvedValueOnce({
+        saved: { yaml: "c", updatedAt: "s" },
+        sent: "c",
+      });
     const onSave = versionedSaver(save, LOADED);
 
     await expect(onSave("b", null)).rejects.toThrow("network");
-    await expect(onSave("c", null)).resolves.toEqual({ stored: "c" });
+    await expect(onSave("c", null)).resolves.toEqual({
+      stored: "c",
+      sent: "c",
+    });
     expect(save.mock.calls[1][2]).toEqual(LOADED);
   });
 
@@ -65,9 +94,13 @@ describe("versionedSaver", () => {
       .fn<Save>()
       .mockResolvedValueOnce({
         saved: { yaml: "b", updatedAt: "s1" },
+        sent: "b",
         unversioned: true,
       })
-      .mockResolvedValueOnce({ saved: { yaml: "c", updatedAt: "s2" } });
+      .mockResolvedValueOnce({
+        saved: { yaml: "c", updatedAt: "s2" },
+        sent: "c",
+      });
     const onSave = versionedSaver(save, LOADED);
 
     await onSave("b", null);
@@ -80,6 +113,7 @@ describe("versionedSaver", () => {
   it("passes the avatar through", async () => {
     const save = vi.fn<Save>(async (yaml) => ({
       saved: { yaml, updatedAt: "s" },
+      sent: yaml,
     }));
     const onSave = versionedSaver(save, LOADED);
 

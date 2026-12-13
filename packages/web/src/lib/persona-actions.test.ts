@@ -61,6 +61,7 @@ describe("savePersonaInline (R9-359)", () => {
     });
     expect(result).toEqual({
       saved: { yaml: EDITED, updatedAt: "2026-12-12T21:00:09.000001Z" },
+      sent: EDITED,
     });
   });
 
@@ -89,8 +90,11 @@ describe("savePersonaInline (R9-359)", () => {
       identity: { name: "Astrid Renamed" },
       tools: ["datetime"],
     });
+    // What the save actually sent comes back, so the editor can tell values
+    // taken from elsewhere from the server's own rewrite.
     expect(result).toEqual({
       saved: { yaml: retry.yaml, updatedAt: "2026-12-12T21:00:09Z" },
+      sent: retry.yaml,
     });
   });
 
@@ -108,6 +112,7 @@ describe("savePersonaInline (R9-359)", () => {
     );
     expect(result).toEqual({
       saved: { yaml: EDITED, updatedAt: "2026-12-12T21:00:09Z" },
+      sent: EDITED,
     });
   });
 
@@ -126,7 +131,7 @@ describe("savePersonaInline (R9-359)", () => {
     });
   });
 
-  it("reports a conflict when the retry is refused too, and does not loop", async () => {
+  it("reports a race, not a conflict, when the retry is refused too, and does not loop", async () => {
     PATCH.mockResolvedValue(conflict());
     GET.mockResolvedValue(ok(LOADED.yaml, "2026-12-12T21:00:07Z"));
 
@@ -134,7 +139,33 @@ describe("savePersonaInline (R9-359)", () => {
 
     expect(PATCH).toHaveBeenCalledTimes(2);
     expect(GET).toHaveBeenCalledTimes(1);
-    expect(result).toMatchObject({ conflict: true });
+    expect(result).toEqual({
+      error: "this persona changed somewhere else after it was loaded",
+      raced: true,
+    });
+  });
+
+  it("does not take a validation 422 that only mentions the stamp's name for an old API", async () => {
+    PATCH.mockResolvedValueOnce({
+      data: undefined,
+      error: {
+        error: "validation_error",
+        detail: [
+          {
+            type: "value_error",
+            loc: ["body", "yaml"],
+            msg: "bad yaml",
+            input: "identity:\n  name: expected_updated_at\n",
+          },
+        ],
+      },
+      response: new Response(null, { status: 422 }),
+    });
+
+    const result = await savePersonaInline("persona_1", EDITED, null, LOADED);
+
+    expect(PATCH).toHaveBeenCalledTimes(1);
+    expect(result).toEqual({ error: "bad yaml" });
   });
 
   it("treats only persona_changed_elsewhere as this conflict, not every 409", async () => {
@@ -200,6 +231,7 @@ describe("savePersonaInline (R9-359)", () => {
     expect(PATCH.mock.calls[1][1].body).toEqual({ yaml: EDITED });
     expect(result).toEqual({
       saved: { yaml: EDITED, updatedAt: "2026-12-12T21:00:09Z" },
+      sent: EDITED,
       unversioned: true,
     });
   });

@@ -21,14 +21,11 @@ import type { PersonaDoc } from "@/lib/persona-draft";
 /** A path through nested mappings, one key per level. */
 export type DocPath = string[];
 
-/** A value taken from the stored document: what it is now and what it was. */
-export type TakenValue = { path: DocPath; value?: unknown; was?: unknown };
-
 export type RebaseResult = {
-  /** The rebased document (only meaningful with no conflicts). */
+  /** The rebased document. With conflicts it holds mine at those paths. */
   merged: PersonaDoc;
-  /** Values changed elsewhere that the editor did not touch; put them on screen. */
-  taken: TakenValue[];
+  /** Paths changed elsewhere that the editor did not touch; put them on screen. */
+  taken: DocPath[];
   /** Paths both sides changed in different ways. */
   conflicts: DocPath[];
 };
@@ -63,7 +60,7 @@ function mergeAt(
   base: unknown,
   mine: unknown,
   theirs: unknown,
-  taken: TakenValue[],
+  taken: DocPath[],
   conflicts: DocPath[],
 ): unknown {
   if (isMapping(base) && isMapping(mine) && isMapping(theirs)) {
@@ -85,8 +82,7 @@ function mergeAt(
     return out;
   }
   if (sameValue(mine, base)) {
-    if (!sameValue(theirs, base))
-      taken.push({ path, value: theirs, was: base });
+    if (!sameValue(theirs, base)) taken.push(path);
     return theirs;
   }
   if (sameValue(theirs, base) || sameValue(mine, theirs)) return mine;
@@ -100,8 +96,39 @@ export function rebasePersona(
   mine: PersonaDoc,
   theirs: PersonaDoc,
 ): RebaseResult {
-  const taken: TakenValue[] = [];
+  const taken: DocPath[] = [];
   const conflicts: DocPath[] = [];
   const merged = mergeAt([], base, mine, theirs, taken, conflicts);
   return { merged: isMapping(merged) ? merged : {}, taken, conflicts };
+}
+
+/** The documents of one save, for `followSaved`. */
+export type SavedDocs = {
+  /** The screen the save was built from. */
+  sentScreen: PersonaDoc;
+  /** The screen now (it can hold edits made while the save was in flight). */
+  screen: PersonaDoc;
+  /** What the save actually sent, after any rebase onto a change elsewhere. */
+  sent: PersonaDoc;
+  /** What the server stored, which can hold its own rewrite of what was sent. */
+  stored: PersonaDoc;
+};
+
+/**
+ * Apply what a save stored to the screen now, in two steps. First the values
+ * the save took from elsewhere (base: the screen it was built from, theirs:
+ * what it actually sent): a clash with an edit made since is a real conflict.
+ * Then the server's own rewrite, such as a default tool put back (base: what
+ * was sent, theirs: what was stored): on a clash the screen wins, because the
+ * server applies its guards again on the next save.
+ */
+export function followSaved(docs: SavedDocs): RebaseResult {
+  const elsewhere = rebasePersona(docs.sentScreen, docs.screen, docs.sent);
+  if (elsewhere.conflicts.length > 0) return elsewhere;
+  const rewrite = rebasePersona(docs.sent, elsewhere.merged, docs.stored);
+  return {
+    merged: rewrite.merged,
+    taken: [...elsewhere.taken, ...rewrite.taken],
+    conflicts: [],
+  };
 }

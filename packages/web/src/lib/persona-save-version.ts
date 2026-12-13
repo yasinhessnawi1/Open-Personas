@@ -13,19 +13,23 @@
 /** The version a save edits: the YAML it started from and its `updated_at`. */
 export type SaveBase = { yaml: string; updatedAt: string };
 
-/** A save's outcome: the version it stored, or an error (a conflict says so).
- * `unversioned` marks a save the API took only without `expected_updated_at`
- * (an API from before R9-359). */
+/** A save's outcome: the version it stored and the YAML its successful PATCH
+ * actually sent (after any rebase onto a change made elsewhere), or an error.
+ * `conflict` marks a change elsewhere that cannot be combined with this one;
+ * `raced` marks a retry after a rebase refused again because the persona
+ * changed once more in between. `unversioned` marks a save the API took only
+ * without `expected_updated_at` (an API from before R9-359). */
 export type InlineSaveResult =
-  | { saved: SaveBase; unversioned?: true }
-  | { error: string; conflict?: boolean };
+  | { saved: SaveBase; sent: string; unversioned?: true }
+  | { error: string; conflict?: boolean; raced?: boolean };
 
 /** What the editor gets back: the YAML the save stored (which can differ from
- * what was sent: values taken from a change made elsewhere, defaults the server
- * put back), the error, or nothing from a save that reports no stored version. */
+ * what was sent: defaults the server put back) and the YAML it actually sent
+ * (which can differ from the screen: values taken from a change made
+ * elsewhere), the error, or nothing from a save that reports no stored version. */
 export type EditorSaveResult =
-  | { stored: string }
-  | { error: string; conflict?: boolean }
+  | { stored: string; sent: string }
+  | { error: string; conflict?: boolean; raced?: boolean }
   | undefined;
 
 /**
@@ -51,6 +55,6 @@ export function versionedSaver(
     if (!("saved" in result)) return result;
     if (result.unversioned) versioned = false;
     head = result.saved;
-    return { stored: result.saved.yaml };
+    return { stored: result.saved.yaml, sent: result.sent };
   };
 }

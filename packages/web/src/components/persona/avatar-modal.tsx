@@ -6,6 +6,7 @@ import { useTranslations } from "next-intl";
 import { useEffect, useId, useRef, useState } from "react";
 import { useAuth } from "@/auth";
 import { PersonaAvatar } from "@/components/persona/persona-avatar";
+import type { AvatarChange } from "@/components/persona/use-avatar-edits";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { useApi } from "@/lib/api/use-api";
 import { uploadImage } from "@/lib/upload";
@@ -34,7 +35,7 @@ export function AvatarModal({
   avatarUrl: string | null;
   /** `stored` marks an avatar the API already stored (a regeneration), which
    * the page shows but never sends back (R9-359). */
-  onChange: (url: string | null, how?: "uploaded" | "stored") => void;
+  onChange: (url: string | null, how?: AvatarChange) => void;
 }) {
   const t = useTranslations("personaPage.avatar");
   const { getToken } = useAuth();

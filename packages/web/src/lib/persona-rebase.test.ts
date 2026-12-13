@@ -6,7 +6,7 @@
  * list (such as tools) and a scalar are one value each.
  */
 import { describe, expect, it } from "vitest";
-import { rebasePersona } from "./persona-rebase";
+import { followSaved, rebasePersona } from "./persona-rebase";
 
 const BASE = {
   schema_version: "1.0",
@@ -39,13 +39,7 @@ describe("rebasePersona", () => {
       "calculator",
       "datetime",
     ]);
-    expect(result.taken).toEqual([
-      {
-        path: ["tools"],
-        value: ["web_search", "calculator", "datetime"],
-        was: ["web_search", "calculator"],
-      },
-    ]);
+    expect(result.taken).toEqual([["tools"]]);
   });
 
   it("merges a voice set elsewhere with a description edited here", () => {
@@ -70,7 +64,7 @@ describe("rebasePersona", () => {
       voice: "cartesia:c-new",
       voice_by_provider: { cartesia: "c-new" },
     });
-    expect(result.taken.map((t) => t.path)).toEqual([
+    expect(result.taken).toEqual([
       ["identity", "voice"],
       ["identity", "voice_by_provider"],
     ]);
@@ -127,5 +121,72 @@ describe("rebasePersona", () => {
 
     expect(result.conflicts).toEqual([]);
     expect("schema_version" in result.merged).toBe(false);
+  });
+});
+
+/**
+ * What a save stored is applied to the screen in two steps. First what the save
+ * actually sent against the screen it was built from: the differences are values
+ * from elsewhere, and a clash with an edit made since is a real conflict. Then
+ * the server's own rewrite (what was sent against what was stored): on a clash
+ * the screen wins, because the server applies its guards again on the next save.
+ */
+describe("followSaved", () => {
+  const doc = (tools: string[]) => ({ identity: { name: "Astrid" }, tools });
+
+  it("lets the screen win over the server putting back a default tool", () => {
+    const result = followSaved({
+      sentScreen: doc(["calc"]),
+      sent: doc(["calc"]),
+      stored: doc(["calc", "file_read"]),
+      screen: doc(["calc", "web_search"]),
+    });
+
+    expect(result.conflicts).toEqual([]);
+    expect(result.merged.tools).toEqual(["calc", "web_search"]);
+    expect(result.taken).toEqual([]);
+  });
+
+  it("takes the server's rewrite where the screen did not change", () => {
+    const screen = { ...doc(["calc"]), identity: { name: "Astrid Again" } };
+    const result = followSaved({
+      sentScreen: doc(["calc"]),
+      sent: doc(["calc"]),
+      stored: doc(["calc", "file_read"]),
+      screen,
+    });
+
+    expect(result.conflicts).toEqual([]);
+    expect(result.merged).toEqual({
+      identity: { name: "Astrid Again" },
+      tools: ["calc", "file_read"],
+    });
+    expect(result.taken).toEqual([["tools"]]);
+  });
+
+  it("calls a value from elsewhere that clashes with an edit made since a real conflict", () => {
+    const result = followSaved({
+      sentScreen: doc([]),
+      sent: doc(["web_search"]),
+      stored: doc(["web_search"]),
+      screen: doc(["datetime"]),
+    });
+
+    expect(result.conflicts).toEqual([["tools"]]);
+  });
+
+  it("takes values from elsewhere and the server's rewrite together", () => {
+    const result = followSaved({
+      sentScreen: { identity: { name: "Astrid Renamed" }, tools: [] },
+      sent: { identity: { name: "Astrid Renamed" }, tools: ["web_search"] },
+      stored: {
+        identity: { name: "Astrid Renamed" },
+        tools: ["web_search", "file_read"],
+      },
+      screen: { identity: { name: "Astrid Renamed" }, tools: [] },
+    });
+
+    expect(result.conflicts).toEqual([]);
+    expect(result.merged.tools).toEqual(["web_search", "file_read"]);
   });
 });

@@ -6,16 +6,19 @@
  * keeps a stamp and refuses a stale one, as the route does.
  *
  * The rules under test: at most one save is in flight; an edit made meanwhile
- * only marks the page dirty; when the save returns, what it stored is applied to
- * the document on screen now (base: what it sent, mine: the screen, theirs: the
- * stored document), and then, if dirty, the current document is saved with the
- * stamp that save returned. A real conflict shows the conflict choice and sends
- * nothing.
+ * only marks the page dirty; when the save returns, what it actually sent and
+ * what was stored are applied to the document on screen now (a value from
+ * elsewhere that clashes with an edit made since is a real conflict; on a clash
+ * with the server's own rewrite the screen wins), and then, however the save
+ * ended, a dirty page is saved once more. A real conflict shows the conflict
+ * choice and sends nothing. A retry refused again is a race: the page tries
+ * again by itself, twice at most.
  */
 import { act, fireEvent, render, waitFor } from "@testing-library/react";
 import { NextIntlClientProvider } from "next-intl";
 import { useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { useAvatarEdits } from "@/components/persona/use-avatar-edits";
 import messages from "@/i18n/messages/en.json";
 import { savePersonaInline } from "@/lib/persona-actions";
 import {
@@ -137,6 +140,8 @@ function standIn(
     defaults?: string[];
     legacy?: boolean;
     avatar?: string | null;
+    /** A save of an empty name is refused with 422, as the schema does. */
+    validate?: boolean;
   } = {},
 ) {
   const state = {
@@ -147,13 +152,30 @@ function standIn(
   const bodies: Body[] = [];
   const written: PersonaDoc[] = [];
   const holds = new Map<number, Promise<void>>();
+  const fails = new Set<number>();
+  // How many reads of the stored persona are followed at once by another
+  // change elsewhere, so the save retried after them is refused again.
+  const race = { left: 0 };
   api.PATCH.mockReset();
   api.GET.mockReset();
   api.PATCH.mockImplementation(async (_path: string, init: { body: Body }) => {
     const n = bodies.push(init.body);
     const hold = holds.get(n);
     if (hold) await hold;
+    if (fails.has(n)) throw new Error("network");
     const { yaml, expected_updated_at, avatar_url } = init.body;
+    if (opts.validate && !readIdentity(yamlToDoc(yaml)).name) {
+      return respond(422, undefined, {
+        error: "validation_error",
+        detail: [
+          {
+            type: "string_too_short",
+            loc: ["body", "yaml"],
+            msg: "the name must not be empty",
+          },
+        ],
+      });
+    }
     if (opts.legacy && "expected_updated_at" in init.body) {
       return respond(422, undefined, {
         error: "validation_error",
@@ -188,11 +210,24 @@ function standIn(
     if (avatar_url) state.avatar = avatar_url;
     return respond(200, { yaml: stored, updated_at: `s${state.stamp}` });
   });
-  api.GET.mockImplementation(async () =>
-    respond(200, { yaml: state.yaml, updated_at: `s${state.stamp}` }),
-  );
+  api.GET.mockImplementation(async () => {
+    const res = respond(200, {
+      yaml: state.yaml,
+      updated_at: `s${state.stamp}`,
+    });
+    if (race.left > 0) {
+      race.left -= 1;
+      state.stamp += 1;
+    }
+    return res;
+  });
   return {
     state,
+    race,
+    /** PATCH number `n` (1 based) fails as a lost connection does. */
+    fail(n: number) {
+      fails.add(n);
+    },
     bodies,
     written,
     stored: () => yamlToDoc(state.yaml),
@@ -239,6 +274,8 @@ function renderEditor(
         onSaveStatus={onSaveStatus}
         saveLabel="Save"
         autosave
+        personaId="persona_1"
+        hideAvatar
         onReload={vi.fn()}
         {...props}
       />
@@ -488,12 +525,13 @@ describe("the conflict choice (R9-359)", () => {
     api.GET.mockReset();
   });
 
-  it("shows plain words that do not make reloading the only way, and takes focus", async () => {
+  it("shows plain words that do not make reloading the only way, and takes focus after a press of Save", async () => {
     const server = standIn();
     server.elsewhere(grant("web_search"));
-    const view = renderEditor();
+    const view = renderEditor({ autosave: false });
 
     view.type("tools", "datetime");
+    fireEvent.click(view.getByRole("button", { name: "Save" }));
     const title = await view.findByText(copy.conflictTitle, {}, LONG);
     const banner = title.closest('[role="alert"]') as HTMLElement;
 
@@ -501,6 +539,40 @@ describe("the conflict choice (R9-359)", () => {
     expect(copy.conflictBody).not.toMatch(/until you reload/i);
     expect(copy.conflictBody).toMatch(/undo/i);
     await waitFor(() => expect(document.activeElement).toBe(banner));
+  });
+
+  it("a conflict from an autosave leaves focus in the field being typed in", async () => {
+    const server = standIn();
+    server.elsewhere(grant("web_search"));
+    const view = renderEditor();
+    const tools = view.getByLabelText("tools") as HTMLInputElement;
+    tools.focus();
+
+    view.type("tools", "datetime");
+    const title = await view.findByText(copy.conflictTitle, {}, LONG);
+
+    expect(title.closest('[role="alert"]')).not.toBeNull();
+    await settle();
+    expect(document.activeElement).toBe(tools);
+  });
+
+  it("typing in a field while a pressed Save is in flight keeps focus there when the conflict appears", async () => {
+    const server = standIn();
+    server.elsewhere(grant("web_search"));
+    const release = server.hold(1);
+    const view = renderEditor({ autosave: false });
+
+    view.type("tools", "datetime");
+    fireEvent.click(view.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(server.bodies).toHaveLength(1), LONG);
+    const name = view.getByLabelText("name") as HTMLInputElement;
+    name.focus();
+    view.type("name", "Astrid Typing");
+    release();
+
+    await view.findByText(copy.conflictTitle, {}, LONG);
+    await settle();
+    expect(document.activeElement).toBe(name);
   });
 
   it("goes away when a later save succeeds", async () => {
@@ -603,5 +675,281 @@ describe("raw YAML mode (R9-359)", () => {
     });
     expect(area.value).toBe(more);
     expect(readIdentity(server.stored()).name).toBe("Astrid Raw Two");
+  });
+});
+
+describe("a save that ends while the user typed (R9-359)", () => {
+  beforeEach(() => {
+    api.PATCH.mockReset();
+    api.GET.mockReset();
+  });
+
+  it("the server putting back a default tool during an edit is not a conflict, and the next save carries the edit", async () => {
+    const loaded = { ...DOC, tools: ["file_read", "calc"] };
+    const server = standIn({ doc: loaded, defaults: ["file_read"] });
+    const release = server.hold(1);
+    const view = renderEditor({}, loaded);
+
+    view.type("tools", "calc");
+    await waitFor(() => expect(server.bodies).toHaveLength(1), LONG);
+    view.type("tools", "calc,web_search");
+    await settle();
+    release();
+
+    await waitFor(() => expect(server.written).toHaveLength(2), LONG);
+    expect(yamlToDoc(server.bodies[1].yaml).tools).toEqual([
+      "calc",
+      "web_search",
+    ]);
+    expect(server.stored().tools).toEqual(["calc", "web_search", "file_read"]);
+    await settle();
+    expect(view.queryByText(copy.conflictTitle)).not.toBeInTheDocument();
+    expect(view.tools()).toBe("calc,web_search,file_read");
+    expect(view.onSaveStatus).toHaveBeenLastCalledWith("saved");
+  });
+
+  it("A. typing during a save that fails on the network is saved right after", async () => {
+    const server = standIn();
+    server.fail(1);
+    const release = server.hold(1);
+    const view = renderEditor();
+
+    view.type("name", "Astrid One");
+    await waitFor(() => expect(server.bodies).toHaveLength(1), LONG);
+    view.type("name", "Astrid Two");
+    await settle();
+    release();
+
+    await waitFor(() => expect(server.written).toHaveLength(1), LONG);
+    expect(server.written[0]).toMatchObject({
+      identity: { name: "Astrid Two" },
+    });
+    await waitFor(() =>
+      expect(view.onSaveStatus).toHaveBeenLastCalledWith("saved"),
+    );
+  });
+
+  it("B. a valid name typed during a save refused for an empty name is sent, and the old error goes", async () => {
+    const server = standIn({ validate: true });
+    const release = server.hold(1);
+    const view = renderEditor();
+
+    view.type("name", "");
+    await waitFor(() => expect(server.bodies).toHaveLength(1), LONG);
+    view.type("name", "Astrid Valid");
+    await settle();
+    release();
+
+    await waitFor(() => expect(server.written).toHaveLength(1), LONG);
+    expect(server.written[0]).toMatchObject({
+      identity: { name: "Astrid Valid" },
+    });
+    await waitFor(() =>
+      expect(view.onSaveStatus).toHaveBeenLastCalledWith("saved"),
+    );
+  });
+
+  it("C. the undo typed during a save that ends in a conflict is sent and resolves it", async () => {
+    const server = standIn();
+    server.elsewhere(grant("web_search"));
+    const release = server.hold(1);
+    const view = renderEditor();
+
+    view.type("tools", "datetime");
+    await waitFor(() => expect(server.bodies).toHaveLength(1), LONG);
+    view.type("tools", "");
+    await settle();
+    release();
+
+    await waitFor(() => expect(server.written).toHaveLength(1), LONG);
+    expect(server.stored().tools).toEqual(["web_search"]);
+    await waitFor(() => expect(view.tools()).toBe("web_search"), LONG);
+    expect(view.queryByText(copy.conflictTitle)).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(view.onSaveStatus).toHaveBeenLastCalledWith("saved"),
+    );
+  });
+
+  it("a keystroke handled as the stored values arrive builds on them, so a grant is never dropped", async () => {
+    const server = standIn();
+    server.elsewhere(grant("web_search"));
+    let typed = false;
+    const view = renderEditor({
+      onDocChange: (next) => {
+        // The same tick the save's stored values reach the screen.
+        if (typed || !readStringList(next, "tools").includes("web_search"))
+          return;
+        typed = true;
+        fireEvent.change(view.getByLabelText("name"), {
+          target: { value: "Astrid Renamed Again" },
+        });
+      },
+    });
+
+    view.type("name", "Astrid Renamed");
+    await waitFor(() => expect(typed).toBe(true), LONG);
+    await waitFor(() => expect(server.written).toHaveLength(2), LONG);
+    expect(server.written[1]).toMatchObject({
+      identity: { name: "Astrid Renamed Again" },
+      tools: ["web_search"],
+    });
+    expect(view.tools()).toBe("web_search");
+    expect(view.name()).toBe("Astrid Renamed Again");
+  });
+
+  it("a retry refused again is a race: it says not saved yet and tries once more by itself", async () => {
+    const server = standIn();
+    server.elsewhere(grant("web_search"));
+    server.race.left = 1;
+    const view = renderEditor();
+
+    view.type("name", "Astrid Renamed");
+    await waitFor(() => expect(server.bodies).toHaveLength(2), LONG);
+    await waitFor(() => expect(server.written).toHaveLength(1), LONG);
+    expect(server.bodies).toHaveLength(4);
+    expect(server.written[0]).toMatchObject({
+      identity: { name: "Astrid Renamed" },
+      tools: ["web_search"],
+    });
+    expect(view.onSaveStatus).not.toHaveBeenCalledWith(
+      "error",
+      expect.anything(),
+    );
+    expect(view.queryByText(copy.conflictTitle)).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(view.onSaveStatus).toHaveBeenLastCalledWith("saved"),
+    );
+  });
+
+  it("after two automatic tries that race again it shows the plain error, and the next edit tries again", async () => {
+    const server = standIn();
+    server.elsewhere(grant("web_search"));
+    server.race.left = 99;
+    const view = renderEditor();
+
+    view.type("name", "Astrid Renamed");
+    await waitFor(
+      () =>
+        expect(view.onSaveStatus).toHaveBeenLastCalledWith(
+          "error",
+          copy.saveFailed,
+        ),
+      { timeout: 8000 },
+    );
+    expect(server.bodies).toHaveLength(6);
+    expect(view.queryByText(copy.conflictTitle)).not.toBeInTheDocument();
+    await settle();
+    await settle();
+    expect(server.bodies).toHaveLength(6);
+
+    server.race.left = 0;
+    view.type("name", "Astrid Renamed Again");
+    await waitFor(() => expect(server.written).toHaveLength(1), LONG);
+    expect(server.written[0]).toMatchObject({
+      identity: { name: "Astrid Renamed Again" },
+      tools: ["web_search"],
+    });
+  }, 15000);
+});
+
+describe("leaving raw YAML mode (R9-359)", () => {
+  beforeEach(() => {
+    api.PATCH.mockReset();
+    api.GET.mockReset();
+  });
+
+  it("puts the stored values that were waiting on the form", async () => {
+    const server = standIn();
+    server.elsewhere(grant("web_search"));
+    const view = renderEditor();
+
+    fireEvent.click(view.getByRole("button", { name: copy.editRawYaml }));
+    const area = (await view.findByLabelText(
+      "raw yaml",
+      {},
+      LONG,
+    )) as HTMLTextAreaElement;
+    fireEvent.change(area, {
+      target: {
+        value: docToYaml({
+          ...DOC,
+          identity: { name: "Astrid Raw", role: "assistant" },
+        }),
+      },
+    });
+    await waitFor(() => expect(server.written).toHaveLength(1), LONG);
+    await settle();
+    fireEvent.click(view.getByRole("button", { name: copy.hideRawYaml }));
+
+    await waitFor(() => expect(view.tools()).toBe("web_search"));
+    expect(view.name()).toBe("Astrid Raw");
+    await settle();
+    expect(server.bodies).toHaveLength(2);
+    expect(view.queryByText(copy.conflictTitle)).not.toBeInTheDocument();
+  });
+});
+
+describe("a regenerated avatar (R9-359)", () => {
+  beforeEach(() => {
+    api.PATCH.mockReset();
+    api.GET.mockReset();
+  });
+
+  it("is treated as stored, so an upload whose save failed is never sent over it", async () => {
+    const server = standIn({ avatar: "workspace/old.png" });
+    server.fail(1);
+    let change: (url: string | null, how?: "uploaded" | "stored") => void =
+      () => {};
+    let shown: string | null = null;
+    const onSave = versionedSaver(
+      (yaml, avatar, base) =>
+        savePersonaInline("persona_1", yaml, avatar, base),
+      { yaml: docToYaml(DOC), updatedAt: "s0" },
+    );
+    function Page() {
+      const avatar = useAvatarEdits("workspace/old.png");
+      change = avatar.onChange;
+      shown = avatar.shown;
+      return (
+        <NextIntlClientProvider locale="en" messages={messages}>
+          <PersonaEditor
+            initialDoc={DOC}
+            tools={[]}
+            skills={[]}
+            onSave={onSave}
+            saveLabel="Save"
+            autosave
+            hideAvatar
+            personaId="persona_1"
+            avatarUrlOverride={avatar.edit}
+            storedAvatarUrl={avatar.stored}
+          />
+        </NextIntlClientProvider>
+      );
+    }
+    const view = render(<Page />);
+
+    // An upload whose save is lost on the network.
+    act(() => change("workspace/upload.png", "uploaded"));
+    await waitFor(() => expect(server.bodies).toHaveLength(1), LONG);
+    await settle();
+    // A regeneration is stored by the API, then the user edits the name.
+    act(() => change("workspace/generated.png", "stored"));
+    server.state.avatar = "workspace/generated.png";
+    expect(shown).toBe("workspace/generated.png");
+    await settle();
+    fireEvent.change(view.getByLabelText("name"), {
+      target: { value: "Astrid Renamed" },
+    });
+
+    await waitFor(
+      () => expect(readIdentity(server.stored()).name).toBe("Astrid Renamed"),
+      LONG,
+    );
+    expect(server.bodies[0].avatar_url).toBe("workspace/upload.png");
+    expect(server.bodies.slice(1).every((b) => !("avatar_url" in b))).toBe(
+      true,
+    );
+    expect(server.state.avatar).toBe("workspace/generated.png");
   });
 });
