@@ -208,6 +208,7 @@ def test_the_erasure_completes_with_counts_and_is_audited_without_content(seeded
     assert done.counts["late_writes"] == dict.fromkeys((*PERSONA_KINDS, "document"), 0) | {
         "schedules": 0,
         "jobs": 0,
+        "synthesis_markers": 0,
     }
     assert done.counts["files"]["objects"] >= 1
     assert done.counts["files"]["tool_log"] == 1

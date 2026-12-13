@@ -21,7 +21,9 @@ What stays, by the ruling: the store audit (ids and labels; its free-text ``reas
 tombstones (their persona reference is cleared), and ``audit_log`` rows with their content keys
 removed. What goes: memory in K8-D-14 order (evidence before what was derived from it, the core
 block last), stored and local files, the tool audit and its ``{persona}.tools.jsonl``, and the
-schedules, jobs, notifications and notices that name the persona.
+schedules, jobs, notifications and notices that name the persona, and the synthesis markers
+of its conversations (R9-303): joined through them in the row step, and by the captured ids
+again in ``late_writes`` for one a synthesis wrote after the row went.
 """
 
 from __future__ import annotations
@@ -63,6 +65,7 @@ from persona_api.services.erasure_graph import erase_persona_graph
 from persona_api.services.erasure_ledger import ErasureLedger, ErasureState, SubjectKind
 from persona_api.services.erasure_lock import erasure_lock
 from persona_api.services.persona_service import delete_persona_row, remove_persona_folder
+from persona_api.services.synthesis_marker_cleanup import delete_conversation_markers
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -277,8 +280,10 @@ def delete_row_capturing(
     Under the row's lock nothing new can be created for the persona (a conversation insert
     takes a key share on it), so the conversations read there are all there will ever be,
     including one started after the claim (review L2): its documents are keyed by its id, and
-    without it they would outlive the erasure. When there are new ones the delete is rolled
-    back, they are recorded, and it tries again, so the row never goes with an id unrecorded.
+    without it they would outlive the erasure. Their synthesis markers go in the same
+    transaction, before the cascade takes the conversations they are found through (R9-303).
+    When there are new ones the delete is rolled back, they are recorded, and it tries again,
+    so the row never goes with an id unrecorded.
     ``ledger_engine`` is where the ledger is written when ``engine`` cannot (the route deletes
     on the caller's RLS engine). Returns the rows deleted (0 or 1).
     """
@@ -304,11 +309,42 @@ def delete_row_capturing(
                 - known
             )
             if not new:
+                _delete_synthesis_markers(conn, owner_id=owner, persona_id=pid)
                 return delete_persona_row(conn, owner_id=owner, persona_id=pid)
         ledger.add_captured(erasure.id, "conversations", sorted(new))
         known |= new
     # Not a refusal: the next attempt may find them all (review L2).
     raise ErasureRaceError("conversations kept appearing under the row lock")
+
+
+def _delete_synthesis_markers(conn: Connection, *, owner_id: str, persona_id: str) -> None:
+    """The synthesis markers of the persona's conversations (R9-303). Run before the row goes.
+
+    The table has no persona column and no foreign key to the conversation, so the cascade
+    never reaches it: its rows are found through the conversations, which must still be there.
+    """
+    theirs = select(conversations_t.c.id).where(
+        conversations_t.c.persona_id == persona_id, conversations_t.c.owner_id == owner_id
+    )
+    delete_conversation_markers(conn, owner_id=owner_id, conversation_ids=theirs)
+
+
+def _sweep_synthesis_markers(engine: Engine, erasure: Erasure) -> dict[str, int]:
+    """The markers of every captured conversation, again, by id (R9-303 review MEDIUM-2).
+
+    A synthesis that saw its conversation before the row step can still write its marker after
+    it, when there is no conversation left to join through. The ledger's conversation ids are
+    complete (:func:`delete_row_capturing` records any it finds under the row lock), so they
+    reach such a marker, and a resumed erasure deletes what landed while it was failed.
+    """
+    conversations = sorted(erasure.captured.get("conversations", []))
+    if not conversations:
+        return {"synthesis_markers": 0}
+    with engine.begin() as conn:
+        deleted = delete_conversation_markers(
+            conn, owner_id=erasure.owner_id, conversation_ids=conversations
+        )
+    return {"synthesis_markers": deleted}
 
 
 def _step_row(deps: PersonaEraseDeps, erasure: Erasure) -> dict[str, int]:
@@ -467,6 +503,7 @@ def _step_late_writes(deps: PersonaEraseDeps, erasure: Erasure) -> dict[str, int
         **_step_memory(deps, erasure),
         **_step_graph(deps, erasure),
         **fence_persona(deps.engine, erasure),
+        **_sweep_synthesis_markers(deps.engine, erasure),
     }
 
 

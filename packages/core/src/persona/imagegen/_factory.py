@@ -334,7 +334,7 @@ def load_image_backend_from_env(
     Returns:
         A :class:`MultiModelImageBackend`: one member for case (b) or case (a)
         with N==1 after credential resolution, N members otherwise (R9-336:
-        the chain is the only retry layer). A lone fal backend stays bare, see
+        the chain is the only retry layer, fal included since R9-337), see
         :func:`~persona.imagegen.multi_model_image.single_image_chain`.
 
     Raises:

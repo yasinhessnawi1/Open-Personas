@@ -7,8 +7,8 @@ them with none. They now sit behind a one-member :class:`MultiModelImageBackend`
 still raises the member's own error, so the API's 502/503 mapping and the image
 tool's error result are what they were.
 
-fal is left bare: its SDK retries on its own and has no switch to turn that off
-(tracked separately), so a chain retry on top would stack two retry layers.
+fal is wrapped too since R9-337: its backend drives fal's queue API itself and
+sends one submit per attempt, so the chain is its only retry layer as well.
 
 The wire tests answer from an in-process ``httpx`` transport: nothing leaves the
 process.
@@ -18,11 +18,12 @@ process.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 import pytest
 from persona.imagegen import (
+    ImageBackend,
     ImageBackendConfig,
     ImageGenUnavailableError,
     ImageProviderError,
@@ -32,6 +33,9 @@ from persona.imagegen.fal_image import FalImageBackend
 from persona.imagegen.multi_model_image import MultiModelImageBackend, single_image_chain
 from persona.imagegen.openai_image import OpenAIImageBackend
 from pydantic import SecretStr
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 _OVERLOADED: tuple[int, dict[str, Any]] = (503, {"error": {"message": "overloaded"}})
 _UNAUTHORIZED: tuple[int, dict[str, Any]] = (
@@ -112,13 +116,16 @@ class TestWrapping:
         chain = MultiModelImageBackend([OpenAIImageBackend(config), OpenAIImageBackend(config)])
         assert single_image_chain(chain) is chain
 
-    def test_fal_stays_bare(self) -> None:
+    def test_fal_is_put_behind_a_one_member_chain(self) -> None:
+        # R9-337: fal no longer retries inside its client, so it needs the chain's.
         fal = FalImageBackend(
             ImageBackendConfig(
                 provider="fal", model="fal-ai/flux/schnell", api_key=SecretStr("test-key")
             )
         )
-        assert single_image_chain(fal) is fal
+        chain = single_image_chain(fal)
+        assert isinstance(chain, MultiModelImageBackend)
+        assert chain.backends == [fal]
 
 
 class TestOneRetryThroughTheChain:
@@ -168,3 +175,40 @@ class TestOneRetryThroughTheChain:
             await backend.generate("a lighthouse at dusk")
 
         assert transport.calls == 1
+
+
+class TestFalRetriesThroughTheChain:
+    """R9-337: every fal submit the chain makes is one the chain decided on."""
+
+    @staticmethod
+    def _lone_fal(handler: Callable[[httpx.Request], httpx.Response]) -> ImageBackend:
+        async def no_sleep(_seconds: float) -> None:
+            return None
+
+        fal = FalImageBackend(
+            ImageBackendConfig(
+                provider="fal", model="fal-ai/flux-pro/v1.1", api_key=SecretStr("test-key")
+            ),
+            transport=httpx.MockTransport(handler),
+            sleep=no_sleep,
+        )
+        return single_image_chain(fal)
+
+    @pytest.mark.asyncio
+    async def test_a_persistent_submit_503_is_three_submits_then_the_members_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(MultiModelImageBackend, "_compute_retry_sleep", lambda *_a: 0.0)
+        submits: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            submits.append(request.method)
+            return httpx.Response(503, text="<html>nginx</html>", request=request)
+
+        chain = self._lone_fal(handler)
+
+        with pytest.raises(ImageProviderError):
+            await chain.generate("a lighthouse at dusk")
+
+        # Before R9-337 the fal client alone sent up to ten per attempt.
+        assert submits == ["POST", "POST", "POST"]

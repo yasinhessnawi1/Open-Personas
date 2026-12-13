@@ -279,6 +279,72 @@ Per-spec entries are added by the close-out phase of each spec.
   with a clear error instead of being written elsewhere on the machine.
 
 ### Fixed
+- **Saving a persona page opened before a change made elsewhere no longer undoes that change
+  (R9-359).** The persona page saves the whole persona, so a tool you allowed in a chat, or a
+  voice set, after the page was opened was dropped by its next save, or a tool you had
+  removed came back. The page now sends the `updated_at` of the version it edits as the new
+  optional `expected_updated_at` on `PATCH /v1/personas/{id}`; when that is no longer the
+  stored value the save writes nothing and answers 409 `persona_changed_elsewhere` (only that
+  code counts; any other 409 is an ordinary error). The page then fetches the stored persona
+  and combines the two: a field only you changed keeps your value, a field only the other
+  change touched takes the new value, and the combined persona is saved once more. If that
+  second save is refused too, the persona changed again in that moment: the page says it is
+  not saved yet and tries again by itself a second later, at most twice in a row, then shows
+  the ordinary error until your next edit. The page keeps at most one save in flight. Each
+  save answers with the version it wrote, taken while the persona was locked, and the page
+  shows at once what was stored without touching what you typed since: values taken from
+  elsewhere, and defaults or the safety rule the server put back. Where the server's own
+  rewrite meets an edit you made while the save was in flight (you ticked a tool while the
+  server put back a default one), your edit stays and is saved next; the server applies its
+  rules again then. When a save ends, however it ended (saved, refused, or lost on the
+  network), anything you typed meanwhile is saved right after, so a fix typed during a failed
+  save is not left unsaved. Only when both sides changed the same field in different ways
+  does the page save nothing, keep your edits, and say so, with the choice to undo your
+  change to that part (saving then starts again) or reload; the message goes away once a
+  save succeeds. It is announced, but it takes focus only after you press Save and never
+  while you are typing in a field. In raw YAML mode the text you are typing is never
+  rewritten; stored values are put on the form when you leave raw mode, or taken in at the
+  next save. A save sends the avatar only when you changed it on the page, so a newly
+  generated avatar is never written over, and a regenerated avatar also replaces an upload
+  whose save had not gone through. A page served before the API knows the new field saves
+  once more without it (only when the API forbids that exact field) and stops sending it.
+  Every write of a persona (the page's save, a tool grant, setting a voice, the consent
+  switch, the avatar, the initiative setting) moves `updated_at` past the stored value in
+  the same write, so it never repeats and never goes back, also on the community edition and
+  whatever form the stored value is in. A save without the field works as before. If the
+  stored persona cannot be read while combining, the page tries again by itself instead of
+  showing the conflict message, and an edit undone before it was saved shows as saved. No
+  migration, and nothing you pay changes.
+- **An approval you give while background work is not running now says the task will carry
+  on later (R9-358).** A yes to a pending approval, in the web chat or on the approvals
+  page, carries out the action and queues the task's next step. With no background worker
+  running, the approval showed as done and the task then stood still without a word. The
+  approval itself is unchanged: the action still runs at once and the next step is still
+  queued, so a worker that comes back picks it up. Afterwards the same record the other
+  checks read (`worker_job_types`) is asked, and when no worker that runs task steps was seen
+  in the last five minutes you are also told the action is done and the task will carry on
+  once background work is running again. If the check fails, nothing extra is said. A
+  declined approval and an ordinary message ask nothing, and nothing you pay changes.
+- **In the web chat and on Telegram and the other connected channels, the persona tells you
+  right away when background work cannot run (R9-353).** It used to confirm a task, book a
+  one-off on your calendar, accept one of its own proposals, or pick up or resume a task
+  even when no background worker was running, so you were told the work was set up and then
+  heard nothing. Before any of these it now checks the same record voice checks
+  (`worker_job_types`, R9-347). If no worker able to run the work was seen in the last five
+  minutes, nothing is created or queued and the persona says that background work can't run
+  right now and to try again a little later; a confirmed task stays proposed, so a yes later
+  sets it up. If the check itself fails, the work goes ahead as before. The check runs only
+  when a turn is about to hand work over, never on an ordinary message, and nothing you pay
+  changes.
+- **When nothing can run a task you ask for on a voice call, the persona tells you right away
+  (R9-347).** Voice used to queue the task and say it was being set up, even when no
+  background worker was running to carry it out, so it waited in the queue for ever. Every
+  worker now records which kinds of work it can run, and refreshes that about once a minute,
+  in a new table, `worker_job_types` (migration 073; it holds no user data). Before voice
+  queues a task it checks that a worker able to run it was seen in the last five minutes. If
+  none was, nothing is queued and the persona says on the call that the task could not be
+  set up. If the check itself fails, for example while the database is not yet migrated,
+  voice queues the task as before.
 - **On Windows, a persona's memory no longer stops answering searches now and then on the
   local memory store (R9-345).** Chroma, which holds memory on the community edition's
   legacy SQLite mode, the CLI and the community connectors service, sized its pool of loaded

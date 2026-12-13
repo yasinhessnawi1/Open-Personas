@@ -12,14 +12,18 @@ import { CONNECTOR_CATALOGUE } from "@/lib/connectors/catalogue";
  */
 
 // The proxy POST returns a 503 (as the fail-soft front-door does when the upstream is absent).
-vi.mock("@/lib/api/use-api", () => ({
-  useApi: () => ({
-    POST: async () => ({
-      error: { error: "connector_unavailable" },
-      response: { status: 503, headers: new Headers() },
-    }),
-  }),
+const h = vi.hoisted(() => ({
+  post: vi.fn(async () => ({
+    error: { error: "connector_unavailable" },
+    response: { status: 503, headers: new Headers() },
+  })),
 }));
+
+vi.mock("@/lib/api/use-api", () => {
+  // R9-361: one client for every render, as the real `useApi` gives.
+  const api = { POST: h.post };
+  return { useApi: () => api };
+});
 
 import { ConnectFlow } from "./connect-flow";
 
@@ -29,7 +33,7 @@ if (!DISCORD) throw new Error("discord missing from catalogue");
 afterEach(() => vi.restoreAllMocks());
 
 describe("ConnectFlow — deferred-mount / unavailable", () => {
-  it("renders the honest unavailable voice + retry, not a broken button, on a 503", async () => {
+  it("renders the honest unavailable voice + retry, not a broken button, on a 503, after one link request", async () => {
     render(
       <NextIntlClientProvider locale="en" messages={en}>
         <ConnectFlow
@@ -53,5 +57,8 @@ describe("ConnectFlow — deferred-mount / unavailable", () => {
     expect(
       screen.queryByRole("link", { name: /Continue to Discord/ }),
     ).not.toBeInTheDocument();
+    // One opening issues one link: the flow's reducer starts the link once, and the
+    // failed state reached above means that one request has already settled.
+    expect(h.post).toHaveBeenCalledTimes(1);
   });
 });

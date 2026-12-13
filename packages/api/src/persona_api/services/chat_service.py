@@ -46,6 +46,7 @@ from persona_api.services import conversation_memory_forget as memory_forget
 from persona_api.services import document_service, image_service
 from persona_api.services import forget_conversation_graph as forget_graph
 from persona_api.services.message_metadata import metadata_from_channel
+from persona_api.services.synthesis_marker_cleanup import delete_conversation_markers
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
@@ -311,21 +312,29 @@ def _delete_row(
 ) -> tuple[dict[str, int], list[str]]:
     """The row, after its graph facts and its memory's record, in one transaction (R9-304).
 
+    Its synthesis marker goes in the same transaction (R9-303): nothing cascades to it, and
+    once the conversation is gone a persona erasure, which finds markers through the
+    conversations that are left, never reaches it. It is scoped to the owner the deleted row
+    names.
+
     Returns the graph step's counts and the chunk ids ``record`` captured under the row lock.
     """
     try:
         with rls_engine.begin() as conn:
             counts = graph_forget(conn) if graph_forget is not None else {}
             captured = record(conn) if record is not None else []
-            result = conn.execute(
+            gone = conn.execute(
                 delete(conversations_t)
                 .where(conversations_t.c.id == conversation_id)
-                .returning(conversations_t.c.id)
-            )
-            if result.first() is None:
+                .returning(conversations_t.c.owner_id)
+            ).first()
+            if gone is None:
                 raise ConversationNotFoundError(
                     "conversation not found", context={"id": conversation_id}
                 )
+            delete_conversation_markers(
+                conn, owner_id=str(gone[0]), conversation_ids=[conversation_id]
+            )
     except OperationalError as exc:
         if graph_forget is None or not forget_graph.is_busy(exc):
             raise

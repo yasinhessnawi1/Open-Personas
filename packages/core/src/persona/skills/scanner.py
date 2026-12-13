@@ -11,6 +11,9 @@ For each name in ``declared_skills``, the scanner:
    ``content_token_count``) per D-04-1.
 4. Validates ``tools_required`` against the persona's tool allow-list (if
    provided); missing tools log a WARNING but the skill is still returned.
+5. Compares the body's token count with the budget the injector will apply
+   (R9-152, :mod:`persona.skills.budget_check`); an over-budget skill logs one
+   WARNING per process but is still returned unchanged.
 
 Per D-04-4, the scan is **warn-and-skip** for any per-skill failure:
 
@@ -45,6 +48,7 @@ from persona.schema.skills import SkillProvenance, SkillSpec, SkillTrust
 from persona.skills._frontmatter import parse_skill_markdown
 from persona.skills._tokens import count_tokens
 from persona.skills.aliases import resolve_skill_aliases
+from persona.skills.budget_check import warn_if_over_budget
 from persona.skills.catalog import expand_collections
 
 if TYPE_CHECKING:
@@ -210,6 +214,9 @@ class SkillScanner:
                         tool=tool,
                         allowed=", ".join(sorted(allowed)),
                     )
+        # R9-152 (spec S4 T6): an over-budget skill is reported here, at scan, rather than
+        # found later by being truncated. Reads the count made above; the skill is kept as is.
+        warn_if_over_budget(spec)
         return spec
 
     def _locate(self, name: str) -> list[Path]:

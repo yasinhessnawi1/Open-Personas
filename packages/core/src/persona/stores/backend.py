@@ -128,8 +128,18 @@ class Backend(Protocol):
         *,
         persona_id: str,
         store_kind: str,
+        include_embeddings: bool = True,
     ) -> list[PersonaChunk]:
-        """Return every chunk for ``(persona_id, store_kind)`` (all versions)."""
+        """Return every chunk for ``(persona_id, store_kind)`` (all versions).
+
+        ``include_embeddings=False`` lets a transport leave the stored vectors where they are
+        (R9-208). :class:`PersonaChunk` has no field for a vector, so the records returned are
+        the same either way; what changes is what the transport reads to build them. Postgres
+        leaves the vector column out of the SELECT, which on 3,000 rows took the read from
+        216 ms to 7 ms. Chroma never fetched vectors for this call and ignores the flag. No
+        write takes a vector from a record (every ``upsert`` embeds the text again), so a row
+        read this way and saved again keeps its vector.
+        """
         ...
 
     def count(

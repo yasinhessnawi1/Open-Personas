@@ -757,6 +757,13 @@ If that deploy ran a migration the old code cannot live with, restore the pre-de
 into an emptied database with `pg_restore` (the same commands `bin/restore.sh` uses) before
 starting the old image.
 
+**With voice running:** migration 073 (`worker_job_types`, R9-347) is one the old api can
+live with, but voice cannot live with the old api on top of it. An api from before 073 does
+not refresh that table, so within five minutes voice answers every delegated task with its
+"could not set it up" line and enqueues nothing, although the old worker would run the job.
+When an api rollback goes back past 073 while voice runs code that has R9-347, roll voice
+back in the same sitting ('Rolling back voice', below).
+
 **Losing the host:** a new instance, the block volume reattached (or a new one), steps 2 to
 6 with the newest off-site nightly backup as `--backup-dir`. A nightly backup carries
 `facts.txt`, so `restore.sh` checks the schema shape against that night's own facts.
@@ -806,7 +813,7 @@ Expect chat latency to be the model provider's plus about 0.2 to 0.4 s of local 
 
 Voice and LiveKit run on an Azure VM (task T13; the requirements are
 `deploy/azure-voice/REQUIREMENTS.md`): a **Spot** Standard_D4as_v5, x86_64, Ubuntu 24.04, in
-germanywestcentral, with a static public IPv4 that survives an eviction. Its profile is
+belgiumcentral, with a static public IPv4 that survives an eviction. Its profile is
 `hosts/azure.env` (role `voice`): `bin/compose.sh` there runs `docker-compose.voice.yml`
 (voice, livekit, its own Caddy), `bin/deploy_voice.sh` deploys it and
 `bin/preflight_voice.sh` checks it. `bin/deploy.sh` and `bin/preflight.sh` refuse to run there,
@@ -1030,7 +1037,7 @@ On the VM, as deploy, in `/opt/open-persona/repo/deploy/server`, unless it says 
 | A3 | from an outside, non-admin address: `for p in 22 7880 8001 2375 5432 51820; do nc -vz -w3 <VM IPv4> $p; done` | all refused or timed out |
 | A4 | `curl -sS -o /dev/null -w '%{http_code}\n' https://voice.openpersonas.si/v1/voices; curl -sS -o /dev/null -w '%{http_code}\n' https://livekit.openpersonas.si/; echo \| openssl s_client -connect voice.openpersonas.si:443 -servername voice.openpersonas.si 2>/dev/null \| openssl x509 -noout -issuer` | `401`, `200`, a Let's Encrypt production issuer |
 | A5 | `sudo ss -ulpn \| grep 7882; sudo ss -ltnp \| grep -E ':(7880\|7881\|8001) '; sudo ufw status verbose` | listening; 8001 on 127.0.0.1; ufw allows 22 (admin CIDRs only), 80, 443, 7881/tcp, 7882/udp and nothing else |
-| A6 | `sudo wg show opvoice; bin/voicelink.sh check` here and on Oracle; from an outside host `nc -vz -w3 <Oracle IPv4> 6432` | handshake under 2 minutes; the median of 20 `SELECT 1` recorded (single digit ms expected); 6432 not reachable on Oracle's public address |
+| A6 | `sudo wg show opvoice; bin/voicelink.sh check` here and on Oracle; from an outside host `nc -vz -w3 <Oracle IPv4> 6432` | handshake under 2 minutes; the median of 20 `SELECT 1` recorded (single digit ms hoped for; Brussels to Frankfurt is not measured yet); 6432 not reachable on Oracle's public address |
 | A6b | `bin/voicelink.sh check` (the line `role persona_voice: ...`) | `rolsuper=False rolbypassrls=False member_of_persona_app=True`; then a call reads and writes (A9) |
 | A7 | `bin/compose.sh logs livekit \| grep -m1 'advertising node_ip'` | the VM's public IPv4 |
 | A8 | a real call in Chrome with `chrome://webrtc-internals` | the selected pair's remote candidate is the VM IPv4, port 7882, udp |

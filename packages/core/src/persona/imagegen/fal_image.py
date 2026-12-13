@@ -2,8 +2,10 @@
 
 Implements :class:`persona.imagegen.protocol.ImageBackend` against the
 fal.ai queue endpoint for ``fal-ai/flux-pro/v1.1`` (D-15-1). The backend
-calls ``fal_client.subscribe_async(...)`` and unwraps the queue response
-into the neutral :class:`GenerationResult` boundary type — the CDN URL
+drives fal's queue API through its own httpx client
+(:class:`persona.imagegen._fal_queue.FalQueueClient`: one submit, status polls,
+one result fetch) and unwraps the queue response into the neutral
+:class:`GenerationResult` boundary type. The CDN URL
 fal returns is downloaded to in-memory bytes via :class:`httpx.AsyncClient`
 (Spec 13 pattern) so the service layer (T15) lands the bytes through the
 same ``resolve_sandbox_path`` + ``O_NOFOLLOW`` write path as uploaded
@@ -16,11 +18,13 @@ Three concerns are load-bearing here:
   fail-fast on missing API key; adapter-boundary error-mapping into the
   :class:`persona.imagegen.errors` domain hierarchy. Per the Spec 15
   decisions gate paragraph #1 mirror discipline.
-* **Lazy SDK import.** The ``fal_client`` import lives inside the
-  constructor body so ``persona.imagegen`` stays importable on a clean
-  ``pip install persona-core`` without ``fal-client``. Same pattern the
-  factory uses (lazy ``import persona.imagegen.fal_image`` inside
-  :func:`load_image_backend`) but one layer down — at the SDK boundary.
+* **No SDK, one submit per attempt (R9-337, D-20-10).** ``fal_client``
+  retried every queue call up to ten times inside the library, the submit
+  included, with no switch to turn that off: paid generations the image chain
+  and the meter never saw. The queue client sends the submit once; any
+  failure of it is one failed attempt for the chain. Polls are idempotent and
+  are tried again after a blip, inside one total deadline per attempt
+  (``request_timeout_s``); when the attempt gives up, fal is asked to cancel.
 * **D-15-X-flagged-image-policy.** When fal returns ``has_nsfw_concepts``
   with any ``True`` element, the whole call is refused as
   :class:`ContentRejectedError(reason="provider_post_gen_moderation",
@@ -36,11 +40,13 @@ References:
 
 from __future__ import annotations
 
+import asyncio
 import time
-from typing import Any, Literal, NoReturn, cast
+from typing import TYPE_CHECKING, Any, Literal, NoReturn, cast
 
 import httpx
 
+from persona.imagegen._fal_queue import FalQueueClient
 from persona.imagegen.config import DEFAULT_BASE_URLS, ImageBackendConfig
 from persona.imagegen.errors import (
     ContentRejectedError,
@@ -54,6 +60,9 @@ from persona.imagegen.result import (
     ImageMediaType,
 )
 from persona.logging import get_logger
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
 
 __all__ = ["FalImageBackend"]
 
@@ -109,12 +118,9 @@ def _size_supported(model: str, size: str) -> bool:
 class FalImageBackend:
     """Async Flux 1.1 [pro] image backend via fal.ai.
 
-    The SDK (``fal_client``) is lazy-imported inside ``__init__`` so the
-    module stays importable on a clean ``pip install persona-core``
-    without ``fal-client`` — construction raises
-    :class:`ImageGenUnavailableError` with a clear ``reason="sdk_missing"``
-    when the SDK is absent (same fail-loud shape Spec 02 ``hf_local``
-    uses).
+    Talks to fal's queue API through :class:`FalQueueClient` (R9-337); the
+    ``fal_client`` SDK is no longer used, so its ten internal retries are gone
+    and the chain is the only retry layer (D-20-10).
 
     The constructor also fail-fasts on missing ``api_key`` per the
     Spec 02 D-02-* construction-time-fail-fast precedent — callers see
@@ -125,18 +131,29 @@ class FalImageBackend:
         D-15-1 + D-15-X-flagged-image-policy.
     """
 
-    def __init__(self, config: ImageBackendConfig) -> None:
-        """Construct and validate. Fail-fast on missing key or absent SDK.
+    def __init__(
+        self,
+        config: ImageBackendConfig,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        """Construct and validate. Fail-fast on a missing key.
 
         Args:
             config: The image backend configuration. ``config.provider``
                 must be ``"fal"``; ``config.api_key`` must be a populated
                 :class:`pydantic.SecretStr` (empty string raises
                 :class:`ImageGenUnavailableError`).
+            transport: Optional ``httpx`` transport for every call this
+                backend makes (queue and CDN). Tests pass an in-process one.
+            clock: Monotonic clock for the attempt deadline.
+            sleep: Async sleep between polls.
 
         Raises:
             ImageGenUnavailableError: ``config.api_key`` is ``None`` or
-                empty, OR the ``fal-client`` package is not installed.
+                empty.
             ImageProviderError: ``config.provider`` is not ``"fal"`` (the
                 factory should never dispatch a non-fal config here, but
                 belt-and-braces guards the direct-construction path).
@@ -154,28 +171,18 @@ class FalImageBackend:
                 context={"provider": "fal", "reason": "missing_api_key"},
             )
 
-        # Lazy-import the SDK at construction so ``persona.imagegen`` and
-        # ``persona.imagegen.fal_image`` import cleanly on a minimal
-        # ``pip install persona-core`` — the SDK is a Spec-15-only dep
-        # declared in ``packages/core/pyproject.toml``. The fail-fast on
-        # missing SDK preserves the construction-time-fail-fast precedent.
-        try:
-            import fal_client  # noqa: F401 — import-only for availability check
-        except ImportError as exc:  # pragma: no cover — exercised by sdk-missing test
-            raise ImageGenUnavailableError(
-                "fal-client SDK not installed; "
-                "install with `pip install 'persona-core[imagegen]'` or "
-                "`pip install fal-client>=1.0,<2`",
-                context={"provider": "fal", "reason": "sdk_missing"},
-            ) from exc
-
         self._config = config
         self._provider = "fal"
         self._model = config.model
+        # The attempt's one total deadline: submit, polls and result fetch
+        # (the ``client_timeout`` fal_client was given before R9-337).
         self._timeout = config.request_timeout_s
         self._safety_tolerance = str(config.fal_safety_tolerance)
-        self._api_key = config.api_key.get_secret_value()
-        self._base_url = config.base_url or DEFAULT_BASE_URLS.get("fal")
+        self._base_url = config.base_url or DEFAULT_BASE_URLS["fal"]
+        self._transport = transport
+        self._clock = clock
+        self._sleep = sleep
+        self._api_key = config.api_key
 
         _LOG.debug(
             "constructed",
@@ -200,7 +207,7 @@ class FalImageBackend:
         *,
         options: ImageGenOptions | None = None,
     ) -> GenerationResult:
-        """Call ``fal_client.subscribe_async`` and unwrap the response.
+        """Run one fal queue round trip (one submit) and unwrap the response.
 
         Maps the neutral :class:`ImageGenOptions` shape into the fal-
         specific request arguments per research.md §2.3:
@@ -346,37 +353,24 @@ class FalImageBackend:
     # ------------------------------------------------------------------
 
     async def _subscribe(self, arguments: dict[str, Any]) -> dict[str, Any]:
-        """Invoke ``fal_client.subscribe_async`` against the configured model.
+        """Submit ``arguments`` to fal's queue once, wait, return the result JSON.
 
         Isolated to a single private method so tests can ``patch.object``
-        the call without reaching into the SDK module (same pattern Spec
-        02 ``openai_compat`` uses for its ``_chat_*`` helpers). The
-        ``fal_client`` import is local to this method so the module's
-        top-level import graph stays SDK-free.
-
-        The fal SDK reads its credential from the ``FAL_KEY`` environment
-        variable. We set it for the duration of the call from
-        :attr:`self._api_key` so callers don't have to manage the env
-        var globally — this is the documented SDK-1.x convention.
+        the call (same pattern Spec 02 ``openai_compat`` uses for its
+        ``_chat_*`` helpers). The key goes in the ``Authorization`` header of
+        the queue calls only; it no longer passes through ``FAL_KEY`` in the
+        process environment.
         """
-        import os
-
-        import fal_client  # local import — SDK boundary
-
-        prior_key = os.environ.get("FAL_KEY")
-        os.environ["FAL_KEY"] = self._api_key
-        try:
-            result = await fal_client.subscribe_async(
-                self._model,
-                arguments=arguments,
-                with_logs=False,
-                client_timeout=self._timeout,
-            )
-        finally:
-            if prior_key is None:
-                os.environ.pop("FAL_KEY", None)
-            else:
-                os.environ["FAL_KEY"] = prior_key
+        queue = FalQueueClient(
+            base_url=self._base_url,
+            model=self._model,
+            api_key=self._api_key,
+            provider=self._provider,
+            transport=self._transport,
+            clock=self._clock,
+            sleep=self._sleep,
+        )
+        result = await queue.run(arguments, timeout_s=self._timeout)
         if not isinstance(result, dict):
             raise ImageProviderError(
                 "fal returned a non-dict response",
@@ -410,7 +404,10 @@ class FalImageBackend:
             )
 
         results: list[GeneratedImage] = []
-        async with httpx.AsyncClient(timeout=self._timeout) as client:
+        client_kwargs: dict[str, Any] = {"timeout": self._timeout}
+        if self._transport is not None:
+            client_kwargs["transport"] = self._transport
+        async with httpx.AsyncClient(**client_kwargs) as client:
             for raw in raw_images:
                 if not isinstance(raw, dict):
                     raise ImageProviderError(
@@ -480,7 +477,7 @@ class FalImageBackend:
         Mirrors the Spec 02 ``OpenAICompatibleBackend._reraise`` shape —
         one funnel; every adapter-boundary exception goes through here
         so callers depend on :class:`persona.imagegen.errors` types and
-        never on ``fal_client.*`` or ``httpx.HTTPStatusError``.
+        never on ``httpx.HTTPStatusError``.
 
         Returns:
             Never returns; declared :class:`typing.NoReturn` so callers
@@ -566,74 +563,6 @@ class FalImageBackend:
                 },
             ) from exc
 
-        # fal_client.* — match by class name to avoid pulling the SDK
-        # into the type graph (the SDK module is intentionally lazy-
-        # imported). The fal-client 1.x SDK exposes three error types:
-        # FalClientError (base), FalClientHTTPError (carries the
-        # upstream HTTP status), and FalClientTimeoutError. The HTTP
-        # variant carries a ``status_code`` attribute (1.x convention);
-        # we branch on it when present.
-        exc_name = type(exc).__name__
-        if exc_name == "FalClientTimeoutError":
-            raise ImageProviderError(
-                "fal request timed out",
-                context={
-                    "provider": self._provider,
-                    "model": self._model,
-                    "reason": "timeout",
-                },
-            ) from exc
-        if exc_name == "FalClientHTTPError":
-            status_attr = getattr(exc, "status_code", None)
-            status = int(status_attr) if isinstance(status_attr, int) else 0
-            if status in {401, 403}:
-                raise ImageGenUnavailableError(
-                    "fal rejected the API key",
-                    context={
-                        "provider": self._provider,
-                        "model": self._model,
-                        "reason": "auth",
-                        "status": str(status),
-                    },
-                ) from exc
-            if status == 429:
-                raise ImageProviderError(
-                    "fal rate limited",
-                    context={
-                        "provider": self._provider,
-                        "model": self._model,
-                        "reason": "rate_limit",
-                    },
-                ) from exc
-            if status == 422:
-                raise ContentRejectedError(
-                    "fal rejected the prompt under content policy",
-                    context={
-                        "provider": self._provider,
-                        "model": self._model,
-                        "reason": "provider_moderation",
-                        "stage": "input",
-                    },
-                ) from exc
-            raise ImageProviderError(
-                "fal upstream error",
-                context={
-                    "provider": self._provider,
-                    "model": self._model,
-                    "reason": "transient",
-                    "status": str(status),
-                },
-            ) from exc
-        if exc_name == "FalClientError":
-            raise ImageProviderError(
-                "fal request failed",
-                context={
-                    "provider": self._provider,
-                    "model": self._model,
-                    "reason": "transient",
-                },
-            ) from exc
-
         # Last-resort transient.
         raise ImageProviderError(
             "fal request failed",
@@ -641,6 +570,6 @@ class FalImageBackend:
                 "provider": self._provider,
                 "model": self._model,
                 "reason": "transient",
-                "exc_type": exc_name,
+                "exc_type": type(exc).__name__,
             },
         ) from exc

@@ -90,7 +90,13 @@ class _Backend:
         for chunk in chunks:
             self.rows[chunk.id] = (persona_id, store_kind, chunk)
 
-    def get_all(self, *, persona_id: str, store_kind: str) -> list[PersonaChunk]:
+    def get_all(
+        self,
+        *,
+        persona_id: str,
+        store_kind: str,
+        include_embeddings: bool = True,  # noqa: ARG002 - R9-208, a fake holds no vectors
+    ) -> list[PersonaChunk]:
         return self._of(persona_id, store_kind)
 
     def get_by_ids(self, *, persona_id: str, store_kind: str, ids: list[str]) -> list[PersonaChunk]:

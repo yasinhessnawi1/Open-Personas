@@ -76,7 +76,13 @@ class _FakeEpisodic:
         self.personas.append(persona_id)
         self.chunks.extend(chunks)
 
-    def get_all(self, persona_id: str, *, include_superseded: bool = False) -> list[PersonaChunk]:  # noqa: ARG002
+    def get_all(
+        self,
+        persona_id: str,  # noqa: ARG002
+        *,
+        include_superseded: bool = False,  # noqa: ARG002
+        include_embeddings: bool = True,  # noqa: ARG002 - R9-208, a fake holds no vectors
+    ) -> list[PersonaChunk]:
         return list(self.chunks)
 
     @property

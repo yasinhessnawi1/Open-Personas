@@ -22,11 +22,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import messages from "@/i18n/messages/en.json";
 import { AutoTopupCard } from "./auto-topup-card";
 
-const apiPatch = vi.fn();
+const { apiPatch } = vi.hoisted(() => ({ apiPatch: vi.fn() }));
 
-vi.mock("@/lib/api/use-api", () => ({
-  useApi: () => ({ PATCH: apiPatch }),
-}));
+vi.mock("@/lib/api/use-api", () => {
+  // R9-361: one client for every render, as the real `useApi` gives.
+  const api = { PATCH: apiPatch };
+  return { useApi: () => api };
+});
 
 /** An openapi-fetch success result, the shape `unwrap` actually consumes. */
 function ok(data: unknown) {
@@ -79,7 +81,7 @@ describe("auto top-up toggle", () => {
     await waitFor(() => expect(theSwitch().disabled).toBe(false));
     theSwitch().click();
 
-    await waitFor(() => expect(apiPatch).toHaveBeenCalled());
+    await waitFor(() => expect(apiPatch).toHaveBeenCalledTimes(1));
     const [path, init] = apiPatch.mock.calls[0];
     expect(path).toBe("/v1/me/billing/auto-topup");
     // The intent and the ticked box. Any economics in this body would be a money bug.
@@ -106,7 +108,7 @@ describe("auto top-up toggle", () => {
     ).toBeNull();
     theSwitch().click();
 
-    await waitFor(() => expect(apiPatch).toHaveBeenCalled());
+    await waitFor(() => expect(apiPatch).toHaveBeenCalledTimes(1));
     expect(apiPatch.mock.calls[0][1].body).toEqual({
       enabled: false,
       immediate_start_consent: false,
@@ -136,7 +138,7 @@ describe("auto top-up toggle", () => {
     tickConsent();
     await waitFor(() => expect(theSwitch().disabled).toBe(false));
     theSwitch().click();
-    await waitFor(() => expect(apiPatch).toHaveBeenCalled());
+    await waitFor(() => expect(apiPatch).toHaveBeenCalledTimes(1));
     expect(theSwitch().getAttribute("aria-checked")).toBe("false");
   });
 

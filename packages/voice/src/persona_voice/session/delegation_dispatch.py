@@ -3,6 +3,9 @@
 The confirmed-ask sink the reply producer fires (A9-D-5/D-7). It ties the two off-loop halves of a
 delegation together with a clean fail-soft contract:
 
+* it first asks whether a worker that runs ``delegated_turn`` was seen recently (R9-347,
+  :mod:`persona_voice.session.delegation_readiness`); when none was, it does not enqueue and speaks
+  the fail-soft line at once, and when the check itself fails it enqueues as before (fail open);
 * it enqueues the durable ``delegated_turn`` job OFF the event loop (``asyncio.to_thread`` — the
   voice loop never blocks on the DB);
 * **on success** it registers the delegation's key with the hand-back poller (T6) so the result
@@ -22,10 +25,19 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING
 
-from persona.jobs import delegated_turn_idempotency_key, make_delegated_turn_payload
+from persona.jobs import (
+    DELEGATED_TURN_JOB_TYPE,
+    delegated_turn_idempotency_key,
+    make_delegated_turn_payload,
+)
+from persona.jobs.worker_presence import PRESENCE_FRESHNESS_SECONDS
 from persona.logging import get_logger
 
 from persona_voice.session.delegation_enqueue import enqueue_delegated_turn
+from persona_voice.session.delegation_readiness import (
+    WorkerReadiness,
+    delegated_turn_worker_readiness,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -84,6 +96,19 @@ class DelegationDispatcher:
                 provenance=intent.provenance,
             )
         )
+        # R9-347: no live worker carries the handler -> no job that nothing would run, and the
+        # caller hears at once that it could not be set up. A failed check enqueues as before.
+        readiness = await asyncio.to_thread(delegated_turn_worker_readiness, self._engine)
+        if readiness is WorkerReadiness.NOT_SEEN:
+            _logger.warning(
+                "no worker that runs {job_type} was seen in the last {window}s "
+                "(conversation={cid}); not enqueued, the caller is told it could not be set up",
+                job_type=DELEGATED_TURN_JOB_TYPE,
+                window=PRESENCE_FRESHNESS_SECONDS,
+                cid=intent.conversation_id,
+            )
+            await self._on_failed()
+            return
         try:
             await asyncio.to_thread(
                 enqueue_delegated_turn,

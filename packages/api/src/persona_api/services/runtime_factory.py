@@ -129,6 +129,7 @@ if TYPE_CHECKING:
     from persona_api.editions import CreditsPolicy
     from persona_api.mcp.runtime import PerTenantMCPRuntime
     from persona_api.sandbox.pool import SandboxPool
+    from persona_api.services.worker_gate import WorkerGate
     from persona_api.storage import FileStorage
 
 __all__ = ["RuntimeFactory"]
@@ -143,6 +144,10 @@ class RuntimeFactory:
     / ``build_agentic_loop`` are the closures the routes call per request (the
     persona is loaded + stores built under the active RLS scope).
     """
+
+    #: R9-353: off unless a chat root turns it on. A class default too, so a provider built on
+    #: a composition-free instance (``RuntimeFactory.__new__`` in tests) reads it as off.
+    _check_worker_presence: bool = False
 
     def __init__(
         self,
@@ -165,6 +170,7 @@ class RuntimeFactory:
         docgen_full_fidelity: bool = False,
         crisis_encoder: CrisisScorer | None = None,
         mcp_runtime: PerTenantMCPRuntime | None = None,
+        check_worker_presence: bool = False,
     ) -> None:
         """Composition root for per-request loops.
 
@@ -188,9 +194,15 @@ class RuntimeFactory:
                 graceful-absence shape — D-12-5 / D-15-X). When non-None,
                 ``_build_toolbox`` composes ``make_generate_image_tool`` so
                 the persona's runtime can dispatch image generation.
+            check_worker_presence: R9-353. On in the two chat roots (``app.py`` and the
+                connector service): every door that hands work to the worker (the contract
+                and initiative confirms, ``schedule_book_once``, ``task_pickup``, the resume
+                verb) first asks ``worker_job_types`` whether a live worker runs it, and says
+                so plainly when none does. Off (the default): no door asks, as before.
         """
         self._engine = rls_engine
         self._embedder = embedder
+        self._check_worker_presence = check_worker_presence
         # R6 (R6-D-3/5): the app-scoped crisis encoder, injected into every chat/agentic
         # loop this factory builds so ALL request paths route through the SAME composed
         # ``classify_user_message`` (lexical ∪ encoder). ``None`` ⇒ lexical-only (V11) —
@@ -1791,16 +1803,29 @@ class RuntimeFactory:
 
         return _provider
 
+    def _worker_gate(self, job_types: Sequence[str]) -> WorkerGate | None:
+        """The R9-353 gate for a door whose work needs ``job_types``; ``None`` when the check is
+        off. Built once per door; it queries ``worker_job_types`` only when the door calls it,
+        right before it would queue work, never on an ordinary turn.
+        """
+        if not self._check_worker_presence:
+            return None
+        from persona_api.services.worker_gate import worker_gate
+
+        return worker_gate(self._engine, job_types)
+
     def _build_task_steering_port_provider(self) -> Callable[[], TaskSteeringPort | None]:
         """The chat steering port provider (R9-241): owner-scoped per turn, closed off-request.
 
         Mirrors :meth:`_build_task_reader_provider`: no request owner means no port, and the
-        loop then falls back to emitting the verb for the worker to apply.
+        loop then falls back to emitting the verb for the worker to apply. R9-353: a resume that
+        would put a leg back asks the worker gate first.
         """
         from persona_api.middleware.rls_context import current_user_id
         from persona_api.services.task_steering_service import ControlSteeringPort
+        from persona_api.services.worker_gate import TASK_LEG_WORK
 
-        port = ControlSteeringPort(self._engine)
+        port = ControlSteeringPort(self._engine, worker_gate=self._worker_gate(TASK_LEG_WORK))
 
         def _provider() -> TaskSteeringPort | None:
             return port if current_user_id.get() else None
@@ -1826,9 +1851,12 @@ class RuntimeFactory:
 
         from persona_api.middleware.rls_context import current_user_id
         from persona_api.services import task_control_service
+        from persona_api.services.worker_gate import TASK_LEG_WORK
         from persona_api.tasks.store import TaskStore
 
         engine = self._engine
+        # R9-353: the pickup asks it right before it would queue the leg.
+        gate = self._worker_gate(TASK_LEG_WORK)
 
         class _Port(TaskPickupPort):
             def pick_up(self, task_id: str) -> PickupOutcome:
@@ -1841,7 +1869,7 @@ class RuntimeFactory:
                     # indistinguishable from absent.
                     raise TaskNotFoundError("not this persona's task", context={"id": task_id})
                 outcome = task_control_service.pickup_task(
-                    engine, owner, task, now=datetime.now(UTC), via="persona"
+                    engine, owner, task, now=datetime.now(UTC), via="persona", worker_gate=gate
                 )
                 return PickupOutcome(
                     changed=outcome.changed,
@@ -1921,15 +1949,19 @@ class RuntimeFactory:
         """
         from datetime import UTC, datetime
 
+        from persona.errors import BackgroundWorkUnavailableError
         from persona.tools.builtin.schedule_write import BookedSchedule, ScheduleBookingPort
 
         from persona_api.middleware.rls_context import current_user_id
         from persona_api.schedules.store import ScheduleStore
         from persona_api.services import schedule_create_service
+        from persona_api.services.worker_gate import SCHEDULED_TASK_WORK
         from persona_api.tasks.store import TaskStore
 
         engine = self._engine
         timezone_provider = self._build_user_timezone_provider()
+        # R9-353: a booking nothing would ever fire is refused before anything is written.
+        gate = self._worker_gate(SCHEDULED_TASK_WORK)
 
         class _Port(ScheduleBookingPort):
             def timezone(self) -> str:
@@ -1942,6 +1974,11 @@ class RuntimeFactory:
                 if not owner:
                     raise PersonaNotFoundError(
                         "no calendar context", context={"persona_id": persona_id or ""}
+                    )
+                refusal = gate() if gate is not None else None
+                if refusal is not None:
+                    raise BackgroundWorkUnavailableError(
+                        refusal, context={"job_types": ",".join(SCHEDULED_TASK_WORK)}
                     )
                 zone = timezone_provider()
                 result = schedule_create_service.create_user_schedule(
@@ -2112,6 +2149,8 @@ class RuntimeFactory:
         )
         from persona_runtime.wellbeing import surfacing_guidance as wellbeing_surfacing_guidance
 
+        from persona_api.services.worker_gate import SCHEDULED_TASK_WORK
+
         recognizer, amendment_interpreter, steering_interpreter, reschedule_interpreter = (
             self._build_task_origination()
         )
@@ -2221,6 +2260,9 @@ class RuntimeFactory:
             # Both fail-soft — a recall/block hiccup degrades to memoryless, never fails a turn.
             unified_recall=self._build_unified_recall(persona_id),
             core_block_provider=self._build_core_block_provider(persona_id),
+            # R9-353: the contract and initiative confirms ask for a live worker before they
+            # promise background work; ``None`` when the check is off (confirm as before).
+            background_work_gate=self._worker_gate(SCHEDULED_TASK_WORK),
         )
         # Replace the loop's default-empty deferred_input_files with the
         # SHARED holder (same identity), so the use_skill intercept's

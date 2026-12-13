@@ -119,7 +119,8 @@ class PersonaRegistry:
         """
         store = self._stores["identity"]
         persona_id = persona.persona_id or ""
-        existing = store.get_all(persona_id, include_superseded=True)
+        # An existence check: no vectors needed (R9-208).
+        existing = store.get_all(persona_id, include_superseded=True, include_embeddings=False)
         if existing:
             return
         identity_chunks = self._build_identity_chunks(persona)
@@ -180,8 +181,9 @@ class PersonaRegistry:
 
         # Idempotency: skip chunks whose logical_id already has a head with
         # identical content_hash. We rely on the store's existing state to
-        # decide.
-        existing = store.get_all(persona_id, include_superseded=True)
+        # decide. Only heads and hashes are compared, and what is written is built from the
+        # persona, never from these rows, so they are read without vectors (R9-208).
+        existing = store.get_all(persona_id, include_superseded=True, include_embeddings=False)
 
         deduped: list[PersonaChunk] = []
         for chunk in chunks_to_write:

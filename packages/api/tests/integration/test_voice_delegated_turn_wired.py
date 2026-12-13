@@ -718,6 +718,9 @@ def test_the_whole_redirect_chain_end_to_end(
     dispatcher = DelegationDispatcher(
         engine=migrated_engine, owner_id=_OWNER, poller=poller, on_failed=_on_failed
     )
+    # R9-347: the worker's loop publishes its job types at startup; this test drives
+    # ``run_once`` instead of the loop, so it publishes them the same way first.
+    worker.publish_job_types()
 
     async def _chain() -> None:
         # (1) real spoken ask → the gate recognizes standing intent and echoes a spoken contract.

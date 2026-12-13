@@ -16,6 +16,7 @@ end-to-end seam:
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -35,6 +36,9 @@ if TYPE_CHECKING:
     from tests.conftest import HashEmbedder384
 
 pytestmark = pytest.mark.integration
+
+# A held limiter clock for the rate-limit test (R9-356).
+_HELD = datetime(2026, 5, 28, 12, 0, 30, tzinfo=UTC)
 
 
 _VALID_YAML = """\
@@ -246,9 +250,10 @@ def test_traversal_attempts_blocked(client: tuple[TestClient, str, str, Path]) -
 def test_rate_limit_returns_429(client: tuple[TestClient, str, str, Path]) -> None:
     c, uid_a, _uid_b, _ws = client
     pid = _create_persona(c, uid_a)
-    # Override the limiter to a tiny limit so the 4th call trips it.
+    # Override the limiter to a tiny limit so the 4th call trips it. The clock
+    # is held so the minute cannot turn between the 3rd and 4th call (R9-356).
     c.app.state.rate_limiter = RateLimiter(
-        InMemoryRateLimitStore(), default_limit=3, per_endpoint={}
+        InMemoryRateLimitStore(), default_limit=3, per_endpoint={}, clock=lambda: _HELD
     )
     for _ in range(3):
         resp = c.post(

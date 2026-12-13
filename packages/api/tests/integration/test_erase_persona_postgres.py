@@ -21,6 +21,7 @@ from _erase_seed import (
     Seeded,
     chunk,
     conversation_of,
+    deleted_conversation_of,
     ids_naming,
     released_facts,
     seed_into,
@@ -62,6 +63,9 @@ _TABLES = (
     "tool_audit_events",
     # R9-253: seeded on a live conversation and on one already gone; both go with the persona.
     "wellbeing_disclosures",
+    # R9-303: keyed by conversation id, with no persona column. The row step deletes it, a
+    # conversation delete takes its own, and late_writes sweeps one written late.
+    "synthesis_markers",
 )
 
 
@@ -188,6 +192,12 @@ def test_nothing_of_the_persona_remains_on_postgres_and_its_neighbours_keep_all(
     assert _memory_of(seeded.engine, PERSONA) == 7
     assert len(ids_naming(seeded.engine, "wellbeing_disclosures", PERSONA[-6:])) == 2
     assert released_facts(seeded.engine, PERSONA) == 1, "one of them released (D-ORCH-11-18-u)"
+    # R9-303 review MEDIUM-1: the seed deleted a second conversation of each persona as the
+    # user does; its marker went with it, so only the live conversation's is left to erase.
+    assert ids_naming(seeded.engine, "synthesis_markers", PERSONA[-6:]) == [
+        f"marker_{PERSONA[-6:]}"
+    ]
+    assert ids_naming(seeded.engine, "synthesis_markers", deleted_conversation_of(PERSONA)) == []
 
     _erase(seeded, platform, embedder)
 
@@ -227,6 +237,45 @@ def test_after_the_erasure_the_guard_refuses_new_memory_for_the_persona(
     with pytest.raises(MemoryOwnerMissingError):
         seeded.memory.upsert(persona_id=PERSONA, store_kind="episodic", chunks=[chunk("late")])
     assert _memory_of(seeded.engine, PERSONA) == 0
+
+
+def test_a_marker_written_after_the_row_step_is_swept_on_postgres(
+    seeded: Seeded,
+    platform: Engine,
+    embedder: Any,  # noqa: ANN401
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R9-303 review MEDIUM-2: a synthesis past its check writes after the row went.
+
+    The conversation is gone, so the row step's join cannot reach the marker; late_writes
+    finds it by the captured conversation id, as ``persona_platform``.
+    """
+    steps = dict(erasure_service.STEPS)
+    rows = steps["rows"]
+
+    def then_a_late_marker(d: PersonaEraseDeps, e: Erasure) -> dict[str, int]:
+        counts = rows(d, e)
+        with seeded.engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO synthesis_markers "
+                    "(owner_id, interaction_kind, interaction_id, synthesised_up_to) "
+                    "VALUES (:o, 'conversation', :c, 9)"
+                ),
+                {"o": OWNER, "c": conversation_of(PERSONA)},
+            )
+        return counts
+
+    steps["rows"] = then_a_late_marker
+    monkeypatch.setattr(erasure_service, "STEPS", tuple(steps.items()))
+
+    _erase(seeded, platform, embedder)
+
+    assert ids_naming(seeded.engine, "synthesis_markers", conversation_of(PERSONA)) == []
+    assert ids_naming(seeded.engine, "synthesis_markers", conversation_of(SIBLING)) != []
+    done = ErasureLedger(seeded.engine).get(SubjectKind.PERSONA, PERSONA)
+    assert done is not None
+    assert done.counts["late_writes"]["synthesis_markers"] == 1
 
 
 def test_two_runs_at_once_hold_one_advisory_lock_and_count_once(

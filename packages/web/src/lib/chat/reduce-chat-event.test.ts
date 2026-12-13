@@ -160,6 +160,21 @@ describe("reduceChatEvent: an approval answered in chat", () => {
     expect(reduceChatEvent(base, done).approvalHeld).toBe("heldWhilePaused");
   });
 
+  it("carries the no-worker note of an approval carried out with no worker running", () => {
+    // R9-358: the action ran and the leg is queued; the task carries on once a worker runs.
+    const done = {
+      event: "done",
+      data: {
+        kind: "approval_resolved",
+        outcome: "approve",
+        executed: true,
+        note: "held_no_worker",
+        status: "consumed",
+      },
+    } as unknown as ChatEvent;
+    expect(reduceChatEvent(base, done).approvalHeld).toBe("heldNoWorker");
+  });
+
   it("leaves an ordinary turn's done without a held note", () => {
     const done = {
       event: "done",

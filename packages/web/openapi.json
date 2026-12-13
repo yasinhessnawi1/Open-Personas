@@ -362,7 +362,7 @@
       "patch": {
         "tags": ["personas"],
         "summary": "Update Persona",
-        "description": "Replace a persona's YAML (re-validated) and re-index its memory.",
+        "description": "Replace a persona's YAML (re-validated) and re-index its memory.\n\nR9-359: with ``expected_updated_at`` (the ``updated_at`` the editor loaded), a save over\na persona changed elsewhere since answers 409 ``persona_changed_elsewhere`` and writes\nnothing. The response is the version this save wrote (its YAML and its ``updated_at``),\ntaken inside the save's locked transaction, never a later read: a tool granted in chat\nafter the save would otherwise hand the editor the grant's stamp with a document that\nhas no grant. The editor's next save sends this ``updated_at``.",
         "operationId": "update_persona_v1_personas__persona_id__patch",
         "parameters": [
           {
@@ -10743,13 +10743,25 @@
               }
             ],
             "title": "Avatar Url"
+          },
+          "expected_updated_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Updated At"
           }
         },
         "additionalProperties": false,
         "type": "object",
         "required": ["yaml"],
         "title": "UpdatePersonaRequest",
-        "description": "Replace a persona's YAML (re-validated against the v1.0 schema)."
+        "description": "Replace a persona's YAML (re-validated against the v1.0 schema).\n\n``expected_updated_at`` (R9-359) is the ``updated_at`` the editor loaded, sent back as\nthe ISO 8601 string ``PersonaDetail`` gave it (every microsecond; a client keeps it as a\nstring, never a millisecond clock). When it is not the stored stamp the save is refused\nwith 409 ``persona_changed_elsewhere`` and nothing is written. Absent, the save goes\nthrough as before."
       },
       "UpdateProfileRequest": {
         "properties": {

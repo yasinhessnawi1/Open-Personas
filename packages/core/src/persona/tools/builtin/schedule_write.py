@@ -44,7 +44,11 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict
 
-from persona.errors import ScheduleNotFoundError, ScheduleTimePhraseError
+from persona.errors import (
+    BackgroundWorkUnavailableError,
+    ScheduleNotFoundError,
+    ScheduleTimePhraseError,
+)
 from persona.schedules.whenphrase import SUPPORTED_WHEN_FORMS, resolve_when_phrase
 from persona.schema.tools import ToolResult
 from persona.tools.protocol import tool
@@ -194,11 +198,15 @@ def make_schedule_book_once_tool(
         except ScheduleTimePhraseError as exc:
             return _book_error(f"{exc.message}. Give me {SUPPORTED_WHEN_FORMS}.")
 
-        booked = port.book_once(
-            subject=subject,
-            fire_at=fire_at,
-            idempotency_key=_booking_key(persona_id, subject, fire_at),
-        )
+        try:
+            booked = port.book_once(
+                subject=subject,
+                fire_at=fire_at,
+                idempotency_key=_booking_key(persona_id, subject, fire_at),
+            )
+        except BackgroundWorkUnavailableError as exc:
+            # R9-353: nothing was booked, because no live worker would ever fire it.
+            return _book_error(exc.message)
         return ToolResult(
             tool_name=SCHEDULE_BOOK_ONCE_TOOL_NAME,
             content=_render_booking(booked),

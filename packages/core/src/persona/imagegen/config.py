@@ -49,9 +49,9 @@ DEFAULT_BASE_URLS: dict[str, str] = {
     # URL needs the ``/v1/`` suffix. Matches the Spec 02 ``DEFAULT_BASE_URLS``
     # convention for OpenAI-compat providers.
     "openai": "https://api.openai.com/v1/",
-    # fal.ai's queue endpoint is fronted by ``fal_client.subscribe_async``;
-    # the SDK handles routing internally. The URL is recorded here for
-    # observability + override scenarios (proxy, mock server).
+    # fal.ai's queue origin. The fal backend's own queue client (R9-337)
+    # submits to ``{base}{model}`` and polls ``{base}{owner}/{app}/requests/{id}``;
+    # override it for a proxy or a mock server.
     "fal": "https://queue.fal.run/",
     # NVIDIA Branch B (OpenAI-compat) — Spec 20 R-20-3 / D-20-1. The
     # openai SDK appends ``/v1/images/generations`` so the base URL needs
