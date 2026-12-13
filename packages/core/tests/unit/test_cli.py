@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import get_args
 
 import pytest
+import typer
 import yaml
 from persona.audit import StoreKind
 from persona.cli.main import app
@@ -105,11 +106,22 @@ class TestInitCommand:
 # -- run --------------------------------------------------------------------
 
 
-class TestRunCommand:
-    def test_run_is_stub_with_exit_code_two(self, runner: CliRunner) -> None:
+class TestRunCommandRemoved:
+    """``persona run`` was a stub and is gone (R9-032); core never depends on the runtime."""
+
+    def test_run_is_an_unknown_command(self, runner: CliRunner) -> None:
         result = runner.invoke(app, ["run", "any", "task"])
         assert result.exit_code == 2
-        assert "persona-runtime" in result.stderr
+        assert "No such command 'run'" in result.output
+        assert "persona-runtime" not in result.output
+
+    def test_help_lists_no_run_command(self, runner: CliRunner) -> None:
+        result = runner.invoke(app, ["--help"])
+        assert result.exit_code == 0
+        names = {cmd.name for cmd in typer.main.get_command(app).commands.values()}
+        assert "run" not in names
+        first_words = [line.strip(" \u2502").split()[:1] for line in result.stdout.splitlines()]
+        assert ["run"] not in first_words
 
 
 # -- audit ------------------------------------------------------------------
@@ -242,5 +254,5 @@ class TestHelp:
     def test_top_level_help(self, runner: CliRunner) -> None:
         result = runner.invoke(app, ["--help"])
         assert result.exit_code == 0
-        for cmd in ("init", "validate", "chat", "audit", "run"):
+        for cmd in ("init", "validate", "chat", "audit", "repair"):
             assert cmd in result.stdout
