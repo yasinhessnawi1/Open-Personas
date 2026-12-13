@@ -34,8 +34,10 @@ Like the rest of the stack, it carries an **edition** stance
 
 - **cloud.** The token endpoint verifies the Clerk JWT (today's deployed
   behavior), scopes DB access by RLS, and meters credits.
-- **community.** No-auth local voice: a fixed local owner, no JWT, unmetered,
-  single owner ownership.
+- **community.** No-auth local voice: a fixed local owner, no JWT, single
+  owner ownership. A call is never refused at start or ended mid-call for
+  credits, and the daily spend cap does not apply. Each turn is still metered
+  into the local credits table so the cost display stays accurate (R9-132).
 
 ## Features
 

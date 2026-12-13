@@ -319,6 +319,27 @@ def _bills_scripted_speech(
     return free_tier_registry is not None and resolved_registry is not free_tier_registry
 
 
+def _arm_voice_credit_cutoff(
+    meter: VoiceTurnBillingMeter,
+    *,
+    config: VoiceConfig,
+    make_cutoff: Callable[[], VoiceExhaustionCutoff],
+) -> bool:
+    """Arm the mid-call credit cutoff on ``meter`` when the edition allows it (R9-132).
+
+    Asks the one voice cutoff seam, :attr:`VoiceConfig.voice_credit_cutoff_armed`. On
+    cloud the cutoff is built and bound to the meter's ``on_exhausted``, exactly as
+    before. On community nothing is built and the meter stays in its documented
+    metering-only shape: every turn is still charged to the local ledger (the cost
+    display reads those rows), and neither an exhausted balance nor a daily cap
+    refusal can end the call. Returns whether the cutoff was armed.
+    """
+    if not config.voice_credit_cutoff_armed:
+        return False
+    meter.set_on_exhausted(make_cutoff().trigger)
+    return True
+
+
 def _load_core_block(
     engine: Engine, embedder: Embedder, persona_id: str, audit_logger: AuditLogger
 ) -> str | None:
@@ -1303,7 +1324,9 @@ async def build_agent_session(
         )
 
     # The mid-call cutoff is a CLOUD enforcement mechanism, so community never
-    # arms it. Leaving ``on_exhausted`` unset is the meter's own documented
+    # arms it. R9-132: the decision is ``VoiceConfig.voice_credit_cutoff_armed``,
+    # the one seam every voice cutoff path reads; ``_arm_voice_credit_cutoff``
+    # applies it here. Leaving ``on_exhausted`` unset is the meter's own documented
     # "metering-only" shape, so community keeps its local spend VISIBLE while
     # nothing can ever act on it.
     #
@@ -1332,15 +1355,16 @@ async def build_agent_session(
         if agent_session_holder:
             agent_session_holder[0].mark_end_reason("exhausted")
 
-    if config.is_cloud:
-        turn_billing_meter.set_on_exhausted(
-            VoiceExhaustionCutoff(
-                delete_room=_delete_call_room,
-                speak_notice=_speak_exhaustion_notice,
-                on_fallback=ended.set,
-                on_triggered=_note_exhausted,
-            ).trigger
-        )
+    _arm_voice_credit_cutoff(
+        turn_billing_meter,
+        config=config,
+        make_cutoff=lambda: VoiceExhaustionCutoff(
+            delete_room=_delete_call_room,
+            speak_notice=_speak_exhaustion_notice,
+            on_fallback=ended.set,
+            on_triggered=_note_exhausted,
+        ),
+    )
 
     # R9-117: the speech-to-text outage listener. Lost: the persona says one fixed
     # line (the turn-failed line's mechanism, so no new charge) once the floor is

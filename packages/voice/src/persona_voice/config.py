@@ -107,7 +107,25 @@ class VoiceConfig(BaseSettings):
         configured cap, community is uncapped because a self-host install is single-owner and
         has no denial-of-wallet surface to guard.
         """
-        return self.credits_max_per_day if self.is_cloud else 0
+        return self.credits_max_per_day if self.voice_credit_cutoff_armed else 0
+
+    @property
+    def voice_credit_cutoff_armed(self) -> bool:
+        """Whether a voice call may be refused or ended for want of credit (R9-132).
+
+        The ONE place the voice credit cutoff is decided. True on cloud, where a caller
+        can top up and the paywall resolves an empty wallet. False on community, which
+        has no Stripe, no top-up and no paywall: there a cutoff is a dead end, so a
+        self-hosted call is never refused at start, never ended mid-call and never
+        capped by the daily spend cap. Metering is NOT gated here: community still
+        writes its per-turn usage rows, which feed the local cost display.
+
+        Every voice cutoff path reads this, never ``is_cloud`` directly: the token
+        pre-flight (``http.app._require_credits``), the mid-call exhaustion cutoff
+        (``agent.runner._arm_voice_credit_cutoff``) and the daily cap
+        (:attr:`effective_daily_cap`, whose refusal takes the same cutoff).
+        """
+        return self.is_cloud
 
     # --- LiveKit substrate (D-V1-1 branch (A), D-V1-X-livekit-server-deployment) ---
     # `LIVEKIT_URL` is the WebSocket URL the client uses to connect to the
