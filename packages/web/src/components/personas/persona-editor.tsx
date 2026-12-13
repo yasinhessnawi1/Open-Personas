@@ -23,15 +23,14 @@ import { Textarea } from "@/components/ui/textarea";
 import type { ClarifyingQuestion } from "@/lib/api";
 import { getModels, type ModelOption } from "@/lib/api/models-client";
 import {
-  docToYaml,
   type PersonaDoc,
   readIdentity,
   readPreferredModel,
   readStringList,
   writePreferredModel,
   writeStringList,
-  yamlToDoc,
 } from "@/lib/persona-draft";
+import type { EditorSaveResult } from "@/lib/persona-save-version";
 import { cn } from "@/lib/utils";
 import { AvatarEditor } from "./avatar-editor";
 import { ByoMcpManager } from "./byo-mcp-manager";
@@ -53,6 +52,7 @@ import {
   SuggestCapabilities,
   type ToolRecommendation,
 } from "./suggest-capabilities";
+import { usePersonaSaveFlight } from "./use-persona-save-flight";
 
 const AUTONOMY_LEVELS: readonly AutonomyLevel[] = [
   "cautious",
@@ -79,8 +79,6 @@ const YAMLEditor = dynamic(() => import("./yaml-editor"), {
   ssr: false,
   loading: () => <Skeleton className="h-[440px] w-full rounded-md" />,
 });
-
-type SaveResult = { error: string } | undefined;
 
 /**
  * The clarifying-questions + refinement seam (spec 10, D-10-2 / D-10-5). Present
@@ -122,8 +120,10 @@ export function PersonaEditor({
   onDocChange,
   hideAvatar = false,
   avatarUrlOverride,
+  storedAvatarUrl,
   nav = true,
   sectionsOpen = false,
+  onReload,
 }: {
   initialDoc: PersonaDoc;
   tools: string[];
@@ -148,12 +148,18 @@ export function PersonaEditor({
   // The persona's avatar is carried on the YAML save's `avatar_url` field; the
   // editor tracks it out-of-band from the doc (it's a presentation field, not
   // schema). Absent in the author/new flow (the avatar auto-generates at create).
-  onSave: (yaml: string, avatarUrl?: string | null) => Promise<SaveResult>;
+  // R9-359: `avatarUrl` is given only when the avatar was changed on this page.
+  onSave: (
+    yaml: string,
+    avatarUrl?: string | null,
+  ) => Promise<EditorSaveResult>;
   saveLabel: string;
   refinement?: Refinement;
   initialConsent?: boolean | null;
   initialAvatarUrl?: string | null;
-  onConsentChange?: (granted: boolean | null) => Promise<SaveResult>;
+  onConsentChange?: (
+    granted: boolean | null,
+  ) => Promise<{ error: string } | undefined>;
   /** R11-B6 — the consolidated persona page: debounced save-on-change replaces
    * the Save button; status streams to the page's sticky bar. */
   autosave?: boolean;
@@ -164,19 +170,19 @@ export function PersonaEditor({
   hideAvatar?: boolean;
   /** Controlled avatar (page-hosted AvatarEditor); rides the save unchanged. */
   avatarUrlOverride?: string | null;
+  /** R9-359: an avatar the page knows is stored (a regeneration). It is never
+   * sent, and an upload whose save has not gone through is dropped. */
+  storedAvatarUrl?: string | null;
   /** The kit page is a single column with a right rail — no timeline nav. */
   nav?: boolean;
   /** R11-B6 (owner-ruled): open every section card by default (Advanced stays
    * folded). The consolidated page sets this; the wizard keeps staged reveal. */
   sectionsOpen?: boolean;
+  /** R9-359: the reload a save conflict offers (loads the latest version and
+   * drops the edits here). Defaults to reloading the page. */
+  onReload?: () => void;
 }) {
   const t = useTranslations("author");
-  const [doc, setDoc] = useState<PersonaDoc>(initialDoc);
-  const [yamlText, setYamlText] = useState<string>(() => docToYaml(initialDoc));
-  const [yamlError, setYamlError] = useState<string | null>(null);
-  const [showYaml, setShowYaml] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [saveError, setSaveError] = useState<string | null>(null);
   // Consent is a DB-backed tri-state persisted out-of-band from the YAML save
   // (PATCH /consent); autonomy rides the doc → YAML save like any other field.
   const [consent, setConsent] = useState<boolean | null>(
@@ -189,6 +195,32 @@ export function PersonaEditor({
   const [avatarUrl, setAvatarUrl] = useState<string | null>(
     initialAvatarUrl ?? null,
   );
+  // R9-359: one save in flight at a time, and the page follows what was stored.
+  const {
+    doc,
+    yamlText,
+    yamlError,
+    editDoc: onFormChange,
+    updateDoc,
+    editYaml: onYamlChange,
+    showYaml,
+    toggleRaw,
+    conflict,
+    conflictRef,
+    dismissConflict,
+    saving,
+    saveError,
+    save,
+  } = usePersonaSaveFlight({
+    initialDoc,
+    onSave,
+    autosave,
+    repeatable: personaId !== undefined,
+    avatar: avatarUrlOverride !== undefined ? avatarUrlOverride : avatarUrl,
+    storedAvatar: storedAvatarUrl,
+    onDocChange,
+    onSaveStatus,
+  });
 
   // Spec M1 (M1-T7) — the Model section's catalog (id/label/prices/recommended).
   // Self-fetched once (`scope=all`: the picker filters recommended-vs-all
@@ -221,16 +253,6 @@ export function PersonaEditor({
     };
   }, []);
 
-  const onFormChange = useCallback(
-    (next: PersonaDoc) => {
-      setDoc(next);
-      setYamlText(docToYaml(next));
-      setYamlError(null);
-      onDocChange?.(next);
-    },
-    [onDocChange],
-  );
-
   const handleConsentChange = useCallback(
     async (granted: boolean | null) => {
       if (!onConsentChange) return;
@@ -254,21 +276,6 @@ export function PersonaEditor({
     [consent, onConsentChange, t],
   );
 
-  const onYamlChange = useCallback(
-    (text: string) => {
-      setYamlText(text);
-      try {
-        const parsed = yamlToDoc(text);
-        setDoc(parsed);
-        setYamlError(null);
-        onDocChange?.(parsed);
-      } catch (e) {
-        setYamlError((e as Error).message);
-      }
-    },
-    [onDocChange],
-  );
-
   // Spec 30 T11 — apply a recommender pick to the persona (skill → skills list;
   // MCP → mcp:<name> in tools; else tools), keeping the YAML buffer in sync.
   const currentCapabilities = useCallback(
@@ -279,75 +286,25 @@ export function PersonaEditor({
     [doc],
   );
   const applyRec = useCallback(
-    (rec: ToolRecommendation) => {
-      const next = applyRecommendation(rec, currentCapabilities());
-      onFormChange(
-        writeStringList(
-          writeStringList(doc, "tools", next.tools),
+    (rec: ToolRecommendation) =>
+      updateDoc((current) => {
+        const next = applyRecommendation(rec, {
+          tools: readStringList(current, "tools"),
+          skills: readStringList(current, "skills"),
+        });
+        return writeStringList(
+          writeStringList(current, "tools", next.tools),
           "skills",
           next.skills,
-        ),
-      );
-    },
-    [doc, currentCapabilities, onFormChange],
+        );
+      }),
+    [updateDoc],
   );
   const identity = readIdentity(doc);
   const suggestDescription = [identity.role, identity.background]
     .filter(Boolean)
     .join(". ")
     .trim();
-
-  const effectiveAvatar =
-    avatarUrlOverride !== undefined ? avatarUrlOverride : avatarUrl;
-
-  async function save() {
-    if (saving || yamlError) return;
-    setSaving(true);
-    setSaveError(null);
-    try {
-      const result = await onSave(yamlText, effectiveAvatar);
-      if (result?.error) setSaveError(result.error);
-    } catch {
-      setSaveError(t("saveFailed"));
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  // R11-B6 — autosave: any change to the (valid) YAML or the avatar debounces
-  // into the SAME onSave door the Save button used; the page's sticky bar shows
-  // Saving… ⇄ All changes saved ⇄ the honest error. First render never saves.
-  const saveSeq = useRef(0);
-  const firstRender = useRef(true);
-  const onSaveRef = useRef(onSave);
-  onSaveRef.current = onSave;
-  const onSaveStatusRef = useRef(onSaveStatus);
-  onSaveStatusRef.current = onSaveStatus;
-  // biome-ignore lint/correctness/useExhaustiveDependencies: yamlText + avatar ARE the save inputs; refs carry the callbacks.
-  useEffect(() => {
-    if (!autosave) return;
-    if (firstRender.current) {
-      firstRender.current = false;
-      return;
-    }
-    if (yamlError) return; // never persist a doc that doesn't parse
-    const seq = ++saveSeq.current;
-    onSaveStatusRef.current?.("saving");
-    const timer = setTimeout(() => {
-      void (async () => {
-        try {
-          const result = await onSaveRef.current(yamlText, effectiveAvatar);
-          if (saveSeq.current !== seq) return; // a newer edit superseded this save
-          if (result?.error) onSaveStatusRef.current?.("error", result.error);
-          else onSaveStatusRef.current?.("saved");
-        } catch {
-          if (saveSeq.current === seq)
-            onSaveStatusRef.current?.("error", t("saveFailed"));
-        }
-      })();
-    }, 800);
-    return () => clearTimeout(timer);
-  }, [autosave, yamlText, effectiveAvatar, yamlError]);
 
   return (
     <SectionGroup>
@@ -358,6 +315,39 @@ export function PersonaEditor({
       >
         {nav ? <SectionTimelineNav /> : null}
         <div className="flex min-w-0 flex-col gap-5">
+          {conflict ? (
+            <div
+              ref={conflictRef}
+              role="alert"
+              tabIndex={-1}
+              className="flex flex-col gap-3 rounded-lg border border-destructive/50 bg-destructive/5 p-4 outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <p className="type-body font-medium">{t("conflictTitle")}</p>
+              <p className="text-sm text-muted-foreground">
+                {t("conflictBody")}
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onReload ? onReload() : window.location.reload()
+                  }
+                  className={cn(buttonVariants({ size: "sm" }))}
+                >
+                  {t("conflictReload")}
+                </button>
+                <button
+                  type="button"
+                  onClick={dismissConflict}
+                  className={cn(
+                    buttonVariants({ variant: "outline", size: "sm" }),
+                  )}
+                >
+                  {t("conflictKeepEditing")}
+                </button>
+              </div>
+            </div>
+          ) : null}
           {/* Avatar — existing-persona edit only (upload needs a persisted id). */}
           {personaId && !hideAvatar ? (
             <AvatarEditor
@@ -399,7 +389,9 @@ export function PersonaEditor({
             <PersonaModelPicker
               models={models}
               value={readPreferredModel(doc)}
-              onSelect={(id) => onFormChange(writePreferredModel(doc, id))}
+              onSelect={(id) =>
+                updateDoc((current) => writePreferredModel(current, id))
+              }
             />
           </CollapsibleSection>
 
@@ -414,7 +406,7 @@ export function PersonaEditor({
               <AutonomyConsentSection
                 autonomy={readAutonomy(doc)}
                 onAutonomyChange={(level) =>
-                  onFormChange({ ...doc, autonomy: level })
+                  updateDoc((current) => ({ ...current, autonomy: level }))
                 }
                 consent={consent}
                 onConsentChange={(granted) => void handleConsentChange(granted)}
@@ -467,7 +459,7 @@ export function PersonaEditor({
             <div className="flex flex-col gap-2">
               <button
                 type="button"
-                onClick={() => setShowYaml((v) => !v)}
+                onClick={toggleRaw}
                 className="inline-flex w-fit items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground"
               >
                 <Code2 className="size-4" />
@@ -505,7 +497,8 @@ export function PersonaEditor({
               <button
                 type="button"
                 onClick={() => void save()}
-                disabled={saving || yamlError !== null}
+                disabled={yamlError !== null}
+                aria-busy={saving}
                 className={cn(buttonVariants(), "gap-2")}
               >
                 <Save className="size-4" />

@@ -113,7 +113,13 @@ class _IndexedBackend:
             heads.add(key)
         self.rows = after
 
-    def get_all(self, *, persona_id: str, store_kind: str) -> list[PersonaChunk]:
+    def get_all(
+        self,
+        *,
+        persona_id: str,
+        store_kind: str,
+        include_embeddings: bool = True,  # noqa: ARG002 - R9-208, a fake holds no vectors
+    ) -> list[PersonaChunk]:
         return self._of(persona_id, store_kind)
 
     def get_by_logical_ids(

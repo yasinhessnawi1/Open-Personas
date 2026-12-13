@@ -39,6 +39,8 @@ if TYPE_CHECKING:
     from persona.tasks import CancellationSummary, Task
     from sqlalchemy import Engine
 
+    from persona_api.services.worker_gate import WorkerGate
+
 __all__ = [
     "PAUSE_RACED_NOTE",
     "PICKUP_AUDIT_ACTION",
@@ -223,6 +225,7 @@ def resume_task(
     *,
     now: datetime,
     queue: JobQueue | None = None,
+    worker_gate: WorkerGate | None = None,
 ) -> ControlOutcome:
     """Resume a paused task: clear the overlay AND put its next leg back on the worker.
 
@@ -235,6 +238,10 @@ def resume_task(
     suffix (D-W1-29), so the consumed row at that head cannot absorb it. A task waiting on the
     user or on the clock only needs the overlay cleared: its own trigger resumes it. The chat
     verb and the route share this one function.
+
+    ``worker_gate`` (R9-353, the chat verb passes one, the route none) is asked only when the
+    resume would put a leg back. When it refuses, nothing changes: the task stays paused and
+    the outcome's note is the sentence the persona tells the user.
     """
     from persona.tasks import is_terminal
 
@@ -251,10 +258,15 @@ def resume_task(
         # this, "pick it back up" in chat (which the steering cue reads as RESUME) was answered
         # with "Not paused." and nothing happened.
         if task.state is TaskState.WAITING and task.wait_kind is WaitKind.ON_USER:
-            return pickup_task(engine, owner_id, task, now=now)
+            return pickup_task(engine, owner_id, task, now=now, worker_gate=worker_gate)
         return ControlOutcome(task=task, changed=False, note="Not paused.")
     if is_terminal(task.state):
         return ControlOutcome(task=task, changed=False, note="This task has already finished.")
+    if task.state is not TaskState.WAITING:
+        # A worked task (``DEFINED`` / ``ACTIVE``) gets its leg back below; a waiting one does not.
+        refusal = _worker_refusal(worker_gate)
+        if refusal is not None:
+            return ControlOutcome(task=task, changed=False, note=refusal)
     unpaused = store.unpause(owner_id, task.id, now=now)  # audits task.unpause
     mirror_schedule_pause(engine, owner_id, unpaused, paused=False)
     owner_paused = KillSwitchStore(engine).is_owner_autonomy_paused(owner_id)
@@ -277,6 +289,14 @@ def resume_task(
     )
     _log.info("task resumed; next leg enqueued from the head", task_id=task.id)
     return ControlOutcome(task=unpaused, changed=True, note=note, owner_paused=owner_paused)
+
+
+def _worker_refusal(worker_gate: WorkerGate | None) -> str | None:
+    """The gate's sentence when no live worker would run the leg about to be queued (R9-353).
+
+    ``None`` when no gate was passed (the routes) or the gate lets the work queue.
+    """
+    return worker_gate() if worker_gate is not None else None
 
 
 def _refused_at_the_cap(engine: Engine, owner_id: str, task: Task) -> ControlOutcome | None:
@@ -306,11 +326,21 @@ class TaskControlMutator:
     Spec W1 (R9-146): the chat verb's resume used to clear the overlay only, and its pause
     never mirrored the schedule; both drifted from the route (the R9-081 shape). ``get`` reads
     the store; ``pause`` / ``unpause`` / ``cancel`` are the control-service functions.
+
+    ``worker_gate`` (R9-353): the chat's in-turn steering port passes one, so a resume that
+    would put a leg back with no live worker to run it is refused with the gate's sentence.
     """
 
-    def __init__(self, engine: Engine, *, queue: JobQueue | None = None) -> None:
+    def __init__(
+        self,
+        engine: Engine,
+        *,
+        queue: JobQueue | None = None,
+        worker_gate: WorkerGate | None = None,
+    ) -> None:
         self._engine = engine
         self._queue = queue
+        self._worker_gate = worker_gate
 
     def get(self, owner_id: str, task_id: str) -> Task:
         return TaskStore(self._engine).get(owner_id, task_id)
@@ -322,7 +352,12 @@ class TaskControlMutator:
         # R9-241: the whole outcome, so the note ("Not paused.", the budget refusal) reaches
         # the reply instead of being dropped here.
         return resume_task(
-            self._engine, owner_id, self.get(owner_id, task_id), now=now, queue=self._queue
+            self._engine,
+            owner_id,
+            self.get(owner_id, task_id),
+            now=now,
+            queue=self._queue,
+            worker_gate=self._worker_gate,
         )
 
     def cancel(self, owner_id: str, task_id: str, *, now: datetime) -> Task:
@@ -361,12 +396,22 @@ def _audit_pickup(engine: Engine, owner_id: str, task_id: str, *, via: str) -> N
 
 
 def pickup_task(
-    engine: Engine, owner_id: str, task: Task, *, now: datetime, via: str = "user"
+    engine: Engine,
+    owner_id: str,
+    task: Task,
+    *,
+    now: datetime,
+    via: str = "user",
+    worker_gate: WorkerGate | None = None,
 ) -> ControlOutcome:
     """Pick up a task that waits on the user: enqueue its next leg (Spec W1, T6; D-W1-20).
 
     Rides the continuation's resume seam, so the resume key carries the retry suffix when the
     same head dead-lettered before (R9-130). A finished task is the durable truth, calmly.
+
+    ``worker_gate`` (R9-353, the chat's ``task_pickup`` tool and resume verb pass one, the
+    route none) is asked last, right before the leg would be queued; when it refuses, nothing
+    is queued or audited and the note is what the persona tells the user.
     """
     from persona.tasks import UserReply, is_terminal
 
@@ -380,6 +425,9 @@ def pickup_task(
     held, why, owner_paused = _blocked(engine, owner_id, task)
     if held:
         return ControlOutcome(task=task, changed=False, note=why, owner_paused=owner_paused)
+    refusal = _worker_refusal(worker_gate)
+    if refusal is not None:
+        return ControlOutcome(task=task, changed=False, note=refusal)
     _continuation(engine).resume(owner_id, task.id, UserReply(reply=PICKUP_REPLY), now=now)
     # Spec W1 (T9): every door that picks work up leaves the same row, with WHO in it. A
     # persona picking up its own stalled task is the case that makes this matter: the record

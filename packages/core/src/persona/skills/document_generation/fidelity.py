@@ -31,7 +31,12 @@ from persona.skills._tokens import count_tokens
 if TYPE_CHECKING:
     from persona.schema.skills import SkillSpec
 
-__all__ = ["DOCGEN_SKILL_NAME", "apply_docgen_fidelity", "resolve_fidelity_markers"]
+__all__ = [
+    "DOCGEN_SKILL_NAME",
+    "apply_docgen_fidelity",
+    "is_fidelity_fenced",
+    "resolve_fidelity_markers",
+]
 
 DOCGEN_SKILL_NAME = "document_generation"
 
@@ -60,6 +65,15 @@ def resolve_fidelity_markers(content: str, *, full_fidelity: bool) -> str:
     return _FENCE.sub(_pick, content)
 
 
+def is_fidelity_fenced(spec: SkillSpec) -> bool:
+    """Whether :func:`apply_docgen_fidelity` resolves a fence in ``spec`` (else it is a no-op).
+
+    Only the ``document_generation`` skill is resolved, and only when its body carries a
+    fence. The scan-time budget check (R9-152) asks the same question, so it lives here once.
+    """
+    return spec.name == DOCGEN_SKILL_NAME and "<!--fidelity:" in spec.content
+
+
 def apply_docgen_fidelity(spec: SkillSpec, *, full_fidelity: bool) -> SkillSpec:
     """Return ``spec`` with the ``document_generation`` SKILL.md fidelity-resolved.
 
@@ -67,7 +81,7 @@ def apply_docgen_fidelity(spec: SkillSpec, *, full_fidelity: bool) -> SkillSpec:
     token count is recomputed so the injector budgets the delivered variant, not the
     fenced source. Non-doc-gen skills pass through untouched.
     """
-    if spec.name != DOCGEN_SKILL_NAME or "<!--fidelity:" not in spec.content:
+    if not is_fidelity_fenced(spec):
         return spec
     new_content = resolve_fidelity_markers(spec.content, full_fidelity=full_fidelity)
     return spec.model_copy(

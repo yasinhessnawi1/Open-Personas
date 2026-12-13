@@ -37,7 +37,13 @@ class _RecordingStore:
     def query(self, persona_id: str, query: str, top_k: int, **filters: Any) -> list[PersonaChunk]:
         return list(self.chunks[:top_k])
 
-    def get_all(self, persona_id: str, *, include_superseded: bool = False) -> list[PersonaChunk]:
+    def get_all(
+        self,
+        persona_id: str,
+        *,
+        include_superseded: bool = False,
+        include_embeddings: bool = True,  # noqa: ARG002 - R9-208, a fake holds no vectors
+    ) -> list[PersonaChunk]:
         return list(self.chunks)
 
     def recent(self, persona_id: str, limit: int) -> list[PersonaChunk]:
@@ -51,7 +57,13 @@ class _FailingEpisodicStore(_RecordingStore):
     """Episodic double whose persistence raises — e.g. an un-migrated DB where
     ``memory_chunks`` does not exist (the failure seen in the field)."""
 
-    def get_all(self, persona_id: str, *, include_superseded: bool = False) -> list[PersonaChunk]:
+    def get_all(
+        self,
+        persona_id: str,
+        *,
+        include_superseded: bool = False,
+        include_embeddings: bool = True,  # noqa: ARG002 - R9-208, a fake holds no vectors
+    ) -> list[PersonaChunk]:
         raise RuntimeError('relation "memory_chunks" does not exist')
 
 

@@ -67,6 +67,7 @@ __all__ = [
     "MCPRuntimeCapacityError",
     "MCPServerNotFoundError",
     "MemoryNodeNotFoundError",
+    "PersonaChangedElsewhereError",
     "MCPServerValidationError",
     "ModelBackendUnavailableError",
     "PublicNoAuthRefusedError",
@@ -315,6 +316,16 @@ class MemoryNodeChangedError(PersonaError):
     The graph's node writes are a compare-and-set on what the writer read
     (D-R9-284-node-cas); the store re-reads and retries a few times, and when another writer
     keeps winning the user is asked to try again. ``context`` carries the ``node_id``.
+    """
+
+
+class PersonaChangedElsewhereError(PersonaError):
+    """An editor save sent a stamp that is no longer the persona's (→ 409; R9-359).
+
+    The editor sends the ``updated_at`` it loaded as ``expected_updated_at``. Something else
+    wrote the persona since (a tool granted in chat, a voice set, another save), so the
+    editor's whole document would write over that change. Nothing is written; the editor
+    keeps the user's edits and offers to reload. ``context`` carries the persona ``id``.
     """
 
 
@@ -708,6 +719,17 @@ def register_exception_handlers(app: FastAPI) -> None:
             content=_body(
                 "memory_node_changed",
                 exc.message or "this memory changed, try again",
+                exc.context,
+            ),
+        )
+
+    @app.exception_handler(PersonaChangedElsewhereError)
+    async def _persona_changed_409(_: Request, exc: PersonaChangedElsewhereError) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content=_body(
+                "persona_changed_elsewhere",
+                exc.message or "this persona changed somewhere else after it was loaded",
                 exc.context,
             ),
         )

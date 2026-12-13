@@ -16,10 +16,16 @@ metadata resolver chain, and these tests pin
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import pytest
+from loguru import logger as _loguru_logger
 from persona.backends.metadata import ChainedModelMetadataResolver
 from persona.backends.model_metadata import ModelMetadata
 from persona_runtime.cost import compute_turn_cost
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 _META = ModelMetadata(
     cost_input_per_1k_tokens=0.30,
@@ -237,6 +243,82 @@ class TestUnpricedDegrade:
         )
         assert first == (0.0, "unpriced")
         assert second == (0.0, "unpriced")
+
+
+@pytest.fixture
+def captured_warnings(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
+    """Every WARNING logged while the test runs, with the warn-once guard emptied.
+
+    The guard is process-wide, so a pair another test already warned about would
+    stay silent here and hide the very warning a test looks for.
+    """
+    from persona_runtime import cost as cost_module
+
+    monkeypatch.setattr(cost_module, "_warned_unpriced", set())
+    captured: list[str] = []
+    sink_id = _loguru_logger.add(lambda msg: captured.append(str(msg)), level="WARNING")
+    try:
+        yield captured
+    finally:
+        _loguru_logger.remove(sink_id)
+
+
+def _unpriced_lines(captured: list[str]) -> list[str]:
+    return [line for line in captured if "no pricing metadata" in line]
+
+
+class TestUnpricedWarning:
+    """R9-351: the warning is for a turn that really went unpriced, and only that."""
+
+    def test_a_chat_model_with_no_pricing_metadata_still_warns(
+        self, captured_warnings: list[str]
+    ) -> None:
+        result = compute_turn_cost(
+            provider="acme",
+            model="mystery-chat-v1",
+            prompt_tokens=1000,
+            completion_tokens=1000,
+            source=_RecordingSource(),
+        )
+
+        assert result == (0.0, "unpriced")
+        lines = _unpriced_lines(captured_warnings)
+        assert len(lines) == 1, "a chat turn with no price went unpriced without a signal"
+        assert "mystery-chat-v1" in lines[0]
+
+    def test_a_caller_that_prices_the_miss_itself_is_not_warned_for(
+        self, captured_warnings: list[str]
+    ) -> None:
+        """An image call is priced per image after this per-token leg misses, so the miss
+        is not an unpriced charge and the caller says so itself if its own price misses."""
+        result = compute_turn_cost(
+            provider="cloudflare",
+            model="@cf/black-forest-labs/flux-1-schnell",
+            prompt_tokens=0,
+            completion_tokens=0,
+            source=_RecordingSource(),
+            warn_unpriced=False,
+        )
+
+        assert result == (0.0, "unpriced"), "silencing the warning must not change the price"
+        assert _unpriced_lines(captured_warnings) == []
+
+    def test_a_silenced_miss_does_not_use_up_the_once_only_warning(
+        self, captured_warnings: list[str]
+    ) -> None:
+        """The guard warns once per pair. A silenced miss must not spend that one warning,
+        or a later real unpriced turn for the same pair would never be reported."""
+        for warn in (False, True):
+            compute_turn_cost(
+                provider="acme",
+                model="shared-model-v1",
+                prompt_tokens=10,
+                completion_tokens=10,
+                source=_RecordingSource(),
+                warn_unpriced=warn,
+            )
+
+        assert len(_unpriced_lines(captured_warnings)) == 1
 
 
 class TestNoFetchInvariant:

@@ -35,7 +35,13 @@ class _Backend:
     def upsert(self, *, persona_id: str, store_kind: str, chunks: list[Any]) -> None:
         self.rows.setdefault((persona_id, store_kind), []).extend(chunks)
 
-    def get_all(self, *, persona_id: str, store_kind: str) -> list[Any]:
+    def get_all(
+        self,
+        *,
+        persona_id: str,
+        store_kind: str,
+        include_embeddings: bool = True,  # noqa: ARG002 - R9-208, a fake holds no vectors
+    ) -> list[Any]:
         return list(self.rows.get((persona_id, store_kind), []))
 
 

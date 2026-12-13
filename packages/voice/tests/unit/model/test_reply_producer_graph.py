@@ -85,7 +85,13 @@ class _FakeStore:
     def query(self, persona_id: str, query: str, top_k: int, **filters: Any) -> list[PersonaChunk]:
         return []
 
-    def get_all(self, persona_id: str, *, include_superseded: bool = False) -> list[PersonaChunk]:
+    def get_all(
+        self,
+        persona_id: str,
+        *,
+        include_superseded: bool = False,
+        include_embeddings: bool = True,  # noqa: ARG002 - R9-208, a fake holds no vectors
+    ) -> list[PersonaChunk]:
         # R9-319: when gated, this off-loop persona read finishes only after the
         # overlapped graph query has settled on the loop. That is the "ready by
         # assembly" case on purpose, signalled by the query's own future, instead
@@ -269,7 +275,13 @@ class _SignallingStore(_FakeStore):
         self._started = started
         self._release = release
 
-    def get_all(self, persona_id: str, *, include_superseded: bool = False) -> list[PersonaChunk]:
+    def get_all(
+        self,
+        persona_id: str,
+        *,
+        include_superseded: bool = False,
+        include_embeddings: bool = True,  # noqa: ARG002 - R9-208, a fake holds no vectors
+    ) -> list[PersonaChunk]:
         self._started.set()
         assert self._release.wait(_GATE_TIMEOUT_S), "the persona read was never released"
         return list(self._all)

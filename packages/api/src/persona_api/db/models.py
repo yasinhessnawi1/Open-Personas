@@ -24,6 +24,8 @@ Decisions in force here:
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
     JSON,
@@ -51,6 +53,8 @@ from sqlalchemy import (
     true,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, REAL, TSVECTOR
+from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.sql.elements import ColumnElement
 
 
 def _json() -> JSON:
@@ -173,6 +177,97 @@ users = Table(
     ),
 )
 
+
+class PersonaStampAfter(ColumnElement[datetime]):
+    """The ``updated_at`` an ``UPDATE`` of ``personas`` sets: now, and past the stored one.
+
+    R9-359: the editor's version check (``expected_updated_at``) compares stamps, so for one
+    persona row the stamp must never repeat and never go back, whichever writer runs. Plain
+    ``now()`` did not hold that on the community SQLite, where ``CURRENT_TIMESTAMP`` has whole
+    seconds: a consent write after a grant set the stamp back to the second an editor had
+    loaded, and that editor's stale save was accepted and dropped the grant.
+
+    This is one SQL expression over the row's stored ``updated_at``, computed by the database
+    inside the same ``UPDATE`` (so under that statement's row lock, with no read first): the
+    database clock to the microsecond, or one microsecond past the stored stamp when that is
+    later (a clock that stepped back, or two writes in one clock tick). It is the column's
+    ``onupdate``, so every ``update(personas)`` that does not set ``updated_at`` itself gets
+    it; no migration, ``onupdate`` is applied by SQLAlchemy when it builds the statement.
+
+    Postgres: ``GREATEST(now(), updated_at + 1 microsecond)``. SQLite stores the stamp as text
+    (``YYYY-MM-DD HH:MM:SS[.ffffff]``, whole seconds from ``CURRENT_TIMESTAMP``, or an ISO 8601
+    form with a ``T``, a ``Z`` or a zone suffix from another writer); the stored text is first
+    normalised to ``YYYY-MM-DD HH:MM:SS.ffffff`` in UTC, one microsecond is added to it as
+    text (with the carry into the next second through ``strftime``), and the later of that and
+    the clock, which compare in time order as text, is kept.
+    """
+
+    inherit_cache = True
+    type = DateTime(timezone=True)
+
+
+#: The SQLite form of :class:`PersonaStampAfter`. The stored stamp is normally
+#: ``YYYY-MM-DD HH:MM:SS[.ffffff]`` in UTC, but a writer may have stored it in ISO 8601 form
+#: (a ``T``, a ``Z``, a zone suffix such as ``+01:00``). It is normalised first, so the
+#: result always parses: the whole seconds go through ``strftime`` (which reads every one of
+#: those forms and shifts a zone to UTC) with the fraction cut off, so it cannot round up
+#: into the next second; the fraction's digits are kept as text, padded to six. A NULL, which
+#: the real column never holds, or text ``strftime`` cannot read, is the earliest stamp, so
+#: the clock wins.
+_SQLITE_RAW = "coalesce(updated_at, '')"
+#: Everything after ``YYYY-MM-DD HH:MM:SS``: ``[.digits][zone]``.
+_SQLITE_REST = f"substr({_SQLITE_RAW}, 20)"
+_SQLITE_FRACTION_AND_ZONE = (
+    f"(CASE WHEN substr({_SQLITE_REST}, 1, 1) = '.' THEN substr({_SQLITE_REST}, 2) ELSE '' END)"
+)
+#: The fraction and zone with each zone mark turned into a space, so the digits end there.
+_SQLITE_MARKED = (
+    f"(replace(replace(replace(replace({_SQLITE_FRACTION_AND_ZONE}, '+', ' '), '-', ' '), "
+    "'Z', ' '), 'z', ' ') || ' ')"
+)
+_SQLITE_DIGITS = f"substr({_SQLITE_MARKED}, 1, instr({_SQLITE_MARKED}, ' ') - 1)"
+_SQLITE_ZONE = (
+    f"(CASE WHEN substr({_SQLITE_REST}, 1, 1) = '.' "
+    f"THEN substr({_SQLITE_FRACTION_AND_ZONE}, length({_SQLITE_DIGITS}) + 1) "
+    f"ELSE {_SQLITE_REST} END)"
+)
+_SQLITE_SECONDS = (
+    "coalesce(strftime('%Y-%m-%d %H:%M:%S', "
+    f"substr({_SQLITE_RAW}, 1, 19) || {_SQLITE_ZONE}), '0000-00-00 00:00:00')"
+)
+#: The stored stamp as ``YYYY-MM-DD HH:MM:SS.ffffff`` in UTC.
+_SQLITE_STORED = f"({_SQLITE_SECONDS} || '.' || substr({_SQLITE_DIGITS} || '000000', 1, 6))"
+_N = _SQLITE_STORED
+_SQLITE_STAMP_AFTER = (
+    "max(strftime('%Y-%m-%d %H:%M:%f', 'now') || '000', "
+    f"CASE WHEN substr({_N}, 21, 6) = '999999' "
+    f"THEN strftime('%Y-%m-%d %H:%M:%S', substr({_N}, 1, 19), '+1 seconds') || '.000000' "
+    f"ELSE substr({_N}, 1, 20) || printf('%06d', CAST(substr({_N}, 21, 6) AS INTEGER) + 1) END)"
+)
+
+
+@compiles(PersonaStampAfter)
+def _persona_stamp_after_postgres(
+    _element: PersonaStampAfter, _compiler: object, **_kw: object
+) -> str:
+    return "GREATEST(now(), updated_at + interval '1 microsecond')"
+
+
+@compiles(PersonaStampAfter, "sqlite")
+def _persona_stamp_after_sqlite(
+    _element: PersonaStampAfter, compiler: object, **_kw: object
+) -> str:
+    # The literal ``%`` of strftime must survive the driver's paramstyle.
+    if getattr(getattr(compiler, "preparer", None), "_double_percents", False):
+        return _SQLITE_STAMP_AFTER.replace("%", "%%")
+    return _SQLITE_STAMP_AFTER
+
+
+def persona_stamp_after() -> PersonaStampAfter:
+    """The shared ``updated_at`` for a write of a persona row (see :class:`PersonaStampAfter`)."""
+    return PersonaStampAfter()
+
+
 personas = Table(
     "personas",
     metadata,
@@ -205,17 +300,18 @@ personas = Table(
     Column("create_complete", Boolean, nullable=False, server_default=text("true")),
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     # R9-021: onupdate stamps every Core update(personas_t) that doesn't set the
-    # column explicitly (all current write sites omit it) — without this the value
-    # freezes at INSERT time forever. Client-side SQLAlchemy behavior, both dialects
-    # (community SQLite inherits it via the to_metadata() copy in db/community.py);
-    # no migration needed. Semantics: ANY persona-row mutation bumps updated_at
-    # (yaml save, avatar, consent/dial toggles) — "recently updated" = recently touched.
+    # column explicitly; without this the value freezes at INSERT time forever.
+    # Client-side SQLAlchemy behavior, both dialects (community SQLite inherits it via
+    # the to_metadata() copy in db/community.py); no migration needed. Semantics: ANY
+    # persona-row mutation bumps updated_at (yaml save, avatar, consent/dial toggles).
+    # R9-359: the value is persona_stamp_after(), never plain now(): for one row the
+    # stamp never repeats and never goes back, which the editor's version check needs.
     Column(
         "updated_at",
         DateTime(timezone=True),
         nullable=False,
         server_default=func.now(),
-        onupdate=func.now(),
+        onupdate=persona_stamp_after(),
     ),
     # Spec 21 T09 (D-21-7): tri-state auto-dispatch consent. NULL = never asked /
     # revoked-to-ask, TRUE = granted, FALSE = explicitly declined (stable, never

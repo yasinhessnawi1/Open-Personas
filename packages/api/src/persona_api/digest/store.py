@@ -1,38 +1,43 @@
-"""The deferred-digest sink — the concrete :class:`DigestSink` (Spec A6, A6-D-10).
+"""The deferred-digest sink: the concrete :class:`DigestSink` (Spec A6, A6-D-10).
 
 Captures the over-cap PROGRESS chatter that ``CadenceGate`` routes to ``DIGEST`` (the seam A3
-defined + named A6 to implement). Two operations:
+defined + named A6 to implement). Three operations:
 
-- :meth:`defer` — the ``DigestSink`` Protocol write: park one chatter line (owner-scoped, RLS).
-- :meth:`consume_undelivered` — the morning build's read: **mark-delivered ATOMICALLY** in ONE
-  statement (``UPDATE … SET delivered_at = :now WHERE delivered_at IS NULL RETURNING …``) and return
-  the claimed rows. The claim and the read are the same statement, so there is **no read-then-mark
-  window**: a concurrent build never double-delivers and never re-reads an already-claimed row.
+- :meth:`defer`: the ``DigestSink`` Protocol write: park one chatter line (owner-scoped, RLS).
+- :meth:`read_undelivered`: the review's read: the owner's undelivered lines, oldest first,
+  WITHOUT marking them.
+- :meth:`mark_delivered`: called by the review only after its digest was built: marks the
+  lines it showed, by id, in one short statement, and only those still undelivered.
 
-Deferred chatter is a **secondary** digest input — the review's main sections never depend on it
-(A6-D-2/10). So the atomic-claim trade (a claimed row is lost if the response then fails, since it's
-already marked delivered) is the right call for this non-load-bearing chatter: never double-deliver.
+R9-360: the review used to claim the lines (one ``UPDATE ... RETURNING``) before it built the
+digest, so a build error answered 500 and the claimed lines were lost. Read, build, then mark
+means a failed build loses nothing, and a line deferred during the build is not in the shown
+set, so it stays undelivered. The trade: two reviews at once (two tabs) can both read a line
+before either marks it, so both show it; the second mark then changes nothing. Showing a
+secondary chatter line twice is accepted; losing one is not.
 """
 
 from __future__ import annotations
 
-from datetime import datetime  # noqa: TC003 — a runtime Pydantic field type
+from datetime import datetime  # noqa: TC003 (a runtime Pydantic field type)
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import insert, update
+from sqlalchemy import insert, select, update
 
 from persona_api.db.engine import rls_connection
 from persona_api.db.models import deferred_digest as deferred_digest_t
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from sqlalchemy import Engine
 
 __all__ = ["DeferredDigestItem", "DeferredDigestStore"]
 
 
 class DeferredDigestItem(BaseModel):
-    """One claimed chatter line the morning build folds in (a secondary digest input)."""
+    """One undelivered chatter line the review folds in (a secondary digest input)."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -62,28 +67,20 @@ class DeferredDigestStore:
                 )
             )
 
-    def consume_undelivered(self, owner_id: str, *, now: datetime) -> list[DeferredDigestItem]:
-        """Atomically claim + return the owner's undelivered chatter, oldest-first.
-
-        ONE statement marks every undelivered row delivered and returns it — no read-then-mark
-        window (no double-deliver, no silent re-read). The caller builds the digest FROM the
-        returned set (A6-D-10 binding); ordering is applied here (RETURNING order is unspecified).
-        """
+    def read_undelivered(self, owner_id: str) -> list[DeferredDigestItem]:
+        """The owner's undelivered chatter, oldest first; nothing is marked (R9-360)."""
         with rls_connection(self._engine, owner_id) as conn:
             rows = (
                 conn.execute(
-                    update(deferred_digest_t)
-                    .where(
-                        deferred_digest_t.c.owner_id == owner_id,
-                        deferred_digest_t.c.delivered_at.is_(None),
-                    )
-                    .values(delivered_at=now)
-                    .returning(
+                    select(
                         deferred_digest_t.c.id,
                         deferred_digest_t.c.persona_id,
                         deferred_digest_t.c.content,
                         deferred_digest_t.c.created_at,
                         deferred_digest_t.c.deferred_reason,
+                    ).where(
+                        deferred_digest_t.c.owner_id == owner_id,
+                        deferred_digest_t.c.delivered_at.is_(None),
                     )
                 )
                 .mappings()
@@ -99,4 +96,27 @@ class DeferredDigestStore:
             )
             for r in rows
         ]
+        # A stable sort in Python, as before: lines deferred in the same instant keep
+        # their stored order.
         return sorted(items, key=lambda i: i.created_at)
+
+    def mark_delivered(self, owner_id: str, ids: Sequence[str], *, now: datetime) -> int:
+        """Mark the given lines delivered, by id; returns how many this call marked.
+
+        Only lines still undelivered are touched, so a second review that showed the same
+        lines changes nothing (the first delivery time stays), and a line that is not in
+        ``ids`` (one deferred while the review was being built) stays undelivered.
+        """
+        if not ids:
+            return 0
+        with rls_connection(self._engine, owner_id) as conn:
+            result = conn.execute(
+                update(deferred_digest_t)
+                .where(
+                    deferred_digest_t.c.owner_id == owner_id,
+                    deferred_digest_t.c.id.in_(list(ids)),
+                    deferred_digest_t.c.delivered_at.is_(None),
+                )
+                .values(delivered_at=now)
+            )
+        return int(result.rowcount or 0)
