@@ -77,3 +77,5 @@ restore a backup, we delete again everything that was deleted after it was made.
 `src/lib/legal-routes.ts` holds both paths. The sign-up line
 (`src/auth/sign-up.cloud.tsx`), the account menu (`src/components/shell/account-menu.tsx`)
 and the legal page footer (`src/components/legal/legal-document.tsx`) read it.
+
+VAT: the Terms say no VAT is added, because Hessnawi Solutions is not registered for VAT (owner, 2026-12-13, from the register extract). If the business registers for VAT, change the "Payment and tax" paragraph of `terms.ts` and check that every Stripe price is tax inclusive.

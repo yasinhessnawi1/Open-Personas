@@ -91,7 +91,7 @@ You must also follow the rules of every service you connect (for example the ter
 
 **Auto top-up.** On plans that offer it, you can turn on auto top-up. When your balance drops below the amount shown on the Billing page, we charge your saved card for a pack so your personas keep working. When you turn it on, you ask once for each automatic top-up to start as soon as it is charged. You can still withdraw from a single top-up within 14 days of it being charged, and we refund its unused credits. You can turn auto top-up off at any time.
 
-**Payment and tax.** Payments are handled by Stripe. We do not see or store your full card number. The prices on the Billing page include VAT. Stripe works out the VAT or sales tax that applies from the billing address you give at checkout, and checkout shows it before you pay.
+**Payment and tax.** Payments are handled by Stripe. We do not see or store your full card number. Hessnawi Solutions is not registered for VAT in Norway, so no VAT is added to the prices on the Billing page. Checkout shows the full price before you pay.
 
 **When a payment fails.** If a renewal payment does not go through, your plan is put on hold and its monthly credit does not renew until the payment is sorted. While it is on hold, you use the free plan's models and monthly amount.
 
