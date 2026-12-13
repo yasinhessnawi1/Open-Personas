@@ -286,6 +286,15 @@ def test_a_write_never_moves_the_stamp_back(engine: Engine, tmp_path: Path, writ
         ("2026-12-12 23:14:22.5", "2026-12-12 23:14:22.500001"),
         ("2026-12-12 23:14:22.091979", "2026-12-12 23:14:22.091980"),
         ("2026-12-12 23:59:59.999999", "2026-12-13 00:00:00.000000"),
+        # Stored by another writer in ISO 8601 form: a T, a Z or a zone suffix. The
+        # stored value is normalised to UTC first, so the result always parses.
+        ("2026-12-12T23:14:22", "2026-12-12 23:14:22.000001"),
+        ("2026-12-12T23:14:22Z", "2026-12-12 23:14:22.000001"),
+        ("2026-12-12T23:14:22.5+00:00", "2026-12-12 23:14:22.500001"),
+        ("2026-12-12 23:14:22.091979+00:00", "2026-12-12 23:14:22.091980"),
+        ("2026-12-12T23:14:22.25+01:00", "2026-12-12 22:14:22.250001"),
+        ("2026-12-12 23:14:22-05:00", "2026-12-13 04:14:22.000001"),
+        ("2026-12-12T23:59:59.999999Z", "2026-12-13 00:00:00.000000"),
     ],
 )
 def test_the_sqlite_stamp_is_one_microsecond_past_a_stored_one_ahead_of_the_clock(
@@ -302,3 +311,4 @@ def test_the_sqlite_stamp_is_one_microsecond_past_a_stored_one_ahead_of_the_cloc
             text("SELECT updated_at FROM personas WHERE id = :p"), {"p": _PERSONA}
         ).scalar_one()
     assert raw == expected.replace("2026", "2999", 1)
+    datetime.fromisoformat(raw)  # always parses

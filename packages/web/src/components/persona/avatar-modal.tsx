@@ -32,7 +32,9 @@ export function AvatarModal({
   personaId: string;
   name: string;
   avatarUrl: string | null;
-  onChange: (url: string | null) => void;
+  /** `stored` marks an avatar the API already stored (a regeneration), which
+   * the page shows but never sends back (R9-359). */
+  onChange: (url: string | null, how?: "uploaded" | "stored") => void;
 }) {
   const t = useTranslations("personaPage.avatar");
   const { getToken } = useAuth();
@@ -57,7 +59,7 @@ export function AvatarModal({
       const res = await uploadImage(personaId, file, {
         getToken: () => getToken(),
       });
-      onChange(res.workspace_path);
+      onChange(res.workspace_path, "uploaded");
     } catch {
       setError(t("uploadFailed"));
     } finally {
@@ -87,7 +89,7 @@ export function AvatarModal({
         });
         const url = detail.data?.avatar_url ?? null;
         if (url && url !== before) {
-          onChange(url);
+          onChange(url, "stored");
           setRegenerating(false);
           return;
         }

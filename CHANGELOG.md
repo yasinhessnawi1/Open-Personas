@@ -279,29 +279,30 @@ Per-spec entries are added by the close-out phase of each spec.
   with a clear error instead of being written elsewhere on the machine.
 
 ### Fixed
-- **Saving a persona page opened before a change made elsewhere is refused instead of undoing
-  that change (R9-359).** The persona page saves the whole persona. A tool you allowed in a
-  chat, or a voice set, after the page was opened was then dropped by its next save, or a
-  tool you had removed came back. The page now sends the `updated_at` it loaded as the new
-  optional `expected_updated_at` on `PATCH /v1/personas/{id}`. When that is no longer the
-  stored value the save writes nothing and answers 409 `persona_changed_elsewhere`. The page
-  then fetches the stored persona and combines the two: a field only you changed keeps your
-  value, a field only the other change touched (a voice picked in the background, a tool
-  allowed in chat) takes the new value and shows it on screen, and the combined persona is
-  saved once more. Only when both changed the same field in different ways does the page
-  keep your edits on screen, say the persona was changed somewhere else, and offer to reload
-  (losing the edits) or keep editing. Only that error code counts; any other 409 is shown as
-  an ordinary error. A save's answer is the version that save wrote, taken while the
-  persona was locked, so a tool allowed in chat just after a save is never hidden from the
-  next one. A save without the field works as before. Every
-  write of a persona (the page's save, a tool grant, setting a voice, the consent switch,
-  the avatar, the initiative setting) now moves `updated_at` past the stored value in the
-  same write, so it never repeats and never goes back; on the community edition a
-  whole-second stamp could be set back to the one an open page had loaded, and that page's
-  save then dropped a tool you had allowed. A save the page had waiting while a combined
-  save was in flight is combined with what that save took too, so typing during a save
-  never writes an allowed tool away. The value travels as the ISO 8601 string the API
-  gives, with every microsecond. No migration, and nothing you pay changes.
+- **Saving a persona page opened before a change made elsewhere no longer undoes that change
+  (R9-359).** The persona page saves the whole persona, so a tool you allowed in a chat, or a
+  voice set, after the page was opened was dropped by its next save, or a tool you had
+  removed came back. The page now sends the `updated_at` of the version it edits as the new
+  optional `expected_updated_at` on `PATCH /v1/personas/{id}`; when that is no longer the
+  stored value the save writes nothing and answers 409 `persona_changed_elsewhere` (only that
+  code counts; any other 409 is an ordinary error). The page then fetches the stored persona
+  and combines the two: a field only you changed keeps your value, a field only the other
+  change touched takes the new value, and the combined persona is saved once more. The page
+  keeps at most one save in flight. Each save answers with the version it wrote, taken while
+  the persona was locked, and the page shows what was stored at once: values taken from
+  elsewhere, and defaults or the safety rule the server put back, without touching what you
+  typed since. Then, if you edited meanwhile, it saves your latest version. Only when both
+  sides changed the same field in different ways does the page save nothing, keep your edits,
+  and say so, with the choice to undo your change to that part (saving then starts again) or
+  reload; the message goes away once a save succeeds, and it takes focus when it appears. In
+  raw YAML mode the text you are typing is never rewritten; stored values are taken in at
+  the next save. A save sends the avatar only when you changed it on the page, so a newly
+  generated avatar is never written over. A page served before the API knows the new field
+  saves once more without it and stops sending it. Every write of a persona (the page's
+  save, a tool grant, setting a voice, the consent switch, the avatar, the initiative
+  setting) moves `updated_at` past the stored value in the same write, so it never repeats
+  and never goes back, also on the community edition and whatever form the stored value is
+  in. A save without the field works as before. No migration, and nothing you pay changes.
 - **An approval you give while background work is not running now says the task will carry
   on later (R9-358).** A yes to a pending approval, in the web chat or on the approvals
   page, carries out the action and queues the task's next step. With no background worker

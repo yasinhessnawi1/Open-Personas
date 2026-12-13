@@ -195,23 +195,48 @@ class PersonaStampAfter(ColumnElement[datetime]):
     it; no migration, ``onupdate`` is applied by SQLAlchemy when it builds the statement.
 
     Postgres: ``GREATEST(now(), updated_at + 1 microsecond)``. SQLite stores the stamp as text
-    (``YYYY-MM-DD HH:MM:SS[.ffffff]``, whole seconds from ``CURRENT_TIMESTAMP``); the stored
-    text is padded to six fraction digits, one microsecond is added to it as text (with the
-    carry into the next second through ``strftime``), and the later of that and the clock,
-    which compare in time order as text, is kept.
+    (``YYYY-MM-DD HH:MM:SS[.ffffff]``, whole seconds from ``CURRENT_TIMESTAMP``, or an ISO 8601
+    form with a ``T``, a ``Z`` or a zone suffix from another writer); the stored text is first
+    normalised to ``YYYY-MM-DD HH:MM:SS.ffffff`` in UTC, one microsecond is added to it as
+    text (with the carry into the next second through ``strftime``), and the later of that and
+    the clock, which compare in time order as text, is kept.
     """
 
     inherit_cache = True
     type = DateTime(timezone=True)
 
 
-#: The SQLite form of :class:`PersonaStampAfter`. ``{n}`` is the stored stamp padded to
-#: ``YYYY-MM-DD HH:MM:SS.ffffff`` (a NULL, which the real column never holds, reads as the
-#: earliest stamp, so the clock wins).
-_SQLITE_STORED = (
-    "(CASE WHEN length(updated_at) = 19 THEN updated_at || '.000000' "
-    "ELSE substr(coalesce(updated_at, '0000-00-00 00:00:00.') || '000000', 1, 26) END)"
+#: The SQLite form of :class:`PersonaStampAfter`. The stored stamp is normally
+#: ``YYYY-MM-DD HH:MM:SS[.ffffff]`` in UTC, but a writer may have stored it in ISO 8601 form
+#: (a ``T``, a ``Z``, a zone suffix such as ``+01:00``). It is normalised first, so the
+#: result always parses: the whole seconds go through ``strftime`` (which reads every one of
+#: those forms and shifts a zone to UTC) with the fraction cut off, so it cannot round up
+#: into the next second; the fraction's digits are kept as text, padded to six. A NULL, which
+#: the real column never holds, or text ``strftime`` cannot read, is the earliest stamp, so
+#: the clock wins.
+_SQLITE_RAW = "coalesce(updated_at, '')"
+#: Everything after ``YYYY-MM-DD HH:MM:SS``: ``[.digits][zone]``.
+_SQLITE_REST = f"substr({_SQLITE_RAW}, 20)"
+_SQLITE_FRACTION_AND_ZONE = (
+    f"(CASE WHEN substr({_SQLITE_REST}, 1, 1) = '.' THEN substr({_SQLITE_REST}, 2) ELSE '' END)"
 )
+#: The fraction and zone with each zone mark turned into a space, so the digits end there.
+_SQLITE_MARKED = (
+    f"(replace(replace(replace(replace({_SQLITE_FRACTION_AND_ZONE}, '+', ' '), '-', ' '), "
+    "'Z', ' '), 'z', ' ') || ' ')"
+)
+_SQLITE_DIGITS = f"substr({_SQLITE_MARKED}, 1, instr({_SQLITE_MARKED}, ' ') - 1)"
+_SQLITE_ZONE = (
+    f"(CASE WHEN substr({_SQLITE_REST}, 1, 1) = '.' "
+    f"THEN substr({_SQLITE_FRACTION_AND_ZONE}, length({_SQLITE_DIGITS}) + 1) "
+    f"ELSE {_SQLITE_REST} END)"
+)
+_SQLITE_SECONDS = (
+    "coalesce(strftime('%Y-%m-%d %H:%M:%S', "
+    f"substr({_SQLITE_RAW}, 1, 19) || {_SQLITE_ZONE}), '0000-00-00 00:00:00')"
+)
+#: The stored stamp as ``YYYY-MM-DD HH:MM:SS.ffffff`` in UTC.
+_SQLITE_STORED = f"({_SQLITE_SECONDS} || '.' || substr({_SQLITE_DIGITS} || '000000', 1, 6))"
 _N = _SQLITE_STORED
 _SQLITE_STAMP_AFTER = (
     "max(strftime('%Y-%m-%d %H:%M:%f', 'now') || '000', "

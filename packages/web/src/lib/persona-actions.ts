@@ -60,9 +60,16 @@ export async function savePersona(
  * allowed in chat, a voice picked in the background). The stored version is
  * then fetched and the editor's document rebased onto it (`rebasePersona`).
  * When nothing collides the merged document is saved once more with the fresh
- * stamp, and the values taken from elsewhere come back as `taken` so the editor
- * can show them. When something collides, or the second save is refused too,
- * it is a conflict, and nothing was written. Any other 409 is a plain error.
+ * stamp. The editor then shows what the save stored. When something collides,
+ * or the second save is refused too, it is a conflict, and nothing was written.
+ * Any other 409 is a plain error.
+ *
+ * An API from before R9-359 refuses the unknown `expected_updated_at` with 422
+ * (extra fields are forbidden). Then the same save goes once more without it,
+ * as before, and the answer says so (`unversioned`) so the page stops sending it.
+ *
+ * `avatarUrl` is sent only when given: the API keeps the stored avatar when the
+ * field is absent, so a save never writes an old avatar over a newer one.
  */
 export async function savePersonaInline(
   personaId: string,
@@ -76,7 +83,7 @@ export async function savePersonaInline(
       params: { path: { persona_id: personaId } },
       body: {
         yaml: body,
-        avatar_url: avatarUrl ?? null,
+        ...(avatarUrl ? { avatar_url: avatarUrl } : {}),
         ...(expected !== undefined ? { expected_updated_at: expected } : {}),
       },
     });
@@ -88,6 +95,16 @@ export async function savePersonaInline(
   };
 
   const first = await patch(yaml, base?.updatedAt);
+  if (base && refusesVersionField(first)) {
+    const plain = await patch(yaml, undefined);
+    if (plain.error !== undefined || plain.data === undefined) {
+      return failure(plain);
+    }
+    return {
+      saved: { yaml: plain.data.yaml, updatedAt: plain.data.updated_at },
+      unversioned: true,
+    };
+  }
   if (first.error === undefined && first.data !== undefined) {
     return {
       saved: { yaml: first.data.yaml, updatedAt: first.data.updated_at },
@@ -121,8 +138,17 @@ export async function savePersonaInline(
   }
   return {
     saved: { yaml: second.data.yaml, updatedAt: second.data.updated_at },
-    taken: rebased.taken,
   };
+}
+
+/** An API from before R9-359: a 422 whose detail names `expected_updated_at`. */
+function refusesVersionField(res: {
+  error?: unknown;
+  response: Response;
+}): boolean {
+  if (res.response.status !== 422) return false;
+  const detail = (res.error as { detail?: unknown } | undefined)?.detail;
+  return JSON.stringify(detail ?? "").includes("expected_updated_at");
 }
 
 /** A refusal because the persona changed elsewhere, told by its code, not just its 409. */

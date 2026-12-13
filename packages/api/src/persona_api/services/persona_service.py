@@ -601,8 +601,8 @@ def _as_utc(stamp: datetime) -> datetime:
     """An ``updated_at`` as an aware UTC instant.
 
     Postgres hands the column back with its zone; SQLite stores it without one, in UTC (its
-    ``CURRENT_TIMESTAMP`` is UTC and :func:`next_updated_at` writes UTC), and an editor sends
-    back whichever form it was given.
+    ``CURRENT_TIMESTAMP`` is UTC and :func:`~persona_api.db.models.persona_stamp_after` writes
+    UTC), and an editor sends back whichever form it was given.
     """
     return stamp.replace(tzinfo=UTC) if stamp.tzinfo is None else stamp.astimezone(UTC)
 

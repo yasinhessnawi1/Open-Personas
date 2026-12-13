@@ -105,6 +105,16 @@ export function PersonaPage({
 
   const [identity, setIdentity] = useState(() => readIdentity(initialDoc));
   const [avatarUrl, setAvatarUrl] = useState<string | null>(initialAvatarUrl);
+  // R9-359: the avatar the editor's save carries: only one uploaded on this
+  // page. A regenerated one is already stored, so it is shown, never sent back.
+  const [avatarEdit, setAvatarEdit] = useState<string | null>(initialAvatarUrl);
+  const onAvatarChange = useCallback(
+    (url: string | null, how?: "uploaded" | "stored") => {
+      setAvatarUrl(url);
+      if (how !== "stored") setAvatarEdit(url);
+    },
+    [],
+  );
   const [status, setStatus] = useState<SaveStatus>("saved");
   const [saveError, setSaveError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -232,7 +242,7 @@ export function PersonaPage({
           personaId={personaId}
           name={identity.name}
           avatarUrl={avatarUrl}
-          onChange={setAvatarUrl}
+          onChange={onAvatarChange}
         />
         <div className="min-w-0 flex-1">
           <h1 className="truncate font-heading text-3xl font-semibold tracking-tight">
@@ -295,7 +305,7 @@ export function PersonaPage({
           nav={false}
           sectionsOpen
           hideAvatar
-          avatarUrlOverride={avatarUrl}
+          avatarUrlOverride={avatarEdit}
           onDocChange={onDocChange}
           onSaveStatus={onSaveStatus}
           initialConsent={initialConsent}

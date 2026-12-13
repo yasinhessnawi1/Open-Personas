@@ -33,11 +33,7 @@ import {
   yamlToDoc,
 } from "@/lib/persona-draft";
 import { rebasePersona } from "@/lib/persona-rebase";
-import {
-  type EditorSaveResult,
-  LOADED_LINEAGE,
-  type TakenResult,
-} from "@/lib/persona-save-version";
+import type { EditorSaveResult } from "@/lib/persona-save-version";
 import { cn } from "@/lib/utils";
 import { AvatarEditor } from "./avatar-editor";
 import { ByoMcpManager } from "./byo-mcp-manager";
@@ -86,8 +82,16 @@ const YAMLEditor = dynamic(() => import("./yaml-editor"), {
   loading: () => <Skeleton className="h-[440px] w-full rounded-md" />,
 });
 
-/** R9-359: `conflict` marks a save refused because the persona changed elsewhere. */
+/** R9-359: `conflict` marks a save refused because the persona changed elsewhere;
+ * `stored` is the YAML a versioned save stored. */
 type SaveResult = EditorSaveResult;
+
+/** How one round of saving ended (R9-359). */
+type SaveOutcome =
+  | { kind: "saved"; stored: boolean }
+  | { kind: "conflict" }
+  | { kind: "error"; error: string }
+  | { kind: "failed" };
 
 /**
  * The clarifying-questions + refinement seam (spec 10, D-10-2 / D-10-5). Present
@@ -156,13 +160,8 @@ export function PersonaEditor({
   // The persona's avatar is carried on the YAML save's `avatar_url` field; the
   // editor tracks it out-of-band from the doc (it's a presentation field, not
   // schema). Absent in the author/new flow (the avatar auto-generates at create).
-  // R9-359: `lineage` names the stored version this document descends from
-  // (the loaded one until a rebased save hands back a new one with `taken`).
-  onSave: (
-    yaml: string,
-    avatarUrl?: string | null,
-    lineage?: number,
-  ) => Promise<SaveResult>;
+  // R9-359: `avatarUrl` is given only when the avatar was changed on this page.
+  onSave: (yaml: string, avatarUrl?: string | null) => Promise<SaveResult>;
   saveLabel: string;
   refinement?: Refinement;
   initialConsent?: boolean | null;
@@ -196,13 +195,10 @@ export function PersonaEditor({
   const [showYaml, setShowYaml] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
-  // R9-359: a save refused because the persona changed somewhere else. The
-  // edits stay; the user reloads (losing them) or keeps editing.
+  // R9-359: a save refused because the persona changed somewhere else in a
+  // way that cannot be combined with the edits here. The edits stay.
   const [conflict, setConflict] = useState(false);
-  // R9-359: the stored version the document descends from, sent with each save
-  // so the saver can rebase a document built before a rebased save's values
-  // were put on screen. Changes only together with the document.
-  const [lineage, setLineage] = useState(LOADED_LINEAGE);
+  const conflictRef = useRef<HTMLDivElement>(null);
   // Consent is a DB-backed tri-state persisted out-of-band from the YAML save
   // (PATCH /consent); autonomy rides the doc → YAML save like any other field.
   const [consent, setConsent] = useState<boolean | null>(
@@ -326,122 +322,239 @@ export function PersonaEditor({
   const effectiveAvatar =
     avatarUrlOverride !== undefined ? avatarUrlOverride : avatarUrl;
 
-  // R9-359: a save refused because the persona changed elsewhere, rebased and
-  // saved, hands back the version it stored, which has values taken from that
-  // change (a voice picked in the background, a tool allowed in chat). The
-  // document on screen is rebased onto it (base: what that save sent, mine: the
-  // document now, theirs: what it stored), so the values go on screen and what
-  // the user typed since stays. When the user changed one of those same values
-  // since, in another way, that is a real conflict: the conflict choice shows
-  // and nothing is put on screen. Returns whether it was a conflict.
+  // R9-359: one save in flight at a time, and the page follows what was stored.
+  //
+  // The document on screen descends from a stored version (`ancestor`). Each
+  // save returns the YAML it stored, which can hold more than was sent: values
+  // taken from a change made elsewhere (a tool allowed in chat, a voice picked
+  // in the background) or defaults the server put back. When a save returns,
+  // that is applied to the document on screen now (base: the document the save
+  // sent, mine: the screen, theirs: the stored one), so the values show and what
+  // the user typed since stays. Then, if the page changed meanwhile, the current
+  // document is saved with the stamp that save returned. An edit made while a
+  // save is in flight only marks the page dirty; nothing is queued.
+  //
+  // A path changed here and in what was stored, in different ways, is a real
+  // conflict: the conflict choice shows and nothing is sent. The stored version
+  // is kept aside (`latest`), and every later save first rebases the screen onto
+  // it the same way, so undoing the clashing change lets the save go through.
+  // The same holds in raw YAML mode, where the buffer the user is typing in is
+  // never rewritten: what was stored is taken in at the next save instead.
   const docRef = useRef(doc);
   docRef.current = doc;
   const yamlTextRef = useRef(yamlText);
   yamlTextRef.current = yamlText;
   const yamlErrorRef = useRef(yamlError);
   yamlErrorRef.current = yamlError;
-  // The YAML shown after a rebase when nothing was typed since: it is already
-  // stored, so autosave skips it.
-  const quietYaml = useRef<string | null>(null);
-  const showTaken = useCallback(
-    (result: TakenResult, sentYaml: string): boolean => {
-      // Half typed YAML in the raw editor is the user's text; never replace it.
-      // The document stays on its lineage, so the saver rebases its next save.
-      if (yamlErrorRef.current) return false;
+  const showYamlRef = useRef(showYaml);
+  showYamlRef.current = showYaml;
+  const avatarRef = useRef(effectiveAvatar);
+  avatarRef.current = effectiveAvatar;
+  const onSaveRef = useRef(onSave);
+  onSaveRef.current = onSave;
+  const onDocChangeRef = useRef(onDocChange);
+  onDocChangeRef.current = onDocChange;
+  // What the screen descends from, and the latest stored version. Equal unless
+  // stored values are waiting to be taken in (raw YAML mode, or a conflict).
+  const ancestor = useRef(yamlText);
+  const latest = useRef(yamlText);
+  // The screen YAML known to be stored as it is: autosave skips it.
+  const savedScreen = useRef<string | null>(yamlText);
+  // The avatar the stored persona has as far as this page knows: a save sends
+  // the avatar only when the user changed it here, never an old one.
+  const avatarStored = useRef(effectiveAvatar);
+  const flight = useRef<Promise<SaveOutcome> | null>(null);
+  const dirty = useRef(false);
+
+  const showOnScreen = useCallback((next: PersonaDoc) => {
+    const nextYaml = docToYaml(next);
+    docRef.current = next;
+    yamlTextRef.current = nextYaml;
+    setDoc(next);
+    setYamlText(nextYaml);
+    onDocChangeRef.current?.(next);
+    return nextYaml;
+  }, []);
+
+  // Apply what a save stored to the document on screen now.
+  const followStored = useCallback(
+    (sentScreen: string, stored: string): SaveOutcome => {
+      const keepAside = () => {
+        ancestor.current = sentScreen;
+        latest.current = stored;
+        savedScreen.current = null;
+      };
+      // The raw YAML buffer is the user's text, comments and all: not rewritten.
+      if (showYamlRef.current || yamlErrorRef.current) {
+        keepAside();
+        setConflict(false);
+        return { kind: "saved", stored: true };
+      }
       let rebased: ReturnType<typeof rebasePersona>;
       try {
         rebased = rebasePersona(
-          yamlToDoc(sentYaml),
+          yamlToDoc(sentScreen),
           docRef.current,
-          yamlToDoc(result.stored),
+          yamlToDoc(stored),
         );
       } catch {
-        return false;
+        keepAside();
+        setConflict(true);
+        return { kind: "conflict" };
+      }
+      if (rebased.conflicts.length > 0) {
+        keepAside();
+        setConflict(true);
+        return { kind: "conflict" };
+      }
+      const unchanged = yamlTextRef.current === sentScreen;
+      ancestor.current = stored;
+      latest.current = stored;
+      setConflict(false);
+      const shown =
+        rebased.taken.length > 0
+          ? showOnScreen(rebased.merged)
+          : yamlTextRef.current;
+      savedScreen.current = unchanged ? shown : null;
+      return { kind: "saved", stored: true };
+    },
+    [showOnScreen],
+  );
+
+  const saveOnce = useCallback(async (): Promise<SaveOutcome> => {
+    if (yamlErrorRef.current) return { kind: "saved", stored: false };
+    const screen = yamlTextRef.current;
+    const avatar = avatarRef.current;
+    const avatarChanged = avatar !== avatarStored.current;
+    const waiting = ancestor.current !== latest.current;
+    // Autosave: nothing new to store.
+    if (
+      autosave &&
+      !waiting &&
+      !avatarChanged &&
+      screen === savedScreen.current
+    )
+      return { kind: "saved", stored: false };
+    // Known again only once this save is stored: a refused one leaves the page
+    // unsaved, even when it is later edited back to what was loaded.
+    savedScreen.current = null;
+    let send = screen;
+    if (waiting) {
+      let rebased: ReturnType<typeof rebasePersona>;
+      try {
+        rebased = rebasePersona(
+          yamlToDoc(ancestor.current),
+          yamlToDoc(screen),
+          yamlToDoc(latest.current),
+        );
+      } catch {
+        setConflict(true);
+        return { kind: "conflict" };
       }
       if (rebased.conflicts.length > 0) {
         setConflict(true);
-        return true;
+        return { kind: "conflict" };
       }
-      setLineage(result.lineage);
-      if (rebased.taken.length === 0) return false; // already on screen
-      const next = rebased.merged;
-      const nextYaml = docToYaml(next);
-      if (yamlTextRef.current === sentYaml) quietYaml.current = nextYaml;
-      setDoc(next);
-      setYamlText(nextYaml);
-      onDocChange?.(next);
-      return false;
-    },
-    [onDocChange],
-  );
+      if (rebased.taken.length > 0) send = docToYaml(rebased.merged);
+    }
+    let result: SaveResult;
+    try {
+      result = await onSaveRef.current(send, avatarChanged ? avatar : null);
+    } catch {
+      return { kind: "failed" };
+    }
+    if (result && "error" in result) {
+      if (result.conflict) {
+        setConflict(true);
+        return { kind: "conflict" };
+      }
+      return { kind: "error", error: result.error };
+    }
+    if (avatarChanged) avatarStored.current = avatar;
+    // A save that reports no stored version (creating a persona) ends here.
+    if (!result) {
+      setConflict(false);
+      return { kind: "saved", stored: false };
+    }
+    return followStored(screen, result.stored);
+  }, [autosave, followStored]);
+
+  // At most one save in flight. A request while one flies marks the page dirty
+  // and gets that flight's outcome; the flight then saves the latest document
+  // once more, with the stamp of the save that just returned.
+  const requestSave = useCallback((): Promise<SaveOutcome> => {
+    if (flight.current) {
+      dirty.current = true;
+      return flight.current;
+    }
+    const run = (async () => {
+      let outcome: SaveOutcome;
+      try {
+        do {
+          dirty.current = false;
+          outcome = await saveOnce();
+        } while (dirty.current && outcome.kind === "saved" && outcome.stored);
+      } finally {
+        flight.current = null;
+        dirty.current = false;
+      }
+      return outcome;
+    })();
+    flight.current = run;
+    return run;
+  }, [saveOnce]);
+
+  // The conflict choice takes focus when it appears, so it is seen and heard.
+  useEffect(() => {
+    if (!conflict) return;
+    const banner = conflictRef.current;
+    banner?.focus({ preventScroll: true });
+    banner?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+  }, [conflict]);
 
   async function save() {
-    if (saving || yamlError) return;
+    if (yamlError) return;
     setSaving(true);
     setSaveError(null);
-    try {
-      const sent = yamlText;
-      const result = await onSave(sent, effectiveAvatar, lineage);
-      if (result && "taken" in result) showTaken(result, sent);
-      else if (result?.conflict) setConflict(true);
-      else if (result?.error) setSaveError(result.error);
-    } catch {
-      setSaveError(t("saveFailed"));
-    } finally {
-      setSaving(false);
-    }
+    const outcome = await requestSave();
+    if (outcome.kind === "error") setSaveError(outcome.error);
+    else if (outcome.kind === "failed") setSaveError(t("saveFailed"));
+    if (!flight.current) setSaving(false);
   }
 
-  // R11-B6 — autosave: any change to the (valid) YAML or the avatar debounces
-  // into the SAME onSave door the Save button used; the page's sticky bar shows
-  // Saving… ⇄ All changes saved ⇄ the honest error. First render never saves.
-  const saveSeq = useRef(0);
+  // R11-B6, autosave: any change to the (valid) YAML or the avatar debounces
+  // into the same single save; the page's sticky bar shows Saving… ⇄ All
+  // changes saved ⇄ the honest error. First render never saves.
+  const editSeq = useRef(0);
   const firstRender = useRef(true);
-  const onSaveRef = useRef(onSave);
-  onSaveRef.current = onSave;
   const onSaveStatusRef = useRef(onSaveStatus);
   onSaveStatusRef.current = onSaveStatus;
-  const showTakenRef = useRef(showTaken);
-  showTakenRef.current = showTaken;
-  // biome-ignore lint/correctness/useExhaustiveDependencies: yamlText + avatar ARE the save inputs; refs carry the callbacks.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: yamlText + avatar ARE the save inputs; refs carry the rest.
   useEffect(() => {
-    const quiet = quietYaml.current;
-    quietYaml.current = null;
     if (!autosave) return;
     if (firstRender.current) {
       firstRender.current = false;
       return;
     }
     if (yamlError) return; // never persist a doc that doesn't parse
-    if (quiet !== null && quiet === yamlText) return; // already stored (R9-359)
-    const seq = ++saveSeq.current;
-    const sentLineage = lineage; // the lineage of this very document
+    // Stored values just put on screen are already stored (R9-359).
+    if (
+      yamlText === savedScreen.current &&
+      effectiveAvatar === avatarStored.current
+    )
+      return;
+    const seq = ++editSeq.current;
     onSaveStatusRef.current?.("saving");
     const timer = setTimeout(() => {
       void (async () => {
-        try {
-          const result = await onSaveRef.current(
-            yamlText,
-            effectiveAvatar,
-            sentLineage,
-          );
-          let clash = false;
-          if (result && "taken" in result)
-            clash = showTakenRef.current(result, yamlText);
-          else if (result?.conflict) setConflict(true);
-          if (saveSeq.current !== seq) return; // a newer edit superseded this save
-          if (clash) onSaveStatusRef.current?.("error", t("conflictStatus"));
-          else if (result && "taken" in result)
-            onSaveStatusRef.current?.("saved");
-          else if (result?.conflict)
-            onSaveStatusRef.current?.("error", t("conflictStatus"));
-          else if (result?.error)
-            onSaveStatusRef.current?.("error", result.error);
-          else onSaveStatusRef.current?.("saved");
-        } catch {
-          if (saveSeq.current === seq)
-            onSaveStatusRef.current?.("error", t("saveFailed"));
-        }
+        const outcome = await requestSave();
+        if (editSeq.current !== seq) return; // a newer edit reports instead
+        const report = onSaveStatusRef.current;
+        if (outcome.kind === "saved") report?.("saved");
+        else if (outcome.kind === "conflict")
+          report?.("error", t("conflictStatus"));
+        else if (outcome.kind === "error") report?.("error", outcome.error);
+        else report?.("error", t("saveFailed"));
       })();
     }, 800);
     return () => clearTimeout(timer);
@@ -458,8 +571,10 @@ export function PersonaEditor({
         <div className="flex min-w-0 flex-col gap-5">
           {conflict ? (
             <div
+              ref={conflictRef}
               role="alert"
-              className="flex flex-col gap-3 rounded-lg border border-destructive/50 bg-destructive/5 p-4"
+              tabIndex={-1}
+              className="flex flex-col gap-3 rounded-lg border border-destructive/50 bg-destructive/5 p-4 outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               <p className="type-body font-medium">{t("conflictTitle")}</p>
               <p className="text-sm text-muted-foreground">
@@ -634,7 +749,8 @@ export function PersonaEditor({
               <button
                 type="button"
                 onClick={() => void save()}
-                disabled={saving || yamlError !== null}
+                disabled={yamlError !== null}
+                aria-busy={saving}
                 className={cn(buttonVariants(), "gap-2")}
               >
                 <Save className="size-4" />
