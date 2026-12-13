@@ -51,9 +51,11 @@ vi.mock("next/navigation", () => ({
 vi.mock("@/app/actions", () => ({
   startChat: (id: string) => h.startChat(id),
 }));
-vi.mock("@/lib/api/use-api", () => ({
-  useApi: () => ({ POST: h.post, GET: vi.fn(), DELETE: vi.fn() }),
-}));
+vi.mock("@/lib/api/use-api", () => {
+  // R9-361: one client for every render, as the real `useApi` gives.
+  const api = { POST: h.post, GET: vi.fn(), DELETE: vi.fn() };
+  return { useApi: () => api };
+});
 vi.mock("@/lib/voice/call-session-context", () => ({
   useCallSession: () => ({ requestCall: h.requestCall }),
 }));

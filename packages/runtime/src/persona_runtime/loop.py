@@ -613,10 +613,16 @@ class ConversationLoop:
         unified_recall: Callable[[str], UnifiedProjection] | None = None,
         core_block_provider: Callable[[], str | None] | None = None,
         cost_source: CostSource | None = None,
+        background_work_gate: Callable[[], str | None] | None = None,
     ) -> None:
         self._persona = persona
         self._stores = stores
         self._toolbox = toolbox
+        # R9-353: asked on the two confirm branches that hand work to the worker after the turn
+        # (a contract, an initiative proposal), never on an ordinary turn. It returns the
+        # sentence to say instead when no live worker can run the work, or ``None`` to go on.
+        # ``None`` (not wired) and a gate that raises both confirm as before (fail open).
+        self._background_work_gate = background_work_gate
         # Spec A4 (A4-D-2 / A4-D-X): the standing-intent → contract flow. ``None`` → the
         # contract gate is inert and the turn behaves exactly as before (additive). When
         # present, a standing-intent turn opens the compact echo and a clean confirm reply
@@ -1167,6 +1173,24 @@ class ConversationLoop:
             resolved = resolve_initiative_pending(user_message, self._initiative_pending_provider())
             if resolved is not None:
                 verb, notice_id = resolved
+                refusal = (
+                    await self._background_work_refusal()
+                    if verb is InitiativeVerb.CONFIRM_PROPOSAL
+                    else None
+                )
+                if refusal is not None:
+                    # R9-353: no live worker would run the confirmed proposal. Nothing is
+                    # emitted, so the proposal stays pending in the ledger for a later yes.
+                    yield _text_chunk(refusal)
+                    now_nw = datetime.now(UTC)
+                    conversation.messages.append(
+                        ConversationMessage(role="user", content=user_message, created_at=now_nw)
+                    )
+                    conversation.messages.append(
+                        ConversationMessage(role="assistant", content=refusal, created_at=now_nw)
+                    )
+                    yield _final_chunk(None)
+                    return
                 if on_event is not None:
                     await on_event(RunEvent.initiative_verb(verb=verb.value, notice_id=notice_id))
                 ack = (
@@ -1210,6 +1234,29 @@ class ConversationLoop:
         if self._standing_recognizer is not None:
             pending = _pending_contract_draft(conversation)
             if pending is not None:
+                refusal = (
+                    await self._background_work_refusal()
+                    if is_affirmative_confirmation(user_message)
+                    else None
+                )
+                if refusal is not None:
+                    # R9-353: no live worker would run the task. Nothing is emitted, and the
+                    # reply re-carries the proposal, so a yes once the worker is back sets it up.
+                    yield _text_chunk(refusal)
+                    now_nw = datetime.now(UTC)
+                    conversation.messages.append(
+                        ConversationMessage(role="user", content=user_message, created_at=now_nw)
+                    )
+                    conversation.messages.append(
+                        ConversationMessage(
+                            role="assistant",
+                            content=refusal,
+                            created_at=now_nw,
+                            metadata={"contract_proposal": pending.model_dump_json()},
+                        )
+                    )
+                    yield _final_chunk(None)
+                    return
                 if is_affirmative_confirmation(user_message):
                     # The one explicit confirmation → emit the create event (the api worker
                     # injects owner_id + the confirm turn's assistant_message_id; the runtime
@@ -1976,6 +2023,25 @@ class ConversationLoop:
         yield _final_chunk(usage)
 
     # ----- internals -------------------------------------------------------
+
+    async def _background_work_refusal(self) -> str | None:
+        """The sentence to say instead of a confirmation no live worker could honour (R9-353).
+
+        ``None`` means go on: no gate wired, a live worker on record, or a gate that raised
+        (fail open, one warning). The gate is the host's blocking database read, so it runs
+        off the event loop; the copied context carries the request's owner scope with it.
+        """
+        gate = self._background_work_gate
+        if gate is None:
+            return None
+        try:
+            return await asyncio.to_thread(gate)
+        except Exception as exc:  # noqa: BLE001 - a failed check never refuses work
+            _logger.warning(
+                "background work gate failed ({err}); confirming as before",
+                err=type(exc).__name__,
+            )
+            return None
 
     async def _steer_now(
         self,

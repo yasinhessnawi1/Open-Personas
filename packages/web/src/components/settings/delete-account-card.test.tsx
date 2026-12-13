@@ -8,22 +8,32 @@
  * 3. A refused delete stays signed in and says so.
  */
 
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { NextIntlClientProvider } from "next-intl";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import messages from "@/i18n/messages/en.json";
 import { DeleteAccountCard } from "./delete-account-card";
 
-const apiPost = vi.fn();
-const apiGet = vi.fn();
+const { apiPost, apiGet } = vi.hoisted(() => ({
+  apiPost: vi.fn(),
+  apiGet: vi.fn(),
+}));
 const PHRASE = "delete my account";
 const signOut = vi.fn();
 const replace = vi.fn();
 let email: string | null = "Ann@Example.test";
 
-vi.mock("@/lib/api/use-api", () => ({
-  useApi: () => ({ POST: apiPost, GET: apiGet }),
-}));
+vi.mock("@/lib/api/use-api", () => {
+  // R9-361: one client for every render, as the real `useApi` gives.
+  const api = { POST: apiPost, GET: apiGet };
+  return { useApi: () => api };
+});
 
 vi.mock("@/auth", () => ({
   useAccount: () => ({
@@ -187,6 +197,41 @@ describe("delete account card", () => {
 
     await waitFor(() => expect(apiGet).toHaveBeenCalledWith("/v1/me/wallet"));
     expect(slot("delete-account-refund")).toBeNull();
+  });
+
+  it("reads the confirmation and the wallet once per opening", async () => {
+    // R9-361: the real `useApi` keeps one client, so the form's re-renders (here a key
+    // typed) do not cancel and repeat a read still in flight. Both reads are held open
+    // until the user has typed; a mock that built a new client per render would read twice.
+    expects("ann@example.test");
+    const answer = apiGet.getMockImplementation() as (
+      path: string,
+    ) => Promise<unknown>;
+    const held: Array<() => void> = [];
+    apiGet.mockImplementation(
+      (path: string) =>
+        new Promise((resolve) => {
+          held.push(() => resolve(answer(path)));
+        }),
+    );
+    renderCard();
+    fireEvent.click(slot("delete-account-start"));
+    await waitFor(() => expect(apiGet).toHaveBeenCalledTimes(2));
+    fireEvent.change(slot("delete-account-confirm"), {
+      target: { value: "ann@example.test" },
+    });
+    await act(async () => {
+      for (const release of held.splice(0)) release();
+    });
+    await waitFor(() =>
+      expect(
+        (slot("delete-account-submit") as HTMLButtonElement).disabled,
+      ).toBe(false),
+    );
+    expect(apiGet.mock.calls.map(([path]) => path).sort()).toEqual([
+      "/v1/me/erase",
+      "/v1/me/wallet",
+    ]);
   });
 
   it("signs out first, and only then leaves for the goodbye page", async () => {

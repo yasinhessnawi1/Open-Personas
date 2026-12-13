@@ -575,7 +575,8 @@
     "held": {
       "heldWhilePaused": "The task is paused, so it carries on from here when you resume it.",
       "heldAtTheCap": "The task has used its budget, so it carries on from here when you raise the cap with Raise cap on the task page.",
-      "holdFailed": "The task could not be set to carry on by itself. Pick it up from the task page when you want it to continue."
+      "holdFailed": "The task could not be set to carry on by itself. Pick it up from the task page when you want it to continue.",
+      "heldNoWorker": "The action is done, and the task will carry on once background work is running again."
     },
     "valueNone": "Not set"
   },
@@ -853,6 +854,11 @@
     "saving": "Saving…",
     "saveError": "Couldn't save. {error}",
     "saveFailed": "Something went wrong while saving.",
+    "conflictTitle": "This persona was changed somewhere else",
+    "conflictBody": "This persona was changed somewhere else after you opened this page, for example a tool allowed in a chat or a new voice, and that change could not be combined with your edits here. Your edits are still on this page, and nothing was saved over the other change. To save them, undo your change to that part (for example the list of tools or the voice) and saving starts again. Or reload to get the latest version, which throws away your edits here.",
+    "conflictReload": "Reload and lose my edits",
+    "conflictKeepEditing": "Keep editing",
+    "conflictStatus": "Not saved: this persona was changed somewhere else",
     "capabilitiesTitle": "Capabilities",
     "capabilityCount": "{count} of ~10 capabilities selected",
     "capabilityCapHint": "Around 10 keeps the persona focused and accurate.",

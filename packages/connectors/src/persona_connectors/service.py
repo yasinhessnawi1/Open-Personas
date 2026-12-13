@@ -193,6 +193,9 @@ def _build_runtime_factory(
         api_config=api_config,
         credits_policy=credits_policy,
         memory_backend=memory_backend,
+        # R9-353 parity with the web chat: a connector turn that hands work to the worker
+        # first asks whether a live worker runs it (fails open where the table is missing).
+        check_worker_presence=True,
     )
     # R9-125 memory parity: the api's lifespan enables the graph store on its factory
     # (app.py, unconditional; the factory self-guards on the engine dialect). This root
