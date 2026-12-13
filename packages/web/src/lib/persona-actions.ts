@@ -149,7 +149,11 @@ async function rebaseAndRetry(
   const current = await api.GET("/v1/personas/{persona_id}", {
     params: { path: { persona_id: personaId } },
   });
-  if (current.data === undefined) return failure(save.refused);
+  // A failed read, or a stored version that does not parse, says nothing about
+  // a clash: a race the editor tries again, never a conflict.
+  const notRead = { error: errorText(save.refused), raced: true as const };
+  if (current.data === undefined) return notRead;
+  if (!parses(current.data.yaml)) return notRead;
   const merged = rebasedYaml(save.base.yaml, save.yaml, current.data.yaml);
   if (merged === null) return failure(save.refused);
   // One retry only: refused again, it is a race, never looped here.
@@ -158,6 +162,15 @@ async function rebaseAndRetry(
     return { error: errorText(second), raced: true };
   }
   return savedOrFailure(second, merged);
+}
+
+function parses(yaml: string): boolean {
+  try {
+    yamlToDoc(yaml);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** `mine` rebased onto `theirs`, or null when the two collide or do not parse. */

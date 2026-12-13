@@ -282,7 +282,8 @@ export function usePersonaSaveFlight(opts: {
     if (docs.errorRef.current) return NOTHING_SENT;
     const screen = docs.yamlRef.current;
     const avatar = live.current.avatar;
-    const avatarChanged = avatar !== avatarStored.current;
+    const storedBefore = avatarStored.current;
+    const avatarChanged = avatar !== storedBefore;
     const known = screen === savedScreen.current;
     if (live.current.autosave && !waiting.current && !avatarChanged && known)
       return NOTHING_SENT;
@@ -296,7 +297,12 @@ export function usePersonaSaveFlight(opts: {
     } catch {
       return { kind: "failed" };
     }
-    if (avatarChanged && !(result && "error" in result))
+    // Compare and set: an avatar stored meanwhile (a regeneration) stays.
+    if (
+      avatarChanged &&
+      !(result && "error" in result) &&
+      avatarStored.current === storedBefore
+    )
       avatarStored.current = avatar;
     return afterSave(result, screen);
   }, [docs.errorRef, docs.yamlRef, planSend, conflictOutcome, afterSave]);
@@ -412,6 +418,11 @@ export function usePersonaSaveFlight(opts: {
           if (editSeq.current === seq) settle(o); // a newer edit reports instead
         });
     },
+    // An edit undone before its save started: the screen is stored again.
+    undone: () => {
+      if (!flight.current && !raceTimer.current)
+        live.current.onSaveStatus?.("saved");
+    },
   });
 
   const save = useCallback(async () => {
@@ -463,8 +474,11 @@ function useAutosave(args: {
   avatar: string | null;
   known: () => boolean;
   start: () => () => void;
+  undone: () => void;
 }) {
   const firstRender = useRef(true);
+  // A save timer is armed and has not fired.
+  const pending = useRef(false);
   const live = useRef(args);
   live.current = args;
   // biome-ignore lint/correctness/useExhaustiveDependencies: yamlText + avatar ARE the save inputs; the ref carries the rest.
@@ -474,8 +488,18 @@ function useAutosave(args: {
       firstRender.current = false;
       return;
     }
-    if (args.yamlError || live.current.known()) return;
-    const timer = setTimeout(live.current.start(), AUTOSAVE_MS);
+    if (args.yamlError) return;
+    if (live.current.known()) {
+      if (pending.current) live.current.undone();
+      pending.current = false;
+      return;
+    }
+    const fire = live.current.start();
+    pending.current = true;
+    const timer = setTimeout(() => {
+      pending.current = false;
+      fire();
+    }, AUTOSAVE_MS);
     return () => clearTimeout(timer);
   }, [args.on, args.yamlText, args.avatar, args.yamlError]);
 }

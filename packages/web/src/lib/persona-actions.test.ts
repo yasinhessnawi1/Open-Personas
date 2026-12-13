@@ -145,6 +145,38 @@ describe("savePersonaInline (R9-359)", () => {
     });
   });
 
+  it("a failed read of the stored version is a race the editor retries, never a conflict", async () => {
+    PATCH.mockResolvedValueOnce(conflict());
+    GET.mockResolvedValueOnce({
+      data: undefined,
+      error: { error: "unavailable", detail: "try again" },
+      response: new Response(null, { status: 503 }),
+    });
+
+    const result = await savePersonaInline("persona_1", EDITED, null, LOADED);
+
+    expect(PATCH).toHaveBeenCalledTimes(1);
+    expect(result).toEqual({
+      error: "this persona changed somewhere else after it was loaded",
+      raced: true,
+    });
+  });
+
+  it("a stored version that does not parse is a race the editor retries, never a conflict", async () => {
+    PATCH.mockResolvedValueOnce(conflict());
+    GET.mockResolvedValueOnce(
+      ok("identity: [unclosed\n", "2026-12-12T21:00:07Z"),
+    );
+
+    const result = await savePersonaInline("persona_1", EDITED, null, LOADED);
+
+    expect(PATCH).toHaveBeenCalledTimes(1);
+    expect(result).toEqual({
+      error: "this persona changed somewhere else after it was loaded",
+      raced: true,
+    });
+  });
+
   it("does not take a validation 422 that only mentions the stamp's name for an old API", async () => {
     PATCH.mockResolvedValueOnce({
       data: undefined,

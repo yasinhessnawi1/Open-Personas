@@ -311,7 +311,9 @@ Per-spec entries are added by the close-out phase of each spec.
   Every write of a persona (the page's save, a tool grant, setting a voice, the consent
   switch, the avatar, the initiative setting) moves `updated_at` past the stored value in
   the same write, so it never repeats and never goes back, also on the community edition and
-  whatever form the stored value is in. A save without the field works as before. No
+  whatever form the stored value is in. A save without the field works as before. If the
+  stored persona cannot be read while combining, the page tries again by itself instead of
+  showing the conflict message, and an edit undone before it was saved shows as saved. No
   migration, and nothing you pay changes.
 - **An approval you give while background work is not running now says the task will carry
   on later (R9-358).** A yes to a pending approval, in the web chat or on the approvals

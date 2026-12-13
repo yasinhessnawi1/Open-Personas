@@ -953,3 +953,142 @@ describe("a regenerated avatar (R9-359)", () => {
     expect(server.state.avatar).toBe("workspace/generated.png");
   });
 });
+
+describe("review lows (R9-359)", () => {
+  beforeEach(() => {
+    api.PATCH.mockReset();
+    api.GET.mockReset();
+  });
+
+  it("an edit undone within the autosave wait leaves the status on saved", async () => {
+    const server = standIn();
+    const view = renderEditor();
+
+    view.type("name", "Astrid X");
+    view.type("name", "Astrid");
+    await settle();
+
+    expect(view.onSaveStatus).toHaveBeenLastCalledWith("saved");
+    expect(server.bodies.length).toBeLessThanOrEqual(1);
+  });
+
+  it("a failed read of the stored version during a rebase is retried, not shown as a conflict", async () => {
+    const server = standIn();
+    server.elsewhere(grant("web_search"));
+    api.GET.mockImplementationOnce(async () =>
+      respond(503, undefined, { error: "unavailable", detail: "try again" }),
+    );
+    const view = renderEditor();
+
+    view.type("name", "Astrid Renamed");
+    await waitFor(() => expect(server.written).toHaveLength(1), LONG);
+    expect(server.written[0]).toMatchObject({
+      identity: { name: "Astrid Renamed" },
+      tools: ["web_search"],
+    });
+    expect(view.queryByText(copy.conflictTitle)).not.toBeInTheDocument();
+    expect(view.onSaveStatus).not.toHaveBeenCalledWith(
+      "error",
+      expect.anything(),
+    );
+    await waitFor(() =>
+      expect(view.onSaveStatus).toHaveBeenLastCalledWith("saved"),
+    );
+  });
+
+  it("a regeneration that lands while an upload's save is in flight is never sent back", async () => {
+    const server = standIn({ avatar: "workspace/old.png" });
+    const release = server.hold(1);
+    let change: (url: string | null, how?: "uploaded" | "stored") => void =
+      () => {};
+    const onSave = versionedSaver(
+      (yaml, avatar, base) =>
+        savePersonaInline("persona_1", yaml, avatar, base),
+      { yaml: docToYaml(DOC), updatedAt: "s0" },
+    );
+    function Page() {
+      const avatar = useAvatarEdits("workspace/old.png");
+      change = avatar.onChange;
+      return (
+        <NextIntlClientProvider locale="en" messages={messages}>
+          <PersonaEditor
+            initialDoc={DOC}
+            tools={[]}
+            skills={[]}
+            onSave={onSave}
+            saveLabel="Save"
+            autosave
+            hideAvatar
+            personaId="persona_1"
+            avatarUrlOverride={avatar.edit}
+            storedAvatarUrl={avatar.stored}
+          />
+        </NextIntlClientProvider>
+      );
+    }
+    render(<Page />);
+
+    act(() => change("workspace/upload.png", "uploaded"));
+    await waitFor(() => expect(server.bodies).toHaveLength(1), LONG);
+    act(() => change("workspace/generated.png", "stored"));
+    server.state.avatar = "workspace/generated.png";
+    await settle();
+    release();
+    await settle();
+    await settle();
+
+    expect(server.bodies[0].avatar_url).toBe("workspace/upload.png");
+    expect(
+      server.bodies.some((b) => b.avatar_url === "workspace/generated.png"),
+    ).toBe(false);
+  });
+
+  it("a create is never repeated: an edit and a Save press during its flight call onSave once", async () => {
+    let finish: () => void = () => {};
+    const onSave = vi.fn(
+      () =>
+        new Promise<undefined>((resolve) => {
+          finish = () => resolve(undefined);
+        }),
+    );
+    const view = renderEditor({
+      autosave: false,
+      personaId: undefined,
+      onSave,
+    });
+
+    view.type("name", "Astrid One");
+    fireEvent.click(view.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+    view.type("name", "Astrid Two");
+    fireEvent.click(view.getByRole("button", { name: /Save|Saving/ }));
+    await act(async () => finish());
+    await settle();
+
+    expect(onSave).toHaveBeenCalledTimes(1);
+  });
+
+  it("after a failed create a later Save press sends the latest edits", async () => {
+    const onSave = vi
+      .fn()
+      .mockResolvedValueOnce({ error: "bad field" })
+      .mockResolvedValueOnce(undefined);
+    const view = renderEditor({
+      autosave: false,
+      personaId: undefined,
+      onSave,
+    });
+
+    view.type("name", "Astrid One");
+    fireEvent.click(view.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+    await settle();
+    view.type("name", "Astrid Two");
+    fireEvent.click(view.getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(2));
+    expect(readIdentity(yamlToDoc(onSave.mock.calls[1][0])).name).toBe(
+      "Astrid Two",
+    );
+  });
+});
