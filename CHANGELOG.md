@@ -279,12 +279,11 @@ Per-spec entries are added by the close-out phase of each spec.
   with a clear error instead of being written elsewhere on the machine.
 
 ### Fixed
-- **A self-hosted voice call is never ended for credits (R9-132).** The community edition
-  has no top-up and no paywall, so a voice call there is never refused at start, never ended
-  mid-call when the local balance runs out, and never stopped by the daily spend cap. Each
-  turn is still metered, so the cost display is unchanged. One setting now decides this for
-  every voice credit cutoff, on in the cloud edition and off in the community edition;
-  nothing changes for a cloud user.
+- **A self-hosted voice call is never ended for credits, now pinned by tests (R9-132).** The
+  community edition already never refused a voice call at start, ended it mid-call when the
+  local balance ran out, or stopped it at the daily spend cap; each turn is still metered. One
+  setting now decides this for every voice credit cutoff, and tests cover it. No behaviour
+  changes in either edition.
 - **Saving a persona page opened before a change made elsewhere no longer undoes that change
   (R9-359).** The persona page saves the whole persona, so a tool you allowed in a chat, or a
   voice set, after the page was opened was dropped by its next save, or a tool you had

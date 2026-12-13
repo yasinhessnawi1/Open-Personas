@@ -142,6 +142,7 @@ class JobExecutor:
             rls_engine=self._rls_engine,
             job_id=record.id,
             job_type=record.type,
+            attempt=record.attempt,
         )
 
         # THE CHOKE POINT — bind the job owner's RLS scope for the whole handler

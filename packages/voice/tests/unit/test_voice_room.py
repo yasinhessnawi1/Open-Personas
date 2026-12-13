@@ -67,6 +67,8 @@ def test_construction_registers_inbound_and_disconnect_handlers() -> None:
     assert len(room.handlers["track_subscribed"]) == 1
     assert len(room.handlers["disconnected"]) == 1
     assert len(room.handlers["participant_disconnected"]) == 1
+    # R9-204: a caller coming back inside the grace window is its own event too.
+    assert len(room.handlers["participant_connected"]) == 1
 
 
 def test_participant_left_handler_is_called_on_the_room_event() -> None:
@@ -89,6 +91,72 @@ def test_participant_left_event_without_a_handler_is_a_noop() -> None:
     room = _FakeRoom()
     VoiceRoom(room)
     room.fire("participant_disconnected", object())  # must not raise
+
+
+class _Participant:
+    def __init__(self, sid: str, identity: str) -> None:
+        self.sid = sid
+        self.identity = identity
+
+
+class _Presence:
+    def __init__(self) -> None:
+        self.events: list[tuple[str, str, str]] = []
+
+    def participant_joined(self, key: str, identity: str) -> None:
+        self.events.append(("joined", key, identity))
+
+    def participant_left(self, key: str, identity: str) -> None:
+        self.events.append(("left", key, identity))
+
+
+def test_presence_listener_hears_joins_and_departures_by_connection() -> None:
+    """R9-204: the call lifetime guard learns who is in the room from these events."""
+    room = _FakeRoom()
+    vr = VoiceRoom(room)
+    departures: list[str] = []
+    vr.set_participant_left_handler(lambda: departures.append("left"))
+    presence = _Presence()
+    vr.set_presence_listener(presence)
+
+    room.fire("participant_connected", _Participant("PA_1", "user_1"))
+    room.fire("participant_disconnected", _Participant("PA_1", "user_1"))
+
+    assert presence.events == [("joined", "PA_1", "user_1"), ("left", "PA_1", "user_1")]
+    # The R9-202 billing signal still fires on the same departure.
+    assert departures == ["left"]
+
+
+def test_presence_events_without_a_listener_are_a_noop() -> None:
+    room = _FakeRoom()
+    VoiceRoom(room)
+    room.fire("participant_connected", _Participant("PA_1", "user_1"))
+    room.fire("participant_disconnected", _Participant("PA_1", "user_1"))
+
+
+def test_a_participant_without_a_sid_is_keyed_by_identity() -> None:
+    room = _FakeRoom()
+    vr = VoiceRoom(room)
+    presence = _Presence()
+    vr.set_presence_listener(presence)
+
+    room.fire("participant_connected", _Participant("", "user_1"))
+
+    assert presence.events == [("joined", "user_1", "user_1")]
+
+
+def test_remote_participants_lists_who_was_already_in_the_room() -> None:
+    room = _FakeRoom()
+    room.remote_participants = {  # type: ignore[attr-defined]
+        "user_1": _Participant("PA_1", "user_1"),
+    }
+    vr = VoiceRoom(room)
+
+    assert vr.remote_participants() == [("PA_1", "user_1")]
+
+
+def test_remote_participants_is_empty_on_a_substrate_without_them() -> None:
+    assert VoiceRoom(_FakeRoom()).remote_participants() == []
 
 
 def test_fake_room_satisfies_room_substrate_protocol() -> None:
@@ -127,6 +195,23 @@ def test_clear_outbound_is_a_noop_before_publish() -> None:
     # No source published yet → clear_outbound is a safe no-op (no raise).
     vr = VoiceRoom(_FakeRoom())
     vr.clear_outbound()
+
+
+@pytest.mark.asyncio
+async def test_wait_for_outbound_playout_waits_on_the_source() -> None:
+    """R9-204: the closing line is played out before the room is deleted."""
+    vr = VoiceRoom(_FakeRoom())
+    fake_source = MagicMock()
+    fake_source.wait_for_playout = AsyncMock(return_value=None)
+    vr._outbound_source = fake_source  # noqa: SLF001 - test setup
+    await vr.wait_for_outbound_playout()
+    fake_source.wait_for_playout.assert_awaited_once_with()
+
+
+@pytest.mark.asyncio
+async def test_wait_for_outbound_playout_is_a_noop_before_publish() -> None:
+    vr = VoiceRoom(_FakeRoom())
+    await vr.wait_for_outbound_playout()
 
 
 @pytest.mark.asyncio
