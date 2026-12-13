@@ -6,6 +6,7 @@ import { useTranslations } from "next-intl";
 import { useEffect, useId, useRef, useState } from "react";
 import { useAuth } from "@/auth";
 import { PersonaAvatar } from "@/components/persona/persona-avatar";
+import type { AvatarChange } from "@/components/persona/use-avatar-edits";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { useApi } from "@/lib/api/use-api";
 import { uploadImage } from "@/lib/upload";
@@ -32,7 +33,9 @@ export function AvatarModal({
   personaId: string;
   name: string;
   avatarUrl: string | null;
-  onChange: (url: string | null) => void;
+  /** `stored` marks an avatar the API already stored (a regeneration), which
+   * the page shows but never sends back (R9-359). */
+  onChange: (url: string | null, how?: AvatarChange) => void;
 }) {
   const t = useTranslations("personaPage.avatar");
   const { getToken } = useAuth();
@@ -57,7 +60,7 @@ export function AvatarModal({
       const res = await uploadImage(personaId, file, {
         getToken: () => getToken(),
       });
-      onChange(res.workspace_path);
+      onChange(res.workspace_path, "uploaded");
     } catch {
       setError(t("uploadFailed"));
     } finally {
@@ -87,7 +90,7 @@ export function AvatarModal({
         });
         const url = detail.data?.avatar_url ?? null;
         if (url && url !== before) {
-          onChange(url);
+          onChange(url, "stored");
           setRegenerating(false);
           return;
         }

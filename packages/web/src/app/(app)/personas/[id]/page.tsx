@@ -75,6 +75,8 @@ export default async function PersonaDetailPage({
       createdAt={detail.created_at ?? null}
       initialArtifacts={initialArtifacts}
       newTaskAction={startTask}
+      // R9-359: the version the editor edits; each save sends its stamp back.
+      initialVersion={{ yaml: detail.yaml, updatedAt: detail.updated_at }}
     />
   );
 }

@@ -279,6 +279,42 @@ Per-spec entries are added by the close-out phase of each spec.
   with a clear error instead of being written elsewhere on the machine.
 
 ### Fixed
+- **Saving a persona page opened before a change made elsewhere no longer undoes that change
+  (R9-359).** The persona page saves the whole persona, so a tool you allowed in a chat, or a
+  voice set, after the page was opened was dropped by its next save, or a tool you had
+  removed came back. The page now sends the `updated_at` of the version it edits as the new
+  optional `expected_updated_at` on `PATCH /v1/personas/{id}`; when that is no longer the
+  stored value the save writes nothing and answers 409 `persona_changed_elsewhere` (only that
+  code counts; any other 409 is an ordinary error). The page then fetches the stored persona
+  and combines the two: a field only you changed keeps your value, a field only the other
+  change touched takes the new value, and the combined persona is saved once more. If that
+  second save is refused too, the persona changed again in that moment: the page says it is
+  not saved yet and tries again by itself a second later, at most twice in a row, then shows
+  the ordinary error until your next edit. The page keeps at most one save in flight. Each
+  save answers with the version it wrote, taken while the persona was locked, and the page
+  shows at once what was stored without touching what you typed since: values taken from
+  elsewhere, and defaults or the safety rule the server put back. Where the server's own
+  rewrite meets an edit you made while the save was in flight (you ticked a tool while the
+  server put back a default one), your edit stays and is saved next; the server applies its
+  rules again then. When a save ends, however it ended (saved, refused, or lost on the
+  network), anything you typed meanwhile is saved right after, so a fix typed during a failed
+  save is not left unsaved. Only when both sides changed the same field in different ways
+  does the page save nothing, keep your edits, and say so, with the choice to undo your
+  change to that part (saving then starts again) or reload; the message goes away once a
+  save succeeds. It is announced, but it takes focus only after you press Save and never
+  while you are typing in a field. In raw YAML mode the text you are typing is never
+  rewritten; stored values are put on the form when you leave raw mode, or taken in at the
+  next save. A save sends the avatar only when you changed it on the page, so a newly
+  generated avatar is never written over, and a regenerated avatar also replaces an upload
+  whose save had not gone through. A page served before the API knows the new field saves
+  once more without it (only when the API forbids that exact field) and stops sending it.
+  Every write of a persona (the page's save, a tool grant, setting a voice, the consent
+  switch, the avatar, the initiative setting) moves `updated_at` past the stored value in
+  the same write, so it never repeats and never goes back, also on the community edition and
+  whatever form the stored value is in. A save without the field works as before. If the
+  stored persona cannot be read while combining, the page tries again by itself instead of
+  showing the conflict message, and an edit undone before it was saved shows as saved. No
+  migration, and nothing you pay changes.
 - **An approval you give while background work is not running now says the task will carry
   on later (R9-358).** A yes to a pending approval, in the web chat or on the approvals
   page, carries out the action and queues the task's next step. With no background worker

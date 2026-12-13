@@ -155,6 +155,9 @@ def grant_tool_consent(
         result = conn.execute(
             update(personas_t)
             .where(personas_t.c.id == persona_id, persona_complete)
+            # R9-359: the column's onupdate (persona_stamp_after) moves updated_at past every
+            # earlier stamp, so an editor that loaded before this grant is refused rather than
+            # saving its tool list (without the grant) over it.
             .values(yaml=new_yaml)
             .returning(personas_t.c.id)
         )

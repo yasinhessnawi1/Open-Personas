@@ -200,6 +200,13 @@ export interface paths {
     /**
      * Update Persona
      * @description Replace a persona's YAML (re-validated) and re-index its memory.
+     *
+     *     R9-359: with ``expected_updated_at`` (the ``updated_at`` the editor loaded), a save over
+     *     a persona changed elsewhere since answers 409 ``persona_changed_elsewhere`` and writes
+     *     nothing. The response is the version this save wrote (its YAML and its ``updated_at``),
+     *     taken inside the save's locked transaction, never a later read: a tool granted in chat
+     *     after the save would otherwise hand the editor the grant's stamp with a document that
+     *     has no grant. The editor's next save sends this ``updated_at``.
      */
     patch: operations["update_persona_v1_personas__persona_id__patch"];
     trace?: never;
@@ -6216,12 +6223,20 @@ export interface components {
     /**
      * UpdatePersonaRequest
      * @description Replace a persona's YAML (re-validated against the v1.0 schema).
+     *
+     *     ``expected_updated_at`` (R9-359) is the ``updated_at`` the editor loaded, sent back as
+     *     the ISO 8601 string ``PersonaDetail`` gave it (every microsecond; a client keeps it as a
+     *     string, never a millisecond clock). When it is not the stored stamp the save is refused
+     *     with 409 ``persona_changed_elsewhere`` and nothing is written. Absent, the save goes
+     *     through as before.
      */
     UpdatePersonaRequest: {
       /** Yaml */
       yaml: string;
       /** Avatar Url */
       avatar_url?: string | null;
+      /** Expected Updated At */
+      expected_updated_at?: string | null;
     };
     /**
      * UpdateProfileRequest
