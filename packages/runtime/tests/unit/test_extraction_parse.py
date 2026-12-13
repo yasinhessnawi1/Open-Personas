@@ -14,7 +14,7 @@ from persona.extraction import ExtractionCandidate
 from persona.graph.models import LinkType, NodeKind
 from persona.graph.protocol import UpdateIntent
 from persona.wellbeing import WellbeingCategory
-from persona_runtime.extraction.parse import parse_candidates
+from persona_runtime.extraction.parse import parse_candidates, parse_extraction
 
 
 def test_parses_a_well_formed_object() -> None:
@@ -47,6 +47,46 @@ def test_empty_or_non_json_yields_no_candidates() -> None:
     assert parse_candidates("") == ()
     assert parse_candidates("I could not find any durable facts.") == ()
     assert parse_candidates("{not json") == ()
+
+
+def test_the_typed_result_tells_unreadable_output_from_an_empty_answer() -> None:
+    """R9-254: "parsed, no candidates" and "could not be parsed" are different results.
+
+    The lenient ``parse_candidates`` gives an empty tuple for both; ``parse_extraction``
+    says which one it was, so synthesis does not mark an unread window as synthesised.
+    """
+    empty = parse_extraction('{"candidates": []}')
+    assert empty.parsed is True
+    assert empty.candidates == ()
+
+    for unreadable in (
+        "",
+        "   ",
+        "I could not find any durable facts.",
+        "{not json",
+        # A reasoning model cut off in the middle of its JSON (the R9-248 class).
+        '{"candidates": [{"concept_name": "nurse", "content": "The user is a nu',
+        "```json\n```",
+    ):
+        result = parse_extraction(unreadable)
+        assert result.parsed is False, unreadable
+        assert result.candidates == ()
+
+
+def test_the_typed_result_carries_the_parsed_candidates() -> None:
+    result = parse_extraction(
+        '{"candidates": [{"concept_name": "c", "content": "d", '
+        '"node_kind": "fact", "evidence_span": "said so"}]}'
+    )
+    assert result.parsed is True
+    assert [c.concept_name for c in result.candidates] == ["c"]
+
+
+def test_valid_json_without_a_candidates_list_parsed_and_held_none() -> None:
+    """Valid JSON of another shape is a readable answer with nothing in it, as before."""
+    result = parse_extraction('{"notes": "nothing here"}')
+    assert result.parsed is True
+    assert result.candidates == ()
 
 
 def test_object_without_candidates_key_yields_empty() -> None:
