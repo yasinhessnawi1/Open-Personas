@@ -22,6 +22,7 @@ Per-spec entries are added by the close-out phase of each spec.
   does (or call it, and write the batch it returns in one operation).
 
 ### Added
+- **A Privacy Policy and Terms of Service for the hosted service.** `/legal/privacy` and `/legal/terms` render the two documents from one content module each (`packages/web/src/content/legal/`). The sign-up line already pointed at those paths and now lands on real pages; the account menu links both in the cloud edition. `MAINTAINING.md` next to the text lists the code and decisions each section depends on, and `pnpm check:copy` gates the text like the message catalogue. Owner facts (legal entity, address, contact, minimum age) are visible `[[OWNER: ...]]` placeholders until supplied.
 - **Before your first conversation, the web app asks once about sensitive information.** It
   says in plain words what counts as sensitive (your health, beliefs, political opinions,
   sex life or orientation, ethnic origin, union membership, genetic or biometric data),
