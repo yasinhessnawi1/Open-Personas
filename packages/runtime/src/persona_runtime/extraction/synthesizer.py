@@ -144,6 +144,11 @@ class Synthesizer:
         R9-304: a write refused because the interaction's conversation was forgotten meanwhile
         ends the synthesis quietly with what landed before it. The conversation is gone, so
         there is nothing to retry; the forget removed (or the guard refused) the rest.
+
+        R9-254: when the extractor's reply could not be read, its
+        :class:`~persona_runtime.extraction.errors.ExtractionOutputError` propagates from
+        the first line, before the disclosure fact or any merge, so nothing is written and
+        the synthesis job decides whether to retry the window.
         """
         candidates = await self._extractor.extract(interaction)
         if not candidates or self._erased(interaction):

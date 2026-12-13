@@ -11,7 +11,8 @@ from __future__ import annotations
 
 from persona_runtime.extraction.direct_write import make_record_user_fact_tool
 from persona_runtime.extraction.entity_judge import LlmEntityJudge
-from persona_runtime.extraction.parse import parse_candidates
+from persona_runtime.extraction.errors import ExtractionFailure, ExtractionOutputError
+from persona_runtime.extraction.parse import ParsedExtraction, parse_candidates, parse_extraction
 from persona_runtime.extraction.pipeline import LlmExtractor
 from persona_runtime.extraction.prompt import (
     EXTRACTION_PROMPT_VERSION,
@@ -27,8 +28,11 @@ __all__ = [
     "EXTRACTION_PROMPT_VERSION",
     "EXTRACTION_SYSTEM_PROMPT",
     "EntityResolver",
+    "ExtractionFailure",
+    "ExtractionOutputError",
     "LlmEntityJudge",
     "LlmExtractor",
+    "ParsedExtraction",
     "Synthesizer",
     "UpdateResolver",
     "Window",
@@ -37,4 +41,5 @@ __all__ = [
     "build_window",
     "make_record_user_fact_tool",
     "parse_candidates",
+    "parse_extraction",
 ]

@@ -30,13 +30,18 @@ from persona_api.services.llm_usage_collector import UsageCollectingBackend
 
 
 class _FakeContext:
-    def __init__(self, owner_id: str = "u1") -> None:
+    def __init__(self, owner_id: str = "u1", *, attempt: int = 1) -> None:
         self._owner_id = owner_id
+        self._attempt = attempt
         self.meters: list[dict[str, Any]] = []
 
     @property
     def owner_id(self) -> str:
         return self._owner_id
+
+    @property
+    def attempt(self) -> int:
+        return self._attempt
 
     @property
     def job_id(self) -> str:
