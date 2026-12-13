@@ -24,9 +24,11 @@ vi.mock("@/components/providers/confirm-provider", () => ({
   useConfirm: () => confirmMock,
 }));
 vi.mock("@/components/patterns/toast", () => ({ useToast: () => toastSpies }));
-vi.mock("@/lib/api/use-api", () => ({
-  useApi: () => ({ DELETE: deleteMock }),
-}));
+vi.mock("@/lib/api/use-api", () => {
+  // R9-361: one client for every render, as the real `useApi` gives.
+  const api = { DELETE: deleteMock };
+  return { useApi: () => api };
+});
 
 import { useDisconnect } from "./use-disconnect";
 
@@ -94,7 +96,8 @@ describe("useDisconnect", () => {
         params: { path: { platform: "discord", platform_identity: "998877" } },
       },
     );
-    expect(refresh).toHaveBeenCalled(); // severed state comes from the refetch, not optimism
+    expect(deleteMock).toHaveBeenCalledTimes(1);
+    expect(refresh).toHaveBeenCalledTimes(1); // severed state comes from the refetch, not optimism
     expect(toastSpies.success).toHaveBeenCalled();
   });
 
@@ -117,7 +120,7 @@ describe("useDisconnect", () => {
     await act(async () => {
       await result.current(DISCORD, CONN);
     });
-    expect(deleteMock).toHaveBeenCalled();
+    expect(deleteMock).toHaveBeenCalledTimes(1);
     expect(toastSpies.error).toHaveBeenCalled();
     expect(toastSpies.success).not.toHaveBeenCalled();
     // The list is NOT refetched on failure → the card stays connected (no phantom sever).
