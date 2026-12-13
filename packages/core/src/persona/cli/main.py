@@ -12,7 +12,6 @@ from persona.cli.audit_cmd import audit
 from persona.cli.chat_cmd import chat
 from persona.cli.init_cmd import init
 from persona.cli.repair_cmd import repair
-from persona.cli.run_cmd import run
 from persona.cli.validate_cmd import validate
 
 __all__ = ["app"]
@@ -27,7 +26,6 @@ app.command()(init)
 app.command()(validate)
 app.command()(chat)
 app.command()(audit)
-app.command()(run)
 app.command()(repair)
 
 
