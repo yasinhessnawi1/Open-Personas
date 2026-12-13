@@ -20,7 +20,7 @@ If you run the open source Open Persona software yourself, this policy does not 
     {
       id: "controller",
       heading: "Who is responsible for your data",
-      body: `The controller of your personal data is [[OWNER: legal entity name]], a business registered in Norway, at [[OWNER: registered address]] ("we", "us").
+      body: `The controller of your personal data is Hessnawi Solutions, a business registered in Norway, at Okseviga 15, 4770 Høvåg, Norway ("we", "us").
 
 For any question about your data, or to use any of your rights, write to [[OWNER: privacy contact email]].`,
     },

@@ -13,14 +13,14 @@ export const TERMS_OF_SERVICE: LegalDocument = {
   title: "Terms of Service",
   version: "1.0.0",
   lastUpdated: "2026-12-12",
-  intro: `These terms are the agreement between you and [[OWNER: legal entity name]] ("we", "us") for using Open Persona, the hosted service at openpersonas.si. Please read them with the [Privacy Policy](/legal/privacy), which explains what we do with your data.
+  intro: `These terms are the agreement between you and Hessnawi Solutions ("we", "us") for using Open Persona, the hosted service at openpersonas.si. Please read them with the [Privacy Policy](/legal/privacy), which explains what we do with your data.
 
 If you run the open source Open Persona software on your own machine, these terms do not apply to that install. The software license that comes with the code does.`,
   sections: [
     {
       id: "who-we-are",
       heading: "Who we are",
-      body: `Open Persona is run by [[OWNER: legal entity name]], a business registered in Norway, at [[OWNER: registered address]], organisation number [[OWNER: organisation number]].
+      body: `Open Persona is run by Hessnawi Solutions, a business registered in Norway, at Okseviga 15, 4770 Høvåg, Norway, organisation number 836 751 302.
 
 You can reach us at [[OWNER: contact email]].`,
     },
