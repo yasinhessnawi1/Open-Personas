@@ -783,8 +783,21 @@ back in the same sitting ('Rolling back voice', below).
 - **Updates:** security updates install by themselves; the host never reboots by itself.
   When `/var/run/reboot-required` exists, reboot in a quiet hour (`sudo reboot`; every
   service has `restart: unless-stopped`, and Docker waits for `/srv`).
-- **Disk:** `docker system df`; old images: `docker image prune` (keeps `:current` and
-  `:previous`); build cache: `docker builder prune` after a build.
+- **Disk:** `docker system df` shows what holds the space; the images live under
+  containerd's root (`/srv/containerd`), on the same disk as the database. `bin/deploy.sh`
+  keeps it in check by itself (R9-379). Before building it measures the free space there
+  and refuses to build below `OP_DEPLOY_MIN_FREE_GB` (default 15; set it in the environment
+  or in the host profile); short of room it first removes the old images and the build cache
+  once and measures again. After a deploy whose api answered `/healthz`, and only then, it
+  removes every `open-persona/*` image that is neither `:current` nor `:previous` nor used by
+  a container (old tags and the untagged builds each deploy leaves behind) and all unused
+  build cache (`docker builder prune -a -f`: without `-a` the cache that old images still use
+  stays). Third-party images (postgres, caddy, haproxy) and volumes are never touched; a
+  removal that fails warns and the deploy still succeeds. **When the guard refuses**, nothing
+  was built or restarted and the old containers still serve: see what is left with
+  `docker system df -v` and `sudo du -xsh /srv/*` (old pre-deploy dumps under
+  `/srv/open-persona/backups` add up too), free it, and deploy again. Lower the threshold for one run (`OP_DEPLOY_MIN_FREE_GB=10 bin/deploy.sh`) only when
+  you know the build fits: a full disk stops Postgres.
 - **A new release:** `git -C /opt/open-persona/repo pull`, then `bin/deploy.sh`.
 - **Debugging the api process:** the api marks itself non-dumpable at start (R9-258,
   D-ORCH-11-18-g), so the built-in MCP servers, which run as the same uid, cannot read

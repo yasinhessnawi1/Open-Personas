@@ -7,12 +7,14 @@
 #      migrating an empty database would create a fresh schema that the restore then
 #      refuses to overwrite
 #   3. keep the images the running containers use as :previous (the rollback)
-#   4. build natively on the host (it competes with live traffic: deploy off-hours), then
-#      prune the build cache
+#   4. refuse to build without OP_DEPLOY_MIN_FREE_GB (default 15) free where Docker keeps its
+#      images, after one safe prune; then build natively on the host (it competes with live
+#      traffic: deploy off-hours)
 #   5. a pg_dump BEFORE migrating (migrations are not reversible by image rollback)
 #   6. migrate: the `migrate` service runs packages/api/release.py once
 #   7. up -d, then wait for api /livez and /healthz
 #   8. smoke through Caddy
+#   9. only now that the new api serves: remove the old images and the build cache (R9-379)
 #
 # Voice and LiveKit run on the voice host (docker-compose.voice.yml, bin/deploy_voice.sh),
 # not here: this script neither builds, starts nor waits for them. It starts pglink, the
@@ -42,6 +44,8 @@ say() { echo "deploy: $*" >&2; }
 
 # shellcheck source=lib/compose.sh
 . "${SCRIPT_DIR}/lib/compose.sh"
+# shellcheck source=lib/disk.sh
+. "${SCRIPT_DIR}/lib/disk.sh"
 require_role core
 # Every `compose exec` and `compose run` here reads from /dev/null: it reads stdin otherwise,
 # and would swallow the rest of a script fed to bash on stdin (`ssh host bash -s < deploy.sh`).
@@ -95,14 +99,48 @@ if [ "${SKIP_BUILD}" = 0 ]; then
 fi
 
 # --- 4 ------------------------------------------------------------------------------
+# Free space first (R9-379). On 2026-12-19 a build filled /srv, which holds the images AND
+# the Postgres volume: the image export failed ('failed to extract layer') and Postgres,
+# unable to write its lock file, restarted in a loop. A new api image is about 2.2 GB and its
+# export needs room on top, so below OP_DEPLOY_MIN_FREE_GB (default 15) there is no build.
+# Measured where the images really are (lib/disk.sh image_store_root: containerd's root
+# under the containerd image store, not Docker's data-root). Short of room, the safe prune
+# runs once and the space is measured again: a disk that only holds old images and build
+# cache needs no human. The prune keeps :current, :previous (tagged in step 3 from the
+# running container) and every image a container uses, so a refused deploy still serves and
+# still rolls back.
+MIN_FREE_GB="${OP_DEPLOY_MIN_FREE_GB:-15}"
+case "${MIN_FREE_GB}" in
+  '' | *[!0-9]*) die "OP_DEPLOY_MIN_FREE_GB must be a whole number of GB, not '${MIN_FREE_GB}'" ;;
+esac
+if [ "${SKIP_BUILD}" = 0 ]; then
+  store="$(image_store_root)"
+  free="$(free_gb "${store}")"
+  [ -n "${free}" ] || die "could not measure the free space on ${store} (df)"
+  if [ "${free}" -lt "${MIN_FREE_GB}" ]; then
+    say "only ${free} GB free on ${store}, need ${MIN_FREE_GB} GB to build: removing old images and the build cache once"
+    prune_old_images
+    prune_build_cache
+    free="$(free_gb "${store}")"
+    [ -n "${free}" ] || die "could not measure the free space on ${store} (df)"
+  fi
+  if [ "${free}" -lt "${MIN_FREE_GB}" ]; then
+    die "only ${free} GB free on ${store} (the filesystem that holds Docker's images)," \
+      "need ${MIN_FREE_GB} GB (OP_DEPLOY_MIN_FREE_GB) to build; old images and the build cache" \
+      "are already pruned. See what holds the space with \`docker system df\` and \`sudo du -xsh ${store%/*}/*\`," \
+      "drop the build cache with \`docker builder prune -a -f\`, then deploy again (RUNBOOK.md, 'Disk')." \
+      "Nothing was built or restarted: the running containers still serve."
+  fi
+  say "${free} GB free on ${store} (need ${MIN_FREE_GB} GB)"
+fi
+
 # The build runs inside dockerd (BuildKit), so `nice` on this client would change
 # nothing: a build competes with live calls for CPU. Deploy outside call hours.
+# The build cache is NOT pruned here any more (R9-289 did): it goes in step 9, with the
+# old images, once the new api serves.
 if [ "${SKIP_BUILD}" = 0 ]; then
   say "building $(git -C "${KIT_DIR}" rev-parse --short HEAD)"
   compose build
-  # The build succeeded (set -e): drop BuildKit's cache, which grows by every build and is
-  # not needed to run or roll back (R9-289). A prune that fails never fails the deploy.
-  docker builder prune -f >/dev/null || say "WARNING: could not prune the build cache"
 fi
 
 # --- 5 ------------------------------------------------------------------------------
@@ -150,5 +188,15 @@ if wait_for "caddy -> api" 120 curl -fsS ${insecure} --max-time 6 \
 else
   say "WARNING: Caddy did not serve ${OP_API_HOST} yet (DNS or the certificate). The services are up."
 fi
+
+# --- 9 ------------------------------------------------------------------------------
+# The swap succeeded (the new api answered /livez and /healthz; every failure above died
+# first), so what is old can go (R9-379). Each build leaves the image :current pointed at
+# before untagged, and nothing removed those: 28 of them (39 GB) piled up by 2026-12-19,
+# with 52 GB of build cache. Not earlier: a deploy that fails must keep the serving image
+# and the rollback. Kept: :current, :previous, every image a container uses and every
+# third-party image; never a volume. A prune that fails warns and never fails the deploy.
+prune_old_images
+prune_build_cache
 
 say "deployed $(git -C "${KIT_DIR}" rev-parse --short HEAD). Rollback: RUNBOOK.md, section 'Rolling back'."

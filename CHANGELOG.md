@@ -283,6 +283,16 @@ Per-spec entries are added by the close-out phase of each spec.
   with a clear error instead of being written elsewhere on the machine.
 
 ### Fixed
+- **A server deploy checks free disk before it builds and removes old images after it
+  (R9-379).** On the server kit's core host every build left the previous api image behind
+  untagged, and the build cache was only partly pruned, until the one data disk filled
+  mid-build and Postgres stopped with it. `bin/deploy.sh` now refuses to build with less
+  than `OP_DEPLOY_MIN_FREE_GB` (default 15) free where Docker keeps its images (containerd's
+  root under the containerd image store), after first removing what nothing needs and
+  measuring again. Once the new api is healthy it removes the old api images and all unused
+  build cache; `:current`, `:previous`, every image a container uses, third-party images and
+  volumes are kept, and a removal that fails only warns. The daily disk check now watches
+  containerd's root too.
 - **A self-hosted voice call is never ended for credits, now pinned by tests (R9-132).** The
   community edition already never refused a voice call at start, ended it mid-call when the
   local balance ran out, or stopped it at the daily spend cap; each turn is still metered. One
