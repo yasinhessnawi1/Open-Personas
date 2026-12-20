@@ -286,15 +286,24 @@ Per-spec entries are added by the close-out phase of each spec.
 - **An upstream provider's outage that OpenRouter reports as a 400 now falls back to the next
   model (R9-381).** A chat turn failed with OpenRouter's "Provider returned error" 400 wrapping
   NVIDIA's "DEGRADED function cannot be invoked", and the second model in the tier was never
-  tried, because the model chain reads every 400 as a bad request of ours. A 400 that
-  OpenRouter attributes to the upstream provider (it names the provider and carries the
-  upstream's raw body) now moves on to the next model at once, with no same-model retry, even
-  when the provider sends `x-should-retry: true`. It still stops the turn, as before, when the
-  upstream body shows the request is at fault: a content filter or moderation refusal, a
-  context length or max tokens overflow, malformed messages or tools, or an invalid or
-  unsupported parameter. A 400 with no upstream provider is unchanged. When every model fails
-  the turn ends in the chain's all-failed error, which the user sees as the "models are busy"
-  message.
+  tried, because the model chain reads every 400 as a bad request of ours. For a 400 that
+  OpenRouter attributes to an upstream provider (it names the provider and carries the
+  upstream's raw body), the chain now reads the upstream's own message (the `error.message`,
+  `message` or `detail` of that body, or the body itself when it is not JSON; never its `type`
+  field or echoed request fields). When that message names an outage (degraded, unavailable,
+  overloaded, restarting, timed out and similar words) and no refusal or request fault, the
+  turn moves on to the next model at once, with no same-model retry, even when the provider
+  sends `x-should-retry: true`. Every other upstream 400 stops the turn as before: one whose
+  message matches a list of content filter and moderation wordings (in English, German and
+  Chinese), one that names a request fault (a context or max tokens overflow, a malformed tool
+  message, an invalid or unsupported parameter), and one the chain does not recognise. An
+  unrecognised one is logged at INFO with the upstream's name and a short description, so new
+  outage wordings can be added. A refusal worded outside the list also stops the turn, as an
+  unrecognised 400. A 400 with no upstream provider is unchanged. The fallback warning logs the
+  status, verdict and matched word, not the upstream body. When the next model fails too, a
+  tier of two or more models ends in the chain's all-failed error, which the user sees as the
+  "models are busy" message; a tier of one model has no next model and ends in the provider's
+  own error.
 - **A server deploy checks free disk before it builds and removes old images after it
   (R9-379).** On the server kit's core host every build left the previous api image behind
   untagged, and the build cache was only partly pruned, until the one data disk filled

@@ -8,8 +8,9 @@ Protocol-compatible backend per D-20-9 / D-20-10 / D-20-12 / D-20-15:
   FALLBACK-NO-RETRY (semi-permanent: auth, model-missing, model-unavailable
   (R9-073a — 403 plan/entitlement denial), credit-out, long rate-limits) /
   SURFACE (semantic: bad-request, content-policy). R9-381: a 400 that OpenRouter
-  reports as an error of the UPSTREAM provider falls back with no retry, unless the
-  upstream body shows the request itself is at fault.
+  reports as an error of the UPSTREAM provider falls back with no retry when the
+  upstream's message names an outage and no refusal or request fault; otherwise it
+  surfaces like any 400.
 * **D-20-10** — N=1 same-model retry with a 200ms ± jittered ±50% sleep
   before falling through. Wrapper is the SOLE retry decider; the SDK-level
   retry loops MUST be disabled (``max_retries=0`` on openai/anthropic SDK
@@ -31,6 +32,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+import re
 import time
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Final
@@ -143,51 +145,83 @@ _OVERLOADED_MARKERS: Final[tuple[str, ...]] = (
 )
 
 
-#: R9-381: an UPSTREAM provider's 400, as OpenRouter reports it, that shows the REQUEST is
-#: at fault. Another model would not help (a context overflow, malformed messages or tools,
-#: an invalid parameter) or must not be tried (a content filter or moderation refusal), so
-#: these SURFACE exactly as a 400 of ours does. Matched case-insensitively on the error's
-#: message, which carries the upstream's raw body inside OpenRouter's fixed envelope (none
-#: of whose words appear here). Checked before :data:`_UPSTREAM_OUTAGE_MARKERS`: a body
-#: that says both is read the careful way.
-_UPSTREAM_REQUEST_FAULT_MARKERS: Final[tuple[str, ...]] = (
-    # A content filter or moderation refusal.
+#: R9-381: an UPSTREAM provider's 400, as OpenRouter reports it, that is a content filter
+#: or moderation refusal. Another model must not be tried (that would shop the prompt
+#: around a moderation decision), so it SURFACES as every 400 did before. Deliberately
+#: broad, and not only English: a false match only restores the old behaviour. Matched
+#: case-insensitively on the upstream's decoded message (``context["upstream_message"]``),
+#: never on the ``type`` field, echoed request fields or OpenRouter's envelope. Checked
+#: first.
+_UPSTREAM_REFUSAL_MARKERS: Final[tuple[str, ...]] = (
     "content filter",
     "content_filter",
     "content policy",
     "content_policy",
     "content management",
+    "content exists risk",
+    "data_inspection_failed",
     "moderation",
     "flagged",
-    "safety",
-    # A context length or max tokens overflow.
-    "context length",
-    "context_length",
-    "context window",
-    "maximum context",
-    "max_tokens",
-    "max tokens",
-    "too many tokens",
-    "token limit",
-    "too long",
-    # Malformed messages or tools (the orphaned tool message of the
-    # ``supports_native_tools`` note below), or an invalid parameter.
-    "tool_call",
-    "role 'tool'",
-    "malformed",
-    "invalid",
-    "unsupported",
-    "not supported",
-    "must be",
-    "unrecognized",
-    "unknown parameter",
+    "safety system",
+    "safety polic",
+    "safety filter",
+    "safety reason",
+    "safety guideline",
+    "unsafe",
+    "inappropri",
+    "inapropiad",
+    "high risk",
+    "usage polic",
+    "policy violation",
+    "violates",
+    "prohibited",
+    "harmful",
+    "sensitive",
+    "blocked",
+    # German, then Chinese (Zhipu, Qwen, DeepSeek and others answer in it).
+    "richtlinie",
+    "blockiert",
+    "unangemessen",
+    "敏感",
+    "不安全",
+    "违规",
+    "审核",
 )
 
-#: R9-381: words of an UPSTREAM provider saying it is down or busy (NVIDIA's "DEGRADED
-#: function cannot be invoked" was the production case). Such a 400 falls back to the next
-#: model with no same-model retry: a degraded upstream does not recover in 200 ms. Used to
-#: label the fallback in the log; an upstream 400 with neither these nor a request-fault
-#: marker falls back too (see :func:`_classify_upstream_400`).
+#: R9-381: an UPSTREAM provider's 400 that shows the REQUEST is at fault: a context or
+#: output length overflow, malformed messages or tools (the orphaned tool message of the
+#: ``supports_native_tools`` note below), an invalid or unsupported parameter. No other
+#: model would help, so it SURFACES. Whole phrases, not bare words such as "invalid" or
+#: "unsupported": outage bodies use those too ("Received invalid response from upstream").
+_UPSTREAM_REQUEST_FAULT_MARKERS: Final[tuple[str, ...]] = (
+    "invalid value for",
+    "invalid parameter",
+    "invalid_parameter",
+    "invalid 'messages",
+    "invalid type for",
+    "unsupported parameter",
+    "unsupported value",
+    "is not supported with this model",
+    "unrecognized request argument",
+    "extra inputs are not permitted",
+    "context_length_exceeded",
+    "maximum context length",
+    "context length exceeded",
+    "context window",
+    "reduce the length",
+    "prompt is too long",
+    "too many tokens",
+    "max_tokens must",
+    "max_tokens is too large",
+    "tool_call_id",
+    "role 'tool'",
+)
+
+#: R9-381: words of an UPSTREAM provider saying it is down, busy or unable to serve this
+#: route (NVIDIA's "DEGRADED function cannot be invoked" was the production case). Only
+#: such a 400, with no refusal or request-fault marker, falls back to the next model, with
+#: no same-model retry: a degraded upstream does not recover in 200 ms. An upstream 400
+#: with no marker of any list SURFACES (see :func:`_classify_upstream_400`).
 _UPSTREAM_OUTAGE_MARKERS: Final[tuple[str, ...]] = (
     "degraded",
     "unavailable",
@@ -198,8 +232,25 @@ _UPSTREAM_OUTAGE_MARKERS: Final[tuple[str, ...]] = (
     "internal server error",
     "cannot be invoked",
     "try again",
+    "please retry",
     "timed out",
+    "took too long",
+    "backend error",
+    "restarting",
+    "crashed",
+    "from upstream",
+    "upstream returned",
+    "upstream error",
+    "malformed response",
+    "unsupported state",
+    "location is not supported",
 )
+
+#: The longest description of an unrecognised upstream 400 the INFO line carries.
+_UPSTREAM_DESCRIPTION_MAX_CHARS: Final[int] = 80
+
+#: A quoted span of an upstream message: where an echo of the request usually sits.
+_QUOTED_SPAN: Final[re.Pattern[str]] = re.compile(r"'[^']*'|\"[^\"]*\"")
 
 
 def _is_overloaded_error(exc: ProviderError) -> bool:
@@ -228,33 +279,64 @@ def _is_retired_model_error(exc: ProviderError) -> bool:
     return any(marker in message for marker in _RETIRED_MODEL_MARKERS)
 
 
+def _upstream_400_verdict(exc: PersonaError) -> tuple[str, str]:
+    """R9-381: the verdict on an upstream provider's 400, and the marker that decided it.
+
+    Reads the upstream's decoded message (``context["upstream_message"]``), lowered, and
+    checks the refusal markers, then the request-fault markers, then the outage markers.
+    ``("unrecognised", "")`` when none matches (also when there is no message).
+    """
+    message = exc.context.get("upstream_message", "").lower()
+    for verdict, markers in (
+        ("refusal", _UPSTREAM_REFUSAL_MARKERS),
+        ("request_fault", _UPSTREAM_REQUEST_FAULT_MARKERS),
+        ("outage", _UPSTREAM_OUTAGE_MARKERS),
+    ):
+        for marker in markers:
+            if marker in message:
+                return verdict, marker
+    return "unrecognised", ""
+
+
+def _short_upstream_description(exc: PersonaError) -> str:
+    """A short, bounded description of an unrecognised upstream 400, for the INFO log.
+
+    The upstream's decoded message with every quoted span (where an echo of the request
+    usually sits) replaced by ``<q>``, cut at any quote left unclosed, whitespace folded,
+    and at most :data:`_UPSTREAM_DESCRIPTION_MAX_CHARS` long.
+    """
+    text = _QUOTED_SPAN.sub("<q>", exc.context.get("upstream_message", ""))
+    text = re.split(r"['\"]", text, maxsplit=1)[0]
+    return " ".join(text.split())[:_UPSTREAM_DESCRIPTION_MAX_CHARS]
+
+
 def _classify_upstream_400(exc: ProviderError) -> str:
     """R9-381: the bucket of a 400 that OpenRouter reports as the upstream provider's error.
 
-    A request-fault marker SURFACES it (as any 400 of ours). Anything else falls back to the
-    next model with no same-model retry: an outage marker, and also a body with no marker
-    at all. That last choice is deliberate. A wrongly surfaced outage kills the turn with a
-    healthy model untried; a wrongly walked bad request costs one more call, then ends as
-    the next model's own rejection or :class:`AllModelsFailedError`.
+    Only a positive outage marker, with no refusal or request-fault marker, falls back to
+    the next model (with no same-model retry). Everything else SURFACES, as every 400 did
+    before: a refusal, a request fault, and a body with no marker at all. Surfacing an
+    unknown wording costs no more than before; falling back after a refusal would send the
+    prompt to another model after a moderation decision.
 
-    Logs the verdict with the upstream provider's name only, never the message (it carries
-    the upstream body).
+    Logs at INFO the verdict, the matched marker and the upstream provider's name, never
+    the message (it can echo the user's words). An unrecognised 400 also logs a short
+    description (:func:`_short_upstream_description`), so new outage wordings can be added
+    from the logs.
     """
-    message = exc.message.lower()
-    if any(marker in message for marker in _UPSTREAM_REQUEST_FAULT_MARKERS):
-        verdict, action = "request_fault", _SURFACE
-    elif any(marker in message for marker in _UPSTREAM_OUTAGE_MARKERS):
-        verdict, action = "outage", _FALLBACK_NO_RETRY
-    else:
-        verdict, action = "unrecognised", _FALLBACK_NO_RETRY
-    _LOG.info(
-        "upstream provider error reported as 400",
-        upstream_provider=exc.context.get("upstream_provider", ""),
-        provider=exc.context.get("provider", ""),
-        model=exc.context.get("model", ""),
-        verdict=verdict,
-        action=action,
-    )
+    verdict, marker = _upstream_400_verdict(exc)
+    action = _FALLBACK_NO_RETRY if verdict == "outage" else _SURFACE
+    fields: dict[str, str] = {
+        "upstream_provider": exc.context.get("upstream_provider", ""),
+        "provider": exc.context.get("provider", ""),
+        "model": exc.context.get("model", ""),
+        "verdict": verdict,
+        "marker": marker,
+        "action": action,
+    }
+    if verdict == "unrecognised":
+        fields["description"] = _short_upstream_description(exc)
+    _LOG.info("upstream provider error reported as 400", **fields)
     return action
 
 
@@ -980,7 +1062,7 @@ class MultiModelChatBackend:
             if status in _TRANSIENT_STATUS_CODES:
                 return _RETRY_THEN_FALLBACK
             # R9-381: OpenRouter passes an upstream provider's 400 through, outages
-            # included ("DEGRADED function cannot be invoked"); that is not our request.
+            # included ("DEGRADED function cannot be invoked"); only a named outage walks on.
             if status == 400 and ctx.get("upstream_provider"):  # noqa: PLR2004
                 return _classify_upstream_400(exc)
             # 400 generic / 413 payload-too-large / 422 validation → SURFACE.
@@ -1005,7 +1087,8 @@ class MultiModelChatBackend:
 
         A chain of one (R9-336) has nothing to fall back to, so it says so, and logs
         only the error's class and status: the message can carry the provider's
-        response body.
+        response body. An upstream provider's 400 (R9-381) logs its status, verdict and
+        matched marker instead of the message, for the same reason.
         """
         if len(self._backends) == 1:
             _LOG.warning(
@@ -1015,6 +1098,27 @@ class MultiModelChatBackend:
                 model=backend.model_name,
                 error_class=type(exc).__name__,
                 status_code=_status_code(exc),
+            )
+            return
+        if (
+            isinstance(exc, PersonaError)
+            and _status_code(exc) == 400  # noqa: PLR2004 (R9-381)
+            and exc.context.get("upstream_provider")
+        ):
+            # R9-381: an upstream provider's 400 carries the upstream's body, which can
+            # echo the user's words. Log the verdict and the matched marker, never the body.
+            verdict, marker = _upstream_400_verdict(exc)
+            _LOG.warning(
+                "multi_model fallback engaged",
+                tier=self._tier_name or "",
+                provider=backend.provider_name,
+                model=backend.model_name,
+                action=action,
+                error_class=type(exc).__name__,
+                status_code=400,
+                upstream_provider=exc.context.get("upstream_provider", ""),
+                verdict=verdict,
+                marker=marker,
             )
             return
         _LOG.warning(
