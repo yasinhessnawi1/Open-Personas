@@ -757,6 +757,11 @@ If that deploy ran a migration the old code cannot live with, restore the pre-de
 into an emptied database with `pg_restore` (the same commands `bin/restore.sh` uses) before
 starting the old image.
 
+**After a failed deploy, roll back before you deploy again.** The api that failed its checks
+may still run; a deploy started on top of it does not move `:previous` (it moves it only when
+the running api answers `/healthz`, R9-379) and says so, but roll back first all the same,
+so that the next deploy starts from an api that serves.
+
 **With voice running:** migration 073 (`worker_job_types`, R9-347) is one the old api can
 live with, but voice cannot live with the old api on top of it. An api from before 073 does
 not refresh that table, so within five minutes voice answers every delegated task with its
@@ -783,8 +788,27 @@ back in the same sitting ('Rolling back voice', below).
 - **Updates:** security updates install by themselves; the host never reboots by itself.
   When `/var/run/reboot-required` exists, reboot in a quiet hour (`sudo reboot`; every
   service has `restart: unless-stopped`, and Docker waits for `/srv`).
-- **Disk:** `docker system df`; old images: `docker image prune` (keeps `:current` and
-  `:previous`); build cache: `docker builder prune` after a build.
+- **Disk:** `docker system df` shows what holds the space; the images live under
+  containerd's root (`/srv/containerd`), on the same disk as the database. `bin/deploy.sh`
+  keeps it in check by itself (R9-379). Before building it measures the free space there
+  and under `/srv/open-persona`, takes the smaller, and refuses to build below
+  `OP_DEPLOY_MIN_FREE_GB` (default 15, 1 to 4 digits; set it in the environment or in the
+  host profile); it refuses as well when `docker info` fails. Short of room it first removes
+  the old images and the build cache once and measures again. After a deploy whose api
+  answered `/healthz`, and only then, it removes every `open-persona/api` image that is
+  neither `:current` nor `:previous` nor used by a container (old tags and the untagged
+  builds each deploy leaves behind) and all unused build cache (`docker builder prune -a -f`:
+  without `-a` the cache that old images still use stays). The next build is then cold: uv
+  downloads every package again, so allow extra time and network for it. On a host that also
+  runs the voice kit, `-a` empties its build cache too; its images
+  (`open-persona/voice`, `open-persona/livekit`) are never removed. Third-party images
+  (postgres, caddy, haproxy) and volumes are never touched; a removal that fails warns and
+  the deploy still succeeds. **When the guard refuses**, nothing was built or restarted and
+  the old containers still serve: see what is left with `docker system df -v` and
+  `sudo du -xsh /srv/*` (old pre-deploy dumps under `/srv/open-persona/backups` add up too),
+  free it, and deploy again. Lower the threshold for one run
+  (`OP_DEPLOY_MIN_FREE_GB=10 bin/deploy.sh`) only when you know the build fits: a full disk
+  stops Postgres.
 - **A new release:** `git -C /opt/open-persona/repo pull`, then `bin/deploy.sh`.
 - **Debugging the api process:** the api marks itself non-dumpable at start (R9-258,
   D-ORCH-11-18-g), so the built-in MCP servers, which run as the same uid, cannot read
