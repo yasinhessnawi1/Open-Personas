@@ -15,7 +15,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OP_DATA_DIR="${OP_DATA_DIR:-/srv/open-persona}"
 LIMIT="${OP_DISK_ALERT_PCT:-85}"
 docker_root="$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || echo /var/lib/docker)"
-image_root="$(image_store_root)"
+# A failing `docker info` leaves a guess here; the data tree below is watched all the same.
+image_root="$(image_store_root)" || true
 
 over=0
 for path in / "${docker_root}" "${image_root}" "${OP_DATA_DIR}" "${OP_DATA_DIR}/backups"; do

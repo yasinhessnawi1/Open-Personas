@@ -37,9 +37,15 @@ KIT = ROOT / "deploy" / "server"
 #                 (an untagged image is "<id> <none>:<none> <label>")
 #   containers    one container per line: "<id> <image id>"
 #   avail         GB free that `df --output=avail` reports
+#   avail_bytes   bytes free instead (`-BG` rounds them up, as GNU df does; `-B1` is exact)
+#   avail_data    GB free on OP_DATA_DIR, when it differs from the rest
 #   avail_after   GB free once `docker builder prune` ran (the prune freed space)
 #   pcent         percent used that `df --output=pcent` reports
-#   build_fails, curl_fails, rm_fails, prune_fails   make that step fail
+#   build_fails, curl_fails, rm_fails, prune_fails, info_fails, ps_fails, df_fails
+#                 make that step fail; df_empty: `df` succeeds and prints nothing
+#   simulate      Docker keeps state: `image tag` moves the tag, `compose build` makes a new
+#                 image and tags it :current, `compose up --remove-orphans` starts the api on
+#                 :current; with breaks_on_up as well, that new api never answers (curl fails)
 _STUB = r"""#!/usr/bin/env bash
 name="$(basename "$0")"
 printf '%s %s\n' "${name}" "$*" >> "${STUB_DIR}/calls"
@@ -49,7 +55,19 @@ case "${name}" in
     path="${*: -1}"
     printf '%s\n' "${path}" >> "${STUB_DIR}/df_paths"
     case "$*" in
-      *avail*) echo Avail; echo "$(f avail)G" ;;
+      *avail*)
+        [ -e "${STUB_DIR}/df_fails" ] && exit 1
+        [ -e "${STUB_DIR}/df_empty" ] && exit 0
+        bytes="$(f avail_bytes)"
+        [ -n "${bytes}" ] || bytes=$(( $(f avail) * 1073741824 ))
+        if [ "${path}" = "${OP_DATA_DIR:-}" ] && [ -e "${STUB_DIR}/avail_data" ]; then
+          bytes=$(( $(f avail_data) * 1073741824 ))
+        fi
+        echo Avail
+        case "$*" in
+          *-B1*) echo "${bytes}" ;;
+          *) echo "$(( (bytes + 1073741823) / 1073741824 ))G" ;;
+        esac ;;
       *pcent*) echo Use%; echo "$(f pcent)%" ;;
     esac
     exit 0 ;;
@@ -58,11 +76,35 @@ case "${name}" in
   sudo|sleep) exit 0 ;;
 esac
 # docker
+sim() { [ -e "${STUB_DIR}/simulate" ]; }
+retag() {  # retag <image id> <repo:tag>: the tag leaves whatever image had it
+  awk -v s="$1" -v d="$2" '
+    $2 == d { $2 = "<none>:<none>" }
+    $1 == s && lab == "" { lab = $3 }
+    { print }
+    END { print s, d, (lab == "" ? "open-persona" : lab) }
+  ' "${STUB_DIR}/images" > "${STUB_DIR}/images.new"
+  mv "${STUB_DIR}/images.new" "${STUB_DIR}/images"
+}
 case "$1" in
   compose)
+    if sim && [ "${*: -1}" = --remove-orphans ]; then
+      cur="$(awk '$2 == "open-persona/api:current" {print $1}' "${STUB_DIR}/images")"
+      awk -v i="${cur}" '$1 == "cid-api" { $2 = i } { print }' "${STUB_DIR}/containers" \
+        > "${STUB_DIR}/containers.new"
+      mv "${STUB_DIR}/containers.new" "${STUB_DIR}/containers"
+      [ -e "${STUB_DIR}/breaks_on_up" ] && touch "${STUB_DIR}/curl_fails"
+      exit 0
+    fi
     for a in "$@"; do
       case "${a}" in
-        build) [ -e "${STUB_DIR}/build_fails" ] && exit 1; exit 0 ;;
+        build)
+          [ -e "${STUB_DIR}/build_fails" ] && exit 1
+          if sim; then
+            n=$(( $(f builds || echo 0) + 1 )); echo "${n}" > "${STUB_DIR}/builds"
+            retag "sha256:build${n}" open-persona/api:current
+          fi
+          exit 0 ;;
         ps) echo cid-api; exit 0 ;;
         exec)
           case "$*" in
@@ -76,12 +118,13 @@ case "$1" in
     done
     exit 0 ;;
   info)
+    [ -e "${STUB_DIR}/info_fails" ] && exit 1
     case "$*" in
       *DriverStatus*) f driver ;;
       *DockerRootDir*) f docker_root ;;
     esac
     exit 0 ;;
-  ps) f containers | awk '{print $1}'; exit 0 ;;
+  ps) [ -e "${STUB_DIR}/ps_fails" ] && exit 1; f containers | awk '{print $1}'; exit 0 ;;
   inspect)
     shift
     while [ "$#" -gt 0 ]; do
@@ -95,7 +138,7 @@ case "$1" in
     exit 0 ;;
   image)
     case "$2" in
-      tag) exit 0 ;;
+      tag) sim && retag "$3" "$4"; exit 0 ;;
       ls) f images | awk '{split($2, r, ":"); print $1, r[1] ":" r[2]}'; exit 0 ;;
       inspect)
         f images | awk -v i="${*: -1}" '$1 == i {print ($3 == "-" ? "" : $3); exit}'
@@ -170,6 +213,7 @@ def _host(tmp_path: Path, *, avail: int = 40, containerd: bool = True) -> dict[s
     (state / "containers").write_text(CONTAINERS, encoding="utf-8")
     (state / "avail").write_text(f"{avail}\n", encoding="utf-8")
     (state / "pcent").write_text("50\n", encoding="utf-8")
+    (tmp_path / "data").mkdir()
     env_dir = tmp_path / "env"
     env_dir.mkdir()
     (env_dir / "caddy.env").write_text("ACME=production\n", encoding="utf-8")
@@ -315,6 +359,72 @@ def test_a_prune_that_frees_too_little_still_refuses(tmp_path: Path) -> None:
     assert _builds(calls) == []
 
 
+def test_free_space_exactly_at_the_threshold_builds(tmp_path: Path) -> None:
+    host = _host(tmp_path, avail=15)
+    result, calls = _deploy(host)
+    assert result.returncode == 0, result.stderr
+    assert _builds(calls), "15 GB free is enough for a 15 GB threshold"
+    assert not [c for c in calls[: _builds(calls)[0]] if c.startswith("docker builder prune")]
+
+
+def test_free_space_is_floored_not_rounded_up(tmp_path: Path) -> None:
+    """GNU `df -BG` rounds up: 14.5 GB free would read as 15 and pass."""
+    host = _host(tmp_path)
+    (host["state"] / "avail_bytes").write_text(f"{int(14.5 * 2**30)}\n", encoding="utf-8")
+    result, calls = _deploy(host)
+    assert result.returncode == 1, result.stderr
+    assert _builds(calls) == []
+    assert "only 14 GB free" in result.stderr
+
+
+@pytest.mark.parametrize("how", ["df_fails", "df_empty"], ids=["fails", "prints-nothing"])
+def test_a_df_that_measures_nothing_stops_with_a_clear_message(tmp_path: Path, how: str) -> None:
+    host = _host(tmp_path)
+    (host["state"] / how).touch()
+    result, calls = _deploy(host)
+    assert result.returncode == 1
+    assert _builds(calls) == []
+    assert "FAILED: could not measure the free space on" in result.stderr
+
+
+@pytest.mark.parametrize("value", ["99999", "99999999999999999999", "10G", "-1"])
+def test_the_threshold_takes_one_to_four_digits_only(tmp_path: Path, value: str) -> None:
+    host = _host(tmp_path, avail=1)
+    result, calls = _deploy(host, OP_DEPLOY_MIN_FREE_GB=value)
+    assert result.returncode == 1
+    assert _builds(calls) == []
+    assert "OP_DEPLOY_MIN_FREE_GB must be" in result.stderr
+
+
+def test_the_threshold_of_four_digits_is_taken(tmp_path: Path) -> None:
+    host = _host(tmp_path, avail=40)
+    result, calls = _deploy(host, OP_DEPLOY_MIN_FREE_GB="9999")
+    assert result.returncode == 1
+    assert "need 9999 GB" in result.stderr
+    assert _builds(calls) == []
+
+
+def test_the_guard_stops_when_docker_info_fails(tmp_path: Path) -> None:
+    """A wrong guess at where the images live could let the build fill the disk."""
+    host = _host(tmp_path, avail=40)
+    (host["state"] / "info_fails").touch()
+    result, calls = _deploy(host)
+    assert result.returncode == 1
+    assert _builds(calls) == []
+    assert "docker info" in result.stderr
+
+
+def test_the_guard_also_measures_the_data_directory(tmp_path: Path) -> None:
+    """The database lives under OP_DATA_DIR: the build must not fill that disk either."""
+    host = _host(tmp_path, avail=40)
+    (host["state"] / "avail_data").write_text("7\n", encoding="utf-8")
+    result, calls = _deploy(host)
+    assert result.returncode == 1
+    assert _builds(calls) == []
+    assert f"only 7 GB free on {host['data_dir']}" in result.stderr
+    assert str(host["containerd_root"]) in _df_paths(host)
+
+
 # --- the prune after the swap -----------------------------------------------------------
 
 
@@ -323,7 +433,11 @@ def test_old_images_and_the_build_cache_go_only_after_the_swap(tmp_path: Path) -
     result, calls = _deploy(host)
     assert result.returncode == 0, result.stderr
     up = next(i for i, c in enumerate(calls) if "compose" in c and "up -d --remove-orphans" in c)
-    healthz = _first(calls, "curl -fsS --max-time 4 http://127.0.0.1:8000/healthz")
+    healthz = next(
+        i
+        for i, c in enumerate(calls)
+        if i > up and "curl -fsS --max-time 4 http://127.0.0.1:8000/healthz" in c
+    )
     first_rm = _first(calls, "docker image rm")
     first_prune = _first(calls, "docker builder prune")
     assert first_rm > healthz > up, "images go once the new api is healthy"
@@ -395,6 +509,95 @@ def test_skip_build_never_runs_the_guard_and_still_prunes_after_the_swap(tmp_pat
     assert "sha256:ddd" in _removed(calls)
 
 
+def _with_images(host: dict[str, Path], extra: str) -> None:
+    images = host["state"] / "images"
+    images.write_text(images.read_text(encoding="utf-8") + extra, encoding="utf-8")
+
+
+def test_only_images_of_this_kit_are_removed(tmp_path: Path) -> None:
+    """Tagged or not, the voice kit's images (open-persona/voice, open-persona/livekit,
+    project open-persona-voice) and every look-alike repository are not this kit's."""
+    host = _host(tmp_path, avail=40)
+    _with_images(
+        host,
+        "sha256:v01 open-persona/voice:r9-1 open-persona-voice\n"
+        "sha256:v02 open-persona/livekit:v1.9 open-persona-voice\n"
+        "sha256:v03 open-persona/voice:current open-persona-voice\n"
+        "sha256:v04 <none>:<none> open-persona-voice\n"
+        "sha256:x01 ghcr.io/x/open-persona/api:x -\n"
+        "sha256:x02 open-persona-tools/api:x -\n"
+        "sha256:x03 <none>:<none> open-persona-tools\n"
+        "sha256:x04 open-persona/api:old open-persona\n"
+        "sha256:x04 redis:7 -\n",
+    )
+    result, calls = _deploy(host)
+    assert result.returncode == 0, result.stderr
+    removed = _removed(calls)
+    assert "sha256:ddd" in removed
+    assert "open-persona/api:r9-100" in removed
+    for kept in (
+        "open-persona/voice:r9-1",
+        "sha256:v01",
+        "open-persona/livekit:v1.9",
+        "sha256:v02",
+        "open-persona/voice:current",
+        "sha256:v04",
+        "ghcr.io/x/open-persona/api:x",
+        "open-persona-tools/api:x",
+        "sha256:x03",
+        "open-persona/api:old",
+        "sha256:x04",
+        "redis:7",
+    ):
+        assert kept not in removed, kept
+
+
+def test_the_image_tag_of_this_deploy_is_kept(tmp_path: Path) -> None:
+    host = _host(tmp_path, avail=40)
+    _with_images(host, "sha256:v09 open-persona/api:v9 open-persona\n")
+    result, calls = _deploy(host, OP_IMAGE_TAG="v9")
+    assert result.returncode == 0, result.stderr
+    assert "open-persona/api:v9" not in _removed(calls)
+    assert "sha256:v09" not in _removed(calls)
+
+
+def test_nothing_is_removed_when_the_containers_cannot_be_listed(tmp_path: Path) -> None:
+    host = _host(tmp_path, avail=40)
+    (host["state"] / "ps_fails").touch()
+    result, calls = _deploy(host)
+    assert result.returncode == 0, result.stderr
+    assert _removed(calls) == []
+    assert "the containers cannot be listed" in result.stderr
+
+
+def test_a_failed_swap_never_costs_the_last_good_image(tmp_path: Path) -> None:
+    """Deploy N swaps in a build that never answers /healthz. The operator deploys again,
+    short of space, without rolling back first: the image that last served (A, :previous
+    since deploy N) must survive, and :previous must not move to the broken build."""
+    host = _host(tmp_path, avail=40)
+    (host["state"] / "simulate").touch()
+    (host["state"] / "breaks_on_up").touch()
+    result, calls = _deploy(host)
+    assert result.returncode == 1, "the new api never answered"
+    assert _removed(calls) == []
+    images = (host["state"] / "images").read_text(encoding="utf-8")
+    assert "sha256:aaa open-persona/api:previous" in images, "deploy N kept A as :previous"
+    assert "sha256:build1 open-persona/api:current" in images
+    assert "cid-api sha256:build1" in (host["state"] / "containers").read_text(encoding="utf-8")
+
+    (host["state"] / "calls").unlink()
+    (host["state"] / "avail").write_text("6\n", encoding="utf-8")
+    (host["state"] / "avail_after").write_text("8\n", encoding="utf-8")
+    result, calls = _deploy(host)
+    assert result.returncode == 1
+    removed = _removed(calls)
+    assert "sha256:aaa" not in removed, "the last good image stays"
+    assert "open-persona/api:previous" not in removed
+    images = (host["state"] / "images").read_text(encoding="utf-8")
+    assert "sha256:aaa open-persona/api:previous" in images, ":previous still names A"
+    assert "keeping the existing open-persona/api:previous" in result.stderr
+
+
 # --- the daily disk check ---------------------------------------------------------------
 
 
@@ -412,3 +615,20 @@ def test_the_disk_check_watches_the_containerd_root(tmp_path: Path) -> None:
     assert result.returncode == 1
     assert str(host["containerd_root"]) in _df_paths(host)
     assert f"{host['containerd_root']} is 96% full" in result.stderr
+
+
+def test_the_disk_check_still_runs_when_docker_info_fails(tmp_path: Path) -> None:
+    """The daily check must not stop at an unknown image root: the data tree is still watched."""
+    host = _host(tmp_path)
+    (host["state"] / "info_fails").touch()
+    (host["state"] / "pcent").write_text("96\n", encoding="utf-8")
+    result = subprocess.run(
+        [_bash(), str(host["kit"] / "bin" / "diskcheck.sh")],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=_env(host),
+        timeout=60,
+    )
+    assert result.returncode == 1
+    assert f"{host['data_dir']} is 96% full" in result.stderr

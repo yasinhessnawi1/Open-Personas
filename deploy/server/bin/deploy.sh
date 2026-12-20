@@ -6,10 +6,11 @@
 #   2. refuse an EMPTY database: production is restored from backup first (restore.sh);
 #      migrating an empty database would create a fresh schema that the restore then
 #      refuses to overwrite
-#   3. keep the images the running containers use as :previous (the rollback)
+#   3. keep the image the running api uses as :previous (the rollback), but only when that
+#      api answers /healthz: after a failed deploy :previous stays the last good image
 #   4. refuse to build without OP_DEPLOY_MIN_FREE_GB (default 15) free where Docker keeps its
-#      images, after one safe prune; then build natively on the host (it competes with live
-#      traffic: deploy off-hours)
+#      images and on OP_DATA_DIR, after one safe prune; then build natively on the host (it
+#      competes with live traffic: deploy off-hours)
 #   5. a pg_dump BEFORE migrating (migrations are not reversible by image rollback)
 #   6. migrate: the `migrate` service runs packages/api/release.py once
 #   7. up -d, then wait for api /livez and /healthz
@@ -88,11 +89,21 @@ platform_super="$(compose exec -T postgres psql -U persona -d persona -X -q -t -
 # :previous is the image the RUNNING container uses, not whatever :current points at:
 # after a failed migrate, :current is already the new build while the old containers
 # still serve. Only a build replaces :current, so --skip-build leaves :previous alone.
+# And only an api that answers /healthz (the check of step 7) is worth rolling back to:
+# after a failed swap the running api is the broken build, and tagging it would untag the
+# last good image, which the prune then removes for good (R9-379). Then :previous stays.
+api_healthy() { curl -fsS --max-time 4 http://127.0.0.1:8000/healthz >/dev/null 2>&1; }
 if [ "${SKIP_BUILD}" = 0 ]; then
   for svc in api; do
     cid="$(compose ps -q "${svc}" 2>/dev/null || true)"
     [ -n "${cid}" ] || continue
     running="$(docker inspect --format '{{.Image}}' "${cid}")"
+    if ! api_healthy; then
+      say "WARNING: the running ${svc} (${running:7:12}) does not answer /healthz:" \
+        "keeping the existing open-persona/${svc}:previous as the rollback." \
+        "After a failed deploy, roll back first (RUNBOOK.md, 'Rolling back')."
+      continue
+    fi
     docker image tag "${running}" "open-persona/${svc}:previous"
     say "rollback image for ${svc}: ${running:7:12}"
   done
@@ -104,34 +115,52 @@ fi
 # unable to write its lock file, restarted in a loop. A new api image is about 2.2 GB and its
 # export needs room on top, so below OP_DEPLOY_MIN_FREE_GB (default 15) there is no build.
 # Measured where the images really are (lib/disk.sh image_store_root: containerd's root
-# under the containerd image store, not Docker's data-root). Short of room, the safe prune
-# runs once and the space is measured again: a disk that only holds old images and build
-# cache needs no human. The prune keeps :current, :previous (tagged in step 3 from the
-# running container) and every image a container uses, so a refused deploy still serves and
-# still rolls back.
+# under the containerd image store, not Docker's data-root) AND on OP_DATA_DIR, the
+# database's disk; the smaller counts, so a wrong guess at the image root can never let the
+# database's disk fill. When Docker cannot say where its images are, there is no build.
+# Short of room, the safe prune runs once and the space is measured again: a disk that only
+# holds old images and build cache needs no human. The prune keeps :current, :previous
+# (tagged in step 3 from the running container) and every image a container uses, so a
+# refused deploy still serves and still rolls back.
 MIN_FREE_GB="${OP_DEPLOY_MIN_FREE_GB:-15}"
 case "${MIN_FREE_GB}" in
-  '' | *[!0-9]*) die "OP_DEPLOY_MIN_FREE_GB must be a whole number of GB, not '${MIN_FREE_GB}'" ;;
+  [0-9] | [0-9][0-9] | [0-9][0-9][0-9] | [0-9][0-9][0-9][0-9]) ;;
+  *) die "OP_DEPLOY_MIN_FREE_GB must be a whole number of GB (1 to 4 digits), not '${MIN_FREE_GB}'" ;;
 esac
+# measure_free: sets free (GB) and where (the path with the least free space).
+measure_free() {
+  local path gb
+  free=""; where=""
+  for path in "${store}" "${OP_DATA_DIR}"; do
+    gb="$(free_gb "${path}")"
+    [ -n "${gb}" ] || die "could not measure the free space on ${path} (df); nothing was built"
+    if [ -z "${free}" ] || [ "${gb}" -lt "${free}" ]; then
+      free="${gb}"; where="${path}"
+    fi
+  done
+}
 if [ "${SKIP_BUILD}" = 0 ]; then
-  store="$(image_store_root)"
-  free="$(free_gb "${store}")"
-  [ -n "${free}" ] || die "could not measure the free space on ${store} (df)"
+  store="$(image_store_root)" \
+    || die "\`docker info\` failed, so where Docker keeps its images is unknown; nothing was built"
+  measure_free
+  pruned=0
   if [ "${free}" -lt "${MIN_FREE_GB}" ]; then
-    say "only ${free} GB free on ${store}, need ${MIN_FREE_GB} GB to build: removing old images and the build cache once"
+    say "only ${free} GB free on ${where}, need ${MIN_FREE_GB} GB to build: removing old images and the build cache once"
     prune_old_images
     prune_build_cache
-    free="$(free_gb "${store}")"
-    [ -n "${free}" ] || die "could not measure the free space on ${store} (df)"
+    pruned=1
+    measure_free
   fi
   if [ "${free}" -lt "${MIN_FREE_GB}" ]; then
-    die "only ${free} GB free on ${store} (the filesystem that holds Docker's images)," \
-      "need ${MIN_FREE_GB} GB (OP_DEPLOY_MIN_FREE_GB) to build; old images and the build cache" \
-      "are already pruned. See what holds the space with \`docker system df\` and \`sudo du -xsh ${store%/*}/*\`," \
-      "drop the build cache with \`docker builder prune -a -f\`, then deploy again (RUNBOOK.md, 'Disk')." \
+    tried=""
+    [ "${pruned}" = 0 ] || tried=" after one try at removing old images and the build cache (see the lines above)"
+    die "only ${free} GB free on ${where}, need ${MIN_FREE_GB} GB (OP_DEPLOY_MIN_FREE_GB)" \
+      "to build${tried}. See what holds the space with \`docker system df\`" \
+      "and \`sudo du -xsh ${where%/*}/*\`, drop the build cache with \`docker builder prune -a -f\`," \
+      "then deploy again (RUNBOOK.md, 'Disk')." \
       "Nothing was built or restarted: the running containers still serve."
   fi
-  say "${free} GB free on ${store} (need ${MIN_FREE_GB} GB)"
+  say "${free} GB free on ${where} (images under ${store}; need ${MIN_FREE_GB} GB)"
 fi
 
 # The build runs inside dockerd (BuildKit), so `nice` on this client would change
