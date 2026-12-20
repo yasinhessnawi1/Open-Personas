@@ -695,6 +695,24 @@ class TestUnrecognisedUpstream400:
         assert (primary.calls, second.calls) == (1, 0)
 
     @pytest.mark.asyncio
+    async def test_an_outage_word_outside_the_upstream_message_does_not_count(
+        self, sleeps: list[float]
+    ) -> None:
+        """Only the upstream's decoded message is classified. An outage word in another
+        field of the body (here an echo of the request) must not turn an unrecognised 400
+        into a fallback: what the user wrote would then steer the chain."""
+        raw = {
+            "error": {"message": "upstream said no, code 7781"},
+            "request": {"input": "the service is temporarily unavailable, try again"},
+        }
+        primary, second = _ScriptedTransport(_upstream_400(raw)), _ScriptedTransport(_ANSWER)
+
+        with pytest.raises(ProviderError):
+            await _chain(primary, second).chat([_user()])
+
+        assert (primary.calls, second.calls) == (1, 0)
+
+    @pytest.mark.asyncio
     async def test_an_unmarked_upstream_400_surfaces_on_the_stream_path(
         self, sleeps: list[float]
     ) -> None:
