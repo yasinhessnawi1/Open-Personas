@@ -366,6 +366,38 @@ def _should_retry_hint(exc: BaseException) -> dict[str, str]:
     return {"should_retry": value.strip().lower()}
 
 
+#: The ``error.message`` OpenRouter puts on an error of the UPSTREAM provider it routed to
+#: (R9-381). The upstream's own body rides in ``error.metadata.raw`` and its name in
+#: ``error.metadata.provider_name``.
+_OPENROUTER_UPSTREAM_MESSAGE: Final[str] = "Provider returned error"
+
+
+def _upstream_provider_hint(exc: BaseException) -> dict[str, str]:
+    """The upstream provider OpenRouter blames for a failed call, as error context.
+
+    OpenRouter reports an error of the provider it routed to as
+    ``{"message": "Provider returned error", "metadata": {"provider_name": ..., "raw":
+    ...}}`` and passes the upstream's status through, so a provider OUTAGE can arrive as a
+    400 that looks like a bad request of ours. The model chain reads
+    ``context["upstream_provider"]`` to tell the two apart (R9-381). Only the provider's
+    name is carried; the raw upstream body already rides in the exception's message. Empty
+    when the error is not in that shape.
+    """
+    body = getattr(exc, "body", None)
+    if not isinstance(body, dict):
+        return {}
+    error = body.get("error", body)
+    if not isinstance(error, dict) or error.get("message") != _OPENROUTER_UPSTREAM_MESSAGE:
+        return {}
+    metadata = error.get("metadata")
+    if not isinstance(metadata, dict) or "raw" not in metadata:
+        return {}
+    name = metadata.get("provider_name")
+    if not isinstance(name, str) or not name.strip():
+        return {}
+    return {"upstream_provider": name.strip()}
+
+
 class OpenAICompatibleBackend:
     """Async chat backend for every OpenAI-compatible provider.
 
@@ -1088,6 +1120,9 @@ class OpenAICompatibleBackend:
         status_code = getattr(exc, "status_code", None)
         if isinstance(status_code, int):
             generic_ctx["status_code"] = str(status_code)
+        # R9-381: an upstream provider's error wrapped by OpenRouter names the upstream, so
+        # the chain can walk past its outage instead of reading it as our bad request.
+        generic_ctx.update(_upstream_provider_hint(exc))
         raise ProviderError(str(exc), context=generic_ctx) from exc
 
 

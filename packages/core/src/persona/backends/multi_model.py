@@ -7,7 +7,9 @@ Protocol-compatible backend per D-20-9 / D-20-10 / D-20-12 / D-20-15:
   RETRY-THEN-FALLBACK (transient: timeouts, 5xx, 409, short rate-limits) /
   FALLBACK-NO-RETRY (semi-permanent: auth, model-missing, model-unavailable
   (R9-073a — 403 plan/entitlement denial), credit-out, long rate-limits) /
-  SURFACE (semantic: bad-request, content-policy).
+  SURFACE (semantic: bad-request, content-policy). R9-381: a 400 that OpenRouter
+  reports as an error of the UPSTREAM provider falls back with no retry, unless the
+  upstream body shows the request itself is at fault.
 * **D-20-10** — N=1 same-model retry with a 200ms ± jittered ±50% sleep
   before falling through. Wrapper is the SOLE retry decider; the SDK-level
   retry loops MUST be disabled (``max_retries=0`` on openai/anthropic SDK
@@ -141,6 +143,65 @@ _OVERLOADED_MARKERS: Final[tuple[str, ...]] = (
 )
 
 
+#: R9-381: an UPSTREAM provider's 400, as OpenRouter reports it, that shows the REQUEST is
+#: at fault. Another model would not help (a context overflow, malformed messages or tools,
+#: an invalid parameter) or must not be tried (a content filter or moderation refusal), so
+#: these SURFACE exactly as a 400 of ours does. Matched case-insensitively on the error's
+#: message, which carries the upstream's raw body inside OpenRouter's fixed envelope (none
+#: of whose words appear here). Checked before :data:`_UPSTREAM_OUTAGE_MARKERS`: a body
+#: that says both is read the careful way.
+_UPSTREAM_REQUEST_FAULT_MARKERS: Final[tuple[str, ...]] = (
+    # A content filter or moderation refusal.
+    "content filter",
+    "content_filter",
+    "content policy",
+    "content_policy",
+    "content management",
+    "moderation",
+    "flagged",
+    "safety",
+    # A context length or max tokens overflow.
+    "context length",
+    "context_length",
+    "context window",
+    "maximum context",
+    "max_tokens",
+    "max tokens",
+    "too many tokens",
+    "token limit",
+    "too long",
+    # Malformed messages or tools (the orphaned tool message of the
+    # ``supports_native_tools`` note below), or an invalid parameter.
+    "tool_call",
+    "role 'tool'",
+    "malformed",
+    "invalid",
+    "unsupported",
+    "not supported",
+    "must be",
+    "unrecognized",
+    "unknown parameter",
+)
+
+#: R9-381: words of an UPSTREAM provider saying it is down or busy (NVIDIA's "DEGRADED
+#: function cannot be invoked" was the production case). Such a 400 falls back to the next
+#: model with no same-model retry: a degraded upstream does not recover in 200 ms. Used to
+#: label the fallback in the log; an upstream 400 with neither these nor a request-fault
+#: marker falls back too (see :func:`_classify_upstream_400`).
+_UPSTREAM_OUTAGE_MARKERS: Final[tuple[str, ...]] = (
+    "degraded",
+    "unavailable",
+    "overloaded",
+    "capacity",
+    "temporarily",
+    "internal error",
+    "internal server error",
+    "cannot be invoked",
+    "try again",
+    "timed out",
+)
+
+
 def _is_overloaded_error(exc: ProviderError) -> bool:
     """Whether ``exc`` is the provider saying it is busy right now (no status attached)."""
     message = str(exc).lower()
@@ -165,6 +226,36 @@ def _is_retired_model_error(exc: ProviderError) -> bool:
         return True
     message = str(exc).lower()
     return any(marker in message for marker in _RETIRED_MODEL_MARKERS)
+
+
+def _classify_upstream_400(exc: ProviderError) -> str:
+    """R9-381: the bucket of a 400 that OpenRouter reports as the upstream provider's error.
+
+    A request-fault marker SURFACES it (as any 400 of ours). Anything else falls back to the
+    next model with no same-model retry: an outage marker, and also a body with no marker
+    at all. That last choice is deliberate. A wrongly surfaced outage kills the turn with a
+    healthy model untried; a wrongly walked bad request costs one more call, then ends as
+    the next model's own rejection or :class:`AllModelsFailedError`.
+
+    Logs the verdict with the upstream provider's name only, never the message (it carries
+    the upstream body).
+    """
+    message = exc.message.lower()
+    if any(marker in message for marker in _UPSTREAM_REQUEST_FAULT_MARKERS):
+        verdict, action = "request_fault", _SURFACE
+    elif any(marker in message for marker in _UPSTREAM_OUTAGE_MARKERS):
+        verdict, action = "outage", _FALLBACK_NO_RETRY
+    else:
+        verdict, action = "unrecognised", _FALLBACK_NO_RETRY
+    _LOG.info(
+        "upstream provider error reported as 400",
+        upstream_provider=exc.context.get("upstream_provider", ""),
+        provider=exc.context.get("provider", ""),
+        model=exc.context.get("model", ""),
+        verdict=verdict,
+        action=action,
+    )
+    return action
 
 
 @dataclass(frozen=True)
@@ -773,6 +864,8 @@ class MultiModelChatBackend:
           or quota rate limit and a Retry-After above the cap keep their bucket (their
           classes are all more specific than a generic ProviderError), and a SURFACE (a
           bad request, which is how a content filter refusal arrives) is never changed.
+          Nor is any 400: an upstream provider's 400 that falls back (R9-381) is never
+          made a same-model retry.
         """
         action = self._classify_bucket(exc)
         if not isinstance(exc, PersonaError):
@@ -784,6 +877,7 @@ class MultiModelChatBackend:
             verdict == "true"
             and action == _FALLBACK_NO_RETRY
             and (type(exc) is ProviderError or isinstance(exc, BackendTimeoutError))
+            and _status_code(exc) != 400  # noqa: PLR2004 (R9-381, see the docstring)
         ):
             return _RETRY_THEN_FALLBACK
         return action
@@ -885,6 +979,10 @@ class MultiModelChatBackend:
                 return _SURFACE
             if status in _TRANSIENT_STATUS_CODES:
                 return _RETRY_THEN_FALLBACK
+            # R9-381: OpenRouter passes an upstream provider's 400 through, outages
+            # included ("DEGRADED function cannot be invoked"); that is not our request.
+            if status == 400 and ctx.get("upstream_provider"):  # noqa: PLR2004
+                return _classify_upstream_400(exc)
             # 400 generic / 413 payload-too-large / 422 validation → SURFACE.
             return _SURFACE
         # A statusless body that SAYS it is busy is transient: retry once, then walk the
