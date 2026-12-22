@@ -39,10 +39,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from persona.logging import get_logger
-from sqlalchemy import select, text
+from sqlalchemy import delete, select, text
 
 from persona_api.db.models import erasures as erasures_t
 from persona_api.db.models import personas as personas_t
+from persona_api.db.models import tool_audit_events as tool_audit_events_t
 from persona_api.db.models import users as users_t
 from persona_api.services.erasure_audit import (
     rekey_persona_log_in_place,
@@ -63,6 +64,7 @@ __all__ = [
     "legacy_persona_ids",
     "main",
     "owner_candidates",
+    "remove_erased_tool_audit",
     "sees_every_row",
     "sweep_legacy_audit_files",
 ]
@@ -378,6 +380,78 @@ def sweep_legacy_audit_files(
         else:
             counts["scrubbed_unknown_owner"] += 1
     return LegacySweepCounts(**counts)
+
+
+#: At most this many ids in one ``IN`` list: an audit root can hold more than a bind allows.
+_CHUNK = 500
+
+
+def _tool_log_ids(audit_root: Path) -> list[str]:
+    """Every persona id that names a tool log. Never ``_cli``, a store log or a foreign name."""
+    if not audit_root.is_dir():
+        return []
+    found: set[str] = set()
+    for entry in audit_root.iterdir():
+        stem = entry.name[: -len(_TOOLS)]
+        if entry.name.endswith(_TOOLS) and is_persona_id(stem) and entry.is_file():
+            found.add(stem)
+    return sorted(found)
+
+
+def _erased_in_chunks(engine: Engine, ids: list[str]) -> list[str]:
+    return [
+        pid
+        for i in range(0, len(ids), _CHUNK)
+        for pid in _erased_before(engine, ids[i : i + _CHUNK])
+    ]
+
+
+def remove_erased_tool_audit(engine: Engine, audit_root: Path | None) -> dict[str, int]:
+    """The tool audit of every persona whose erasure is complete, in both backends (R9-383).
+
+    The erasure removes it, but a tool still running when the row went (an avatar generation)
+    audits its outcome when it ends, after the erasure if it ends late enough. This is the
+    periodic backstop for that, and it cleans what was left before it existed. Only a persona
+    with no row whose persona erasure is complete, and none open, is touched (the same test as
+    the R9-291 backlog); only its ``{persona}.tools.jsonl`` and its ``tool_audit_events`` rows.
+
+    Refuses (``refused=1``, nothing changed) on an engine that cannot see every row: under row
+    level security a live persona looks gone (review H1). Counts only, never an id.
+    """
+    if not sees_every_row(engine):
+        return {"tool_logs": 0, "tool_audit_events": 0, "refused": 1}
+    removed = 0
+    if audit_root is not None:
+        for pid in _erased_in_chunks(engine, _tool_log_ids(audit_root)):
+            removed += _remove_tool_log(audit_root, pid)
+    # Driven from the erasures side (review finding 3): one EXISTS probe on the persona_id
+    # index per complete erasure, so the cost follows the erasures, not the table's size. The
+    # other conditions (none open, no persona row) are checked by ``_erased_in_chunks``.
+    with engine.connect() as conn:
+        audited = sorted(
+            str(pid)
+            for pid in conn.execute(
+                select(erasures_t.c.subject_id)
+                .distinct()
+                .where(
+                    erasures_t.c.subject_kind == SubjectKind.PERSONA.value,
+                    erasures_t.c.state == ErasureState.COMPLETE.value,
+                    select(tool_audit_events_t.c.persona_id)
+                    .where(tool_audit_events_t.c.persona_id == erasures_t.c.subject_id)
+                    .exists(),
+                )
+            ).scalars()
+        )
+    rows = 0
+    erased = _erased_in_chunks(engine, audited)
+    for i in range(0, len(erased), _CHUNK):
+        with engine.begin() as conn:
+            rows += conn.execute(
+                delete(tool_audit_events_t).where(
+                    tool_audit_events_t.c.persona_id.in_(erased[i : i + _CHUNK])
+                )
+            ).rowcount
+    return {"tool_logs": removed, "tool_audit_events": rows, "refused": 0}
 
 
 def run_legacy_sweep_logged(engine: Engine, audit_root: Path | None) -> None:

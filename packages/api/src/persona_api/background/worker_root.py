@@ -1915,7 +1915,9 @@ def start_in_process_worker(
         )
 
     erase_sweep = (
-        build_persona_erase_sweep(platform_engine) if platform_engine is not None else None
+        build_persona_erase_sweep(platform_engine, audit_root=Path(config.audit_root))
+        if platform_engine is not None
+        else None
     )
 
     def _on_drain() -> None:

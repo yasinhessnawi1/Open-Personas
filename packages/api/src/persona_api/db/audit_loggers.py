@@ -56,6 +56,10 @@ class PostgresToolAuditLogger:
     One atomic INSERT per event; ``persona_id`` is nullable (CLI sessions carry
     no persona). Like the JSONL impl, a failed ``emit`` raises
     :class:`AuditWriteError`.
+
+    Unlike the JSONL impl it has no ``forget``: it runs on the request role, which may only
+    insert here. An erased persona's rows are removed on the platform engine by the erasure
+    (its rows and late_writes steps) and by the periodic erase sweep (R9-383).
     """
 
     def __init__(self, engine: Engine) -> None:

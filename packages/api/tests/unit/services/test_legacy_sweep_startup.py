@@ -30,13 +30,18 @@ def _state(**extra: Any) -> SimpleNamespace:  # noqa: ANN401
     )
 
 
+#: What the startup task built its sweep with.
+given: dict[str, Any] = {}
+
+
 @pytest.fixture
 def ran(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    given.clear()
     order: list[str] = []
 
     class _Sweep:
-        def __init__(self, **_kwargs: Any) -> None:  # noqa: ANN401
-            pass
+        def __init__(self, **kwargs: Any) -> None:  # noqa: ANN401
+            given.update(kwargs)
 
         def __call__(self) -> int:
             order.append("resume")
@@ -63,6 +68,14 @@ def test_the_sweep_runs_where_the_ledger_is_known_writable(ran: list[str]) -> No
     _one_pass(_state(erasure_ledger_writable=True))
 
     assert "legacy sweep" in ran
+
+
+@pytest.mark.usefixtures("ran")
+def test_the_inline_sweep_is_given_the_audit_root() -> None:
+    """R9-383 review finding 4 (M12): without it the tool audit backstop never runs inline."""
+    _one_pass(_state(erasure_ledger_writable=True))
+
+    assert given.get("audit_root") == Path("audit")
 
 
 def test_the_sweep_does_not_run_where_the_ledger_cannot_be_written(ran: list[str]) -> None:

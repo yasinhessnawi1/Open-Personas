@@ -62,7 +62,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from persona.billing import BillingConfig, credits_charged
 from persona.imagegen import (
@@ -754,6 +754,18 @@ def _emit_avatar_audit(
     )
 
 
+@runtime_checkable
+class _ToolAuditForgetter(Protocol):
+    """A tool audit logger that can remove a persona's events: the JSONL one only.
+
+    The Postgres one has no ``forget``: the request role it runs on may only insert into
+    ``tool_audit_events``. Those rows are removed by the erasure and the erase sweep, on the
+    platform engine (R9-383).
+    """
+
+    def forget(self, persona_id: str) -> int: ...
+
+
 class ImagegenAvatarGenerator:
     """The real :class:`~persona_api.jobs.handlers.avatar.AvatarGenerator` (R9-013).
 
@@ -809,8 +821,18 @@ class ImagegenAvatarGenerator:
         self._image_credit_floor = image_credit_floor
 
     def discard(self, *, persona_id: str, owner_id: str) -> None:
-        """Remove everything stored for a persona that was deleted during its generation."""
-        self._file_storage.delete_prefix(persona_prefix(owner_id, persona_id))
+        """Remove everything stored for a persona that was deleted during its generation.
+
+        Its stored objects, and its JSONL tool log, which :func:`generate_avatar` writes on every
+        outcome and which the erasure may already have removed (R9-383). On the Postgres tool
+        audit backend this removes no rows: the erasure's late_writes step and the erase sweep
+        do, on the platform engine.
+        """
+        try:
+            self._file_storage.delete_prefix(persona_prefix(owner_id, persona_id))
+        finally:
+            if isinstance(self._audit_logger, _ToolAuditForgetter):
+                self._audit_logger.forget(persona_id)
 
     async def generate(
         self, *, persona_id: str, owner_id: str, yaml_str: str, billing_key: str

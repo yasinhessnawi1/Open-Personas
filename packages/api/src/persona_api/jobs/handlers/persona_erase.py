@@ -47,6 +47,7 @@ from persona_api.services.erasure_service import (
     PersonaEraseDeps,
     erase_persona,
 )
+from persona_api.services.legacy_audit_sweep import remove_erased_tool_audit
 from persona_api.workspace_paths import is_persona_id
 
 if TYPE_CHECKING:
@@ -351,8 +352,11 @@ class PersonaEraseSweep:
         grace: timedelta = RESUME_GRACE,
         find_leftovers: Callable[..., list[tuple[str, str]]] = erased_personas_in_graph,
         clock: Callable[[], datetime] = _utcnow,
+        audit_root: Path | None = None,
     ) -> None:
         self._engine = engine
+        self._audit_root = audit_root
+        self._tool_audit_refused = False
         self._run = run
         self._grace = grace
         self._reported: set[str] = set()
@@ -374,6 +378,7 @@ class PersonaEraseSweep:
         self._claim_abandoned_creates()
         resumed = resume_persona_erasures(engine=self._engine, run=self._run, grace=self._grace)
         self._graph_backstop()
+        self._tool_audit_backstop()
         for erasure in stalled_persona_erasures(self._engine, now=self._clock()):
             if erasure.id in self._reported:
                 continue
@@ -489,6 +494,39 @@ class PersonaEraseSweep:
                 continue
             self._done(key, counts)
 
+    def _tool_audit_backstop(self) -> None:
+        """Remove the tool audit an erased persona was given after its erasure (R9-383).
+
+        A tool running when the row went audits its outcome when it ends; the erasure's
+        late_writes step catches it only if it ends first. Runs where the sweep was given the
+        audit root (the worker's and the inline sweep). Refused, with one OPERATOR ALERT per
+        process, on an engine that cannot see every row. A failure is logged and does not stop
+        the stall alerts.
+        """
+        if self._audit_root is None:
+            return
+        try:
+            counts = remove_erased_tool_audit(self._engine, self._audit_root)
+        except Exception as exc:  # noqa: BLE001 - logged; the sweep goes on to its alerts
+            _log.error("tool audit backstop failed error={err}", err=type(exc).__name__)
+            return
+        if counts["refused"]:
+            if not self._tool_audit_refused:
+                self._tool_audit_refused = True
+                _log.error(
+                    "OPERATOR ALERT: tool audit backstop refused: its database role is neither "
+                    "a superuser nor BYPASSRLS, so it cannot tell a live persona from an erased "
+                    "one; nothing was changed"
+                )
+            return
+        if counts["tool_logs"] or counts["tool_audit_events"]:
+            _log.warning(
+                "tool audit backstop removed what erased personas were given late "
+                "tool_logs={logs} tool_audit_events={rows}",
+                logs=counts["tool_logs"],
+                rows=counts["tool_audit_events"],
+            )
+
     def _done(self, key: tuple[str, str], counts: dict[str, int]) -> None:
         with self._state:
             self._retry.discard(key)
@@ -596,10 +634,13 @@ class PersonaEraseSweep:
             )
 
 
-def build_persona_erase_sweep(platform_engine: Engine) -> PersonaEraseSweep:
+def build_persona_erase_sweep(
+    platform_engine: Engine, *, audit_root: Path | None = None
+) -> PersonaEraseSweep:
     """The worker's sweep: resumes go to the queue on the platform engine."""
     queue = JobQueue(platform_engine)
     return PersonaEraseSweep(
         engine=platform_engine,
         run=lambda erasure, token: enqueue_persona_erase(queue, erasure, token=token),
+        audit_root=audit_root,
     )
