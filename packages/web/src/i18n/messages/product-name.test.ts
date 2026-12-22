@@ -1,7 +1,7 @@
 /**
- * The product is called "Open Personas", plural. This pins the name in the two places a
- * person reads it first: every message catalogue and the web app manifest. A singular
- * "Open Persona" (not followed by an "s") fails here.
+ * The product is called "Open Personas", plural. This pins the name in every message
+ * catalogue, the web app manifest and the names written straight into a component. A
+ * singular "Open Persona" (not followed by an "s") fails here.
  */
 
 import { readdirSync, readFileSync } from "node:fs";
@@ -28,6 +28,20 @@ describe("product name", () => {
     const text = JSON.stringify(manifest());
     expect(text).not.toMatch(SINGULAR);
     expect(manifest().name).toBe("Open Personas");
-    expect(manifest().short_name).toBe("Open Personas");
+    // A home screen label: longer than 12 characters is cut, back to the singular.
+    expect(manifest().short_name).toBe("Personas");
+  });
+
+  it("no component writes Open Persona without the s", () => {
+    const src = join(messagesDir, "..", "..");
+    const components = readdirSync(src, {
+      recursive: true,
+      encoding: "utf8",
+    }).filter((f) => f.endsWith(".tsx"));
+    const text = (f: string) => readFileSync(join(src, f), "utf8");
+    expect(components.some((f) => text(f).includes("Open Personas"))).toBe(
+      true,
+    );
+    expect(components.filter((f) => SINGULAR.test(text(f)))).toEqual([]);
   });
 });

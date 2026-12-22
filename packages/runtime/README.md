@@ -100,8 +100,8 @@ pip install persona-runtime          # pulls in persona-core
 Python 3.11 or newer. For workspace development from the monorepo:
 
 ```bash
-git clone https://github.com/yasinhessnawi1/Open-Personas-ai.git
-cd Open-Persona
+git clone https://github.com/yasinhessnawi1/Open-Personas.git
+cd Open-Personas
 uv sync --all-packages
 ```
 

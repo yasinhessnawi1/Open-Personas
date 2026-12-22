@@ -13,7 +13,8 @@ import type { MetadataRoute } from "next";
 export default function manifest(): MetadataRoute.Manifest {
   return {
     name: "Open Personas",
-    short_name: "Open Personas",
+    // The home screen cuts a label at about 12 characters; the full name has 13.
+    short_name: "Personas",
     description:
       "Build and run typed-memory AI personas with a tier-routed runtime.",
     start_url: "/",
