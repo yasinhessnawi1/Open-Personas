@@ -1,4 +1,4 @@
-# Open Persona observability dashboards
+# Open Personas observability dashboards
 
 Three committed Grafana dashboards that read straight from the live `persona-api`
 Postgres. System health was a gap for a while, because the earlier schema couldn't

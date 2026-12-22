@@ -1,1 +1,1 @@
-Open Persona — build and run typed-memory AI personas with a tier-routed runtime.
+Open Personas: build and run typed-memory AI personas with a tier-routed runtime.

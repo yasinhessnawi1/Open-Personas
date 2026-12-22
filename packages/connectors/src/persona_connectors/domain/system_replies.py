@@ -33,7 +33,7 @@ NO_ACTIVE_TO_RESET_MESSAGE = (
     "There's no active conversation to reset — just message a persona by name to start."
 )
 NO_PERSONAS_MESSAGE = (
-    "You don't have any personas yet. Create one in your Open Persona web app, "
+    "You don't have any personas yet. Create one in your Open Personas web app, "
     "then come back here and message it by name."
 )
 

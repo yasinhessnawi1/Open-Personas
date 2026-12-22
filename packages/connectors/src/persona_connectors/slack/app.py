@@ -53,7 +53,7 @@ _LINKED_HTML = (
 _FAILED_HTML = (
     "<html><body><h3>That link didn't work.</h3>"
     "<p>It may have expired or already been used — generate a fresh link from your "
-    "Open Persona settings and try again.</p></body></html>"
+    "Open Personas settings and try again.</p></body></html>"
 )
 
 

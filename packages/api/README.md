@@ -1,8 +1,8 @@
 # persona-api
 
-> The hosted FastAPI service for Open Persona. REST and SSE over the typed memory runtime.
+> The hosted FastAPI service for Open Personas. REST and SSE over the typed memory runtime.
 
-`persona-api` is **layer 2** of the [Open Persona](../../README.md) stack: the
+`persona-api` is **layer 2** of the [Open Personas](../../README.md) stack: the
 HTTP composition root that exposes [`persona-core`](../core/README.md) and
 [`persona-runtime`](../runtime/README.md) over a REST plus Server Sent Events
 surface. It owns transport, persistence, auth, and the per edition commercial
@@ -266,6 +266,6 @@ license** from the rights holder. The engine it composes
 
 ## Links
 
-- [Open Persona root README](../../README.md)
+- [Open Personas root README](../../README.md)
 - [`persona-core`](../core/README.md) · [`persona-runtime`](../runtime/README.md) · [`persona-voice`](../voice/README.md) · [`persona-web`](../web/README.md)
 - [CHANGELOG](CHANGELOG.md)

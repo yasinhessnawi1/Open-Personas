@@ -213,7 +213,7 @@ FIXTURES: tuple[tuple[str, bool], ...] = (
         False,
     ),
     (
-        "It is part of the MIT licensed Open Persona engine\n"
+        "It is part of the MIT licensed Open Personas engine\n"
         "(`persona-core` / `persona-runtime` / `persona-voice`); the application layer\n"
         "(`persona-api` / `persona-web`) is separately licensed\n"
         "PolyForm Noncommercial 1.0.0 (source-available, noncommercial).",

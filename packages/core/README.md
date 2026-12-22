@@ -5,7 +5,7 @@
 
 **License:** [MIT](LICENSE). Free for any use, including commercial.
 
-`persona-core` is the foundation of [Open Persona](../../README.md): the
+`persona-core` is the foundation of [Open Personas](../../README.md): the
 openly licensed engine every other package builds on, and the one package that
 depends on nothing else in the project.
 
@@ -278,7 +278,7 @@ turn logging), compose `persona-core` with
 
 ## Architecture role
 
-`persona-core` is the bottom layer of the Open Persona stack and the source
+`persona-core` is the bottom layer of the Open Personas stack and the source
 available foundation. A persona is a YAML document; the schema, the typed memory
 stores, the model provider adapters, and the tool and skill machinery all live
 here. [`persona-runtime`](../runtime/README.md) composes the orchestration loop on
@@ -303,13 +303,13 @@ uv run ruff check packages/core
 ## License
 
 `persona-core` is licensed under the **MIT License**, free for any use including
-commercial. See [LICENSE](LICENSE). The application layer of Open Persona
+commercial. See [LICENSE](LICENSE). The application layer of Open Personas
 (`persona-api`, `persona-web`) is separately licensed PolyForm Noncommercial
 1.0.0; see the [root README](../../README.md) for the full per package table.
 
 ## Links
 
-- [Open Persona root README](../../README.md)
+- [Open Personas root README](../../README.md)
 - [`persona-runtime`](../runtime/README.md), the conversation and agentic engine
 - [`persona-voice`](../voice/README.md), the real time voice trunk
 - [CHANGELOG](CHANGELOG.md)

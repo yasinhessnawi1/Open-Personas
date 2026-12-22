@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to Open Persona are recorded here.
+All notable changes to Open Personas are recorded here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 The project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
@@ -68,6 +68,12 @@ Per-spec entries are added by the close-out phase of each spec.
   never printed: the line says `withheld` or `malformed` instead.
 
 ### Changed
+- **The product is called Open Personas everywhere you read it.** The web app (page titles,
+  sign-in, the install name, the lockups and their alt text), the emails and chat replies
+  your personas send (mail now reads "Astrid via Open Personas"), the name shown on an app
+  provider's consent page, the startup messages of a self-hosted install, the dashboards and
+  the READMEs all say Open Personas. The settings page links to the renamed GitHub repository.
+  Package, image, path and variable names are unchanged, so nothing needs migrating.
 - **Before you buy a plan or a credit pack, you ask for it to start right away, and you are
   told you can still withdraw within 14 days.** A required box on the Billing page states
   the rule: a credit pack is refunded for its unused credits, and a plan pro rata, by

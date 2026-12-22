@@ -74,7 +74,7 @@ def build_link_instruction(platform: str) -> str:
     """
     return (
         f"I don't recognise this {platform} account yet. To reach your own personas "
-        f"here, link this {platform} account from your Open Persona web app settings. "
+        f"here, link this {platform} account from your Open Personas web app settings. "
         f"Once it's linked, just message a persona by name to start."
     )
 

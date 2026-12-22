@@ -566,7 +566,7 @@ export function CommandPalette({ data }: { data: SidebarData }) {
               </kbd>
               {t("footerPersona")}
             </span>
-            <span className="ml-auto font-heading">Open Persona</span>
+            <span className="ml-auto font-heading">Open Personas</span>
           </div>
         </Dialog.Popup>
       </Dialog.Portal>

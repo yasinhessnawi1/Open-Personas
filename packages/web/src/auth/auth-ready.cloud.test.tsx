@@ -119,7 +119,7 @@ describe("SignIn — post-logout reset window", () => {
     expect(() => render(<SignIn />)).not.toThrow();
     expect(screen.getByRole("status")).toBeInTheDocument();
     // Brand shell is still present (calm loading, never a blank canvas).
-    expect(screen.getAllByAltText("Open Persona").length).toBeGreaterThan(0);
+    expect(screen.getAllByAltText("Open Personas").length).toBeGreaterThan(0);
   });
 
   it("renders the real form once the signal is ready", () => {

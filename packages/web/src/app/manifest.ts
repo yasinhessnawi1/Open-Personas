@@ -5,15 +5,15 @@ import type { MetadataRoute } from "next";
  *
  * Wires the brand PWA icons (`public/brand/icon-192.png` + `icon-512.png`,
  * generated from the vector mark) so installed/home-screen surfaces use the
- * Open Persona mark. Theme/background colours are intentionally omitted here:
+ * Open Personas mark. Theme/background colours are intentionally omitted here:
  * the app is theme-aware (light/dark via next-themes) and the F1/F2 token
  * system owns colour — hard-coding a single manifest theme colour would fight
  * that. Name + description mirror the root metadata.
  */
 export default function manifest(): MetadataRoute.Manifest {
   return {
-    name: "Open Persona",
-    short_name: "Open Persona",
+    name: "Open Personas",
+    short_name: "Open Personas",
     description:
       "Build and run typed-memory AI personas with a tier-routed runtime.",
     start_url: "/",
