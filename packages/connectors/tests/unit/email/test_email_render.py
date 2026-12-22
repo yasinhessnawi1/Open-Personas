@@ -15,7 +15,7 @@ _ASTRID = PersonaIdentityTag(persona_id="astrid", display_name="Astrid", visual_
 
 def test_render_from_puts_the_persona_in_the_display_name() -> None:
     assert (
-        render_from(_ASTRID, address="inbound@x.com") == "Astrid via Open Persona <inbound@x.com>"
+        render_from(_ASTRID, address="inbound@x.com") == "Astrid via Open Personas <inbound@x.com>"
     )
 
 
@@ -23,7 +23,7 @@ def test_render_from_rfc_quotes_a_display_name_with_a_comma() -> None:
     """A comma in a display-name must be quoted or it reads as two addresses (formataddr)."""
     tag = PersonaIdentityTag(persona_id="p", display_name="Smith, John", visual_ref=None)
     rendered = render_from(tag, address="inbound@x.com")
-    assert rendered == '"Smith, John via Open Persona" <inbound@x.com>'
+    assert rendered == '"Smith, John via Open Personas" <inbound@x.com>'
 
 
 def test_reply_subject_adds_a_single_re() -> None:

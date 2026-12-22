@@ -242,7 +242,7 @@ class CommunityImporter:
             "versions in a shape that cannot be settled without guessing which is right, so "
             "it was not imported, and nothing in that folder has been changed. To start now "
             f"without the old store's saved memories, move the folder {folder} somewhere else "
-            "and start Open Persona again: your personas and conversations still come across, "
+            "and start Open Personas again: your personas and conversations still come across, "
             "and the folder stays as a copy. To keep those memories instead, leave the folder "
             "where it is and report this, with the line below, at "
             f"{_ISSUES_URL}. Not imported: {unit_id}."

@@ -70,5 +70,5 @@ reshape.
 
 ---
 
-Part of [Open Persona](../../README.md). See the root README for the full product
+Part of [Open Personas](../../README.md). See the root README for the full product
 tour and quick start.

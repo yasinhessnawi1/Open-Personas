@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 100" width="360" height="100" role="img" aria-label="Open Persona">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 376 100" width="376" height="100" role="img" aria-label="Open Personas">
 <g><defs>
   <radialGradient id="core_t" cx="40%" cy="36%" r="72%"><stop offset="0%" stop-color="#ffc4ab"></stop><stop offset="40%" stop-color="#f06b41"></stop><stop offset="100%" stop-color="#cc4222"></stop></radialGradient>
   <radialGradient id="depth_t" cx="36%" cy="30%" r="85%"><stop offset="0%" stop-color="#fff" stop-opacity="0.08"></stop><stop offset="55%" stop-color="#fff" stop-opacity="0"></stop><stop offset="100%" stop-color="#000" stop-opacity="0"></stop></radialGradient>
@@ -11,5 +11,5 @@
   <circle cx="50" cy="50" r="37" fill="none" stroke="#f0e2cf" stroke-opacity="0.7" stroke-width="1.5"></circle>
   <g><line x1="50" y1="50" x2="58.96" y2="17.08" stroke="#2bb6aa" stroke-opacity="0.5" stroke-width="1"></line><line x1="50" y1="50" x2="14.64" y2="50.35" stroke="#5bb05a" stroke-opacity="0.5" stroke-width="1"></line><line x1="50" y1="50" x2="86.43" y2="44.16" stroke="#8f8bf2" stroke-opacity="0.5" stroke-width="1"></line><line x1="50" y1="50" x2="57.76" y2="83.74" stroke="#e873a6" stroke-opacity="0.5" stroke-width="1"></line></g><circle cx="58.96" cy="17.08" r="3.6" fill="#2bb6aa"></circle><circle cx="58.96" cy="17.08" r="3.6" fill="none" stroke="#1c1813" stroke-width="0.8"></circle><circle cx="14.64" cy="50.35" r="3.1" fill="#5bb05a"></circle><circle cx="14.64" cy="50.35" r="3.1" fill="none" stroke="#1c1813" stroke-width="0.8"></circle><circle cx="86.43" cy="44.16" r="3.1" fill="#8f8bf2"></circle><circle cx="86.43" cy="44.16" r="3.1" fill="none" stroke="#1c1813" stroke-width="0.8"></circle><circle cx="57.76" cy="83.74" r="3.1" fill="#e873a6"></circle><circle cx="57.76" cy="83.74" r="3.1" fill="none" stroke="#1c1813" stroke-width="0.8"></circle>
   <g filter="url(#glow_t)"><circle cx="50" cy="50" r="8" fill="url(#core_t)"></circle></g>
-  <circle cx="48" cy="47.6" r="2" fill="#fff" opacity="0.5"></circle></g><text x="112" y="58" font-family="Fraunces, Georgia, serif" font-weight="600" font-size="34" letter-spacing="-0.6" fill="#f0e6d8">Open Persona</text>
+  <circle cx="48" cy="47.6" r="2" fill="#fff" opacity="0.5"></circle></g><text x="112" y="58" font-family="Fraunces, Georgia, serif" font-weight="600" font-size="34" letter-spacing="-0.6" fill="#f0e6d8">Open Personas</text>
 </svg>

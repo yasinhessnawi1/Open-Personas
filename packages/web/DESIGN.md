@@ -1,4 +1,4 @@
-# Open Persona Design Language
+# Open Personas Design Language
 
 > The design-language source of truth for `persona-web`. Short, load-bearing.
 > If you are about to add a colour, a font size, a shadow, a motion, or any

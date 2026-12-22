@@ -1,6 +1,6 @@
 {
   "app": {
-    "name": "Open Persona",
+    "name": "Open Personas",
     "tagline": "Typed-memory AI personas with a tier-routed runtime.",
     "personaFallback": "Persona",
     "description": "Build and run typed-memory AI personas with a tier-routed runtime.",
@@ -34,14 +34,14 @@
     }
   },
   "scaffold": {
-    "title": "Open Persona web app",
+    "title": "Open Personas web app",
     "subtitle": "Scaffold is live. Auth, personas, chat, runs, and authoring land in the spec-09 tasks.",
     "cta": "View personas"
   },
   "home": {
     "title": "Home",
     "subtitle": "Your typed-memory agents, ready when you are.",
-    "subtitleNew": "Welcome to Open Persona. Let's build your first agent.",
+    "subtitleNew": "Welcome to Open Personas. Let's build your first agent.",
     "create": "New persona",
     "jumpBackIn": "Jump back in",
     "manageAll": "Manage all personas",
@@ -1656,7 +1656,7 @@
       "disable": "Disable for this persona"
     },
     "tier": {
-      "vetted": "Vetted · reviewed by Open Persona",
+      "vetted": "Vetted · reviewed by Open Personas",
       "community": "Community · hand-picked, not formally reviewed",
       "thirdParty": "Third-party · from {source}",
       "builtin": "Built-in",
@@ -1668,7 +1668,7 @@
       "sourceCommit": "From {project} @ {commit}"
     },
     "consent": {
-      "disclosure": "This speciality is instructions your persona will follow: {tier} content from {source} that Open Persona hasn't reviewed. Most specialities are helpful, but because one could include hidden instructions that steer your persona in ways you didn't intend, enable it only if you trust the source. You can disable it anytime.",
+      "disclosure": "This speciality is instructions your persona will follow: {tier} content from {source} that Open Personas hasn't reviewed. Most specialities are helpful, but because one could include hidden instructions that steer your persona in ways you didn't intend, enable it only if you trust the source. You can disable it anytime.",
       "regate": "This speciality changed since you enabled it. Review it and enable again to keep it active.",
       "deferred": "You'll confirm consent after saving this persona.",
       "grant": "Enable, I trust this source",
@@ -1937,7 +1937,7 @@
     },
     "signIn": {
       "title": "Welcome back",
-      "startSubtitle": "Sign in to continue to Open Persona.",
+      "startSubtitle": "Sign in to continue to Open Personas.",
       "passwordSubtitle": "Enter your password to continue.",
       "continue": "Continue",
       "continuing": "Continuing…",
@@ -1946,7 +1946,7 @@
       "change": "Change",
       "forgot": "Forgot password?",
       "passwordPlaceholder": "Enter your password",
-      "newHere": "New to Open Persona?",
+      "newHere": "New to Open Personas?",
       "createAccount": "Create an account",
       "mfaTitle": "Verify it's you",
       "mfaBody": "Enter the 6-digit code we sent to <em>{email}</em>.",

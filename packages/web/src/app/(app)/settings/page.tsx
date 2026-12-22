@@ -382,7 +382,7 @@ export default async function SettingsPage() {
               data-slot="settings-links"
             >
               <AboutLink
-                href="https://github.com/yasinhessnawi1/Open-Persona"
+                href="https://github.com/yasinhessnawi1/Open-Personas"
                 label={t("github")}
               >
                 <GithubMark className="size-3.5" />

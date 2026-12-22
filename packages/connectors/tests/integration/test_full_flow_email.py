@@ -229,7 +229,7 @@ def _post(app: FastAPI, payload: dict[str, Any], *, auth: str | None = _BASIC) -
 
 def _persona_sends(stub: _PostmarkStub) -> list[dict[str, Any]]:
     """Sends whose From carries a persona display-name (not the bot/system voice)."""
-    return [s for s in stub.sends if "via Open Persona" in s.get("From", "")]
+    return [s for s in stub.sends if "via Open Personas" in s.get("From", "")]
 
 
 # --- B1: bad auth rejected before parse ------------------------------------
@@ -280,7 +280,7 @@ async def test_authentic_linked_inbound_drives_a_threaded_reply(
     assert len(sends) == 1
     send = sends[0]
     assert send["To"] == "bob@example.com"  # replied to the sender's address
-    assert send["From"] == "Astrid via Open Persona <inbound@personas.app>"  # author-affordance
+    assert send["From"] == "Astrid via Open Personas <inbound@personas.app>"  # author-affordance
     assert send["Subject"] == "Re: Deposit dispute"  # single Re:, threads in the client
     assert send["TextBody"] == "Hi, I'm here."
     header_names = {h["Name"]: h["Value"] for h in send.get("Headers", [])}
@@ -460,7 +460,7 @@ async def test_cross_tenant_isolation_a_cannot_reach_b(
     # The isolation invariant: EVERY persona reply A elicits is A's own Astrid — NEVER B's Bob.
     persona = _persona_sends(stub)
     assert persona, "A reached its own persona"
-    assert all(s["From"].startswith("Astrid via Open Persona") for s in persona)
+    assert all(s["From"].startswith("Astrid via Open Personas") for s in persona)
     assert not any("Bob" in s.get("From", "") for s in stub.sends)  # B's persona never reached
 
     # Concretely: under user_a's scope the app engine sees ONLY A's identity rows.
