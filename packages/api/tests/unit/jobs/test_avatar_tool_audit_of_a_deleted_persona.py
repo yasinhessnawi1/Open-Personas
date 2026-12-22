@@ -362,3 +362,165 @@ def test_the_jsonl_forget_removes_that_persona_only(tmp_path: Path) -> None:
     assert sorted(p.name for p in tmp_path.iterdir()) == sorted(
         ["_cli.tools.jsonl", f"{_OTHER}.tools.jsonl", f"{_PERSONA}.jsonl"]
     )
+
+
+def test_the_jsonl_forget_counts_only_a_file_it_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review finding 5: another process removed the log between a check and the unlink."""
+    logger = JSONLToolAuditLogger(tmp_path)
+    monkeypatch.setattr(type(tmp_path), "exists", lambda _self: True)
+
+    assert logger.forget(_PERSONA) == 0
+
+
+# --- the generator's discard ---------------------------------------------------------------
+
+
+class _BrokenStorage(LocalFileStorage):
+    def delete_prefix(self, prefix: str) -> int:
+        msg = "the object store went away"
+        raise OSError(msg)
+
+
+def test_the_tool_log_is_forgotten_when_removing_the_stored_objects_fails(
+    tmp_path: Path,
+) -> None:
+    """Review finding 4 (M7): the tool log goes in a ``finally``, the storage error still rises."""
+    root = tmp_path / "audit"
+    logger = JSONLToolAuditLogger(root)
+    logger.emit(_event(_PERSONA))
+    generator = ImagegenAvatarGenerator(
+        backend=object(),  # type: ignore[arg-type]
+        file_storage=_BrokenStorage(tmp_path / "files"),
+        audit_logger=logger,
+    )
+
+    with pytest.raises(OSError, match="object store"):
+        generator.discard(persona_id=_PERSONA, owner_id=_OWNER)
+
+    assert not _tool_log(root).exists()
+
+
+def test_the_postgres_tool_audit_logger_has_no_forget() -> None:
+    """Review finding 2: the request role may not delete from ``tool_audit_events``.
+
+    The job never tries; the erasure's late_writes step and the erase sweep remove the rows
+    on the platform engine.
+    """
+    from persona_api.db.audit_loggers import PostgresToolAuditLogger  # noqa: PLC0415
+
+    assert not hasattr(PostgresToolAuditLogger, "forget")
+
+
+# --- a persona check that fails changes nothing (review finding 1) --------------------------
+
+
+class _CheckFails(_Context):
+    """The job's first read works; every later connection (the persona check) fails."""
+
+    def __init__(self, engine: Engine, error: BaseException) -> None:
+        super().__init__(engine)
+        self._error = error
+        self._calls = 0
+
+    @contextmanager
+    def connection(self) -> Iterator[Any]:
+        self._calls += 1
+        if self._calls > 1:
+            raise self._error
+        with self._engine.begin() as conn:
+            yield conn
+
+
+class _Recording:
+    """A generator that runs ``meanwhile``, then ends with ``outcome``, and records discards."""
+
+    def __init__(self, meanwhile: Callable[[], None], outcome: Exception | None = None) -> None:
+        self._meanwhile = meanwhile
+        self._outcome = outcome
+        self.discarded: list[str] = []
+
+    async def generate(self, **_k: Any) -> AvatarResult | None:
+        self._meanwhile()
+        if self._outcome is not None:
+            raise self._outcome
+        return None
+
+    def discard(self, *, persona_id: str, owner_id: str) -> None:
+        self.discarded.append(persona_id)
+
+
+def _gone(engine: Engine) -> Callable[[], None]:
+    def gone() -> None:
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM personas WHERE id = :p"), {"p": _PERSONA})
+
+    return gone
+
+
+_DB_BLIP = OSError("the database went away")
+
+
+@pytest.mark.asyncio
+async def test_a_failing_check_after_a_decline_leaves_the_job_succeeded(engine: Engine) -> None:
+    generator = _Recording(_gone(engine))
+
+    await AvatarGenerationHandler(generator=generator).handle(  # type: ignore[arg-type]
+        AvatarGenerationPayload(persona_id=_PERSONA),
+        _CheckFails(engine, _DB_BLIP),  # type: ignore[arg-type]
+    )
+
+    assert generator.discarded == []
+
+
+@pytest.mark.asyncio
+async def test_a_failing_check_after_a_provider_error_keeps_the_provider_error(
+    engine: Engine,
+) -> None:
+    """The retry policy sees the provider's error, not the check's."""
+    generator = _Recording(_gone(engine), _PROVIDER_ERROR)
+
+    with pytest.raises(ImageProviderError):
+        await AvatarGenerationHandler(generator=generator).handle(  # type: ignore[arg-type]
+            AvatarGenerationPayload(persona_id=_PERSONA),
+            _CheckFails(engine, _DB_BLIP),  # type: ignore[arg-type]
+        )
+
+    assert generator.discarded == []
+
+
+@pytest.mark.asyncio
+async def test_a_failing_check_is_logged_by_its_error_class_only(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logged: list[str] = []
+    monkeypatch.setattr(
+        avatar_module._log,  # noqa: SLF001 - the log line is the contract
+        "warning",
+        lambda msg, *_a, **k: logged.append(msg.format(**k)),
+    )
+
+    await AvatarGenerationHandler(generator=_Recording(_gone(engine))).handle(  # type: ignore[arg-type]
+        AvatarGenerationPayload(persona_id=_PERSONA),
+        _CheckFails(engine, OSError("row detail 42")),  # type: ignore[arg-type]
+    )
+
+    assert len(logged) == 1
+    assert "OSError" in logged[0]
+    assert "row detail 42" not in logged[0]
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_check_is_not_swallowed(engine: Engine) -> None:
+    import asyncio  # noqa: PLC0415
+
+    generator = _Recording(_gone(engine))
+
+    with pytest.raises(asyncio.CancelledError):
+        await AvatarGenerationHandler(generator=generator).handle(  # type: ignore[arg-type]
+            AvatarGenerationPayload(persona_id=_PERSONA),
+            _CheckFails(engine, asyncio.CancelledError()),  # type: ignore[arg-type]
+        )
+
+    assert generator.discarded == []

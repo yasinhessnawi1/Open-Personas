@@ -188,7 +188,7 @@ class AvatarGenerator(Protocol):
     ) -> AvatarResult | None: ...
 
     def discard(self, *, persona_id: str, owner_id: str) -> None:
-        """Remove what a generation stored or audited for a persona deleted while it ran."""
+        """Remove what a generation stored, and its tool log, for a persona deleted meanwhile."""
         ...
 
 
@@ -269,15 +269,29 @@ class AvatarGenerationHandler:
         """Remove what the generation left if the persona went while it ran (R9-284, R9-383).
 
         That is the new bytes, which landed in a folder its delete had already removed, and the
-        tool audit line the generation wrote on every outcome, into a log its erasure may already
-        have removed. Called whenever this delivery set no avatar: on a compare-and-set lost to
-        another delivery, a decline or a failure the persona is still here and nothing is
-        touched. A failure here is logged and the job goes on as it would have, because a retry
-        would find no persona and do nothing. The folder then stays on disk (the orphan sweep
+        tool audit line the generation wrote on every outcome, into a JSONL log its erasure may
+        already have removed. Rows on the Postgres tool audit backend are not removed here (the
+        request role may only insert them); the erasure's late_writes step and its sweep do.
+        Called whenever this delivery set no avatar: on a compare-and-set lost to another
+        delivery, a decline or a failure the persona is still here and nothing is touched. A
+        failure here is logged and the job goes on as it would have, because a retry would find
+        no persona and do nothing. The folder then stays on disk (the orphan sweep
         covers database rows only); a tool log is caught by the erasure sweep's backstop.
+
+        A failure of the persona check itself deletes nothing and is logged by its error class
+        only: the job keeps its outcome, and the retry policy the error it would have seen.
+        Cancellation is not an ``Exception`` and goes through.
         """
-        with context.connection() as conn:
-            row = conn.execute(select(personas.c.id).where(personas.c.id == persona_id)).first()
+        try:
+            with context.connection() as conn:
+                row = conn.execute(select(personas.c.id).where(personas.c.id == persona_id)).first()
+        except Exception as exc:  # noqa: BLE001 - logged; must not change the job's outcome
+            _log.warning(
+                "could not check whether the persona of an avatar job is gone persona={pid}: {err}",
+                pid=persona_id,
+                err=type(exc).__name__,
+            )
+            return
         if row is not None:
             return
         try:

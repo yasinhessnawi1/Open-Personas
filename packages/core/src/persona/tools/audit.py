@@ -136,9 +136,10 @@ class JSONLToolAuditLogger:
             raise ValueError(msg)
         path = self._path(persona_id)
         with self._lock:
-            if not path.exists():
+            try:
+                path.unlink()
+            except FileNotFoundError:  # absent, or another process removed it first
                 return 0
-            path.unlink()
         return 1
 
 

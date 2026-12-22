@@ -376,9 +376,10 @@ def _remove_tool_log(audit_root: Path | None, persona_id: str) -> int:
     if audit_root is None:
         return 0
     log = audit_root / f"{require_path_segment(persona_id, what='persona id')}.tools.jsonl"
-    if not log.exists():
+    try:
+        log.unlink()
+    except FileNotFoundError:  # absent, or another sweep or job removed it first
         return 0
-    log.unlink()
     return 1
 
 

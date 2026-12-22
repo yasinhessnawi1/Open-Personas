@@ -33,7 +33,7 @@ from typing import TYPE_CHECKING
 
 from persona.audit_postgres import PostgresAuditLogger
 from persona.errors import AuditWriteError
-from sqlalchemy import delete, insert
+from sqlalchemy import insert
 from sqlalchemy.exc import SQLAlchemyError
 
 from persona_api.db.models import tool_audit_events
@@ -56,6 +56,10 @@ class PostgresToolAuditLogger:
     One atomic INSERT per event; ``persona_id`` is nullable (CLI sessions carry
     no persona). Like the JSONL impl, a failed ``emit`` raises
     :class:`AuditWriteError`.
+
+    Unlike the JSONL impl it has no ``forget``: it runs on the request role, which may only
+    insert here. An erased persona's rows are removed on the platform engine by the erasure
+    (its rows and late_writes steps) and by the periodic erase sweep (R9-383).
     """
 
     def __init__(self, engine: Engine) -> None:
@@ -80,23 +84,4 @@ class PostgresToolAuditLogger:
             raise AuditWriteError(
                 "failed to insert tool audit event",
                 context={"persona_id": event.persona_id or "-", "reason": str(exc)[:120]},
-            ) from exc
-
-    def forget(self, persona_id: str) -> int:
-        """Delete the persona's rows, for a persona that is gone; returns how many."""
-        if not persona_id:
-            msg = "a persona id is required"
-            raise ValueError(msg)
-        try:
-            with self._engine.begin() as conn:
-                return int(
-                    conn.execute(
-                        delete(tool_audit_events).where(
-                            tool_audit_events.c.persona_id == persona_id
-                        )
-                    ).rowcount
-                )
-        except SQLAlchemyError as exc:
-            raise AuditWriteError(
-                "failed to delete tool audit events", context={"reason": type(exc).__name__}
             ) from exc

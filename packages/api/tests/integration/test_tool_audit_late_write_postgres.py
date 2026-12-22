@@ -2,9 +2,9 @@
 
 ``tool_audit_events`` has no foreign key to the persona and no row level security, so a tool
 that audits its outcome after the persona's erasure leaves rows behind exactly like the JSONL
-backend leaves a file. Here, on a real migrated database: the logger's ``forget``, the avatar
-generator's discard, and the erase sweep's backstop, which refuses on a role that cannot see
-every row.
+backend leaves a file. The request role may only insert into that table, so the avatar job
+removes no rows (the logger has no ``forget``); the erase sweep's backstop does, on the platform
+engine, and refuses on a role that cannot see every row. Here, on a real migrated database.
 """
 
 from __future__ import annotations
@@ -81,19 +81,10 @@ def _seed(engine: Engine) -> PostgresToolAuditLogger:
     return logger
 
 
-def test_forget_removes_that_persona_only(migrated_engine: Engine) -> None:
-    logger = _seed(migrated_engine)
-
-    assert logger.forget(_ERASED) == 2
-    with pytest.raises(ValueError, match="persona id"):
-        logger.forget("")
-
-    assert _counts(migrated_engine) == {_LIVE: 1, _RUNNING: 1, None: 1}
-
-
-def test_the_avatar_generators_discard_removes_the_rows(
+def test_the_avatar_generators_discard_leaves_the_rows_to_the_sweep(
     migrated_engine: Engine, tmp_path: Path
 ) -> None:
+    """The job deletes no rows (review finding 2); the platform engine's sweep does."""
     logger = _seed(migrated_engine)
     generator = ImagegenAvatarGenerator(
         backend=object(),  # type: ignore[arg-type]
@@ -103,6 +94,8 @@ def test_the_avatar_generators_discard_removes_the_rows(
 
     generator.discard(persona_id=_ERASED, owner_id=_OWNER)
 
+    assert _counts(migrated_engine)[_ERASED] == 2
+    assert remove_erased_tool_audit(migrated_engine, tmp_path)["tool_audit_events"] == 2
     assert _counts(migrated_engine) == {_LIVE: 1, _RUNNING: 1, None: 1}
 
 

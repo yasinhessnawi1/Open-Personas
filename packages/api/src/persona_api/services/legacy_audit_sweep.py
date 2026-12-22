@@ -424,19 +424,21 @@ def remove_erased_tool_audit(engine: Engine, audit_root: Path | None) -> dict[st
     if audit_root is not None:
         for pid in _erased_in_chunks(engine, _tool_log_ids(audit_root)):
             removed += _remove_tool_log(audit_root, pid)
+    # Driven from the erasures side (review finding 3): one EXISTS probe on the persona_id
+    # index per complete erasure, so the cost follows the erasures, not the table's size. The
+    # other conditions (none open, no persona row) are checked by ``_erased_in_chunks``.
     with engine.connect() as conn:
         audited = sorted(
             str(pid)
             for pid in conn.execute(
-                select(tool_audit_events_t.c.persona_id)
+                select(erasures_t.c.subject_id)
                 .distinct()
                 .where(
-                    tool_audit_events_t.c.persona_id.in_(
-                        select(erasures_t.c.subject_id).where(
-                            erasures_t.c.subject_kind == SubjectKind.PERSONA.value,
-                            erasures_t.c.state == ErasureState.COMPLETE.value,
-                        )
-                    )
+                    erasures_t.c.subject_kind == SubjectKind.PERSONA.value,
+                    erasures_t.c.state == ErasureState.COMPLETE.value,
+                    select(tool_audit_events_t.c.persona_id)
+                    .where(tool_audit_events_t.c.persona_id == erasures_t.c.subject_id)
+                    .exists(),
                 )
             ).scalars()
         )

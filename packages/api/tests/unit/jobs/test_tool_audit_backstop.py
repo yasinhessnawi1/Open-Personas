@@ -253,3 +253,48 @@ def test_the_workers_sweep_is_given_the_audit_root(engine: Engine, root: Path) -
     build_persona_erase_sweep(engine, audit_root=root)()
 
     assert not late.exists()
+
+
+def test_a_tool_log_removed_meanwhile_is_not_counted_and_does_not_raise(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review finding 5: two sweeps (or a sweep and a job) race for the same log."""
+    from persona_api.services.erasure_service import _remove_tool_log  # noqa: PLC0415
+
+    monkeypatch.setattr(type(root), "exists", lambda _self: True)
+
+    assert _remove_tool_log(root, _ERASED) == 0
+
+
+def test_the_in_process_worker_gives_its_sweep_the_audit_root(tmp_path: Path) -> None:
+    """Review finding 4 (M11): without it the backstop never runs in the worker."""
+    from unittest.mock import MagicMock, patch  # noqa: PLC0415
+
+    from persona.jobs import JobRegistry  # noqa: PLC0415
+    from persona_api.background import worker_root  # noqa: PLC0415
+    from persona_api.config import APIConfig, Edition  # noqa: PLC0415
+
+    engine = MagicMock()
+    engine.dialect.name = "postgresql"
+    given: dict[str, Any] = {}
+
+    def _build(_engine: object, **kwargs: Any) -> MagicMock:  # noqa: ANN401
+        given.update(kwargs)
+        return MagicMock()
+
+    with (
+        patch.object(worker_root, "build_worker_registry", return_value=JobRegistry()),
+        patch.object(worker_root, "build_worker", return_value=MagicMock()),
+        patch.object(worker_root, "build_persona_erase_sweep", side_effect=_build),
+        patch.object(worker_root.InProcessWorker, "start", lambda _self: None),
+    ):
+        worker_root.start_in_process_worker(
+            config=APIConfig(edition=Edition.community, audit_root=str(tmp_path / "audit")),
+            rls_engine=engine,
+            embedder=MagicMock(),
+            tier_registry=MagicMock(),
+            free_tier_registry=None,
+            platform_engine=engine,
+        )
+
+    assert given.get("audit_root") == tmp_path / "audit"
