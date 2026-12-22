@@ -382,6 +382,15 @@ def _remove_tool_log(audit_root: Path | None, persona_id: str) -> int:
     return 1
 
 
+def _delete_tool_audit_rows(conn: Connection, persona_id: str) -> int:
+    """The persona's rows of the Postgres tool audit backend."""
+    return int(
+        conn.execute(
+            delete(tool_audit_events_t).where(tool_audit_events_t.c.persona_id == persona_id)
+        ).rowcount
+    )
+
+
 def _step_files(deps: PersonaEraseDeps, erasure: Erasure) -> dict[str, int]:
     """Stored objects, the local folder for writers that bypass storage, and the tool log."""
     owner, pid = erasure.owner_id, erasure.subject_id
@@ -463,9 +472,7 @@ def _step_rows(deps: PersonaEraseDeps, erasure: Erasure) -> dict[str, int]:
                 )
             ).rowcount,
             # No owner column here either; the same guard as the memory step (review L4).
-            "tool_audit_events": conn.execute(
-                delete(tool_audit_events_t).where(tool_audit_events_t.c.persona_id == pid)
-            ).rowcount,
+            "tool_audit_events": _delete_tool_audit_rows(conn, pid),
             "audit_log_scrubbed": _scrub_audit_log(conn, erasure),
             # PR #44 review MEDIUM-2: the control's audit marks a disclosure.
             "audit_log_settings_scrubbed": scrub_setting_changes(
@@ -498,12 +505,21 @@ def _step_graph(deps: PersonaEraseDeps, erasure: Erasure) -> dict[str, int]:
 
 
 def _step_late_writes(deps: PersonaEraseDeps, erasure: Erasure) -> dict[str, int]:
-    """Anything written or enqueued while the steps above ran. Expected to be all zeros."""
+    """Anything written or enqueued while the steps above ran. Expected to be all zeros.
+
+    The tool audit again, in both backends (R9-383): a tool that was running when the row went
+    (an avatar generation) audits its outcome when it ends, possibly after the files step.
+    """
+    pid = erasure.subject_id
+    with deps.engine.begin() as conn:
+        tool_audit_events = _delete_tool_audit_rows(conn, pid)
     return {
         **_step_memory(deps, erasure),
         **_step_graph(deps, erasure),
         **fence_persona(deps.engine, erasure),
         **_sweep_synthesis_markers(deps.engine, erasure),
+        "tool_log": _remove_tool_log(deps.audit_root, pid),
+        "tool_audit_events": tool_audit_events,
     }
 
 

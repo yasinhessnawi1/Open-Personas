@@ -33,7 +33,7 @@ from typing import TYPE_CHECKING
 
 from persona.audit_postgres import PostgresAuditLogger
 from persona.errors import AuditWriteError
-from sqlalchemy import insert
+from sqlalchemy import delete, insert
 from sqlalchemy.exc import SQLAlchemyError
 
 from persona_api.db.models import tool_audit_events
@@ -80,4 +80,23 @@ class PostgresToolAuditLogger:
             raise AuditWriteError(
                 "failed to insert tool audit event",
                 context={"persona_id": event.persona_id or "-", "reason": str(exc)[:120]},
+            ) from exc
+
+    def forget(self, persona_id: str) -> int:
+        """Delete the persona's rows, for a persona that is gone; returns how many."""
+        if not persona_id:
+            msg = "a persona id is required"
+            raise ValueError(msg)
+        try:
+            with self._engine.begin() as conn:
+                return int(
+                    conn.execute(
+                        delete(tool_audit_events).where(
+                            tool_audit_events.c.persona_id == persona_id
+                        )
+                    ).rowcount
+                )
+        except SQLAlchemyError as exc:
+            raise AuditWriteError(
+                "failed to delete tool audit events", context={"reason": type(exc).__name__}
             ) from exc

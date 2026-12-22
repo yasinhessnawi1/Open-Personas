@@ -283,6 +283,16 @@ Per-spec entries are added by the close-out phase of each spec.
   with a clear error instead of being written elsewhere on the machine.
 
 ### Fixed
+- **An erased persona's tool audit no longer comes back when one of its avatar jobs ends late
+  (R9-383).** A persona erased while its avatar was being generated got one tool audit line
+  back after the erasure, recreating `{persona}.tools.jsonl` in the audit root for good (or a
+  `tool_audit_events` row on the Postgres audit backend). The avatar job now removes the
+  persona's tool audit, with its new image, on every way it ends (success, provider error,
+  refusal, decline) when the persona is gone, and never touches a live persona's. The
+  erasure's last step removes the tool audit once more, and the periodic erase sweep removes
+  any tool audit of a persona whose erasure is complete and which has no row, including files
+  left before this fix. The sweep does nothing, and raises one operator alert, on a database
+  role that cannot see every row.
 - **An upstream provider's outage that OpenRouter reports as a 400 now falls back to the next
   model (R9-381).** A chat turn failed with OpenRouter's "Provider returned error" 400 wrapping
   NVIDIA's "DEGRADED function cannot be invoked", and the second model in the tier was never

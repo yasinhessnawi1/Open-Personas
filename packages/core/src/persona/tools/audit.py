@@ -125,6 +125,22 @@ class JSONLToolAuditLogger:
             with path.open("a", encoding="utf-8") as f:
                 f.write(line + "\n")
 
+    def forget(self, persona_id: str) -> int:
+        """Remove the persona's log; 1 if there was one, else 0.
+
+        For a persona that is gone. Only ``<persona_id>.tools.jsonl``: an empty id is refused,
+        so the CLI log is never reached this way.
+        """
+        if not persona_id:
+            msg = "a persona id is required"
+            raise ValueError(msg)
+        path = self._path(persona_id)
+        with self._lock:
+            if not path.exists():
+                return 0
+            path.unlink()
+        return 1
+
 
 class MemoryToolAuditLogger:
     """In-memory tool audit logger for tests.

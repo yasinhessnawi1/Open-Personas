@@ -329,7 +329,7 @@ def resume_persona_erasures_on_startup(
         if not dispatch_persona_erasure(state, erasure, token=token):
             run_persona_erasure_inline(deps, erasure)
 
-    sweep = PersonaEraseSweep(engine=deps.engine, run=_run, grace=grace)
+    sweep = PersonaEraseSweep(engine=deps.engine, run=_run, grace=grace, audit_root=deps.audit_root)
 
     def _once() -> None:
         try:

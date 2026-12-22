@@ -188,7 +188,7 @@ class AvatarGenerator(Protocol):
     ) -> AvatarResult | None: ...
 
     def discard(self, *, persona_id: str, owner_id: str) -> None:
-        """Remove what a generation stored for a persona that was deleted while it ran."""
+        """Remove what a generation stored or audited for a persona deleted while it ran."""
         ...
 
 
@@ -210,14 +210,23 @@ class AvatarGenerationHandler:
         if row.avatar_url is not None and not payload.regenerate:
             return  # already generated — true no-op (no re-gen, no orphan).
 
-        result = await self._generator.generate(
-            persona_id=persona_id,
-            owner_id=context.owner_id,
-            yaml_str=row.yaml,
-            billing_key=avatar_billing_key(persona_id, regen_token=payload.regen_token),
-        )
+        try:
+            result = await self._generator.generate(
+                persona_id=persona_id,
+                owner_id=context.owner_id,
+                yaml_str=row.yaml,
+                billing_key=avatar_billing_key(persona_id, regen_token=payload.regen_token),
+            )
+        except Exception:
+            # A provider error is still audited (R9-383): a persona that went meanwhile must
+            # not keep that line. Raised as before, so a live persona's job is retried.
+            await self._discard_if_deleted(persona_id, context)
+            raise
         if result is None:
-            return  # generation declined (no backend / rejected) — no avatar, no error.
+            # Generation declined (no backend / rejected): no avatar, no error. A refusal is
+            # audited too, so a persona that went meanwhile loses that line (R9-383).
+            await self._discard_if_deleted(persona_id, context)
+            return
 
         context.meter(
             amount_micros=result.cost_micros,
@@ -257,13 +266,15 @@ class AvatarGenerationHandler:
             await self._discard_if_deleted(persona_id, context)
 
     async def _discard_if_deleted(self, persona_id: str, context: JobContext) -> None:
-        """Remove the new bytes if the persona went while they were being generated (R9-284).
+        """Remove what the generation left if the persona went while it ran (R9-284, R9-383).
 
-        Nothing was updated either because another delivery won, when the files are in use, or
-        because the persona is gone and the bytes landed in a folder its delete had already
-        removed. Only the second is cleaned up. A failure here is logged and the job still
-        succeeds, because a retry would find no persona and do nothing. The folder then stays on
-        disk: the orphan sweep covers database rows only.
+        That is the new bytes, which landed in a folder its delete had already removed, and the
+        tool audit line the generation wrote on every outcome, into a log its erasure may already
+        have removed. Called whenever this delivery set no avatar: on a compare-and-set lost to
+        another delivery, a decline or a failure the persona is still here and nothing is
+        touched. A failure here is logged and the job goes on as it would have, because a retry
+        would find no persona and do nothing. The folder then stays on disk (the orphan sweep
+        covers database rows only); a tool log is caught by the erasure sweep's backstop.
         """
         with context.connection() as conn:
             row = conn.execute(select(personas.c.id).where(personas.c.id == persona_id)).first()
