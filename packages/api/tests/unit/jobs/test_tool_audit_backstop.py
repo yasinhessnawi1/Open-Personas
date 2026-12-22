@@ -123,6 +123,29 @@ def test_the_sweep_removes_tool_audit_rows_given_after_the_erasure(
     assert _rows_of(engine, _RUNNING) == 1
 
 
+def test_more_logs_than_one_query_holds_are_all_swept(
+    engine: Engine, root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The ids go to the database in chunks: every chunk is swept, in both backends."""
+    monkeypatch.setattr(legacy_audit_sweep, "_CHUNK", 2)
+    ledger = ErasureLedger(engine)
+    gone = [f"persona_{i:032x}" for i in range(5)]
+    for pid in gone:
+        done = ledger.claim(
+            owner_id=_OWNER, subject_kind=SubjectKind.PERSONA, subject_id=pid, captured={}
+        )
+        ledger.complete(done.id)
+        _audit_rows(engine, pid)
+    logs = [_tool_log(root, pid) for pid in gone]
+    live = _tool_log(root, _LIVE)
+
+    counts = remove_erased_tool_audit(engine, root)
+
+    assert counts == {"tool_logs": 5, "tool_audit_events": 5, "refused": 0}
+    assert [log for log in logs if log.exists()] == []
+    assert live.exists()
+
+
 def test_a_live_persona_and_an_erasure_still_running_are_never_touched(
     engine: Engine, root: Path
 ) -> None:
