@@ -913,7 +913,7 @@
     "avatarUploadError": "Couldn't upload that image. Try a different file.",
     "creatingTitle": "Creating your persona",
     "creatingStep1": "Saving your persona…",
-    "creatingStep2": "Generating identity image…",
+    "creatingStep2": "Setting up its identity…",
     "creatingStep3": "Bringing your persona to life…",
     "epistemicLabel": "Epistemic marker",
     "epistemic": {
@@ -1833,6 +1833,7 @@
       "regenHint": "Regenerating drafts a new portrait from the persona's identity. It takes a moment, and the new image appears when it's ready.",
       "regenTimeout": "Still working. Check back in a moment.",
       "regenFailed": "Couldn't start regeneration. Try again.",
+      "regenOff": "New portraits are switched off right now. You can upload your own image.",
       "regenGaveUp": "We couldn't draw a new portrait this time. Try again in a bit, or upload your own image.",
       "uploadFailed": "Couldn't upload that image. Try another file.",
       "done": "Done"

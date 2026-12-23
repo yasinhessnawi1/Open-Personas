@@ -25,6 +25,10 @@ Per-spec entries are added by the close-out phase of each spec.
 - **Pictures can be made with OpenAI's GPT Image models through OpenRouter.** Set
   `PERSONA_IMAGEGEN_MODELS=openrouter/openai/gpt-image-2`. They are always asked for at medium
   quality, about 5 cents each, because the quality sets the price.
+- **An operator can switch off drawn persona portraits.** With
+  `PERSONA_API_AVATAR_GENERATION_ENABLED=false`, new personas keep their default mark, asking
+  for a new portrait says it is off, and nobody is charged for one. Uploaded avatars and the
+  "Create an image" tool keep working. On by default; off on the hosted service.
 - **Before your first conversation, the web app asks once about sensitive information.** It
   says in plain words what counts as sensitive (your health, beliefs, political opinions,
   sex life or orientation, ethnic origin, union membership, genetic or biometric data),
