@@ -877,3 +877,17 @@ async def test_the_factory_charges_at_the_configured_image_floor(tmp_path: Path)
     await charge.settle(await _Backend().generate("a lighthouse"))
 
     assert ledger.image_charged == floor
+
+
+def test_a_gpt_image_2_picture_is_held_at_the_eleven_credits_it_will_cost() -> None:
+    """The hosted service charges twice the cost. The hold and the refusal message quote this
+    number, so it has to match what the measured cost ($0.052785) ends up charging."""
+    hook = ChatImageChargeHook(
+        credits_policy=None,
+        rls_engine=object(),  # type: ignore[arg-type]
+        cost_source=None,
+        billing_config=BillingConfig(credit_markup=2.0),
+    )
+
+    assert hook._estimate(1, provider="openrouter", model="openai/gpt-image-2") == 11
+    assert credits_charged(provider_cents=5.2785, infra_flat_cents=0.0, markup=2.0, floor=1) == 11

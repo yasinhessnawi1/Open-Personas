@@ -74,6 +74,7 @@ import yaml
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from persona.imagegen import (
     MAX_IMAGES_PER_CALL,
+    AllModelsFailedError,
     ContentRejectedError,
     ImageGenOptions,
     ImageGenUnavailableError,
@@ -350,6 +351,13 @@ async def post_imagegen(
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=provider_payload,
+        ) from exc
+    except AllModelsFailedError as exc:
+        # The same 502 for a chain that ran out of models. Its context lists every
+        # provider's raw error, so none of it goes to the caller.
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail={"error": "provider_error", "detail": "every image model failed"},
         ) from exc
 
     # Spec M5 (B5): imagegen is the second surface the M4 auto-top-up trigger never

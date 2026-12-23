@@ -22,6 +22,9 @@ Per-spec entries are added by the close-out phase of each spec.
   does (or call it, and write the batch it returns in one operation).
 
 ### Added
+- **Pictures can be made with OpenAI's GPT Image models through OpenRouter.** Set
+  `PERSONA_IMAGEGEN_MODELS=openrouter/openai/gpt-image-2`. They are always asked for at medium
+  quality, about 5 cents each, because the quality sets the price.
 - **An operator can switch off drawn persona portraits.** With
   `PERSONA_API_AVATAR_GENERATION_ENABLED=false`, new personas keep their default mark, asking
   for a new portrait says it is off, and nobody is charged for one. Uploaded avatars and the
@@ -293,6 +296,10 @@ Per-spec entries are added by the close-out phase of each spec.
   with a clear error instead of being written elsewhere on the machine.
 
 ### Fixed
+- **A picture request gives its credits back when every image model fails.** With more than
+  one model in `PERSONA_IMAGEGEN_MODELS`, `POST` image requests kept the reserved credits.
+- **A refusal from an OpenRouter image model is always reported as a refusal.** It is now read
+  from OpenRouter's own error type, so the prompt is not passed on to the next model.
 - **Server kit: a failed backup or disk check now reaches the owner and says what is wrong
   (R9-380).** Seven nightly backups and seven disk checks once failed in a row unseen.
   `bin/deploy.sh` now warns about unacknowledged alerts, with the last lines of the marker,

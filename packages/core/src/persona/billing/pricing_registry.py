@@ -117,9 +117,13 @@ PRICING_ROWS: tuple[PricingRow, ...] = (
     PricingRow(
         surface="image",
         provider="openrouter",
-        sku="gpt-image-2",  # ⚠️ resolve the live OpenRouter slug at T3
+        sku="openai/gpt-image-2",
         unit="image",
-        provider_cost_cents=4.0,  # ⚠️ 1K standard catalog estimate; prefer usage.cost actual
+        # One 1024x1024 image at medium quality, the only quality this product asks for
+        # (_GPT_IMAGE_QUALITY in persona.imagegen.openrouter_image). Measured 2026-12-23:
+        # usage.cost was $0.052785, of which 1756 image tokens at $30 per Mtok are $0.05268.
+        # Used for the hold before the call; the charge itself follows usage.cost.
+        provider_cost_cents=5.28,
         infra_unit="none",  # infra via the credit floor (D-M3-4 amendment)
         cost_basis="estimate_catalog",
     ),
