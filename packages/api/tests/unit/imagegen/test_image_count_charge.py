@@ -14,7 +14,14 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 from persona.billing import BillingConfig
-from persona.imagegen import GeneratedImage, GenerationResult, ImageGenOptions
+from persona.imagegen import (
+    AllModelsFailedError,
+    GeneratedImage,
+    GenerationResult,
+    ImageGenOptions,
+    ImageProviderError,
+)
+from persona.imagegen.multi_model_image import MultiModelImageBackend
 from persona_api.imagegen import service as imagegen_service
 from persona_api.storage import LocalFileStorage
 
@@ -135,3 +142,39 @@ async def test_two_asked_one_returned_is_charged_for_one(tmp_path: Path) -> None
     assert method == "refund"
     assert kw["cost_cents"] == pytest.approx(4.2), "charged for an image that never came back"
     assert kw["amount"] == 95
+
+
+class _DownBackend(_Backend):
+    """A model that is down, or refuses the options, whatever it is asked."""
+
+    async def generate(self, prompt: str, *, options: ImageGenOptions) -> GenerationResult:
+        raise ImageProviderError("down", context={"reason": "unsupported_option"})
+
+
+@pytest.mark.asyncio
+async def test_a_chain_whose_models_all_fail_gives_every_credit_back(tmp_path: Path) -> None:
+    """Two models raise AllModelsFailedError, which is not an ImageGenError: the refund
+    skipped it and the whole ceiling was kept for no picture."""
+    ledger = _Ledger()
+    chain = MultiModelImageBackend(backends=[_DownBackend(returns=0), _DownBackend(returns=0)])
+
+    with pytest.raises(AllModelsFailedError):
+        await imagegen_service.generate(
+            rls_engine=_Engine(),  # type: ignore[arg-type]
+            credits_policy=ledger,  # type: ignore[arg-type]
+            file_storage=LocalFileStorage(tmp_path / "ws"),
+            backend=chain,
+            user_id="u_count",
+            persona_id="p_count",
+            persona_visual_style=None,
+            prompt="a lighthouse at dusk",
+            options=ImageGenOptions(count=2),
+            billing_config=BillingConfig(),
+            ceiling_per_image=_CEILING,
+            floor=1,
+        )
+
+    assert [(name, kw["amount"]) for name, kw in ledger.calls] == [
+        ("deduct", 2 * _CEILING),
+        ("refund", 2 * _CEILING),
+    ]

@@ -83,6 +83,22 @@ _IMAGE_API_MODEL_PREFIX = "openai/gpt-image-"
 _GPT_IMAGE_QUALITY: Literal["medium"] = "medium"
 
 
+# How a refusal is named: OpenRouter's ``error_type`` values, then the upstream codes.
+_REFUSAL_CODES = frozenset(
+    {
+        "content_policy_violation",
+        "image_content_policy_violation",
+        "refusal",
+        "moderation_blocked",
+        "moderation",
+        "flagged",
+    }
+)
+
+# The wording to look for when no code came with it. "safety system" is OpenAI's.
+_REFUSAL_PHRASES = ("moderation", "flagged", "safety system", "content policy", "content_policy")
+
+
 # Neutral ``ImageGenOptions.size`` → OpenRouter ``image_config`` coercion
 # (D-22-19). OpenRouter's chat-completions image-gen takes an
 # ``aspect_ratio`` + ``image_size`` pair rather than a ``WxH`` string;
@@ -225,17 +241,50 @@ def _is_moderation_blocked(exc: openai.APIStatusError) -> bool:
     invariant a moderation 400/403 is :class:`ContentRejectedError`, never
     :class:`ImageProviderError`.
     """
-    moderation_codes = {"moderation_blocked", "moderation", "flagged"}
-    if getattr(exc, "code", None) in moderation_codes:
+    if getattr(exc, "code", None) in _REFUSAL_CODES:
         return True
+    # The SDK keeps the inner ``error`` object as ``body``; older versions kept the envelope.
     body = getattr(exc, "body", None)
-    if isinstance(body, dict):
-        error = body.get("error")
-        if isinstance(error, dict) and error.get("code") in moderation_codes:
-            return True
+    if _is_refusal_error(body):
+        return True
+    if isinstance(body, dict) and _is_refusal_error(body.get("error")):
+        return True
     message = str(exc).lower()
-    # "safety system" is OpenAI's own wording for a refused image request.
-    return any(marker in message for marker in ("moderation", "flagged", "safety system"))
+    return any(marker in message for marker in _REFUSAL_PHRASES)
+
+
+def _is_refusal_error(error: Any) -> bool:  # noqa: ANN401 (untyped JSON)
+    """Whether an OpenRouter ``error`` object says the request was refused.
+
+    ``error_type`` is OpenRouter's own classification and the reliable signal; it comes in
+    ``metadata`` or beside ``code``. The message can be as neutral as "Provider returned
+    error".
+    """
+    if not isinstance(error, dict):
+        return False
+    metadata = error.get("metadata")
+    kinds = [error.get("code"), error.get("error_type")]
+    if isinstance(metadata, dict):
+        kinds.append(metadata.get("error_type"))
+        if "flagged_input" in metadata:
+            return True
+    return any(isinstance(kind, str) and kind in _REFUSAL_CODES for kind in kinds)
+
+
+def _raise_if_refused(response: Any, model: str) -> None:  # noqa: ANN401 (SDK type)
+    """Raise when a 200 reply carries only a refusal, which is not a failure to retry."""
+    error = getattr(response, "error", None)
+    if not isinstance(error, dict) or not _is_refusal_error(error):
+        return
+    raise ContentRejectedError(
+        str(error.get("message") or "the image model refused this request"),
+        context={
+            "provider": "openrouter",
+            "model": model,
+            "reason": "provider_moderation",
+            "stage": "input",
+        },
+    )
 
 
 def _moderation_stage(exc: openai.APIStatusError) -> str:
@@ -436,6 +485,7 @@ class OpenRouterImageBackend:
             self._reraise(exc)
 
         latency_ms = (time.perf_counter() - started) * 1000.0
+        _raise_if_refused(response, self._model)
         entry = next(iter(getattr(response, "data", None) or []), None)
         encoded = getattr(entry, "b64_json", None)
         if not isinstance(encoded, str) or not encoded:
@@ -494,6 +544,7 @@ class OpenRouterImageBackend:
         Returns:
             :class:`GenerationResult` with exactly one image.
         """
+        _raise_if_refused(response, self._model)
         choices = getattr(response, "choices", None) or []
         if not choices:
             raise ImageProviderError(

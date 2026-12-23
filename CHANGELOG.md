@@ -292,6 +292,10 @@ Per-spec entries are added by the close-out phase of each spec.
   with a clear error instead of being written elsewhere on the machine.
 
 ### Fixed
+- **A picture request gives its credits back when every image model fails.** With more than
+  one model in `PERSONA_IMAGEGEN_MODELS`, `POST` image requests kept the reserved credits.
+- **A refusal from an OpenRouter image model is always reported as a refusal.** It is now read
+  from OpenRouter's own error type, so the prompt is not passed on to the next model.
 - **Server kit: a failed backup or disk check now reaches the owner and says what is wrong
   (R9-380).** Seven nightly backups and seven disk checks once failed in a row unseen.
   `bin/deploy.sh` now warns about unacknowledged alerts, with the last lines of the marker,

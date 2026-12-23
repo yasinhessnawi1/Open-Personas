@@ -22,6 +22,7 @@ from persona.imagegen import (
     ImageGenOptions,
     ImageProviderError,
 )
+from persona.imagegen.multi_model_image import MultiModelImageBackend
 from persona.imagegen.openrouter_image import OpenRouterImageBackend
 from pydantic import SecretStr
 
@@ -152,3 +153,59 @@ async def test_a_reply_without_a_picture_can_be_tried_again(data: list[Any]) -> 
         await _backend(_Wire({**_REPLY, "data": data})).generate("a boat")
 
     assert caught.value.context["reason"] == "transient"
+
+
+_NEUTRAL = "Provider returned error"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["openai/gpt-image-2", "google/gemini-2.5-flash-image"])
+@pytest.mark.parametrize("status", [403, 200])
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"metadata": {"error_type": "content_policy_violation"}},
+        {"metadata": {"error_type": "refusal"}},
+        {"error_type": "refusal"},
+        {"metadata": {"reasons": ["violence"], "flagged_input": "a boat"}},
+    ],
+)
+async def test_openrouters_own_refusal_type_is_read_and_the_backup_is_not_asked(
+    model: str, status: int, extra: dict[str, Any]
+) -> None:
+    """The message says nothing here; only the documented fields do. OpenRouter also sends
+    an error inside a 200."""
+    wire = _Wire({"error": {"code": 403, "message": _NEUTRAL, **extra}}, status=status)
+    backup = _Wire(_REPLY)
+    chain = MultiModelImageBackend(backends=[_backend(wire, model=model), _backend(backup)])
+
+    with pytest.raises(ContentRejectedError):
+        await chain.generate("a boat")
+
+    assert len(wire.requests) == 1
+    assert backup.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [402, 403, 503])
+async def test_an_ordinary_error_does_ask_the_backup(status: int) -> None:
+    """Out of credit, a key limit or an outage is not a refusal."""
+    wire = _Wire({"error": {"code": status, "message": _NEUTRAL}}, status=status)
+    chain = MultiModelImageBackend(
+        backends=[_backend(wire), _backend(_Wire(_REPLY))], max_retries_per_backend=0
+    )
+
+    result = await chain.generate("a boat")
+
+    assert result.images[0].image_bytes == b"picture"
+
+
+@pytest.mark.asyncio
+async def test_the_media_type_is_the_one_that_came_back() -> None:
+    entry = {**_REPLY["data"][0], "media_type": "image/webp"}
+    wire = _Wire({**_REPLY, "data": [entry]})
+
+    result = await _backend(wire).generate("a boat")
+
+    assert result.images[0].media_type == "image/webp"
+    assert wire.body["output_format"] == "png"
