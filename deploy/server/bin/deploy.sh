@@ -2,7 +2,8 @@
 # Open Persona: build and roll out the checked-out commit on the core host.
 #
 # Order, each step stopping the deploy on failure:
-#   1. preflight (env files complete, no token left)
+#   1. preflight (env files complete, no token left); unacknowledged alerts are warned
+#      about here and again at the end (R9-380), never refused
 #   2. refuse an EMPTY database: production is restored from backup first (restore.sh);
 #      migrating an empty database would create a fresh schema that the restore then
 #      refuses to overwrite
@@ -43,6 +44,18 @@ SKIP_BUILD=0
 die() { echo "deploy: FAILED: $*" >&2; exit 1; }
 say() { echo "deploy: $*" >&2; }
 
+# Unacknowledged alerts (R9-380): said at the start and again at the end, where the operator
+# reads. Seven failed backups once went unseen through deploys that never looked. A warning,
+# never a refusal: the deploy may be the fix for the alert.
+OP_ALERT_DIR="${OP_ALERT_DIR:-/var/lib/open-persona/alerts}"
+warn_alerts() {
+  local marker="${OP_ALERT_DIR}/ALERTS"
+  [ -s "${marker}" ] && [ -r "${marker}" ] || return 0
+  say "WARNING: $(wc -l < "${marker}") unacknowledged alert(s) in ${marker}; the last:"
+  tail -n 5 "${marker}" | sed 's/^/deploy:   /' >&2
+  say "WARNING: handle them, then acknowledge with bin/alert.sh --ack (RUNBOOK.md, 'Alerts')"
+}
+
 # shellcheck source=lib/compose.sh
 . "${SCRIPT_DIR}/lib/compose.sh"
 # shellcheck source=lib/disk.sh
@@ -56,6 +69,7 @@ require_data_mount
 # --- 1 ------------------------------------------------------------------------------
 "${SCRIPT_DIR}/preflight.sh" --env-only || die "preflight"
 say "host profile: ${OP_HOST_PROFILE}"
+warn_alerts
 # pglink publishes on the tunnel's address, so `up` fails without the tunnel. Stop here,
 # before anything is built or migrated, and say both ways on.
 if voice_link_wanted && ! tunnel_carries "${OP_WG_CORE_ADDRESS}"; then
@@ -228,4 +242,5 @@ fi
 prune_old_images
 prune_build_cache
 
+warn_alerts
 say "deployed $(git -C "${KIT_DIR}" rev-parse --short HEAD). Rollback: RUNBOOK.md, section 'Rolling back'."

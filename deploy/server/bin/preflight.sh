@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Open Persona: checks before (and after) bringing the stack up on the core host.
 #
-#   bin/preflight.sh --env-only   env files present, private, complete, roles separated
+#   bin/preflight.sh --env-only   env files present, private, complete, roles separated,
+#                                 and a warning when no alert notifier is set
 #                                 (bin/deploy.sh runs this)
 #   bin/preflight.sh              also: the host as provision.sh left it (architecture,
 #                                 block volume, Docker's data root, the data uid, Oracle's
@@ -24,6 +25,8 @@ OP_ALERT_DIR="${OP_ALERT_DIR:-/var/lib/open-persona/alerts}"
 ENV_ONLY=0
 # shellcheck source=lib/compose.sh
 . "${SCRIPT_DIR}/lib/compose.sh"
+# shellcheck source=lib/alert.sh
+. "${SCRIPT_DIR}/lib/alert.sh"
 require_role core
 [ "${1:-}" = "--env-only" ] && ENV_ONLY=1
 
@@ -83,6 +86,14 @@ for key in PERSONA_CLERK_SECRET_KEY PERSONA_CLERK_WEBHOOK_SECRET; do
   grep -qE "^${key}='?[^'[:space:]]+" "${OP_ENV_DIR}/api.env" 2>/dev/null \
     && ok "${key} set" || warn "${key} is empty: account deletion answers 503 until it is set"
 done
+# The notifier (R9-380): without one an alert never leaves this host. Read the way
+# bin/alert.sh reads it. A warning, never a failure.
+if [ -n "$(alert_cmd "${OP_ENV_DIR}/alert.env")" ]; then
+  ok "alert notifier set (OP_ALERT_CMD; prove it with bin/alert.sh --test)"
+else
+  warn "no notifier is set: OP_ALERT_CMD in alert.env is empty, so alerts stay on this host" \
+    "(set one, then bin/alert.sh --test; RUNBOOK.md, 'Alerts')"
+fi
 if grep -qE '^(FLY_API_TOKEN|PERSONA_MCP_RUNTIME_FLY_APP)=' "${OP_ENV_DIR}"/*.env 2>/dev/null; then
   bad "a Fly MCP runtime setting is present; its Fly app no longer exists"
 fi

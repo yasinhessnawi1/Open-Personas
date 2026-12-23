@@ -4,13 +4,15 @@
 # the unit's OnFailure=. Watched: /, Docker's data root, where the images really live
 # (containerd's root under the containerd image store, R9-379), and the data and backup
 # trees. On Oracle all but / are one filesystem (/srv); listing each keeps the check right
-# on a host where they are not.
+# on a host where they are not. A full filesystem's line is the alert's reason (R9-380).
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/disk.sh
 . "${SCRIPT_DIR}/lib/disk.sh"
+# shellcheck source=lib/alert.sh
+. "${SCRIPT_DIR}/lib/alert.sh"
 
 OP_DATA_DIR="${OP_DATA_DIR:-/srv/open-persona}"
 LIMIT="${OP_DISK_ALERT_PCT:-85}"
@@ -23,7 +25,7 @@ for path in / "${docker_root}" "${image_root}" "${OP_DATA_DIR}" "${OP_DATA_DIR}/
   [ -e "${path}" ] || continue
   used="$(df --output=pcent "${path}" | tail -n 1 | tr -dc '0-9')"
   if [ "${used}" -ge "${LIMIT}" ]; then
-    echo "diskcheck: ${path} is ${used}% full (limit ${LIMIT}%)" >&2
+    check_failed "diskcheck: ${path} is ${used}% full (limit ${LIMIT}%)"
     over=1
   else
     echo "diskcheck: ${path} ${used}%"

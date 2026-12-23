@@ -27,17 +27,19 @@ OFFSITE_CMD="${OFFSITE_CMD:-}"
 
 # shellcheck source=lib/compose.sh
 . "${SCRIPT_DIR}/lib/compose.sh"
+# shellcheck source=lib/alert.sh
+. "${SCRIPT_DIR}/lib/alert.sh"
 require_data_mount
 
 # Below this much free space the backup refuses to start rather than fill the disk the
 # database lives on (the host profile sets it). Any failure exits non-zero, and the unit's
-# OnFailure= raises an alert.
+# OnFailure= raises an alert, whose reason is the last check_failed line (R9-380).
 MIN_FREE_GB="${OP_BACKUP_MIN_FREE_GB:-20}"
 
 mkdir -p "${OP_DATA_DIR}/backups/nightly"
 free_gb="$(df --output=avail -BG "${OP_DATA_DIR}/backups" | tail -n 1 | tr -dc '0-9')"
 if [ "${free_gb}" -lt "${MIN_FREE_GB}" ]; then
-  echo "backup: REFUSED: ${free_gb} GB free under ${OP_DATA_DIR}/backups, need ${MIN_FREE_GB} GB" >&2
+  check_failed "backup: REFUSED: ${free_gb} GB free under ${OP_DATA_DIR}/backups, need ${MIN_FREE_GB} GB"
   exit 1
 fi
 

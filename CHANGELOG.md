@@ -289,6 +289,17 @@ Per-spec entries are added by the close-out phase of each spec.
   with a clear error instead of being written elsewhere on the machine.
 
 ### Fixed
+- **Server kit: a failed backup or disk check now reaches the owner and says what is wrong
+  (R9-380).** Seven nightly backups and seven disk checks once failed in a row unseen.
+  `bin/deploy.sh` now warns about unacknowledged alerts, with the last lines of the marker,
+  at its start and again at its end (it never refuses: the deploy may be the fix).
+  `bin/preflight.sh` warns while `OP_ALERT_CMD` is empty. The alert line carries the failed
+  unit's own last error line (for example `diskcheck: / is 91% full (limit 85%)`), read
+  from the journal by priority and the unit's own prefix only, on one line, printable ASCII,
+  at most 200 characters; an alert is recorded and sent even when the journal cannot say.
+  `bin/alert.sh` reads `OP_ALERT_CMD` unquoted, single-quoted or double-quoted, as
+  `render_env.py` writes it (`''` and `""` are not a notifier), and `bin/alert.sh --test`
+  sends one marked test line through the notifier to prove delivery.
 - **An erased persona's tool audit no longer comes back when one of its avatar jobs ends late
   (R9-383).** A persona erased while its avatar was being generated got one tool audit line
   back after the erasure, recreating `{persona}.tools.jsonl` in the audit root for good (or a

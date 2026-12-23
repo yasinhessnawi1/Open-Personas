@@ -1107,6 +1107,8 @@ def _run_erasure_check(
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     shutil.copy(KIT / "bin" / "erasurecheck.sh", bin_dir / "erasurecheck.sh")
+    (bin_dir / "lib").mkdir()
+    shutil.copy(KIT / "bin" / "lib" / "alert.sh", bin_dir / "lib" / "alert.sh")
     (bin_dir / "compose.sh").write_bytes(_ERASURE_STUB)
     (bin_dir / "compose.sh").chmod(0o755)
     env = {
