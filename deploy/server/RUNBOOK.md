@@ -732,6 +732,7 @@ journal each time. The value may be unquoted, `'...'` or `"..."` (the way `rende
 writes it; `''` and `""` count as not set). After setting it, on the host:
 
 ```bash
+# on the host, as deploy
 /opt/open-persona/repo/deploy/server/bin/alert.sh --test
 ```
 
