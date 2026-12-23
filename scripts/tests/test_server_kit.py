@@ -1215,14 +1215,23 @@ def test_every_kit_timer_is_installed_enabled_and_checked() -> None:
         assert timer.name in enabled, f"provision.sh never enables {timer.name}"
 
 
-def test_deploy_prunes_the_build_cache_after_a_successful_build() -> None:
-    """R9-289: BuildKit's cache grows by every build; it goes once the build succeeded."""
+def test_deploy_prunes_the_build_cache_only_after_the_swap() -> None:
+    """R9-289 pruned BuildKit's cache right after the build, without -a; R9-379 moved it,
+    with the old images, to after the new api answered /healthz, and made it -a: without -a
+    the cache that old images still use stays (52 GB of it on 2026-12-19). Run against a
+    fake docker in test_server_kit_disk.py; this pins the text."""
     deploy = (KIT / "bin" / "deploy.sh").read_text(encoding="utf-8")
-    build_block = deploy[deploy.index('if [ "${SKIP_BUILD}" = 0 ]; then\n  say "building') :]
-    build_block = build_block[: build_block.index("\nfi\n")]
-    assert build_block.index("compose build") < build_block.index("docker builder prune -f")
-    prune = next(line for line in build_block.splitlines() if "docker builder prune" in line)
-    assert '|| say "WARNING' in prune, "a prune that fails never fails the deploy"
+    code = "\n".join(line for line in deploy.splitlines() if not line.lstrip().startswith("#"))
+    assert not re.search(r"^\s*docker builder prune", code, re.M), "only lib/disk.sh prunes"
+    healthz = code.index('die "api /healthz"')
+    assert code.index("prune_old_images", healthz) > healthz
+    assert code.index("prune_build_cache", healthz) > healthz
+    lib = (KIT / "bin" / "lib" / "disk.sh").read_text(encoding="utf-8")
+    prune = next(
+        line for line in lib.splitlines() if line.lstrip().startswith("docker builder prune")
+    )
+    assert "docker builder prune -a -f" in prune
+    assert '|| _disk_say "WARNING' in prune, "a prune that fails never fails the deploy"
 
 
 def test_every_compose_exec_and_run_in_deploy_reads_from_dev_null() -> None:
@@ -1240,10 +1249,13 @@ def test_every_compose_exec_and_run_in_deploy_reads_from_dev_null() -> None:
     assert all("</dev/null" in c for c in calls), [c for c in calls if "</dev/null" not in c]
 
 
-def test_deploy_never_prunes_images_or_the_whole_system() -> None:
-    """R9-289 review L7: only the build cache goes. The rollback is an image (:previous) and
-    the database is a volume, which an image or system prune could take with it."""
-    deploy = (KIT / "bin" / "deploy.sh").read_text(encoding="utf-8")
+@pytest.mark.parametrize("script", ["deploy.sh", "lib/disk.sh"])
+def test_deploy_never_prunes_images_or_the_whole_system(script: str) -> None:
+    """R9-289 review L7: the rollback is an image (:previous) and the database is a volume,
+    which an image or system prune could take with it. R9-379: old images do go, but one by
+    one through lib/disk.sh prune_old_images (`docker image rm` without -f, after the swap,
+    :current, :previous and every image in use kept), never through a prune."""
+    deploy = (KIT / "bin" / script).read_text(encoding="utf-8")
     code = "\n".join(line for line in deploy.splitlines() if not line.lstrip().startswith("#"))
     # Round 3 LOW-3: one logical command per line, so a flag on a continued line still counts.
     code = code.replace("\\\n", " ")
@@ -1253,10 +1265,16 @@ def test_deploy_never_prunes_images_or_the_whole_system() -> None:
         "volume prune",
         "volume rm",
         "volume remove",
-        "image rm",
         "image remove",
     ):
         assert destroys not in code, destroys
+    removals = [line for line in code.splitlines() if "image rm" in line]
+    if script == "deploy.sh":
+        assert removals == [], "deploy.sh removes images only through lib/disk.sh"
+    else:
+        assert removals, "lib/disk.sh is where old images go"
+        for line in removals:
+            assert not re.search(r"\s(-f|--force)\b", line), line
     # Round 2 LOW-3: `down -v` drops the database volume; `rmi` the rollback image. Round 3
     # LOW-3: so does `-v` inside a flag group (`down -fv`) or spelled `--volumes`.
     assert not re.search(r"\bdown\b[^\n]*(\s-[a-z]*v\b|--volumes\b)", code), "down -v"

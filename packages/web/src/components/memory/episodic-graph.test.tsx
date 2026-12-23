@@ -24,14 +24,11 @@ const h = vi.hoisted(() => ({
   notify: vi.fn(),
 }));
 
-vi.mock("@/lib/api/use-api", () => ({
-  useApi: () => ({
-    GET: h.get,
-    DELETE: h.del,
-    POST: vi.fn(),
-    PATCH: vi.fn(),
-  }),
-}));
+vi.mock("@/lib/api/use-api", () => {
+  // R9-361: one client for every render, as the real `useApi` gives.
+  const api = { GET: h.get, DELETE: h.del, POST: vi.fn(), PATCH: vi.fn() };
+  return { useApi: () => api };
+});
 vi.mock("@/components/providers/confirm-provider", () => ({
   useConfirm: () => h.confirm,
 }));

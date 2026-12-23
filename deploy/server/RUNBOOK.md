@@ -757,6 +757,18 @@ If that deploy ran a migration the old code cannot live with, restore the pre-de
 into an emptied database with `pg_restore` (the same commands `bin/restore.sh` uses) before
 starting the old image.
 
+**After a failed deploy, roll back before you deploy again.** The api that failed its checks
+may still run; a deploy started on top of it does not move `:previous` (it moves it only when
+the running api answers `/healthz`, R9-379) and says so, but roll back first all the same,
+so that the next deploy starts from an api that serves.
+
+**With voice running:** migration 073 (`worker_job_types`, R9-347) is one the old api can
+live with, but voice cannot live with the old api on top of it. An api from before 073 does
+not refresh that table, so within five minutes voice answers every delegated task with its
+"could not set it up" line and enqueues nothing, although the old worker would run the job.
+When an api rollback goes back past 073 while voice runs code that has R9-347, roll voice
+back in the same sitting ('Rolling back voice', below).
+
 **Losing the host:** a new instance, the block volume reattached (or a new one), steps 2 to
 6 with the newest off-site nightly backup as `--backup-dir`. A nightly backup carries
 `facts.txt`, so `restore.sh` checks the schema shape against that night's own facts.
@@ -776,8 +788,27 @@ starting the old image.
 - **Updates:** security updates install by themselves; the host never reboots by itself.
   When `/var/run/reboot-required` exists, reboot in a quiet hour (`sudo reboot`; every
   service has `restart: unless-stopped`, and Docker waits for `/srv`).
-- **Disk:** `docker system df`; old images: `docker image prune` (keeps `:current` and
-  `:previous`); build cache: `docker builder prune` after a build.
+- **Disk:** `docker system df` shows what holds the space; the images live under
+  containerd's root (`/srv/containerd`), on the same disk as the database. `bin/deploy.sh`
+  keeps it in check by itself (R9-379). Before building it measures the free space there
+  and under `/srv/open-persona`, takes the smaller, and refuses to build below
+  `OP_DEPLOY_MIN_FREE_GB` (default 15, 1 to 4 digits; set it in the environment or in the
+  host profile); it refuses as well when `docker info` fails. Short of room it first removes
+  the old images and the build cache once and measures again. After a deploy whose api
+  answered `/healthz`, and only then, it removes every `open-persona/api` image that is
+  neither `:current` nor `:previous` nor used by a container (old tags and the untagged
+  builds each deploy leaves behind) and all unused build cache (`docker builder prune -a -f`:
+  without `-a` the cache that old images still use stays). The next build is then cold: uv
+  downloads every package again, so allow extra time and network for it. On a host that also
+  runs the voice kit, `-a` empties its build cache too; its images
+  (`open-persona/voice`, `open-persona/livekit`) are never removed. Third-party images
+  (postgres, caddy, haproxy) and volumes are never touched; a removal that fails warns and
+  the deploy still succeeds. **When the guard refuses**, nothing was built or restarted and
+  the old containers still serve: see what is left with `docker system df -v` and
+  `sudo du -xsh /srv/*` (old pre-deploy dumps under `/srv/open-persona/backups` add up too),
+  free it, and deploy again. Lower the threshold for one run
+  (`OP_DEPLOY_MIN_FREE_GB=10 bin/deploy.sh`) only when you know the build fits: a full disk
+  stops Postgres.
 - **A new release:** `git -C /opt/open-persona/repo pull`, then `bin/deploy.sh`.
 - **Debugging the api process:** the api marks itself non-dumpable at start (R9-258,
   D-ORCH-11-18-g), so the built-in MCP servers, which run as the same uid, cannot read
@@ -806,7 +837,7 @@ Expect chat latency to be the model provider's plus about 0.2 to 0.4 s of local 
 
 Voice and LiveKit run on an Azure VM (task T13; the requirements are
 `deploy/azure-voice/REQUIREMENTS.md`): a **Spot** Standard_D4as_v5, x86_64, Ubuntu 24.04, in
-germanywestcentral, with a static public IPv4 that survives an eviction. Its profile is
+belgiumcentral, with a static public IPv4 that survives an eviction. Its profile is
 `hosts/azure.env` (role `voice`): `bin/compose.sh` there runs `docker-compose.voice.yml`
 (voice, livekit, its own Caddy), `bin/deploy_voice.sh` deploys it and
 `bin/preflight_voice.sh` checks it. `bin/deploy.sh` and `bin/preflight.sh` refuse to run there,
@@ -1030,7 +1061,7 @@ On the VM, as deploy, in `/opt/open-persona/repo/deploy/server`, unless it says 
 | A3 | from an outside, non-admin address: `for p in 22 7880 8001 2375 5432 51820; do nc -vz -w3 <VM IPv4> $p; done` | all refused or timed out |
 | A4 | `curl -sS -o /dev/null -w '%{http_code}\n' https://voice.openpersonas.si/v1/voices; curl -sS -o /dev/null -w '%{http_code}\n' https://livekit.openpersonas.si/; echo \| openssl s_client -connect voice.openpersonas.si:443 -servername voice.openpersonas.si 2>/dev/null \| openssl x509 -noout -issuer` | `401`, `200`, a Let's Encrypt production issuer |
 | A5 | `sudo ss -ulpn \| grep 7882; sudo ss -ltnp \| grep -E ':(7880\|7881\|8001) '; sudo ufw status verbose` | listening; 8001 on 127.0.0.1; ufw allows 22 (admin CIDRs only), 80, 443, 7881/tcp, 7882/udp and nothing else |
-| A6 | `sudo wg show opvoice; bin/voicelink.sh check` here and on Oracle; from an outside host `nc -vz -w3 <Oracle IPv4> 6432` | handshake under 2 minutes; the median of 20 `SELECT 1` recorded (single digit ms expected); 6432 not reachable on Oracle's public address |
+| A6 | `sudo wg show opvoice; bin/voicelink.sh check` here and on Oracle; from an outside host `nc -vz -w3 <Oracle IPv4> 6432` | handshake under 2 minutes; the median of 20 `SELECT 1` recorded (single digit ms hoped for; Brussels to Frankfurt is not measured yet); 6432 not reachable on Oracle's public address |
 | A6b | `bin/voicelink.sh check` (the line `role persona_voice: ...`) | `rolsuper=False rolbypassrls=False member_of_persona_app=True`; then a call reads and writes (A9) |
 | A7 | `bin/compose.sh logs livekit \| grep -m1 'advertising node_ip'` | the VM's public IPv4 |
 | A8 | a real call in Chrome with `chrome://webrtc-internals` | the selected pair's remote candidate is the VM IPv4, port 7882, udp |

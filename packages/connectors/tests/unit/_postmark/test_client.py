@@ -32,13 +32,13 @@ async def test_send_success_returns_message_id_with_token_in_header() -> None:
         return httpx.Response(200, json={"MessageID": "msg-1", "ErrorCode": 0, "Message": "OK"})
 
     result = await _client(handler).send_email(
-        from_="Astrid via Open Persona <inbound@x>", to="u@x", subject="Hi", text_body="body"
+        from_="Astrid via Open Personas <inbound@x>", to="u@x", subject="Hi", text_body="body"
     )
     assert result.message_id == "msg-1"
     assert captured["token"] == "server-tok"  # token rides in the header
     body = captured["body"]
     assert isinstance(body, dict)
-    assert body["From"] == "Astrid via Open Persona <inbound@x>"
+    assert body["From"] == "Astrid via Open Personas <inbound@x>"
     assert body["MessageStream"] == "outbound"
 
 

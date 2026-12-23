@@ -259,10 +259,10 @@ def run_migrations(database_url: str) -> None:
         fix = repair_command("--resolve-raced", "--apply")
         chains = exc.context.get("chains", "some")
         msg = (
-            f"Open Persona did not start, because {chains} of its saved memories have two "
+            f"Open Personas did not start, because {chains} of its saved memories have two "
             f"current versions, and this update needs that settled first. Nothing has been "
-            f"changed. From the folder you start Open Persona in, run `{look}` to see them, then "
-            f"`{fix}` to settle them. Every version is kept. Then start Open Persona again."
+            f"changed. From the folder you start Open Personas in, run `{look}` to see them, then "
+            f"`{fix}` to settle them. Every version is kept. Then start Open Personas again."
         )
         raise CommunityDbError(
             msg, context={"reason": "chain_heads_conflict", "chains": str(chains)}

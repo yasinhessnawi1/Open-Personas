@@ -1,8 +1,8 @@
 # persona-voice
 
-> Real time voice for Open Persona. LiveKit WebRTC transport, streaming STT and TTS, turn taking, and persona conditioned generation.
+> Real time voice for Open Personas. LiveKit WebRTC transport, streaming STT and TTS, turn taking, and persona conditioned generation.
 
-`persona-voice` is the voice layer of the [Open Persona](../../README.md) stack: a
+`persona-voice` is the voice layer of the [Open Personas](../../README.md) stack: a
 real time, full duplex voice surface that puts sub-second audio on top of the
 **same** persona, typed memory, and tier routed runtime the text stack uses. The
 voice persona *is* the persona. It is never a thin prompt bypass.
@@ -34,8 +34,10 @@ Like the rest of the stack, it carries an **edition** stance
 
 - **cloud.** The token endpoint verifies the Clerk JWT (today's deployed
   behavior), scopes DB access by RLS, and meters credits.
-- **community.** No-auth local voice: a fixed local owner, no JWT, unmetered,
-  single owner ownership.
+- **community.** No-auth local voice: a fixed local owner, no JWT, single
+  owner ownership. A call is never refused at start or ended mid-call for
+  credits, and the daily spend cap does not apply. Each turn is still metered
+  into the local credits table so the cost display stays accurate (R9-132).
 
 ## Features
 
@@ -197,13 +199,13 @@ and the additive `VoiceLog`. Per minute billing and the V6 frontend land later.
 
 `persona-voice` is licensed under the **MIT License**; see [LICENSE](LICENSE). It
 is true OSI open source: free for **any** use, **including commercial**. It is
-part of the MIT licensed Open Persona engine
+part of the MIT licensed Open Personas engine
 (`persona-core` / `persona-runtime` / `persona-voice`); the application layer
 (`persona-api` / `persona-web`) is separately licensed
 PolyForm Noncommercial 1.0.0 (source-available, noncommercial).
 
 ## Links
 
-- [Open Persona root README](../../README.md)
+- [Open Personas root README](../../README.md)
 - [`persona-core`](../core/README.md) · [`persona-runtime`](../runtime/README.md) · [`persona-api`](../api/README.md) · [`persona-web`](../web/README.md)
 - [CHANGELOG](CHANGELOG.md)

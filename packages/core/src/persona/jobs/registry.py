@@ -56,6 +56,16 @@ class JobContext(Protocol):
         """The durable job id — the attribution key for metered spend."""
         ...
 
+    @property
+    def attempt(self) -> int:
+        """Which run of this job this is, 1-based (the queue counts a claim as a run).
+
+        Compared with the type's ``RetryPolicy`` through ``is_exhausted``, it tells a
+        handler that this run is the last one before the job would dead-letter, so a
+        handler that retries by raising can give up deliberately instead (R9-254).
+        """
+        ...
+
     def connection(self) -> AbstractContextManager[Connection]:
         """An owner-scoped DB connection (a transaction with the owner GUC set).
 

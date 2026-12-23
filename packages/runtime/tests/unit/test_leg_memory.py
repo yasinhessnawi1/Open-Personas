@@ -51,7 +51,13 @@ class _FakeEpisodic:
     def __init__(self) -> None:
         self.chunks: list[PersonaChunk] = []
 
-    def get_all(self, persona_id: str, *, include_superseded: bool = False) -> list[PersonaChunk]:  # noqa: ARG002
+    def get_all(
+        self,
+        persona_id: str,  # noqa: ARG002
+        *,
+        include_superseded: bool = False,  # noqa: ARG002
+        include_embeddings: bool = True,  # noqa: ARG002 - R9-208, a fake holds no vectors
+    ) -> list[PersonaChunk]:
         return list(self.chunks)
 
     def write(self, persona_id: str, chunks: list[PersonaChunk], **_: object) -> None:  # noqa: ARG002
@@ -228,7 +234,13 @@ class _InMemoryBackend:
         for c in chunks:
             bucket[c.id] = c
 
-    def get_all(self, *, persona_id: str, store_kind: str) -> list[PersonaChunk]:
+    def get_all(
+        self,
+        *,
+        persona_id: str,
+        store_kind: str,
+        include_embeddings: bool = True,  # noqa: ARG002 - R9-208, a fake holds no vectors
+    ) -> list[PersonaChunk]:
         return list(self.rows.get((persona_id, store_kind), {}).values())
 
     def recent(self, *, persona_id: str, store_kind: str, limit: int) -> list[PersonaChunk]:
@@ -328,3 +340,15 @@ def test_a_recorded_milestone_is_excluded_from_graph_consolidation() -> None:
     assert report.candidates_excluded_transient == 1
     assert report.candidates_emitted == 0
     assert graph.candidates == []
+
+
+def test_the_task_sink_takes_include_embeddings() -> None:
+    """R9-208: the sink satisfies the store protocol's ``get_all``, which grew the flag.
+
+    It holds its chunks in memory, so there is no vector to leave out and the answer is the same.
+    """
+    sink = TaskEpisodicSink()
+    sink.write("p1", [PersonaChunk(id="a", text="the sink holds this", created_at=_NOW)])
+
+    assert sink.get_all("p1", include_embeddings=False) == sink.get_all("p1")
+    assert [c.id for c in sink.get_all("p1", include_embeddings=False)] == ["a"]

@@ -456,3 +456,16 @@ def test_the_hedge_window_is_counted_on_the_users_local_day(
         scanned_at=earlier,
     )
     assert _initiative_titles(app_engine, _Subject()) == [local]
+
+
+def test_a_stored_zone_that_is_not_a_known_zone_still_reads_the_review(
+    migrated_engine: Engine, app_engine: Engine
+) -> None:
+    """R9-262: ``users.timezone`` has no DB CHECK (validity is a write-boundary rule), so
+    a hand-edited row or a zone dropped by a tzdata update can hold a bad name. The
+    review still answers, judging the lapse in the configured default zone."""
+    _seed_persona(migrated_engine)
+    with migrated_engine.begin() as conn:
+        conn.execute(text("UPDATE users SET timezone = 'Not/A_Zone' WHERE id = 'u'"))
+    why_now = _hold(app_engine)
+    assert _initiative_titles(app_engine, _Subject()) == [why_now]

@@ -50,6 +50,7 @@ __all__ = [
     "AUDIO_OUTBOUND_SAMPLE_RATE",
     "InboundAudioFrame",
     "InboundAudioHandler",
+    "ParticipantPresenceListener",
     "RoomSubstrate",
     "VoiceRoom",
     "build_voice_room",
@@ -87,6 +88,27 @@ class InboundAudioFrame(BaseModel):
 # :meth:`VoiceRoom.set_inbound_handler`. Async so the consumer can push
 # frames into a streaming STT without blocking the LiveKit event loop.
 InboundAudioHandler = "Callable[[InboundAudioFrame], Awaitable[None]]"
+
+
+class ParticipantPresenceListener(Protocol):
+    """Hears remote participants join and leave the Room (R9-204).
+
+    ``key`` names one connection (LiveKit's participant sid, or the identity when
+    a substrate has no sid), so a reload whose new connection is seen before the
+    old one is dropped is two keys, not one. Both methods are synchronous: the
+    LiveKit event dispatcher is.
+    """
+
+    def participant_joined(self, key: str, identity: str) -> None: ...
+
+    def participant_left(self, key: str, identity: str) -> None: ...
+
+
+def _participant_key(participant: object) -> tuple[str, str]:
+    """``(key, identity)`` for a LiveKit participant object."""
+    identity = str(getattr(participant, "identity", "") or "")
+    sid = str(getattr(participant, "sid", "") or "")
+    return (sid or identity, identity)
 
 
 @runtime_checkable
@@ -131,6 +153,7 @@ class VoiceRoom:
         self._inbound_handler: Callable[[InboundAudioFrame], Awaitable[None]] | None = None
         self._disconnect_handler: Callable[[], Awaitable[None]] | None = None
         self._participant_left_handler: Callable[[], None] | None = None
+        self._presence_listener: ParticipantPresenceListener | None = None
         self._outbound_source: rtc.AudioSource | None = None
         self._outbound_track: rtc.LocalAudioTrack | None = None
         self._drain_tasks: list[asyncio.Task[None]] = []
@@ -139,6 +162,7 @@ class VoiceRoom:
         self._room.on("track_subscribed", self._handle_track_subscribed)
         self._room.on("disconnected", self._handle_disconnected)
         self._room.on("participant_disconnected", self._handle_participant_disconnected)
+        self._room.on("participant_connected", self._handle_participant_connected)
 
     # ----- lifecycle ---------------------------------------------------
 
@@ -248,11 +272,37 @@ class VoiceRoom:
         """
         self._participant_left_handler = handler
 
-    def _handle_participant_disconnected(self, *_args: object) -> None:
-        """LiveKit ``participant_disconnected`` callback, forwarded to the consumer."""
-        if self._participant_left_handler is None:
+    def set_presence_listener(self, listener: ParticipantPresenceListener) -> None:
+        """Register the consumer told about every remote join and departure (R9-204).
+
+        The call lifetime guard uses it to end a call whose caller left for good
+        and to keep one whose caller came back. Separate from
+        :meth:`set_participant_left_handler`, which the bill hangs off unchanged.
+        """
+        self._presence_listener = listener
+
+    def remote_participants(self) -> list[tuple[str, str]]:
+        """``(key, identity)`` for each remote participant in the Room right now.
+
+        Participants already in the Room when the agent joins produce no join
+        event, so the presence consumer is seeded from this after connect. A
+        substrate without a participant map (a test double) has nobody.
+        """
+        participants = getattr(self._room, "remote_participants", None) or {}
+        return [_participant_key(p) for p in participants.values()]
+
+    def _handle_participant_connected(self, participant: object = None, *_args: object) -> None:
+        """LiveKit ``participant_connected`` callback, forwarded to the presence consumer."""
+        if self._presence_listener is None:
             return
-        self._participant_left_handler()
+        self._presence_listener.participant_joined(*_participant_key(participant))
+
+    def _handle_participant_disconnected(self, participant: object = None, *_args: object) -> None:
+        """LiveKit ``participant_disconnected`` callback, forwarded to the consumers."""
+        if self._participant_left_handler is not None:
+            self._participant_left_handler()
+        if self._presence_listener is not None:
+            self._presence_listener.participant_left(*_participant_key(participant))
 
     def _handle_disconnected(self, *_args: object) -> None:
         """LiveKit ``disconnected`` callback — schedule the consumer to run.
@@ -335,6 +385,17 @@ class VoiceRoom:
         # only the subset VoiceRoom depends on), so the call is attr-ignored —
         # the real rtc.Room satisfies it structurally (mirrors publish_track).
         await self._room.local_participant.publish_data(payload, **kwargs)  # type: ignore[attr-defined]
+
+    async def wait_for_outbound_playout(self) -> None:
+        """Wait until the queued outbound audio has played out (R9-204).
+
+        A spoken line returns once its last frame is queued, which is up to
+        ``queue_size_ms`` before it is heard; the call lifetime guard waits here
+        (under its own bound) before deleting the room, so the closing line is not
+        cut off. A no-op before :meth:`publish_outbound`.
+        """
+        if self._outbound_source is not None:
+            await self._outbound_source.wait_for_playout()
 
     def clear_outbound(self) -> None:
         """Drop any queued-but-unplayed outbound audio (Spec V3 D-V3-5 step 4).

@@ -146,7 +146,7 @@ async def register_client(
         "token_endpoint_auth_method": "none",
         "grant_types": ["authorization_code", "refresh_token"],
         "response_types": ["code"],
-        "client_name": "Open Persona",
+        "client_name": "Open Personas",
     }
     try:
         resp = await http_client.post(_safe_https(registration_endpoint), json=body)

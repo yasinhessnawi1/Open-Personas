@@ -77,7 +77,13 @@ class _Backend:
         self.rows = {c.id: c for c in chain}
         self.upserts = 0
 
-    def get_all(self, *, persona_id: str, store_kind: str) -> list[PersonaChunk]:
+    def get_all(
+        self,
+        *,
+        persona_id: str,
+        store_kind: str,
+        include_embeddings: bool = True,  # noqa: ARG002 - R9-208, a fake holds no vectors
+    ) -> list[PersonaChunk]:
         _ = (persona_id, store_kind)
         return list(self.rows.values())
 

@@ -181,7 +181,13 @@ class _FakeBackend:
         _ = (persona_id, store_kind)
         return [c for c in self._evidence if c.id in ids]
 
-    def get_all(self, *, persona_id: str, store_kind: str) -> list[PersonaChunk]:  # noqa: ARG002
+    def get_all(
+        self,
+        *,
+        persona_id: str,  # noqa: ARG002
+        store_kind: str,  # noqa: ARG002
+        include_embeddings: bool = True,  # noqa: ARG002 - R9-208, a fake holds no vectors
+    ) -> list[PersonaChunk]:
         return list(self._rows)
 
     def upsert(

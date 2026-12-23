@@ -1,7 +1,7 @@
 import Image from "next/image";
 import { cn } from "@/lib/utils";
 
-// The wordmark: the Open Persona memory-sphere mark + "Open Persona" in the
+// The wordmark: the Open Personas memory-sphere mark + "Open Personas" in the
 // Fraunces display face. The mark is theme-aware — the orbit-ring strokes are
 // tuned per surface, so we ship the on-dark mark for dark mode and the
 // paper mark for light mode and swap via the `dark:` variant (next-themes
@@ -30,7 +30,7 @@ export function Brand({ className }: { className?: string }) {
         />
       </span>
       <span className="font-heading text-lg font-semibold tracking-tight">
-        Open Persona
+        Open Personas
       </span>
     </span>
   );

@@ -1,4 +1,4 @@
-# Brand assets: Open Persona
+# Brand assets: Open Personas
 
 The logo is the product made visual. Four **typed memory stores**
 (identity·teal, self_facts·green, worldview·indigo, episodic·rose) wired into a

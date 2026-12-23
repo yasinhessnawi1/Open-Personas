@@ -41,7 +41,13 @@ class _FakeStore:
     def query(self, persona_id: str, query: str, top_k: int, **filters: Any) -> list[Any]:
         return []
 
-    def get_all(self, persona_id: str, *, include_superseded: bool = False) -> list[Any]:
+    def get_all(
+        self,
+        persona_id: str,
+        *,
+        include_superseded: bool = False,
+        include_embeddings: bool = True,  # noqa: ARG002 - R9-208, a fake holds no vectors
+    ) -> list[Any]:
         return []
 
     def recent(self, persona_id: str, limit: int) -> list[Any]:

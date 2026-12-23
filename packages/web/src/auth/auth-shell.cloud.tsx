@@ -48,7 +48,7 @@ function BrandPanel({ copy }: { copy: BrandCopy }) {
          * `dark:` styling is mirrored by rendering both and hiding one. */}
         <Image
           src="/brand/logo-lockup-stacked-light.svg"
-          alt="Open Persona"
+          alt="Open Personas"
           width={156}
           height={101}
           className={`${styles.brandLockup} dark:hidden`}
@@ -56,7 +56,7 @@ function BrandPanel({ copy }: { copy: BrandCopy }) {
         />
         <Image
           src="/brand/logo-lockup-stacked-dark.svg"
-          alt="Open Persona"
+          alt="Open Personas"
           width={156}
           height={101}
           className={`${styles.brandLockup} hidden dark:block`}

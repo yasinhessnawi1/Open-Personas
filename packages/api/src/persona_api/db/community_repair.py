@@ -43,7 +43,7 @@ _MODULE = "persona_api.db.community_repair"
 
 
 def repair_command(*flags: str) -> str:
-    """The exact line a person runs, from the folder they start Open Persona in."""
+    """The exact line a person runs, from the folder they start Open Personas in."""
     return " ".join(("uv run python -m", _MODULE, *flags))
 
 

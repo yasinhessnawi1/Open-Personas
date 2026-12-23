@@ -64,7 +64,7 @@ _CONFUSIONS = {"I": "1", "L": "1", "O": "0"}
 _LINKED_MESSAGE = "You're linked! Just message a persona by name to start."
 _FAILED_MESSAGE = (
     "That code didn't work — it may have expired or already been used. "
-    "Generate a fresh code from your Open Persona settings and text it back."
+    "Generate a fresh code from your Open Personas settings and text it back."
 )
 
 

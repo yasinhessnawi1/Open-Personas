@@ -426,6 +426,8 @@ def test_the_connector_runtime_factory_arms_gating_and_threads_the_openrouter_mo
     assert recorded["free_tier_registry"] is not None  # gating ARMED on the connector
     assert recorded["paid_registry_mode"] == "free"  # the mode reaches the paid builder too
     assert isinstance(recorded["credits_policy"], MeteredCreditsPolicy)
+    # R9-353: a connector turn asks for a live worker before it queues work, as the web does.
+    assert recorded["check_worker_presence"] is True
 
 
 def test_the_service_entry_actually_passes_the_verb_services() -> None:

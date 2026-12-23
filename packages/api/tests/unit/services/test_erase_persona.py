@@ -208,6 +208,9 @@ def test_the_erasure_completes_with_counts_and_is_audited_without_content(seeded
     assert done.counts["late_writes"] == dict.fromkeys((*PERSONA_KINDS, "document"), 0) | {
         "schedules": 0,
         "jobs": 0,
+        "synthesis_markers": 0,
+        "tool_log": 0,
+        "tool_audit_events": 0,
     }
     assert done.counts["files"]["objects"] >= 1
     assert done.counts["files"]["tool_log"] == 1
@@ -303,6 +306,45 @@ def test_a_write_that_lands_after_the_memory_step_is_caught(
     assert done is not None
     assert done.counts["late_writes"]["episodic"] == 1
     assert _memory_left(seeded, PERSONA) == {}
+
+
+def test_a_tool_audit_written_after_the_files_and_rows_steps_is_caught(
+    seeded: Seeded, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R9-383: a tool running when the row went (an avatar job) audits its outcome late."""
+
+    def late_tool(step: Callable[..., dict[str, int]]) -> Callable[..., dict[str, int]]:
+        def wrapped(deps: PersonaEraseDeps, erasure: Erasure) -> dict[str, int]:
+            counts = step(deps, erasure)
+            (seeded.audit_root / f"{PERSONA}.tools.jsonl").write_text("{}\n", encoding="utf-8")
+            with seeded.engine.begin() as conn:
+                row(
+                    conn,
+                    "tool_audit_events",
+                    id="tool_late",
+                    persona_id=PERSONA,
+                    tool_name="avatar_generation",
+                    action="execute",
+                    resource="fake",
+                )
+            return counts
+
+        return wrapped
+
+    steps = dict(erasure_service.STEPS)
+    steps["rows"] = late_tool(steps["rows"])
+    monkeypatch.setattr(erasure_service, "STEPS", tuple(steps.items()))
+    sibling_log = (seeded.audit_root / f"{SIBLING}.tools.jsonl").read_bytes()
+
+    erase_persona(_deps(seeded), _claim(seeded))
+
+    done = ErasureLedger(seeded.engine).get(SubjectKind.PERSONA, PERSONA)
+    assert done is not None
+    assert done.counts["late_writes"]["tool_log"] == 1
+    assert done.counts["late_writes"]["tool_audit_events"] == 1
+    assert _everything_of(seeded, OWNER, PERSONA) == {}
+    assert (seeded.audit_root / f"{SIBLING}.tools.jsonl").read_bytes() == sibling_log
+    assert ids_naming(seeded.engine, "tool_audit_events", SIBLING[-6:])
 
 
 @pytest.mark.parametrize("failing", [name for name, _ in erasure_service.STEPS])

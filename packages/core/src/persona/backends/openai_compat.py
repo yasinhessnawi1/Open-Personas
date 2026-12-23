@@ -366,6 +366,75 @@ def _should_retry_hint(exc: BaseException) -> dict[str, str]:
     return {"should_retry": value.strip().lower()}
 
 
+#: The ``error.message`` OpenRouter puts on an error of the UPSTREAM provider it routed to
+#: (R9-381). The upstream's own body rides in ``error.metadata.raw`` and its name in
+#: ``error.metadata.provider_name``.
+_OPENROUTER_UPSTREAM_MESSAGE: Final[str] = "Provider returned error"
+
+#: The most of the upstream's decoded message carried in the error context (R9-381). Enough
+#: for any marker the chain matches; it keeps a huge echoed body out of the context.
+_UPSTREAM_MESSAGE_MAX_CHARS: Final[int] = 1000
+
+
+def _decoded_upstream_message(raw: str) -> str:
+    """The upstream's own message from OpenRouter's ``metadata.raw``, decoded (R9-381).
+
+    ``raw`` is the upstream's body as text. When it is JSON, the message is
+    ``error.message``, else ``message``, else ``detail`` (the first that is a string), so
+    the ``type`` field, echoed request fields and the envelope never reach the chain's
+    markers; JSON with none of them gives ``""``. Text that is not JSON is the message.
+    Bounded to :data:`_UPSTREAM_MESSAGE_MAX_CHARS`.
+    """
+    try:
+        decoded: object = json.loads(raw)
+    except ValueError:
+        return raw[:_UPSTREAM_MESSAGE_MAX_CHARS]
+    if not isinstance(decoded, dict):
+        return ""
+    error = decoded.get("error")
+    candidates = (
+        error.get("message") if isinstance(error, dict) else None,
+        decoded.get("message"),
+        decoded.get("detail"),
+    )
+    for candidate in candidates:
+        if isinstance(candidate, str):
+            return candidate[:_UPSTREAM_MESSAGE_MAX_CHARS]
+    return ""
+
+
+def _upstream_provider_hint(exc: BaseException) -> dict[str, str]:
+    """The upstream provider OpenRouter blames for a failed call, as error context.
+
+    OpenRouter reports an error of the provider it routed to as
+    ``{"message": "Provider returned error", "metadata": {"provider_name": ..., "raw":
+    ...}}`` and passes the upstream's status through, so a provider OUTAGE can arrive as a
+    400 that looks like a bad request of ours. The model chain reads
+    ``context["upstream_provider"]`` to tell the two apart, and classifies
+    ``context["upstream_message"]``, the upstream's decoded message (see
+    :func:`_decoded_upstream_message`; left out when empty), never the whole body (R9-381).
+    Empty when the error is not in that shape.
+    """
+    body = getattr(exc, "body", None)
+    if not isinstance(body, dict):
+        return {}
+    error = body.get("error", body)
+    if not isinstance(error, dict) or error.get("message") != _OPENROUTER_UPSTREAM_MESSAGE:
+        return {}
+    metadata = error.get("metadata")
+    if not isinstance(metadata, dict) or "raw" not in metadata:
+        return {}
+    name = metadata.get("provider_name")
+    if not isinstance(name, str) or not name.strip():
+        return {}
+    hint = {"upstream_provider": name.strip()}
+    raw = metadata["raw"]
+    message = _decoded_upstream_message(raw) if isinstance(raw, str) else ""
+    if message:
+        hint["upstream_message"] = message
+    return hint
+
+
 class OpenAICompatibleBackend:
     """Async chat backend for every OpenAI-compatible provider.
 
@@ -1088,6 +1157,9 @@ class OpenAICompatibleBackend:
         status_code = getattr(exc, "status_code", None)
         if isinstance(status_code, int):
             generic_ctx["status_code"] = str(status_code)
+        # R9-381: an upstream provider's error wrapped by OpenRouter names the upstream, so
+        # the chain can walk past its outage instead of reading it as our bad request.
+        generic_ctx.update(_upstream_provider_hint(exc))
         raise ProviderError(str(exc), context=generic_ctx) from exc
 
 

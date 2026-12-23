@@ -1,11 +1,11 @@
 # persona-runtime
 
-> The conversation and agentic engine for Open Persona: the turn loop, the prompt
+> The conversation and agentic engine for Open Personas: the turn loop, the prompt
 > builder, the router, and the plan, act, reflect cycle.
 
 **License:** [MIT](LICENSE). Free for any use, including commercial.
 
-`persona-runtime` is the orchestration layer of [Open Persona](../../README.md).
+`persona-runtime` is the orchestration layer of [Open Personas](../../README.md).
 It turns a [`persona-core`](../core/README.md) persona into a running
 conversational agent, and it depends only on `persona-core`. No HTTP, no database,
 no secrets.
@@ -100,8 +100,8 @@ pip install persona-runtime          # pulls in persona-core
 Python 3.11 or newer. For workspace development from the monorepo:
 
 ```bash
-git clone https://github.com/yasinhessnawi1/Open-Personas-ai.git
-cd Open-Persona
+git clone https://github.com/yasinhessnawi1/Open-Personas.git
+cd Open-Personas
 uv sync --all-packages
 ```
 
@@ -182,13 +182,13 @@ uv run ruff check packages/runtime
 ## License
 
 `persona-runtime` is licensed under the **MIT License**, free for any use
-including commercial. See [LICENSE](LICENSE). The application layer of Open Persona
+including commercial. See [LICENSE](LICENSE). The application layer of Open Personas
 (`persona-api`, `persona-web`) is separately licensed PolyForm Noncommercial
 1.0.0; see the [root README](../../README.md) for the full per package table.
 
 ## Links
 
-- [Open Persona root README](../../README.md)
+- [Open Personas root README](../../README.md)
 - [`persona-core`](../core/README.md), the schema, memory stores, backends, tools
 - [`persona-voice`](../voice/README.md), the real time voice trunk
 - [CHANGELOG](CHANGELOG.md)

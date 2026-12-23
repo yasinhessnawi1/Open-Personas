@@ -358,8 +358,9 @@ def _require_credits(request: Request, *, user_id: str) -> None:
     concern. Tests can override via ``app.state.require_credits`` to skip the
     DB hop entirely (same pattern as ``owns_persona``).
     """
-    # Spec 33 (D-33-X-voice-edition): community is unmetered — no credit gate.
-    if not get_voice_config(request).is_cloud:
+    # Spec 33 (D-33-X-voice-edition), R9-132: the start of a call is a cutoff path, so it
+    # asks the one voice cutoff seam. Community never refuses a call for credits.
+    if not get_voice_config(request).voice_credit_cutoff_armed:
         return
     override = getattr(request.app.state, "require_credits", None)
     if override is not None:

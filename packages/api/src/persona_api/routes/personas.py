@@ -1340,8 +1340,16 @@ async def update_persona(
     request: Request,
     user: AuthenticatedUser = Depends(get_current_user),
 ) -> PersonaDetail:
-    """Replace a persona's YAML (re-validated) and re-index its memory."""
-    persona_service.update_persona(
+    """Replace a persona's YAML (re-validated) and re-index its memory.
+
+    R9-359: with ``expected_updated_at`` (the ``updated_at`` the editor loaded), a save over
+    a persona changed elsewhere since answers 409 ``persona_changed_elsewhere`` and writes
+    nothing. The response is the version this save wrote (its YAML and its ``updated_at``),
+    taken inside the save's locked transaction, never a later read: a tool granted in chat
+    after the save would otherwise hand the editor the grant's stamp with a document that
+    has no grant. The editor's next save sends this ``updated_at``.
+    """
+    written = persona_service.update_persona(
         rls_engine=request.app.state.rls_engine,
         embedder=request.app.state.embedder,
         audit_root=request.app.state.audit_root,
@@ -1349,6 +1357,7 @@ async def update_persona(
         persona_id=persona_id,
         yaml_str=body.yaml,
         avatar_url=body.avatar_url,
+        expected_updated_at=body.expected_updated_at,
         # Edition's typed-memory backend (Chroma community / Postgres cloud) — see
         # create_persona; never a hardcoded PostgresBackend on the SQLite path.
         memory_backend=getattr(request.app.state, "memory_backend", None),
@@ -1361,10 +1370,7 @@ async def update_persona(
         action="persona.update",
         target=persona_id,
     )
-    row = persona_service.get_persona(
-        rls_engine=request.app.state.rls_engine, persona_id=persona_id
-    )
-    return _persona_detail(row, tier_registry=_tier_registry(request))
+    return _persona_detail(written, tier_registry=_tier_registry(request))
 
 
 @router.patch("/{persona_id}/consent", response_model=PersonaDetail)

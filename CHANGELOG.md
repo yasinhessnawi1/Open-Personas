@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to Open Persona are recorded here.
+All notable changes to Open Personas are recorded here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 The project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
@@ -69,6 +69,12 @@ Per-spec entries are added by the close-out phase of each spec.
   never printed: the line says `withheld` or `malformed` instead.
 
 ### Changed
+- **The product is called Open Personas everywhere you read it.** The web app (page titles,
+  sign-in, the install name, the lockups and their alt text), the emails and chat replies
+  your personas send (mail now reads "Astrid via Open Personas"), the name shown on an app
+  provider's consent page, the startup messages of a self-hosted install, the dashboards and
+  the READMEs all say Open Personas. The settings page links to the renamed GitHub repository.
+  Package, image, path and variable names are unchanged, so nothing needs migrating.
 - **Before you buy a plan or a credit pack, you ask for it to start right away, and you are
   told you can still withdraw within 14 days.** A required box on the Billing page states
   the rule: a credit pack is refunded for its unused credits, and a plan pro rata, by
@@ -222,6 +228,10 @@ Per-spec entries are added by the close-out phase of each spec.
   run from another branch. Runs of the whole Deploy workflow now queue one
   behind another instead of overlapping.
 
+### Removed
+- **persona-core (MIT): the `persona run` CLI command is gone (R9-032).** It was a stub that
+  only printed an install hint; agentic runs live in persona-runtime, and core does not depend on it.
+
 ### Security
 - **Paid plans ask OpenRouter only for providers that do not store or train on
   prompts.** Every OpenRouter request a paid plan sends (chat turns, side calls,
@@ -280,6 +290,122 @@ Per-spec entries are added by the close-out phase of each spec.
   with a clear error instead of being written elsewhere on the machine.
 
 ### Fixed
+- **An erased persona's tool audit no longer comes back when one of its avatar jobs ends late
+  (R9-383).** A persona erased while its avatar was being generated got one tool audit line
+  back after the erasure, recreating `{persona}.tools.jsonl` in the audit root for good (or a
+  `tool_audit_events` row on the Postgres audit backend). The avatar job now removes the
+  persona's tool log file, with its new image, on every way it ends (success, provider error,
+  refusal, decline) when the persona is gone, and never touches a live persona's; it removes
+  no `tool_audit_events` rows, which its database role may not delete. The erasure's last step
+  removes the tool log and those rows once more, and the periodic erase sweep removes the tool
+  log and rows of any persona whose erasure is complete and which has no row, including what
+  was left before this fix. The sweep does nothing, and raises one operator alert, on a database
+  role that cannot see every row.
+- **An upstream provider's outage that OpenRouter reports as a 400 now falls back to the next
+  model (R9-381).** A chat turn failed with OpenRouter's "Provider returned error" 400 wrapping
+  NVIDIA's "DEGRADED function cannot be invoked", and the second model in the tier was never
+  tried, because the model chain reads every 400 as a bad request of ours. For a 400 that
+  OpenRouter attributes to an upstream provider (it names the provider and carries the
+  upstream's raw body), the chain now reads the upstream's own message (the `error.message`,
+  `message` or `detail` of that body, or the body itself when it is not JSON; never its `type`
+  field or echoed request fields). When that message names an outage (degraded, unavailable,
+  overloaded, restarting, timed out and similar words) and no refusal or request fault, the
+  turn moves on to the next model at once, with no same-model retry, even when the provider
+  sends `x-should-retry: true`. Every other upstream 400 stops the turn as before: one whose
+  message matches a list of content filter and moderation wordings (in English, German and
+  Chinese), one that names a request fault (a context or max tokens overflow, a malformed tool
+  message, an invalid or unsupported parameter), and one the chain does not recognise. An
+  unrecognised one is logged at INFO with the upstream's name and a short description, so new
+  outage wordings can be added. A refusal worded outside the list also stops the turn, as an
+  unrecognised 400. A 400 with no upstream provider is unchanged. The fallback warning logs the
+  status, verdict and matched word, not the upstream body. When the next model fails too, a
+  tier of two or more models ends in the chain's all-failed error, which the user sees as the
+  "models are busy" message; a tier of one model has no next model and ends in the provider's
+  own error.
+- **A server deploy checks free disk before it builds and removes old images after it
+  (R9-379).** On the server kit's core host every build left the previous api image behind
+  untagged, and the build cache was only partly pruned, until the one data disk filled
+  mid-build and Postgres stopped with it. `bin/deploy.sh` now refuses to build with less
+  than `OP_DEPLOY_MIN_FREE_GB` (default 15) free where Docker keeps its images (containerd's
+  root under the containerd image store) or on the data directory, or when `docker info`
+  fails, after first removing what nothing needs and measuring again. Once the new api is
+  healthy it removes the old `open-persona/api` images and all unused build cache;
+  `:current`, `:previous`, every image a container uses, the voice kit's images,
+  third-party images and volumes are kept, and a removal that fails only warns. A deploy
+  moves `:previous` only when the running api answers `/healthz`, so a deploy after a failed
+  one never loses the last good image. The daily disk check now watches containerd's root
+  too.
+- **A self-hosted voice call is never ended for credits, now pinned by tests (R9-132).** The
+  community edition already never refused a voice call at start, ended it mid-call when the
+  local balance ran out, or stopped it at the daily spend cap; each turn is still metered. One
+  setting now decides this for every voice credit cutoff, and tests cover it. No behaviour
+  changes in either edition.
+- **Saving a persona page opened before a change made elsewhere no longer undoes that change
+  (R9-359).** The persona page saves the whole persona, so a tool you allowed in a chat, or a
+  voice set, after the page was opened was dropped by its next save, or a tool you had
+  removed came back. The page now sends the `updated_at` of the version it edits as the new
+  optional `expected_updated_at` on `PATCH /v1/personas/{id}`; when that is no longer the
+  stored value the save writes nothing and answers 409 `persona_changed_elsewhere` (only that
+  code counts; any other 409 is an ordinary error). The page then fetches the stored persona
+  and combines the two: a field only you changed keeps your value, a field only the other
+  change touched takes the new value, and the combined persona is saved once more. If that
+  second save is refused too, the persona changed again in that moment: the page says it is
+  not saved yet and tries again by itself a second later, at most twice in a row, then shows
+  the ordinary error until your next edit. The page keeps at most one save in flight. Each
+  save answers with the version it wrote, taken while the persona was locked, and the page
+  shows at once what was stored without touching what you typed since: values taken from
+  elsewhere, and defaults or the safety rule the server put back. Where the server's own
+  rewrite meets an edit you made while the save was in flight (you ticked a tool while the
+  server put back a default one), your edit stays and is saved next; the server applies its
+  rules again then. When a save ends, however it ended (saved, refused, or lost on the
+  network), anything you typed meanwhile is saved right after, so a fix typed during a failed
+  save is not left unsaved. Only when both sides changed the same field in different ways
+  does the page save nothing, keep your edits, and say so, with the choice to undo your
+  change to that part (saving then starts again) or reload; the message goes away once a
+  save succeeds. It is announced, but it takes focus only after you press Save and never
+  while you are typing in a field. In raw YAML mode the text you are typing is never
+  rewritten; stored values are put on the form when you leave raw mode, or taken in at the
+  next save. A save sends the avatar only when you changed it on the page, so a newly
+  generated avatar is never written over, and a regenerated avatar also replaces an upload
+  whose save had not gone through. A page served before the API knows the new field saves
+  once more without it (only when the API forbids that exact field) and stops sending it.
+  Every write of a persona (the page's save, a tool grant, setting a voice, the consent
+  switch, the avatar, the initiative setting) moves `updated_at` past the stored value in
+  the same write, so it never repeats and never goes back, also on the community edition and
+  whatever form the stored value is in. A save without the field works as before. If the
+  stored persona cannot be read while combining, the page tries again by itself instead of
+  showing the conflict message, and an edit undone before it was saved shows as saved. No
+  migration, and nothing you pay changes.
+- **An approval you give while background work is not running now says the task will carry
+  on later (R9-358).** A yes to a pending approval, in the web chat or on the approvals
+  page, carries out the action and queues the task's next step. With no background worker
+  running, the approval showed as done and the task then stood still without a word. The
+  approval itself is unchanged: the action still runs at once and the next step is still
+  queued, so a worker that comes back picks it up. Afterwards the same record the other
+  checks read (`worker_job_types`) is asked, and when no worker that runs task steps was seen
+  in the last five minutes you are also told the action is done and the task will carry on
+  once background work is running again. If the check fails, nothing extra is said. A
+  declined approval and an ordinary message ask nothing, and nothing you pay changes.
+- **In the web chat and on Telegram and the other connected channels, the persona tells you
+  right away when background work cannot run (R9-353).** It used to confirm a task, book a
+  one-off on your calendar, accept one of its own proposals, or pick up or resume a task
+  even when no background worker was running, so you were told the work was set up and then
+  heard nothing. Before any of these it now checks the same record voice checks
+  (`worker_job_types`, R9-347). If no worker able to run the work was seen in the last five
+  minutes, nothing is created or queued and the persona says that background work can't run
+  right now and to try again a little later; a confirmed task stays proposed, so a yes later
+  sets it up. If the check itself fails, the work goes ahead as before. The check runs only
+  when a turn is about to hand work over, never on an ordinary message, and nothing you pay
+  changes.
+- **When nothing can run a task you ask for on a voice call, the persona tells you right away
+  (R9-347).** Voice used to queue the task and say it was being set up, even when no
+  background worker was running to carry it out, so it waited in the queue for ever. Every
+  worker now records which kinds of work it can run, and refreshes that about once a minute,
+  in a new table, `worker_job_types` (migration 073; it holds no user data). Before voice
+  queues a task it checks that a worker able to run it was seen in the last five minutes. If
+  none was, nothing is queued and the persona says on the call that the task could not be
+  set up. If the check itself fails, for example while the database is not yet migrated,
+  voice queues the task as before.
 - **On Windows, a persona's memory no longer stops answering searches now and then on the
   local memory store (R9-345).** Chroma, which holds memory on the community edition's
   legacy SQLite mode, the CLI and the community connectors service, sized its pool of loaded

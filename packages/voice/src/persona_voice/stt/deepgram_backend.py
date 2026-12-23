@@ -225,6 +225,28 @@ class DeepgramStreamingSTT:
         except Exception as exc:  # noqa: BLE001 — adapter-boundary mapping
             self._raise_mapped(exc)
 
+    async def connect(self) -> None:
+        """Open the stream now instead of on the first frame. Idempotent while open.
+
+        Used by the background reconnect of
+        :class:`persona_voice.stt.resilient.ResilientStreamingSTT` (R9-117), which
+        must not wait for a frame while audio is being dropped. Same bounded
+        handshake retries as the first :meth:`push_audio`.
+
+        Raises:
+            STTStreamFailureError: the backend is closed (a closed Deepgram stream
+                never reopens; build a new backend), or the handshake failed.
+            STTAuthenticationError: provider returned 401/403.
+            STTRateLimitError: provider returned 429.
+        """
+        if self._closed:
+            raise STTStreamFailureError(
+                "deepgram backend is closed",
+                context={"provider": "deepgram", "model": self._config.model},
+            )
+        if not self._connected:
+            await self._open_connection_with_retry()
+
     def transcripts(self) -> AsyncIterator[Transcript]:
         """Yield :class:`Transcript` records as Deepgram emits them.
 

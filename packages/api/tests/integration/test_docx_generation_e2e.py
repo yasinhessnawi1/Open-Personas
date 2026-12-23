@@ -233,6 +233,7 @@ class _FakeStore:
         persona_id: str,  # noqa: ARG002
         *,
         include_superseded: bool = False,  # noqa: ARG002
+        include_embeddings: bool = True,  # noqa: ARG002 - R9-208, a fake holds no vectors
     ) -> list[Any]:
         return list(self._all)
 
