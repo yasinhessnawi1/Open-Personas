@@ -432,7 +432,7 @@ class OpenRouterImageBackend:
                 output_format="png",
                 extra_body=extra_body,
             )
-        except Exception as exc:  # noqa: BLE001: adapter boundary; classified below
+        except Exception as exc:  # noqa: BLE001 (adapter boundary; classified below)
             self._reraise(exc)
 
         latency_ms = (time.perf_counter() - started) * 1000.0
@@ -543,7 +543,7 @@ class OpenRouterImageBackend:
     def _build_result(
         self,
         data_url: str,
-        response: Any,  # noqa: ANN401: SDK return type
+        response: Any,  # noqa: ANN401 (SDK return type)
         requested_size: str,
         latency_ms: float,
     ) -> GenerationResult:
