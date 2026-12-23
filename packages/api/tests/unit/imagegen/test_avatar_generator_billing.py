@@ -187,7 +187,7 @@ def test_bill_avatar_owner_never_raises_when_the_ledger_fails() -> None:
 def test_an_avatar_with_no_provider_cost_is_priced_not_floored() -> None:
     """Same defect as the generated-image true-up: only the OpenRouter backend reports its own
     cost, and per-token pricing over a result carrying no tokens floored the charge, so a
-    roughly 4 cent avatar was recovered as 1 cent."""
+    roughly 5 cent avatar was recovered as 1 cent."""
     from persona_api.services.avatar_billing import bill_avatar_owner
 
     ledger = _Ledger()
@@ -203,9 +203,9 @@ def test_an_avatar_with_no_provider_cost_is_priced_not_floored() -> None:
     )
 
     assert charge is not None
-    assert charge.cost_cents == pytest.approx(4.0), "the avatar was not priced from the registry"
+    assert charge.cost_cents == pytest.approx(5.28), "the avatar was not priced from the registry"
     assert charge.cost_basis == "estimate_catalog"
-    assert ledger.deducts[-1]["amount"] == 4, "an avatar we can price still billed the floor"
+    assert ledger.deducts[-1]["amount"] == 6, "an avatar we can price still billed the floor"
 
 
 def test_an_openai_avatar_is_priced_from_its_vendor_row_too() -> None:

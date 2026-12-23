@@ -20,10 +20,10 @@ from persona.billing.image_pricing import image_cents
 
 
 def test_a_registry_priced_provider_is_priced_from_its_row() -> None:
-    """The OpenRouter image row is the one image price the repo documents (4.0 cents)."""
-    cents, basis = image_cents("openrouter", model="gpt-image-2")
+    """The OpenRouter image row is the one image price the repo documents (5.28 cents)."""
+    cents, basis = image_cents("openrouter", model="openai/gpt-image-2")
 
-    assert cents == 4.0
+    assert cents == 5.28
     assert basis == "estimate_catalog"
 
 
@@ -43,13 +43,13 @@ def test_an_unknown_model_on_a_known_provider_still_prices() -> None:
     """
     cents, basis = image_cents("openrouter", model="some-unlisted-slug")
 
-    assert cents == 4.0
+    assert cents == 5.28
     assert basis == "estimate_catalog"
 
 
 def test_the_price_is_per_image_not_per_token() -> None:
     """The unit is the image itself: a backend reporting no tokens still owes its real cost."""
-    assert image_cents("openrouter", model="gpt-image-2")[0] == image_cents("openrouter")[0]
+    assert image_cents("openrouter", model="openai/gpt-image-2")[0] == image_cents("openrouter")[0]
 
 
 # --- the backends that report nothing are now priced from their own vendor's list price ---
