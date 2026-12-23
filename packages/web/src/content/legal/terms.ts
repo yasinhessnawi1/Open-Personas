@@ -1,41 +1,40 @@
 import type { LegalDocument } from "./types";
 
 /**
- * The Terms of Service for the hosted Open Persona service at openpersonas.si.
+ * The Terms of Service for the hosted Open Personas service at openpersonas.si.
  *
  * Every product claim here must be true of the code and config. MAINTAINING.md lists
  * the files each section depends on. Text marked [[OWNER: ...]] is a fact only the
- * owner can supply: the legal entity name, the registered address, the organisation
- * number and the contact email (D-OWNER-12-10-b (1) and (2)). It stays visible on
- * purpose until the owner fills it in.
+ * owner can supply: today only the contact email (D-OWNER-12-10-b (2)). It stays visible
+ * on purpose until the owner fills it in.
  */
 export const TERMS_OF_SERVICE: LegalDocument = {
   title: "Terms of Service",
   version: "1.0.0",
-  lastUpdated: "2026-12-12",
-  intro: `These terms are the agreement between you and Hessnawi Solutions ("we", "us") for using Open Persona, the hosted service at openpersonas.si. Please read them with the [Privacy Policy](/legal/privacy), which explains what we do with your data.
+  lastUpdated: "2026-12-23",
+  intro: `These terms are the agreement between you and Hessnawi Solutions ("we", "us") for using Open Personas, the hosted service at openpersonas.si. Please read them with the [Privacy Policy](/legal/privacy), which explains what we do with your data.
 
-If you run the open source Open Persona software on your own machine, these terms do not apply to that install. The software license that comes with the code does.`,
+If you run the open source Open Personas software on your own machine, these terms do not apply to that install. The software license that comes with the code does.`,
   sections: [
     {
       id: "who-we-are",
       heading: "Who we are",
-      body: `Open Persona is run by Hessnawi Solutions, a business registered in Norway, at Okseviga 15, 4770 Høvåg, Norway, organisation number 836 751 302.
+      body: `Open Personas is run by Hessnawi Solutions, a business registered in Norway, at Okseviga 15, 4770 Høvåg, Norway, organisation number 836 751 302.
 
 You can reach us at [[OWNER: contact email]].`,
     },
     {
       id: "your-account",
       heading: "Your account",
-      body: `- You need an account to use Open Persona. You sign up with an email address and a password, and you confirm the address with a code we send to it.
+      body: `- You need an account to use Open Personas. You sign up with an email address and a password, and you confirm the address with a code we send to it.
 - You must be at least 18 years old to create an account.
 - Keep your password to yourself. You are responsible for what happens under your account, including what your personas do on your behalf.
 - Give us a real email address and keep it current, so we can reach you about your account and your payments.`,
     },
     {
       id: "the-service",
-      heading: "What Open Persona does",
-      body: `Open Persona lets you create AI personas and talk with them in chat. A persona:
+      heading: "What Open Personas does",
+      body: `Open Personas lets you create AI personas and talk with them in chat. A persona:
 
 - **remembers.** It keeps a long-term memory of what you tell it and what happens in your conversations, so it can use that later. You can look at that memory, correct it and make it forget.
 - **runs tasks.** You can ask it to do work, on demand or on a schedule. Some actions wait for your approval before they happen.
@@ -50,23 +49,23 @@ The replies come from large language models run by other companies (listed in th
       body: `- **Replies can be wrong.** A persona can state things that are false, out of date or made up, and sound sure while doing it. Check anything that matters before you rely on it.
 - **A persona is not a person.** It is software playing a character you set up. It has no feelings, duties or professional qualifications.
 - **It is not professional advice.** Nothing a persona says is medical, legal, financial or other professional advice.
-- **It is not an emergency service.** If you are in danger or thinking about harming yourself, contact your local emergency number or a crisis line now. If a conversation shows signs of a crisis, Open Persona steps out of the character and points you to real help, but it cannot call anyone for you.
+- **It is not an emergency service.** If you are in danger or thinking about harming yourself, contact your local emergency number or a crisis line now. If a conversation shows signs of a crisis, Open Personas steps out of the character and points you to real help, but it cannot call anyone for you.
 - **Actions have effects.** When a persona sends a message, runs a task or uses a tool you connected, that really happens. Review what you approve.`,
     },
     {
       id: "your-content",
       heading: "Your content",
-      body: `"Your content" means what you put into Open Persona (messages, files, persona descriptions, instructions) and what your personas produce for you (replies, memories, files).
+      body: `"Your content" means what you put into Open Personas (messages, files, persona descriptions, instructions) and what your personas produce for you (replies, memories, files).
 
 - **It stays yours.** We claim no ownership of it.
 - **What you let us do with it.** You give us permission to store, process and transmit your content only as needed to run the service for you: to show it to you, to send it to the models that write the replies, to build and use your persona's memory, to run your tasks, and to deliver messages through services you connected. This permission ends when you delete the content or your account, except for the backup window described in the Privacy Policy.
 - **We do not train models on it.** We do not use your content to train AI models. The model providers' own handling is explained in the Privacy Policy.
-- **You are responsible for what you put in.** Only upload content you have the right to use, and do not put other people's personal data into Open Persona unless you are allowed to.`,
+- **You are responsible for what you put in.** Only upload content you have the right to use, and do not put other people's personal data into Open Personas unless you are allowed to.`,
     },
     {
       id: "acceptable-use",
       heading: "What you must not do",
-      body: `Do not use Open Persona to:
+      body: `Do not use Open Personas to:
 
 - break the law, or help someone else break it;
 - harass, threaten, impersonate or deceive people, including by sending messages through a connected service that pretend to come from someone else;
@@ -81,7 +80,7 @@ You must also follow the rules of every service you connect (for example the ter
     {
       id: "credits-and-billing",
       heading: "Credits, plans and payment",
-      body: `**Credits.** Open Persona is paid for with credits. Your balance and every price are shown in US dollars on the Billing page. Credits are not money: they cannot be withdrawn, transferred or exchanged for cash.
+      body: `**Credits.** Open Personas is paid for with credits. Your balance and every price are shown in US dollars on the Billing page. Credits are not money: they cannot be withdrawn, transferred or exchanged for cash.
 
 **How a call is charged.** Most things a persona does call a language model. Each call is charged at the price of the model that actually served it, for the amount of text it read and wrote. If a call fails and the model still used tokens (for example it returned an empty or broken answer), that attempt is charged too, at the price of the model that made it. A failed attempt that used no tokens costs nothing. Other services have their own price, such as image generation, voice and running code. The usage list in Settings shows what each turn cost.
 
@@ -109,12 +108,12 @@ You must also follow the rules of every service you connect (for example the ter
     {
       id: "connected-services",
       heading: "Services you connect",
-      body: `Open Persona can connect to services run by others: messaging apps, email, tools you add, and the model providers that write the replies. We do not control those services. Their own terms and privacy policies apply to what happens there, and we are not responsible for them being available or for what they do with data you send them.`,
+      body: `Open Personas can connect to services run by others: messaging apps, email, tools you add, and the model providers that write the replies. We do not control those services. Their own terms and privacy policies apply to what happens there, and we are not responsible for them being available or for what they do with data you send them.`,
     },
     {
       id: "availability",
       heading: "Availability and changes to the service",
-      body: `We work to keep Open Persona running, but we do not promise it will always be available, fast or free of errors. Models and providers change, and a model we use today may be replaced by another. We may change, add or remove features. If a change takes away something you paid for, we will tell you in advance where we can and give you a fair way out, such as cancelling before the change.`,
+      body: `We work to keep Open Personas running, but we do not promise it will always be available, fast or free of errors. Models and providers change, and a model we use today may be replaced by another. We may change, add or remove features. If a change takes away something you paid for, we will tell you in advance where we can and give you a fair way out, such as cancelling before the change.`,
     },
     {
       id: "ending",
@@ -128,7 +127,7 @@ You must also follow the rules of every service you connect (for example the ter
       body: `- If you are a consumer, you keep every right the law gives you, and nothing in these terms takes those rights away.
 - We are responsible for harm we cause on purpose or through gross negligence, and for anything else the law does not let us exclude.
 - Apart from that, we are not responsible for loss caused by relying on what a persona said, by actions you approved or allowed a persona to take, or by services you connected.
-- **If you use Open Persona for your business**, and not as a consumer, our total liability to you for all claims together is limited to the fees you paid us in the 12 months before the event that caused the claim. This limit never applies to harm we cause on purpose or through gross negligence, or where the law does not allow a limit.`,
+- **If you use Open Personas for your business**, and not as a consumer, our total liability to you for all claims together is limited to the fees you paid us in the 12 months before the event that caused the claim. This limit never applies to harm we cause on purpose or through gross negligence, or where the law does not allow a limit.`,
     },
     {
       id: "law",

@@ -1,21 +1,20 @@
 import type { LegalDocument } from "./types";
 
 /**
- * The Privacy Policy for the hosted Open Persona service at openpersonas.si.
+ * The Privacy Policy for the hosted Open Personas service at openpersonas.si.
  *
  * Every product claim here must be true of the code and config. MAINTAINING.md lists
  * the files each section depends on. Text marked [[OWNER: ...]] is a fact only the
- * owner can supply: the legal entity name, the registered address and the privacy
- * contact email (D-OWNER-12-10-b (1) and (2)). It stays visible on purpose until the
- * owner fills it in.
+ * owner can supply: today only the privacy contact email (D-OWNER-12-10-b (2)). It stays
+ * visible on purpose until the owner fills it in.
  */
 export const PRIVACY_POLICY: LegalDocument = {
   title: "Privacy Policy",
   version: "1.0.0",
-  lastUpdated: "2026-12-12",
-  intro: `This policy explains what personal data Open Persona collects, why, who else gets it, how long we keep it, and how you can see, change or delete it. It covers the hosted service at openpersonas.si. The [Terms of Service](/legal/terms) cover how you may use the service.
+  lastUpdated: "2026-12-23",
+  intro: `This policy explains what personal data Open Personas collects, why, who else gets it, how long we keep it, and how you can see, change or delete it. It covers the hosted service at openpersonas.si. The [Terms of Service](/legal/terms) cover how you may use the service.
 
-If you run the open source Open Persona software yourself, this policy does not cover that install. Whoever runs it decides what happens to the data.`,
+If you run the open source Open Personas software yourself, this policy does not cover that install. Whoever runs it decides what happens to the data.`,
   sections: [
     {
       id: "controller",
@@ -29,7 +28,7 @@ For any question about your data, or to use any of your rights, write to [[OWNER
       heading: "What we collect",
       body: `**Your account.** Your email address, your password (held by our sign-in provider, Clerk, never by us in readable form), and the first and last name you give us.
 
-**What you create and say.** Everything you put into Open Persona and everything your personas produce for you:
+**What you create and say.** Everything you put into Open Personas and everything your personas produce for you:
 
 - your personas: their names, descriptions, instructions and settings;
 - your conversations: the messages you write and the replies you get;
@@ -55,7 +54,7 @@ For any question about your data, or to use any of your rights, write to [[OWNER
     {
       id: "how-we-use",
       heading: "Why we use it, and on what legal basis",
-      body: `We only use your data to run Open Persona for you, to charge for it, and to keep it safe. The GDPR legal bases are:
+      body: `We only use your data to run Open Personas for you, to charge for it, and to keep it safe. The GDPR legal bases are:
 
 - **To provide the service you signed up for** (performance of a contract, GDPR Article 6(1)(b)): your account, your personas, conversations, memory, files, tasks, connected services, voice and usage data.
 - **To meet legal duties** (legal obligation, Article 6(1)(c)): keeping invoices and payment records under Norwegian bookkeeping law.
@@ -93,7 +92,7 @@ Memory search runs on our own servers. The models that find relevant memories, a
 
 - Voice will run on our own voice server in the EU, hosted by **Microsoft Azure** in Belgium (Belgium Central), which streams the audio of a call over our own LiveKit server.
 - **Speech to text.** Your audio is streamed to **Gladia**, which returns the text.
-- **Text to speech.** The persona's reply text is sent to **ElevenLabs**, which returns the audio. Open Persona also supports **Cartesia**, which we will not use when voice launches. If we start using it, it will get the same reply text and we will add it here.
+- **Text to speech.** The persona's reply text is sent to **ElevenLabs**, which returns the audio. Open Personas also supports **Cartesia**, which we will not use when voice launches. If we start using it, it will get the same reply text and we will add it here.
 - We keep the transcript of a call as part of the conversation. We do not keep the audio recording.`,
     },
     {
@@ -103,7 +102,7 @@ Memory search runs on our own servers. The models that find relevant memories, a
 
 | Company | What it does for us | What it gets | Where |
 | --- | --- | --- | --- |
-| Oracle Cloud | Hosts our servers, database, files and nightly backups | Everything stored in Open Persona | EU (Frankfurt, Germany) |
+| Oracle Cloud | Hosts our servers, database, files and nightly backups | Everything stored in Open Personas | EU (Frankfurt, Germany) |
 | Vercel | Hosts the web app | Your requests to the web app, including your IP address | The app runs in Frankfurt, Germany; pages are delivered through Vercel's worldwide network, and Vercel, a US company, may also process data in the United States |
 | Clerk | Sign-in and account security | Your email and password at sign-up, sign-in sessions and devices, and a name only if you enter one in Clerk's profile screen | United States |
 | Stripe | Payments, invoices and tax | Name, email, billing address, card details, payments | EU (Stripe Payments Europe, Ireland), with transfers to the United States and other countries where Stripe operates |
@@ -134,10 +133,10 @@ Memory search runs on our own servers. The models that find relevant memories, a
     {
       id: "transfers",
       heading: "Data sent outside the EEA",
-      body: `Our servers and database are in the EU. Some processors above are based in the United States or reach it, mainly OpenRouter and the AI model companies, Clerk, Cloudflare, Tavily, E2B, Postmark and, when voice launches, ElevenLabs. Each processor works for us under a data processing agreement. When data goes to a country without an EU adequacy decision, the transfer relies on the EU-US Data Privacy Framework where the company is certified under it, and otherwise on the European Commission's Standard Contractual Clauses in our data processing agreement with that company.
+      body: `Our servers and database are in the EU. Some processors above are based in the United States or reach it, mainly OpenRouter and the AI model companies, Clerk, Cloudflare, Tavily, E2B, Postmark and, when voice launches, ElevenLabs. The processors we use today work for us under a data processing agreement, except Tavily and E2B: they give theirs on request, and we do not have it in place yet. Tavily gets data only when a persona searches the web, and E2B only when a persona runs code. When data goes to a country without an EU adequacy decision, the transfer relies on the EU-US Data Privacy Framework where the company is certified under it, and otherwise on the European Commission's Standard Contractual Clauses in our data processing agreement with that company. For Tavily and E2B that safeguard comes with the agreement we do not have yet.
 
 - **Data Privacy Framework**: Oracle, Vercel, Clerk, Stripe, Cloudflare, Microsoft, Postmark, Twilio and ElevenLabs state that they are certified under it.
-- **Standard Contractual Clauses**: OpenRouter, Tavily and E2B, and any company above when its certification does not cover a transfer.
+- **Standard Contractual Clauses**: OpenRouter, and any company above when its certification does not cover a transfer.
 
 You can ask us for a copy of the safeguards that apply.`,
     },
@@ -181,14 +180,14 @@ You can ask us for a copy of the safeguards that apply.`,
     {
       id: "wellbeing",
       heading: "Wellbeing and safety",
-      body: `People sometimes tell a persona about hard things. Open Persona has rules for that.
+      body: `People sometimes tell a persona about hard things. Open Personas has rules for that.
 
 - **Sensitive areas.** The areas we treat as sensitive are: self harm and suicide, eating disorders, a mental health crisis, abuse and violence, and addiction. Serious illness, grief and ordinary health information are not treated this way.
 - **Care with those memories.** A memory in a sensitive area is labelled with its area. A persona's memory never keeps details about means or methods of harm.
 - **No initiative after a disclosure.** A persona never starts something on its own (a message or a suggestion you did not ask for) that draws on a memory in a sensitive area. And once you have shared something in a sensitive area in a conversation, the persona takes no initiative in that conversation. This stays in place even if you delete that memory, because deleting it is not a sign that it is fine to bring it up. Only deleting the persona or your account removes the marker. You can also tell us, from the conversation's menu, that it is fine for the persona to bring that conversation up again: it may then draw on the memories it learned there when it reaches out to you, but never on a memory in a sensitive area, on the conversation's own messages or on tasks you started there, and sharing something sensitive there again holds it back again. You can undo this at any time. Turning it on or off adds an activity record that says only that a conversation setting changed, with the time. If you delete the persona or your account, that record is kept, like other activity records, but holds only the action, an account id and the time, not which conversation or persona it was about. A message caught by the crisis check below does not, on its own, turn this on.
 - **Crisis.** If a message shows clear signs of a crisis, the persona does not answer in character. Instead you get a fixed message that says it is an AI and points you to a crisis line (findahelpline.com lists one for your country) and to your local emergency number. Softer signs of distress tell the persona to answer gently and put your safety first. This check runs on our own servers. It cannot catch every case.
 
-Open Persona is not a medical or emergency service. If you are in danger, contact your local emergency number.`,
+Open Personas is not a medical or emergency service. If you are in danger, contact your local emergency number.`,
     },
     {
       id: "rights",
@@ -228,7 +227,7 @@ No system is perfectly secure. If a breach puts your data at risk, we will tell 
     {
       id: "children",
       heading: "Children",
-      body: `Open Persona is not meant for children. You must be at least 18 years old to create an account. If you think someone under 18 has given us personal data, write to us and we will delete it.`,
+      body: `Open Personas is not meant for children. You must be at least 18 years old to create an account. If you think someone under 18 has given us personal data, write to us and we will delete it.`,
     },
     {
       id: "changes",
