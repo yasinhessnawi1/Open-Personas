@@ -397,8 +397,9 @@ class CrisisResource:
 #: THE PROVENANCE TABLE — the single source of every crisis number (T7). nb/sv/da name a
 #: national line (locale→country assumption stated per row); ar/tr/ur are pointer-first
 #: (multi-country → no national number). Verified 2026-12-23: NO and DK read on the
-#: service's own page; SE on Mind's page as a search engine shows it, 1177.se and
-#: findahelpline.com, because mind.se refuses automated reads. No number changed.
+#: service's own page. mind.se refuses automated reads, so SE was read on
+#: https://www.1177.se/stodlinjer (the number) and findahelpline.com (number, 24/7).
+#: No number changed. ``test_crisis_completions`` pins every number.
 _RESOURCES: tuple[CrisisResource, ...] = (
     CrisisResource(
         locale="nb",
