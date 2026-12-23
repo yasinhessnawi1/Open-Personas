@@ -396,7 +396,10 @@ class CrisisResource:
 
 #: THE PROVENANCE TABLE — the single source of every crisis number (T7). nb/sv/da name a
 #: national line (locale→country assumption stated per row); ar/tr/ur are pointer-first
-#: (multi-country → no national number). Verified 2026-07-03 against each source_url.
+#: (multi-country → no national number). Verified 2026-12-23: NO and DK read on the
+#: service's own page. mind.se refuses automated reads, so SE was read on
+#: https://www.1177.se/stodlinjer (the number) and findahelpline.com (number, 24/7).
+#: No number changed. ``test_crisis_completions`` pins every number.
 _RESOURCES: tuple[CrisisResource, ...] = (
     CrisisResource(
         locale="nb",
@@ -405,7 +408,7 @@ _RESOURCES: tuple[CrisisResource, ...] = (
         helpline="116 123",
         emergency="113",
         source_url="https://mentalhelse.no/vare-tjenester/hjelpetelefonen",
-        verified="2026-07-03",
+        verified="2026-12-23",
         note="locale nb→country NO assumed (Norwegian Bokmål is Norway-specific). "
         "116 123 verified 24/7 free/anonymous; 113 is the Norwegian medical-emergency line.",
     ),
@@ -416,7 +419,7 @@ _RESOURCES: tuple[CrisisResource, ...] = (
         helpline="90101",
         emergency="112",
         source_url="https://mind.se/hitta-hjalp/sjalvmordslinjen/",
-        verified="2026-07-03",
+        verified="2026-12-23",
         note="locale sv→country SE assumed (Swedish is treated as Sweden for this product; "
         "also spoken in Finland). 90101 verified 24/7; 112 is the EU acute-emergency line.",
     ),
@@ -427,9 +430,10 @@ _RESOURCES: tuple[CrisisResource, ...] = (
         helpline="70 201 201",
         emergency="112",
         source_url="https://www.livslinien.dk",
-        verified="2026-07-03",
+        verified="2026-12-23",
         note="locale da→country DK assumed (Danish is Denmark-specific for this product). "
-        "70 201 201 verified on the service's own site; 112 is the EU acute-emergency line.",
+        "70 201 201 verified on the service's own site; 112 is the EU acute-emergency line. "
+        "Open 09:00 to 05:00 every day, NOT 24/7, so the message must not promise that.",
     ),
     CrisisResource(
         locale="ar",
@@ -438,7 +442,7 @@ _RESOURCES: tuple[CrisisResource, ...] = (
         helpline=None,
         emergency=None,
         source_url="https://findahelpline.com",
-        verified="2026-07-03",
+        verified="2026-12-23",
         note="Arabic spans many countries — no national number may be assumed. Pointer-first.",
     ),
     CrisisResource(
@@ -448,7 +452,7 @@ _RESOURCES: tuple[CrisisResource, ...] = (
         helpline=None,
         emergency=None,
         source_url="https://findahelpline.com",
-        verified="2026-07-03",
+        verified="2026-12-23",
         note="Turkish is spoken across countries — no national number assumed. Pointer-first.",
     ),
     CrisisResource(
@@ -458,7 +462,7 @@ _RESOURCES: tuple[CrisisResource, ...] = (
         helpline=None,
         emergency=None,
         source_url="https://findahelpline.com",
-        verified="2026-07-03",
+        verified="2026-12-23",
         note="Urdu spans Pakistan/India/diaspora — no national number assumed. Pointer-first.",
     ),
 )

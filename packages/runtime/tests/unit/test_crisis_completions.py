@@ -115,6 +115,28 @@ class TestNumbersComeOnlyFromTheTable:
                     assert run in allowed, f"locale {loc!r}: number {run!r} not in the table"
 
 
+class TestNumbersArePinned:
+    def test_a_changed_number_needs_a_deliberate_edit_here_too(self) -> None:
+        # Written out a second time on purpose: a typo in the table would otherwise reach a
+        # person in danger with every other test green. Change a number only after reading
+        # it on the service's own page.
+        assert {r.locale: (r.helpline, r.emergency) for r in crisis_resources()} == {
+            "nb": ("116 123", "113"),
+            "sv": ("90101", "112"),
+            "da": ("70 201 201", "112"),
+            "ar": (None, None),
+            "tr": (None, None),
+            "ur": (None, None),
+        }
+
+    def test_the_danish_message_does_not_promise_round_the_clock(self) -> None:
+        # Livslinien is open 09:00 to 05:00.
+        c = safe_completion(locale="da")
+        for text in (c.chat_text, c.voice_text):
+            assert "døgn" not in text
+            assert "når som helst" not in text
+
+
 class TestFailSoft:
     def test_unknown_locale_degrades_to_english_pointer_never_silence(self) -> None:
         for loc in ("fr", "zz", "xx-YY", None):
