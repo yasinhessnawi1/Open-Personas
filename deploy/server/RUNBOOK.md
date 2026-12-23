@@ -718,9 +718,54 @@ backup refused for lack of free space (`OP_BACKUP_MIN_FREE_GB` in the profile, 2
 Oracle) is never silent: the unit's `OnFailure=` runs `bin/alert.sh`, which
 
 1. appends a line to `/var/lib/open-persona/alerts/ALERTS`, shown on every SSH login (the
-   banner) and failed by `bin/preflight.sh` until acknowledged with `bin/alert.sh --ack`;
+   banner), failed by `bin/preflight.sh` and warned about by `bin/deploy.sh` (at its start
+   and again at its end; a warning, never a refusal, since the deploy may be the fix) until
+   acknowledged with `bin/alert.sh --ack`;
 2. runs `OP_ALERT_CMD` from `alert.env` if the owner set one (a webhook or a mail command;
    examples in `env/alert.env.example`). The marker never depends on it.
+
+**Set a notifier, and prove it.** With `OP_ALERT_CMD` empty an alert never leaves the host:
+in December 2026 seven nightly backups and seven disk checks failed in a row unseen, because
+nobody logged in and the deploys never looked at the marker. `bin/preflight.sh` (both
+runs, so every deploy) warns while no notifier is set, and `bin/alert.sh` says so in the
+journal each time. The value may be unquoted, `'...'` or `"..."` (the way `render_env.py`
+writes it; `''` and `""` count as not set). After setting it, on the host:
+
+```bash
+# on the host, as deploy
+/opt/open-persona/repo/deploy/server/bin/alert.sh --test
+```
+
+It sends one line marked `TEST` through the notifier, writes nothing to the marker, and
+exits non-zero with a plain message when no notifier is set or the command fails. Check
+that the line arrived where you expect it.
+
+**What an alert line says.** `<UTC time> <host> <unit>: systemd unit <unit> failed:
+<reason>; see: journalctl -u <unit>`. The reason is the failed run's last error line in the
+unit's own prefix, for example `diskcheck: / is 91% full (limit 85%)` or `backup: REFUSED:
+3 GB free under /srv/open-persona/backups, need 20 GB`: the checks write their failure lines
+with the journal's error priority, and `bin/alert.sh` reads only those, only in the prefix
+of the unit that failed (`diskcheck:`, `backup:`, `erasurecheck:`), printable ASCII only and
+at most 200 characters. Nothing else from the journal leaves the host: a tool's output or a
+traceback could hold a secret or user content. When the journal has no such line (a step
+failed without one, `journalctl` is missing or does not answer within 10 seconds), the line
+says `no reason in its journal` and the alert is recorded and sent all the same; read the
+unit's journal on the host.
+
+**A host provisioned before R9-380 needs the new alert unit.** Only `provision.sh` installs
+units, so the host keeps the old `open-persona-alert@.service` (its alerts are still recorded
+and sent, but carry no reason) until it is copied again. `bin/preflight.sh` warns while the
+installed unit differs from the kit's, so a deploy shows it. Re-run `provision.sh`, or:
+
+```bash
+# on the host, as ubuntu
+sudo install -m 0644 /opt/open-persona/repo/deploy/server/systemd/open-persona-alert@.service /etc/systemd/system/
+sudo systemctl daemon-reload
+```
+
+Every failure of a check has a reason: a backup step that fails without its own line (a
+missing block volume, the dump, the archive, the off-site copy) is named in fixed words, for
+example `backup: FAILED at the database dump (exit 3)`; never the command or its output.
 
 ## Backups off the host
 

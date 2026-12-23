@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Open Persona: checks before (and after) bringing the stack up on the core host.
 #
-#   bin/preflight.sh --env-only   env files present, private, complete, roles separated
+#   bin/preflight.sh --env-only   env files present, private, complete, roles separated,
+#                                 and a warning when no alert notifier is set or the
+#                                 installed alert unit is not the kit's
 #                                 (bin/deploy.sh runs this)
 #   bin/preflight.sh              also: the host as provision.sh left it (architecture,
 #                                 block volume, Docker's data root, the data uid, Oracle's
@@ -21,6 +23,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 KIT_DIR="$(dirname "${SCRIPT_DIR}")"
 OP_ENV_DIR="${OP_ENV_DIR:-/opt/open-persona/env}"
 OP_ALERT_DIR="${OP_ALERT_DIR:-/var/lib/open-persona/alerts}"
+OP_SYSTEMD_DIR="${OP_SYSTEMD_DIR:-/etc/systemd/system}"
 ENV_ONLY=0
 # shellcheck source=lib/compose.sh
 . "${SCRIPT_DIR}/lib/compose.sh"
@@ -83,6 +86,23 @@ for key in PERSONA_CLERK_SECRET_KEY PERSONA_CLERK_WEBHOOK_SECRET; do
   grep -qE "^${key}='?[^'[:space:]]+" "${OP_ENV_DIR}/api.env" 2>/dev/null \
     && ok "${key} set" || warn "${key} is empty: account deletion answers 503 until it is set"
 done
+# The notifier (R9-380): without one an alert never leaves this host. bin/alert.sh says
+# whether it reads one. A warning, never a failure.
+if OP_ENV_DIR="${OP_ENV_DIR}" "${SCRIPT_DIR}/alert.sh" --configured; then
+  ok "alert notifier set (OP_ALERT_CMD; prove it with bin/alert.sh --test)"
+else
+  warn "no notifier is set: OP_ALERT_CMD in alert.env is empty, so alerts stay on this host" \
+    "(set one, then bin/alert.sh --test; RUNBOOK.md, 'Alerts')"
+fi
+# The alert unit as installed (R9-380): only provision.sh installs units, so a host keeps
+# an older one, whose alerts carry no reason, until it is copied again (RUNBOOK.md, 'Alerts').
+alert_unit="open-persona-alert@.service"
+if [ -e "${OP_SYSTEMD_DIR}/${alert_unit}" ] \
+    && ! cmp -s "${OP_SYSTEMD_DIR}/${alert_unit}" "${KIT_DIR}/systemd/${alert_unit}"; then
+  warn "the installed ${alert_unit} differs from the kit's: alerts carry no reason until it is" \
+    "updated (sudo install -m 0644 ${KIT_DIR}/systemd/${alert_unit} ${OP_SYSTEMD_DIR}/ &&" \
+    "sudo systemctl daemon-reload, or re-run provision.sh; RUNBOOK.md, 'Alerts')"
+fi
 if grep -qE '^(FLY_API_TOKEN|PERSONA_MCP_RUNTIME_FLY_APP)=' "${OP_ENV_DIR}"/*.env 2>/dev/null; then
   bad "a Fly MCP runtime setting is present; its Fly app no longer exists"
 fi
