@@ -9,10 +9,11 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=lib/disk.sh
-. "${SCRIPT_DIR}/lib/disk.sh"
 # shellcheck source=lib/alert.sh
 . "${SCRIPT_DIR}/lib/alert.sh"
+trap 'check_exit diskcheck' EXIT
+# shellcheck source=lib/disk.sh
+. "${SCRIPT_DIR}/lib/disk.sh"
 
 OP_DATA_DIR="${OP_DATA_DIR:-/srv/open-persona}"
 LIMIT="${OP_DISK_ALERT_PCT:-85}"
@@ -21,6 +22,7 @@ docker_root="$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || echo /va
 image_root="$(image_store_root)" || true
 
 over=0
+check_step="reading the disk usage"
 for path in / "${docker_root}" "${image_root}" "${OP_DATA_DIR}" "${OP_DATA_DIR}/backups"; do
   [ -e "${path}" ] || continue
   used="$(df --output=pcent "${path}" | tail -n 1 | tr -dc '0-9')"

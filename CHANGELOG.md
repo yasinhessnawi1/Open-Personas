@@ -299,7 +299,12 @@ Per-spec entries are added by the close-out phase of each spec.
   at most 200 characters; an alert is recorded and sent even when the journal cannot say.
   `bin/alert.sh` reads `OP_ALERT_CMD` unquoted, single-quoted or double-quoted, as
   `render_env.py` writes it (`''` and `""` are not a notifier), and `bin/alert.sh --test`
-  sends one marked test line through the notifier to prove delivery.
+  sends one marked test line through the notifier to prove delivery. `bin/alert.sh` needs
+  no `bin/lib` file. A backup or disk-check step that fails without its own line is named
+  (`backup: FAILED at the database dump (exit 3)`). An existing host gets the new
+  `open-persona-alert@.service` by re-running `provision.sh`, or by copying it to
+  `/etc/systemd/system` and running `systemctl daemon-reload`; until then `bin/preflight.sh`
+  warns, and the old unit still records and sends its alerts, without a reason.
 - **An erased persona's tool audit no longer comes back when one of its avatar jobs ends late
   (R9-383).** A persona erased while its avatar was being generated got one tool audit line
   back after the erasure, recreating `{persona}.tools.jsonl` in the audit root for good (or a

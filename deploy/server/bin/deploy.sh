@@ -50,7 +50,17 @@ say() { echo "deploy: $*" >&2; }
 OP_ALERT_DIR="${OP_ALERT_DIR:-/var/lib/open-persona/alerts}"
 warn_alerts() {
   local marker="${OP_ALERT_DIR}/ALERTS"
-  [ -s "${marker}" ] && [ -r "${marker}" ] || return 0
+  if [ -d "${OP_ALERT_DIR}" ] && [ ! -x "${OP_ALERT_DIR}" ]; then
+    say "WARNING: ${OP_ALERT_DIR} is not readable by this user: unacknowledged alerts may be" \
+      "waiting there; read ${marker} with sudo (RUNBOOK.md, 'Alerts')"
+    return 0
+  fi
+  if [ -e "${marker}" ] && [ ! -r "${marker}" ]; then
+    say "WARNING: ${marker} exists but is not readable by this user: read it with sudo" \
+      "(RUNBOOK.md, 'Alerts')"
+    return 0
+  fi
+  [ -s "${marker}" ] || return 0
   say "WARNING: $(wc -l < "${marker}") unacknowledged alert(s) in ${marker}; the last:"
   tail -n 5 "${marker}" | sed 's/^/deploy:   /' >&2
   say "WARNING: handle them, then acknowledge with bin/alert.sh --ack (RUNBOOK.md, 'Alerts')"

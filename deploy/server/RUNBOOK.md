@@ -752,6 +752,21 @@ failed without one, `journalctl` is missing or does not answer within 10 seconds
 says `no reason in its journal` and the alert is recorded and sent all the same; read the
 unit's journal on the host.
 
+**A host provisioned before R9-380 needs the new alert unit.** Only `provision.sh` installs
+units, so the host keeps the old `open-persona-alert@.service` (its alerts are still recorded
+and sent, but carry no reason) until it is copied again. `bin/preflight.sh` warns while the
+installed unit differs from the kit's, so a deploy shows it. Re-run `provision.sh`, or:
+
+```bash
+# on the host, as ubuntu
+sudo install -m 0644 /opt/open-persona/repo/deploy/server/systemd/open-persona-alert@.service /etc/systemd/system/
+sudo systemctl daemon-reload
+```
+
+Every failure of a check has a reason: a backup step that fails without its own line (a
+missing block volume, the dump, the archive, the off-site copy) is named in fixed words, for
+example `backup: FAILED at the database dump (exit 3)`; never the command or its output.
+
 ## Backups off the host
 
 A backup on the host's own disk does not survive the disk, and Oracle's volume backups live

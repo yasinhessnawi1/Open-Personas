@@ -24,6 +24,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -46,8 +47,17 @@ printf '%s\n' "$*" >> "${STUB_DIR}/journalctl_args"
 cat "${STUB_DIR}/journal" 2>/dev/null
 exit 0
 """
+# The fake systemctl: the failed unit's InvocationID, or $STUB_DIR/invocation_id when it
+# exists; `systemctl_slow` makes it hang.
 _SYSTEMCTL = r"""#!/usr/bin/env bash
-[ "$*" = "show -p InvocationID --value $5" ] && echo 0123456789abcdef0123456789abcdef
+[ -e "${STUB_DIR}/systemctl_slow" ] && exec sleep 30
+if [ "$*" = "show -p InvocationID --value $5" ]; then
+  if [ -e "${STUB_DIR}/invocation_id" ]; then
+    cat "${STUB_DIR}/invocation_id"
+  else
+    echo 0123456789abcdef0123456789abcdef
+  fi
+fi
 exit 0
 """
 
@@ -100,7 +110,9 @@ class Host:
     def journal(self, text: str) -> None:
         (self.state / "journal").write_text(text, encoding="utf-8")
 
-    def run(self, *args: str, **extra: str) -> subprocess.CompletedProcess[str]:
+    def run(
+        self, *args: str, script: Path = ALERT, **extra: str
+    ) -> subprocess.CompletedProcess[str]:
         env = {
             "PATH": str(self.stubs),
             "STUB_DIR": str(self.state),
@@ -109,7 +121,7 @@ class Host:
             **extra,
         }
         return subprocess.run(
-            [_bash(), str(ALERT), *args],
+            [_bash(), str(script), *args],
             capture_output=True,
             text=True,
             check=False,
@@ -375,3 +387,378 @@ def test_a_full_disk_line_carries_the_error_priority_under_systemd(
     for line in lines:
         assert line.startswith("<3>diskcheck: " if under_systemd else "diskcheck: "), line
     assert "<3>" not in result.stdout, "an ok line keeps the default priority"
+
+
+# --- review round 1 (R9-380) -------------------------------------------------------------
+
+
+def _sent_by(host: Host) -> None:
+    host.alert_env(f"OP_ALERT_CMD='{host.notifier.replace(chr(39), chr(34))}'")
+
+
+@pytest.mark.parametrize("lib", ["missing", "broken"])
+def test_alert_sh_sends_through_the_notifier_without_its_lib(tmp_path: Path, lib: str) -> None:
+    # F1: on main alert.sh needed no lib; a missing or broken lib/alert.sh must not turn
+    # a set notifier into "no notifier is set".
+    host = Host(tmp_path)
+    _sent_by(host)
+    alone = tmp_path / "kit" / "bin"
+    alone.mkdir(parents=True)
+    shutil.copy(ALERT, alone / "alert.sh")
+    if lib == "broken":
+        (alone / "lib").mkdir()
+        (alone / "lib" / "alert.sh").write_text("alert_cmd() { :; }\nexit 3\n", encoding="utf-8")
+    result = host.run("backup", "a test message", script=alone / "alert.sh")
+    assert result.returncode == 0, result.stderr
+    assert len(host.marker()) == 1, "the marker is always written"
+    assert len(host.delivered()) == 1, result.stderr
+    assert "no notifier is set" not in result.stderr
+
+
+def test_the_old_call_form_of_an_installed_unit_still_records_and_sends(tmp_path: Path) -> None:
+    # F2: a host whose alert unit predates --unit calls `alert.sh <unit> "<message>"`.
+    host = Host(tmp_path)
+    _sent_by(host)
+    unit = "open-persona-backup.service"
+    message = f"systemd unit {unit} failed; see: journalctl -u {unit}"
+    result = host.run(unit, message)
+    assert result.returncode == 0, result.stderr
+    marker = host.marker()
+    assert len(marker) == 1
+    assert marker[0].endswith(f"{unit}: {message}")
+    assert host.delivered() == marker
+
+
+@pytest.mark.parametrize("unit", ["old", "current", "absent"])
+def test_preflight_warns_when_the_installed_alert_unit_is_not_the_kits(
+    tmp_path: Path, unit: str
+) -> None:
+    # F2: only provision.sh installs units, so a deploy must show a stale alert unit.
+    systemd = tmp_path / "systemd"
+    systemd.mkdir()
+    kit_unit = KIT / "systemd" / "open-persona-alert@.service"
+    if unit == "old":
+        text = kit_unit.read_text(encoding="utf-8").replace(
+            "alert.sh --unit %i", 'alert.sh %i "systemd unit %i failed; see: journalctl -u %i"'
+        )
+        (systemd / kit_unit.name).write_text(text, encoding="utf-8")
+    elif unit == "current":
+        shutil.copy(kit_unit, systemd / kit_unit.name)
+    result = _preflight(tmp_path, "''", OP_SYSTEMD_DIR=str(systemd))
+    assert result.returncode == 0, result.stdout + result.stderr
+    warned = "open-persona-alert@.service differs from the kit's" in result.stderr
+    assert warned == (unit == "old"), result.stderr
+    if warned:
+        assert "daemon-reload" in result.stderr
+
+
+def test_the_journal_lookup_prefers_monitor_invocation_id(tmp_path: Path) -> None:
+    # F4: systemd hands an OnFailure= unit the failed run's id; it beats systemctl's.
+    host = Host(tmp_path)
+    host.journal("diskcheck: / is 91% full (limit 85%)\n")
+    monitor = "fedcba9876543210fedcba9876543210"
+    host.run("--unit", "open-persona-diskcheck.service", MONITOR_INVOCATION_ID=monitor)
+    args = (host.state / "journalctl_args").read_text(encoding="utf-8")
+    assert f"_SYSTEMD_INVOCATION_ID={monitor}" in args
+    assert "0123456789abcdef" not in args
+
+
+@pytest.mark.parametrize("systemctl", ["hangs", "no id", "not an id"])
+def test_without_the_runs_id_the_alert_carries_no_older_reason(
+    tmp_path: Path, systemctl: str
+) -> None:
+    # F4: falling back to the unit's whole history once sent an older run's line.
+    host = Host(tmp_path)
+    _sent_by(host)
+    host.journal("backup: REFUSED: 3 GB free under /srv/open-persona/backups, need 20 GB\n")
+    if systemctl == "hangs":
+        (host.state / "systemctl_slow").touch()
+    else:
+        id_text = "" if systemctl == "no id" else "0123456789abcdef; rm -rf /\n"
+        (host.state / "invocation_id").write_text(id_text, encoding="utf-8")
+    result = host.run(
+        "--unit", "open-persona-backup.service", MONITOR_INVOCATION_ID="not-a-valid-id"
+    )
+    assert result.returncode == 0, result.stderr
+    marker = host.marker()
+    assert len(marker) == 1
+    assert "REFUSED" not in marker[0]
+    assert "no reason in its journal" in marker[0]
+    assert not (host.state / "journalctl_args").exists(), "the journal is not asked"
+    assert host.delivered() == marker
+
+
+def test_only_the_kits_check_units_have_a_reason_read(tmp_path: Path) -> None:
+    # The prefix allowlist: another unit's own lines are never forwarded.
+    host = Host(tmp_path)
+    host.journal("api: DATABASE_URL=postgresql://persona:hunter2@postgres/persona\n")
+    result = host.run("--unit", "open-persona-api.service")
+    assert result.returncode == 0, result.stderr
+    assert "hunter2" not in host.marker()[0]
+    assert not (host.state / "journalctl_args").exists(), "the journal is not asked"
+
+
+@pytest.mark.parametrize("ending", ["\r", "   ", " \t", "  \r"])
+def test_a_quoted_value_with_a_windows_or_blank_ending_is_still_the_notifier(
+    tmp_path: Path, ending: str
+) -> None:
+    # CR strip, and F6: a trailing space after the quote broke the notifier.
+    host = Host(tmp_path)
+    cmd = host.notifier.replace(chr(39), chr(34))
+    (host.env_dir / "alert.env").write_bytes(f"OP_ALERT_CMD='{cmd}'{ending}\n".encode())
+    result = host.run("backup", "a test message")
+    assert len(host.delivered()) == 1, result.stderr
+    assert "no notifier is set" not in result.stderr
+
+
+def test_an_unwritable_marker_is_said_and_the_alert_still_sent(tmp_path: Path) -> None:
+    # F6: `recorded:` was printed when the write had failed (a full disk).
+    host = Host(tmp_path)
+    _sent_by(host)
+    blocker = tmp_path / "not-a-directory"
+    blocker.write_text("", encoding="utf-8")
+    result = host.run("backup", "a test message", OP_ALERT_DIR=str(blocker / "alerts"))
+    assert result.returncode == 0, result.stderr
+    assert "recorded:" not in result.stderr
+    assert "could not write" in result.stderr
+    assert len(host.delivered()) == 1
+
+
+def _deploy_warn_alerts() -> str:
+    text = (KIT / "bin" / "deploy.sh").read_text(encoding="utf-8")
+    start = text.index("warn_alerts() {")
+    return text[start : text.index("\n}\n", start) + 3]
+
+
+@pytest.mark.parametrize("hidden", ["marker", "directory"])
+def test_a_deploy_says_when_the_marker_cannot_be_read(hidden: str) -> None:
+    # F5: deploy stayed silent when it could not read the marker. As root every file is
+    # readable, so the check runs as nobody, in a directory nobody can reach.
+    base = Path(tempfile.mkdtemp(prefix="r9-380-"))
+    try:
+        base.chmod(0o755)
+        alerts = base / "alerts"
+        alerts.mkdir()
+        (alerts / "ALERTS").write_text("2026-12-17T03:30:00Z core backup: x\n", encoding="utf-8")
+        if hidden == "marker":
+            alerts.chmod(0o755)
+            (alerts / "ALERTS").chmod(0o600)
+        else:
+            alerts.chmod(0o700)
+        script = (
+            'say() { echo "deploy: $*" >&2; }\n'
+            f"OP_ALERT_DIR={alerts}\n{_deploy_warn_alerts()}warn_alerts\n"
+        )
+        cmd = [_bash(), "-c", script]
+        if os.geteuid() == 0:
+            setpriv = shutil.which("setpriv")
+            if setpriv is None:
+                pytest.skip("running as root without setpriv")
+            cmd = [setpriv, "--reuid=65534", "--regid=65534", "--clear-groups", *cmd]
+        result = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=20)
+        assert result.returncode == 0, result.stderr
+        assert "not readable" in result.stderr, result.stderr
+        if hidden == "marker":
+            assert "exists but is not readable" in result.stderr
+    finally:
+        for path in (base / "alerts", base / "alerts" / "ALERTS"):
+            if path.exists():
+                path.chmod(0o700)
+        shutil.rmtree(base)
+
+
+def _preflight(tmp_path: Path, value: str, **extra: str) -> subprocess.CompletedProcess[str]:
+    env_dir = tmp_path / "env"
+    env_dir.mkdir()
+    for name, text in {**_ENV_FILES, "alert": f"OP_ALERT_CMD={value}\n"}.items():
+        (env_dir / f"{name}.env").write_text(text, encoding="utf-8")
+        (env_dir / f"{name}.env").chmod(0o600)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("OP_")}
+    env.update({"OP_ENV_DIR": str(env_dir), "OP_HOST_PROFILE": "oracle", "OP_VOICELINK": "0"})
+    env.setdefault("OP_SYSTEMD_DIR", str(tmp_path / "no-systemd"))
+    env.update(extra)
+    return subprocess.run(
+        [_bash(), str(KIT / "bin" / "preflight.sh"), "--env-only"],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+        timeout=60,
+    )
+
+
+# --- the checks themselves, run with fake tools (backup.sh, erasurecheck.sh, diskcheck) --
+
+# docker: `compose ... exec -T postgres <tool>` fails with 3 when $STUB_DIR/fail_<tool>
+# exists, and then prints a line no alert may carry.
+_DOCKER = r"""#!/usr/bin/env bash
+for a in "$@"; do
+  if [ -e "${STUB_DIR}/fail_${a}" ]; then
+    echo "${a}: password=hunter2 in the tool's own output" >&2
+    exit 3
+  fi
+done
+case "$*" in *pg_dump\ *) echo dump ;; esac
+exit 0
+"""
+_DF = r"""#!/usr/bin/env bash
+[ -e "${STUB_DIR}/df_fails" ] && exit 2
+case "$*" in
+  *pcent*) echo Use%; echo "$(cat "${STUB_DIR}/pcent")%" ;;
+  *) echo Avail; echo "$(cat "${STUB_DIR}/avail")G" ;;
+esac
+"""
+_MOUNTPOINT = "#!/usr/bin/env bash\nexit 1\n"
+_OFFSITE = "#!/usr/bin/env bash\nexit 4\n"
+
+
+class Check:
+    """A kit check run as systemd runs it: stderr is the journal stream in JOURNAL_STREAM."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.tmp = tmp_path
+        self.stubs = tmp_path / "check-stubs"
+        self.state = tmp_path / "check-state"
+        self.data = tmp_path / "data"
+        for path in (self.stubs, self.state, self.data / "persona"):
+            path.mkdir(parents=True)
+        for name, body in (
+            ("docker", _DOCKER),
+            ("df", _DF),
+            ("mountpoint", _MOUNTPOINT),
+            ("offsite", _OFFSITE),
+        ):
+            (self.stubs / name).write_text(body, encoding="utf-8")
+            (self.stubs / name).chmod(0o755)
+        (self.state / "avail").write_text("40\n", encoding="utf-8")
+        (self.state / "pcent").write_text("50\n", encoding="utf-8")
+
+    def fail(self, name: str) -> None:
+        (self.state / name).touch()
+
+    def run(self, script: Path, **extra: str) -> tuple[int, list[str], str]:
+        env = {key: value for key, value in os.environ.items() if not key.startswith("OP_")}
+        env.pop("JOURNAL_STREAM", None)
+        env.update(
+            {
+                "PATH": f"{self.stubs}:{os.environ['PATH']}",
+                "STUB_DIR": str(self.state),
+                "OP_HOST_PROFILE": "oracle",
+                "OP_DATA_MOUNT": "",
+                "OP_VOICELINK": "0",
+                "OP_ENV_DIR": str(self.tmp / "env"),
+                "OP_DATA_DIR": str(self.data),
+                "OP_BACKUP_MIN_FREE_GB": "20",
+                "OP_CONTAINERD_CONFIG": str(self.tmp / "no-containerd.toml"),
+                "OFFSITE_CMD": "",
+                **extra,
+            }
+        )
+        err_path = self.tmp / "stderr"
+        with err_path.open("w") as err:
+            st = os.fstat(err.fileno())
+            env["JOURNAL_STREAM"] = f"{st.st_dev}:{st.st_ino}"
+            result = subprocess.run(
+                [_bash(), str(script)],
+                stdout=subprocess.PIPE,
+                stderr=err,
+                text=True,
+                check=False,
+                env=env,
+                timeout=60,
+            )
+        stderr = err_path.read_text(encoding="utf-8")
+        errors = [line for line in stderr.splitlines() if line.startswith("<3>")]
+        return result.returncode, errors, stderr
+
+
+BACKUP = KIT / "bin" / "backup.sh"
+
+
+def test_a_refused_backup_says_why_at_the_error_priority(tmp_path: Path) -> None:
+    check = Check(tmp_path)
+    (check.state / "avail").write_text("3\n", encoding="utf-8")
+    code, errors, stderr = check.run(BACKUP)
+    assert code == 1, stderr
+    assert errors == [f"<3>backup: REFUSED: 3 GB free under {check.data}/backups, need 20 GB"], (
+        stderr
+    )
+
+
+@pytest.mark.parametrize(
+    ("tool", "step"),
+    [
+        ("fail_psql", "the schema facts"),
+        ("fail_pg_dump", "the database dump"),
+        ("fail_pg_dumpall", "the roles dump"),
+        ("fail_pg_restore", "the dump check"),
+    ],
+)
+def test_a_backup_step_that_fails_is_named_and_keeps_its_exit_code(
+    tmp_path: Path, tool: str, step: str
+) -> None:
+    # F3: a failure under set -e once alerted with "no reason".
+    check = Check(tmp_path)
+    check.fail(tool)
+    code, errors, stderr = check.run(BACKUP)
+    assert code == 3, stderr
+    assert errors == [f"<3>backup: FAILED at {step} (exit 3)"], stderr
+    assert "hunter2" not in "".join(errors), "never the tool's output"
+
+
+def test_a_backup_without_its_block_volume_says_so(tmp_path: Path) -> None:
+    check = Check(tmp_path)
+    code, errors, stderr = check.run(BACKUP, OP_DATA_MOUNT=str(tmp_path / "srv"))
+    assert code == 1, stderr
+    assert errors == ["<3>backup: FAILED at the data mount check (exit 1)"], stderr
+
+
+def test_a_failed_offsite_copy_never_carries_its_command(tmp_path: Path) -> None:
+    check = Check(tmp_path)
+    code, errors, stderr = check.run(BACKUP, OFFSITE_CMD="offsite --sas sig=SECRETTOKEN")
+    assert code == 4, stderr
+    assert errors == ["<3>backup: FAILED at the off-site copy (exit 4)"], stderr
+
+
+def test_a_good_backup_has_no_error_line(tmp_path: Path) -> None:
+    check = Check(tmp_path)
+    code, errors, stderr = check.run(BACKUP)
+    assert code == 0, stderr
+    assert errors == [], stderr
+
+
+def test_a_disk_check_that_cannot_read_the_usage_says_so(tmp_path: Path) -> None:
+    check = Check(tmp_path)
+    check.fail("df_fails")
+    code, errors, stderr = check.run(KIT / "bin" / "diskcheck.sh")
+    assert code == 2, stderr
+    assert errors == ["<3>diskcheck: FAILED at reading the disk usage (exit 2)"], stderr
+
+
+_ERASURE_COMPOSE = "#!/usr/bin/env bash\necho 'psql: could not connect' >&2\nexit 2\n"
+
+
+@pytest.mark.parametrize("case", ["no database", "a bad setting"])
+def test_an_erasure_check_failure_line_carries_the_error_priority(
+    tmp_path: Path, case: str
+) -> None:
+    check = Check(tmp_path)
+    bin_dir = tmp_path / "kit" / "bin"
+    (bin_dir / "lib").mkdir(parents=True)
+    shutil.copy(KIT / "bin" / "erasurecheck.sh", bin_dir / "erasurecheck.sh")
+    shutil.copy(KIT / "bin" / "lib" / "alert.sh", bin_dir / "lib" / "alert.sh")
+    (bin_dir / "compose.sh").write_text(_ERASURE_COMPOSE, encoding="utf-8")
+    (bin_dir / "compose.sh").chmod(0o755)
+    extra = {"OP_ERASURE_STALL_MINUTES": "soon"} if case == "a bad setting" else {}
+    code, errors, stderr = check.run(bin_dir / "erasurecheck.sh", **extra)
+    if case == "a bad setting":
+        assert code == 2, stderr
+        assert errors == ["<3>erasurecheck: OP_ERASURE_STALL_MINUTES must be a whole number"], (
+            stderr
+        )
+    else:
+        assert code == 1, stderr
+        assert errors == [
+            "<3>erasurecheck: could not count stalled erasures",
+            "<3>erasurecheck: could not count abandoned persona creates",
+        ], stderr
