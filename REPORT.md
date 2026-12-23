@@ -1,6 +1,6 @@
 # Review of PR #115 (chore/crisis-numbers-2026-12, 31937bb)
 
-**Verdict: fix first (minor).** The code is safe: nothing a user sees changes. But no number could be checked against an outside source here, and the Swedish row's new date rests on a search-engine snippet.
+**Verdict: fix first (minor).** The code is safe: nothing a user sees changes. But no number could be checked against an outside source here.
 
 ## Findings
 - **Medium**, `safety_intercept.py:399-401,421`: SE is marked verified 2026-12-23 from a search-engine view of mind.se, not from Mind's own page. Either a person confirms 90101 and 24/7 on mind.se, or the row keeps its 2026-07-03 date.
@@ -11,9 +11,8 @@
 
 ## What I ran
 - Two-dot diff against origin/main (2421474): one file, 11 lines added and 8 removed, all comments, `verified` dates and one `note`.
-- `safe_completion` chat and voice text for nb, no, nb-NO, sv, sv-SE, da, da-DK, ar, ar-EG, tr, ur, en, xx, "" and None, plus the resource table. SHA-256 of the output is `72fb8321...67f62` on both main and the PR, so the output is identical (`cmp` agrees).
+- `safe_completion` chat and voice text for nb, no, nb-NO, sv, sv-SE, da, da-DK, ar, ar-EG, tr, ur, en, xx, "" and None and the resource table: SHA-256 `72fb8321...67f62` on both main and the PR; `cmp` reports identical.
 - pytest on both test files: main 32 passed, PR 32 passed.
-- The mutation runs listed above.
 
 ## Not verified
 mentalhelse.no, livslinien.dk and mind.se do not resolve in this session's network, so I checked no helpline number, no opening hours and no emergency number. I did not fill the gap from memory. torch could not be installed, so the tests ran in a reduced environment with the tiktoken download stubbed.
