@@ -79,6 +79,12 @@ export function AvatarModal({
           params: { path: { persona_id: personaId } },
         },
       );
+      if (res.response.status === 503) {
+        // Portrait drawing is switched off here: trying again cannot help.
+        setRegenerating(false);
+        setError(t("regenOff"));
+        return;
+      }
       if (res.error !== undefined) throw new Error("regenerate failed");
       // Bounded poll: the generation is async (queue or background task) —
       // the durable persona row is the only honest oracle for the new image.

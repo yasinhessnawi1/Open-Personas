@@ -35,6 +35,7 @@ from persona.errors import PersonaError
 from persona.imagegen import (
     ContentRejectedError,
     ImageGenError,
+    ImageGenUnavailableError,
     SyntheticPersonaHasNoPortraitError,
     craft_avatar_prompt,
     wants_generated_portrait,
@@ -584,8 +585,10 @@ async def create_persona(
     # one. ONE predicate feeds all three decisions below: three independently
     # derived answers is how the avatar and the voice came to disagree in the
     # first place.
-    wants_portrait = body.avatar_url is None and _wants_portrait(
-        body.yaml, persona_id=persona_id, owner_id=user.id
+    wants_portrait = (
+        body.avatar_url is None
+        and _avatar_generation_enabled(request)
+        and _wants_portrait(body.yaml, persona_id=persona_id, owner_id=user.id)
     )
     queue_avatar = wants_portrait and _avatar_queue_available(request)
     background_tasks.add_task(
@@ -621,6 +624,12 @@ async def create_persona(
         tier_registry=_tier_registry(request),
         avatar_status="pending" if avatar_pending else None,
     )
+
+
+def _avatar_generation_enabled(request: Request) -> bool:
+    """Whether this deployment draws persona portraits (``avatar_generation_enabled``)."""
+    config = getattr(request.app.state, "config", None)
+    return getattr(config, "avatar_generation_enabled", True)
 
 
 def _avatar_queue_available(request: Request) -> bool:
@@ -1283,6 +1292,13 @@ async def regenerate_avatar(
         raise SyntheticPersonaHasNoPortraitError(
             "This persona is drawn as its own mark, not a portrait. "
             "Change its presentation to a person if you want a drawn avatar.",
+            context={"persona_id": persona_id},
+        )
+    # Portraits switched off: answer 503 before anything is queued or charged, for the same
+    # reason as above. A 202 here would leave the owner polling for a picture nobody draws.
+    if not _avatar_generation_enabled(request):
+        raise ImageGenUnavailableError(
+            "Portrait drawing is switched off on this deployment. Upload an image instead.",
             context={"persona_id": persona_id},
         )
     # A regeneration is its own generation: a per-request token keys both the

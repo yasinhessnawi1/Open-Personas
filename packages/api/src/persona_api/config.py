@@ -455,6 +455,13 @@ class APIConfig(BaseSettings):
     avatar_inline_only: bool = Field(
         default=False, validation_alias="PERSONA_API_AVATAR_INLINE_ONLY"
     )
+    # Whether the app draws persona portraits at all. Off: a new persona keeps its default
+    # mark, regenerate answers 503, and nobody is charged for a portrait. Uploaded avatars
+    # and the ``generate_image`` tool are separate and keep working; the tool follows the
+    # PERSONA_IMAGEGEN_* settings alone.
+    avatar_generation_enabled: bool = Field(
+        default=True, validation_alias="PERSONA_API_AVATAR_GENERATION_ENABLED"
+    )
 
     # Spec K2 (T8d) — the synthesis-pipeline activation flags. The deploy is a
     # single uvicorn process (D-08-5), so the durable A0 worker + A1 scheduler tick
