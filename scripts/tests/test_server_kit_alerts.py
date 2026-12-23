@@ -532,8 +532,9 @@ def _deploy_warn_alerts() -> str:
 
 @pytest.mark.parametrize("hidden", ["marker", "directory"])
 def test_a_deploy_says_when_the_marker_cannot_be_read(hidden: str) -> None:
-    # F5: deploy stayed silent when it could not read the marker. As root every file is
-    # readable, so the check runs as nobody, in a directory nobody can reach.
+    # F5: deploy stayed silent when it could not read the marker. The modes deny even the
+    # owner (CI runs as the files' owner), and as root, which reads everything, the check
+    # runs as nobody.
     base = Path(tempfile.mkdtemp(prefix="r9-380-"))
     try:
         base.chmod(0o755)
@@ -542,9 +543,9 @@ def test_a_deploy_says_when_the_marker_cannot_be_read(hidden: str) -> None:
         (alerts / "ALERTS").write_text("2026-12-17T03:30:00Z core backup: x\n", encoding="utf-8")
         if hidden == "marker":
             alerts.chmod(0o755)
-            (alerts / "ALERTS").chmod(0o600)
+            (alerts / "ALERTS").chmod(0o000)
         else:
-            alerts.chmod(0o700)
+            alerts.chmod(0o600)
         script = (
             'say() { echo "deploy: $*" >&2; }\n'
             f"OP_ALERT_DIR={alerts}\n{_deploy_warn_alerts()}warn_alerts\n"
