@@ -50,6 +50,9 @@ if TYPE_CHECKING:
 # re-open the network.
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+# Creating a persona makes a hologram with whatever model the environment names. An app booted
+# by a test must never do that by accident; the hologram tests switch it on with a fake model.
+os.environ["PERSONA_API_HOLOGRAM_GENERATION_ENABLED"] = "false"
 
 
 def _derive_isolated_db_name() -> str:

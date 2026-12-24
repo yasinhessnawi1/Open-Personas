@@ -120,6 +120,7 @@ from persona_api.services.chat_turn_sink import MessagesTurnSink
 from persona_api.services.erasure_ledger import ErasureLedger
 from persona_api.services.flag_report import log_effective_flags
 from persona_api.services.free_model_usage import FreeModelDailyCounter
+from persona_api.services.hologram_design_service import InlineDesigns
 from persona_api.services.model_tiers import build_free_tier_registry
 from persona_api.services.origination_delivery import ChannelDeliverers
 from persona_api.services.runtime_factory import RuntimeFactory
@@ -376,6 +377,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Spec 29 D-29-3: the wall-clock bound the create hook applies to
     # build-time avatar generation (env: PERSONA_API_AVATAR_GEN_TIMEOUT_S).
     app.state.avatar_gen_timeout_s = config.avatar_gen_timeout_s
+    # The hologram designs running in this process's request path (one per persona).
+    app.state.inline_holograms = InlineDesigns()
     # Rate limiter (§6, D-08-5). Postgres-backed when a non-RLS engine is
     # available; in-memory otherwise. The buckets table is NOT under RLS, so the
     # Postgres store uses a plain (non-listener) engine.

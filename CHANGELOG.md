@@ -22,6 +22,17 @@ Per-spec entries are added by the close-out phase of each spec.
   does (or call it, and write the batch it returns in one operation).
 
 ### Added
+- **A persona's hologram can be made from who it is.** When a new persona names no hologram, a
+  language model picks one thing that fits it (a lighthouse, an owl, a soup pot) and describes
+  it in simple shapes, stored as `identity.hologram` with the figure `made`. It is made in the
+  background and never costs credits. `POST /v1/personas/{persona_id}/hologram` makes a new one,
+  and personas now report `hologram` and `hologram_status`. A hologram you choose yourself is
+  never replaced by one that was still being made. Operators can switch it off with
+  `PERSONA_API_HOLOGRAM_GENERATION_ENABLED=false`, set its tier with
+  `PERSONA_API_HOLOGRAM_TIER`, or name one model for all plans with `PERSONA_HOLOGRAM_MODEL`.
+  A user gets at most 20 a day (`PERSONA_API_HOLOGRAM_DAILY_LIMIT`). **Upgrading:** older code
+  cannot load a persona that has one, so ship this version with it switched off and turn it on
+  once the voice service and the image you would roll back to have this version too.
 - **A persona has a 3D hologram.** Its page shows a figure drawn live on your device: a person,
   a robot, an oak or a star, in the persona's own colour. Choose it under Identity, or set
   `identity.hologram.figure` to `person`, `robot`, `oak` or `star`. A persona whose record does
