@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Final, Literal
 
 from persona.backends import BackendConfig, load_backend, vision_supported
 from persona.backends.credentials import (
@@ -94,6 +94,11 @@ _FREE_TIER_ENV_PREFIXES: dict[str, str] = {
     "mid": "PERSONA_FREE_MID_",
     "small": "PERSONA_FREE_SMALL_",
 }
+
+# R9-386: how long a free model may take to start its reply before the next one is tried.
+# Free models that work started within 12 s (measured 2026-12-24, 13 calls); one that did
+# not held a turn for 165 s. Paid chains have no limit: an abandoned paid call still costs.
+_FREE_FIRST_REPLY_TIMEOUT_S: Final[float] = 20.0
 
 # The suffix that turns a tier prefix into its model-chain setting.
 _MODELS_SUFFIX = "MODELS"
@@ -686,6 +691,7 @@ def free_tier_registry_from_env(
                 # The free plan keeps its free models, whose providers may keep or train on
                 # prompts (D-OWNER-12-10-b item 15): never the paid data policy.
                 deny_data_collection=False,
+                first_reply_timeout_s=_FREE_FIRST_REPLY_TIMEOUT_S,
             )
         except (
             MalformedTierModelsError,
@@ -710,6 +716,7 @@ def _tier_config_from_models_list(
     resolution: TierResolution,
     resolver: ProviderCredentialResolver,
     deny_data_collection: bool,
+    first_reply_timeout_s: float | None = None,
 ) -> TierConfig:
     """Build a :class:`TierConfig` for a MODELS-list tier (D-20-15 + D-20-17).
 
@@ -732,6 +739,8 @@ def _tier_config_from_models_list(
         deny_data_collection: Whether OpenRouter slots ask only for providers that do
             not store or train on prompts (the paid registry's policy). Required, not
             defaulted: each builder states which registry it is building.
+        first_reply_timeout_s: How long a member other than the last may take to start
+            its reply before the chain moves on; ``None`` is no limit.
 
     Returns:
         A :class:`TierConfig` with ``preconstructed_backend`` populated.
@@ -805,6 +814,7 @@ def _tier_config_from_models_list(
     wrapper = MultiModelChatBackend(
         backends=resolved_backends,
         tier_name=tier_name,
+        first_reply_timeout_s=first_reply_timeout_s,
     )
     return TierConfig(
         name=tier_name,

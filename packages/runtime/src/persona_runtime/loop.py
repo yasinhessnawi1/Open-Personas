@@ -2661,6 +2661,8 @@ class ConversationLoop:
                 )
                 self._preferred_provider_none_logged = True
             return backend
+        if isinstance(backend, MultiModelChatBackend):
+            return backend.with_backends([passthrough, *subs])
         return MultiModelChatBackend([passthrough, *subs], tier_name=tier_name)
 
     async def _stream_round_tolerating_empty(
