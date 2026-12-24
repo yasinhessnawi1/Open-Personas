@@ -396,6 +396,10 @@ describe("AuthorWizard: a chosen hologram survives a clarifying question (HG0)",
     });
   });
 
+  it("still applies the answer when the edited YAML is broken", async () => {
+    expect(await answerWith("identity: [broken")).toEqual({ name: "Refined" });
+  });
+
   it("adds nothing when none was picked", async () => {
     expect(await answerWith(drafted)).toEqual({ name: "Refined" });
   });

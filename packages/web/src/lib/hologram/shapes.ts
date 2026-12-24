@@ -266,7 +266,7 @@ export function createOak(shared: HologramUniforms): Figure {
 
 export function createStar(shared: HologramUniforms): Figure {
   const object = new THREE.Group();
-  // Shared vertices: a sixth of the work per frame, and a smooth surface.
+  // Shared vertices: less work per frame, and a smooth surface.
   const facets = new THREE.IcosahedronGeometry(0.3, 24);
   facets.deleteAttribute("uv");
   facets.deleteAttribute("normal");

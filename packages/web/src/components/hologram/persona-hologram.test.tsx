@@ -171,6 +171,27 @@ describe("PersonaHologram", () => {
     expect(screen.getByText("initials")).toBeInTheDocument();
   });
 
+  it("keeps restarting when the losses are far apart", async () => {
+    let now = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    const { container } = render(show());
+    for (let lost = 1; lost <= 5; lost++) {
+      await waitFor(() =>
+        expect(container.querySelector("canvas")).not.toBeNull(),
+      );
+      now += 60_000;
+      act(() => {
+        container
+          .querySelector("canvas")
+          ?.dispatchEvent(new Event("webglcontextlost"));
+      });
+    }
+    await waitFor(() =>
+      expect(container.querySelector("canvas")).not.toBeNull(),
+    );
+    expect(createHologram).toHaveBeenCalledTimes(6);
+  });
+
   it("frees the old figure and shows the new one when it changes", async () => {
     const { container, rerender } = render(show());
     await waitFor(() =>

@@ -20,6 +20,8 @@ import type { AgentVisualState } from "@/lib/voice/voice-events";
 const DRAG_SPEED = 0.009;
 /** A lost graphics connection is usually a driver restart: try again, not for ever. */
 const MAX_RESTARTS = 2;
+/** A figure that ran this long was fine, so the count starts over. */
+const STABLE_MS = 30_000;
 
 export function PersonaHologram({
   personaId,
@@ -47,7 +49,7 @@ export function PersonaHologram({
   const [status, setStatus] = useState<"loading" | "shown" | "failed">(
     "loading",
   );
-  const [restarts, setRestarts] = useState(0);
+  const [start, setStart] = useState({ restarts: 0 });
   // Null until the device has answered, so the figure is not started twice.
   const [still, setStill] = useState<boolean | null>(null);
   levelRef.current = getLevel;
@@ -70,6 +72,7 @@ export function PersonaHologram({
     if (!stage || still === null) return;
     setStatus("loading");
     let cancelled = false;
+    let shownAt = Number.POSITIVE_INFINITY;
     let scene: HologramScene | null = null;
     const observers: { disconnect(): void }[] = [];
     // A new canvas each time: a disposed one has lost its drawing context.
@@ -86,7 +89,9 @@ export function PersonaHologram({
     canvas.addEventListener("webglcontextlost", () => {
       if (cancelled) return; // our own release does this too
       release();
-      if (restarts < MAX_RESTARTS) setRestarts(restarts + 1);
+      const stable = performance.now() - shownAt > STABLE_MS;
+      const restarts = stable ? 0 : start.restarts;
+      if (restarts < MAX_RESTARTS) setStart({ restarts: restarts + 1 });
       else setStatus("failed");
     });
     const color = oklchToSrgb(derivePersonaIdentityColor({ id: personaId }));
@@ -115,6 +120,7 @@ export function PersonaHologram({
       await scene.ready;
       if (cancelled) return;
       stage.prepend(canvas);
+      shownAt = performance.now();
       setStatus("shown");
     })().catch(() => {
       // No WebGL, or the figure's file did not load.
@@ -124,7 +130,7 @@ export function PersonaHologram({
     });
 
     return release;
-  }, [personaId, figure, still, restarts]);
+  }, [personaId, figure, still, start]);
 
   return (
     <div
