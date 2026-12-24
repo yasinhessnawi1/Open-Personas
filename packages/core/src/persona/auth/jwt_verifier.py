@@ -30,6 +30,12 @@ by the token's ``kid``), so a connector process can verify tokens issued by
 ANY Clerk instance (dev + prod) and survive key rotation without a redeploy.
 It does NOT replace or alter :func:`make_jwt_verifier` — that verifier's
 behavior, signature, and callers (persona-api, persona-voice) are unchanged.
+
+An identity provider can sign two kinds of token with the same keys: a session token, for our
+own apps, and an OAuth access token, for another program the user let in (RFC 9068, header
+``typ`` is ``at+jwt``). They must not stand in for each other. Both builders refuse an access
+token. Only a JWKS verifier built with ``access_token_issuer`` takes one, and it takes nothing
+else.
 """
 
 from __future__ import annotations
@@ -101,6 +107,14 @@ _ASYMMETRIC_ALGS = frozenset(
     {"RS256", "RS384", "RS512", "ES256", "ES384", "ES512", "PS256", "PS384", "PS512"}
 )
 
+# RFC 9068: the header types of an OAuth access token.
+_ACCESS_TOKEN_TYPES = frozenset({"at+jwt", "application/at+jwt"})
+
+
+def _is_access_token(header: Mapping[str, Any]) -> bool:
+    """Whether the token says it is an OAuth access token. Safe to refuse on before verifying."""
+    return str(header.get("typ") or "").strip().lower() in _ACCESS_TOKEN_TYPES
+
 
 def make_jwt_verifier(
     config: JwtVerifierConfig,
@@ -144,11 +158,16 @@ def make_jwt_verifier(
         # Read the token's claimed alg from the (unverified) header, pick the
         # matching family's key, and verify ONLY against that family's algs.
         try:
-            header_alg = jwt.get_unverified_header(token).get("alg")
+            header = jwt.get_unverified_header(token)
         except JWTError as exc:
             raise AuthenticationError(
                 "malformed token header", context={"reason": str(exc)}
             ) from exc
+        if _is_access_token(header):
+            # python-jose skips the audience check for a token with no ``aud``, so the
+            # audience alone would let one of these in.
+            raise AuthenticationError("token type not allowed")
+        header_alg = header.get("alg")
         if header_alg in _SYMMETRIC_ALGS and header_alg in sym_algs:
             key, allowed = secret, sym_algs
         elif header_alg in _ASYMMETRIC_ALGS and header_alg in asym_algs:
@@ -202,6 +221,7 @@ def make_jwks_verifier(
     fetch_jwks: Callable[[], Awaitable[dict[str, Any]]],
     cache_ttl_seconds: int = 600,
     min_refetch_interval_seconds: float = 60.0,
+    access_token_issuer: str | None = None,
 ) -> Callable[[str], Awaitable[AuthenticatedUser]]:
     """Build a JWKS-based JWT verifier (R9-062) — key-rotation- and multi-instance-safe.
 
@@ -261,6 +281,10 @@ def make_jwks_verifier(
             fetch rate an unauthenticated caller can drive, since ``kid`` is read
             pre-verification (see the security posture above). Ordinary
             TTL-driven refreshes are unaffected.
+        access_token_issuer: ``None`` (the default) verifies session tokens and refuses an
+            OAuth access token. Set, it is the other way round: the token must say it is an
+            access token, come from exactly this issuer, name ``audience`` as its only
+            audience, and have an expiry. A token without an ``aud`` is refused.
 
     Returns:
         An async ``verify(token) -> AuthenticatedUser`` callable, the same
@@ -268,7 +292,8 @@ def make_jwks_verifier(
 
     Raises:
         ValueError: At construction, if ``algorithms`` contains no usable
-            asymmetric algorithm (fail-fast, mirroring ``make_jwt_verifier``).
+            asymmetric algorithm (fail-fast, mirroring ``make_jwt_verifier``), or if
+            ``access_token_issuer`` is set without an ``audience``.
     """
     asym_algs = [a for a in algorithms if a in _ASYMMETRIC_ALGS]
     unknown = [a for a in algorithms if a not in _ASYMMETRIC_ALGS]
@@ -277,6 +302,9 @@ def make_jwks_verifier(
         raise ValueError(msg)
     if not asym_algs:
         msg = "no usable asymmetric JWT algorithm configured for the JWKS verifier"
+        raise ValueError(msg)
+    if access_token_issuer is not None and not (access_token_issuer and audience):
+        msg = "an access token verifier needs both an issuer and an audience"
         raise ValueError(msg)
 
     _cached_jwks: dict[str, Any] | None = None
@@ -332,6 +360,8 @@ def make_jwks_verifier(
             raise AuthenticationError(
                 "malformed token header", context={"reason": str(exc)}
             ) from exc
+        if _is_access_token(header) is not (access_token_issuer is not None):
+            raise AuthenticationError("token type not allowed")
         header_alg = header.get("alg")
         if header_alg not in asym_algs:
             # Algorithm-confusion guard: JWKS keys are asymmetric ONLY — never
@@ -351,10 +381,20 @@ def make_jwks_verifier(
                 jwk,
                 algorithms=asym_algs,
                 audience=audience,
-                options={"verify_aud": audience is not None},
+                options={
+                    "verify_aud": audience is not None,
+                    "require_exp": access_token_issuer is not None,
+                },
             )
         except JWTError as exc:
             raise AuthenticationError("invalid token", context={"reason": str(exc)}) from exc
+        if access_token_issuer is not None:
+            # Checked here because python-jose accepts a missing ``aud`` and a list that
+            # merely contains ours.
+            if claims.get("iss") != access_token_issuer:
+                raise AuthenticationError("token issuer not allowed")
+            if claims.get("aud") not in (audience, [audience]):
+                raise AuthenticationError("token was not issued for this server")
         sub = claims.get("sub")
         if not sub:
             raise AuthenticationError("token missing 'sub' claim")
