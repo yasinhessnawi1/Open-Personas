@@ -1,0 +1,109 @@
+import * as THREE from "three";
+
+/** Values every material of one scene shares, updated once per frame. */
+export interface HologramUniforms {
+  [name: string]: THREE.IUniform;
+  time: THREE.IUniform<number>;
+  tint: THREE.IUniform<THREE.Color>;
+  edge: THREE.IUniform<THREE.Color>;
+  level: THREE.IUniform<number>;
+  glitch: THREE.IUniform<number>;
+}
+
+export function createUniforms(): HologramUniforms {
+  return {
+    time: { value: 0 },
+    tint: { value: new THREE.Color() },
+    edge: { value: new THREE.Color() },
+    level: { value: 0 },
+    glitch: { value: 0 },
+  };
+}
+
+const VERTEX = `#include <morphtarget_pars_vertex>
+uniform float time, glitch, sway;
+varying vec3 vNormalView, vToEye, vNormalObject;
+varying float vHeight;
+invariant gl_Position;
+void main() {
+  vec3 transformed = position;
+  #include <morphtarget_vertex>
+  vec4 world = modelMatrix * vec4(transformed, 1.0);
+  vHeight = world.y;
+  vNormalObject = normalize(normal);
+  world.x += glitch * 0.022 * step(0.93, sin(world.y * 23.0 + time * 31.0))
+    + sway * sin(time * 1.1 + world.y * 3.0 + world.x * 2.0) * 0.018 * (world.y + 0.6);
+  vec4 view = viewMatrix * world;
+  vNormalView = normalize(normalMatrix * normal);
+  vToEye = normalize(-view.xyz);
+  gl_Position = projectionMatrix * view;
+}`;
+
+// Alpha is the brightness, never zero where there is light: with zero alpha a
+// real graphics card shows nothing at all, while software drawing looks right.
+const FRAGMENT = `uniform float time, level, gain, glitch, iris;
+uniform vec3 tint, edge;
+varying vec3 vNormalView, vToEye, vNormalObject;
+varying float vHeight;
+void main() {
+  vec3 n = normalize(vNormalView);
+  float rim = pow(clamp(1.0 - abs(dot(n, normalize(vToEye))), 0.0, 1.0), 2.2);
+  float light = max(dot(n, normalize(vec3(-0.45, 0.6, 0.65))), 0.0);
+  float scan = 0.88 + 0.12 * sin(vHeight * 210.0 - time * 2.5);
+  float band = 1.0 - smoothstep(0.0, 0.06, abs(fract(vHeight * 0.35 - time * 0.11) - 0.5) * 2.0);
+  float strength = (rim * 1.05 + light * 0.62 + 0.09 + band * 0.12)
+    * scan * gain * (1.0 + level * 0.3 - glitch * 0.25);
+  float front = normalize(vNormalObject).z;
+  strength *= 1.0 - iris * (0.3 * smoothstep(0.93, 0.95, front) + 0.6 * smoothstep(0.975, 0.985, front));
+  strength *= smoothstep(-0.70, -0.36, vHeight);
+  vec3 c = clamp(mix(tint, edge, clamp(rim * 0.75 + band * 0.2, 0.0, 1.0)) * strength, 0.0, 1.0);
+  gl_FragColor = vec4(c, max(c.r, max(c.g, c.b)));
+}`;
+
+export interface GlowOptions {
+  gain?: number;
+  /** How much the part moves in the wind. */
+  sway?: number;
+  /** Draws an iris and a pupil on the front of the shape. */
+  iris?: boolean;
+}
+
+/** A glowing part: one pass writes depth, so far sides do not shine through,
+ * and one adds light. */
+export function addGlow(
+  parent: THREE.Object3D,
+  geometry: THREE.BufferGeometry,
+  shared: HologramUniforms,
+  { gain = 1, sway = 0, iris = false }: GlowOptions = {},
+): THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>[] {
+  const uniforms = {
+    ...shared,
+    gain: { value: gain },
+    sway: { value: sway },
+    iris: { value: iris ? 1 : 0 },
+  };
+  const program = {
+    uniforms,
+    vertexShader: VERTEX,
+    fragmentShader: FRAGMENT,
+    side: THREE.DoubleSide,
+  };
+  const passes = [
+    new THREE.ShaderMaterial({ ...program, colorWrite: false }),
+    new THREE.ShaderMaterial({
+      ...program,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.CustomBlending,
+      blendSrc: THREE.OneFactor,
+      blendDst: THREE.OneFactor,
+    }),
+  ];
+  return passes.map((material, order) => {
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.renderOrder = order;
+    mesh.frustumCulled = false;
+    parent.add(mesh);
+    return mesh;
+  });
+}

@@ -22,8 +22,11 @@ Per-spec entries are added by the close-out phase of each spec.
   does (or call it, and write the batch it returns in one operation).
 
 ### Added
-- **A persona can name its 3D figure.** `identity.hologram.figure` is one of `person`, `robot`,
-  `oak` or `star`. Personas without it are unchanged. Nothing draws it yet; the web app will.
+- **A persona has a 3D hologram.** Its page shows a figure drawn live on your device: a person,
+  a robot, an oak or a star, in the persona's own colour. Choose it under Identity, or set
+  `identity.hologram.figure` to `person`, `robot`, `oak` or `star`. A persona whose record does
+  not say what it is gets the star; the name is never used to guess. On a device without 3D the
+  page works as before, and reduced motion gives a still figure.
 - **Pictures can be made with OpenAI's GPT Image models through OpenRouter.** Set
   `PERSONA_IMAGEGEN_MODELS=openrouter/openai/gpt-image-2`. They are always asked for at medium
   quality, about 5 cents each, because the quality sets the price.

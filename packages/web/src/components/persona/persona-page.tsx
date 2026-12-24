@@ -12,6 +12,7 @@ import {
 } from "@/components/activity/new-task-dialog";
 import type { ArtifactListResponse } from "@/components/artifacts/artifact-gallery";
 import { ArtifactGallery } from "@/components/artifacts/artifact-gallery";
+import { PersonaHologram } from "@/components/hologram/persona-hologram";
 import { EpisodicManagerModal } from "@/components/memory/episodic-manager-modal";
 import { AvatarModal } from "@/components/persona/avatar-modal";
 import { PersonaMemoriesModal } from "@/components/persona/persona-memories-modal";
@@ -28,6 +29,7 @@ import { useNotify } from "@/components/providers/notification-provider";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { useApi } from "@/lib/api/use-api";
+import { figureFor } from "@/lib/hologram/figure";
 import { renameInIdentity } from "@/lib/persona";
 import {
   savePersonaInline,
@@ -121,8 +123,10 @@ export function PersonaPage({
     ),
   );
 
+  const [figure, setFigure] = useState(() => figureFor(initialDoc));
   const onDocChange = useCallback((doc: PersonaDoc) => {
     setIdentity(readIdentity(doc));
+    setFigure(figureFor(doc));
   }, []);
 
   const onSaveStatus = useCallback((s: SaveStatus, error?: string) => {
@@ -281,6 +285,15 @@ export function PersonaPage({
             />
           </div>
         </div>
+        <PersonaHologram
+          personaId={personaId}
+          figure={figure}
+          label={t("hologram", {
+            name: identity.name || t("unnamed"),
+            figure: t(`figures.${figure}`),
+          })}
+          className="h-52 w-full lg:h-64 lg:w-56"
+        />
       </header>
 
       <div className="gap-6 lg:grid lg:grid-cols-[minmax(0,1fr)_280px]">
