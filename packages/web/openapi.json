@@ -542,6 +542,50 @@
         }
       }
     },
+    "/v1/personas/{persona_id}/hologram": {
+      "post": {
+        "tags": ["personas"],
+        "summary": "Make Persona Hologram",
+        "description": "Make a new hologram from the persona's identity, even if it has one.\n\nAlways in the background: read the persona for ``hologram_status`` and the new\n``hologram``. 404 for a missing or foreign persona, 503 when this deployment makes none\nor has no model for the caller. The user is never charged, so there is no credit check;\nthe limits are one design at a time per persona and the authoring rate limit. A hologram\nthe owner chooses while this is being made wins over it.",
+        "operationId": "make_persona_hologram_v1_personas__persona_id__hologram_post",
+        "parameters": [
+          {
+            "name": "persona_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^persona_[0-9a-f]{32}$",
+              "description": "A persona id: persona_ followed by 32 lower-case hex digits.",
+              "title": "Persona Id"
+            },
+            "description": "A persona id: persona_ followed by 32 lower-case hex digits."
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HologramDesignAccepted"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/personas/{persona_id}/consent": {
       "patch": {
         "tags": ["personas"],
@@ -7054,6 +7098,257 @@
         "type": "object",
         "title": "HTTPValidationError"
       },
+      "HologramDesign": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 60,
+            "minLength": 1,
+            "title": "Name"
+          },
+          "parts": {
+            "items": {
+              "$ref": "#/components/schemas/HologramPart"
+            },
+            "type": "array",
+            "maxItems": 40,
+            "minItems": 3,
+            "title": "Parts"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["name", "parts"],
+        "title": "HologramDesign",
+        "description": "A figure made for one persona, written down as simple parts (Spec HG0).\n\nAttributes:\n    name: What it is, in a few words: ``\"an old lighthouse\"``.\n    parts: The solids it is built from."
+      },
+      "HologramDesignAccepted": {
+        "properties": {
+          "started": {
+            "type": "boolean",
+            "title": "Started"
+          }
+        },
+        "type": "object",
+        "required": ["started"],
+        "title": "HologramDesignAccepted",
+        "description": "The answer to asking for a new hologram; it appears on a later read of the persona.\n\n``started`` is false when one was already being made for this persona, so this request\nbegan nothing."
+      },
+      "HologramPart": {
+        "properties": {
+          "shape": {
+            "type": "string",
+            "enum": [
+              "ball",
+              "box",
+              "cylinder",
+              "cone",
+              "ring",
+              "lathe",
+              "tube"
+            ],
+            "title": "Shape"
+          },
+          "at": {
+            "prefixItems": [
+              {
+                "type": "number",
+                "maximum": 1.5,
+                "minimum": -1.5
+              },
+              {
+                "type": "number",
+                "maximum": 1.5,
+                "minimum": -1.5
+              },
+              {
+                "type": "number",
+                "maximum": 1.5,
+                "minimum": -1.5
+              }
+            ],
+            "type": "array",
+            "maxItems": 3,
+            "minItems": 3,
+            "title": "At",
+            "default": [0.0, 0.0, 0.0]
+          },
+          "size": {
+            "anyOf": [
+              {
+                "prefixItems": [
+                  {
+                    "type": "number",
+                    "maximum": 3.0,
+                    "minimum": 0.005
+                  },
+                  {
+                    "type": "number",
+                    "maximum": 3.0,
+                    "minimum": 0.005
+                  },
+                  {
+                    "type": "number",
+                    "maximum": 3.0,
+                    "minimum": 0.005
+                  }
+                ],
+                "type": "array",
+                "maxItems": 3,
+                "minItems": 3
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Size"
+          },
+          "turn": {
+            "anyOf": [
+              {
+                "prefixItems": [
+                  {
+                    "type": "number",
+                    "maximum": 360.0,
+                    "minimum": -360.0
+                  },
+                  {
+                    "type": "number",
+                    "maximum": 360.0,
+                    "minimum": -360.0
+                  },
+                  {
+                    "type": "number",
+                    "maximum": 360.0,
+                    "minimum": -360.0
+                  }
+                ],
+                "type": "array",
+                "maxItems": 3,
+                "minItems": 3
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Turn"
+          },
+          "profile": {
+            "anyOf": [
+              {
+                "items": {
+                  "prefixItems": [
+                    {
+                      "type": "number",
+                      "maximum": 1.5,
+                      "minimum": 0.0
+                    },
+                    {
+                      "type": "number",
+                      "maximum": 1.5,
+                      "minimum": -1.5
+                    }
+                  ],
+                  "type": "array",
+                  "maxItems": 2,
+                  "minItems": 2
+                },
+                "type": "array",
+                "maxItems": 16,
+                "minItems": 2
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Profile"
+          },
+          "path": {
+            "anyOf": [
+              {
+                "items": {
+                  "prefixItems": [
+                    {
+                      "type": "number",
+                      "maximum": 1.5,
+                      "minimum": -1.5
+                    },
+                    {
+                      "type": "number",
+                      "maximum": 1.5,
+                      "minimum": -1.5
+                    },
+                    {
+                      "type": "number",
+                      "maximum": 1.5,
+                      "minimum": -1.5
+                    }
+                  ],
+                  "type": "array",
+                  "maxItems": 3,
+                  "minItems": 3
+                },
+                "type": "array",
+                "maxItems": 12,
+                "minItems": 2
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Path"
+          },
+          "thick": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 0.4,
+                "minimum": 0.004
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Thick"
+          },
+          "glow": {
+            "type": "number",
+            "maximum": 2.6,
+            "minimum": 0.3,
+            "title": "Glow",
+            "default": 1.0
+          },
+          "mirror": {
+            "type": "boolean",
+            "title": "Mirror",
+            "default": false
+          },
+          "around": {
+            "type": "integer",
+            "maximum": 16.0,
+            "minimum": 1.0,
+            "title": "Around",
+            "default": 1
+          },
+          "move": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": ["spin", "sway", "bob", "flap", "pulse", "talk"]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Move"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["shape"],
+        "title": "HologramPart",
+        "description": "One simple solid of a made hologram (Spec HG0).\n\nAttributes:\n    shape: What it is. ``lathe`` turns ``profile`` around the upright axis; ``tube``\n        runs along ``path``.\n    at: Its centre, or for ``lathe`` and ``tube`` where their own zero goes.\n    size: Full width, height and depth. Needed except for ``lathe`` and ``tube``.\n    turn: Degrees around x, y and z.\n    profile: ``lathe`` only: radius and height, from bottom to top.\n    path: ``tube`` only: the points it runs through.\n    thick: ``tube`` only: its radius.\n    glow: How bright it is.\n    mirror: Also drawn on the other side, left to right.\n    around: How many times it is repeated around the middle.\n    move: How it moves, if it does. ``talk`` moves with the persona's voice."
+      },
       "ImageContent": {
         "properties": {
           "type": {
@@ -8734,6 +9029,28 @@
               }
             ]
           },
+          "hologram": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PersonaHologram"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "hologram_status": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": ["pending", "failed"]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hologram Status"
+          },
           "capabilities": {
             "anyOf": [
               {
@@ -8824,6 +9141,30 @@
         "required": ["erasure_id"],
         "title": "PersonaErasureAccepted",
         "description": "A persona delete was accepted (R9-284): the persona is gone, its erasure is running.\n\nThe row is deleted before this answers, so the persona no longer lists or opens. Its memory,\nfiles and the rest are erased by a resumable job, recorded under ``erasure_id``."
+      },
+      "PersonaHologram": {
+        "properties": {
+          "figure": {
+            "type": "string",
+            "enum": ["person", "robot", "oak", "star", "made"],
+            "title": "Figure"
+          },
+          "design": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HologramDesign"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["figure"],
+        "title": "PersonaHologram",
+        "description": "Which 3D figure stands for this persona (Spec HG0).\n\nA figure is one from the library we made, or ``made``: a :class:`HologramDesign` of\nsimple solids a language model wrote from the persona's identity. Neither can carry a\npicture, a link or a description for a generator, so no real person can be copied\nthrough it. Like :class:`PersonaPresentation` it is never derived from a name.\n\nAttributes:\n    figure: The library figure's id, or ``made``. A figure is only ever added here,\n        never renamed or removed: stored personas name it.\n    design: The made figure. Needed when ``figure`` is ``made``, refused otherwise."
       },
       "PersonaMemoriesResponse": {
         "properties": {
@@ -9074,6 +9415,16 @@
               }
             ],
             "title": "Form"
+          },
+          "hologram": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PersonaHologram"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "language": {
             "type": "string",

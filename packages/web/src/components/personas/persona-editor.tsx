@@ -22,6 +22,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import type { ClarifyingQuestion } from "@/lib/api";
 import { getModels, type ModelOption } from "@/lib/api/models-client";
+import { type Hologram, writeHologram } from "@/lib/hologram/figure";
 import {
   type PersonaDoc,
   readIdentity,
@@ -118,6 +119,7 @@ export function PersonaEditor({
   autosave = false,
   onSaveStatus,
   onDocChange,
+  hologramEdit = null,
   hideAvatar = false,
   avatarUrlOverride,
   storedAvatarUrl,
@@ -166,6 +168,8 @@ export function PersonaEditor({
   onSaveStatus?: (status: "saving" | "saved" | "error", error?: string) => void;
   /** Live doc echo for the page hero (name/role follow edits instantly). */
   onDocChange?: (doc: PersonaDoc) => void;
+  /** HG0: the page hosts the hologram; one chosen there is written here. */
+  hologramEdit?: Hologram | null;
   /** The page hosts the avatar in its hero — suppress the inline block. */
   hideAvatar?: boolean;
   /** Controlled avatar (page-hosted AvatarEditor); rides the save unchanged. */
@@ -221,6 +225,12 @@ export function PersonaEditor({
     onDocChange,
     onSaveStatus,
   });
+
+  useEffect(() => {
+    if (hologramEdit) {
+      updateDoc((current) => writeHologram(current, hologramEdit));
+    }
+  }, [hologramEdit, updateDoc]);
 
   // Spec M1 (M1-T7) — the Model section's catalog (id/label/prices/recommended).
   // Self-fetched once (`scope=all`: the picker filters recommended-vs-all

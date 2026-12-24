@@ -1,5 +1,5 @@
 /** Spec HG0: the hologram picker writes the record and nothing else. */
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { NextIntlClientProvider } from "next-intl";
 import { describe, expect, it, vi } from "vitest";
 import messages from "@/i18n/messages/en.json";
@@ -19,7 +19,7 @@ vi.mock("@/lib/specialities/specialities", () => ({
 
 const BASE = { name: "Old Oak", role: "Storyteller", background: "b" };
 
-function picker(doc: PersonaDoc) {
+function picker(doc: PersonaDoc, personaId?: string) {
   const onChange = vi.fn();
   render(
     <NextIntlClientProvider locale="en" messages={messages}>
@@ -29,42 +29,47 @@ function picker(doc: PersonaDoc) {
         tools={[]}
         skills={[]}
         mcpServers={[]}
+        personaId={personaId}
       />
     </NextIntlClientProvider>,
   );
-  const select = screen.getByRole<HTMLSelectElement>("combobox", {
-    name: /^Hologram/,
-  });
-  return { select, onChange };
+  return onChange;
 }
+const tile = (name: string) => screen.getByRole("button", { name });
 
 describe("the hologram picker", () => {
   it("offers the automatic choice and every figure", () => {
-    const { select } = picker({ identity: BASE });
-    expect(select.value).toBe("");
-    expect([...select.options].map((option) => option.text)).toEqual([
-      "Automatic",
-      "Person",
-      "Robot",
-      "Oak tree",
-      "Star",
-    ]);
+    picker({ identity: BASE });
+    const group = screen.getByRole("group", { name: "Choose a hologram" });
+    const names = within(group)
+      .getAllByRole("button")
+      .map((button) => button.textContent);
+    expect(names).toEqual(["Automatic", "Person", "Robot", "Oak tree", "Star"]);
+    expect(tile("Automatic")).toHaveAttribute("aria-pressed", "true");
   });
 
   it("writes the chosen figure", () => {
-    const { select, onChange } = picker({ identity: BASE });
-    fireEvent.change(select, { target: { value: "oak" } });
+    const onChange = picker({ identity: BASE });
+    fireEvent.click(tile("Oak tree"));
     expect(onChange).toHaveBeenCalledWith({
       identity: { ...BASE, hologram: { figure: "oak" } },
     });
   });
 
   it("shows the stored figure and clears it with Automatic", () => {
-    const { select, onChange } = picker({
+    const onChange = picker({
       identity: { ...BASE, hologram: { figure: "robot" } },
     });
-    expect(select.value).toBe("robot");
-    fireEvent.change(select, { target: { value: "" } });
+    expect(tile("Robot")).toHaveAttribute("aria-pressed", "true");
+    expect(tile("Automatic")).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(tile("Automatic"));
     expect(onChange).toHaveBeenCalledWith({ identity: BASE });
+  });
+
+  it("is left to the page of a saved persona", () => {
+    picker({ identity: BASE }, "p1");
+    expect(screen.queryByRole("group", { name: "Choose a hologram" })).toBe(
+      null,
+    );
   });
 });

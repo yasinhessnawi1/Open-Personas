@@ -2,10 +2,10 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { docToYaml, yamlToDoc } from "@/lib/persona-draft";
 import {
-  chosenFigure,
-  figureFor,
+  chosenHologram,
   HOLOGRAM_FIGURES,
-  writeFigure,
+  hologramFor,
+  writeHologram,
 } from "./figure";
 import { readPerson } from "./person";
 
@@ -16,19 +16,19 @@ const doc = (identity: Record<string, unknown>) => ({
 describe("the figure a persona gets", () => {
   it("is the one its record names", () => {
     for (const figure of HOLOGRAM_FIGURES) {
-      expect(figureFor(doc({ hologram: { figure } }))).toBe(figure);
+      expect(hologramFor(doc({ hologram: { figure } }))).toEqual({ figure });
     }
   });
 
   it("is neutral when the record does not say, whatever the name is", () => {
     for (const name of ["Astrid", "Robot 9", "Old Oak"]) {
-      expect(figureFor(doc({ name }))).toBe("star");
+      expect(hologramFor(doc({ name }))).toEqual({ figure: "star" });
     }
   });
 
   it("never shows a woman for a person whose record does not say so", () => {
     const human = (presents: string) =>
-      figureFor(doc({ presentation: { form: "human", presents } }));
+      hologramFor(doc({ presentation: { form: "human", presents } })).figure;
     expect(human("feminine")).toBe("person");
     expect(human("masculine")).toBe("star");
     expect(human("unspecified")).toBe("star");
@@ -36,17 +36,17 @@ describe("the figure a persona gets", () => {
 
   it("ignores a figure the library does not have", () => {
     const unknown = doc({ hologram: { figure: "dragon" } });
-    expect(chosenFigure(unknown)).toBeNull();
-    expect(figureFor(unknown)).toBe("star");
+    expect(chosenHologram(unknown)).toBeNull();
+    expect(hologramFor(unknown)).toEqual({ figure: "star" });
   });
 
   it("is written and cleared without touching the rest of the record", () => {
     const start = doc({ voice: { voice_id: "v1" } });
-    const oak = yamlToDoc(docToYaml(writeFigure(start, "oak")));
+    const oak = yamlToDoc(docToYaml(writeHologram(start, { figure: "oak" })));
     expect(oak).toEqual(
       doc({ voice: { voice_id: "v1" }, hologram: { figure: "oak" } }),
     );
-    expect(writeFigure(oak, null)).toEqual(start);
+    expect(writeHologram(oak, null)).toEqual(start);
   });
 });
 

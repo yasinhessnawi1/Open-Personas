@@ -22,11 +22,14 @@ Per-spec entries are added by the close-out phase of each spec.
   does (or call it, and write the batch it returns in one operation).
 
 ### Added
-- **A persona has a 3D hologram.** Its page shows a figure drawn live on your device: a person,
-  a robot, an oak or a star, in the persona's own colour. Choose it under Identity, or set
-  `identity.hologram.figure` to `person`, `robot`, `oak` or `star`. A persona whose record does
-  not say what it is gets the star; the name is never used to guess. On a device without 3D the
-  page works as before, and reduced motion gives a still figure.
+- **A persona has a 3D hologram, made from who it is.** A new persona gets its own figure, designed
+  from its identity: a lighthouse for a lighthouse keeper, an owl for a night tutor. Make another at
+  any time, or pick a person, a robot, an oak or a star. It is drawn live on your device in the
+  persona's own colour. It stands on the persona's page, beside the chat on a wide screen, where it
+  thinks and speaks along with the reply, and in every place the persona's avatar appears. In the
+  record it is `identity.hologram`. Holograms replace the picture dialog on the persona page;
+  pictures you already have stay stored. Without 3D the picture or the initials are shown, and
+  reduced motion gives a still figure.
 - **Pictures can be made with OpenAI's GPT Image models through OpenRouter.** Set
   `PERSONA_IMAGEGEN_MODELS=openrouter/openai/gpt-image-2`. They are always asked for at medium
   quality, about 5 cents each, because the quality sets the price.

@@ -8,6 +8,10 @@ export interface HologramUniforms {
   edge: THREE.IUniform<THREE.Color>;
   level: THREE.IUniform<number>;
   glitch: THREE.IUniform<number>;
+  /** How much of the figure has been drawn, from the floor up, 0 to 1. */
+  reveal: THREE.IUniform<number>;
+  /** The heights between which the light fades out at the bottom. */
+  floor: THREE.IUniform<THREE.Vector2>;
 }
 
 export function createUniforms(): HologramUniforms {
@@ -17,6 +21,8 @@ export function createUniforms(): HologramUniforms {
     edge: { value: new THREE.Color() },
     level: { value: 0 },
     glitch: { value: 0 },
+    reveal: { value: 1 },
+    floor: { value: new THREE.Vector2(-0.7, -0.36) },
   };
 }
 
@@ -41,11 +47,14 @@ void main() {
 
 // Alpha is the brightness, never zero where there is light: with zero alpha a
 // real graphics card shows nothing at all, while software drawing looks right.
-const FRAGMENT = `uniform float time, level, gain, glitch, iris;
+const FRAGMENT = `uniform float time, level, gain, glitch, iris, reveal;
+uniform vec2 floor;
 uniform vec3 tint, edge;
 varying vec3 vNormalView, vToEye, vNormalObject;
 varying float vHeight;
 void main() {
+  float above = vHeight - mix(-0.85, 1.0, reveal);
+  if (reveal < 1.0 && above > 0.0) discard;
   vec3 n = normalize(vNormalView);
   float rim = pow(clamp(1.0 - abs(dot(n, normalize(vToEye))), 0.0, 1.0), 2.2);
   float light = max(dot(n, normalize(vec3(-0.45, 0.6, 0.65))), 0.0);
@@ -55,7 +64,8 @@ void main() {
     * scan * gain * (1.0 + level * 0.3 - glitch * 0.25);
   float front = normalize(vNormalObject).z;
   strength *= 1.0 - iris * (0.3 * smoothstep(0.93, 0.95, front) + 0.6 * smoothstep(0.975, 0.985, front));
-  strength *= smoothstep(-0.70, -0.36, vHeight);
+  strength *= smoothstep(floor.x, floor.y, vHeight);
+  if (reveal < 1.0) strength += 1.6 * smoothstep(-0.05, 0.0, above);
   vec3 c = clamp(mix(tint, edge, clamp(rim * 0.75 + band * 0.2, 0.0, 1.0)) * strength, 0.0, 1.0);
   gl_FragColor = vec4(c, max(c.r, max(c.g, c.b)));
 }`;

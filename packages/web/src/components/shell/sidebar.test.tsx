@@ -76,6 +76,7 @@ const manyConversations: SidebarConversation[] = Array.from(
 );
 
 const data: SidebarData = {
+  holograms: {},
   personas: [],
   conversations: manyConversations,
   calls: [],

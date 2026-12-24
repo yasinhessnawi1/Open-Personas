@@ -3,15 +3,12 @@
 import { Lock, Mic, Plus, ShieldCheck, Wrench, X } from "lucide-react";
 import { useTranslations } from "next-intl";
 import type { ComponentType } from "react";
+import { HologramPicker } from "@/components/hologram/hologram-picker";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 // Spec V6 C2 — the voice-selector contribution (F5/Spec 10 own the screen).
 import { VoiceSelector } from "@/components/voice/voice-selector";
-import {
-  chosenFigure,
-  HOLOGRAM_FIGURES,
-  writeFigure,
-} from "@/lib/hologram/figure";
+import { chosenHologram, writeHologram } from "@/lib/hologram/figure";
 import {
   EPISTEMIC_OPTIONS,
   type PersonaDoc,
@@ -199,27 +196,22 @@ export function PersonaForm({
             }
           />
         </Field>
-        <Field label={t("figure")} hint={t("figureHint")}>
-          <select
-            value={chosenFigure(doc) ?? ""}
-            onChange={(e) =>
-              onChange(
-                writeFigure(
-                  doc,
-                  HOLOGRAM_FIGURES.find((id) => id === e.target.value) ?? null,
-                ),
-              )
-            }
-            className="h-9 w-full max-w-56 rounded-md border border-input bg-background px-2 text-sm"
-          >
-            <option value="">{t("figures.auto")}</option>
-            {HOLOGRAM_FIGURES.map((id) => (
-              <option key={id} value={id}>
-                {t(`figures.${id}`)}
-              </option>
-            ))}
-          </select>
-        </Field>
+        {/* A saved persona's page has its own place for this, in its header. */}
+        {personaId ? null : (
+          <div className="flex flex-col gap-1.5">
+            <p className="font-medium text-sm">{t("figure")}</p>
+            <p className="type-caption text-muted-foreground">
+              {t("figureHint")}
+            </p>
+            <HologramPicker
+              personaId={identity.name}
+              made={null}
+              value={chosenHologram(doc)}
+              onChange={(hologram) => onChange(writeHologram(doc, hologram))}
+              allowAutomatic
+            />
+          </div>
+        )}
         <Field label={t("language")}>
           <Input
             value={identity.language_default}

@@ -47,7 +47,7 @@ afterEach(() => {
 const show = (props: Partial<Parameters<typeof PersonaHologram>[0]> = {}) => (
   <PersonaHologram
     personaId="p1"
-    figure="oak"
+    hologram={{ figure: "oak" }}
     label="Hologram of Old Oak"
     fallback={<span>initials</span>}
     {...props}
@@ -80,7 +80,7 @@ describe("PersonaHologram", () => {
 
   it("frees the scene when the figure file does not load", async () => {
     scene.ready = Promise.reject(new Error("404"));
-    render(show({ figure: "person" }));
+    render(show({ hologram: { figure: "person" } }));
     await waitFor(() => expect(scene.dispose).toHaveBeenCalledOnce());
     expect(screen.getByText("initials")).toBeInTheDocument();
   });
@@ -123,7 +123,7 @@ describe("PersonaHologram", () => {
     act(() => onChange());
     await waitFor(() => expect(createHologram).toHaveBeenCalledTimes(2));
     expect(createHologram.mock.lastCall?.[1]).toMatchObject({
-      figure: "oak",
+      hologram: { figure: "oak" },
       still: true,
     });
   });
@@ -197,11 +197,11 @@ describe("PersonaHologram", () => {
     await waitFor(() =>
       expect(container.querySelector("canvas")).not.toBeNull(),
     );
-    rerender(show({ figure: "robot" }));
+    rerender(show({ hologram: { figure: "robot" } }));
     expect(scene.dispose).toHaveBeenCalledOnce();
     await waitFor(() => expect(createHologram).toHaveBeenCalledTimes(2));
     expect(createHologram.mock.lastCall?.[1]).toMatchObject({
-      figure: "robot",
+      hologram: { figure: "robot" },
     });
     await waitFor(() =>
       expect(container.querySelectorAll("canvas")).toHaveLength(1),
@@ -213,7 +213,7 @@ describe("PersonaHologram", () => {
     scene.ready = new Promise((resolve) => {
       finish = resolve;
     });
-    const { unmount } = render(show({ figure: "person" }));
+    const { unmount } = render(show({ hologram: { figure: "person" } }));
     await waitFor(() => expect(createHologram).toHaveBeenCalled());
     unmount();
     expect(scene.dispose).toHaveBeenCalledOnce();

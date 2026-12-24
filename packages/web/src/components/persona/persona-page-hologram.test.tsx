@@ -29,9 +29,6 @@ vi.mock("@/components/providers/confirm-provider", () => ({
 vi.mock("@/components/providers/notification-provider", () => ({
   useNotify: () => ({ notify: vi.fn() }),
 }));
-vi.mock("@/components/persona/avatar-modal", () => ({
-  AvatarModal: () => null,
-}));
 vi.mock("@/components/activity/new-task-dialog", () => ({
   NewTaskDialog: () => null,
 }));
@@ -81,10 +78,10 @@ describe("PersonaPage hologram", () => {
         />
       </NextIntlClientProvider>,
     );
-    expect(screen.getByText("Hologram of Old Oak: a star")).toBeInTheDocument();
+    expect(screen.getByText("Hologram of Old Oak: Star")).toBeInTheDocument();
     act(() => onDocChange(doc("oak")));
     expect(
-      screen.getByText("Hologram of Old Oak: an oak tree"),
+      screen.getByText("Hologram of Old Oak: Oak tree"),
     ).toBeInTheDocument();
   });
 });
