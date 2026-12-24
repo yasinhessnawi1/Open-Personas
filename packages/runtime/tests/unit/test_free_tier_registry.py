@@ -140,3 +140,19 @@ def test_free_chains_limit_the_wait_for_a_reply_and_paid_chains_do_not(
     assert isinstance(reordered, MultiModelChatBackend)
     assert [b.model_name for b in reordered.backends] == ["b:free", "a:free"]
     assert reordered.first_reply_timeout_s == 20.0
+
+
+def test_the_free_models_proven_with_tools_are_native_through_the_registry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R9-386: checked as the chain spells them, where the first segment is the provider."""
+    monkeypatch.setenv(
+        "PERSONA_FREE_FRONTIER_MODELS",
+        "openrouter/nvidia/nemotron-3.5-super-vl:free,"
+        "openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free,"
+        "openrouter/nvidia/nemotron-3.5-lightning:free,"
+        "openrouter/openrouter/free",
+    )
+    chain = free_tier_registry_from_env(openrouter_subscription_mode="paid").get("frontier")
+    assert isinstance(chain, MultiModelChatBackend)
+    assert [b.supports_native_tools for b in chain.backends] == [True] * 4

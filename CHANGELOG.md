@@ -296,9 +296,9 @@ Per-spec entries are added by the close-out phase of each spec.
   with a clear error instead of being written elsewhere on the machine.
 
 ### Fixed
-- **One slow free model no longer holds up a reply.** On the free plan, a model that has not
-  started its reply after 20 seconds is passed over for the next one; the last one may take its
-  time. Paid plans are unchanged. Four free models on OpenRouter now use tools directly instead
+- **One slow free model no longer holds up a chat reply.** On the free plan, a model that has
+  not started its reply after 20 seconds is passed over for the next one; the last one may take
+  its time. Paid plans, and work that does not stream such as agent runs, are unchanged. Four free models on OpenRouter now use tools directly instead
   of writing the call as text.
 - **A picture request gives its credits back when every image model fails.** With more than
   one model in `PERSONA_IMAGEGEN_MODELS`, `POST` image requests kept the reserved credits.
