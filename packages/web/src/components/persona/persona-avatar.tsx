@@ -17,6 +17,7 @@
  * identity header, and every persona-touching surface.
  */
 
+import { HologramAvatar } from "@/components/hologram/hologram-still";
 import {
   derivePersonaIdentityColor,
   personaIdentityStyle,
@@ -97,15 +98,31 @@ function initials(name: string): string {
  * derived colour for surrounding accents (header underline, message
  * left-border) without re-importing the derivation function.
  */
-export function PersonaAvatar({
-  persona,
-  size = "md",
-  className,
-}: {
+export function PersonaAvatar(props: PersonaAvatarProps) {
+  const { persona, size = "md", className } = props;
+  // HG0: a persona with its own hologram is shown by it everywhere; the picture
+  // or the initials stand in while it is drawn, and on a device without 3D.
+  return (
+    <HologramAvatar
+      personaId={persona.id}
+      name={persona.name}
+      className={cn(SIZE_CLASSES[size], className)}
+      fallback={<PictureOrInitials {...props} />}
+    />
+  );
+}
+
+interface PersonaAvatarProps {
   persona: AvatarPersona;
   size?: PersonaAvatarSize;
   className?: string;
-}) {
+}
+
+function PictureOrInitials({
+  persona,
+  size = "md",
+  className,
+}: PersonaAvatarProps) {
   const colour = derivePersonaIdentityColor(persona);
   const style = personaIdentityStyle(persona);
 

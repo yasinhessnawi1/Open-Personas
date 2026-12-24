@@ -10,11 +10,12 @@
  */
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { oklchToSrgb } from "@/lib/contrast";
-import type { HologramFigure } from "@/lib/hologram/figure";
+import type { Hologram } from "@/lib/hologram/figure";
 import type { HologramScene } from "@/lib/hologram/scene";
 import { derivePersonaIdentityColor } from "@/lib/persona-identity";
 import { cn } from "@/lib/utils";
 import type { AgentVisualState } from "@/lib/voice/voice-events";
+import { HOLOGRAM_BACKDROP } from "./hologram-still";
 
 /** Radians per pixel dragged. */
 const DRAG_SPEED = 0.009;
@@ -25,7 +26,7 @@ const STABLE_MS = 30_000;
 
 export function PersonaHologram({
   personaId,
-  figure,
+  hologram,
   label,
   state = "listening",
   getLevel,
@@ -33,7 +34,7 @@ export function PersonaHologram({
   className,
 }: {
   personaId: string;
-  figure: HologramFigure;
+  hologram: Hologram;
   /** What the picture is, for people who do not see it. */
   label: string;
   state?: AgentVisualState;
@@ -53,6 +54,8 @@ export function PersonaHologram({
   // Null until the device has answered, so the figure is not started twice.
   const [still, setStill] = useState<boolean | null>(null);
   levelRef.current = getLevel;
+  // The same hologram read again from the record must not start over.
+  const key = JSON.stringify(hologram);
 
   useEffect(() => {
     const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -100,7 +103,7 @@ export function PersonaHologram({
       const { createHologram } = await import("@/lib/hologram/scene");
       if (cancelled) return;
       scene = createHologram(canvas, {
-        figure,
+        hologram: JSON.parse(key),
         color: [color.r, color.g, color.b],
         still,
         getLevel: () => levelRef.current?.() ?? 0,
@@ -130,7 +133,7 @@ export function PersonaHologram({
     });
 
     return release;
-  }, [personaId, figure, still, start]);
+  }, [personaId, key, still, start]);
 
   return (
     <div
@@ -138,12 +141,13 @@ export function PersonaHologram({
       role="img"
       aria-label={label}
       data-slot="persona-hologram"
-      data-figure={figure}
+      data-figure={hologram.figure}
       data-shown={status === "shown"}
       hidden={status === "failed" && !fallback}
       className={cn(
         // Its own dark stage in both themes: light needs something dark behind it.
-        "relative cursor-grab touch-pan-y overflow-hidden rounded-xl bg-[radial-gradient(70%_60%_at_50%_45%,oklch(0.3_0.05_var(--identity-h)),oklch(0.17_0.01_60))] active:cursor-grabbing",
+        "relative cursor-grab touch-pan-y overflow-hidden rounded-xl active:cursor-grabbing",
+        HOLOGRAM_BACKDROP,
         className,
       )}
       onPointerDown={(event) =>

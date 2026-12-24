@@ -3,11 +3,24 @@
 import { useState } from "react";
 import { PersonaHologram } from "@/components/hologram/persona-hologram";
 import { Button } from "@/components/ui/button";
-import { HOLOGRAM_FIGURES } from "@/lib/hologram/figure";
+import {
+  HOLOGRAM_FIGURES,
+  type Hologram,
+  readHologram,
+} from "@/lib/hologram/figure";
 import { personaIdentityStyle } from "@/lib/persona-identity";
 import type { AgentVisualState } from "@/lib/voice/voice-events";
+import { SAMPLES } from "./samples";
 
 const STATES: AgentVisualState[] = ["listening", "thinking", "speaking"];
+
+const SHOWN: [string, Hologram][] = [
+  ...HOLOGRAM_FIGURES.map((figure): [string, Hologram] => [figure, { figure }]),
+  ...Object.entries(SAMPLES).flatMap(([name, design]): [string, Hologram][] => {
+    const hologram = readHologram({ figure: "made", design });
+    return hologram ? [[name, hologram]] : [];
+  }),
+];
 
 /** A made-up voice: syllables with short pauses. */
 function sampleLevel(): number {
@@ -34,15 +47,15 @@ export function HologramBoard() {
           </Button>
         ))}
       </div>
-      <div className="grid gap-4 sm:grid-cols-2">
-        {HOLOGRAM_FIGURES.map((figure) => (
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        {SHOWN.map(([figure, hologram]) => (
           <figure
             key={figure}
             style={personaIdentityStyle({ id: `reference_${figure}` })}
           >
             <PersonaHologram
               personaId={`reference_${figure}`}
-              figure={figure}
+              hologram={hologram}
               label={figure}
               state={state}
               getLevel={sampleLevel}

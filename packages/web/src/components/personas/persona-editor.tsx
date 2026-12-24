@@ -22,6 +22,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import type { ClarifyingQuestion } from "@/lib/api";
 import { getModels, type ModelOption } from "@/lib/api/models-client";
+import { type Hologram, writeHologram } from "@/lib/hologram/figure";
 import {
   type PersonaDoc,
   readIdentity,
@@ -30,7 +31,7 @@ import {
   writePreferredModel,
   writeStringList,
 } from "@/lib/persona-draft";
-import type { EditorSaveResult } from "@/lib/persona-save-version";
+import type { Arrival, EditorSaveResult } from "@/lib/persona-save-version";
 import { cn } from "@/lib/utils";
 import { AvatarEditor } from "./avatar-editor";
 import { ByoMcpManager } from "./byo-mcp-manager";
@@ -118,6 +119,8 @@ export function PersonaEditor({
   autosave = false,
   onSaveStatus,
   onDocChange,
+  hologramEdit = null,
+  arrival = null,
   hideAvatar = false,
   avatarUrlOverride,
   storedAvatarUrl,
@@ -166,6 +169,10 @@ export function PersonaEditor({
   onSaveStatus?: (status: "saving" | "saved" | "error", error?: string) => void;
   /** Live doc echo for the page hero (name/role follow edits instantly). */
   onDocChange?: (doc: PersonaDoc) => void;
+  /** HG0: the page hosts the hologram; one chosen there is written here. */
+  hologramEdit?: Hologram | null;
+  /** HG0: set when the server stored a hologram it made. */
+  arrival?: Arrival | null;
   /** The page hosts the avatar in its hero — suppress the inline block. */
   hideAvatar?: boolean;
   /** Controlled avatar (page-hosted AvatarEditor); rides the save unchanged. */
@@ -202,6 +209,7 @@ export function PersonaEditor({
     yamlError,
     editDoc: onFormChange,
     updateDoc,
+    followArrival,
     editYaml: onYamlChange,
     showYaml,
     toggleRaw,
@@ -221,6 +229,18 @@ export function PersonaEditor({
     onDocChange,
     onSaveStatus,
   });
+
+  // Not while the raw YAML is broken: writing it now would throw that text away.
+  const writtenHologram = useRef<Hologram | null>(null);
+  useEffect(() => {
+    if (!hologramEdit || yamlError) return;
+    if (writtenHologram.current === hologramEdit) return;
+    writtenHologram.current = hologramEdit;
+    updateDoc((current) => writeHologram(current, hologramEdit));
+  }, [hologramEdit, yamlError, updateDoc]);
+  useEffect(() => {
+    if (arrival) void followArrival(arrival);
+  }, [arrival, followArrival]);
 
   // Spec M1 (M1-T7) — the Model section's catalog (id/label/prices/recommended).
   // Self-fetched once (`scope=all`: the picker filters recommended-vs-all

@@ -15,7 +15,10 @@ import { PersonaLibraryCard } from "./persona-library-card";
  * The cards themselves stay `PersonaLibraryCard` (kebab minus Edit — the
  * persona page IS the editor now).
  */
-export function PersonaLibrary({ personas }: { personas: PersonaSummary[] }) {
+/** Avatars get the hologram from `HologramsProvider`, so the list does not. */
+type LibraryPersona = Omit<PersonaSummary, "hologram">;
+
+export function PersonaLibrary({ personas }: { personas: LibraryPersona[] }) {
   const t = useTranslations("personas");
   const [query, setQuery] = useState("");
 

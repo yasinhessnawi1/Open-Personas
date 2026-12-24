@@ -1092,3 +1092,158 @@ describe("review lows (R9-359)", () => {
     );
   });
 });
+
+describe("a hologram the server made arrives (HG0)", () => {
+  // As the server stores it: only what the model wrote, so a lathe without a
+  // size, parts without a place, and a glow of 1 spelled out.
+  const MADE = {
+    figure: "made",
+    design: {
+      name: "an old lighthouse",
+      parts: [
+        {
+          shape: "lathe",
+          profile: [
+            [0.3, -0.7],
+            [0.2, 0.5],
+          ],
+        },
+        { shape: "ball", size: [0.2, 0.2, 0.2], glow: 1 },
+        {
+          shape: "tube",
+          path: [
+            [0, 0, 0],
+            [0.5, 0.2, 0],
+          ],
+          turn: [0, 0, 0],
+        },
+      ],
+    },
+  };
+  const make = (doc: PersonaDoc): PersonaDoc => ({
+    ...doc,
+    identity: { ...(doc.identity as object), hologram: MADE },
+  });
+  const hologramOf = (doc: PersonaDoc) =>
+    (doc.identity as { hologram?: unknown }).hologram;
+
+  function open(props: Partial<React.ComponentProps<typeof PersonaEditor>>) {
+    const saver = versionedSaver(
+      (yaml, avatar, base) =>
+        savePersonaInline("persona_1", yaml, avatar, base),
+      { yaml: docToYaml(DOC), updatedAt: "s0" },
+    );
+    const onDocChange = vi.fn();
+    const onSaveStatus = vi.fn();
+    const editor = (more: typeof props) => (
+      <NextIntlClientProvider locale="en" messages={messages}>
+        <PersonaEditor
+          initialDoc={DOC}
+          tools={[]}
+          skills={[]}
+          onSave={saver}
+          onDocChange={onDocChange}
+          onSaveStatus={onSaveStatus}
+          saveLabel="Save"
+          autosave
+          personaId="persona_1"
+          hideAvatar
+          {...props}
+          {...more}
+        />
+      </NextIntlClientProvider>
+    );
+    const view = render(editor({}));
+    const arrival = {
+      saver,
+      read: async () => {
+        const { data } = await api.GET();
+        return { yaml: data.yaml, updatedAt: data.updated_at };
+      },
+    };
+    return {
+      ...view,
+      arrival,
+      onSaveStatus,
+      shown: () => hologramOf(onDocChange.mock.lastCall?.[0] ?? DOC),
+      update: (more: typeof props) => view.rerender(editor(more)),
+      type: (label: string, value: string) =>
+        fireEvent.change(view.getByLabelText(label), { target: { value } }),
+    };
+  }
+
+  it("shows it without saving, and later edits are stored with it", async () => {
+    const server = standIn();
+    const view = open({});
+    server.elsewhere(make);
+    view.update({ arrival: view.arrival });
+    await waitFor(() => expect(view.shown()).toEqual(MADE));
+    await settle();
+    expect(server.bodies).toHaveLength(0);
+    expect(view.onSaveStatus.mock.lastCall?.[0] ?? "saved").toBe("saved");
+
+    view.type("name", "Astrid Renamed");
+    await waitFor(() => expect(server.written).toHaveLength(1), LONG);
+    expect(server.bodies).toHaveLength(1); // the first try: its stamp is known
+    expect(server.stored()).toMatchObject({
+      identity: { name: "Astrid Renamed", hologram: MADE },
+    });
+    expect(view.queryByText(copy.conflictTitle)).not.toBeInTheDocument();
+  });
+
+  it("does not replace the one the user picked just before", async () => {
+    const server = standIn();
+    const view = open({});
+    server.elsewhere(make);
+    const pick = { hologramEdit: { figure: "oak" as const } };
+    view.update(pick);
+    view.update({ ...pick, arrival: view.arrival });
+    await waitFor(() => expect(server.written).toHaveLength(1), LONG);
+    await settle();
+    expect(hologramOf(server.stored())).toEqual({ figure: "oak" });
+    expect(view.shown()).toEqual({ figure: "oak" });
+    expect(view.queryByText(copy.conflictTitle)).not.toBeInTheDocument();
+  });
+
+  it("keeps an edit whose save is in flight when it arrives", async () => {
+    const server = standIn();
+    const release = server.hold(1);
+    const view = open({});
+    view.type("name", "Astrid Renamed");
+    await waitFor(() => expect(server.bodies).toHaveLength(1), LONG);
+    server.elsewhere(make);
+    view.update({ arrival: view.arrival });
+    release();
+    await waitFor(() => expect(view.shown()).toEqual(MADE), LONG);
+    await settle();
+    expect(server.stored()).toMatchObject({
+      identity: { name: "Astrid Renamed", hologram: MADE },
+    });
+    expect(view.queryByText(copy.conflictTitle)).not.toBeInTheDocument();
+  });
+
+  it("leaves broken raw YAML as typed, and writes a pick once it is whole", async () => {
+    const server = standIn();
+    const view = open({});
+    fireEvent.click(view.getByRole("button", { name: copy.editRawYaml }));
+    const raw = () => view.getByLabelText("raw yaml") as HTMLTextAreaElement;
+    await view.findByLabelText("raw yaml", {}, LONG);
+    const broken = "# mine\nidentity: [broken";
+    fireEvent.change(raw(), { target: { value: broken } });
+    server.elsewhere(make);
+    view.update({ arrival: view.arrival });
+    view.update({
+      arrival: view.arrival,
+      hologramEdit: { figure: "oak" },
+    });
+    await settle();
+    expect(raw().value).toBe(broken);
+    expect(server.bodies).toHaveLength(0);
+
+    fireEvent.change(raw(), { target: { value: docToYaml(DOC) } });
+    await waitFor(
+      () => expect(hologramOf(server.stored())).toEqual({ figure: "oak" }),
+      LONG,
+    );
+  });
+});

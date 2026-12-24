@@ -4,10 +4,10 @@
  */
 import * as THREE from "three";
 import type { AgentVisualState } from "@/lib/voice/voice-events";
-import type { HologramFigure } from "./figure";
-import { createUniforms } from "./material";
-import { loadPerson } from "./person";
-import { createOak, createRobot, createStar, type Figure } from "./shapes";
+import { buildFigure, disposeTree, uniformsFor } from "./build";
+import type { Hologram } from "./figure";
+import type { Figure } from "./shapes";
+import { createStage } from "./stage";
 
 export interface HologramScene {
   /** Resolves once the figure is on the canvas. */
@@ -22,7 +22,7 @@ export interface HologramScene {
 }
 
 export interface HologramOptions {
-  figure: HologramFigure;
+  hologram: Hologram;
   /** The persona's identity colour, as sRGB 0 to 1. */
   color: [number, number, number];
   /** One picture instead of movement (reduced motion). */
@@ -31,10 +31,12 @@ export interface HologramOptions {
 }
 
 const REST_YAW = 0.35;
+/** Seconds a figure takes to build up from the floor. */
+const REVEAL_S = 1.1;
 
 export function createHologram(
   canvas: HTMLCanvasElement,
-  { figure: id, color, still, getLevel }: HologramOptions,
+  { hologram, color, still, getLevel }: HologramOptions,
 ): HologramScene {
   const renderer = new THREE.WebGLRenderer({
     canvas,
@@ -43,33 +45,12 @@ export function createHologram(
   });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 
-  const shared = createUniforms();
-  const { h } = new THREE.Color()
-    .setRGB(color[0], color[1], color[2], THREE.SRGBColorSpace)
-    .getHSL({ h: 0, s: 0, l: 0 }, THREE.SRGBColorSpace);
-  shared.tint.value.setHSL(h, 0.8, 0.5);
-  shared.edge.value.setHSL(h, 0.9, 0.8);
-
+  const shared = uniformsFor(color);
   const scene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera(27, 1, 0.1, 20);
   const root = new THREE.Group();
-  const base = new THREE.Group();
-  for (const radius of [0.42, 0.5, 0.62]) {
-    const ring = new THREE.Mesh(
-      new THREE.TorusGeometry(radius, 0.004, 6, 120),
-      new THREE.MeshBasicMaterial({
-        color: shared.tint.value,
-        transparent: true,
-        opacity: 0.55,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-      }),
-    );
-    ring.rotation.x = Math.PI / 2;
-    base.add(ring);
-  }
-  base.position.y = -0.74;
-  scene.add(root, base);
+  const stage = createStage(shared);
+  scene.add(root, stage.object);
 
   let figure: Figure | null = null;
   let state: AgentVisualState = "listening";
@@ -95,7 +76,10 @@ export function createHologram(
       yaw += (Math.sin(time * 0.35) * 0.38 - yaw) * delta * 1.2;
     }
     root.rotation.y = yaw;
-    base.rotation.y = time * 0.2;
+    stage.tick(time);
+    if (figure && shared.reveal.value < 1) {
+      shared.reveal.value = Math.min(1, shared.reveal.value + delta / REVEAL_S);
+    }
     figure?.tick({ time, delta, level, state });
     renderer.render(scene, camera);
   };
@@ -112,18 +96,10 @@ export function createHologram(
     figure = next;
     root.add(next.object);
     shared.glitch.value = still ? 0 : 1;
+    shared.reveal.value = still ? 1 : 0;
     redraw();
   };
-  const ready =
-    id === "person"
-      ? loadPerson(shared, abort.signal).then(show)
-      : Promise.resolve(
-          show(
-            { robot: createRobot, oak: createOak, star: createStar }[id](
-              shared,
-            ),
-          ),
-        );
+  const ready = buildFigure(hologram, shared, abort.signal).then(show);
   run();
 
   return {
@@ -157,11 +133,7 @@ export function createHologram(
       disposed = true;
       abort.abort();
       renderer.setAnimationLoop(null);
-      scene.traverse((object) => {
-        if (!(object instanceof THREE.Mesh)) return;
-        object.geometry.dispose();
-        object.material.dispose();
-      });
+      disposeTree(scene);
       renderer.dispose();
       // Browsers allow about 16 live contexts; waiting for the garbage
       // collector would take the oldest figure off the screen.
