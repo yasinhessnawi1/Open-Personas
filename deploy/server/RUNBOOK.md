@@ -740,6 +740,12 @@ It sends one line marked `TEST` through the notifier, writes nothing to the mark
 exits non-zero with a plain message when no notifier is set or the command fails. Check
 that the line arrived where you expect it.
 
+**Alerts as a Discord message.** `bin/alert_discord.py <Discord user id> "$1"` sends the line
+as a direct message from the app's own bot. It reads the bot token from `api.env`, so there
+is no second copy, and it runs on the host itself, so it works while the api is down. The
+receiver has to share a server with the bot. It exits non-zero when Discord refuses, which
+`bin/alert.sh` records in the marker. For the core host only: the voice host has no `api.env`.
+
 **What an alert line says.** `<UTC time> <host> <unit>: systemd unit <unit> failed:
 <reason>; see: journalctl -u <unit>`. The reason is the failed run's last error line in the
 unit's own prefix, for example `diskcheck: / is 91% full (limit 85%)` or `backup: REFUSED:
