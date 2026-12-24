@@ -22,14 +22,14 @@ Per-spec entries are added by the close-out phase of each spec.
   does (or call it, and write the batch it returns in one operation).
 
 ### Added
-- **Server alerts can arrive as a Discord message.** `deploy/server/bin/alert_discord.py` sends a
-  failed backup, disk or erasure check to one person through the app's own bot. Set it as
-  `OP_ALERT_CMD` in `alert.env` and prove it with `bin/alert.sh --test`.
 - **A persona can name its 3D figure.** `identity.hologram.figure` is one of `person`, `robot`,
   `oak` or `star`. Personas without it are unchanged. Nothing draws it yet; the web app will.
 - **Pictures can be made with OpenAI's GPT Image models through OpenRouter.** Set
   `PERSONA_IMAGEGEN_MODELS=openrouter/openai/gpt-image-2`. They are always asked for at medium
   quality, about 5 cents each, because the quality sets the price.
+- **Server alerts can arrive as a Discord message.** `deploy/server/bin/alert_discord.py` sends a
+  failed backup, disk or erasure check to one person through the app's own bot. Set it as
+  `OP_ALERT_CMD` in `alert.env` and prove it with `bin/alert.sh --test`.
 - **An operator can switch off drawn persona portraits.** With
   `PERSONA_API_AVATAR_GENERATION_ENABLED=false`, new personas keep their default mark, asking
   for a new portrait says it is off, and nobody is charged for one. Uploaded avatars and the

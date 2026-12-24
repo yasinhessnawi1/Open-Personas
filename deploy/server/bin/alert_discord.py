@@ -25,7 +25,17 @@ from pathlib import Path
 API = "https://discord.com/api/v10"
 TOKEN_KEY = "PERSONA_CONNECTORS_DISCORD_BOT_TOKEN"  # noqa: S105 (a setting's name)
 MAX_CHARS = 2000
-TIMEOUT_S = 10  # two calls, inside alert.sh's 30 seconds
+TIMEOUT_S = 10  # per network step; alert.sh stops the whole command after 30 seconds
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects: following one would carry the token to another address."""
+
+    def redirect_request(self, *_args: object) -> None:
+        return None
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
 
 
 class SendError(Exception):
@@ -62,7 +72,7 @@ def call(path: str, body: dict[str, object], token: str) -> dict[str, object]:
         },
     )
     try:
-        with urllib.request.urlopen(request, timeout=TIMEOUT_S) as response:  # noqa: S310
+        with OPENER.open(request, timeout=TIMEOUT_S) as response:
             answer = json.load(response)
     except urllib.error.HTTPError as error:
         raise SendError(f"Discord answered {error.code}") from None
