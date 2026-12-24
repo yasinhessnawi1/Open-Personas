@@ -490,6 +490,13 @@ class APIConfig(BaseSettings):
     embed_connectors: bool | None = Field(
         default=None, validation_alias="PERSONA_API_EMBED_CONNECTORS"
     )
+    # The Claude connector: serve MCP at /mcp, so a page on claude.ai can talk as a persona.
+    # Cloud only. On, the three addresses are needed and the api refuses to start without
+    # them (persona_api.mcp.server). The server URL is the public address and ends in /mcp.
+    mcp_server_enabled: bool = False
+    mcp_server_url: str = ""
+    mcp_server_issuer: str = ""
+    mcp_server_jwks_url: str = ""
     # R9-081 / R9-120: may a persona SPEAK FIRST on a connector, or only reply there?
     # ON by default, because the capability is the point and a flag that ships off is how
     # sixteen capabilities once ran dark here. It exists because the only other off switch

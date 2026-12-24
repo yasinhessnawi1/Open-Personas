@@ -49,6 +49,7 @@ if TYPE_CHECKING:
     from persona.schema.persona import Persona
 
 __all__ = [
+    "DEFAULT_PROMPT_TOKENS",
     "CHARACTER_LOCK_VERSION",
     "EMOTION_ADOPTION_VERSION",
     "EMOTION_ADOPTION_VOICE_VERSION",
@@ -85,6 +86,9 @@ class PromptMode(StrEnum):
     CHAT = "chat"
     VOICE = "voice"
 
+
+#: The whole-prompt budget for a backend that does not state its own.
+DEFAULT_PROMPT_TOKENS = 4096
 
 _FOOTER = "Stay in character. Cite sources when using tool results."
 

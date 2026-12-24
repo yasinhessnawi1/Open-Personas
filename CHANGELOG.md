@@ -22,6 +22,13 @@ Per-spec entries are added by the close-out phase of each spec.
   does (or call it, and write the batch it returns in one operation).
 
 ### Added
+- **A page on claude.ai can talk as your persona.** Open Persona can be added to Claude as a
+  custom connector. You sign in with your own account, the page gets the persona's instructions
+  with what it remembers, Claude answers on your own plan, and the turn is saved to the
+  persona's memory. No credits are used and no model is called on our side. These turns are not
+  summarised, are not added to the knowledge graph and are not in your chat list; you find them
+  in the persona's memory. Off by default, hosted edition only
+  (`PERSONA_API_MCP_SERVER_ENABLED`).
 - **A persona has a 3D hologram.** Its page shows a figure drawn live on your device: a person,
   a robot, an oak or a star, in the persona's own colour. Choose it under Identity, or set
   `identity.hologram.figure` to `person`, `robot`, `oak` or `star`. A persona whose record does

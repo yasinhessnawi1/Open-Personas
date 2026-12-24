@@ -14,6 +14,7 @@ tenant — D-08-1), so the loop's memory reads/writes are tenant-isolated.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
 from persona.audit import AuditLogger, JSONLAuditLogger
@@ -67,6 +68,7 @@ from persona_runtime.routing import (
     PolicyRouter,
     tier_for,
 )
+from persona_runtime.turn_preparer import TurnPreparer
 from sqlalchemy import select, text
 
 from persona_api.approvals.action_executor import ToolboxActionExecutor
@@ -113,7 +115,7 @@ if TYPE_CHECKING:
     from persona_runtime.graph_selection import GatingContext
     from persona_runtime.initiative.verbs import InitiativeVerbInterpreter
     from persona_runtime.logging import TurnLogWriter
-    from persona_runtime.prompt import GraphContext
+    from persona_runtime.prompt import GraphContext, GraphRecency
     from persona_runtime.task_origination import (
         AmendmentInterpreter,
         RescheduleInterpreter,
@@ -135,6 +137,18 @@ if TYPE_CHECKING:
 __all__ = ["RuntimeFactory"]
 
 _logger = get_logger("api.runtime_factory")
+
+
+@dataclass(frozen=True)
+class _RecallParts:
+    """What a chat turn recalls with (:meth:`RuntimeFactory._recall_parts`)."""
+
+    stores: dict[str, MemoryStore]
+    graph_retrieval: Callable[[str], GraphContext] | None
+    graph_surfacing_guidance: Callable[[str, GraphRecency], str | None] | None
+    user_name_provider: Callable[[], str | None]
+    unified_recall: Callable[[str], UnifiedProjection] | None
+    core_block_provider: Callable[[], str | None] | None
 
 
 class RuntimeFactory:
@@ -888,6 +902,57 @@ class RuntimeFactory:
         if isinstance(raw, dict):
             raw["persona_id"] = persona_id
         return Persona.model_validate(raw)
+
+    def build_turn_preparer(self, persona_id: str) -> TurnPreparer:
+        """The chat turn's instructions without its answer (the Claude connector).
+
+        Same recall and same prompt as :meth:`build_conversation_loop`, and no model backend.
+        """
+        persona = self._load_persona(persona_id)
+        parts = self._recall_parts(persona_id)
+        return TurnPreparer(
+            persona=persona,
+            stores=parts.stores,
+            graph_retrieval=parts.graph_retrieval,
+            graph_surfacing_guidance=parts.graph_surfacing_guidance,
+            crisis_encoder=self._crisis_encoder,
+            user_name_provider=parts.user_name_provider,
+            unified_recall=parts.unified_recall,
+            core_block_provider=parts.core_block_provider,
+        )
+
+    def episodic_store_for(self, persona_id: str) -> EpisodicStore:
+        """The episodic store, once the persona is known to be the caller's (else a 404)."""
+        self._load_persona(persona_id)
+        return EpisodicStore(
+            backend=self._memory_backend_for(), audit_logger=self._resolve_audit_logger()
+        )
+
+    def _recall_parts(self, persona_id: str) -> _RecallParts:
+        """What a chat turn recalls with. One place, so chat and the connector cannot differ."""
+        from persona_runtime.wellbeing import surfacing_guidance as wellbeing_surfacing_guidance
+
+        return _RecallParts(
+            stores=self._build_stores(),
+            # K3: the owner-scoped graph-knowledge retrieval (None until graph
+            # writes were enabled: additive, zero-graph otherwise).
+            graph_retrieval=self._build_graph_retrieval(),
+            # K4: the per-category care-text the surfacing slot rides (K4-D-3). Stateless;
+            # wired only when the graph is composed, so a zero-graph loop is byte-identical.
+            graph_surfacing_guidance=(
+                wellbeing_surfacing_guidance if self._graph_store is not None else None
+            ),
+            # K6 (K6-D-6): the persona addresses the user by their real name (resolved
+            # per turn from our users table). Fail-soft: a name hiccup never fails a turn.
+            user_name_provider=self._build_user_name_provider(),
+            # K9 (K9-D-1/D-10/D-11): the unified recall (fuse-don't-route over pyramid + graph,
+            # reranked+gated) and the always-in-context core-memory block reader. The unified path
+            # is env-gated OFF (``unified_enabled``) → today's two-path recall until flipped; the
+            # core-block reader is turn-path READ-ONLY (background refresh rides the K8 engine job).
+            # Both fail-soft: a recall/block hiccup degrades to memoryless, never fails a turn.
+            unified_recall=self._build_unified_recall(persona_id),
+            core_block_provider=self._build_core_block_provider(persona_id),
+        )
 
     def _build_stores(self) -> dict[str, MemoryStore]:
         """The four typed stores over the edition's memory backend.
@@ -2147,16 +2212,16 @@ class RuntimeFactory:
             scanned,
             deferred_input_files_holder=deferred_holder,
         )
-        from persona_runtime.wellbeing import surfacing_guidance as wellbeing_surfacing_guidance
-
         from persona_api.services.worker_gate import SCHEDULED_TASK_WORK
+
+        parts = self._recall_parts(persona_id)
 
         recognizer, amendment_interpreter, steering_interpreter, reschedule_interpreter = (
             self._build_task_origination()
         )
         loop = ConversationLoop(
             persona=persona,
-            stores=self._build_stores(),
+            stores=parts.stores,
             toolbox=toolbox,  # type: ignore[arg-type]
             skill_scanner=scanner,
             skill_injector=self._build_skill_injector(),
@@ -2201,9 +2266,7 @@ class RuntimeFactory:
             # this owner+persona). Fail-soft to 0.0; replaces the old construction-
             # time fail-loud guard for an unenforceable per-day cap.
             day_spent_cents_provider=self._build_day_spent_cents_provider(persona.persona_id),
-            # K3: the owner-scoped graph-knowledge retrieval (None until graph
-            # writes were enabled — additive, zero-graph otherwise).
-            graph_retrieval=self._build_graph_retrieval(),
+            graph_retrieval=parts.graph_retrieval,
             # Spec S1 (S1-D-7 / S1-D-X-consent-wiring): the injection audit sink
             # (R5: backend-selected via the shared factory — JSONL default, Postgres opt-in).
             audit_logger=self._resolve_audit_logger(),
@@ -2212,20 +2275,14 @@ class RuntimeFactory:
             # rows. Empty store ≡ DenyUnvettedConsent (no row → denied): swapping the
             # stub in can never OPEN access; only a recorded consent does.
             skill_consent=PostgresSkillConsentStore(self._engine),
-            # K4: the per-category care-text the surfacing slot rides (K4-D-3). Stateless;
-            # wired only when the graph is composed, so a zero-graph loop is byte-identical.
-            graph_surfacing_guidance=(
-                wellbeing_surfacing_guidance if self._graph_store is not None else None
-            ),
+            graph_surfacing_guidance=parts.graph_surfacing_guidance,
             # R6: the app-scoped crisis encoder (euphemistic/non-English recall). None ⇒
             # V11 lexical-only. The same instance is shared across every loop + the agentic
             # loop, so there is ONE classifier for the whole process.
             crisis_encoder=self._crisis_encoder,
-            # K6 (K6-D-6): the persona addresses the user by their real name (resolved
-            # per turn from our users table). K6-D-4 addendum: the runtime prompt path
-            # is the SELF node's creation trigger (None when no graph store → no sync,
-            # byte-identical). Both fail-soft — a name/anchor hiccup never fails a turn.
-            user_name_provider=self._build_user_name_provider(),
+            # K6-D-4 addendum: the runtime prompt path is the SELF node's creation trigger
+            # (None when no graph store → no sync, byte-identical). Fail-soft.
+            user_name_provider=parts.user_name_provider,
             self_node_sync=self._build_self_node_sync(),
             # Spec A4 (composition-root activation): the contract flow's loop-side. The recognizer
             # + amendment/steering interpreters are the small-tier precision layer (fail-soft: None
@@ -2253,13 +2310,8 @@ class RuntimeFactory:
             # the gate stays inert, chat byte-unchanged (criterion 9's posture).
             initiative_verb_interpreter=self._build_initiative_verb_interpreter(),
             initiative_pending_provider=self._build_initiative_pending_provider(persona.persona_id),
-            # K9 (K9-D-1/D-10/D-11): the unified recall (fuse-don't-route over pyramid + graph,
-            # reranked+gated) and the always-in-context core-memory block reader. The unified path
-            # is env-gated OFF (``unified_enabled``) → today's two-path recall until flipped; the
-            # core-block reader is turn-path READ-ONLY (background refresh rides the K8 engine job).
-            # Both fail-soft — a recall/block hiccup degrades to memoryless, never fails a turn.
-            unified_recall=self._build_unified_recall(persona_id),
-            core_block_provider=self._build_core_block_provider(persona_id),
+            unified_recall=parts.unified_recall,
+            core_block_provider=parts.core_block_provider,
             # R9-353: the contract and initiative confirms ask for a live worker before they
             # promise background work; ``None`` when the check is off (confirm as before).
             background_work_gate=self._worker_gate(SCHEDULED_TASK_WORK),
