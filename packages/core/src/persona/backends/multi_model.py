@@ -46,6 +46,7 @@ from persona.backends.errors import (
     BackendVisionNotSupportedError,
     DegenerateCompletionError,
     EmptyCompletionError,
+    FirstReplyTimeoutError,
     ModelNotFoundError,
     ModelUnavailableError,
     NoVisionCapableModelError,
@@ -403,6 +404,7 @@ class MultiModelChatBackend:
         max_retries_per_backend: int = _DEFAULT_MAX_RETRIES_PER_BACKEND,
         reraise_member_error: bool = False,
         retry_after_cap_s: float = _RATE_LIMIT_RETRY_AFTER_CUTOFF_S,
+        first_reply_timeout_s: float | None = None,
     ) -> None:
         if not backends:
             msg = "MultiModelChatBackend requires at least one backend"
@@ -412,6 +414,7 @@ class MultiModelChatBackend:
         self._max_retries: int = max_retries_per_backend
         self._reraise_member_error: bool = reraise_member_error
         self._retry_after_cap_s: float = retry_after_cap_s
+        self._first_reply_timeout_s: float | None = first_reply_timeout_s
         # R9-223: NO per-call state lives here. One chain serves every conversation
         # on its tier, so an attempt ledger stored on it (removed in R9-223) could be
         # reset by a concurrent call before the first call read it. Each call's
@@ -421,6 +424,24 @@ class MultiModelChatBackend:
     # ------------------------------------------------------------------ #
     # ChatBackend Protocol properties — delegate to PRIMARY backend.
     # ------------------------------------------------------------------ #
+
+    def with_backends(self, backends: list[ChatBackend]) -> MultiModelChatBackend:
+        """A chain for the same tier (its name and first-reply limit) over other members.
+
+        For callers that reorder or front a tier's chain: building a new one by hand
+        silently drops the limit. The retry settings are not carried: the non-default
+        ones belong to a one-member chain (:func:`single_backend_chain`).
+        """
+        return MultiModelChatBackend(
+            backends,
+            tier_name=self._tier_name,
+            first_reply_timeout_s=self._first_reply_timeout_s,
+        )
+
+    @property
+    def first_reply_timeout_s(self) -> float | None:
+        """How long a streaming member may take to start its reply; ``None`` is no limit."""
+        return self._first_reply_timeout_s
 
     @property
     def tier_name(self) -> str | None:
@@ -603,6 +624,13 @@ class MultiModelChatBackend:
             index = self._chain_index(backend)
             retries_left = self._max_retries
             retried = False
+            # R9-386: one limit for the member, its retry included. The last member has
+            # none: a late reply is better than none.
+            deadline = (
+                None
+                if self._first_reply_timeout_s is None or backend is candidates[-1]
+                else time.perf_counter() + self._first_reply_timeout_s
+            )
             while True:
                 started = time.perf_counter()
                 is_retry = retried
@@ -631,7 +659,7 @@ class MultiModelChatBackend:
                 seen: list[str] = []
                 degenerate = False
                 try:
-                    async for chunk in backend.chat_stream(
+                    stream = backend.chat_stream(
                         messages,
                         tools=tools,
                         temperature=temperature,
@@ -639,7 +667,14 @@ class MultiModelChatBackend:
                         stop=stop,
                         top_p=top_p,
                         top_k=top_k,
-                    ):
+                    )
+                    while True:
+                        try:
+                            chunk = await self._next_chunk(
+                                stream, backend, None if committed else deadline
+                            )
+                        except StopAsyncIteration:
+                            break
                         if not committed:
                             if not self._chunk_has_payload(chunk):
                                 pending.append(chunk)
@@ -714,6 +749,32 @@ class MultiModelChatBackend:
                     failures.append(exc)
                     break  # advance to next backend
         raise self._exhausted_error(attempts, failures)
+
+    async def _next_chunk(
+        self, stream: AsyncIterator[StreamChunk], backend: ChatBackend, deadline: float | None
+    ) -> StreamChunk:
+        """The stream's next chunk, or :class:`FirstReplyTimeoutError` past ``deadline``.
+
+        ``deadline`` is on the ``time.perf_counter`` clock; ``None`` waits as long as the
+        provider client does. A timeout cancels the read, which ends the stream.
+        """
+        if deadline is None:
+            return await anext(stream)
+        limit = asyncio.timeout(max(0.0, deadline - time.perf_counter()))
+        try:
+            async with limit:
+                return await anext(stream)
+        except TimeoutError as exc:
+            if not limit.expired():
+                raise  # the provider's own, not this limit
+            raise FirstReplyTimeoutError(
+                "backend did not start its reply in time",
+                context={
+                    "provider": backend.provider_name,
+                    "model": backend.model_name,
+                    "limit_s": str(self._first_reply_timeout_s),
+                },
+            ) from exc
 
     @staticmethod
     def _served_by(backend: ChatBackend, history: list[BackendAttempt]) -> ServedCall:
@@ -971,6 +1032,10 @@ class MultiModelChatBackend:
         ``SURFACE``. Non-:class:`PersonaError` exceptions (programmer bugs)
         always SURFACE — the wrapper never papers over them with fallback.
         """
+        # R9-386: the member used up its whole limit, so there is no time for a retry.
+        if isinstance(exc, FirstReplyTimeoutError):
+            return _FALLBACK_NO_RETRY
+
         # Transient timeouts always retry-then-fallback.
         if isinstance(exc, BackendTimeoutError):
             return _RETRY_THEN_FALLBACK

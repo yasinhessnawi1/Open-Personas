@@ -16,7 +16,8 @@ from typing import TYPE_CHECKING
 import pytest
 from persona.backends.multi_model import MultiModelChatBackend
 from persona_runtime.errors import TierNotConfiguredError
-from persona_runtime.tier import free_tier_registry_from_env
+from persona_runtime.routing.model_selection import canonical_model_id, reorder_primary
+from persona_runtime.tier import free_tier_registry_from_env, tier_registry_from_env
 
 if TYPE_CHECKING:
     from persona_runtime.tier import TierRegistry
@@ -120,3 +121,22 @@ def test_malformed_free_tier_is_absent_not_a_boot_failure(
     # The bad frontier is absent; mid built fine → frontier falls back to the (free) mid.
     assert "frontier" not in registry.configured_tier_names
     assert {p for p, _ in _chain(registry, "frontier")} == {"openrouter"}
+
+
+def test_free_chains_limit_the_wait_for_a_reply_and_paid_chains_do_not(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R9-386: a slow free model is passed over; an abandoned paid call would still cost."""
+    models = "openrouter/a:free,openrouter/b:free"
+    monkeypatch.setenv("PERSONA_FREE_FRONTIER_MODELS", models)
+    monkeypatch.setenv("PERSONA_FRONTIER_MODELS", models.replace(":free", ""))
+    free = free_tier_registry_from_env().get("frontier")
+    paid = tier_registry_from_env().get("frontier")
+    assert isinstance(free, MultiModelChatBackend)
+    assert isinstance(paid, MultiModelChatBackend)
+    assert free.first_reply_timeout_s == 20.0
+    assert paid.first_reply_timeout_s is None
+    reordered = reorder_primary(free, canonical_model_id("openrouter", "b:free"))
+    assert isinstance(reordered, MultiModelChatBackend)
+    assert [b.model_name for b in reordered.backends] == ["b:free", "a:free"]
+    assert reordered.first_reply_timeout_s == 20.0

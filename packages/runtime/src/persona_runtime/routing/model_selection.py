@@ -123,4 +123,4 @@ def reorder_primary(backend: ChatBackend, chosen_model_id: str) -> ChatBackend:
         # Unknown id, or already primary → no re-wrap, no allocation.
         return backend
     reordered = [subs[chosen_index], *subs[:chosen_index], *subs[chosen_index + 1 :]]
-    return MultiModelChatBackend(reordered, tier_name=backend.tier_name)
+    return backend.with_backends(reordered)

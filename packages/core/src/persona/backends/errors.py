@@ -64,6 +64,7 @@ __all__ = [
     "BudgetExceededError",
     "DegenerateCompletionError",
     "EmptyCompletionError",
+    "FirstReplyTimeoutError",
     "IncompleteTierConfigError",
     "IntelligentRoutingError",
     "LocalProviderInModelsListError",
@@ -153,6 +154,16 @@ class BackendTimeoutError(ProviderError):
     ``openai.APITimeoutError``. Distinct from :class:`ProviderError` because
     timeouts are the most common transient failure callers retry on
     (D-02-1).
+    """
+
+
+class FirstReplyTimeoutError(BackendTimeoutError):
+    """Raised when a chain member produced no part of a reply within its limit (R9-386).
+
+    The HTTP timeout is per read, and a provider that keeps the connection alive while
+    it queues or "thinks" resets it for ever: one free model held a chat turn for 165
+    seconds that way. The chain raises this itself and moves to the next member at
+    once; asking the same slow model again would only double the wait.
     """
 
 
