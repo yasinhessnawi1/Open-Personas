@@ -23,7 +23,7 @@ from persona.graph.retrieval import HybridRetriever
 from persona.logging import get_logger
 from persona.stores.connector_chunks import (
     CLAUDE_CONNECTOR_CHUNK_SOURCE,
-    CLAUDE_CONNECTOR_SOURCES,
+    CLAUDE_CONNECTOR_FACT_SOURCE,
     recent_with_sources,
 )
 from persona.stores.episodic import EpisodicStore
@@ -62,7 +62,7 @@ if TYPE_CHECKING:
 
 _LOG = get_logger("services.memory")
 
-#: How many connector chunks (turns and facts) the episodic browser lists without a search.
+#: How many connector turns, each with its facts, the episodic browser lists without a search.
 _CONNECTOR_WINDOW = 1000
 
 # Provisional window sizes (K5-D-2 — B1-tuned; config later).
@@ -820,6 +820,30 @@ def _connector_entries(chunks: Sequence[PersonaChunk]) -> dict[str, EpisodicGist
     return entries
 
 
+def _newest_turns(backend: Backend, persona_id: str) -> list[PersonaChunk]:
+    """The newest connector turns, each with all of its facts.
+
+    A fact has its turn's time, so the facts of the newest turns are among the newest facts.
+    A fact whose turn is past the window is left out: alone it would look like a turn.
+    """
+    turns = recent_with_sources(
+        backend,
+        persona_id=persona_id,
+        sources={CLAUDE_CONNECTOR_CHUNK_SOURCE},
+        limit=_CONNECTOR_WINDOW,
+    )
+    if not turns:
+        return []
+    facts = recent_with_sources(
+        backend,
+        persona_id=persona_id,
+        sources={CLAUDE_CONNECTOR_FACT_SOURCE},
+        limit=_CONNECTOR_WINDOW * claude_connector_service.MAX_FACTS,
+    )
+    listed = {t.id for t in turns}
+    return turns + [f for f in facts if claude_connector_service.turn_id_of(f.id) in listed]
+
+
 def _connector_entries_for(
     backend: Backend, persona_id: str, hits: Sequence[PersonaChunk]
 ) -> dict[str, EpisodicGistView]:
@@ -848,7 +872,7 @@ def episodic_window(
     loop calls), reported at gist granularity by resolving each hit to its covering
     gist (``pyramid.covering_gists``), deduplicated in hit order. A turn saved through the
     Claude connector has no gist and is its own entry, marked by ``source``, with its facts as
-    members; the newest :data:`_CONNECTOR_WINDOW` chunks of these are listed, and a search
+    members; the newest :data:`_CONNECTOR_WINDOW` of these turns are listed, and a search
     reaches all of them. Any other raw hit with no
     covering gist yet (not consolidated) has no browser entry — the browser is
     gist-layer by default (D-K11-5, for scale); the standalone raw layer is reached
@@ -872,13 +896,8 @@ def episodic_window(
             seen.add(entry.id)
             entries.append(entry)
     else:
-        saved = recent_with_sources(
-            memory_backend,
-            persona_id=persona_id,
-            sources=CLAUDE_CONNECTOR_SOURCES,
-            limit=_CONNECTOR_WINDOW,
-        )
-        by_id = {e.id: e for e in _connector_entries(saved).values()}
+        saved = _connector_entries(_newest_turns(memory_backend, persona_id))
+        by_id = {e.id: e for e in saved.values()}
         entries = [*map(_gist_entry, store.pyramid.gists(persona_id)), *by_id.values()]
         entries.sort(key=lambda e: e.created_at, reverse=True)
     return EpisodicWindowResponse(available=True, gists=entries)

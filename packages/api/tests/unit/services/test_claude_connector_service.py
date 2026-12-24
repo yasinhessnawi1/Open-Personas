@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
@@ -229,4 +230,24 @@ def test_an_ordinary_memory_is_forgotten_without_a_mark() -> None:
     _save(factory)
     _forget(factory, "p1::episodic::0198")
     assert len(factory.store.rows) == 3  # noqa: PLR2004
+    assert not factory.marks.marked
+
+
+@pytest.mark.parametrize(
+    "chunk_id",
+    ["", "p1::episodic::3", "::episodic::claude_" + "a" * 32, "p1::episodic::claude_" + "a" * 31],
+)
+def test_other_ids_are_not_a_turn(chunk_id: str) -> None:
+    assert service.turn_id_of(chunk_id) is None
+
+
+def test_a_long_id_that_repeats_the_mark_is_read_at_once() -> None:
+    started = time.perf_counter()
+    assert service.turn_id_of("a::episodic::claude_" * 50_000) is None
+    assert time.perf_counter() - started < 1
+
+
+def test_a_turn_id_of_another_persona_is_not_marked() -> None:
+    factory = _Factory()
+    _forget(factory, "someone-else::episodic::claude_" + "a" * 32)
     assert not factory.marks.marked

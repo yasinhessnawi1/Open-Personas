@@ -28,7 +28,8 @@ Per-spec entries are added by the close-out phase of each spec.
   persona's memory. Preparing and saving a turn uses no credits and calls no model on our side.
   These turns are not summarised, are not added to the knowledge graph and are not in your chat
   list. You find them under Memory, Episodic, marked "Saved from Claude", and can delete a turn
-  with its facts or one fact; a deleted turn does not come back. Off by default, hosted edition only
+  with its facts or one fact; a deleted turn does not come back. The newest 1,000 turns are
+  listed. Off by default, hosted edition only
   (`PERSONA_API_MCP_SERVER_ENABLED`).
 - **A persona's hologram can be made from who it is.** When a new persona names no hologram, a
   language model picks one thing that fits it (a lighthouse, an owl, a soup pot) and describes

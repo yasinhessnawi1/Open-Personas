@@ -71,7 +71,8 @@ MAX_PERSONAS = 200
 MAX_FACTS = 10
 
 _WRITTEN_BY = "claude.connector"
-_CHUNK_ID = re.compile(r"(?P<turn>.+::episodic::claude_[0-9a-f]{32})(?:_\d+)?")
+_CHUNK_MARK = "::episodic::claude_"
+_CHUNK_TAIL = re.compile(r"([0-9a-f]{32})(?:_[0-9]{1,3})?")
 
 
 class EmptyTextError(ValueError):
@@ -174,8 +175,11 @@ def save_turn(
 
 def turn_id_of(chunk_id: str) -> str | None:
     """The chunk id of the saved turn this chunk is, or is a fact of. ``None`` for any other."""
-    match = _CHUNK_ID.fullmatch(chunk_id)
-    return match["turn"] if match else None
+    # Split first: the id comes from the request, and one pattern over all of it gets slow on a
+    # long id that repeats the mark.
+    owner, mark, tail = chunk_id.rpartition(_CHUNK_MARK)
+    match = _CHUNK_TAIL.fullmatch(tail)
+    return f"{owner}{mark}{match[1]}" if owner and match else None
 
 
 def fact_ids(turn_chunk_id: str) -> list[str]:

@@ -7,8 +7,9 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from persona.audit import MemoryAuditLogger
 from persona.schema.chunks import ChunkProvenance, PersonaChunk, WriteSource
+from persona.stores.connector_chunks import CLAUDE_CONNECTOR_CHUNK_SOURCE
 from persona_api.services import memory_service
-from persona_api.services.claude_connector_service import fact_ids
+from persona_api.services.claude_connector_service import fact_ids, turn_id_of
 
 _NOW = datetime(2026, 12, 1, tzinfo=UTC)
 _TURN = "p1::episodic::claude_" + "a" * 32
@@ -41,8 +42,9 @@ class _Backend:
     def get_all(self, *, store_kind: str, **_: object) -> list[PersonaChunk]:
         return [self.gist] if store_kind == "episodic_gist" else []
 
-    def recent_by_source(self, **_: object) -> list[PersonaChunk]:
-        return self.saved
+    def recent_by_source(self, *, sources: set[str], limit: int, **_: object) -> list[PersonaChunk]:
+        turns = CLAUDE_CONNECTOR_CHUNK_SOURCE in sources
+        return [c for c in self.saved if (turn_id_of(c.id) == c.id) == turns][:limit]
 
     def get_by_ids(self, *, ids: list[str], **_: object) -> list[PersonaChunk]:
         return [c for c in self.saved if c.id in ids]
@@ -88,6 +90,15 @@ def test_the_facts_are_the_turns_members_in_order(backend: _Backend) -> None:
     assert [m.text for m in found.members] == ["first fact", "second fact"]
 
 
-def test_a_fact_without_its_turn_is_still_shown() -> None:
-    fact = fact_ids(_TURN)[0]
-    assert _window(_Backend(_chunk(fact, "alone")))[0] == ("alone", [], "claude_connector")
+def test_facts_do_not_push_turns_out_of_the_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(memory_service, "_CONNECTOR_WINDOW", 2)
+    turns = [f"p1::episodic::claude_{n:032x}" for n in range(3)]
+    # The middle turn has no facts, so the room for facts reaches those of the third.
+    saved = [_chunk(f, "fact", days_ago=n + 2) for n in (0, 2) for f in fact_ids(turns[n])]
+    saved += [_chunk(t, f"turn {n}", days_ago=n + 2) for n, t in enumerate(turns)]
+    # The third turn is past the window, and none of its facts stands in for it.
+    assert _window(_Backend(*saved)) == [
+        ("gist", ["m1"], None),
+        ("turn 0", fact_ids(turns[0]), "claude_connector"),
+        ("turn 1", [], "claude_connector"),
+    ]
