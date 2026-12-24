@@ -8,7 +8,12 @@ const POLL_MS = 3000;
 /** A design takes from half a minute to a few minutes. */
 const POLL_LIMIT = 120;
 
-export type MakeProblem = "off" | "failed" | "slow";
+export type MakeProblem = "off" | "limit" | "failed" | "slow";
+
+const REFUSALS: Partial<Record<number, MakeProblem>> = {
+  429: "limit",
+  503: "off",
+};
 
 /**
  * Spec HG0: has a hologram made from the persona's identity. The server writes it
@@ -74,7 +79,7 @@ export function useMakeHologram({
         { params: { path: { persona_id: personaId } } },
       );
       if (response.ok) setMaking(true);
-      else setProblem(response.status === 503 ? "off" : "failed");
+      else setProblem(REFUSALS[response.status] ?? "failed");
     } catch {
       setProblem("failed");
     }

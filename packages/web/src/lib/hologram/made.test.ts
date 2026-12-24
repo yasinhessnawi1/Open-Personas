@@ -81,6 +81,13 @@ describe("a design from outside", () => {
 });
 
 describe.each(Object.entries(SAMPLES))("the made %s", (_name, sample) => {
+  it("cuts a long name by whole characters, as the server counts them", () => {
+    const named = (name: string) =>
+      readDesign({ ...asRecord(SAMPLES.owl), name })?.name;
+    expect(named("\u{1F680}".repeat(60))).toBe("\u{1F680}".repeat(60));
+    expect(named("\u{1F680}".repeat(61))).toBe("\u{1F680}".repeat(60));
+  });
+
   it("is stored with only the fields each shape uses, and reads back", () => {
     const hologram = readHologram({ figure: "made", design: sample });
     const doc = writeHologram({ identity: { name: "x" } }, hologram);

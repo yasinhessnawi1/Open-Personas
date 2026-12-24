@@ -273,8 +273,9 @@ export interface paths {
      *     Always in the background: read the persona for ``hologram_status`` and the new
      *     ``hologram``. 404 for a missing or foreign persona, 503 when this deployment makes none
      *     or has no model for the caller. The user is never charged, so there is no credit check;
-     *     the limits are one design at a time per persona and the authoring rate limit. A hologram
-     *     the owner chooses while this is being made wins over it.
+     *     the limits are one design at a time per persona, the user's designs per day (429, shared
+     *     with the automatic ones) and the authoring rate limit. A hologram the owner chooses while
+     *     this is being made wins over it.
      */
     post: operations["make_persona_hologram_v1_personas__persona_id__hologram_post"];
     delete?: never;

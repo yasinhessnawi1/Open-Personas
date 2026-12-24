@@ -782,7 +782,8 @@
     "problems": {
       "off": "Making holograms is switched off right now. You can pick one below.",
       "failed": "That didn't work this time. Try again, or pick one below.",
-      "slow": "It is taking longer than usual. It shows up here when it is ready."
+      "limit": "That is as many as you can make for now. Try again later, or pick one below.",
+      "slow": "It is taking longer than usual. Open this page again in a while to see it."
     },
     "done": "Done",
     "hide": "Hide hologram",

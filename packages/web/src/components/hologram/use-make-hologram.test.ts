@@ -51,7 +51,8 @@ describe("useMakeHologram", () => {
 
   it.each([
     [503, "off"],
-    [429, "failed"],
+    [429, "limit"],
+    [500, "failed"],
   ])("says so when the server answers %i", async (code, problem) => {
     api.POST.mockResolvedValue({ response: { ok: false, status: code } });
     const { result } = setup();

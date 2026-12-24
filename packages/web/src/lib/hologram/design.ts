@@ -125,7 +125,11 @@ export function readDesign(value: unknown): HologramDesign | null {
   const parts = list(raw.parts, MAX_PARTS)
     .map(readPart)
     .filter((part) => part !== null);
-  const name = typeof raw.name === "string" ? raw.name.trim().slice(0, 60) : "";
+  // Counted in whole characters like the server, so an emoji is never cut in half.
+  const name =
+    typeof raw.name === "string"
+      ? Array.from(raw.name.trim()).slice(0, 60).join("")
+      : "";
   if (!name || parts.length < MIN_PARTS) return null;
   return { name, parts };
 }
