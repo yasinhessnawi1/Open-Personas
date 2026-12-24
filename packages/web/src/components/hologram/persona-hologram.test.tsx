@@ -39,7 +39,10 @@ beforeEach(() => {
     },
   );
 });
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
 
 const show = (props: Partial<Parameters<typeof PersonaHologram>[0]> = {}) => (
   <PersonaHologram
@@ -102,14 +105,98 @@ describe("PersonaHologram", () => {
   });
 
   it("asks for a still picture under reduced motion", async () => {
-    vi.spyOn(window, "matchMedia").mockReturnValue({
-      matches: true,
-    } as MediaQueryList);
+    let onChange = () => {};
+    const motion = {
+      matches: false,
+      addEventListener: (_: string, listener: () => void) => {
+        onChange = listener;
+      },
+      removeEventListener: () => {},
+    };
+    vi.spyOn(window, "matchMedia").mockReturnValue(
+      motion as unknown as MediaQueryList,
+    );
     render(show());
     await waitFor(() => expect(createHologram).toHaveBeenCalled());
-    expect(createHologram.mock.calls[0][1]).toMatchObject({
+    expect(createHologram.mock.lastCall?.[1]).toMatchObject({ still: false });
+    motion.matches = true;
+    act(() => onChange());
+    await waitFor(() => expect(createHologram).toHaveBeenCalledTimes(2));
+    expect(createHologram.mock.lastCall?.[1]).toMatchObject({
       figure: "oak",
       still: true,
     });
+  });
+
+  it("starts once when reduced motion is already on", async () => {
+    vi.spyOn(window, "matchMedia").mockReturnValue({
+      matches: true,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    } as unknown as MediaQueryList);
+    const { container } = render(show());
+    await waitFor(() =>
+      expect(container.querySelector("canvas")).not.toBeNull(),
+    );
+    expect(createHologram).toHaveBeenCalledOnce();
+    expect(createHologram.mock.lastCall?.[1]).toMatchObject({ still: true });
+  });
+
+  it("leaves no empty box when 3D is not available and there is no fallback", async () => {
+    createHologram.mockImplementation(() => {
+      throw new Error("no WebGL");
+    });
+    const { container } = render(show({ fallback: undefined }));
+    await waitFor(() =>
+      expect(container.querySelector("[data-figure]")).not.toBeVisible(),
+    );
+    expect(screen.queryByRole("img")).toBeNull();
+  });
+
+  it("starts again after a lost graphics connection, but not for ever", async () => {
+    const { container } = render(show());
+    for (let lost = 1; lost <= 3; lost++) {
+      await waitFor(() =>
+        expect(container.querySelector("canvas")).not.toBeNull(),
+      );
+      act(() => {
+        container
+          .querySelector("canvas")
+          ?.dispatchEvent(new Event("webglcontextlost"));
+      });
+      expect(scene.dispose).toHaveBeenCalledTimes(lost);
+    }
+    await act(async () => {});
+    expect(createHologram).toHaveBeenCalledTimes(3);
+    expect(screen.getByText("initials")).toBeInTheDocument();
+  });
+
+  it("frees the old figure and shows the new one when it changes", async () => {
+    const { container, rerender } = render(show());
+    await waitFor(() =>
+      expect(container.querySelector("canvas")).not.toBeNull(),
+    );
+    rerender(show({ figure: "robot" }));
+    expect(scene.dispose).toHaveBeenCalledOnce();
+    await waitFor(() => expect(createHologram).toHaveBeenCalledTimes(2));
+    expect(createHologram.mock.lastCall?.[1]).toMatchObject({
+      figure: "robot",
+    });
+    await waitFor(() =>
+      expect(container.querySelectorAll("canvas")).toHaveLength(1),
+    );
+  });
+
+  it("shows nothing when it goes away before the figure has loaded", async () => {
+    let finish = () => {};
+    scene.ready = new Promise((resolve) => {
+      finish = resolve;
+    });
+    const { unmount } = render(show({ figure: "person" }));
+    await waitFor(() => expect(createHologram).toHaveBeenCalled());
+    unmount();
+    expect(scene.dispose).toHaveBeenCalledOnce();
+    await act(async () => finish());
+    expect(document.querySelector("canvas")).toBeNull();
   });
 });

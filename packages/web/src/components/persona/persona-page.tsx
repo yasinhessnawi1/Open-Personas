@@ -292,7 +292,7 @@ export function PersonaPage({
             name: identity.name || t("unnamed"),
             figure: t(`figures.${figure}`),
           })}
-          className="h-64 w-full sm:w-56"
+          className="h-52 w-full lg:h-64 lg:w-56"
         />
       </header>
 

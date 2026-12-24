@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { mergeVertices } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import type { AgentVisualState } from "@/lib/voice/voice-events";
 import { addGlow, type GlowOptions, type HologramUniforms } from "./material";
 
@@ -265,7 +266,13 @@ export function createOak(shared: HologramUniforms): Figure {
 
 export function createStar(shared: HologramUniforms): Figure {
   const object = new THREE.Group();
-  const core = new THREE.IcosahedronGeometry(0.3, 24);
+  // Shared vertices: a sixth of the work per frame, and a smooth surface.
+  const facets = new THREE.IcosahedronGeometry(0.3, 24);
+  facets.deleteAttribute("uv");
+  facets.deleteAttribute("normal");
+  const core = mergeVertices(facets);
+  core.computeVertexNormals();
+  facets.dispose();
   const position = core.attributes.position as THREE.BufferAttribute;
   const rest = position.array.slice();
   addGlow(object, core, shared, { gain: 1.25 });

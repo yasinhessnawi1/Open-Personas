@@ -44,6 +44,12 @@ const author = vi.fn(
     questions: [],
   }),
 );
+const refine = vi.fn(
+  async (_input: unknown): Promise<DraftResult> => ({
+    yaml: "",
+    questions: [],
+  }),
+);
 const createPersona = vi.fn(
   async (_yaml: string): Promise<{ error: string } | undefined> => undefined,
 );
@@ -65,7 +71,7 @@ vi.mock("@/components/chat/mic-dictation", () => ({
 }));
 
 vi.mock("@/lib/hooks/use-author", () => ({
-  useAuthor: () => ({ author, refine: vi.fn() }),
+  useAuthor: () => ({ author, refine }),
 }));
 vi.mock("@/lib/persona-actions", () => ({
   createPersona: (yaml: string) => createPersona(yaml),
@@ -350,5 +356,47 @@ describe("AuthorWizard — sticky model prefill (Spec M1, M1-T7)", () => {
       routing?: { preferred_model?: string };
     };
     expect(doc.routing?.preferred_model).toBe("openai/gpt-5.1");
+  });
+});
+
+describe("AuthorWizard: a chosen hologram survives a clarifying question (HG0)", () => {
+  const drafted = 'schema_version: "1.0"\nidentity:\n  name: Drafted\n';
+
+  async function answerWith(editedYaml: string) {
+    author.mockImplementationOnce(async () => ({
+      yaml: drafted,
+      questions: [],
+    }));
+    refine.mockImplementationOnce(async () => ({
+      yaml: drafted.replace("Drafted", "Refined"),
+      questions: [],
+    }));
+    const { container } = renderWizard();
+    fireEvent.change(bySlot(container, "author-wizard-description"), {
+      target: { value: "a storyteller" },
+    });
+    fireEvent.click(bySlot(container, "author-wizard-generate"));
+    await waitFor(() => expect(bySlot(container, "mock-editor")).toBeTruthy());
+    const { onAnswer } = captured.props?.refinement as {
+      onAnswer: (q: string, a: string, yaml: string) => void;
+    };
+    onAnswer("Where?", "In the forest", editedYaml);
+    const identity = () =>
+      (captured.props?.initialDoc as { identity: Record<string, unknown> })
+        .identity;
+    await waitFor(() => expect(identity().name).toBe("Refined"));
+    return identity();
+  }
+
+  it("keeps the figure the user picked", async () => {
+    const edited = `${drafted}  hologram:\n    figure: oak\n`;
+    expect(await answerWith(edited)).toEqual({
+      name: "Refined",
+      hologram: { figure: "oak" },
+    });
+  });
+
+  it("adds nothing when none was picked", async () => {
+    expect(await answerWith(drafted)).toEqual({ name: "Refined" });
   });
 });

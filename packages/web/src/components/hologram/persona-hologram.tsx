@@ -4,8 +4,9 @@
  * Spec HG0: the persona's hologram, drawn live on this device.
  *
  * `fallback` shows until the figure is on the canvas and stays when 3D is not
- * available, so nothing a person needs may live only here. Reduced motion gets
- * one still picture. Drawing stops while the figure is off screen.
+ * available; without one the whole stage goes away then. So nothing a person
+ * needs may live only here. Reduced motion gets one still picture. Drawing stops
+ * while the figure is off screen.
  */
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { oklchToSrgb } from "@/lib/contrast";
@@ -17,6 +18,8 @@ import type { AgentVisualState } from "@/lib/voice/voice-events";
 
 /** Radians per pixel dragged. */
 const DRAG_SPEED = 0.009;
+/** A lost graphics connection is usually a driver restart: try again, not for ever. */
+const MAX_RESTARTS = 2;
 
 export function PersonaHologram({
   personaId,
@@ -41,8 +44,21 @@ export function PersonaHologram({
   const sceneRef = useRef<HologramScene | null>(null);
   const stateRef = useRef(state);
   const levelRef = useRef(getLevel);
-  const [shown, setShown] = useState(false);
+  const [status, setStatus] = useState<"loading" | "shown" | "failed">(
+    "loading",
+  );
+  const [restarts, setRestarts] = useState(0);
+  // Null until the device has answered, so the figure is not started twice.
+  const [still, setStill] = useState<boolean | null>(null);
   levelRef.current = getLevel;
+
+  useEffect(() => {
+    const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const onChange = () => setStill(motion.matches);
+    onChange();
+    motion.addEventListener("change", onChange);
+    return () => motion.removeEventListener("change", onChange);
+  }, []);
 
   useEffect(() => {
     stateRef.current = state;
@@ -51,14 +67,28 @@ export function PersonaHologram({
 
   useEffect(() => {
     const stage = stageRef.current;
-    if (!stage) return;
-    setShown(false);
+    if (!stage || still === null) return;
+    setStatus("loading");
     let cancelled = false;
     let scene: HologramScene | null = null;
     const observers: { disconnect(): void }[] = [];
     // A new canvas each time: a disposed one has lost its drawing context.
     const canvas = document.createElement("canvas");
     canvas.className = "absolute inset-0 size-full";
+    const release = () => {
+      cancelled = true;
+      for (const observer of observers) observer.disconnect();
+      if (sceneRef.current === scene) sceneRef.current = null;
+      scene?.dispose();
+      scene = null;
+      canvas.remove();
+    };
+    canvas.addEventListener("webglcontextlost", () => {
+      if (cancelled) return; // our own release does this too
+      release();
+      if (restarts < MAX_RESTARTS) setRestarts(restarts + 1);
+      else setStatus("failed");
+    });
     const color = oklchToSrgb(derivePersonaIdentityColor({ id: personaId }));
 
     void (async () => {
@@ -67,7 +97,7 @@ export function PersonaHologram({
       scene = createHologram(canvas, {
         figure,
         color: [color.r, color.g, color.b],
-        still: window.matchMedia("(prefers-reduced-motion: reduce)").matches,
+        still,
         getLevel: () => levelRef.current?.() ?? 0,
       });
       sceneRef.current = scene;
@@ -85,22 +115,16 @@ export function PersonaHologram({
       await scene.ready;
       if (cancelled) return;
       stage.prepend(canvas);
-      setShown(true);
+      setStatus("shown");
     })().catch(() => {
-      // No WebGL, a blocked file or a lost connection: the fallback stays.
-      scene?.dispose();
-      scene = null;
-      sceneRef.current = null;
+      // No WebGL, or the figure's file did not load.
+      if (cancelled) return;
+      release();
+      setStatus("failed");
     });
 
-    return () => {
-      cancelled = true;
-      for (const observer of observers) observer.disconnect();
-      scene?.dispose();
-      sceneRef.current = null;
-      canvas.remove();
-    };
-  }, [personaId, figure]);
+    return release;
+  }, [personaId, figure, still, restarts]);
 
   return (
     <div
@@ -109,7 +133,8 @@ export function PersonaHologram({
       aria-label={label}
       data-slot="persona-hologram"
       data-figure={figure}
-      data-shown={shown}
+      data-shown={status === "shown"}
+      hidden={status === "failed" && !fallback}
       className={cn(
         // Its own dark stage in both themes: light needs something dark behind it.
         "relative cursor-grab touch-pan-y overflow-hidden rounded-xl bg-[radial-gradient(70%_60%_at_50%_45%,oklch(0.3_0.05_var(--identity-h)),oklch(0.17_0.01_60))] active:cursor-grabbing",
@@ -124,7 +149,7 @@ export function PersonaHologram({
         }
       }}
     >
-      {shown ? null : (
+      {status === "shown" ? null : (
         <div className="absolute inset-0 grid place-items-center">
           {fallback}
         </div>
