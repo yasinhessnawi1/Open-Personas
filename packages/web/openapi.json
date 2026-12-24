@@ -6818,13 +6818,24 @@
             "type": "string",
             "format": "date-time",
             "title": "Created At"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source"
           }
         },
         "additionalProperties": false,
         "type": "object",
         "required": ["id", "text", "member_ids", "created_at"],
         "title": "EpisodicGistView",
-        "description": "One gist cluster-node in the episodic browser's default (gist) layer (Spec K11, D-K11-5).\n\nThe episodic browser renders as its OWN graph, separate from the concept graph:\ngist cluster-nodes by default (scale), drillable to raw members via\n``GET .../episodic/{id}/members``. ``member_ids`` are the raw chunk ids the gist\nsummarises (K8-D-2) \u2014 the drill-down pointers, not embedded content."
+        "description": "One gist cluster-node in the episodic browser's default (gist) layer (Spec K11, D-K11-5).\n\nThe episodic browser renders as its OWN graph, separate from the concept graph:\ngist cluster-nodes by default (scale), drillable to raw members via\n``GET .../episodic/{id}/members``. ``member_ids`` are the raw chunk ids the gist\nsummarises (K8-D-2) \u2014 the drill-down pointers, not embedded content.\n\nA turn saved through the Claude connector is never summarised, so it is an entry of its\nown: ``source`` is ``claude_connector``, ``text`` is the turn and ``member_ids`` its facts."
       },
       "EpisodicMemberView": {
         "properties": {
