@@ -33,6 +33,7 @@ __all__ = [
     "ModelScoringWeights",
     "Persona",
     "PersonaIdentity",
+    "PersonaHologram",
     "PersonaPresentation",
     "RoutingBudgetConfig",
     "RoutingConfig",
@@ -190,6 +191,24 @@ class PersonaPresentation(BaseModel):
         return self
 
 
+class PersonaHologram(BaseModel):
+    """Which 3D figure stands for this persona (Spec HG0).
+
+    The figures are drawn by the client from a library we made, so this is a choice
+    from a closed list and never a description handed to a generator: no real person
+    can be copied through it. Like :class:`PersonaPresentation` it is written down,
+    never derived from a name.
+
+    Attributes:
+        figure: The library figure's id. A figure is only ever added here, never
+            renamed or removed: stored personas name it.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    figure: Literal["person", "robot", "oak", "star"]
+
+
 class PersonaIdentity(BaseModel):
     """Who the persona is. Immutable at runtime; edit the YAML to change.
 
@@ -235,6 +254,10 @@ class PersonaIdentity(BaseModel):
             behaviour it has today, because a default here would be the very
             guess this field exists to remove. The runtime prompt builder does
             not read it.
+        hologram: Optional :class:`PersonaHologram` (Spec HG0): the 3D figure the
+            client draws. Additive per D-01-12; ``None`` means nobody has chosen, and
+            the client then picks a neutral one. The runtime prompt builder does not
+            read it.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -248,6 +271,7 @@ class PersonaIdentity(BaseModel):
     voice: VoiceSpec | None = None
     voice_by_provider: dict[str, str] | None = None
     presentation: PersonaPresentation | None = None
+    hologram: PersonaHologram | None = None
 
     @field_validator("voice", mode="before")
     @classmethod
