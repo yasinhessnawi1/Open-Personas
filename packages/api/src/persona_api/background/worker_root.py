@@ -126,6 +126,7 @@ from persona_api.jobs.handlers.file_extract import (
     file_extract_queue_ready,
     register_file_extract_handler,
 )
+from persona_api.jobs.handlers.hologram import register_hologram_handler
 from persona_api.jobs.handlers.persona_erase import (
     build_persona_erase_sweep,
     register_persona_erase_tenant,
@@ -143,6 +144,7 @@ from persona_api.schedules.tick import build_scheduler_tick
 from persona_api.schedules.tombstones import ScheduleTombstoneStore
 from persona_api.services import chat_service, persona_service
 from persona_api.services.forget_graph import ForgetReleaser
+from persona_api.services.hologram_design_service import hologram_backend
 from persona_api.services.model_tiers import plan_scoped_background_backend
 from persona_api.services.notifications_service import publish_task_updated
 from persona_api.tasks.continuation import TaskContinuation
@@ -857,6 +859,17 @@ def build_worker_registry(
             image_backend_present=image_backend is not None,
             file_storage_present=file_storage is not None,
         )
+    # Hologram designs (Spec HG0). Registered always, like titles: this worker has models by
+    # the time it gets here, and the routes enqueue only when the type is registered.
+    register_hologram_handler(
+        registry,
+        backend=hologram_backend(
+            config=config,
+            rls_engine=rls_engine,
+            paid_tier_registry=tier_registry,
+            free_tier_registry=free_tier_registry,
+        ),
+    )
     # R9-284: the persona erase tenant, on the engine that sees every tenant's rows (the api's
     # persona_platform engine on hosted, the community engine there). Without one it is not
     # registered and the route runs the erasure inline instead (persona_erase_queue_available).

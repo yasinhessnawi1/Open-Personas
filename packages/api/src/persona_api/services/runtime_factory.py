@@ -83,6 +83,7 @@ from persona_api.services.model_tiers import ownerless_background_backend, selec
 from persona_api.services.skill_consent_service import PostgresSkillConsentStore
 from persona_api.services.workspace_persister import WorkspaceDirPersister
 from persona_api.workspace_paths import persona_root
+from persona_api.yaml_reader import read_yaml
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -882,9 +883,7 @@ class RuntimeFactory:
             )
         if row is None:
             raise PersonaNotFoundError("persona not found", context={"id": persona_id})
-        import yaml
-
-        raw = yaml.safe_load(str(row["yaml"]))
+        raw = read_yaml(str(row["yaml"]))
         if isinstance(raw, dict):
             raw["persona_id"] = persona_id
         return Persona.model_validate(raw)
