@@ -46,7 +46,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 from jose import JWTError, jwt
 from pydantic import BaseModel, ConfigDict, SecretStr
 
-from persona.errors import AuthenticationError
+from persona.errors import AuthenticationError, SigningKeysUnavailableError
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -327,7 +327,7 @@ def make_jwks_verifier(
             # failure with a still-fresh-enough cache must not lock users out.
             if _cached_jwks is not None:
                 return _cached_jwks
-            raise AuthenticationError(
+            raise SigningKeysUnavailableError(
                 "failed to fetch JWKS", context={"jwks_url": jwks_url, "reason": str(exc)}
             ) from exc
         _cached_jwks = fetched

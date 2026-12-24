@@ -197,8 +197,8 @@ def build_core_block_refresher(
 
     from persona.recall.config import RecallSettings
     from persona.recall.core_memory import refresh_core_block
+    from persona.stores.connector_chunks import recent_summarisable
     from persona.stores.core_memory import CoreMemoryStore
-    from persona.stores.engine import recent_summarisable
 
     settings = RecallSettings()
 

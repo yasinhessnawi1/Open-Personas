@@ -40,6 +40,7 @@ from persona.graph.protocol import KnowledgeCandidate
 from persona.logging import get_logger
 from persona.schema.chunks import WriteSource
 from persona.schema.conversation import ORIGINATED_METADATA_KEY
+from persona.stores.connector_chunks import recent_summarisable
 from persona.stores.lifecycle import classify_band
 from persona.stores.pyramid import make_gist_id
 from persona.stores.summarizer import assemble_summarizer_input
@@ -56,12 +57,10 @@ if TYPE_CHECKING:
     from persona.stores.summarizer import Summarizer
 
 __all__ = [
-    "CLAUDE_CONNECTOR_CHUNK_SOURCE",
     "CandidateMergePort",
     "EpisodicConsolidationEngine",
     "EpisodicConsolidationReport",
     "SkippedWindow",
-    "recent_summarisable",
 ]
 
 _log = get_logger("stores.episodic_engine")
@@ -79,26 +78,6 @@ _ENGINE_WRITTEN_BY = "episodic.engine"
 #: filtering (D-06-8's comment on ``agentic_run``; the milestone recorder's
 #: ``task_milestone``) — no new write-side change, just a read at candidate time.
 _TRANSIENT_CHUNK_SOURCES = frozenset({"agentic_run", "task_milestone"})
-
-#: ``metadata["source"]`` of a turn saved through the Claude connector. That turn was answered
-#: on the caller's own Claude plan and must never cost its owner anything, so no job may hand
-#: it to a paid model. It stays in full in the store and is recalled like any other turn.
-CLAUDE_CONNECTOR_CHUNK_SOURCE = "claude_connector"
-
-
-def recent_summarisable(backend: Backend, *, persona_id: str, limit: int) -> list[PersonaChunk]:
-    """The newest ``limit`` episodic chunks a paid summary may read, newest first.
-
-    The same rows as ``backend.recent`` when no turn came through the Claude connector. When
-    some did, it reads further back, so they cannot crowd the persona's own chats out.
-    """
-    fetch = limit
-    while True:
-        batch = backend.recent(persona_id=persona_id, store_kind="episodic", limit=fetch)
-        kept = [c for c in batch if c.metadata.get("source") != CLAUDE_CONNECTOR_CHUNK_SOURCE]
-        if len(kept) >= limit or len(batch) < fetch:
-            return kept[:limit]
-        fetch *= 2
 
 
 @runtime_checkable

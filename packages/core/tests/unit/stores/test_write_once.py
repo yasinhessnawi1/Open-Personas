@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from persona.audit import MemoryAuditLogger
 from persona.schema.chunks import ChunkProvenance, PersonaChunk, WriteSource
 from persona.stores import EpisodicStore
+from persona.stores.connector_chunks import (
+    CLAUDE_CONNECTOR_CHUNK_SOURCE,
+    CLAUDE_CONNECTOR_FACT_SOURCE,
+)
+from persona.stores.postgres import EMBEDDING_DIM, PostgresBackend
+from sqlalchemy.dialects import postgresql
 
 _NOW = datetime(2026, 12, 1, tzinfo=UTC)
 
@@ -71,3 +78,78 @@ def test_a_backend_that_cannot_write_once_says_so() -> None:
     store, _ = _store(object())
     with pytest.raises(NotImplementedError):
         store.write_once("p", [_chunk("t", "turn", WriteSource.SYSTEM)])
+
+
+# --- the Postgres claim, without Postgres ------------------------------------------------------
+
+
+class _Embedder:
+    model_name = "unit"
+    dimension = EMBEDDING_DIM
+
+    def encode(self, texts: list[str]) -> list[list[float]]:
+        return [[0.0] * EMBEDDING_DIM for _ in texts]
+
+
+class _Engine:
+    """One connection. An insert's ``rowcount`` is -1, as SQLAlchemy with psycopg really gives."""
+
+    def __init__(self, *, taken: bool) -> None:
+        self.taken = taken
+        self.statements: list[str] = []
+        self.sent: list[Any] = []
+
+    def begin(self) -> _Engine:
+        return self
+
+    def __enter__(self) -> _Engine:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        return None
+
+    def execute(self, stmt: Any, rows: Any) -> Any:  # noqa: ANN401
+        self.statements.append(str(stmt.compile(dialect=postgresql.dialect())))
+        self.sent.append(rows)
+        row = None if self.taken else ("t",)
+        return SimpleNamespace(rowcount=-1, first=lambda: row)
+
+
+def _insert_once(engine: _Engine) -> bool:
+    chunks = [_chunk(i, "x", WriteSource.SYSTEM) for i in ("t", "t_0", "t_1")]
+    return PostgresBackend(engine=engine, embedder=_Embedder()).insert_once(  # type: ignore[arg-type]
+        persona_id="p", store_kind="episodic", chunks=chunks
+    )
+
+
+def test_a_free_id_is_claimed_and_the_rest_follows() -> None:
+    engine = _Engine(taken=False)
+    assert _insert_once(engine) is True
+    claim, rest = engine.statements
+    assert "ON CONFLICT (id) DO NOTHING RETURNING" in claim
+    # A clash after the claim must fail the whole write, not be skipped.
+    assert "ON CONFLICT" not in rest
+    assert [row["id"] for row in engine.sent[1]] == ["t_0", "t_1"]
+
+
+def test_a_taken_id_writes_nothing_more() -> None:
+    engine = _Engine(taken=True)
+    assert _insert_once(engine) is False
+    assert len(engine.statements) == 1
+
+
+def test_facts_take_no_place_among_the_newest_memories() -> None:
+    asked: list[dict[str, Any]] = []
+
+    class _Filtering:
+        def recent_by_source(self, **kwargs: Any) -> list[PersonaChunk]:  # noqa: ANN401
+            asked.append(kwargs)
+            return []
+
+    store, _ = _store(_Filtering())
+    store.recent("p", 5)
+    (ask,) = asked
+    assert ask["exclude"] is True
+    assert ask["limit"] == 5  # noqa: PLR2004
+    assert CLAUDE_CONNECTOR_FACT_SOURCE in ask["sources"]
+    assert CLAUDE_CONNECTOR_CHUNK_SOURCE not in ask["sources"]

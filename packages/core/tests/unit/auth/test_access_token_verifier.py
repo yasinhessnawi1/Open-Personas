@@ -12,7 +12,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from jose import jwt
 from jose.backends.cryptography_backend import CryptographyRSAKey
 from persona.auth import make_jwks_verifier
-from persona.errors import AuthenticationError
+from persona.errors import AuthenticationError, SigningKeysUnavailableError
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -87,6 +87,18 @@ def test_the_ordinary_jwks_verifier_refuses_an_access_token() -> None:
     with pytest.raises(AuthenticationError, match="token type not allowed"):
         asyncio.run(verify(_token(drop="aud")))
     assert asyncio.run(verify(_token(typ="JWT"))).id == "u1"
+
+
+def test_keys_that_cannot_be_fetched_are_told_apart_from_a_bad_token() -> None:
+    async def down() -> dict[str, Any]:
+        raise OSError("down")
+
+    verify = make_jwks_verifier(
+        jwks_url="x", audience=_SERVER, algorithms=["RS256"], fetch_jwks=down
+    )
+    with pytest.raises(SigningKeysUnavailableError, match="failed to fetch JWKS"):
+        asyncio.run(verify(_token(typ="JWT")))
+    assert issubclass(SigningKeysUnavailableError, AuthenticationError)
 
 
 def test_an_access_token_verifier_needs_an_audience() -> None:

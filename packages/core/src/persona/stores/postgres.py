@@ -41,6 +41,7 @@ from sqlalchemy import (
     Text,
     delete,
     func,
+    or_,
     select,
     text,
 )
@@ -59,7 +60,7 @@ from persona.stores.guarded import check_requires_kinds
 from persona.stores.orphans import OrphanSweep, role_sees_every_tenant
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Collection, Mapping, Sequence
 
     from sqlalchemy import Connection, Engine
 
@@ -215,13 +216,21 @@ class PostgresBackend:
         if not chunks:
             return False
         rows = self._embedded_rows(persona_id, store_kind, chunks)
-        stmt = insert(_memory_chunks).on_conflict_do_nothing(index_elements=["id"])
+        # The returned row says who won. ``rowcount`` cannot: SQLAlchemy closes the cursor of an
+        # insert, and psycopg then answers -1.
+        claim = (
+            insert(_memory_chunks)
+            .on_conflict_do_nothing(index_elements=["id"])
+            .returning(_memory_chunks.c.id)
+        )
         try:
             with self._engine.begin() as conn:
-                if conn.execute(stmt, rows[0]).rowcount != 1:
+                if conn.execute(claim, rows[0]).first() is None:
                     return False
                 if rows[1:]:
-                    conn.execute(stmt, rows[1:])
+                    # No conflict clause: a clash fails and takes the claim back with it, so
+                    # the caller is never told "stored" about a chunk that was skipped.
+                    conn.execute(insert(_memory_chunks), rows[1:])
         except IntegrityError as exc:
             if _is_owner_guard_refusal(exc):
                 raise MemoryOwnerMissingError(
@@ -603,6 +612,38 @@ class PostgresBackend:
                 _memory_chunks.c.persona_id == persona_id,
                 _memory_chunks.c.kind == store_kind,
                 _memory_chunks.c.superseded_by.is_(None),
+            )
+            .order_by(_memory_chunks.c.created_at.desc(), _memory_chunks.c.id.desc())
+            .limit(limit)
+        )
+        with self._engine.connect() as conn:
+            rows = conn.execute(stmt).mappings().all()
+        return [self._row_to_chunk(dict(r), distance=None) for r in rows]
+
+    def recent_by_source(
+        self,
+        *,
+        persona_id: str,
+        store_kind: str,
+        sources: Collection[str],
+        exclude: bool,
+        limit: int,
+    ) -> list[PersonaChunk]:
+        """:meth:`recent`, only from ``sources`` or (``exclude``) from anything but them.
+
+        The filter is on ``metadata["source"]``; a chunk without one is not from ``sources``.
+        """
+        if limit <= 0:
+            return []
+        source = _memory_chunks.c.metadata["source"].astext
+        wanted = or_(source.is_(None), source.not_in(sources)) if exclude else source.in_(sources)
+        stmt = (
+            select(*_COLUMNS_WITHOUT_VECTORS)
+            .where(
+                _memory_chunks.c.persona_id == persona_id,
+                _memory_chunks.c.kind == store_kind,
+                _memory_chunks.c.superseded_by.is_(None),
+                wanted,
             )
             .order_by(_memory_chunks.c.created_at.desc(), _memory_chunks.c.id.desc())
             .limit(limit)

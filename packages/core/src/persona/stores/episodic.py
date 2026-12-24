@@ -24,6 +24,10 @@ from typing import Any, ClassVar
 from persona.audit import AuditAction
 from persona.schema.chunks import PersonaChunk, WriteSource
 from persona.stores.base import TypedStore
+from persona.stores.connector_chunks import (
+    CLAUDE_CONNECTOR_FACT_SOURCE,
+    recent_without_sources,
+)
 from persona.stores.core_memory import CORE_MEMORY_KIND, CoreMemoryStore
 from persona.stores.lifecycle import EpisodicSettings, retention
 from persona.stores.policy import (
@@ -70,6 +74,20 @@ class EpisodicStore(TypedStore):
     def pyramid(self) -> EpisodicPyramid:
         """The gist/drill surface (the engine writes it; K9 reads it)."""
         return self._pyramid
+
+    def recent(self, persona_id: str, limit: int) -> list[PersonaChunk]:
+        """The newest chunks, without the facts saved beside a Claude connector turn.
+
+        The turn itself is there and says the same. Everything else is as in the base store.
+        """
+        if limit <= 0:
+            return []
+        return recent_without_sources(
+            self._backend,
+            persona_id=persona_id,
+            sources=(CLAUDE_CONNECTOR_FACT_SOURCE,),
+            limit=limit,
+        )
 
     def query(
         self,

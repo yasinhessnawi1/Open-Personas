@@ -29,12 +29,11 @@ from persona.graph.models import NodeKind
 from persona.graph.protocol import UpdateIntent
 from persona.schema.chunks import ChunkProvenance, PersonaChunk, WriteSource, mint_chunk_id
 from persona.schema.conversation import ORIGINATED_METADATA_KEY
-from persona.stores.engine import (
+from persona.stores.connector_chunks import (
     CLAUDE_CONNECTOR_CHUNK_SOURCE,
-    EpisodicConsolidationEngine,
-    _episode_label,
     recent_summarisable,
 )
+from persona.stores.engine import EpisodicConsolidationEngine, _episode_label
 from persona.stores.guarded import guarded_batch
 from persona.stores.lifecycle import EpisodicSettings
 from persona.stores.pyramid import EpisodicPyramid
@@ -580,15 +579,13 @@ def test_connector_turns_never_reach_the_summarizer() -> None:
     assert len(graph.candidates) == 2  # noqa: PLR2004
 
 
-def test_connector_turns_do_not_crowd_out_normal_ones() -> None:
+def test_a_backend_without_the_source_filter_is_read_once_and_bounded() -> None:
     backend = _SpyBackend()
-    normal = [_chunk(hours_ago=50 + n) for n in range(3)]
-    for chunk in normal:
-        backend.seed_raw("p1", chunk)
-    for n in range(20):
+    normal = _chunk(hours_ago=5)
+    backend.seed_raw("p1", normal)
+    for n in range(3):
         backend.seed_raw("p1", _connector_chunk(1 + n))
 
-    found = recent_summarisable(backend, persona_id="p1", limit=2)  # type: ignore[arg-type]
-    assert [c.id for c in found] == [normal[0].id, normal[1].id]
-    everything = recent_summarisable(backend, persona_id="p1", limit=10)  # type: ignore[arg-type]
-    assert [c.id for c in everything] == [c.id for c in normal]
+    found = recent_summarisable(backend, persona_id="p1", limit=4)  # type: ignore[arg-type]
+    assert [c.id for c in found] == [normal.id]
+    assert backend.touches == [("recent", "episodic")]
