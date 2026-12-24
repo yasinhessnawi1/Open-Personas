@@ -42,6 +42,9 @@ __all__ = [
 
 HOLOGRAM_JOB_TYPE = "hologram_design"
 
+#: Runs one design may take. Each can cost two long model calls.
+MAX_RUNS = 2
+
 #: ``pending``: being made. ``failed``: the last one failed and nothing replaced it since.
 HologramStatus = Literal["pending", "failed"]
 
@@ -57,11 +60,14 @@ class HologramDesignPayload(JobPayload):
 
     ``replaces`` is the fingerprint of the hologram the persona had when this was asked for;
     ``request`` tells one owner request from the next (``None``: the create-time design).
+    ``runs`` is how many runs it had before it had to wait, because the job that waits for it
+    starts counting its own attempts from one again.
     """
 
     persona_id: str
     replaces: str = persona_service.NO_HOLOGRAM
     request: str | None = None
+    runs: int = 0
 
 
 def _key_prefix(persona_id: str) -> str:
@@ -118,10 +124,11 @@ class HologramDesignHandler:
 
     def _wait(self, payload: HologramDesignPayload, context: JobContext) -> None:
         """Queue the same design again for later. The key names this job, so once per job."""
+        later = payload.model_copy(update={"runs": payload.runs + context.attempt - 1})
         self._queue.enqueue(
             type=HOLOGRAM_JOB_TYPE,
             owner_id=context.owner_id,
-            payload=payload.model_dump(exclude_defaults=True),
+            payload=later.model_dump(exclude_defaults=True),
             idempotency_key=f"{_key(payload)}:after:{context.job_id}",
             scheduled_at=datetime.now(UTC) + timedelta(seconds=self.WAIT_S),
         )
@@ -143,6 +150,8 @@ class HologramDesignHandler:
             raise PermanentJobError(msg) from None
         except Exception as exc:  # noqa: BLE001 - re-raised without its text, which the queue stores
             _warn(payload.persona_id, exc)
+            if payload.runs + context.attempt >= MAX_RUNS:
+                raise PermanentJobError(type(exc).__name__) from None
             raise HologramJobError(type(exc).__name__) from None
 
 
@@ -157,14 +166,14 @@ def _warn(persona_id: str, exc: Exception) -> None:
 def register_hologram_handler(
     registry: JobRegistry, *, backend: ChatBackend, queue: JobQueue, enabled: bool = True
 ) -> None:
-    """Register the handler. Two runs at most: each can cost two long model calls."""
+    """Register the handler, with at most ``MAX_RUNS`` runs for a design."""
     registry.register(
         JobTypeSpec(
             type=HOLOGRAM_JOB_TYPE,
             payload_model=HologramDesignPayload,
             handler=HologramDesignHandler(backend=backend, queue=queue, enabled=enabled),
             idempotency_key=_key,
-            retry=RetryPolicy(max_attempts=2),
+            retry=RetryPolicy(max_attempts=MAX_RUNS),
             lease=MEDIUM_LEASE,
         )
     )

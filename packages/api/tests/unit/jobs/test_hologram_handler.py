@@ -256,6 +256,32 @@ def test_a_failed_design_gives_its_place_back(monkeypatch: pytest.MonkeyPatch) -
 # -- the real worker --------------------------------------------------------
 
 
+def test_waiting_does_not_give_a_design_more_runs(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def fails(**_: Any) -> None:
+        raise TimeoutError
+
+    monkeypatch.setattr(job.hologram_design_service, "make_hologram", fails)
+    queue = _Queue()
+    handler = job.HologramDesignHandler(backend=object(), queue=queue)
+    payload = job.HologramDesignPayload(persona_id=_PERSONA)
+    first = _Context()
+    with pytest.raises(job.HologramJobError):  # run 1 of 2: may be tried again
+        asyncio.run(handler.handle(payload, first))
+
+    first.attempt = 2
+    handler._owners.add(_OWNER)  # noqa: SLF001 - another design of this user is being made
+    asyncio.run(handler.handle(payload, first))
+    second = _Context(job_id="job-8")
+    waiting = job.HologramDesignPayload.model_validate(queue.rows.popitem()[1]["payload"])
+    asyncio.run(handler.handle(waiting, second))  # it waits again: still one run used
+    waiting = job.HologramDesignPayload.model_validate(queue.rows.popitem()[1]["payload"])
+    assert waiting.runs == 1
+
+    handler._owners.clear()  # noqa: SLF001
+    with pytest.raises(PermanentJobError):  # run 2 of 2, though the first of its own job
+        asyncio.run(handler.handle(waiting, _Context(job_id="job-9")))
+
+
 @pytest.mark.parametrize("enabled", [True, False])
 def test_the_real_worker_has_the_handler_and_the_switch_reaches_it(
     monkeypatch: pytest.MonkeyPatch, enabled: bool
