@@ -1180,6 +1180,7 @@ describe("a hologram the server made arrives (HG0)", () => {
     await waitFor(() => expect(view.shown()).toEqual(MADE));
     await settle();
     expect(server.bodies).toHaveLength(0);
+    expect(view.onSaveStatus.mock.lastCall?.[0] ?? "saved").toBe("saved");
 
     view.type("name", "Astrid Renamed");
     await waitFor(() => expect(server.written).toHaveLength(1), LONG);
@@ -1226,6 +1227,7 @@ describe("a hologram the server made arrives (HG0)", () => {
     const view = open({});
     fireEvent.click(view.getByRole("button", { name: copy.editRawYaml }));
     const raw = () => view.getByLabelText("raw yaml") as HTMLTextAreaElement;
+    await view.findByLabelText("raw yaml", {}, LONG);
     const broken = "# mine\nidentity: [broken";
     fireEvent.change(raw(), { target: { value: broken } });
     server.elsewhere(make);
