@@ -8,6 +8,11 @@ import { Textarea } from "@/components/ui/textarea";
 // Spec V6 C2 — the voice-selector contribution (F5/Spec 10 own the screen).
 import { VoiceSelector } from "@/components/voice/voice-selector";
 import {
+  chosenFigure,
+  HOLOGRAM_FIGURES,
+  writeFigure,
+} from "@/lib/hologram/figure";
+import {
   EPISTEMIC_OPTIONS,
   type PersonaDoc,
   readIdentity,
@@ -193,6 +198,27 @@ export function PersonaForm({
               onChange(writeIdentityField(doc, "background", e.target.value))
             }
           />
+        </Field>
+        <Field label={t("figure")} hint={t("figureHint")}>
+          <select
+            value={chosenFigure(doc) ?? ""}
+            onChange={(e) =>
+              onChange(
+                writeFigure(
+                  doc,
+                  HOLOGRAM_FIGURES.find((id) => id === e.target.value) ?? null,
+                ),
+              )
+            }
+            className="h-9 w-full max-w-56 rounded-md border border-input bg-background px-2 text-sm"
+          >
+            <option value="">{t("figures.auto")}</option>
+            {HOLOGRAM_FIGURES.map((id) => (
+              <option key={id} value={id}>
+                {t(`figures.${id}`)}
+              </option>
+            ))}
+          </select>
         </Field>
         <Field label={t("language")}>
           <Input

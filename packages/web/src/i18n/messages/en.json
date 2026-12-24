@@ -768,6 +768,15 @@
     "answerOnTaskLink": "Open the task"
   },
   "author": {
+    "figure": "Hologram",
+    "figureHint": "The 3D figure people see for this persona.",
+    "figures": {
+      "auto": "Automatic",
+      "person": "Person",
+      "robot": "Robot",
+      "oak": "Oak tree",
+      "star": "Star"
+    },
     "describeByline": "New persona",
     "describeTitle": "Describe your persona",
     "describeHint": "One or two sentences. The frontier model drafts the identity, worldview, and constraints. You refine from there.",
@@ -1792,6 +1801,13 @@
     "permissionDenied": "Microphone access denied. Allow it in your browser settings to dictate"
   },
   "personaPage": {
+    "hologram": "Hologram of {name}: {figure}",
+    "figures": {
+      "person": "a person",
+      "robot": "a robot",
+      "oak": "an oak tree",
+      "star": "a star"
+    },
     "back": "Personas",
     "saving": "Saving…",
     "saved": "All changes saved",
