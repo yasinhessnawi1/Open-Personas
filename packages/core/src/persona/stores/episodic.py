@@ -26,7 +26,12 @@ from persona.schema.chunks import PersonaChunk, WriteSource
 from persona.stores.base import TypedStore
 from persona.stores.core_memory import CORE_MEMORY_KIND, CoreMemoryStore
 from persona.stores.lifecycle import EpisodicSettings, retention
-from persona.stores.policy import PolicyDecision, PolicyRule, PolicyTable
+from persona.stores.policy import (
+    PolicyDecision,
+    PolicyRule,
+    PolicyTable,
+    evaluate_write_policy,
+)
 from persona.stores.pyramid import GIST_KIND, EpisodicPyramid, resolve_display
 
 __all__ = ["EpisodicStore"]
@@ -107,6 +112,52 @@ class EpisodicStore(TypedStore):
             return list(chunks)
         covering = self._pyramid.covering_gists(persona_id, demoted)
         return resolve_display(chunks, covering)
+
+    # ----- write once ---------------------------------------------------------
+
+    def write_once(self, persona_id: str, chunks: list[PersonaChunk]) -> bool:
+        """Write new ``chunks`` together, or nothing when the first is already stored.
+
+        For a caller that may send the same thing twice and builds each id from what it was
+        sent. A plain :meth:`write` would append a second version. Every chunk carries its own
+        provenance, so one call can hold chunks from different sources. Returns whether this
+        call wrote them. Needs a backend with ``insert_once`` (Postgres).
+        """
+        if not chunks:
+            return False
+        by_source: dict[WriteSource, list[PersonaChunk]] = {}
+        for chunk in chunks:
+            if chunk.provenance is None:
+                msg = "write_once needs provenance on every chunk"
+                raise ValueError(msg)
+            by_source.setdefault(chunk.provenance.source, []).append(chunk)
+        for source, group in by_source.items():
+            evaluate_write_policy(
+                policy=self._POLICY,
+                source=source,
+                force=False,
+                chunks=group,
+                reason=None,
+                store_kind=self.STORE_KIND,
+                persona_id=persona_id,
+            )
+        insert_once = getattr(self._backend, "insert_once", None)
+        if insert_once is None:
+            msg = "this memory backend cannot write once"
+            raise NotImplementedError(msg)
+        if not insert_once(persona_id=persona_id, store_kind=self.STORE_KIND, chunks=chunks):
+            return False
+        for source, group in by_source.items():
+            provenance = [c.provenance for c in group if c.provenance is not None]
+            self._emit_audit(
+                persona_id=persona_id,
+                action=AuditAction.WRITE,
+                source=source,
+                written_by=provenance[0].written_by,
+                chunk_ids=[c.id for c in group],
+                logical_ids=[p.logical_id for p in provenance],
+            )
+        return True
 
     # ----- delete (the K8-D-14 privacy cascade rides the sanctioned paths) ----
 

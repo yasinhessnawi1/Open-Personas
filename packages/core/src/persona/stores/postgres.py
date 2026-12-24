@@ -175,19 +175,7 @@ class PostgresBackend:
         if not chunks and not supersedes:
             return
         check_requires_kinds(requires, requires_kinds)
-        # Before the embedder: a stale chunk must not be paid for, and must not land (R9-210).
-        for chunk in chunks:
-            verify_content_hash(chunk)
-        embeddings = self._embedder.encode([c.text for c in chunks]) if chunks else []
-        rows: list[dict[str, Any]] = []
-        for chunk, embedding in zip(chunks, embeddings, strict=True):
-            if len(embedding) != EMBEDDING_DIM:
-                msg = (
-                    f"embedding dim {len(embedding)} != expected {EMBEDDING_DIM} "
-                    f"for chunk {chunk.id!r}"
-                )
-                raise ValueError(msg)
-            rows.append(self._chunk_to_row(persona_id, store_kind, chunk, embedding))
+        rows = self._embedded_rows(persona_id, store_kind, chunks)
         # INSERT ... ON CONFLICT (id) DO UPDATE: upsert by chunk id, matching
         # ChromaBackend.upsert's replace-on-same-id semantics.
         stmt = insert(_memory_chunks)
@@ -216,6 +204,51 @@ class PostgresBackend:
                 raise
             # Rolled back whole. The store reads again and retries, as for any conflict.
             raise _chain_conflict(persona_id, store_kind) from None
+
+    def insert_once(self, *, persona_id: str, store_kind: str, chunks: list[PersonaChunk]) -> bool:
+        """Insert ``chunks`` in one transaction, unless the first one's id is already stored.
+
+        The first chunk is the claim. When its id exists nothing is written and the answer is
+        ``False``; a second caller racing the first waits on that id and gets the same answer.
+        Nothing is ever overwritten, which is the difference from :meth:`upsert`.
+        """
+        if not chunks:
+            return False
+        rows = self._embedded_rows(persona_id, store_kind, chunks)
+        stmt = insert(_memory_chunks).on_conflict_do_nothing(index_elements=["id"])
+        try:
+            with self._engine.begin() as conn:
+                if conn.execute(stmt, rows[0]).rowcount != 1:
+                    return False
+                if rows[1:]:
+                    conn.execute(stmt, rows[1:])
+        except IntegrityError as exc:
+            if _is_owner_guard_refusal(exc):
+                raise MemoryOwnerMissingError(
+                    "the persona or conversation this memory belongs to no longer exists",
+                    context={"store_kind": store_kind},
+                ) from None
+            raise
+        return True
+
+    def _embedded_rows(
+        self, persona_id: str, store_kind: str, chunks: list[PersonaChunk]
+    ) -> list[dict[str, Any]]:
+        """The rows for ``chunks``, embedded. Called before the transaction, so no lock waits."""
+        # Before the embedder: a stale chunk must not be paid for, and must not land (R9-210).
+        for chunk in chunks:
+            verify_content_hash(chunk)
+        embeddings = self._embedder.encode([c.text for c in chunks]) if chunks else []
+        rows: list[dict[str, Any]] = []
+        for chunk, embedding in zip(chunks, embeddings, strict=True):
+            if len(embedding) != EMBEDDING_DIM:
+                msg = (
+                    f"embedding dim {len(embedding)} != expected {EMBEDDING_DIM} "
+                    f"for chunk {chunk.id!r}"
+                )
+                raise ValueError(msg)
+            rows.append(self._chunk_to_row(persona_id, store_kind, chunk, embedding))
+        return rows
 
     def reinforce(
         self,

@@ -29,7 +29,12 @@ from persona.graph.models import NodeKind
 from persona.graph.protocol import UpdateIntent
 from persona.schema.chunks import ChunkProvenance, PersonaChunk, WriteSource, mint_chunk_id
 from persona.schema.conversation import ORIGINATED_METADATA_KEY
-from persona.stores.engine import EpisodicConsolidationEngine, _episode_label
+from persona.stores.engine import (
+    CLAUDE_CONNECTOR_CHUNK_SOURCE,
+    EpisodicConsolidationEngine,
+    _episode_label,
+    recent_summarisable,
+)
 from persona.stores.guarded import guarded_batch
 from persona.stores.lifecycle import EpisodicSettings
 from persona.stores.pyramid import EpisodicPyramid
@@ -541,3 +546,49 @@ def test_a_window_of_unstamped_chunks_names_no_conversation() -> None:
     candidate = _the_candidate(backend)
     assert candidate.provenance.conversation_ids is None
     assert candidate.provenance.interaction_id is None, "a window is not one interaction"
+
+
+# --- turns from the Claude connector are never paid for --------------------------
+
+
+def _connector_chunk(hours_ago: float) -> PersonaChunk:
+    return _chunk(
+        hours_ago=hours_ago,
+        text="USER: CONNECTOR\nASSISTANT: noted",
+        metadata={"source": CLAUDE_CONNECTOR_CHUNK_SOURCE},
+    )
+
+
+def test_connector_turns_never_reach_the_summarizer() -> None:
+    """Alone they form no window; between normal turns only the normal ones are summarised."""
+    backend = _SpyBackend()
+    for hours in (3.05, 2.95, 2.85):
+        backend.seed_raw("p1", _connector_chunk(hours))
+    summarizer = _RecordingSummarizer()
+    engine, pyramid, graph = _engine(backend, summarizer=summarizer)
+
+    report = asyncio.run(engine.run("u1", "p1", now=_NOW))
+    assert report.chunks_considered == 0
+    assert summarizer.contents == []
+
+    _seed_two_sessions(backend)
+    report = asyncio.run(engine.run("u1", "p1", now=_NOW))
+    assert report.gists_written == 2  # noqa: PLR2004
+    assert not any("CONNECTOR" in content for content in summarizer.contents)
+    members = {m for g in pyramid.gists("p1") for m in g.member_ids}
+    assert len(members) == 5  # noqa: PLR2004 - the five normal turns, no connector turn
+    assert len(graph.candidates) == 2  # noqa: PLR2004
+
+
+def test_connector_turns_do_not_crowd_out_normal_ones() -> None:
+    backend = _SpyBackend()
+    normal = [_chunk(hours_ago=50 + n) for n in range(3)]
+    for chunk in normal:
+        backend.seed_raw("p1", chunk)
+    for n in range(20):
+        backend.seed_raw("p1", _connector_chunk(1 + n))
+
+    found = recent_summarisable(backend, persona_id="p1", limit=2)  # type: ignore[arg-type]
+    assert [c.id for c in found] == [normal[0].id, normal[1].id]
+    everything = recent_summarisable(backend, persona_id="p1", limit=10)  # type: ignore[arg-type]
+    assert [c.id for c in everything] == [c.id for c in normal]
