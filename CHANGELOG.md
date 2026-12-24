@@ -22,6 +22,8 @@ Per-spec entries are added by the close-out phase of each spec.
   does (or call it, and write the batch it returns in one operation).
 
 ### Added
+- **A persona can name its 3D figure.** `identity.hologram.figure` is one of `person`, `robot`,
+  `oak` or `star`. Personas without it are unchanged. Nothing draws it yet; the web app will.
 - **Pictures can be made with OpenAI's GPT Image models through OpenRouter.** Set
   `PERSONA_IMAGEGEN_MODELS=openrouter/openai/gpt-image-2`. They are always asked for at medium
   quality, about 5 cents each, because the quality sets the price.
