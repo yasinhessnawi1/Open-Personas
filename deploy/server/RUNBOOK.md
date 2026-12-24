@@ -820,6 +820,11 @@ not refresh that table, so within five minutes voice answers every delegated tas
 When an api rollback goes back past 073 while voice runs code that has R9-347, roll voice
 back in the same sitting ('Rolling back voice', below).
 
+**With made holograms:** a persona whose hologram was made (`figure: made`) cannot be loaded
+by code from before them. Never roll the api or voice back past that version once
+`PERSONA_API_HOLOGRAM_GENERATION_ENABLED` has been on ('Turning on made holograms', below).
+Turning the setting off stops new ones; it does not remove those already stored.
+
 **Losing the host:** a new instance, the block volume reattached (or a new one), steps 2 to
 6 with the newest off-site nightly backup as `--backup-dir`. A nightly backup carries
 `facts.txt`, so `restore.sh` checks the schema shape against that night's own facts.
@@ -1156,6 +1161,24 @@ On the VM, as deploy, in `/opt/open-persona/repo/deploy/server`, unless it says 
 | A15 | `sudo reboot` (or, by the infra session, a simulated Spot eviction); then `bin/preflight_voice.sh` and `bin/compose.sh ps` | the tunnel, voice, livekit and caddy back with no manual step; A4 and A8 pass again |
 | A16 | `bin/compose.sh exec voice curl -sS -m 3 http://169.254.169.254/`; `bin/compose.sh exec voice curl -sS -m 3 http://168.63.129.16/` | both fail (preflight_voice checks them too; `bin/container_firewall.sh` drops the WireServer's 80 and 32526, DNS on 53 stays) |
 | A17 | after A8: `bin/compose.sh logs caddy 2>&1 \| grep -ciE 'access_token\|authorization'` | `0` |
+
+### Turning on made holograms
+
+The first deploy of the version that can make holograms keeps
+`PERSONA_API_HOLOGRAM_GENERATION_ENABLED=false` in `api.env`, because older code refuses a
+persona that has one, and that persona then cannot be opened at all. With it off nothing
+makes one: not a create, not the button (503), not a job that was already queued.
+
+Set it to `true` and run `bin/compose.sh up -d api` only when both are true:
+
+1. The voice service runs this version or a later one, and so does every other service that
+   loads personas (connectors).
+2. The images a rollback would start have it too: `open-persona/api:previous` on the core
+   and `open-persona/voice:previous` on the voice VM. That is so after a second deploy of
+   each.
+
+`PERSONA_API_HOLOGRAM_DAILY_LIMIT` (default 20 per user and UTC day) bounds what they cost,
+above all once `PERSONA_HOLOGRAM_MODEL` names a paid model.
 
 ### Rolling back voice
 
