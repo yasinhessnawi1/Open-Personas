@@ -356,7 +356,7 @@ async def delete_episodic_node(
     chunk_id: str,
     persona_id: str = Query(min_length=1),
     is_gist: bool = Query(default=False),
-    user: AuthenticatedUser = Depends(get_current_user),  # noqa: ARG001 — RLS via contextvar
+    user: AuthenticatedUser = Depends(get_current_user),
 ) -> None:
     """Delete a raw chunk or a gist cluster in the episodic browser (Spec K11, D-K11-6).
 
@@ -368,11 +368,19 @@ async def delete_episodic_node(
     """
     backend = _memory_backend(request)
     audit_logger = _audit_logger(request)
+    rls_engine: Engine | None = getattr(request.app.state, "rls_engine", None)
     deleted = (
         backend is not None
         and audit_logger is not None
+        and rls_engine is not None
         and memory_service.episodic_delete(
-            backend, audit_logger, persona_id, chunk_id, is_gist=is_gist
+            backend,
+            audit_logger,
+            persona_id,
+            chunk_id,
+            rls_engine=rls_engine,
+            owner_id=user.id,
+            is_gist=is_gist,
         )
     )
     if not deleted:

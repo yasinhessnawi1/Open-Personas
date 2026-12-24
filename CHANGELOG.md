@@ -51,6 +51,15 @@ Per-spec entries are added by the close-out phase of each spec.
   `PERSONA_API_AVATAR_GENERATION_ENABLED=false`, new personas keep their default mark, asking
   for a new portrait says it is off, and nobody is charged for one. Uploaded avatars and the
   "Create an image" tool keep working. On by default; off on the hosted service.
+- **A page on claude.ai can talk as your persona.** Open Persona can be added to Claude as a
+  custom connector. You sign in with your own account, the page gets the persona's instructions
+  with what it remembers, Claude answers on your own plan, and the turn is saved to the
+  persona's memory. Preparing and saving a turn uses no credits and calls no model on our side.
+  These turns are not summarised, are not added to the knowledge graph and are not in your chat
+  list. You find them under Memory, Episodic, marked "Saved from Claude", and can delete a turn
+  with its facts or one fact; a deleted turn does not come back. The newest 1,000 turns are
+  listed. Off by default, hosted edition only
+  (`PERSONA_API_MCP_SERVER_ENABLED`).
 - **Before your first conversation, the web app asks once about sensitive information.** It
   says in plain words what counts as sensitive (your health, beliefs, political opinions,
   sex life or orientation, ethnic origin, union membership, genetic or biometric data),

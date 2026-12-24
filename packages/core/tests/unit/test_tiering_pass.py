@@ -16,6 +16,7 @@ from datetime import UTC, datetime, timedelta
 
 from persona.audit import MemoryAuditLogger
 from persona.schema.chunks import ChunkProvenance, PersonaChunk, WriteSource, mint_chunk_id
+from persona.stores.connector_chunks import CLAUDE_CONNECTOR_CHUNK_SOURCE
 from persona.stores.engine import EpisodicConsolidationEngine
 from persona.stores.lifecycle import EpisodicSettings
 from persona.stores.pyramid import EpisodicPyramid
@@ -165,6 +166,23 @@ def test_tiering_is_idempotent_second_pass_writes_nothing() -> None:
     assert second.bands_demoted == 0
     assert second.bands_promoted == 0
     assert len(set_bands_calls_after_second) == len(set_bands_calls_after_first)  # no write
+
+
+def test_connector_turns_do_not_use_up_the_tail() -> None:
+    backend = _SpyBackend()
+    ordinary = [_chunk(days_ago=90), _chunk(days_ago=91)]  # the two-slot tail
+    saved = [
+        _chunk(days_ago=0.1 + n).model_copy(
+            update={"metadata": {"source": CLAUDE_CONNECTOR_CHUNK_SOURCE}}
+        )
+        for n in range(3)
+    ]
+    for c in [*ordinary, *saved]:
+        backend.seed_raw("p1", c)
+    engine, pyramid = _engine(backend)
+    _cover(pyramid, ordinary)
+
+    assert asyncio.run(engine.run("u1", "p1", now=_NOW)).bands_demoted == 0
 
 
 def test_band_flips_never_change_identity() -> None:

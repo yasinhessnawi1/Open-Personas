@@ -876,6 +876,38 @@ Turning the setting off stops new ones; it does not remove those already stored.
   env, `bin/compose.sh exec api env -i HOME=/tmp PATH=/opt/venv/bin:/usr/bin:/bin bash`
   (add only the one variable you need with `NAME=value`), or keep it short.
 
+## The Claude connector
+
+Lets a page on claude.ai use a persona through `https://api.openpersonas.si/mcp`. Off until
+`PERSONA_API_MCP_SERVER_ENABLED=true` in `api.env`; the address answers 404 while it is off.
+
+First, in the Clerk dashboard, on the production instance, under OAuth applications (the owner
+does this):
+
+1. Turn on **Publish CIMD support**, so Claude can introduce itself without open registration.
+2. Turn on **Include Audience**. Without it a token does not say which server it is for, and
+   every sign-in ends in a 401.
+3. Set access tokens to **JWT**.
+
+Claude's callback address, where Clerk asks for one: `https://claude.ai/api/mcp/auth_callback`.
+
+Then set the flag, check that the three `PERSONA_API_MCP_SERVER_*` addresses in `api.env` are
+right, and restart the api. It refuses to start when one is missing. Check from outside:
+
+```bash
+# on the PC
+curl -s https://api.openpersonas.si/.well-known/oauth-protected-resource/mcp
+curl -si -X POST https://api.openpersonas.si/mcp | grep -i -e '^HTTP' -e www-authenticate
+```
+
+The first names the server address and the Clerk issuer. The second is a 401 with
+`resource_metadata`. Claude calls from 160.79.104.0/21, so no firewall rule may block that range.
+In Claude, add a custom connector with the address `https://api.openpersonas.si/mcp`.
+
+To turn it off, set the flag to false and restart. An access token works until it expires (up to
+a day), also after the person takes the access back in Clerk, so the flag is the fast way to stop
+everyone.
+
 ## Sizing and the host profile
 
 `hosts/oracle.env` holds every size: the memory budget (12 GB with 3.5 GB kept free of

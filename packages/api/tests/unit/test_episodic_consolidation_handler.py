@@ -146,3 +146,48 @@ def test_trigger_is_silent_when_the_kill_switch_is_off(
     types = [c["type"] for c in q.calls]
     assert "synthesis" in types  # synthesis untouched
     assert EPISODIC_CONSOLIDATION_JOB_TYPE not in types  # the engine stays dark
+
+
+def test_the_core_block_is_not_written_from_connector_turns() -> None:
+    """The refresh is a paid summary, and those turns must never cost their owner anything."""
+    from datetime import UTC, datetime
+
+    from persona.audit import MemoryAuditLogger
+    from persona.schema.chunks import PersonaChunk
+    from persona.stores.connector_chunks import CLAUDE_CONNECTOR_SOURCES
+    from persona_api.jobs.handlers.episodic_consolidation import build_core_block_refresher
+
+    def rows(sources: list[str]) -> MagicMock:
+        reads = ["recent", "get_all", "get_by_logical_ids", "get_by_ids"]
+        backend = MagicMock(spec=[*reads, "upsert"])
+        backend.get_all.return_value = []
+        backend.get_by_logical_ids.return_value = []
+        backend.recent.return_value = [
+            PersonaChunk(
+                id=f"c{n}",
+                text="USER: hi",
+                metadata={"source": source} if source else {},
+                created_at=datetime.now(UTC),
+            )
+            for n, source in enumerate(sources)
+        ]
+        backend.get_by_ids.return_value = backend.recent.return_value
+        return backend
+
+    asked: list[str] = []
+
+    class _Paid:
+        async def summarize(self, content: str, *, target_tokens: int) -> str:  # noqa: ARG002
+            asked.append(content)
+            return "summary"
+
+    def refresh(sources: list[str]) -> None:
+        refresher = build_core_block_refresher(
+            summarizer=_Paid(), backend=rows(sources), audit_logger=MemoryAuditLogger()
+        )
+        asyncio.run(refresher("u1", "p1"))
+
+    refresh(sorted(CLAUDE_CONNECTOR_SOURCES))
+    assert asked == []
+    refresh([""])
+    assert len(asked) == 1

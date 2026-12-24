@@ -1463,12 +1463,16 @@ class EpisodicGistView(_Output):
     gist cluster-nodes by default (scale), drillable to raw members via
     ``GET .../episodic/{id}/members``. ``member_ids`` are the raw chunk ids the gist
     summarises (K8-D-2) — the drill-down pointers, not embedded content.
+
+    A turn saved through the Claude connector is never summarised, so it is an entry of its
+    own: ``source`` is ``claude_connector``, ``text`` is the turn and ``member_ids`` its facts.
     """
 
     id: str
     text: str
     member_ids: list[str]
     created_at: datetime
+    source: str | None = None
 
 
 class EpisodicWindowResponse(_Output):

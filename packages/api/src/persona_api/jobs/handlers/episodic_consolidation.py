@@ -197,6 +197,7 @@ def build_core_block_refresher(
 
     from persona.recall.config import RecallSettings
     from persona.recall.core_memory import refresh_core_block
+    from persona.stores.connector_chunks import recent_summarisable
     from persona.stores.core_memory import CoreMemoryStore
 
     settings = RecallSettings()
@@ -204,8 +205,8 @@ def build_core_block_refresher(
     async def refresh(owner_id: str, persona_id: str) -> None:  # noqa: ARG001 — owner via RLS GUC
         if not settings.core_enabled:
             return
-        sources = backend.recent(
-            persona_id=persona_id, store_kind="episodic", limit=settings.core_max_sources
+        sources = recent_summarisable(
+            backend, persona_id=persona_id, limit=settings.core_max_sources
         )
         store = CoreMemoryStore(backend=backend, audit_logger=audit_logger)
         await refresh_core_block(

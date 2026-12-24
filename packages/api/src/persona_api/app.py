@@ -72,6 +72,7 @@ from persona_api.jobs import JobQueue
 from persona_api.mcp.fly import HttpxFlyMachinesClient
 from persona_api.mcp.fly_runtime import FlyPerTenantMCPRuntime
 from persona_api.mcp.runtime_config import FlyRuntimeConfig
+from persona_api.mcp.server import SAVE_RATE_LIMIT_KEY, mount_mcp_server, serve_mcp
 from persona_api.middleware.rate_limit import (
     InMemoryRateLimitStore,
     PostgresRateLimitStore,
@@ -1174,7 +1175,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.skill_summary_task = skill_summary_task
 
     try:
-        yield
+        async with serve_mcp(app, runtime_factory):
+            yield
     finally:
         # R9-313: the whole teardown spends ONE budget (PERSONA_API_SHUTDOWN_BUDGET_SECONDS, 20 s),
         # so it fits inside the container's 30 s stop grace after uvicorn's own 5 s. Every wait
@@ -1363,6 +1365,7 @@ def create_app(config: APIConfig | None = None) -> FastAPI:
     # T11 runs, T12 me/health, T13 tools). Kept as an explicit include list so
     # the surface is visible in one place.
     _register_routers(app)
+    mount_mcp_server(app, config)
 
     return app
 
@@ -1374,6 +1377,7 @@ def _build_rate_limiter(config: APIConfig, rls_engine: Engine | None) -> RateLim
         "messages": config.rate_limit_messages,
         "runs": config.rate_limit_runs,
         "author": config.rate_limit_author,
+        SAVE_RATE_LIMIT_KEY: config.rate_limit_messages,
     }
     store: RateLimitStore
     if config.rate_limit_backend == "postgres" and rls_engine is not None:

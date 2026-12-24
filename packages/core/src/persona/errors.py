@@ -391,6 +391,14 @@ class AuthenticationError(PersonaError):
     """
 
 
+class SigningKeysUnavailableError(AuthenticationError):
+    """The keys to check a token with could not be fetched, so nothing is known about the token.
+
+    Still an :class:`AuthenticationError`: every caller refuses the request as before. A caller
+    that wants to say "try again" rather than "sign in again" catches this one first.
+    """
+
+
 class CreditsExhaustedError(PersonaError):
     """Raised when a user's credit balance cannot cover an operation (→ 402).
 

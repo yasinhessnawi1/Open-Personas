@@ -99,7 +99,7 @@ PAYLOAD_METADATA_KEYS: frozenset[str] = frozenset(
         "run_id",  # which agentic run produced this text
         "section",
         "sheet",
-        "source",  # agentic_run / task_milestone, the classifier in stores/engine.py
+        "source",  # agentic_run / task_milestone / claude_connector, read in stores/engine.py
         "source_ids",  # the raw chunks a core-memory block was distilled from
         "status",  # how that run ended
         "steps",  # how many steps it took
