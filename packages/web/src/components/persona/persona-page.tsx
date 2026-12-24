@@ -374,7 +374,9 @@ export function PersonaPage({
               <form action={startChat.bind(null, personaId)}>
                 <Button type="submit" className="w-full gap-1.5">
                   <MessageSquare className="size-4" aria-hidden="true" />
-                  {t("messageName", { name: identity.name })}
+                  <span className="min-w-0 truncate">
+                    {t("messageName", { name: identity.name })}
+                  </span>
                 </Button>
               </form>
               <form action={startVoice.bind(null, personaId)}>
