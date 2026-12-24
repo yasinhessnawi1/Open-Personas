@@ -13,6 +13,8 @@ Postgres (D-08-8). Episodic starts empty (runtime-written).
 
 from __future__ import annotations
 
+import hashlib
+import json
 import shutil
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal
@@ -24,7 +26,7 @@ from persona.language_capability import serviceability_warning
 from persona.logging import get_logger
 from persona.registry import PersonaRegistry
 from persona.schema.defaults import ensure_default_capabilities
-from persona.schema.persona import Persona
+from persona.schema.persona import HologramPart, Persona, PersonaHologram
 from persona.schema.safety import SAFETY_CONSTRAINT, ensure_safety_constraint
 from persona.stores import (
     EpisodicStore,
@@ -34,6 +36,7 @@ from persona.stores import (
 )
 from persona.stores.embedder import SentenceTransformerEmbedder
 from persona.stores.postgres import PostgresBackend
+from pydantic import ValidationError
 from sqlalchemy import delete, func, insert, select, update
 
 from persona_api.db.models import connector_channels as connector_channels_t
@@ -44,6 +47,7 @@ from persona_api.errors import PersonaChangedElsewhereError
 from persona_api.schemas import PersonaSummary
 from persona_api.services import audit_service, notifications_service
 from persona_api.workspace_paths import is_persona_id, new_persona_id, persona_root
+from persona_api.yaml_reader import read_yaml
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -54,11 +58,15 @@ if TYPE_CHECKING:
     from sqlalchemy import Connection, Engine
 
 __all__ = [
+    "NO_HOLOGRAM",
+    "canonical_part",
     "create_persona",
     "default_embedder",
     "delete_persona",
     "delete_persona_row",
     "get_persona",
+    "hologram_fingerprint",
+    "hologram_from_yaml",
     "list_personas",
     "load_persona_from_yaml",
     "lock_persona_row",
@@ -69,6 +77,7 @@ __all__ = [
     "persona_name_from_yaml",
     "remove_persona_folder",
     "set_avatar_url",
+    "set_hologram",
     "summary_of",
     "update_persona",
     "write_persona_ready",
@@ -692,6 +701,113 @@ def set_voice(*, rls_engine: Engine, persona_id: str, provider: str, voice_id: s
         conn.execute(update(personas_t).where(personas_t.c.id == persona_id).values(yaml=new_yaml))
 
 
+#: The fingerprint of a persona that names no hologram.
+NO_HOLOGRAM = "none"
+
+
+def _identity_of(document: object) -> dict[str, object]:
+    identity = document.get("identity") if isinstance(document, dict) else None
+    return identity if isinstance(identity, dict) else {}
+
+
+def _hologram_of(identity: dict[str, object]) -> PersonaHologram | None:
+    """``identity.hologram`` read through the schema, or ``None`` when absent or unreadable."""
+    try:
+        return PersonaHologram.model_validate(identity.get("hologram"))
+    except ValidationError:
+        return None
+
+
+def hologram_from_yaml(yaml_str: str) -> PersonaHologram | None:
+    """The hologram a stored persona names, or ``None`` when absent or unreadable."""
+    try:
+        return _hologram_of(_identity_of(read_yaml(yaml_str)))
+    except yaml.YAMLError:
+        return None
+
+
+def canonical_part(part: HologramPart) -> dict[str, object]:
+    """The one way a part is written down, whatever way it was spelled.
+
+    ``at`` always, ``thick`` on every tube, and every other field only when it says something:
+    no turn of zeros, no normal glow, no single repeat, and no size where the shape has none.
+    The web writes the same (``storedDesign`` in ``lib/hologram/design.ts``): change both or
+    neither. ``+ 0.0`` turns a minus zero into a zero.
+    """
+    written: dict[str, object] = {"shape": part.shape, "at": [n + 0.0 for n in part.at]}
+    if part.profile is not None:
+        written["profile"] = [[n + 0.0 for n in point] for point in part.profile]
+    elif part.path is not None:
+        written["path"] = [[n + 0.0 for n in point] for point in part.path]
+        written["thick"] = 0.02 if part.thick is None else part.thick
+    elif part.size is not None:
+        written["size"] = list(part.size)
+    if part.turn is not None and any(part.turn):
+        written["turn"] = [n + 0.0 for n in part.turn]
+    if part.glow != 1:
+        written["glow"] = part.glow
+    if part.mirror:
+        written["mirror"] = True
+    if part.around > 1:
+        written["around"] = part.around
+    if part.move is not None:
+        written["move"] = part.move
+    return written
+
+
+def hologram_fingerprint(yaml_str: str) -> str:
+    """Which hologram the document names, as a short value that can be compared later.
+
+    Taken from the canonical form, so the same design written another way (``1`` for ``1.0``,
+    a default spelled out) has the same fingerprint and an unrelated save is not mistaken for
+    a new choice.
+    """
+    try:
+        return _fingerprint(_identity_of(read_yaml(yaml_str)))
+    except yaml.YAMLError:
+        return NO_HOLOGRAM
+
+
+def _fingerprint(identity: dict[str, object]) -> str:
+    raw = identity.get("hologram")
+    if raw is None:
+        return NO_HOLOGRAM
+    hologram = _hologram_of(identity)
+    if hologram is None:
+        canonical = repr(raw)  # json cannot write every value YAML can hold
+    elif hologram.design is None:
+        canonical = hologram.figure
+    else:
+        parts = [canonical_part(part) for part in hologram.design.parts]
+        canonical = json.dumps([hologram.figure, hologram.design.name.strip(), parts])
+    return hashlib.sha256(canonical.encode()).hexdigest()[:32]
+
+
+def set_hologram(
+    conn: Connection, *, persona_id: str, hologram: PersonaHologram, replaces: str
+) -> bool:
+    """Write ``identity.hologram`` into the stored YAML, if it still is the one to replace.
+
+    A narrow write like :func:`set_voice`: nothing else in the document changes and no memory
+    is indexed again. The read holds the row's lock (:func:`lock_persona_row`), so a save that
+    commits meanwhile is kept, and this must be the transaction's first statement on SQLite.
+    ``replaces`` is the :func:`hologram_fingerprint` the caller started from; when the stored
+    one differs, someone chose another hologram since and it stays. Returns whether it wrote.
+    """
+    stored = lock_persona_yaml(conn, persona_id)
+    if stored is None:
+        return False
+    raw = yaml.safe_load(stored)
+    if not isinstance(raw, dict) or not isinstance(raw.get("identity"), dict):
+        return False
+    if _fingerprint(raw["identity"]) != replaces:
+        return False
+    raw["identity"]["hologram"] = hologram.model_dump(mode="json")
+    new_yaml = yaml.safe_dump(raw, sort_keys=False, allow_unicode=True)
+    conn.execute(update(personas_t).where(personas_t.c.id == persona_id).values(yaml=new_yaml))
+    return True
+
+
 def get_persona(*, rls_engine: Engine, persona_id: str) -> dict[str, object]:
     """Return a persona row (RLS-scoped → 404 if not the caller's)."""
     with rls_engine.begin() as conn:
@@ -901,9 +1017,10 @@ def summary_of(row: dict[str, object], *, conversation_count: int = 0) -> Person
     name, role = "", ""
     language = "en"
     form: Literal["human", "synthetic"] | None = None
+    hologram: PersonaHologram | None = None
     tools_count = skills_count = constraints_count = 0
     try:
-        parsed = yaml.safe_load(str(row["yaml"]))
+        parsed = read_yaml(str(row["yaml"]))
         if isinstance(parsed, dict):
             identity = parsed.get("identity", {})
             identity = identity if isinstance(identity, dict) else {}
@@ -911,6 +1028,7 @@ def summary_of(row: dict[str, object], *, conversation_count: int = 0) -> Person
             role = str(identity.get("role", ""))
             language = _language_of(identity.get("language_default"))
             form = _form_of(identity.get("presentation"))
+            hologram = _hologram_of(identity)
             constraints_count = _len_of(identity.get("constraints"))
             tools_count = _len_of(parsed.get("tools"))
             skills_count = _len_of(parsed.get("skills"))
@@ -930,6 +1048,7 @@ def summary_of(row: dict[str, object], *, conversation_count: int = 0) -> Person
         constraints_count=constraints_count,
         conversation_count=conversation_count,
         form=form,
+        hologram=hologram,
     )
 
 

@@ -30,6 +30,17 @@ Per-spec entries are added by the close-out phase of each spec.
   record it is `identity.hologram`. Holograms replace the picture dialog on the persona page;
   pictures you already have stay stored. Without 3D the picture or the initials are shown, and
   reduced motion gives a still figure.
+- **A persona's hologram can be made from who it is.** When a new persona names no hologram, a
+  language model picks one thing that fits it (a lighthouse, an owl, a soup pot) and describes
+  it in simple shapes, stored as `identity.hologram` with the figure `made`. It is made in the
+  background and never costs credits. `POST /v1/personas/{persona_id}/hologram` makes a new one,
+  and personas now report `hologram` and `hologram_status`. A hologram you choose yourself is
+  never replaced by one that was still being made. Operators can switch it off with
+  `PERSONA_API_HOLOGRAM_GENERATION_ENABLED=false`, set its tier with
+  `PERSONA_API_HOLOGRAM_TIER`, or name one model for all plans with `PERSONA_HOLOGRAM_MODEL`.
+  A user gets at most 20 a day (`PERSONA_API_HOLOGRAM_DAILY_LIMIT`). **Upgrading:** older code
+  cannot load a persona that has one, so ship this version with it switched off and turn it on
+  once the voice service and the image you would roll back to have this version too.
 - **Pictures can be made with OpenAI's GPT Image models through OpenRouter.** Set
   `PERSONA_IMAGEGEN_MODELS=openrouter/openai/gpt-image-2`. They are always asked for at medium
   quality, about 5 cents each, because the quality sets the price.
@@ -307,6 +318,8 @@ Per-spec entries are added by the close-out phase of each spec.
   with a clear error instead of being written elsewhere on the machine.
 
 ### Fixed
+- **Five more models on OpenRouter use tools directly** instead of writing the call as text:
+  GLM 5.3 and its Flash version, both DeepSeek V4 models, and Qwen3 30B (R9-389).
 - **A long persona name stays inside its Message button** on the persona page; it ends in dots
   instead of running over the edge.
 - **One slow free model no longer holds up a chat reply.** On the free plan, a model that has

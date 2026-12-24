@@ -141,14 +141,19 @@ class TestOpenRouterCapabilityInference:
     taxonomy (D-22-6), the dual match key, and ``:free`` asymmetric
     conservatism (D-22-10c)."""
 
-    def test_openrouter_rows_list_only_free_models_proven_with_tools(self) -> None:
-        # D-22-10f, R9-386: an entry needs a real tool round trip first.
+    def test_openrouter_rows_list_only_models_proven_with_tools(self) -> None:
+        # D-22-10f, R9-386, R9-389: an entry needs a real tool round trip first.
         row = _NATIVE_TOOLS_CAPABILITY["openrouter"]
         assert row == {
             "nvidia/nemotron-3.5-super-vl:free",
             "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
             "nvidia/nemotron-3.5-lightning:free",
             "openrouter/free",
+            "z-ai/glm-5.3",
+            "z-ai/glm-5.3-flash",
+            "deepseek/deepseek-v4-pro-0813",
+            "deepseek/deepseek-v4-flash-0731",
+            "qwen/qwen3-30b-a3b-instruct-2507",
         }
         assert all(_native_tools_supported("openrouter", slug) for slug in row)
         assert _VISION_CAPABILITY["openrouter"] == frozenset()

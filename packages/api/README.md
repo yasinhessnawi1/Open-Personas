@@ -217,7 +217,7 @@ All routes are under `/v1`:
 
 | Group | What |
 | --- | --- |
-| `personas` | list / create / read / update / delete; YAML round trip; avatar and voice auto pick on create |
+| `personas` | list / create / read / update / delete; YAML round trip; avatar, voice auto pick and a made 3D hologram on create; `POST /{id}/hologram` makes a new one (before turning this on over older services, see `PERSONA_API_HOLOGRAM_GENERATION_ENABLED` in `.env.example`) |
 | `conversations` | chat resource plus **SSE streaming** and cascade delete; the `origin` marker (`chat`/`call`) keeps voice born conversations out of the chat list |
 | `calls` | voice call history. `GET /v1/calls` lists the durable call records (persona, time, duration), owner scoped and paginated, each linking to its saved transcript |
 | `runs` | agentic run create, **SSE stream**, cancel, ask user reply |
