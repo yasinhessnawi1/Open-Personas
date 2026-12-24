@@ -11,6 +11,7 @@ import type { Hologram } from "./figure";
 /** Sharp up to 96 px on a dense screen. */
 const SIZE = 192;
 const IDLE_MS = 4000;
+const LOAD_MS = 20_000;
 
 const pictures = new Map<string, Promise<string>>();
 let queue: Promise<unknown> = Promise.resolve();
@@ -39,7 +40,8 @@ async function draw(
     const { object, tick } = await buildFigure(
       hologram,
       shared,
-      new AbortController().signal,
+      // One stalled download must not hold up every later picture.
+      AbortSignal.timeout(LOAD_MS),
     );
     tick({ time: 1, delta: 1, level: 0, state: "listening" });
     const turned = new THREE.Group();

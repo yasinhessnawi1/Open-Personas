@@ -9,17 +9,17 @@ import type { Figure, FigureFrame } from "./shapes";
 const WIDTH = 1.24;
 const HEIGHT = 1.36;
 const FLOOR = -0.7;
+/** The most solids one figure may draw. A design within its limits can ask for
+ * 1,280, which is more than a phone can hold. */
+const MOST_COPIES = 240;
+/** From here on every solid gets fewer corners. */
+const MANY_COPIES = 60;
 
-function solid({
-  shape,
-  size: [w, h, d],
-  profile,
-  path,
-  thick,
-  around,
-}: DesignPart): THREE.BufferGeometry {
-  // A part drawn many times gets fewer corners.
-  const round = around > 4 ? 14 : 36;
+function solid(
+  { shape, size: [w, h, d], profile, path, thick }: DesignPart,
+  many: boolean,
+): THREE.BufferGeometry {
+  const round = many ? 14 : 36;
   switch (shape) {
     case "ball":
       return new THREE.SphereGeometry(0.5, round, round * 0.6).scale(w, h, d);
@@ -46,9 +46,9 @@ function solid({
       const pieces = [
         new THREE.TubeGeometry(
           new THREE.CatmullRomCurve3(points),
-          path.length * 6,
+          path.length * (many ? 3 : 6),
           thick,
-          8,
+          many ? 5 : 8,
         ),
         ...[points[0], points[points.length - 1]].map((end) =>
           new THREE.SphereGeometry(thick, 8, 6).translate(end.x, end.y, end.z),
@@ -156,12 +156,20 @@ export function createMade(
   const all = new THREE.Box3();
   const still = new Map<number, THREE.BufferGeometry[]>();
 
+  const asked = design.parts.reduce(
+    (sum, part) => sum + part.around * (part.mirror ? 2 : 1),
+    0,
+  );
+  let left = MOST_COPIES;
   design.parts.forEach((part, index) => {
-    const raw = solid(part);
+    const copies = placements(part).slice(0, left);
+    left -= copies.length;
+    if (copies.length === 0) return;
+    const raw = solid(part, part.around > 4 || asked > MANY_COPIES);
     const shape = raw.index ? raw.toNonIndexed() : raw;
     if (shape !== raw) raw.dispose();
     shape.deleteAttribute("uv");
-    for (const { matrix, way } of placements(part)) {
+    for (const { matrix, way } of copies) {
       const copy = shape.clone().applyMatrix4(matrix);
       copy.computeBoundingBox();
       all.union(copy.boundingBox as THREE.Box3);

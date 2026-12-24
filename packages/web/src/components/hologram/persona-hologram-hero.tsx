@@ -3,6 +3,7 @@
 import { Dialog } from "@base-ui/react/dialog";
 import { Pencil, Sparkles } from "lucide-react";
 import { useTranslations } from "next-intl";
+import { PersonaAvatar } from "@/components/persona/persona-avatar";
 import { Button } from "@/components/ui/button";
 import type { Hologram } from "@/lib/hologram/figure";
 import { cn } from "@/lib/utils";
@@ -17,7 +18,9 @@ export function PersonaHologramHero({
   hologram,
   made,
   pending,
+  saving,
   onChange,
+  onMade,
   className,
 }: {
   personaId: string;
@@ -26,19 +29,25 @@ export function PersonaHologramHero({
   /** The one made for this persona, kept while another is chosen. */
   made: Hologram | null;
   pending: boolean;
+  /** An edit is not stored yet. A new one is made from what is stored. */
+  saving: boolean;
+  /** The user picked another one. */
   onChange: (hologram: Hologram) => void;
+  /** The server has made and stored a new one. */
+  onMade: () => void;
   className?: string;
 }) {
   const t = useTranslations("hologram");
   const { making, problem, make } = useMakeHologram({
     personaId,
     pending,
-    onMade: onChange,
+    onMade,
   });
   const what =
     (hologram.figure === "made"
       ? hologram.design.name
       : t(`figures.${hologram.figure}`)) || t("madeForIt");
+  const problemText = problem ? t(`problems.${problem}`) : null;
   return (
     <div className={cn("relative", className)}>
       <PersonaHologram
@@ -46,8 +55,12 @@ export function PersonaHologramHero({
         hologram={hologram}
         label={t("label", { name, figure: what })}
         state={making ? "thinking" : "listening"}
+        fallback={<PersonaAvatar size="lg" persona={{ id: personaId, name }} />}
         className="size-full"
       />
+      <output className="absolute inset-x-2 top-2 rounded-lg bg-card px-3 py-2 text-sm empty:hidden">
+        {problemText}
+      </output>
       <Dialog.Root>
         <Dialog.Trigger
           render={
@@ -75,7 +88,7 @@ export function PersonaHologramHero({
               <Button
                 type="button"
                 className="gap-1.5"
-                disabled={making}
+                disabled={making || saving}
                 onClick={() => void make()}
               >
                 <Sparkles
@@ -85,9 +98,9 @@ export function PersonaHologramHero({
                 {making ? t("making") : made ? t("makeAnother") : t("make")}
               </Button>
             </div>
-            <output className="text-destructive text-sm empty:hidden">
-              {problem ? t(`problems.${problem}`) : null}
-            </output>
+            {problemText ? (
+              <p className="text-destructive text-sm">{problemText}</p>
+            ) : null}
             <HologramPicker
               personaId={personaId}
               made={made}

@@ -139,9 +139,10 @@ export function storedDesign({ name, parts }: HologramDesign) {
       shape: part.shape,
       at: part.at,
       ...(part.shape === "lathe" ? { profile: part.profile } : {}),
-      ...(part.shape === "tube"
-        ? { path: part.path, thick: part.thick }
-        : { size: part.size }),
+      ...(part.shape === "tube" ? { path: part.path, thick: part.thick } : {}),
+      ...(part.shape !== "lathe" && part.shape !== "tube"
+        ? { size: part.size }
+        : {}),
       ...(part.turn.some((degrees) => degrees !== 0)
         ? { turn: part.turn }
         : {}),

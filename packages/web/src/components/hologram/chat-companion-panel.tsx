@@ -4,6 +4,7 @@ import { PanelRightClose, PanelRightOpen } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
 import { ChatCompanion, type ChatCompanionProps } from "./chat-companion";
 
 /** From this width there is room for the hologram beside the conversation. */
@@ -23,20 +24,36 @@ export function useRoomBeside(): boolean {
   return wide;
 }
 
+function wasHidden(): boolean {
+  try {
+    return localStorage.getItem(HIDDEN_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
 /** The column beside the conversation. The choice to hide it is remembered on
  * this device. */
 export function ChatCompanionPanel(props: ChatCompanionProps) {
   const t = useTranslations("hologram");
-  const [hidden, setHidden] = useState(
-    () => localStorage.getItem(HIDDEN_KEY) === "1",
-  );
+  const [hidden, setHidden] = useState(wasHidden);
   const toggle = () => {
-    localStorage.setItem(HIDDEN_KEY, hidden ? "0" : "1");
+    try {
+      localStorage.setItem(HIDDEN_KEY, hidden ? "0" : "1");
+    } catch {
+      // Storage is blocked: the choice lasts for this page.
+    }
     setHidden(!hidden);
   };
   const Icon = hidden ? PanelRightOpen : PanelRightClose;
   return (
-    <aside className={hidden ? "relative w-12" : "relative w-80 shrink-0 p-3"}>
+    <aside
+      className={cn(
+        "relative shrink-0",
+        // Without 3D the hologram hides itself, and its column goes with it.
+        hidden ? "w-12" : "w-80 p-3 has-[[data-slot][hidden]]:hidden",
+      )}
+    >
       {hidden ? null : <ChatCompanion {...props} className="size-full" />}
       <Button
         type="button"

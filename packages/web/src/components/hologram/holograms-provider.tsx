@@ -35,10 +35,16 @@ export function HologramsProvider({
   }>({ over: loaded, changed: {} });
   const show = useCallback(
     (personaId: string, hologram: Hologram | null) =>
-      setChanges(({ over, changed }) => ({
-        over,
-        changed: { ...changed, [personaId]: hologram },
-      })),
+      setChanges((now) => {
+        const { over, changed } = now;
+        const shown =
+          personaId in changed ? changed[personaId] : over[personaId];
+        // Said again on every keystroke in the editor; only a new one counts.
+        if (JSON.stringify(shown ?? null) === JSON.stringify(hologram)) {
+          return now;
+        }
+        return { over, changed: { ...changed, [personaId]: hologram } };
+      }),
     [],
   );
   // A fresh load from the server is newer than what was changed before it.

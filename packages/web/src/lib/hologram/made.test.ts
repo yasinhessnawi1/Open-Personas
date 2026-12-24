@@ -105,6 +105,23 @@ describe.each(Object.entries(SAMPLES))("the made %s", (_name, sample) => {
   });
 });
 
+it("draws the largest design without filling a phone's memory", () => {
+  const path = Array.from({ length: 12 }, (_, i) => [i / 10, i % 2, 0.5]);
+  const tube = { shape: "tube", path, around: 16, mirror: true };
+  for (const move of [undefined, "spin"]) {
+    const parts = Array.from({ length: MAX_PARTS }, () => ({ ...tube, move }));
+    let corners = 0;
+    let meshes = 0;
+    made({ name: "x", parts }).object.traverse((o) => {
+      if (!(o instanceof THREE.Mesh)) return;
+      meshes += 1;
+      corners += o.geometry.attributes.position.count;
+    });
+    expect(corners).toBeLessThan(1_000_000);
+    expect(meshes).toBeLessThan(600);
+  }
+});
+
 it("moves a part that talks along with the voice", () => {
   const talker = {
     name: "x",

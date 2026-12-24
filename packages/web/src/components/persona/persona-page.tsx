@@ -40,7 +40,11 @@ import {
 } from "@/lib/persona-actions";
 import { type PersonaDoc, readIdentity } from "@/lib/persona-draft";
 import { personaIdentityStyle } from "@/lib/persona-identity";
-import { type SaveBase, versionedSaver } from "@/lib/persona-save-version";
+import {
+  type Arrival,
+  type SaveBase,
+  versionedSaver,
+} from "@/lib/persona-save-version";
 import { cn } from "@/lib/utils";
 
 type SaveStatus = "saved" | "saving" | "error";
@@ -128,6 +132,7 @@ export function PersonaPage({
   const showHologram = useShowHologram();
   const [hologram, setHologram] = useState(() => hologramFor(initialDoc));
   const [hologramEdit, setHologramEdit] = useState<Hologram | null>(null);
+  const [arrival, setArrival] = useState<Arrival | null>(null);
   // The one made for this persona stays on offer while another is chosen.
   const [made, setMade] = useState<Hologram | null>(null);
   if (hologram.figure === "made" && hologram !== made) setMade(hologram);
@@ -138,6 +143,21 @@ export function PersonaPage({
       showHologram(personaId, chosenHologram(doc));
     },
     [personaId, showHologram],
+  );
+
+  // The server stored it already: the editor takes that version in.
+  const takeInMade = useCallback(
+    () =>
+      setArrival({
+        saver: savePersonaVersioned,
+        read: async () => {
+          const { data } = await api.GET("/v1/personas/{persona_id}", {
+            params: { path: { persona_id: personaId } },
+          });
+          return data ? { yaml: data.yaml, updatedAt: data.updated_at } : null;
+        },
+      }),
+    [api, personaId, savePersonaVersioned],
   );
 
   const onSaveStatus = useCallback((s: SaveStatus, error?: string) => {
@@ -253,7 +273,9 @@ export function PersonaPage({
           hologram={hologram}
           made={made}
           pending={hologramPending}
+          saving={status === "saving"}
           onChange={setHologramEdit}
+          onMade={takeInMade}
           className="h-72 w-full shrink-0 sm:h-80 sm:w-64 lg:w-80"
         />
         <div className="min-w-0 flex-1">
@@ -318,6 +340,7 @@ export function PersonaPage({
           sectionsOpen
           hideAvatar
           hologramEdit={hologramEdit}
+          arrival={arrival}
           initialAvatarUrl={initialAvatarUrl}
           onDocChange={onDocChange}
           onSaveStatus={onSaveStatus}

@@ -190,3 +190,31 @@ describe("followSaved", () => {
     expect(result.merged.tools).toEqual(["web_search", "file_read"]);
   });
 });
+
+describe("a hologram (HG0)", () => {
+  const withHologram = (hologram: unknown) => ({
+    ...BASE,
+    identity: { ...BASE.identity, hologram },
+  });
+  const made = { figure: "made", design: { name: "an owl", parts: [1, 2, 3] } };
+
+  it("is never mixed from two: the one chosen here wins whole", () => {
+    const { merged, conflicts } = rebasePersona(
+      withHologram({ figure: "star" }),
+      withHologram({ figure: "oak" }),
+      withHologram(made),
+    );
+    expect(merged.identity).toMatchObject({ hologram: { figure: "oak" } });
+    expect((merged.identity as { hologram: object }).hologram).toEqual({
+      figure: "oak",
+    });
+    expect(conflicts).toEqual([]);
+  });
+
+  it("is taken whole when it was not changed here", () => {
+    const star = withHologram({ figure: "star" });
+    expect(rebasePersona(star, star, withHologram(made)).merged).toEqual(
+      withHologram(made),
+    );
+  });
+});
