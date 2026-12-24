@@ -35,7 +35,11 @@ from pydantic import ValidationError
 from persona_api.auth import AuthenticatedUser, get_current_user
 from persona_api.config import Edition
 from persona_api.db.engine import rls_connection
-from persona_api.errors import ModelBackendUnavailableError, RefinementLimitError
+from persona_api.errors import (
+    ModelBackendUnavailableError,
+    RateLimitExceededError,
+    RefinementLimitError,
+)
 from persona_api.imagegen import service as imagegen_service
 from persona_api.jobs.handlers.avatar import (
     AVATAR_JOB_TYPE,
@@ -692,18 +696,31 @@ def _hologram_status(
 ) -> HologramStatus | None:
     """The persona's ``hologram_status``: from the latest durable job, or from this process.
 
-    The inline path leaves no record, so a failure there is not told, as with the avatar.
+    ``failed`` is told only while the persona still has the hologram that was to be replaced.
+    An inline failure is remembered in this process only, so a restart forgets it.
     """
     state = request.app.state
+    stored = persona_service.hologram_fingerprint(yaml_str)
     if _hologram_queue_available(request):
         return hologram_status(
             state.job_queue,
             owner_id=owner_id,
             persona_id=persona_id,
-            stored=persona_service.hologram_fingerprint(yaml_str),
+            stored=stored,
         )
     inline = getattr(state, "inline_holograms", None)
-    return "pending" if inline is not None and inline.active(persona_id) else None
+    if inline is None:
+        return None
+    if inline.active(persona_id):
+        return "pending"
+    return "failed" if inline.failed(persona_id, stored=stored) else None
+
+
+def _count_hologram(request: Request, *, owner_id: str) -> None:
+    """Count one design toward the user's day; raise the 429 when the day is used up."""
+    state = request.app.state
+    per_day = getattr(getattr(state, "config", None), "hologram_daily_limit", 20)
+    hologram_design_service.HologramDailyCap(state.rls_engine, per_day=per_day).take(owner_id)
 
 
 def _start_hologram_after_create(
@@ -739,6 +756,7 @@ def _start_hologram_after_create(
                 )
             return False
         _require_hologram_model(request)
+        _count_hologram(request, owner_id=owner_id)
         if _hologram_queue_available(request):
             enqueue_hologram_create(state.job_queue, owner_id=owner_id, persona_id=persona_id)
             return True
@@ -749,8 +767,8 @@ def _start_hologram_after_create(
             persona_id=persona_id,
             replaces=persona_service.NO_HOLOGRAM,
         )
-    except ModelBackendUnavailableError:
-        return False  # a deployment without models: nothing went wrong
+    except (ModelBackendUnavailableError, RateLimitExceededError):
+        return False  # no model here, or the user's day is used up: nothing went wrong
     except Exception as exc:  # noqa: BLE001 - logged; the persona stands without a hologram
         _LOG.warning(
             "hologram not started after create persona={pid} error={err}",
@@ -786,6 +804,9 @@ async def _make_hologram_inline(
 ) -> None:
     """The in-request design, under the owner's RLS scope (see ``_regenerate_avatar_inline``)."""
     state = request.app.state
+    if not _hologram_generation_enabled(request):
+        state.inline_holograms.release(persona_id)
+        return
     config = getattr(state, "config", None)
     cloud = getattr(config, "edition", None) is Edition.cloud
     reset_token = current_user_id.set(owner_id) if cloud else None
@@ -803,6 +824,7 @@ async def _make_hologram_inline(
             replaces=replaces,
         )
     except Exception as exc:  # noqa: BLE001 - logged; the persona keeps what it had
+        state.inline_holograms.fail(persona_id, replaces=replaces)
         _LOG.warning(
             "hologram design failed persona={pid} error={err}",
             pid=persona_id,
@@ -1469,8 +1491,9 @@ async def make_persona_hologram(
     Always in the background: read the persona for ``hologram_status`` and the new
     ``hologram``. 404 for a missing or foreign persona, 503 when this deployment makes none
     or has no model for the caller. The user is never charged, so there is no credit check;
-    the limits are one design at a time per persona and the authoring rate limit. A hologram
-    the owner chooses while this is being made wins over it.
+    the limits are one design at a time per persona, the user's designs per day (429, shared
+    with the automatic ones) and the authoring rate limit. A hologram the owner chooses while
+    this is being made wins over it.
     """
     state = request.app.state
     row = persona_service.get_persona(rls_engine=state.rls_engine, persona_id=persona_id)
@@ -1480,7 +1503,14 @@ async def make_persona_hologram(
             context={"persona_id": persona_id},
         )
     _require_hologram_model(request)
-    replaces = persona_service.hologram_fingerprint(str(row["yaml"]))
+    stored_yaml = str(row["yaml"])
+    pending = _hologram_status(
+        request, owner_id=user.id, persona_id=persona_id, yaml_str=stored_yaml
+    )
+    if pending == "pending":  # before the count: a second press costs nothing
+        return HologramDesignAccepted(started=False)
+    _count_hologram(request, owner_id=user.id)
+    replaces = persona_service.hologram_fingerprint(stored_yaml)
     if _hologram_queue_available(request):
         started = enqueue_hologram_remake(
             state.job_queue, owner_id=user.id, persona_id=persona_id, replaces=replaces

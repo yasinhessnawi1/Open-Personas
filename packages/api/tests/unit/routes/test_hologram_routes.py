@@ -25,7 +25,11 @@ from persona_api.errors import register_exception_handlers
 from persona_api.middleware.rate_limit import InMemoryRateLimitStore, RateLimiter
 from persona_api.middleware.rls_context import current_user_id
 from persona_api.routes import personas as routes
-from persona_api.services.hologram_design_service import EXAMPLES, InlineDesigns
+from persona_api.services.hologram_design_service import (
+    EXAMPLES,
+    HologramDailyCap,
+    InlineDesigns,
+)
 from persona_runtime.errors import TierNotConfiguredError
 from sqlalchemy import select
 
@@ -132,6 +136,7 @@ def state(engine: Engine) -> SimpleNamespace:
             hologram_generation_enabled=True,
             hologram_tier="mid",
             hologram_model=None,
+            hologram_daily_limit=20,
             avatar_generation_enabled=False,
         ),
         tier_registry=_Registry(backend),
@@ -277,7 +282,11 @@ def test_a_persona_is_created_whatever_breaks(
         identity = {"presentation": {"form": "human", "presents": "feminine"}}
     assert _create(client, **identity)["id"] == _PERSONA
     read = client.get(f"/v1/personas/{_PERSONA}").json()
-    assert (read["hologram"], read["hologram_status"]) == (None, None)
+    # Only a design that was started can fail; the web then offers to try again.
+    assert (read["hologram"], read["hologram_status"]) == (
+        None,
+        "failed" if where == "model" else None,
+    )
 
 
 # -- the owner asks for a new one -------------------------------------------
@@ -317,9 +326,11 @@ def test_a_failed_design_leaves_room_for_the_next(
     _insert(engine, _yaml())
     state.backend.fails = True
     assert _press(client).json() == {"started": True}
+    assert client.get(f"/v1/personas/{_PERSONA}").json()["hologram_status"] == "failed"
     state.backend.fails = False
     assert _press(client).json() == {"started": True}
     assert _hologram(engine)["figure"] == "made"
+    assert client.get(f"/v1/personas/{_PERSONA}").json()["hologram_status"] is None
 
 
 def test_a_missing_or_foreign_persona_is_a_404(client: TestClient) -> None:
@@ -409,3 +420,60 @@ def test_the_api_schema_describes_a_part(client: TestClient) -> None:
     schemas = client.get("/openapi.json").json()["components"]["schemas"]
     assert set(schemas["HologramPart"]["properties"]) >= {"shape", "at", "size", "move"}
     assert schemas["HologramPart"]["required"] == ["shape"]
+
+
+# -- the daily cap and the switch -------------------------------------------
+
+
+def _used_up(state: SimpleNamespace) -> None:
+    state.config.hologram_daily_limit = 1
+    HologramDailyCap(state.rls_engine, per_day=1).take(_OWNER)
+
+
+@pytest.mark.parametrize("worker", [True, False])
+def test_over_the_daily_cap_a_create_skips_the_design_and_asking_is_a_429(
+    client: TestClient, state: SimpleNamespace, engine: Engine, worker: bool
+) -> None:
+    queue = _with_worker(client) if worker else _Queue()
+    _used_up(state)
+    created = _create(client)
+    assert (created["hologram"], created["hologram_status"]) == (None, None)
+    refused = _press(client)
+    assert refused.status_code == 429
+    assert refused.json()["error"] == "rate_limit_exceeded"
+    assert int(refused.headers["Retry-After"]) > 0
+    assert (queue.enqueued, state.backend.owners, _hologram(engine)) == ([], [], None)
+
+
+def test_creates_and_requests_share_one_count(client: TestClient, state: SimpleNamespace) -> None:
+    state.config.hologram_daily_limit = 2
+    _create(client)
+    assert [_press(client).status_code for _ in range(2)] == [202, 429]
+    assert len(state.backend.owners) == 2
+
+
+def test_a_press_while_one_is_made_is_not_counted(
+    client: TestClient, state: SimpleNamespace, engine: Engine
+) -> None:
+    _insert(engine, _yaml())
+    state.config.hologram_daily_limit = 1
+    state.inline_holograms.claim(_PERSONA)
+    assert _press(client).json() == {"started": False}
+    state.inline_holograms.release(_PERSONA)
+    assert _press(client).json() == {"started": True}
+
+
+def test_an_inline_design_switched_off_before_it_runs_asks_no_model(
+    state: SimpleNamespace, engine: Engine
+) -> None:
+    _insert(engine, _yaml())
+    request: Any = SimpleNamespace(app=SimpleNamespace(state=state))
+    tasks = BackgroundTasks()
+    routes._start_hologram_inline(  # noqa: SLF001
+        request, tasks, owner_id=_OWNER, persona_id=_PERSONA, replaces="none"
+    )
+    state.config.hologram_generation_enabled = False
+    asyncio.run(tasks())
+    assert state.backend.owners == []
+    assert state.inline_holograms.active(_PERSONA) is False
+    assert state.inline_holograms.failed(_PERSONA, stored="none") is False

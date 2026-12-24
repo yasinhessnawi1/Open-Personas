@@ -5,13 +5,15 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import pytest
 from loguru import logger as loguru_logger
 from persona.errors import PermanentJobError
 from persona.jobs import JobRegistry, JobState
+from persona_api.background.worker_root import build_worker_registry
+from persona_api.config import APIConfig
 from persona_api.jobs.handlers import hologram as job
 from persona_api.jobs.queue import JobRecord
 from persona_api.services.hologram_design_service import HologramDesignError
@@ -58,9 +60,11 @@ class _Queue:
 
 
 class _Context:
-    owner_id = _OWNER
-    job_id = "job-7"
     attempt = 1
+
+    def __init__(self, owner_id: str = _OWNER, job_id: str = "job-7") -> None:
+        self.owner_id = owner_id
+        self.job_id = job_id
 
     @contextmanager
     def connection(self) -> Iterator[None]:
@@ -81,7 +85,7 @@ def _handle(monkeypatch: pytest.MonkeyPatch, outcome: Exception | bool) -> dict[
 
     monkeypatch.setattr(job.hologram_design_service, "make_hologram", _make)
     payload = job.HologramDesignPayload(persona_id=_PERSONA, replaces="abc", request="first")
-    handler = job.HologramDesignHandler(backend=object())  # type: ignore[arg-type]
+    handler = job.HologramDesignHandler(backend=object(), queue=_Queue())  # type: ignore[arg-type]
     asyncio.run(handler.handle(payload, _Context()))
     return seen
 
@@ -118,7 +122,7 @@ def test_a_failure_is_logged_and_stored_by_its_type_only(
 
 def test_registration_allows_two_runs() -> None:
     registry = JobRegistry()
-    job.register_hologram_handler(registry, backend=object())  # type: ignore[arg-type]
+    job.register_hologram_handler(registry, backend=object(), queue=_Queue())  # type: ignore[arg-type]
     spec = registry.get("hologram_design")
     assert spec.retry.max_attempts == 2
     payload = job.HologramDesignPayload(persona_id=_PERSONA)
@@ -186,3 +190,94 @@ def test_a_failure_is_not_told_once_another_hologram_was_chosen() -> None:
     assert job.hologram_status(failed, **ask, stored="new") is None
     nothing: Any = _Queue(None)
     assert job.hologram_status(nothing, **ask, stored="none") is None
+
+
+# -- how many at once -------------------------------------------------------
+
+
+def test_one_design_per_user_and_two_in_the_worker_and_the_rest_wait_without_a_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _scenario() -> None:
+        running: list[str] = []
+        finish = asyncio.Event()
+
+        async def _make(*, owner_id: str, **_: Any) -> bool:
+            running.append(owner_id)
+            await finish.wait()
+            return True
+
+        monkeypatch.setattr(job.hologram_design_service, "make_hologram", _make)
+        queue = _Queue()
+        handler = job.HologramDesignHandler(backend=object(), queue=queue)  # type: ignore[arg-type]
+
+        def start(owner: str, job_id: str) -> asyncio.Task[None]:
+            payload = job.HologramDesignPayload(persona_id=f"p-{job_id}", replaces="abc")
+            return asyncio.create_task(handler.handle(payload, _Context(owner, job_id)))
+
+        first = start("ann", "1")
+        await asyncio.sleep(0)
+        same_user = start("ann", "2")
+        await asyncio.wait_for(same_user, 1)  # ended at once: its slot is free
+        second = start("ben", "3")
+        await asyncio.sleep(0)
+        third_user = start("cat", "4")
+        await asyncio.wait_for(third_user, 1)
+        assert running == ["ann", "ben"]
+
+        assert list(queue.rows) == ["hologram:p-2:create:after:2", "hologram:p-4:create:after:4"]
+        again = queue.rows["hologram:p-2:create:after:2"]
+        assert (again["owner_id"], again["type"]) == ("ann", "hologram_design")
+        assert again["payload"] == {"persona_id": "p-2", "replaces": "abc"}
+        wait = again["scheduled_at"] - datetime.now(UTC)
+        assert timedelta(seconds=20) < wait <= timedelta(seconds=30)
+
+        finish.set()
+        await asyncio.gather(first, second)
+        await asyncio.wait_for(start("ann", "5"), 1)
+        assert running == ["ann", "ben", "ann"]
+
+    asyncio.run(_scenario())
+
+
+def test_a_failed_design_gives_its_place_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def _down(**_: Any) -> bool:
+        raise RuntimeError
+
+    monkeypatch.setattr(job.hologram_design_service, "make_hologram", _down)
+    queue = _Queue()
+    handler = job.HologramDesignHandler(backend=object(), queue=queue)  # type: ignore[arg-type]
+    for _ in range(3):
+        with pytest.raises(job.HologramJobError):
+            asyncio.run(handler.handle(job.HologramDesignPayload(persona_id="p"), _Context()))
+    assert queue.rows == {}
+
+
+# -- the real worker --------------------------------------------------------
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_the_real_worker_has_the_handler_and_the_switch_reaches_it(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    """Switched off, a job that was already queued ends well and asks no model."""
+    asked: list[str] = []
+
+    async def _make(**kwargs: Any) -> bool:
+        asked.append(kwargs["persona_id"])
+        return True
+
+    monkeypatch.setattr(job.hologram_design_service, "make_hologram", _make)
+    monkeypatch.setenv("PERSONA_API_HOLOGRAM_GENERATION_ENABLED", str(enabled).lower())
+    registry = build_worker_registry(
+        rls_engine=None,  # type: ignore[arg-type]
+        embedder=None,  # type: ignore[arg-type]
+        tier_registry=None,  # type: ignore[arg-type]
+        free_tier_registry=None,
+        config=APIConfig(),
+        synthesis_tier="small",
+    )
+    assert "hologram_design" in registry.types()
+    handler = registry.get("hologram_design").handler
+    asyncio.run(handler.handle(job.HologramDesignPayload(persona_id=_PERSONA), _Context()))
+    assert asked == ([_PERSONA] if enabled else [])

@@ -6,6 +6,8 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import threading
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
@@ -16,10 +18,12 @@ from persona.backends.types import ChatResponse, TokenUsage
 from persona.schema.persona import HologramDesign, PersonaHologram, PersonaIdentity
 from persona_api.config import APIConfig
 from persona_api.db.community import create_community_schema, ensure_owner, make_community_engine
-from persona_api.db.models import credit_transactions
+from persona_api.db.models import credit_transactions, subscription
 from persona_api.db.models import credits as credits_t
 from persona_api.db.models import personas as personas_t
+from persona_api.errors import RateLimitExceededError
 from persona_api.jobs.handlers import hologram as hologram_job
+from persona_api.middleware.rls_context import current_user_id
 from persona_api.services import hologram_design_service as service
 from persona_api.services import persona_service
 from persona_api.services.llm_usage_collector import UsageCollectingBackend
@@ -140,7 +144,7 @@ def test_unknown_and_useless_fields_go_and_the_part_stays() -> None:
     )
     design = service.parse_design(_reply(odd, _ball(), _ball(move="TALK")))
     first, _, last = design.model_dump(mode="json")["parts"]
-    assert first == {"shape": "ball", "size": [1.0, 1.0, 1.0]}
+    assert first == {"shape": "ball", "at": [0.0, 0.0, 0.0], "size": [1.0, 1.0, 1.0]}
     assert last["move"] == "talk"
 
 
@@ -565,3 +569,163 @@ def test_nothing_logged_holds_persona_text(engine: Engine) -> None:
         loguru_logger.remove(sink)
     assert lines
     assert not any(_SECRET in line for line in lines)
+
+
+def test_an_inline_failure_is_remembered_until_the_next_start() -> None:
+    designs = service.InlineDesigns()
+    designs.claim("a")
+    designs.fail("a", replaces="old")
+    designs.release("a")
+    assert designs.failed("a", stored="old") is True
+    assert designs.failed("a", stored="new") is False  # another one was stored since
+    assert designs.failed("b", stored="old") is False
+    designs.claim("a")
+    assert designs.failed("a", stored="old") is False
+
+
+def test_the_inline_memory_is_bounded() -> None:
+    designs = service.InlineDesigns()
+    for number in range(2_000):
+        designs.claim(str(number))
+        designs.fail(str(number), replaces="none")
+    assert len(designs._started) == len(designs._failed) == 500  # noqa: SLF001
+    assert designs.failed("1999", stored="none") is True
+
+
+# -- one canonical form -----------------------------------------------------
+
+
+def test_a_design_is_stored_in_one_form_like_the_web_writes_it() -> None:
+    """``storedDesign`` in the web's ``lib/hologram/design.ts`` writes exactly these fields."""
+    spelled = {"turn": [0, -0.0, 0], "glow": 1, "around": 1, "mirror": False, "move": None}
+    reply = _reply(
+        _ball(**spelled),
+        {"shape": "lathe", "profile": [[0, 0], [1, 1]], "size": [1, 1, 1], **spelled},
+        {"shape": "tube", "path": [[0, 0, 0], [1, 1, 1]], "size": [1, 1, 1], **spelled},
+        _ball(at=[-0.0, 0, 1], turn=[0, 5, 0], glow=2, around=3, mirror=True, move="bob"),
+    )
+    zero = [0.0, 0.0, 0.0]
+    assert json.loads(service.parse_design(reply).model_dump_json())["parts"] == [
+        {"shape": "ball", "at": zero, "size": [1.0, 1.0, 1.0]},
+        {"shape": "lathe", "at": zero, "profile": [[0.0, 0.0], [1.0, 1.0]]},
+        {"shape": "tube", "at": zero, "path": [zero, [1.0, 1.0, 1.0]], "thick": 0.02},
+        {
+            **{"shape": "ball", "at": [0.0, 0.0, 1.0], "size": [1.0, 1.0, 1.0]},
+            **{"turn": [0.0, 5.0, 0.0], "glow": 2.0, "around": 3, "mirror": True, "move": "bob"},
+        },
+    ]
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"at": [0, 0, 0]},
+        {"at": [-0.0, 0, 0]},
+        {"turn": [0, 0, 0]},
+        {"turn": [-0.0, 0, 0]},
+        {"glow": 1},
+        {"around": 1},
+        {"mirror": False},
+        {"move": None},
+        {"size": [2, 2, 2]},
+        {"thick": 0.02},
+    ],
+)
+def test_two_spellings_of_one_design_have_one_fingerprint(extra: dict[str, Any]) -> None:
+    tube = {"shape": "tube", "path": [[0, 0, 0], [1, 0, 0]]}
+
+    def made(part: dict[str, Any]) -> dict[str, Any]:
+        return _with({"figure": "made", "design": {"name": "x", "parts": [part] * 3}})
+
+    assert _fingerprint(made(tube)) == _fingerprint(made({**tube, **extra}))
+    assert _fingerprint(made(tube)) != _fingerprint(made({**tube, "thick": 0.03}))
+
+
+# -- the daily cap ----------------------------------------------------------
+
+
+def _count(engine: Engine, per_day: int, times: int, *, day: int = 1, hour: int = 6) -> None:
+    for _ in range(times):  # a new object each time: the count is in the database
+        service.HologramDailyCap(
+            engine, per_day=per_day, clock=lambda: datetime(2026, 12, day, hour, tzinfo=UTC)
+        ).take(_OWNER)
+
+
+def test_the_days_designs_are_counted_across_restarts_and_start_again_at_midnight(
+    engine: Engine,
+) -> None:
+    _count(engine, 3, 3)
+    with pytest.raises(RateLimitExceededError) as caught:
+        _count(engine, 3, 1, hour=23)
+    assert caught.value.context["limit"] == "3"
+    assert caught.value.context["retry_after"] == "3600"
+    _count(engine, 3, 3, day=2)
+
+
+def test_zero_means_no_daily_cap(engine: Engine) -> None:
+    _count(engine, 0, 50)
+
+
+# -- the owner's plan -------------------------------------------------------
+
+
+@pytest.mark.parametrize(("plan", "runs_on"), [("free", "free"), ("plus", "paid")])
+def test_the_design_runs_on_the_owners_plan(engine: Engine, plan: str, runs_on: str) -> None:
+    """A free user must never reach a paid model unless the override names one."""
+    backends = {"free": _Backend(_GOOD), "paid": _Backend(_GOOD)}
+    with engine.begin() as conn:
+        conn.execute(subscription.insert().values(user_id=_OWNER, plan_code=plan))
+
+    def registry(name: str) -> Any:
+        return SimpleNamespace(get=lambda _tier: backends[name])
+
+    backend = service.hologram_backend(
+        config=SimpleNamespace(hologram_tier="mid", hologram_model=None),
+        rls_engine=engine,
+        paid_tier_registry=registry("paid"),
+        free_tier_registry=registry("free"),
+    )
+    token = current_user_id.set(_OWNER)
+    try:
+        assert _make(engine, backend) is True  # type: ignore[arg-type]
+    finally:
+        current_user_id.reset(token)
+    assert {name for name, used in backends.items() if used.calls} == {runs_on}
+
+
+# -- the lock ---------------------------------------------------------------
+
+
+def test_a_save_that_races_the_write_is_not_lost(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The save starts between the write's read and its update, so it must wait for it."""
+    read = threading.Event()
+    real = persona_service._fingerprint  # noqa: SLF001
+
+    def _pause(identity: dict[str, object]) -> str:
+        read.set()
+        editor.join(timeout=1.0)
+        return real(identity)
+
+    def _edit() -> None:
+        read.wait(timeout=10)
+        with engine.begin() as conn:
+            document = yaml.safe_load(str(persona_service.lock_persona_yaml(conn, _PERSONA)))
+            document["identity"]["role"] = "harbour master"
+            conn.execute(
+                update(personas_t)
+                .where(personas_t.c.id == _PERSONA)
+                .values(yaml=yaml.safe_dump(document))
+            )
+
+    editor = threading.Thread(target=_edit)
+    monkeypatch.setattr(persona_service, "_fingerprint", _pause)
+    editor.start()
+    with engine.begin() as conn:
+        persona_service.set_hologram(
+            conn, persona_id=_PERSONA, hologram=PersonaHologram(figure="oak"), replaces="none"
+        )
+    editor.join(timeout=20)
+    identity = _stored(engine)["identity"]
+    assert (identity["role"], identity["hologram"]) == ("harbour master", {"figure": "oak"})

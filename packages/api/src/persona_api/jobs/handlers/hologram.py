@@ -11,6 +11,7 @@ was asked to replace, so a job that runs again after its write finds another one
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal
 
 from persona.errors import PermanentJobError, PersonaError
@@ -82,12 +83,50 @@ def hologram_queue_available(*, job_queue: object | None, in_process_worker: obj
 
 
 class HologramDesignHandler:
-    """Designs and stores one hologram; fails the job with the error's type only."""
+    """Designs and stores one hologram; fails the job with the error's type only.
 
-    def __init__(self, *, backend: ChatBackend) -> None:
+    A design can hold a worker slot for minutes, so this worker makes at most
+    ``MAX_AT_ONCE`` and one per user. A job over that ends at once and queues itself again for
+    a little later, so it waits without a slot. The queue's own claim limits cover all job
+    types together and cannot say this for one type.
+
+    With ``enabled`` false every job ends here, without a model call and without a failure.
+    """
+
+    MAX_AT_ONCE = 2
+    WAIT_S = 30
+
+    def __init__(self, *, backend: ChatBackend, queue: JobQueue, enabled: bool = True) -> None:
         self._backend = backend
+        self._queue = queue
+        self._enabled = enabled
+        self._owners: set[str] = set()
 
     async def handle(self, payload: HologramDesignPayload, context: JobContext) -> None:
+        if not self._enabled:
+            _log.info("hologram design skipped: switched off", persona_id=payload.persona_id)
+            return
+        owner_id = context.owner_id
+        if owner_id in self._owners or len(self._owners) >= self.MAX_AT_ONCE:
+            self._wait(payload, context)
+            return
+        self._owners.add(owner_id)
+        try:
+            await self._make(payload, context)
+        finally:
+            self._owners.discard(owner_id)
+
+    def _wait(self, payload: HologramDesignPayload, context: JobContext) -> None:
+        """Queue the same design again for later. The key names this job, so once per job."""
+        self._queue.enqueue(
+            type=HOLOGRAM_JOB_TYPE,
+            owner_id=context.owner_id,
+            payload=payload.model_dump(exclude_defaults=True),
+            idempotency_key=f"{_key(payload)}:after:{context.job_id}",
+            scheduled_at=datetime.now(UTC) + timedelta(seconds=self.WAIT_S),
+        )
+
+    async def _make(self, payload: HologramDesignPayload, context: JobContext) -> None:
         # No context.meter and no billing: the user is never charged for a hologram.
         try:
             await hologram_design_service.make_hologram(
@@ -115,13 +154,15 @@ def _warn(persona_id: str, exc: Exception) -> None:
     )
 
 
-def register_hologram_handler(registry: JobRegistry, *, backend: ChatBackend) -> None:
+def register_hologram_handler(
+    registry: JobRegistry, *, backend: ChatBackend, queue: JobQueue, enabled: bool = True
+) -> None:
     """Register the handler. Two runs at most: each can cost two long model calls."""
     registry.register(
         JobTypeSpec(
             type=HOLOGRAM_JOB_TYPE,
             payload_model=HologramDesignPayload,
-            handler=HologramDesignHandler(backend=backend),
+            handler=HologramDesignHandler(backend=backend, queue=queue, enabled=enabled),
             idempotency_key=_key,
             retry=RetryPolicy(max_attempts=2),
             lease=MEDIUM_LEASE,

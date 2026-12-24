@@ -6,7 +6,8 @@ result must pass the persona schema (:class:`~persona.schema.persona.HologramDes
 
 The user is NEVER charged for this: no billing row and no credits, on any plan. That is why
 nothing here takes a credits policy and why the backend is composed unmetered. The limits
-instead are one design at a time per persona and the authoring rate limit on the route.
+instead are one design at a time per persona, a number of designs per user and day
+(:class:`HologramDailyCap`) and the authoring rate limit on the route.
 
 Failures are logged by their type only. Persona text never reaches a log or a job's error.
 """
@@ -17,7 +18,8 @@ import asyncio
 import json
 import math
 import time
-from datetime import UTC, datetime
+from collections import OrderedDict
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from persona.errors import PersonaError
@@ -26,8 +28,12 @@ from persona.schema.conversation import ConversationMessage
 from persona.schema.persona import HologramDesign, HologramPart, PersonaHologram
 from pydantic import ValidationError
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from persona_api.db.models import personas as personas_t
+from persona_api.db.models import rate_limit_buckets
+from persona_api.errors import RateLimitExceededError
 from persona_api.services import persona_service
 from persona_api.services.authoring_parse import strip_fences
 from persona_api.services.model_override import build_override_backend
@@ -45,6 +51,7 @@ if TYPE_CHECKING:
 __all__ = [
     "EXAMPLES",
     "HologramDesignError",
+    "HologramDailyCap",
     "InlineDesigns",
     "build_design_messages",
     "design_hologram",
@@ -415,6 +422,8 @@ def _why(exc: ValidationError) -> str:
 def parse_design(text: str) -> HologramDesign:
     """Read a model's reply into a design, repairing what is harmless.
 
+    The parts come out in their canonical form (:func:`persona_service.canonical_part`).
+
     Raises:
         HologramDesignError: There is no design in the reply, or fewer than three of its
             parts can be drawn. The message says why.
@@ -426,7 +435,8 @@ def parse_design(text: str) -> HologramDesign:
         if len(parts) == _MAX_PARTS:
             break
         try:
-            parts.append(HologramPart.model_validate(_repair_part(raw)))
+            part = HologramPart.model_validate(_repair_part(raw))
+            parts.append(HologramPart.model_validate(persona_service.canonical_part(part)))
         except ValidationError as exc:
             problems.append(f"part {number}: {_why(exc)}")
     if len(parts) < _MIN_PARTS:
@@ -555,18 +565,79 @@ async def make_hologram(
     return written
 
 
+class HologramDailyCap:
+    """How many designs a model may make for one user in a UTC day.
+
+    We pay for every design, so a loop of creates must end somewhere. The count is a row in
+    ``rate_limit_buckets``, whatever backend the request limiter runs on, so a restart does
+    not reset it and neither does deleting the persona. It counts designs started, also those
+    that fail, because those cost the same.
+    """
+
+    _BUCKET = "hologram_day"
+
+    def __init__(
+        self,
+        engine: Engine,
+        *,
+        per_day: int,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
+        self._engine = engine
+        self._per_day = per_day
+        self._clock = clock
+
+    def take(self, user_id: str) -> None:
+        """Count one design for ``user_id``. ``per_day`` 0 means no cap, and no count.
+
+        Raises:
+            RateLimitExceededError: The user had the day's designs already (429).
+        """
+        if self._per_day <= 0:
+            return
+        now = self._clock()
+        day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        with self._engine.begin() as conn:
+            insert = pg_insert if conn.dialect.name == "postgresql" else sqlite_insert
+            count = conn.execute(
+                insert(rate_limit_buckets)
+                .values(user_id=user_id, endpoint=self._BUCKET, window_start=day, request_count=1)
+                .on_conflict_do_update(
+                    index_elements=["user_id", "endpoint", "window_start"],
+                    set_={"request_count": rate_limit_buckets.c.request_count + 1},
+                )
+                .returning(rate_limit_buckets.c.request_count)
+            ).scalar_one()
+        if count > self._per_day:
+            tomorrow = day + timedelta(days=1)
+            msg = "you have made as many holograms as one day allows; try again tomorrow"
+            raise RateLimitExceededError(
+                msg,
+                context={
+                    "limit": str(self._per_day),
+                    "remaining": "0",
+                    "reset": str(int(tomorrow.timestamp())),
+                    "retry_after": str(max(1, int((tomorrow - now).total_seconds()))),
+                },
+            )
+
+
 class InlineDesigns:
     """The designs this process is making in the request path, one per persona.
 
-    Only used where no worker consumes the durable queue. An entry older than the longest a
-    design can take is ignored, so one whose task never ran cannot block its persona.
+    Only used where no worker consumes the durable queue, so it also remembers which design
+    failed: there is no job row to read that from. Both memories are bounded, oldest out
+    first. An entry older than the longest a design can take is ignored, so one whose task
+    never ran cannot block its persona.
     """
 
     _STALE_AFTER_S = DESIGN_TIMEOUT_S + 120.0
+    _MOST = 500
 
     def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
         self._clock = clock
-        self._started: dict[str, float] = {}
+        self._started: OrderedDict[str, float] = OrderedDict()
+        self._failed: OrderedDict[str, str] = OrderedDict()
 
     def active(self, persona_id: str) -> bool:
         """Whether a design for this persona is being made here."""
@@ -574,11 +645,26 @@ class InlineDesigns:
         return started is not None and self._clock() - started < self._STALE_AFTER_S
 
     def claim(self, persona_id: str) -> bool:
-        """Start one; ``False`` when one is already being made."""
+        """Start one; ``False`` when one is already being made. Forgets an earlier failure."""
         if self.active(persona_id):
             return False
+        self._failed.pop(persona_id, None)
+        self._started.pop(persona_id, None)
         self._started[persona_id] = self._clock()
+        if len(self._started) > self._MOST:
+            self._started.popitem(last=False)
         return True
+
+    def fail(self, persona_id: str, *, replaces: str) -> None:
+        """The design failed; ``replaces`` is the hologram it was to replace."""
+        self._failed.pop(persona_id, None)
+        self._failed[persona_id] = replaces
+        if len(self._failed) > self._MOST:
+            self._failed.popitem(last=False)
+
+    def failed(self, persona_id: str, *, stored: str) -> bool:
+        """Whether the last design failed and the persona still has the hologram from then."""
+        return self._failed.get(persona_id) == stored
 
     def release(self, persona_id: str) -> None:
         """The design ended, however it ended."""

@@ -26,7 +26,7 @@ from persona.language_capability import serviceability_warning
 from persona.logging import get_logger
 from persona.registry import PersonaRegistry
 from persona.schema.defaults import ensure_default_capabilities
-from persona.schema.persona import Persona, PersonaHologram
+from persona.schema.persona import HologramPart, Persona, PersonaHologram
 from persona.schema.safety import SAFETY_CONSTRAINT, ensure_safety_constraint
 from persona.stores import (
     EpisodicStore,
@@ -59,6 +59,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "NO_HOLOGRAM",
+    "canonical_part",
     "create_persona",
     "default_embedder",
     "delete_persona",
@@ -725,10 +726,39 @@ def hologram_from_yaml(yaml_str: str) -> PersonaHologram | None:
         return None
 
 
+def canonical_part(part: HologramPart) -> dict[str, object]:
+    """The one way a part is written down, whatever way it was spelled.
+
+    ``at`` always, ``thick`` on every tube, and every other field only when it says something:
+    no turn of zeros, no normal glow, no single repeat, and no size where the shape has none.
+    The web writes the same (``storedDesign`` in ``lib/hologram/design.ts``): change both or
+    neither. ``+ 0.0`` turns a minus zero into a zero.
+    """
+    written: dict[str, object] = {"shape": part.shape, "at": [n + 0.0 for n in part.at]}
+    if part.profile is not None:
+        written["profile"] = [[n + 0.0 for n in point] for point in part.profile]
+    elif part.path is not None:
+        written["path"] = [[n + 0.0 for n in point] for point in part.path]
+        written["thick"] = 0.02 if part.thick is None else part.thick
+    elif part.size is not None:
+        written["size"] = list(part.size)
+    if part.turn is not None and any(part.turn):
+        written["turn"] = [n + 0.0 for n in part.turn]
+    if part.glow != 1:
+        written["glow"] = part.glow
+    if part.mirror:
+        written["mirror"] = True
+    if part.around > 1:
+        written["around"] = part.around
+    if part.move is not None:
+        written["move"] = part.move
+    return written
+
+
 def hologram_fingerprint(yaml_str: str) -> str:
     """Which hologram the document names, as a short value that can be compared later.
 
-    Read through the schema first, so the same design written another way (``1`` for ``1.0``,
+    Taken from the canonical form, so the same design written another way (``1`` for ``1.0``,
     a default spelled out) has the same fingerprint and an unrelated save is not mistaken for
     a new choice.
     """
@@ -748,11 +778,8 @@ def _fingerprint(identity: dict[str, object]) -> str:
     elif hologram.design is None:
         canonical = hologram.figure
     else:
-        # Field by field, not model_dump: a dump leaves out unset fields.
-        parts = [
-            [getattr(part, f) for f in type(part).model_fields] for part in hologram.design.parts
-        ]
-        canonical = json.dumps([hologram.figure, hologram.design.name, parts])
+        parts = [canonical_part(part) for part in hologram.design.parts]
+        canonical = json.dumps([hologram.figure, hologram.design.name.strip(), parts])
     return hashlib.sha256(canonical.encode()).hexdigest()[:32]
 
 

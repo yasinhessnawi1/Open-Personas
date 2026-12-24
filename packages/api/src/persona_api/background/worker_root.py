@@ -860,7 +860,8 @@ def build_worker_registry(
             file_storage_present=file_storage is not None,
         )
     # Hologram designs (Spec HG0). Registered always, like titles: this worker has models by
-    # the time it gets here, and the routes enqueue only when the type is registered.
+    # the time it gets here, and the routes enqueue only when the type is registered. Switched
+    # off, the handler ends each queued job without a model call.
     register_hologram_handler(
         registry,
         backend=hologram_backend(
@@ -869,6 +870,8 @@ def build_worker_registry(
             paid_tier_registry=tier_registry,
             free_tier_registry=free_tier_registry,
         ),
+        queue=JobQueue(rls_engine),
+        enabled=config.hologram_generation_enabled,
     )
     # R9-284: the persona erase tenant, on the engine that sees every tenant's rows (the api's
     # persona_platform engine on hosted, the community engine there). Without one it is not

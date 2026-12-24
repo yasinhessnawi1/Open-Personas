@@ -1,6 +1,7 @@
-"""A made hologram through the real queue, worker, row lock and row security (Spec HG0).
+"""A made hologram through the real queue, worker and row security, and its race (Spec HG0).
 
-The model is a fake; everything between the route and the stored YAML is real.
+The model is a fake; everything between the route and the stored YAML is real. The first test
+runs one thing at a time and says nothing about the row lock; the second one is about it.
 """
 
 # ruff: noqa: ANN401, ARG001, ARG002 - fixtures and protocol args
@@ -9,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import threading
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
@@ -21,9 +23,10 @@ from persona_api.app import create_app
 from persona_api.auth import AuthenticatedUser
 from persona_api.config import APIConfig
 from persona_api.jobs.handlers.hologram import HOLOGRAM_JOB_TYPE, register_hologram_handler
+from persona_api.jobs.queue import JobQueue
 from persona_api.jobs.worker import Worker
 from persona_api.middleware.rls_context import make_rls_engine
-from persona_api.services import hologram_design_service
+from persona_api.services import hologram_design_service, persona_service
 from sqlalchemy import create_engine, text
 
 if TYPE_CHECKING:
@@ -117,10 +120,10 @@ def _auth(user: str = _USER) -> dict[str, str]:
 
 def _run_worker(dispatch: Engine, backend: _Backend) -> int:
     registry = JobRegistry()
-    register_hologram_handler(registry, backend=backend)  # type: ignore[arg-type]
     rls_engine = create_engine(
         os.environ["APP_DATABASE_URL"].replace("+asyncpg", "+psycopg"), pool_pre_ping=True
     )
+    register_hologram_handler(registry, backend=backend, queue=JobQueue(rls_engine))  # type: ignore[arg-type]
     try:
         worker = Worker(
             dispatch_engine=dispatch, rls_engine=rls_engine, registry=registry, worker_id="w-holo"
@@ -177,3 +180,47 @@ def test_a_hologram_is_made_after_create_and_again_when_asked(
             {"o": _USER},
         ).scalar_one()
     assert spent == 0
+
+
+def test_a_save_that_races_the_design_keeps_both(
+    client: TestClient,
+    migrated_engine: Engine,
+    backend: _Backend,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The row lock: a PATCH sent while the design is being written waits for that write.
+
+    The write is held between its read and its update. Without the lock the PATCH commits in
+    that gap and the design then writes the old document over it, so the new role is lost.
+    """
+    created = client.post("/v1/personas", json={"yaml": _YAML}, headers=_auth())
+    url = f"/v1/personas/{created.json()['id']}"
+    edited = _YAML.replace("lighthouse keeper", "harbour master")
+    answers: list[int] = []
+    waited: list[bool] = []
+    writing = threading.Event()
+
+    def _patch() -> None:
+        writing.wait(timeout=30)
+        answers.append(client.patch(url, json={"yaml": edited}, headers=_auth()).status_code)
+
+    editor = threading.Thread(target=_patch)
+    real = persona_service._fingerprint  # noqa: SLF001
+    calls: list[int] = []
+
+    def _hold(identity: dict[str, object]) -> str:
+        calls.append(1)
+        if len(calls) == 2:  # the check before the model is the first, the locked one this
+            writing.set()
+            editor.join(timeout=3)
+            waited.append(not answers)
+        return real(identity)
+
+    monkeypatch.setattr(persona_service, "_fingerprint", _hold)
+    editor.start()
+    assert _run_worker(migrated_engine, backend) == 1
+    editor.join(timeout=30)
+    assert waited == [True]
+    assert answers == [200]
+    stored = yaml.safe_load(client.get(url, headers=_auth()).json()["yaml"])
+    assert stored["identity"]["role"] == "harbour master"

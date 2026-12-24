@@ -463,8 +463,10 @@ class APIConfig(BaseSettings):
         default=True, validation_alias="PERSONA_API_AVATAR_GENERATION_ENABLED"
     )
     # Whether a language model makes 3D holograms from personas' identities. Off: a new
-    # persona gets none, asking for one answers 503, and stored ones keep showing. The user
-    # is never charged for a hologram, on or off.
+    # persona gets none, asking for one answers 503, a queued job ends without a model call,
+    # and stored ones keep showing. The user is never charged for a hologram, on or off.
+    # Code from before ``figure: made`` cannot load a persona that has one, so a deployment
+    # turns this on only when voice and its rollback image know it (deploy/server/RUNBOOK.md).
     hologram_generation_enabled: bool = Field(
         default=True, validation_alias="PERSONA_API_HOLOGRAM_GENERATION_ENABLED"
     )
@@ -475,6 +477,11 @@ class APIConfig(BaseSettings):
     # it, free users included, and still charge nobody. Unset: the tier above. A value that
     # cannot be used is logged and the tier is used.
     hologram_model: str | None = Field(default=None, validation_alias="PERSONA_HOLOGRAM_MODEL")
+    # Designs started per user and UTC day, after a create and on request together. We pay for
+    # them, so this is what stops a loop of creates. 0 means no limit.
+    hologram_daily_limit: int = Field(
+        default=20, ge=0, validation_alias="PERSONA_API_HOLOGRAM_DAILY_LIMIT"
+    )
 
     # Spec K2 (T8d) — the synthesis-pipeline activation flags. The deploy is a
     # single uvicorn process (D-08-5), so the durable A0 worker + A1 scheduler tick
