@@ -32,7 +32,11 @@ from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from persona.auth import make_jwks_verifier
-from persona.errors import MemoryOwnerMissingError, PersonaNotFoundError
+from persona.errors import (
+    MemoryOwnerMissingError,
+    PersonaNotFoundError,
+    SigningKeysUnavailableError,
+)
 from persona.logging import get_logger
 from pydantic import BaseModel, Field
 from starlette.requests import Request
@@ -78,7 +82,6 @@ _CLAUDE_ORIGINS = ("https://claude.ai", "https://claude.com")
 _MAX_BODY_BYTES = 1024 * 1024
 _MAX_EARLIER_TURNS = 40
 _MAX_TEXT = 16_000
-_MAX_FACTS = 10
 _MAX_FACT = 500
 _JWKS_TIMEOUT_S = 5.0
 _USER_KEY = "persona_api.mcp_user_id"
@@ -281,14 +284,16 @@ def _build_server(
         facts: Annotated[
             list[Annotated[str, Field(min_length=1, max_length=_MAX_FACT)]],
             Field(
-                max_length=_MAX_FACTS,
+                max_length=service.MAX_FACTS,
                 description="Facts worth remembering from this turn, one short sentence each.",
             ),
         ] = [],  # noqa: B006 - read only, and the schema shows it as the default
     ) -> SavedTurnResult:
         """Save one finished turn to the persona's memory.
 
-        A turn id is stored once. Saving it again changes nothing and returns already_saved.
+        A turn id is stored once. Saving it again changes nothing and returns already_saved,
+        also when the user has deleted the turn since. If this call fails, the turn may not be
+        saved: tell the user, or call again with the same turn_id.
         """
         user_id = _user_of(ctx)
 
@@ -296,6 +301,7 @@ def _build_server(
             limiter.check(user_id, SAVE_RATE_LIMIT_KEY)
             return service.save_turn(
                 factory,
+                engine=engine,
                 owner_id=user_id,
                 persona_id=persona_id,
                 conversation_id=conversation_id,
@@ -353,6 +359,13 @@ class _McpEndpoint:
         """The answer that ends the request here, or ``None`` with the user on the scope."""
         try:
             user = await self._owners.resolve(request, verify)
+        except SigningKeysUnavailableError:
+            # Nothing is wrong with the token, so a 401 would send the person to sign in again.
+            return JSONResponse(
+                {"error": "unavailable", "detail": "sign-in cannot be checked now, try again"},
+                status_code=503,
+                headers={"Retry-After": "10"},
+            )
         except AuthenticationError:
             challenge = self._challenge
             if request.headers.get("Authorization"):

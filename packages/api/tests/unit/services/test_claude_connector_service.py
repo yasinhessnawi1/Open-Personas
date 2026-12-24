@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from contextlib import nullcontext
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from persona.schema.chunks import PersonaChunk, WriteSource
-from persona.stores.engine import CLAUDE_CONNECTOR_CHUNK_SOURCE
+from persona.stores.connector_chunks import (
+    CLAUDE_CONNECTOR_CHUNK_SOURCE,
+    CLAUDE_CONNECTOR_FACT_SOURCE,
+)
 from persona_api.services import claude_connector_service as service
 from persona_runtime.turn_preparer import PreparedTurn
 
@@ -24,12 +28,41 @@ class _Store:
         self.rows |= {c.id: c for c in chunks}
         return True
 
+    def remove_documents(self, persona_id: str, ids: list[str]) -> None:  # noqa: ARG002
+        for chunk_id in ids:
+            self.rows.pop(chunk_id, None)
+
+
+class _Marks:
+    """The engine, as far as the marks of deleted turns go."""
+
+    def __init__(self) -> None:
+        self.marked: set[str] = set()
+
+    def begin(self) -> Any:  # noqa: ANN401
+        return nullcontext(self)
+
+    connect = begin
+
+    def execute(self, _stmt: object, rows: list[dict[str, str]]) -> None:
+        self.marked |= {row["conversation_id"] for row in rows}
+
+
+@pytest.fixture(autouse=True)
+def _is_forgotten(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        service,
+        "is_forgotten",
+        lambda conn, *, conversation_id, **_: conversation_id in conn.marked,
+    )
+
 
 class _Factory:
     """One shared store, so an id that two people could share would show."""
 
     def __init__(self) -> None:
         self.store = _Store()
+        self.marks = _Marks()
         self.prepared: list[tuple[str, Sequence[tuple[str, str]]]] = []
 
     def episodic_store_for(self, persona_id: str) -> _Store:  # noqa: ARG002
@@ -45,6 +78,7 @@ class _Factory:
 
 def _save(factory: _Factory, **changes: object) -> bool:
     values: dict[str, object] = {
+        "engine": factory.marks,
         "owner_id": "u1",
         "persona_id": "p1",
         "conversation_id": "c1",
@@ -68,7 +102,10 @@ def test_a_turn_is_one_chunk_and_one_per_fact() -> None:
     assert turn.provenance.source is WriteSource.SYSTEM
     assert {f.provenance.source for f in facts if f.provenance} == {WriteSource.PERSONA_SELF}
     assert len({c.metadata["conversation_id"] for c in (turn, *facts)}) == 1
-    assert {c.metadata["source"] for c in (turn, *facts)} == {CLAUDE_CONNECTOR_CHUNK_SOURCE}
+    assert turn.metadata["source"] == CLAUDE_CONNECTOR_CHUNK_SOURCE
+    assert {c.metadata["source"] for c in facts} == {CLAUDE_CONNECTOR_FACT_SOURCE}
+    assert [service.turn_id_of(c.id) for c in (turn, *facts)] == [turn.id] * 3
+    assert service.fact_ids(turn.id)[:2] == [f.id for f in facts]
     assert all(c.id.startswith("p1::episodic::") for c in (turn, *facts))
 
 
@@ -139,3 +176,57 @@ def test_a_prepared_message_loses_only_what_postgres_refuses() -> None:
         earlier=[("user", "Hi\x00")],
     )
     assert factory.prepared == [("One\n\nTwo ", [("user", "Hi")])]
+
+
+def _forget(factory: _Factory, *ids: str) -> None:
+    service.forget_chunks(
+        factory.store,  # type: ignore[arg-type]
+        factory.marks,  # type: ignore[arg-type]
+        owner_id="u1",
+        persona_id="p1",
+        chunk_ids=ids,
+    )
+
+
+def test_a_deleted_turn_takes_its_facts_and_stays_deleted() -> None:
+    factory = _Factory()
+    _save(factory)
+    _forget(factory, next(iter(factory.store.rows)))
+    assert not factory.store.rows
+
+    # A late retry is refused before it writes, not stored and taken away again.
+    factory.store.write_once = None  # type: ignore[assignment, method-assign]
+    assert _save(factory) is False
+    assert not factory.store.rows
+
+
+def test_a_deleted_fact_goes_alone_and_stays_deleted() -> None:
+    factory = _Factory()
+    _save(factory)
+    turn, first, second = factory.store.rows
+    _forget(factory, first)
+    assert list(factory.store.rows) == [turn, second]
+    assert not factory.marks.marked
+    assert _save(factory) is False
+    assert list(factory.store.rows) == [turn, second]
+
+
+def test_a_delete_while_a_retry_is_writing_wins() -> None:
+    factory = _Factory()
+    write = factory.store.write_once
+
+    def deleted_meanwhile(persona_id: str, chunks: list[PersonaChunk]) -> bool:
+        _forget(factory, chunks[0].id)
+        return write(persona_id, chunks)
+
+    factory.store.write_once = deleted_meanwhile  # type: ignore[method-assign]
+    assert _save(factory) is False
+    assert not factory.store.rows
+
+
+def test_an_ordinary_memory_is_forgotten_without_a_mark() -> None:
+    factory = _Factory()
+    _save(factory)
+    _forget(factory, "p1::episodic::0198")
+    assert len(factory.store.rows) == 3  # noqa: PLR2004
+    assert not factory.marks.marked

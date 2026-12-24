@@ -25,9 +25,10 @@ Per-spec entries are added by the close-out phase of each spec.
 - **A page on claude.ai can talk as your persona.** Open Persona can be added to Claude as a
   custom connector. You sign in with your own account, the page gets the persona's instructions
   with what it remembers, Claude answers on your own plan, and the turn is saved to the
-  persona's memory. No credits are used and no model is called on our side. These turns are not
-  summarised, are not added to the knowledge graph and are not in your chat list; you find them
-  in the persona's memory. Off by default, hosted edition only
+  persona's memory. Preparing and saving a turn uses no credits and calls no model on our side.
+  These turns are not summarised, are not added to the knowledge graph and are not in your chat
+  list. You find them under Memory, Episodic, marked "Saved from Claude", and can delete a turn
+  with its facts or one fact; a deleted turn does not come back. Off by default, hosted edition only
   (`PERSONA_API_MCP_SERVER_ENABLED`).
 - **A persona's hologram can be made from who it is.** When a new persona names no hologram, a
   language model picks one thing that fits it (a lighthouse, an owl, a soup pot) and describes

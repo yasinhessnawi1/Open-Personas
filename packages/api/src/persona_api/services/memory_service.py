@@ -21,6 +21,11 @@ from persona.graph.merge import RESTATED_REASON
 from persona.graph.models import LinkType, NodeProvenance, TypedLink, make_edge_id
 from persona.graph.retrieval import HybridRetriever
 from persona.logging import get_logger
+from persona.stores.connector_chunks import (
+    CLAUDE_CONNECTOR_CHUNK_SOURCE,
+    CLAUDE_CONNECTOR_SOURCES,
+    recent_with_sources,
+)
 from persona.stores.episodic import EpisodicStore
 from pydantic import Field, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -42,7 +47,7 @@ from persona_api.schemas.responses import (
     MemoryWindowResponse,
     PersonaMemoryItem,
 )
-from persona_api.services import persona_service
+from persona_api.services import claude_connector_service, persona_service
 from persona_api.services.persona_service import persona_name_from_yaml
 
 if TYPE_CHECKING:
@@ -56,6 +61,9 @@ if TYPE_CHECKING:
     from sqlalchemy import Engine
 
 _LOG = get_logger("services.memory")
+
+#: How many connector chunks (turns and facts) the episodic browser lists without a search.
+_CONNECTOR_WINDOW = 1000
 
 # Provisional window sizes (K5-D-2 — B1-tuned; config later).
 _SEED_LIMIT = 200
@@ -779,7 +787,50 @@ def forget(
             continue
         by_persona.setdefault(persona_id, []).append(chunk_id)
     for persona_id, chunk_ids in by_persona.items():
-        store.remove_documents(persona_id, chunk_ids)
+        claude_connector_service.forget_chunks(
+            store, rls_engine, owner_id=owner_id, persona_id=persona_id, chunk_ids=chunk_ids
+        )
+
+
+def _connector_entries(chunks: Sequence[PersonaChunk]) -> dict[str, EpisodicGistView]:
+    """Browser entries for turns saved through the Claude connector, by chunk id.
+
+    Nothing summarises these turns, so no gist covers them. The turn stands where a gist would,
+    with its facts as its members. Each chunk's id leads to the entry it is shown in.
+    """
+    by_id = {c.id: c for c in chunks}
+    facts: dict[str, list[str]] = {}
+    for chunk_id in by_id:
+        turn = claude_connector_service.turn_id_of(chunk_id)
+        if turn is not None and turn != chunk_id and turn in by_id:
+            facts.setdefault(turn, []).append(chunk_id)
+    entries: dict[str, EpisodicGistView] = {}
+    for turn_or_fact, chunk in by_id.items():
+        turn = claude_connector_service.turn_id_of(turn_or_fact)
+        if turn != turn_or_fact and turn in by_id:
+            continue
+        entry = EpisodicGistView(
+            id=chunk.id,
+            text=chunk.text,
+            member_ids=sorted(facts.get(chunk.id, [])),
+            created_at=chunk.created_at,
+            source=CLAUDE_CONNECTOR_CHUNK_SOURCE,
+        )
+        entries.update(dict.fromkeys((chunk.id, *entry.member_ids), entry))
+    return entries
+
+
+def _connector_entries_for(
+    backend: Backend, persona_id: str, hits: Sequence[PersonaChunk]
+) -> dict[str, EpisodicGistView]:
+    """The entries of the connector turns that ``hits`` belong to."""
+    turns = {claude_connector_service.turn_id_of(c.id) for c in hits} - {None}
+    ids = [i for turn in turns if turn for i in (turn, *claude_connector_service.fact_ids(turn))]
+    if not ids:
+        return {}
+    return _connector_entries(
+        backend.get_by_ids(persona_id=persona_id, store_kind="episodic", ids=ids)
+    )
 
 
 def episodic_window(
@@ -795,7 +846,10 @@ def episodic_window(
     No ``q``: every gist for the persona, newest-first. With ``q``: a semantic search
     over the RAW layer (``episodic.query`` — the exact recall method the chat/voice
     loop calls), reported at gist granularity by resolving each hit to its covering
-    gist (``pyramid.covering_gists``), deduplicated in hit order. A raw hit with no
+    gist (``pyramid.covering_gists``), deduplicated in hit order. A turn saved through the
+    Claude connector has no gist and is its own entry, marked by ``source``, with its facts as
+    members; the newest :data:`_CONNECTOR_WINDOW` chunks of these are listed, and a search
+    reaches all of them. Any other raw hit with no
     covering gist yet (not consolidated) has no browser entry — the browser is
     gist-layer by default (D-K11-5, for scale); the standalone raw layer is reached
     via drill-down (``GET .../members``), not via this window.
@@ -804,28 +858,35 @@ def episodic_window(
     process-shared embedder applies (mirrors :func:`forget_preview`'s D-K11-8 rationale).
     """
     store = EpisodicStore(backend=memory_backend, audit_logger=audit_logger)
-    gists: list[PersonaChunk]
+    entries: list[EpisodicGistView] = []
     if q:
         hits = store.query(persona_id, q, top_k)
         covering = store.pyramid.covering_gists(persona_id, [c.id for c in hits])
+        connector = _connector_entries_for(memory_backend, persona_id, hits)
         seen: set[str] = set()
-        gists = []
         for chunk in hits:
             gist = covering.get(chunk.id)
-            if gist is None or gist.id in seen:
+            entry = connector.get(chunk.id) if gist is None else _gist_entry(gist)
+            if entry is None or entry.id in seen:
                 continue
-            seen.add(gist.id)
-            gists.append(gist)
+            seen.add(entry.id)
+            entries.append(entry)
     else:
-        gists = sorted(store.pyramid.gists(persona_id), key=lambda g: g.created_at, reverse=True)
-    return EpisodicWindowResponse(
-        available=True,
-        gists=[
-            EpisodicGistView(
-                id=g.id, text=g.text, member_ids=list(g.member_ids), created_at=g.created_at
-            )
-            for g in gists
-        ],
+        saved = recent_with_sources(
+            memory_backend,
+            persona_id=persona_id,
+            sources=CLAUDE_CONNECTOR_SOURCES,
+            limit=_CONNECTOR_WINDOW,
+        )
+        by_id = {e.id: e for e in _connector_entries(saved).values()}
+        entries = [*map(_gist_entry, store.pyramid.gists(persona_id)), *by_id.values()]
+        entries.sort(key=lambda e: e.created_at, reverse=True)
+    return EpisodicWindowResponse(available=True, gists=entries)
+
+
+def _gist_entry(gist: PersonaChunk) -> EpisodicGistView:
+    return EpisodicGistView(
+        id=gist.id, text=gist.text, member_ids=list(gist.member_ids), created_at=gist.created_at
     )
 
 
@@ -841,8 +902,18 @@ def episodic_members(
     ``persona_id``) — the route never errors on a stale/foreign gist id, it just
     shows nothing (mirrors :meth:`persona.stores.pyramid.EpisodicPyramid.drill`).
     """
-    store = EpisodicStore(backend=memory_backend, audit_logger=audit_logger)
-    members = store.pyramid.drill(persona_id, gist_id)
+    if claude_connector_service.turn_id_of(gist_id) == gist_id:
+        members = sorted(
+            memory_backend.get_by_ids(
+                persona_id=persona_id,
+                store_kind="episodic",
+                ids=claude_connector_service.fact_ids(gist_id),
+            ),
+            key=lambda c: c.id,
+        )
+    else:
+        store = EpisodicStore(backend=memory_backend, audit_logger=audit_logger)
+        members = store.pyramid.drill(persona_id, gist_id)
     return EpisodicMembersResponse(
         members=[EpisodicMemberView(id=m.id, text=m.text, created_at=m.created_at) for m in members]
     )
@@ -854,6 +925,8 @@ def episodic_delete(
     persona_id: str,
     chunk_id: str,
     *,
+    rls_engine: Engine,
+    owner_id: str,
     is_gist: bool,
 ) -> bool:
     """Delete one episodic node in the browser (Spec K11, D-K11-6).
@@ -862,6 +935,8 @@ def episodic_delete(
     covering gist, K8-D-14). A **gist** deletes its cluster's raw members via
     ``remove_documents(gist.member_ids)`` — the cascade then removes the gist
     itself, so the browser never leaves an orphaned gist pointing at nothing.
+    A turn saved through the Claude connector stands as an entry without being a gist: it goes
+    with its facts, whichever way ``is_gist`` is set.
     Concept-graph facts are untouched either way (D-K11-6: episodic-initiated
     deletes do not reach the concept graph — facts are managed in the concept view).
 
@@ -870,7 +945,7 @@ def episodic_delete(
     :func:`delete`'s ``bool`` return for the K5 ``delete_node`` route.
     """
     store = EpisodicStore(backend=memory_backend, audit_logger=audit_logger)
-    if is_gist:
+    if is_gist and claude_connector_service.turn_id_of(chunk_id) is None:
         gist = next((g for g in store.pyramid.gists(persona_id) if g.id == chunk_id), None)
         if gist is None:
             return False
@@ -885,7 +960,9 @@ def episodic_delete(
     )
     if not existing:
         return False
-    store.remove_documents(persona_id, [chunk_id])
+    claude_connector_service.forget_chunks(
+        store, rls_engine, owner_id=owner_id, persona_id=persona_id, chunk_ids=[chunk_id]
+    )
     return True
 
 

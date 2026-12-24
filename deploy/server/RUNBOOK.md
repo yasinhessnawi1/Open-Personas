@@ -895,6 +895,7 @@ Then set the flag, check that the three `PERSONA_API_MCP_SERVER_*` addresses in 
 right, and restart the api. It refuses to start when one is missing. Check from outside:
 
 ```bash
+# on the PC
 curl -s https://api.openpersonas.si/.well-known/oauth-protected-resource/mcp
 curl -si -X POST https://api.openpersonas.si/mcp | grep -i -e '^HTTP' -e www-authenticate
 ```

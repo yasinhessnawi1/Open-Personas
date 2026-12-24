@@ -11,6 +11,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator  # noqa: TC003 - fixture signatures
 from typing import Any
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
@@ -22,11 +23,12 @@ from jose import jwt
 from jose.backends.cryptography_backend import CryptographyRSAKey
 from loguru import logger as _loguru_logger
 from persona.errors import PersonaNotFoundError
-from persona_api.app import create_app
+from persona_api.app import _build_rate_limiter, create_app
 from persona_api.config import APIConfig, Edition
 from persona_api.errors import (
     AccountErasedError,
     CloudConfigRefusedError,
+    RateLimitExceededError,
     register_exception_handlers,
 )
 from persona_api.mcp import server as mcp_server
@@ -43,6 +45,7 @@ _KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 _PEM = _KEY.private_bytes(
     serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
 ).decode()
+_REAL_ASYNC_CLIENT = httpx.AsyncClient
 _HEADERS = {"Accept": "application/json, text/event-stream"}
 
 
@@ -113,19 +116,19 @@ def factory() -> _Factory:
 def app(factory: _Factory, monkeypatch: pytest.MonkeyPatch) -> FastAPI:
     key = CryptographyRSAKey(_KEY.public_key(), algorithm="RS256").to_dict()
     keys = httpx.MockTransport(lambda _: httpx.Response(200, json={"keys": [{**key, "kid": "k"}]}))
-    real_client = httpx.AsyncClient
     monkeypatch.setattr(
-        mcp_server.httpx, "AsyncClient", lambda **kw: real_client(transport=keys, **kw)
+        mcp_server.httpx, "AsyncClient", lambda **kw: _REAL_ASYNC_CLIENT(transport=keys, **kw)
     )
     monkeypatch.setattr(
         claude_connector_service,
         "list_personas",
         lambda _engine: [{"id": "p1", "name": str(current_user_id.get()), "role": "r"}],
     )
+    monkeypatch.setattr(claude_connector_service, "is_forgotten", lambda *_, **__: False)
     config = _config()
     app = FastAPI(lifespan=lambda a: mcp_server.serve_mcp(a, factory))  # type: ignore[arg-type]
     app.state.config = config
-    app.state.rls_engine = object()
+    app.state.rls_engine = MagicMock()
     app.state.admin_engine = None
     app.state.rate_limiter = RateLimiter(InMemoryRateLimitStore(), default_limit=1000)
     register_exception_handlers(app)
@@ -256,6 +259,20 @@ def test_the_normal_api_refuses_a_connector_token(aud: str | None) -> None:
     api = TestClient(create_app(_config()), raise_server_exceptions=False)
     refused = api.get("/v1/personas", headers={"Authorization": f"Bearer {_token(aud=aud)}"})
     assert refused.status_code == 401  # noqa: PLR2004
+
+
+def test_keys_that_cannot_be_fetched_are_a_503_and_no_new_sign_in(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    down = httpx.MockTransport(lambda _: httpx.Response(500))
+    monkeypatch.setattr(
+        mcp_server.httpx, "AsyncClient", lambda **kw: _REAL_ASYNC_CLIENT(transport=down, **kw)
+    )
+    with TestClient(app, base_url="https://api.example.test") as client:
+        response = _rpc(client, "tools/list", {})
+    assert response.status_code == 503  # noqa: PLR2004
+    assert "www-authenticate" not in response.headers
+    assert "retry-after" in response.headers
 
 
 def test_a_first_sign_in_gets_a_users_row_and_an_erased_account_is_refused(
@@ -464,6 +481,16 @@ def test_a_malformed_call_is_not_quoted_in_the_log(
     ):
         _rpc(client, "tools/call", params)
     assert "my secret" not in caplog.text
+
+
+def test_the_app_limits_saves_like_chat_messages() -> None:
+    limiter = _build_rate_limiter(
+        _config(rate_limit_backend="memory", rate_limit_messages=2, rate_limit_default=1000), None
+    )
+    for _ in range(2):
+        limiter.check("u1", mcp_server.SAVE_RATE_LIMIT_KEY)
+    with pytest.raises(RateLimitExceededError):
+        limiter.check("u1", mcp_server.SAVE_RATE_LIMIT_KEY)
 
 
 def test_saving_has_its_own_limit(app: FastAPI, factory: _Factory) -> None:

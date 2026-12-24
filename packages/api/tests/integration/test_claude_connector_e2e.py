@@ -7,35 +7,48 @@ that fail the test when anything asks them for an answer.
 
 from __future__ import annotations
 
+import asyncio
 import os
 from concurrent.futures import ThreadPoolExecutor
-from typing import TYPE_CHECKING, Any
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, Any, TypeVar
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from persona.audit import MemoryAuditLogger
 from persona.auth import AuthenticatedUser
 from persona.backends import StreamChunk
 from persona.backends.types import ChatResponse, TokenUsage
+from persona.schema.chunks import PersonaChunk
 from persona.schema.conversation import Conversation
+from persona.stores import EpisodicStore
 from persona.stores.postgres import PostgresBackend
+from persona_api.background.worker_root import build_worker_registry
 from persona_api.config import APIConfig, Edition
 from persona_api.errors import register_exception_handlers
+from persona_api.jobs import JobQueue, Worker
+from persona_api.jobs.handlers.episodic_consolidation import enqueue_episodic_consolidation
 from persona_api.mcp import server as mcp_server
 from persona_api.middleware.rate_limit import InMemoryRateLimitStore, RateLimiter
 from persona_api.middleware.rls_context import current_user_id, make_rls_engine
+from persona_api.services import memory_service
 from persona_api.services.runtime_factory import RuntimeFactory
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError, IntegrityError
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator
+    from collections.abc import AsyncIterator, Callable, Iterator
     from pathlib import Path
 
     from persona.schema.conversation import ConversationMessage
+    from persona_api.schemas.responses import EpisodicGistView, EpisodicMemberView
     from sqlalchemy import Engine
     from tests.conftest import HashEmbedder384
 
 pytestmark = pytest.mark.integration
+
+_T = TypeVar("_T")
 
 _YAML = """\
 schema_version: "1.0"
@@ -289,28 +302,39 @@ def test_two_people_cannot_read_or_block_each_other(
     assert _chunks(migrated_engine, "p_bob") == ["USER: Hi.\nASSISTANT: Good to know."]
 
 
+def _insert_raw(engine: Engine, embedder: HashEmbedder384, chunks: list[tuple[str, str]]) -> bool:
+    token = current_user_id.set("alice")
+    try:
+        return PostgresBackend(engine=engine, embedder=embedder).insert_once(
+            persona_id="p_alice",
+            store_kind="episodic",
+            chunks=[
+                PersonaChunk(id=f"p_alice::episodic::{i}", text=words, created_at=datetime.now(UTC))
+                for i, words in chunks
+            ],
+        )
+    finally:
+        current_user_id.reset(token)
+
+
 def test_a_failed_save_stores_nothing(
     migrated_engine: Engine, app_engine: Engine, embedder: HashEmbedder384
 ) -> None:
-    """The last chunk breaks a rule of the table, so the first two must not stay either."""
-    from datetime import UTC, datetime
-
-    from persona.schema.chunks import PersonaChunk
-    from sqlalchemy.exc import DBAPIError
-
-    chunks = [
-        PersonaChunk(id=f"p_alice::episodic::x{n}", text=words, created_at=datetime.now(UTC))
-        for n, words in enumerate(["one", "two", "broken \x00"])
-    ]
-    token = current_user_id.set("alice")
-    try:
-        with pytest.raises((DBAPIError, ValueError)):
-            PostgresBackend(engine=app_engine, embedder=embedder).insert_once(
-                persona_id="p_alice", store_kind="episodic", chunks=chunks
-            )
-    finally:
-        current_user_id.reset(token)
+    """The claim is written first, so each failure after it has something to take back."""
+    # Text Postgres cannot hold, in the last chunk.
+    with pytest.raises((DBAPIError, ValueError)):
+        _insert_raw(app_engine, embedder, [("a", "one"), ("b", "two"), ("c", "broken \x00")])
     assert _chunks(migrated_engine, "p_alice") == []
+
+    # The id of a later chunk is taken: an error, never "saved" with that chunk skipped.
+    assert _insert_raw(app_engine, embedder, [("b", "already here")]) is True
+    with pytest.raises(IntegrityError):
+        _insert_raw(app_engine, embedder, [("a", "one"), ("b", "two")])
+    assert _chunks(migrated_engine, "p_alice") == ["already here"]
+
+    # The same claim goes through once nothing is in the way, so the failures were the reason.
+    assert _insert_raw(app_engine, embedder, [("a", "one"), ("d", "two")]) is True
+    assert _chunks(migrated_engine, "p_alice") == ["one", "already here", "two"]
 
 
 def test_twenty_turns_cost_nothing_and_leave_no_work(
@@ -353,3 +377,170 @@ async def test_our_own_chat_and_the_connector_share_one_memory(
         current_user_id.reset(token)
     assert "Lives in Oslo." in tiers.backend.system
     assert "Balto" in _instructions(client, "alice", "What is my cat called?")
+
+
+# --- the owner's own view of these turns ---------------------------------------------------
+
+
+def _as_alice(work: Callable[[], _T]) -> _T:
+    token = current_user_id.set("alice")
+    try:
+        return work()
+    finally:
+        current_user_id.reset(token)
+
+
+def test_a_saved_turn_can_be_seen_found_and_deleted_for_good(
+    client: TestClient, migrated_engine: Engine, app_engine: Engine, embedder: HashEmbedder384
+) -> None:
+    backend = PostgresBackend(engine=app_engine, embedder=embedder)
+    audit = MemoryAuditLogger()
+
+    def window(q: str | None = None) -> list[EpisodicGistView]:
+        return _as_alice(
+            lambda: memory_service.episodic_window(backend, audit, "p_alice", q=q)
+        ).gists
+
+    def members(turn: str) -> list[EpisodicMemberView]:
+        return _as_alice(
+            lambda: memory_service.episodic_members(backend, audit, "p_alice", turn)
+        ).members
+
+    def delete(chunk_id: str, *, is_gist: bool) -> bool:
+        return _as_alice(
+            lambda: memory_service.episodic_delete(
+                backend,
+                audit,
+                "p_alice",
+                chunk_id,
+                rls_engine=app_engine,
+                owner_id="alice",
+                is_gist=is_gist,
+            )
+        )
+
+    _save(client)
+    _save(client, turn_id="t2", message="Hi.", facts=[])
+    second, first = window()
+    assert first.source == second.source == "claude_connector"
+    assert "I moved to Oslo." in first.text
+    assert [m.text for m in members(first.id)] == ["Lives in Oslo.", "Moved this year."]
+    assert members(second.id) == []
+    # A hit on a fact leads to its turn, once.
+    assert sorted(e.id for e in window("Lives in Oslo.")) == sorted([first.id, second.id])
+
+    # One fact alone, and it stays away.
+    assert delete(members(first.id)[0].id, is_gist=False) is True
+    assert [m.text for m in members(first.id)] == ["Moved this year."]
+    assert _save(client) == "already_saved"
+    assert len(members(first.id)) == 1
+
+    # The turn with what hangs on it, and a late retry does not bring it back.
+    assert delete(first.id, is_gist=True) is True
+    assert [e.id for e in window()] == [second.id]
+    assert len(_chunks(migrated_engine, "p_alice")) == 1
+    assert _save(client) == "already_saved"
+    assert len(_chunks(migrated_engine, "p_alice")) == 1
+    assert delete(first.id, is_gist=True) is False
+
+
+def test_facts_do_not_push_turns_out_of_the_newest_memories(
+    client: TestClient, app_engine: Engine, embedder: HashEmbedder384
+) -> None:
+    for n in range(3):
+        _save(client, turn_id=f"t{n}", message=f"m{n}", facts=[f"fact {n}.{i}" for i in range(10)])
+    store = EpisodicStore(
+        backend=PostgresBackend(engine=app_engine, embedder=embedder),
+        audit_logger=MemoryAuditLogger(),
+    )
+    newest = _as_alice(lambda: store.recent("p_alice", 3))
+    assert [c.text.splitlines()[0] for c in newest] == ["USER: m2", "USER: m1", "USER: m0"]
+
+
+class _CountingModel(_CapturingBackend):
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls = 0
+
+    async def chat(self, *args: object, **kwargs: object) -> ChatResponse:
+        self.calls += 1
+        answer = await super().chat(*args, **kwargs)
+        return answer.model_copy(update={"content": "They talked about Oslo."})
+
+
+def test_a_consolidation_job_after_connector_turns_asks_no_model_and_charges_nothing(
+    client: TestClient,
+    migrated_engine: Engine,
+    app_engine: Engine,
+    embedder: HashEmbedder384,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PERSONA_EPISODIC_ENGINE_ENABLED", "true")
+    monkeypatch.setenv("PERSONA_EPISODIC_MIN_CHUNKS_PER_RUN", "2")
+    tiers = _OneModel()
+    tiers.backend = model = _CountingModel()
+    memory = PostgresBackend(engine=app_engine, embedder=embedder)
+    worker = Worker(
+        dispatch_engine=migrated_engine,
+        rls_engine=app_engine,
+        registry=build_worker_registry(
+            rls_engine=app_engine,
+            embedder=embedder,
+            tier_registry=tiers,  # type: ignore[arg-type]
+            free_tier_registry=None,
+            config=APIConfig(audit_root=str(tmp_path / "audit")),
+            synthesis_tier="small",
+            memory_backend=memory,
+        ),
+        worker_id="w-connector",
+    )
+
+    def consolidate(bucket: int) -> None:
+        enqueue_episodic_consolidation(
+            JobQueue(migrated_engine),
+            owner_id="alice",
+            persona_id="p_alice",
+            delay_seconds=0,
+            bucket_seconds=1,
+            now=datetime.now(UTC) - timedelta(minutes=bucket),
+        )
+        assert asyncio.run(worker.run_once()) == 1
+
+    def charged() -> dict[str, list[str]]:
+        tables = ("credits", "credit_transactions", "day_spend", "turn_logs")
+        with migrated_engine.connect() as conn:
+            return {
+                t: sorted(str(tuple(r)) for r in conn.execute(text(f"SELECT * FROM {t}")))  # noqa: S608 - fixed names
+                for t in tables
+            }
+
+    with migrated_engine.begin() as conn:
+        conn.execute(text("INSERT INTO credits (user_id, balance) VALUES ('alice', 500)"))
+    for n in range(4):
+        _save(client, turn_id=f"t{n}")
+    with migrated_engine.begin() as conn:  # a finished session, so nothing waits for its end
+        conn.execute(text("UPDATE memory_chunks SET created_at = now() - interval '3 hours'"))
+    before = charged()
+    consolidate(5)
+    assert model.calls == 0
+    assert charged() == before
+
+    # The same job does ask for a persona's own turns, so the zero above means something.
+    old = datetime.now(UTC) - timedelta(hours=3)
+    _as_alice(
+        lambda: memory.upsert(
+            persona_id="p_alice",
+            store_kind="episodic",
+            chunks=[
+                PersonaChunk(
+                    id=f"p_alice::episodic::own{n}",
+                    text=f"USER: own {n}\nASSISTANT: ok",
+                    created_at=old + timedelta(minutes=n),
+                )
+                for n in range(2)
+            ],
+        )
+    )
+    consolidate(1)
+    assert model.calls > 0

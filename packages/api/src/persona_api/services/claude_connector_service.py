@@ -4,15 +4,21 @@ The page asks Claude itself, on the viewer's own plan. This side says who the pe
 what it remembers, and stores the turn afterwards. Nothing here calls a paid model, queues a
 job or touches credits.
 
-**How a saved turn stays free.** It is only episodic memory: one chunk for the turn and one per
-fact. There is no ``conversations`` or ``messages`` row, and those rows are where synthesis, the
-title jobs, the chat list and the wellbeing gate find their work. The two jobs that read
-episodic memory itself, the consolidation engine and the core block refresh, skip a chunk whose
-``source`` says it came from here (``persona.stores.engine.recent_summarisable``).
+**What a saved turn costs later.** It is only episodic memory: one chunk for the turn and one
+per fact. There is no ``conversations`` or ``messages`` row, and those rows are where synthesis,
+the title jobs, the chat list and the wellbeing gate find their work. The two background jobs
+that read episodic memory itself, the consolidation engine and the core block refresh, skip a
+chunk that came from here (:mod:`persona.stores.connector_chunks`). What the user asks for in
+our own chat may still recall it, and is charged as any chat is: a reply, or a file made from
+what the persona remembers.
 
 **Saving twice.** Each chunk id is built from the owner, the persona and the turn id, and the
 database takes the first write only. The owner is in the id, so nobody can guess or block
 another person's turn. A second save with the same turn id and other content changes nothing.
+
+**Deleting.** A turn takes its facts with it (:func:`forget_chunks`); a fact goes alone. The
+deleted turn's id is marked in ``forgotten_conversations``, so a late retry does not bring it
+back. A turn that is still there needs no mark for a deleted fact: its id is taken.
 
 Everything runs as the user named in ``current_user_id``, so row level security applies. The
 functions are synchronous and touch the database: call them off the event loop.
@@ -22,15 +28,22 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import unicodedata
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal, Protocol
 
 from persona.schema.chunks import ChunkProvenance, PersonaChunk, WriteSource
-from persona.stores.engine import CLAUDE_CONNECTOR_CHUNK_SOURCE
+from persona.stores.connector_chunks import (
+    CLAUDE_CONNECTOR_CHUNK_SOURCE,
+    CLAUDE_CONNECTOR_FACT_SOURCE,
+)
 from persona_runtime.emotional.converter import convert_text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
+from persona_api.db.models import forgotten_conversations
 from persona_api.services import persona_service
+from persona_api.services.conversation_memory_forget import is_forgotten
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -39,12 +52,26 @@ if TYPE_CHECKING:
     from persona_runtime.turn_preparer import PreparedTurn, TurnPreparer
     from sqlalchemy import Engine
 
-__all__ = ["EmptyTextError", "TurnSource", "list_personas", "prepare_turn", "save_turn"]
+__all__ = [
+    "MAX_FACTS",
+    "EmptyTextError",
+    "TurnSource",
+    "fact_ids",
+    "forget_chunks",
+    "list_personas",
+    "prepare_turn",
+    "save_turn",
+    "turn_id_of",
+]
 
 #: More personas than anyone keeps; the list is one page.
 MAX_PERSONAS = 200
 
+#: Facts one turn can carry. Also how many ids :func:`fact_ids` names.
+MAX_FACTS = 10
+
 _WRITTEN_BY = "claude.connector"
+_CHUNK_ID = re.compile(r"(?P<turn>.+::episodic::claude_[0-9a-f]{32})(?:_\d+)?")
 
 
 class EmptyTextError(ValueError):
@@ -81,6 +108,7 @@ def prepare_turn(
 def save_turn(
     factory: TurnSource,
     *,
+    engine: Engine,
     owner_id: str,
     persona_id: str,
     conversation_id: str,
@@ -89,7 +117,7 @@ def save_turn(
     reply: str,
     facts: Sequence[str],
 ) -> bool:
-    """Store one turn and its facts together. ``False`` when this turn was already stored.
+    """Store one turn and its facts together. ``False`` when this turn id was used before.
 
     The text is not ours, so it is stored as plain text that cannot look like a section of a
     later prompt: sections are parted by a blank line, and no stored text keeps one.
@@ -99,7 +127,7 @@ def save_turn(
     now = datetime.now(UTC)
     conversation = f"claude_{_digest(owner_id, persona_id, conversation_id)}"
 
-    def chunk(suffix: str, text: str, source: WriteSource) -> PersonaChunk:
+    def chunk(suffix: str, text: str, source: WriteSource, origin: str) -> PersonaChunk:
         chunk_id = f"{persona_id}::episodic::claude_{turn}{suffix}"
         return PersonaChunk(
             id=chunk_id,
@@ -107,7 +135,7 @@ def save_turn(
             metadata={
                 "importance": "0.5",
                 "conversation_id": conversation,
-                "source": CLAUDE_CONNECTOR_CHUNK_SOURCE,
+                "source": origin,
             },
             created_at=now,
             provenance=ChunkProvenance(
@@ -122,12 +150,64 @@ def save_turn(
     # The feeling tags become emoji, as in our own chat.
     said = _required(_no_blank_lines(message))
     answered = _required(_no_blank_lines(convert_text(reply)))
-    chunks = [chunk("", f"USER: {said}\nASSISTANT: {answered}", WriteSource.SYSTEM)]
-    chunks += [
-        chunk(f"_{n}", _required(" ".join(_printable(fact).split())), WriteSource.PERSONA_SELF)
-        for n, fact in enumerate(facts)
-    ]
-    return store.write_once(persona_id, chunks)
+    body = f"USER: {said}\nASSISTANT: {answered}"
+    chunks = [chunk("", body, WriteSource.SYSTEM, CLAUDE_CONNECTOR_CHUNK_SOURCE)]
+    for n, fact in enumerate(facts):
+        line = _required(" ".join(_printable(fact).split()))
+        chunks.append(chunk(f"_{n}", line, WriteSource.PERSONA_SELF, CLAUDE_CONNECTOR_FACT_SOURCE))
+
+    def deleted() -> bool:
+        with engine.connect() as conn:
+            return is_forgotten(
+                conn, owner_id=owner_id, persona_id=persona_id, conversation_id=chunks[0].id
+            )
+
+    if deleted() or not store.write_once(persona_id, chunks):
+        return False
+    if deleted():
+        # The user deleted it while this retry was writing. The mark is set before the chunks
+        # go, so either that delete removed ours or this look finds the mark.
+        store.remove_documents(persona_id, [c.id for c in chunks])
+        return False
+    return True
+
+
+def turn_id_of(chunk_id: str) -> str | None:
+    """The chunk id of the saved turn this chunk is, or is a fact of. ``None`` for any other."""
+    match = _CHUNK_ID.fullmatch(chunk_id)
+    return match["turn"] if match else None
+
+
+def fact_ids(turn_chunk_id: str) -> list[str]:
+    """Every id a fact of this turn can have, in order. Not all of them need to exist."""
+    return [f"{turn_chunk_id}_{n}" for n in range(MAX_FACTS)]
+
+
+def forget_chunks(
+    store: EpisodicStore,
+    engine: Engine,
+    *,
+    owner_id: str,
+    persona_id: str,
+    chunk_ids: Sequence[str],
+) -> None:
+    """Remove episodic chunks the user asked to forget, from here or not.
+
+    ``persona_id`` must be known to be the caller's. A saved turn takes its facts with it and is
+    marked, so a late retry of the save stays refused.
+    """
+    turns = [i for i in chunk_ids if turn_id_of(i) == i and i.startswith(f"{persona_id}::")]
+    if turns:
+        owner = {"owner_id": owner_id, "persona_id": persona_id}
+        with engine.begin() as conn:
+            conn.execute(
+                pg_insert(forgotten_conversations).on_conflict_do_nothing(
+                    index_elements=["conversation_id"]
+                ),
+                [{"conversation_id": turn, **owner} for turn in turns],
+            )
+    facts = [fact for turn in turns for fact in fact_ids(turn)]
+    store.remove_documents(persona_id, [*chunk_ids, *facts])
 
 
 def _digest(*parts: str) -> str:
