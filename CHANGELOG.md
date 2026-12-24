@@ -312,6 +312,8 @@ Per-spec entries are added by the close-out phase of each spec.
   with a clear error instead of being written elsewhere on the machine.
 
 ### Fixed
+- **Five more models on OpenRouter use tools directly** instead of writing the call as text:
+  GLM 5.3 and its Flash version, both DeepSeek V4 models, and Qwen3 30B (R9-389).
 - **A long persona name stays inside its Message button** on the persona page; it ends in dots
   instead of running over the edge.
 - **One slow free model no longer holds up a chat reply.** On the free plan, a model that has

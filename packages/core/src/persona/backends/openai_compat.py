@@ -134,6 +134,13 @@ _NATIVE_TOOLS_CAPABILITY: dict[str, frozenset[str] | Literal["all"]] = {
             "nvidia/nemotron-3.5-lightning:free",
             # Picks a random free model, and only one that takes tools when tools are sent.
             "openrouter/free",
+            # R9-389: the paid plans' models, same test (streamed) on 2026-12-24. Not listed
+            # yet: ``google/gemini-2.5-flash-lite``, two passes and then rate limited.
+            "z-ai/glm-5.3",
+            "z-ai/glm-5.3-flash",
+            "deepseek/deepseek-v4-pro-0813",
+            "deepseek/deepseek-v4-flash-0731",
+            "qwen/qwen3-30b-a3b-instruct-2507",
         }
     ),
     # Cloudflare Workers AI: the OpenAI-compatible endpoint emits native
