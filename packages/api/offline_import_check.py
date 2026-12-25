@@ -56,6 +56,8 @@ def _record_encodings(stub: bool) -> list[str]:
         def encode(self, text: str, **_kwargs: Any) -> list[int]:  # noqa: ANN401
             return list(text.encode())
 
+        encode_ordinary = encode
+
     def get_encoding(name: str) -> Any:  # noqa: ANN401
         requested.append(name)
         return _Stub() if stub else real(name)
