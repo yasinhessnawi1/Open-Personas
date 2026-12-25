@@ -381,7 +381,7 @@ Per-spec entries are added by the close-out phase of each spec.
 - **A connected tool whose sign-in server is down no longer stops the persona's chats.** When
   that server cannot be reached, or answers with a server error, just before the connection
   must be renewed, the chat goes on without that one tool. The connection is kept and renewed
-  once the server is back, so there is no need to connect the tool again.
+  within a few minutes once the server is back, so there is no need to connect the tool again.
 - **An upstream provider's outage that OpenRouter reports as a 400 now falls back to the next
   model (R9-381).** A chat turn failed with OpenRouter's "Provider returned error" 400 wrapping
   NVIDIA's "DEGRADED function cannot be invoked", and the second model in the tier was never

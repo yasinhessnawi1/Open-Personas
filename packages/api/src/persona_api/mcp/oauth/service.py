@@ -8,7 +8,8 @@ Three entry points, all fail-closed:
   for tokens on the back channel, persist them. Async. Any failure ⇒ no token written.
 - :func:`refresh_persona_oauth_servers` (T6) — before a persona's toolbox is built,
   refresh any near-expiry access token (rotation, persist newest). A hard failure
-  drops that server to not-connected (never a silent stale/partial state).
+  drops that server to not-connected (never a silent stale/partial state). A sign-in
+  server that is down is left alone for a few minutes (:func:`is_paused`).
 
 The ``mcp-native`` provider (T7) is resolved through :func:`_resolve_provider`, the
 single seam the generic-discovery path plugs into; today it raises for that sentinel.
@@ -16,6 +17,8 @@ single seam the generic-discovery path plugs into; today it raises for that sent
 
 from __future__ import annotations
 
+import asyncio
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
@@ -45,6 +48,7 @@ __all__ = [
     "CallbackResult",
     "handle_callback",
     "initiate_authorize",
+    "is_paused",
     "reauthenticate_server",
     "refresh_persona_oauth_servers",
 ]
@@ -65,6 +69,19 @@ _log = get_logger("api.mcp.oauth")
 _HTTP_TIMEOUT = httpx.Timeout(10.0)
 
 _MCP_NATIVE = "mcp-native"
+
+# How long a turn waits for the renewal of its connections, all of them together.
+_RENEWAL_WAIT_S = 5.0
+# How long a renewal may go on once no turn waits for it any more. It is not cut off with the
+# turn: a refresh token works once, so the answer to one that was sent must still be stored.
+_RENEWAL_LIMIT_S = 60.0
+# How long a server is left alone after its renewal failed.
+_PAUSE_S = 180.0
+
+# What this process knows about its renewals, by server id: the one that is under way, and until
+# when (monotonic clock) a server is left alone. Only the event loop's thread touches these.
+_under_way: dict[str, asyncio.Task[str | None]] = {}
+_paused_until: dict[str, float] = {}
 
 
 async def _resolve_provider(
@@ -219,6 +236,7 @@ async def handle_callback(
         provider_key=rec.provider,
         tokens=tokens,
     )
+    _paused_until.pop(rec.server_id, None)  # its sign-in server just answered
     return CallbackResult(server_id=rec.server_id, redirect_after=rec.redirect_after)
 
 
@@ -234,6 +252,21 @@ def _needs_refresh(expires_at: datetime | None, leeway_seconds: int) -> bool:
     return expires_at <= datetime.now(UTC) + timedelta(seconds=leeway_seconds)
 
 
+def is_paused(server_id: str) -> bool:
+    """Whether the server is left alone, because its renewal failed a moment ago.
+
+    Its access token is about to expire or was refused, so a turn does without it.
+    """
+    return _paused_until.get(server_id, 0.0) > time.monotonic()
+
+
+def _pause(server_id: str) -> None:
+    now = time.monotonic()
+    for past in [known for known, until in _paused_until.items() if until <= now]:
+        del _paused_until[past]
+    _paused_until[server_id] = now + _PAUSE_S
+
+
 async def refresh_persona_oauth_servers(
     *, rls_engine: Engine, config: APIConfig, persona_id: str
 ) -> None:
@@ -244,23 +277,27 @@ async def refresh_persona_oauth_servers(
     and which holds a refresh token, refresh + rotate + persist atomically. A refusal
     clears the server's tokens (fail-closed → not connected + reconnect prompt), never a
     stale/partial write. A sign-in server that is down refuses nothing: the tokens stay,
-    and if the refresh token was spent after all, the next try is refused. Best-effort: one
-    server's failure never blocks the others or the toolbox build.
+    and if the refresh token was spent after all, the next try is refused.
+
+    The due servers are renewed at the same time, and the turn waits a few seconds for all of
+    them together. A server that failed or did not answer in that time is paused: for a few
+    minutes the turns neither renew it nor connect to it. Best-effort: one server's failure
+    never blocks the others or the toolbox build.
     """
     servers = mcp_store.oauth_servers_for_persona(
         rls_engine=rls_engine, config=config, persona_id=persona_id
     )
     leeway = config.mcp_oauth_refresh_leeway_seconds
-    for s in servers:
-        if not _needs_refresh(s["access_token_expires_at"], leeway):
-            continue
-        if not s["refresh_token"]:
-            # Near expiry but no refresh token — cannot refresh; leave for reconnect-on-401.
-            continue
-        try:
-            await _refresh_one(rls_engine=rls_engine, config=config, server=s)
-        except Exception as exc:  # noqa: BLE001 - one server never stops the others or the turn
-            _log.warning("mcp oauth refresh broke off ({kind})", kind=type(exc).__name__)
+    due = [
+        s
+        for s in servers
+        # Without a refresh token it cannot be renewed; leave it for reconnect-on-401.
+        if s["refresh_token"]
+        and _needs_refresh(s["access_token_expires_at"], leeway)
+        and not is_paused(str(s["id"]))
+    ]
+    if due:
+        await _renew(rls_engine=rls_engine, config=config, servers=due)
 
 
 async def reauthenticate_server(
@@ -273,8 +310,10 @@ async def reauthenticate_server(
     ``{"Authorization": "Bearer <access>"}`` header for the client to rebuild with. On a
     hard failure it clears the tokens (fail-closed → not connected) and returns ``None``
     so the client leaves the server disconnected, never a retry loop. ``None`` with the
-    tokens kept when the sign-in server is down.
+    tokens kept when the sign-in server is down; the server is paused then, as before a turn.
     """
+    if is_paused(server_id):
+        return None
     try:
         ctx = mcp_store.oauth_server_context(
             rls_engine=rls_engine, config=config, server_id=server_id
@@ -283,38 +322,68 @@ async def reauthenticate_server(
         return None
     if not ctx.get("refresh_token") or not ctx.get("oauth_provider"):
         return None
-    try:
-        provider = await _resolve_provider(rls_engine=rls_engine, config=config, ctx=ctx)
-        resource = str(ctx["url"]) if provider.sends_resource_param else None
-        async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
-            tokens = await refresh_access_token(
-                provider=provider,
-                refresh_token=str(ctx["refresh_token"]),
-                http_client=client,
-                resource=resource,
+    renewed = await _renew(rls_engine=rls_engine, config=config, servers=[ctx])
+    access_token = renewed.get(server_id)
+    return {"Authorization": f"Bearer {access_token}"} if access_token else None
+
+
+async def _renew(
+    *, rls_engine: Engine, config: APIConfig, servers: list[dict[str, object]]
+) -> dict[str, str | None]:
+    """Renew the servers side by side, waiting a few seconds for all of them together.
+
+    Returns the new access token by server id, ``None`` for one that was not renewed. A
+    renewal that takes longer goes on by itself, and its server is paused until it is done.
+    Turns that need the same server share one renewal.
+    """
+    tasks: dict[str, asyncio.Task[str | None]] = {}
+    for server in servers:
+        server_id = str(server["id"])
+        if server_id not in _under_way:
+            _under_way[server_id] = asyncio.create_task(
+                _renew_one(rls_engine=rls_engine, config=config, server=server)
             )
+        tasks[server_id] = _under_way[server_id]
+    await asyncio.wait(tasks.values(), timeout=_RENEWAL_WAIT_S)
+    for server_id, task in tasks.items():
+        if not task.done():
+            _log.warning("mcp oauth sign-in server is slow; server skipped")
+            _pause(server_id)
+    return {server_id: task.result() if task.done() else None for server_id, task in tasks.items()}
+
+
+async def _renew_one(
+    *, rls_engine: Engine, config: APIConfig, server: dict[str, object]
+) -> str | None:
+    """Renew one server and keep its pause up to date. Never raises: one never stops another."""
+    server_id = str(server["id"])
+    try:
+        async with asyncio.timeout(_RENEWAL_LIMIT_S):
+            access_token = await _refresh_one(rls_engine=rls_engine, config=config, server=server)
     except MCPOAuthUnavailableError:
+        # Nobody refused the refresh token. If it was spent all the same (the answer got
+        # lost), the next try gets a 400 and the tokens are cleared then.
         _log.warning("mcp oauth sign-in server is down; tokens kept, server skipped")
+        _pause(server_id)
         return None
-    except MCPOAuthError:
-        _log.warning("mcp oauth reauth failed; dropping server to not-connected")
-        mcp_store.clear_oauth_tokens(
-            rls_engine=rls_engine,
-            server_id=server_id,
-            refused_refresh_token_encrypted=str(ctx["refresh_token_encrypted"]),
-        )
+    except Exception as exc:  # noqa: BLE001 - one server never stops the others or the turn
+        _log.warning("mcp oauth refresh broke off ({kind})", kind=type(exc).__name__)
+        _pause(server_id)
         return None
-    _persist_tokens(
-        rls_engine=rls_engine,
-        config=config,
-        server_id=server_id,
-        provider_key=str(ctx["oauth_provider"]),
-        tokens=tokens,
-    )
-    return {"Authorization": f"Bearer {tokens.access_token}"}
+    finally:
+        _under_way.pop(server_id, None)
+    _paused_until.pop(server_id, None)
+    return access_token
 
 
-async def _refresh_one(*, rls_engine: Engine, config: APIConfig, server: dict[str, object]) -> None:
+async def _refresh_one(
+    *, rls_engine: Engine, config: APIConfig, server: dict[str, object]
+) -> str | None:
+    """Refresh + rotate + persist. ``None`` when the refresh token was refused.
+
+    Raises:
+        MCPOAuthUnavailableError: the sign-in server is down; the tokens are kept.
+    """
     server_id = str(server["id"])
     try:
         provider = await _resolve_provider(rls_engine=rls_engine, config=config, ctx=server)
@@ -327,10 +396,7 @@ async def _refresh_one(*, rls_engine: Engine, config: APIConfig, server: dict[st
                 resource=resource,
             )
     except MCPOAuthUnavailableError:
-        # Nobody refused the refresh token. If it was spent all the same (the answer got
-        # lost), the next try gets a 400 and the tokens are cleared then.
-        _log.warning("mcp oauth sign-in server is down; tokens kept, refresh skipped")
-        return
+        raise
     except MCPOAuthError:
         # Fail-closed: the server refused the refresh token, so it is spent or revoked →
         # drop to not-connected so the user re-authorizes (never a silent stale token).
@@ -340,7 +406,7 @@ async def _refresh_one(*, rls_engine: Engine, config: APIConfig, server: dict[st
             server_id=server_id,
             refused_refresh_token_encrypted=str(server["refresh_token_encrypted"]),
         )
-        return
+        return None
     _persist_tokens(
         rls_engine=rls_engine,
         config=config,
@@ -348,3 +414,4 @@ async def _refresh_one(*, rls_engine: Engine, config: APIConfig, server: dict[st
         provider_key=str(server["oauth_provider"]),
         tokens=tokens,
     )
+    return tokens.access_token

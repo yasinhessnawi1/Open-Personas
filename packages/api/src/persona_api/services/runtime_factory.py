@@ -1381,6 +1381,7 @@ class RuntimeFactory:
         from persona.tools.mcp.client import MCPClient
 
         from persona_api.mcp import store as mcp_store
+        from persona_api.mcp.oauth import service as oauth_service
 
         servers = mcp_store.decrypted_servers_for_persona(
             rls_engine=self._engine,
@@ -1397,6 +1398,8 @@ class RuntimeFactory:
         for s in servers:
             if str(s["name"]) in image_names:
                 continue  # image-runtime → the N6 runtime path handles it
+            if oauth_service.is_paused(str(s["id"])):
+                continue  # its sign-in server is down: this turn goes on without the tool
             # Spec R8: ``oauth`` injects like ``bearer`` — the (refreshed) per-user
             # access token is the decrypted credential. A skipped/un-authorized oauth
             # server never reaches here (decrypted_servers_for_persona fails it closed).

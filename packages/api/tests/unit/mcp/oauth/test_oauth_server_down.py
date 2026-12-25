@@ -6,6 +6,8 @@ covered by the integration tests); discovery and refresh are the real code over 
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import socket
 import threading
 from datetime import UTC, datetime, timedelta
@@ -84,6 +86,14 @@ def _timeout(_request: httpx.Request) -> httpx.Response:
     raise httpx.ConnectTimeout("no answer")
 
 
+def _read_timeout(_request: httpx.Request) -> httpx.Response:
+    raise httpx.ReadTimeout("connected, then nothing")
+
+
+def _server_error(_request: httpx.Request) -> httpx.Response:
+    return httpx.Response(500)
+
+
 def _bad_gateway(_request: httpx.Request) -> httpx.Response:
     return httpx.Response(502)
 
@@ -142,12 +152,13 @@ def _no_longer_protected(_request: httpx.Request) -> httpx.Response:
 def wire(monkeypatch: pytest.MonkeyPatch) -> Callable[..., _Store]:
     """Install a store with these servers, each answered by its own handler."""
 
-    def install(**handlers: Callable[[httpx.Request], httpx.Response]) -> _Store:
+    def install(**handlers: Callable[[httpx.Request], Any]) -> _Store:
         store = _Store(*(_server(name) for name in handlers))
         real_client = httpx.AsyncClient
 
-        def route(request: httpx.Request) -> httpx.Response:
-            return handlers[request.url.host.split(".")[0]](request)
+        async def route(request: httpx.Request) -> httpx.Response:
+            answer = handlers[request.url.host.split(".")[0]](request)
+            return await answer if inspect.isawaitable(answer) else answer
 
         monkeypatch.setattr(service, "mcp_store", store)
         monkeypatch.setattr(
@@ -177,11 +188,14 @@ async def _refresh() -> None:
     "down",
     [
         _timeout,
+        _read_timeout,
+        _server_error,
         _bad_gateway,
         _too_many_requests,
         _maintenance_page,
         _metadata_down,
         _at_the_token_address(_timeout),
+        _at_the_token_address(_read_timeout),
         _at_the_token_address(_bad_gateway),
         _at_the_token_address(_too_many_requests),
         _at_the_token_address(_maintenance_page),
@@ -320,3 +334,127 @@ async def test_starting_a_sign_in_reports_a_down_server_as_a_provider_error(
                 http_client=client, mcp_url="https://down.example/mcp"
             )
     assert isinstance(caught.value, MCPOAuthUnavailableError)
+
+
+@pytest.mark.parametrize("down", [_read_timeout, _server_error])
+@pytest.mark.asyncio
+async def test_a_server_that_failed_is_left_alone_for_a_while(
+    wire: Callable[..., _Store],
+    monkeypatch: pytest.MonkeyPatch,
+    down: Callable[[httpx.Request], httpx.Response],
+) -> None:
+    """Neither the next turn nor a reconnect in the middle of it asks again."""
+    asked: list[str] = []
+
+    def counted(request: httpx.Request) -> httpx.Response:
+        asked.append(str(request.url))
+        return down(request)
+
+    store = wire(down=counted, healthy=_healthy)
+    await _refresh()
+    assert len(asked) == 1
+    assert service.is_paused("down")
+    assert not service.is_paused("healthy")
+
+    await _refresh()
+    assert await _reconnect("down") is None
+    assert len(asked) == 1
+    assert store.rotated == ["healthy", "healthy"]
+
+    # Once the pause is over it is tried again.
+    monkeypatch.setitem(service._paused_until, "down", 0.0)
+    await _refresh()
+    assert len(asked) == 2
+
+
+@pytest.mark.asyncio
+async def test_the_due_servers_are_renewed_at_the_same_time(
+    wire: Callable[..., _Store], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each of the two answers only once both were asked."""
+    monkeypatch.setattr(service, "_RENEWAL_WAIT_S", None)  # one after the other would hang
+    asked: set[str] = set()
+    both_asked = asyncio.Event()
+
+    async def patient(request: httpx.Request) -> httpx.Response:
+        asked.add(request.url.host)
+        if len(asked) == 2:
+            both_asked.set()
+        await both_asked.wait()
+        return _healthy(request)
+
+    store = wire(one=patient, two=patient)
+    async with asyncio.timeout(20):
+        await _refresh()
+    assert sorted(store.rotated) == ["one", "two"]
+
+
+@pytest.mark.parametrize("in_a_turn", [False, True])
+@pytest.mark.asyncio
+async def test_a_turn_does_not_wait_for_a_hanging_server_and_the_answer_is_still_stored(
+    wire: Callable[..., _Store], monkeypatch: pytest.MonkeyPatch, in_a_turn: bool
+) -> None:
+    """The refresh token works once: were the renewal cut off, its answer would be lost."""
+    monkeypatch.setattr(service, "_RENEWAL_WAIT_S", 0.01)
+    answers = asyncio.Event()
+
+    async def hanging(request: httpx.Request) -> httpx.Response:
+        await answers.wait()
+        return _healthy(request)
+
+    store = wire(slow=hanging)
+    if in_a_turn:
+        assert await _reconnect("slow") is None
+    else:
+        await _refresh()
+    assert service.is_paused("slow")
+    assert store.rotated == []
+
+    renewal = service._under_way["slow"]
+    answers.set()
+    assert await renewal == "new"
+    assert store.rotated == ["slow"]
+    assert store.cleared == []
+    assert not service.is_paused("slow")
+
+
+@pytest.mark.asyncio
+async def test_a_renewal_that_never_ends_is_given_up(
+    wire: Callable[..., _Store], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(service, "_RENEWAL_LIMIT_S", 0.01)
+
+    async def hanging(_request: httpx.Request) -> httpx.Response:
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    store = wire(slow=hanging)
+    await _refresh()
+    assert service._under_way == {}
+    assert service.is_paused("slow")
+    assert store.cleared == []
+
+
+@pytest.mark.asyncio
+async def test_two_turns_at_the_same_moment_send_the_refresh_token_once(
+    wire: Callable[..., _Store],
+) -> None:
+    sent: list[str] = []
+
+    def once(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            sent.append(request.content.decode())
+        return _healthy(request)
+
+    store = wire(tool=once)
+    await asyncio.gather(_refresh(), _refresh())
+    assert len(sent) == 1
+    assert store.rotated == ["tool"]
+
+
+async def _reconnect(server_id: str) -> dict[str, str] | None:
+    return await service.reauthenticate_server(
+        rls_engine=None,  # type: ignore[arg-type]
+        config=_CONFIG,
+        server_id=server_id,
+    )
