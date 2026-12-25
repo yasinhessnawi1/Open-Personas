@@ -71,6 +71,10 @@ Per-spec entries are added by the close-out phase of each spec.
   your account deletes all of them. Settings shows the same explanation and your answer,
   and changes it in one click either way. Telegram and the other connected channels never
   wait on it. Hosted service only; the community edition does not ask.
+- **You can stop an answer while it is being written. Off by default.** Send becomes Stop while an
+  answer streams. The text so far is kept and marked "Stopped", also after a refresh. Stopping does
+  not undo what a tool already did, and the answer says so. To turn it on, build the web app with
+  `NEXT_PUBLIC_CHAT_STOP_ENABLED=true`.
 - **Voice runs on Linux arm64 and builds as a linux/arm64 image.** A community edition on a
   Raspberry Pi 5, an Ampere or a Graviton host can now install voice with `uv sync` or
   `pip install persona-voice`. The voice activity detector is the same Silero v5.1 model,
