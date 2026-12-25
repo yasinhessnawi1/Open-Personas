@@ -136,6 +136,7 @@ export default async function ChatPage({
           personaId={conv.persona_id}
           conversationId={conversationId}
           personaName={name}
+          personaAvatarUrl={personaForDisplay.avatar_url}
         />
         {/* V7 D-V7-4 — one-click "Talk to {persona}" entry: drives the hoisted
             session (start / return-to-call / end-and-switch), not a bare route
