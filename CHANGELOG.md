@@ -457,7 +457,8 @@ Per-spec entries are added by the close-out phase of each spec.
   use, and reaches no other. Text files are read. For a PDF, a Word or Excel file or a
   picture the persona is told that nothing was read, in chats too, instead of getting
   unreadable bytes. Files, diagrams and pictures a step makes are saved in that folder as
-  well. Nothing you pay changes.
+  well. A file a task reads counts as input and is paid on every run that reads it, like a
+  file read in a chat, and at most the first 1 MB of it is read. Prices do not change.
 - **In the web chat and on Telegram and the other connected channels, the persona tells you
   right away when background work cannot run (R9-353).** It used to confirm a task, book a
   one-off on your calendar, accept one of its own proposals, or pick up or resume a task
