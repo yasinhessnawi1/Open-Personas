@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING
 import httpx
 from persona.logging import get_logger
 
-from persona_api.errors import MCPOAuthError, MCPOAuthProviderError
+from persona_api.errors import MCPOAuthError, MCPOAuthProviderError, MCPOAuthUnavailableError
 from persona_api.mcp import store as mcp_store
 from persona_api.mcp.oauth import state_store
 from persona_api.mcp.oauth.discovery import discover_authorization_server, register_client
@@ -243,8 +243,9 @@ async def refresh_persona_oauth_servers(
     persona's enabled oauth servers whose access token is within the refresh leeway
     and which holds a refresh token, refresh + rotate + persist atomically. A hard
     failure clears the server's tokens (fail-closed → not connected + reconnect
-    prompt), never a stale/partial write. Best-effort: one server's failure never
-    blocks the others or the toolbox build.
+    prompt), never a stale/partial write. A sign-in server that is down before the
+    refresh token was sent is no such failure: the tokens stay. Best-effort: one server's
+    failure never blocks the others or the toolbox build.
     """
     servers = mcp_store.oauth_servers_for_persona(
         rls_engine=rls_engine, config=config, persona_id=persona_id
@@ -268,7 +269,8 @@ async def reauthenticate_server(
     (RLS-scoped), refreshes + rotates + persists the token, and returns the new
     ``{"Authorization": "Bearer <access>"}`` header for the client to rebuild with. On a
     hard failure it clears the tokens (fail-closed → not connected) and returns ``None``
-    so the client leaves the server disconnected — never a retry loop.
+    so the client leaves the server disconnected, never a retry loop. ``None`` with the
+    tokens kept when the sign-in server is down.
     """
     try:
         ctx = mcp_store.oauth_server_context(
@@ -288,6 +290,9 @@ async def reauthenticate_server(
                 http_client=client,
                 resource=resource,
             )
+    except MCPOAuthUnavailableError:
+        _log.warning("mcp oauth sign-in server is down; tokens kept, server skipped")
+        return None
     except MCPOAuthError:
         _log.warning("mcp oauth reauth failed; dropping server to not-connected")
         mcp_store.clear_oauth_tokens(rls_engine=rls_engine, server_id=server_id)
@@ -314,6 +319,10 @@ async def _refresh_one(*, rls_engine: Engine, config: APIConfig, server: dict[st
                 http_client=client,
                 resource=resource,
             )
+    except MCPOAuthUnavailableError:
+        # The refresh token was not sent, so it is not spent: keep the tokens and go on.
+        _log.warning("mcp oauth sign-in server is down; tokens kept, refresh skipped")
+        return
     except MCPOAuthError:
         # Fail-closed: the rotating refresh token is spent + the exchange failed →
         # drop to not-connected so the user re-authorizes (never a silent stale token).

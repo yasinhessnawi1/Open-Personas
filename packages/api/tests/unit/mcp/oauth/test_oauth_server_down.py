@@ -1,0 +1,184 @@
+"""A sign-in server that is down costs the persona that one server, not the chat or the tokens.
+
+The refresh runs before every turn's toolbox is built. The store is faked (its SQL is
+covered by the integration tests); discovery and refresh are the real code over a fake wire.
+"""
+
+from __future__ import annotations
+
+import socket
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, Any
+
+import httpx
+import pytest
+from persona_api.config import APIConfig
+from persona_api.errors import MCPOAuthProviderError, MCPOAuthUnavailableError
+from persona_api.mcp.oauth import service
+from persona_api.mcp.oauth.discovery import discover_authorization_server
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+_CONFIG = APIConfig(mcp_oauth_redirect_base_url="https://api.example")
+
+
+def _server(name: str) -> dict[str, Any]:
+    return {
+        "id": name,
+        "owner_id": "u1",
+        "url": f"https://{name}.example/mcp",
+        "oauth_provider": "mcp-native",
+        "oauth_client_id": "cid",
+        "refresh_token": "refresh",
+        "access_token_expires_at": datetime.now(UTC) + timedelta(seconds=5),
+    }
+
+
+class _Store:
+    """Stands in for ``mcp_store``: records which servers were cleared or rotated."""
+
+    def __init__(self, *servers: dict[str, Any]) -> None:
+        self.servers = {s["id"]: s for s in servers}
+        self.cleared: list[str] = []
+        self.rotated: list[str] = []
+
+    def oauth_servers_for_persona(self, **_kw: Any) -> list[dict[str, Any]]:  # noqa: ANN401
+        return list(self.servers.values())
+
+    def oauth_server_context(self, *, server_id: str, **_kw: Any) -> dict[str, Any]:  # noqa: ANN401
+        return self.servers[server_id]
+
+    def clear_oauth_tokens(self, *, server_id: str, **_kw: Any) -> None:  # noqa: ANN401
+        self.cleared.append(server_id)
+
+    def store_oauth_tokens(self, *, server_id: str, **_kw: Any) -> None:  # noqa: ANN401
+        self.rotated.append(server_id)
+
+
+def _healthy(request: httpx.Request) -> httpx.Response:
+    base = f"https://{request.url.host}"
+    if request.url.path == "/mcp":
+        challenge = f'Bearer resource_metadata="{base}/prm"'
+        return httpx.Response(401, headers={"WWW-Authenticate": challenge})
+    if request.url.path == "/prm":
+        return httpx.Response(200, json={"authorization_servers": [base]})
+    if request.url.path == "/token":
+        return httpx.Response(200, json={"access_token": "new", "expires_in": 3600})
+    return httpx.Response(
+        200, json={"authorization_endpoint": f"{base}/authorize", "token_endpoint": f"{base}/token"}
+    )
+
+
+def _timeout(_request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectTimeout("no answer")
+
+
+def _bad_gateway(_request: httpx.Request) -> httpx.Response:
+    return httpx.Response(502)
+
+
+def _metadata_down(request: httpx.Request) -> httpx.Response:
+    return _healthy(request) if request.url.path == "/mcp" else _timeout(request)
+
+
+def _no_longer_protected(_request: httpx.Request) -> httpx.Response:
+    return httpx.Response(200)
+
+
+@pytest.fixture
+def wire(monkeypatch: pytest.MonkeyPatch) -> Callable[..., _Store]:
+    """Install a store with these servers, each answered by its own handler."""
+
+    def install(**handlers: Callable[[httpx.Request], httpx.Response]) -> _Store:
+        store = _Store(*(_server(name) for name in handlers))
+        real_client = httpx.AsyncClient
+
+        def route(request: httpx.Request) -> httpx.Response:
+            return handlers[request.url.host.split(".")[0]](request)
+
+        monkeypatch.setattr(service, "mcp_store", store)
+        monkeypatch.setattr(
+            service.httpx,
+            "AsyncClient",
+            lambda **_kw: real_client(transport=httpx.MockTransport(route)),
+        )
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("1.1.1.1", 443))],
+        )
+        return store
+
+    return install
+
+
+async def _refresh() -> None:
+    await service.refresh_persona_oauth_servers(
+        rls_engine=None,  # type: ignore[arg-type]
+        config=_CONFIG,
+        persona_id="p1",
+    )
+
+
+@pytest.mark.parametrize("down", [_timeout, _bad_gateway, _metadata_down])
+@pytest.mark.asyncio
+async def test_a_server_that_is_down_keeps_its_tokens_and_the_others_refresh(
+    wire: Callable[..., _Store], down: Callable[[httpx.Request], httpx.Response]
+) -> None:
+    store = wire(down=down, healthy=_healthy)
+    await _refresh()
+    assert store.cleared == []
+    assert store.rotated == ["healthy"]
+
+
+@pytest.mark.asyncio
+async def test_a_name_that_does_not_resolve_keeps_the_tokens(
+    wire: Callable[..., _Store], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = wire(down=_healthy)
+
+    def no_dns(*_a: Any, **_kw: Any) -> list[Any]:  # noqa: ANN401
+        raise socket.gaierror("no answer")
+
+    monkeypatch.setattr(socket, "getaddrinfo", no_dns)
+    await _refresh()
+    assert store.cleared == []
+    assert store.rotated == []
+
+
+@pytest.mark.asyncio
+async def test_reconnecting_to_a_server_that_is_down_gives_up_and_keeps_the_tokens(
+    wire: Callable[..., _Store],
+) -> None:
+    store = wire(down=_timeout)
+    header = await service.reauthenticate_server(
+        rls_engine=None,  # type: ignore[arg-type]
+        config=_CONFIG,
+        server_id="down",
+    )
+    assert header is None
+    assert store.cleared == []
+
+
+@pytest.mark.asyncio
+async def test_a_server_that_answers_without_oauth_is_still_dropped(
+    wire: Callable[..., _Store],
+) -> None:
+    """The fail-closed rule (R8-D-5) stands for a server that is up and refuses."""
+    store = wire(changed=_no_longer_protected)
+    await _refresh()
+    assert store.cleared == ["changed"]
+
+
+@pytest.mark.asyncio
+async def test_starting_a_sign_in_reports_a_down_server_as_a_provider_error(
+    wire: Callable[..., _Store],
+) -> None:
+    wire(down=_timeout)
+    async with service.httpx.AsyncClient() as client:
+        with pytest.raises(MCPOAuthProviderError) as caught:
+            await discover_authorization_server(
+                http_client=client, mcp_url="https://down.example/mcp"
+            )
+    assert isinstance(caught.value, MCPOAuthUnavailableError)

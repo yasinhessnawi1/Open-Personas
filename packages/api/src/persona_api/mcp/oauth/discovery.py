@@ -16,22 +16,22 @@ Security: every discovered URL is run through the N1/N4 **SSRF gate**
 (:func:`assert_url_allowed`) before we fetch it — a malicious MCP server must not be
 able to point discovery at an internal/metadata address. All endpoints must be HTTPS.
 DCR registers ONLY our fixed callback (research §3.4: unrestricted DCR redirect_uri =
-code exfiltration). Any failure is fail-closed → :class:`MCPOAuthProviderError`.
+code exfiltration). Any failure is fail-closed → :class:`MCPOAuthProviderError`; a server
+that could not be reached or answered 5xx is its subclass
+:class:`~persona_api.errors.MCPOAuthUnavailableError`, so a refresh can keep the tokens.
 """
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
+import httpx
 from persona.errors import MCPUrlNotAllowedError
 from persona.tools.mcp.ssrf import assert_url_allowed
 
-from persona_api.errors import MCPOAuthProviderError
-
-if TYPE_CHECKING:
-    import httpx
+from persona_api.errors import MCPOAuthProviderError, MCPOAuthUnavailableError
 
 __all__ = ["DiscoveredAS", "discover_authorization_server", "register_client"]
 
@@ -58,6 +58,10 @@ def _safe_https(url: str) -> str:
     try:
         assert_url_allowed(url)
     except MCPUrlNotAllowedError as exc:
+        if exc.context.get("reason") == "unresolvable":
+            raise MCPOAuthUnavailableError(
+                "oauth server could not be found", context={"reason": "unresolvable"}
+            ) from exc
         # A discovered endpoint pointing at a private/loopback/metadata target — refuse.
         raise MCPOAuthProviderError(
             "discovered oauth endpoint is not allowed", context={"reason": "ssrf_blocked"}
@@ -65,8 +69,24 @@ def _safe_https(url: str) -> str:
     return url
 
 
+async def _get(http_client: httpx.AsyncClient, url: str) -> httpx.Response:
+    """GET a gated URL; a server that is down is :class:`MCPOAuthUnavailableError`."""
+    try:
+        resp = await http_client.get(_safe_https(url))
+    except httpx.HTTPError as exc:
+        # Type only: the exception text can carry the URL.
+        raise MCPOAuthUnavailableError(
+            "oauth server unreachable", context={"reason": "discovery_transport"}
+        ) from exc
+    if resp.status_code >= 500:
+        raise MCPOAuthUnavailableError(
+            "oauth server unavailable", context={"reason": "discovery_server_error"}
+        )
+    return resp
+
+
 async def _get_json(http_client: httpx.AsyncClient, url: str) -> dict[str, Any]:
-    resp = await http_client.get(_safe_https(url))
+    resp = await _get(http_client, url)
     if resp.status_code >= 400:
         raise MCPOAuthProviderError(
             "oauth discovery request failed", context={"reason": "discovery_http_error"}
@@ -92,10 +112,10 @@ async def discover_authorization_server(
     Raises:
         MCPOAuthProviderError: the server is not OAuth-protected / does not advertise
             the required metadata, or a discovered URL is unsafe.
+        MCPOAuthUnavailableError: a server in the chain is down (unreachable or 5xx).
     """
     # 1. Probe unauthenticated → expect 401 + WWW-Authenticate(resource_metadata=…).
-    _safe_https(mcp_url)
-    probe = await http_client.get(mcp_url)
+    probe = await _get(http_client, mcp_url)
     if probe.status_code != 401:
         raise MCPOAuthProviderError(
             "mcp server is not oauth-protected", context={"reason": "not_protected"}

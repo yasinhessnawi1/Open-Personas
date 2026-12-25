@@ -65,6 +65,7 @@ __all__ = [
     "MCPOAuthError",
     "MCPOAuthProviderError",
     "MCPOAuthStateError",
+    "MCPOAuthUnavailableError",
     "MCPRuntimeCapacityError",
     "MCPServerNotFoundError",
     "MemoryNodeNotFoundError",
@@ -514,6 +515,15 @@ class MCPOAuthProviderError(MCPOAuthError):
 
     GitHub is offered only when the operator set its client_id/secret (T9.5 runbook);
     an unconfigured / misspelled provider fails closed here before any redirect.
+    """
+
+
+class MCPOAuthUnavailableError(MCPOAuthProviderError):
+    """The sign-in server could not be reached, or answered 5xx, while being looked up.
+
+    It said nothing about the user's connection, and no refresh token was sent, so the
+    stored tokens are still good: a refresh keeps them and tries again later instead of
+    dropping the server to not-connected. Everywhere else it is an ordinary provider error.
     """
 
 
