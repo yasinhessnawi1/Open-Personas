@@ -22,20 +22,27 @@ charge for the served answer:
 * a delete that forgets the memory (PR #51, migration 068): the conversation is
   marked forgotten and the episodic write is refused first (no chunk is left).
 
+A turn a person stops (TC0) is charged through the same key, for the part it used, so its
+real-ledger test is here too.
+
 Integration-marked (real Postgres, RLS-scoped); skips when APP_DATABASE_URL is unset.
 """
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 from persona.backends import StreamChunk, TokenUsage
+from persona.backends.types import ToolCallDelta
 from persona.schema.conversation import Conversation
 from persona_api.background.chat_turn_worker import ChatTurnRegistry, served_turn_billing_key
 from persona_api.editions.credits_policy import MeteredCreditsPolicy
 from persona_api.middleware.rls_context import current_user_id, make_rls_engine
+from persona_api.services.chat_service import _load_conversation
+from persona_api.services.chat_turn_sink import MessagesTurnSink
 from persona_api.services.runtime_factory import RuntimeFactory
 from persona_api.services.turn_log_writer import PostgresTurnLogWriter
 from persona_api.services.user_facing_errors import TURN_UNSAVED_MESSAGE
@@ -367,3 +374,112 @@ async def test_a_turn_whose_conversation_is_deleted_mid_stream_is_charged_once(
     charges = [row for row in ledger if row[0] < 0]
     assert charges == [(-3, "chat_turn:actual_openrouter", served_turn_billing_key(f"msg_{conv}"))]
     assert balance == 97
+
+
+_QUESTION = "tell me the whole thing"
+_NARRATION = "Let me look into it."
+
+
+class _HoldingBackend:
+    """Finishes one call, which asks for a tool nobody has, and waits in the next one."""
+
+    max_tokens = 4096
+    provider_name = "anthropic"
+    model_name = "claude-sonnet-4-6"
+    supports_native_tools = False
+    supports_vision = False
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.held = asyncio.Event()
+
+    async def chat(self, messages: list[ConversationMessage], **_: object) -> object:  # noqa: ARG002
+        raise NotImplementedError
+
+    async def chat_stream(
+        self,
+        messages: list[ConversationMessage],  # noqa: ARG002
+        **_: object,
+    ) -> AsyncIterator[StreamChunk]:
+        self.calls += 1
+        if self.calls > 1:
+            self.held.set()
+            await asyncio.Event().wait()
+        yield StreamChunk(delta=_NARRATION)
+        yield StreamChunk(
+            delta="",
+            tool_call_delta=ToolCallDelta(call_id="t1", name_delta="nope", arguments_delta="{}"),
+        )
+        yield StreamChunk(
+            delta="",
+            is_final=True,
+            usage=TokenUsage(prompt_tokens=10_000, completion_tokens=200, total_tokens=10_200),
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_turn_is_charged_once_for_the_part_it_used(
+    migrated_engine: Engine,  # noqa: ARG001
+    embedder: HashEmbedder384,
+) -> None:
+    """TC0, D-OWNER-12-25-d. Stopped in its second call before that wrote anything, so the
+    part used is exactly what the first call reported."""
+    app_url, su_url = _require_db_urls()
+    owner, persona_id, conv = "u_tc0_stop", "p_tc0_stop", "c_tc0_stop"
+    _seed(su_url, owner, persona_id, conv)
+    rls_engine = make_rls_engine(app_url)
+    backend = _HoldingBackend()
+    factory = RuntimeFactory(
+        rls_engine=rls_engine,
+        embedder=embedder,
+        tier_registry=_ScriptedRegistry(backend),  # type: ignore[arg-type]
+        turn_log_writer=PostgresTurnLogWriter(rls_engine),
+        audit_root=_AUDIT_ROOT,
+    )
+    sink = MessagesTurnSink(rls_engine)
+    registry = ChatTurnRegistry(
+        sink=sink,
+        rls_engine=rls_engine,
+        credits_policy=MeteredCreditsPolicy(),
+        credits_per_turn=1,
+        proportional_credits=True,
+    )
+    token = current_user_id.set(owner)
+    try:
+        loop = await factory.build_conversation_loop(persona_id)
+        message_id = sink.open_turn(
+            conversation_id=conv, user_message=_QUESTION, channel=None, images=None
+        )
+        handle = registry.start(
+            conversation_id=conv,
+            owner_id=owner,
+            assistant_message_id=message_id,
+            loop=loop,
+            conversation=Conversation(conversation_id=conv, persona_id=persona_id, messages=[]),
+            user_message=_QUESTION,
+        )
+        await asyncio.wait_for(backend.held.wait(), timeout=60)
+        assert registry.request_stop(conv) is True
+        assert handle.task is not None
+        await handle.task
+        # A second attempt to bill the same turn: the real ledger refuses the key.
+        registry._bill_stopped_turn(handle, loop)  # noqa: SLF001
+        with rls_engine.begin() as conn:
+            told = [(m.role, m.content) for m in _load_conversation(conn, conv).messages]
+            status = conn.execute(
+                text("SELECT streaming_status FROM messages WHERE id = :m"), {"m": message_id}
+            ).scalar_one()
+        ledger, balance, _logs = _ledger(su_url, owner, conv)
+    finally:
+        current_user_id.reset(token)
+        rls_engine.dispose()
+        _cleanup(su_url, owner, persona_id)
+
+    # The row, the entry and the next turn agree: the text so far, marked as stopped, and one
+    # entry under that message's key.
+    assert status == "cancelled"
+    assert told == [("user", _QUESTION), ("assistant", _NARRATION)]
+    # 10000 in and 200 out at claude-sonnet-4-6: 3.0 + 0.3 cents, so 4 credits.
+    charges = [row for row in ledger if row[0] < 0]
+    assert charges == [(-4, "chat_turn:estimate_static", served_turn_billing_key(message_id))]
+    assert balance == 96

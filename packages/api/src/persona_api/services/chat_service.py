@@ -560,6 +560,24 @@ def _load_conversation(conn: Connection, conversation_id: str) -> Conversation:
     )
 
 
+#: What the model reads in place of a reply stopped before its first word (TC0). The row
+#: stays in the prompt rather than being left out, for two reasons: ``compacted_up_to`` is an
+#: index into this list, and some local chat templates refuse two user messages in a row.
+_STOPPED_REPLY_MARKER = "(This reply was stopped before any text was written.)"
+
+
+def _prompt_content(row: dict[str, object]) -> str:
+    """The text a message row gives the model: its own content, except an empty stopped reply.
+
+    A turn cancelled before any text saves an empty assistant row, and a backend sends that
+    on as an empty assistant message, which a provider may refuse.
+    """
+    content = str(row["content"])
+    if row.get("streaming_status") == "cancelled" and not content.strip():
+        return _STOPPED_REPLY_MARKER
+    return content
+
+
 def _to_message(row: dict[str, object]) -> ConversationMessage:
     """Build a ConversationMessage from a DB row. ``role`` is constrained to the
     valid set by the ``messages_role_check`` DB CHECK, so the cast is sound."""
@@ -573,7 +591,7 @@ def _to_message(row: dict[str, object]) -> ConversationMessage:
     # Legacy / connector / A9-delegation channel shapes degrade to {} (fail-soft).
     metadata = metadata_from_channel(row.get("channel"))
     return ConversationMessage(
-        role=role, content=str(row["content"]), created_at=created_at, metadata=metadata
+        role=role, content=_prompt_content(row), created_at=created_at, metadata=metadata
     )
 
 

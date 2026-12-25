@@ -474,6 +474,108 @@ async def test_request_cancel_marks_cancelled_and_finalizes_partial() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_stop_during_a_tool_keeps_the_text_and_frees_the_conversation() -> None:
+    """TC0: the tool never reports back, the text so far is saved once, the next turn starts."""
+    started = asyncio.Event()
+
+    class _ToolLoop:
+        last_turn_cost_cents = None
+
+        def price_turn_so_far(self) -> None: ...
+
+        async def turn(
+            self,
+            conversation: Conversation,
+            user_message: str,
+            on_event: Callable[[RunEvent], Awaitable[None]],
+            **_k: object,
+        ) -> AsyncIterator[StreamChunk]:
+            yield StreamChunk(delta="Let me check.", is_final=False)
+            await on_event(RunEvent.tool_calling(0, []))
+            started.set()
+            await asyncio.Event().wait()  # the tool is still running
+            yield StreamChunk(delta="never", is_final=True)  # pragma: no cover
+
+    sink = _RecordingSink()
+    reg = _registry(sink)
+    handle = _start(reg, _ToolLoop())
+    await started.wait()
+    assert reg.request_stop(_CONV) is True
+    await handle.task
+
+    assert [(c["status"], c["content"]) for c in sink.finalize_calls] == [
+        ("cancelled", "Let me check.")
+    ]
+    # The stream just ends: no done, no error, no new frame.
+    assert _kinds(_drain(handle)) == ["chunk", "event", None]
+
+    second = _start(reg, _ScriptedLoop(["next answer"]))
+    await second.task
+    assert sink.finalize_calls[-1]["status"] == "complete"
+
+
+@pytest.mark.asyncio
+async def test_a_stop_as_the_turn_completes_changes_nothing_and_charges_once() -> None:
+    """TC0: the answer is saved and charged, so its follow-up steps must still run.
+
+    They are what creates the task the answer says was created.
+    """
+    following_up = asyncio.Event()
+    release = asyncio.Event()
+    followed_up: list[str] = []
+
+    async def _follow_up() -> None:
+        following_up.set()
+        await release.wait()
+        followed_up.append("ran")
+
+    recording_credits = _RecordingCredits()
+    sink = _RecordingSink()
+    reg = _registry(sink, recording_credits=recording_credits)
+    handle = _start(reg, _ScriptedLoop(["whole answer"]), on_complete=_follow_up)
+    await following_up.wait()
+    stopped = reg.request_stop(_CONV)
+    release.set()
+    await asyncio.wait([handle.task])
+
+    assert stopped is False  # the route answers 404: there is nothing left to stop
+    assert followed_up == ["ran"]
+    assert [(c["status"], c["content"]) for c in sink.finalize_calls] == [
+        ("complete", "whole answer")
+    ]
+    assert recording_credits.deducts == [(_OWNER, 1, "chat_turn")]
+    assert "done" in _kinds(_drain(handle))
+
+
+@pytest.mark.asyncio
+async def test_the_cancel_route_does_not_cut_off_a_completed_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from persona_api.errors import TurnNotActiveError
+    from persona_api.routes import conversations as routes
+
+    monkeypatch.setattr(routes.chat_service, "get_conversation", lambda **_k: {})
+    following_up = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _follow_up() -> None:
+        following_up.set()
+        await release.wait()
+
+    reg = _registry(_RecordingSink())
+    handle = _start(reg, _ScriptedLoop(["whole answer"]), on_complete=_follow_up)
+    await following_up.wait()
+    state = SimpleNamespace(rls_engine=object(), chat_turn_registry=reg)
+    request = SimpleNamespace(app=SimpleNamespace(state=state))
+    with pytest.raises(TurnNotActiveError):
+        await routes.cancel_active_turn(_CONV, request, SimpleNamespace(id=_OWNER))  # type: ignore[arg-type]
+    release.set()
+    await handle.task
+
+
+@pytest.mark.asyncio
 async def test_aclose_cancels_inflight_without_finalizing() -> None:
     release = asyncio.Event()
     started = asyncio.Event()

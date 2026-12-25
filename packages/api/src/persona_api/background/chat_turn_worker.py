@@ -22,10 +22,11 @@ flushes immediately; text deltas debounce by char-count / wall-time (never
 per-token). On CLEAN completion the worker finalizes, **deducts credits** (the
 D-08-6 revision — bill regardless of client presence, D-P1-billing-contract),
 runs the best-effort ``on_complete`` hook (an edit re-title), and emits ``done``;
-cancel/error finalize the partial WITHOUT billing, except an error raised after the
-loop served and priced the answer (R9-316: its write-back was refused), which is
-charged once under a key rooted on the turn's assistant message id, and only on a
-surface that keeps the streamed text on an error (the web chat, not the connectors).
+cancel/error finalize the partial WITHOUT billing, with two exceptions, each charged once
+under a key rooted on the turn's assistant message id: a person's stop, for the part used
+(TC0), and an error raised after the loop served and priced the answer (R9-316: its
+write-back was refused), only on a surface that keeps the streamed text on an error (the
+web chat, not the connectors).
 In-process + single-worker
 (D-08-5); a restart loses the task — the checkpointed partial remains, reconciled
 to ``interrupted`` by the startup sweep (D-P1-restart-sweep).
@@ -104,7 +105,7 @@ def _loop_served(loop: object) -> bool:
 
 
 def served_turn_billing_key(assistant_message_id: str) -> str:
-    """The idempotency key for a turn charged after its write-back failed (R9-316).
+    """The idempotency key of a stopped turn (TC0) or one whose write-back failed (R9-316).
 
     Rooted on the turn's assistant message id, which is minted per turn
     (``msg_<uuid4>``) and never reused (a regenerate mints a new one), so the key is
@@ -182,6 +183,12 @@ class ChatTurnHandle:
         #: Set by :meth:`ChatTurnRegistry.request_cancel` to distinguish an
         #: explicit user cancel (→ finalize ``cancelled``) from a shutdown cancel.
         self.cancel_requested = False
+        #: A person stopped this turn (:meth:`ChatTurnRegistry.request_stop`), so the part it
+        #: used is charged. A turn cancelled for a delete is not.
+        self.stopped = False
+        #: The answer is saved as ``complete`` and charged; only its follow-up steps are
+        #: left (the task it agreed to create, a reschedule). A user's stop comes too late.
+        self.completed = False
         #: Whether this turn's clean completion newly queued a ``title_refresh`` job.
         #: Read by the edit re-title hook, which runs after it (PR #73 review L1).
         self.title_refresh_queued = False
@@ -339,6 +346,21 @@ class ChatTurnRegistry:
         handle.task.cancel()
         return True
 
+    def request_stop(self, conversation_id: str) -> bool:
+        """A person's stop: :meth:`request_cancel`, but never of a turn that has completed (TC0).
+
+        A stop that lands while a completed turn runs its follow-up steps would drop the
+        task its saved and charged answer says was created. Such a turn counts as ended.
+        A stopped turn is charged for the part it used (:meth:`_bill_stopped_turn`).
+        Deleting the conversation or persona still uses ``request_cancel``, which stops both
+        and charges nothing.
+        """
+        handle = self._handles.get(conversation_id)
+        if handle is None or handle.completed or not self.request_cancel(conversation_id):
+            return False
+        handle.stopped = True
+        return True
+
     async def _run_turn(
         self,
         handle: ChatTurnHandle,
@@ -452,9 +474,9 @@ class ChatTurnRegistry:
                     await handle.events.put(("chunk", chunk))
                     self._checkpoint(handle, force=False)  # throttled
             except asyncio.CancelledError:
-                # Explicit user cancel → finalize the partial as ``cancelled`` (no
-                # bill). A shutdown cancel (aclose) is NOT a user cancel: re-raise
-                # so the task ends without a terminal write.
+                # Explicit user cancel → finalize the partial as ``cancelled`` (billed
+                # below only for a person's stop). A shutdown cancel (aclose) is NOT a
+                # user cancel: re-raise so the task ends without a terminal write.
                 if not handle.cancel_requested:
                     raise
                 status = "cancelled"
@@ -527,6 +549,7 @@ class ChatTurnRegistry:
                 tier=tier,
             )
             if status == "complete":
+                handle.completed = True
                 self._deduct(handle, loop)
                 self._enqueue_synthesis(handle, conversation)
                 self._enqueue_title_refresh(handle, prior_message_count)
@@ -538,6 +561,8 @@ class ChatTurnRegistry:
                 await handle.events.put(
                     ("done", self._done_payload(loop, last_chunk, tier, routing))
                 )
+            elif status == "cancelled" and handle.stopped:
+                self._bill_stopped_turn(handle, loop)
             elif status == "error":
                 if served_before_failure:
                     self._bill_served_failure(handle, loop)
@@ -637,7 +662,8 @@ class ChatTurnRegistry:
 
         R9-316: with ``billing_key`` the same charge goes through the idempotent
         deduct and capture (one ledger row per key), which is how a turn whose
-        write-back failed after serving is billed (:meth:`_bill_served_failure`).
+        write-back failed after serving (:meth:`_bill_served_failure`) and a stopped turn
+        (:meth:`_bill_stopped_turn`) are billed.
         Without it (a clean completion) the plain deduct runs, unchanged.
 
         Fires regardless of client presence (the turn ran), via the owner's bound
@@ -773,6 +799,33 @@ class ChatTurnRegistry:
         except Exception as exc:  # noqa: BLE001  # billing must never swallow the error event
             _log.opt(exception=True).error(
                 "charging a served turn that failed at write-back did not complete: "
+                "{err_type}; owner={owner} conversation={conv} message={mid}",
+                err_type=type(exc).__name__,
+                owner=handle.owner_id,
+                conv=handle.conversation_id,
+                mid=handle.assistant_message_id,
+            )
+
+    def _bill_stopped_turn(self, handle: ChatTurnHandle, loop: ConversationLoop) -> None:
+        """Charge the part of a stopped turn that was used, once (TC0, D-OWNER-12-25-d).
+
+        The normal price of what the loop says was used
+        (:meth:`ConversationLoop.price_turn_so_far`); a turn stopped before it used anything
+        is free. Keyed on the assistant message id (:func:`served_turn_billing_key`), so the
+        credit entry names the saved message. That message is saved by now, so a failure here
+        is logged, never raised.
+        """
+        try:
+            loop.price_turn_so_far()
+            if loop.last_turn_cost_cents is not None:
+                self._deduct(
+                    handle,
+                    loop,
+                    billing_key=served_turn_billing_key(handle.assistant_message_id),
+                )
+        except Exception as exc:  # noqa: BLE001 - billing must never stop the stream's end
+            _log.opt(exception=True).error(
+                "charging a stopped turn did not complete: "
                 "{err_type}; owner={owner} conversation={conv} message={mid}",
                 err_type=type(exc).__name__,
                 owner=handle.owner_id,

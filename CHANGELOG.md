@@ -235,6 +235,12 @@ Per-spec entries are added by the close-out phase of each spec.
   before it used any tokens, such as a refused or timed-out request, still costs
   nothing. This applies to chat, voice, agentic runs, task steps, persona drafting
   and background work.
+- **An answer you stop is charged for the part that was used.** Until now
+  `POST /v1/conversations/{conversation_id}/active-turn/cancel` charged nothing. It now makes one
+  charge at the normal price: what the finished model calls reported, plus an estimate, kept low,
+  for the call that was cut off, because a provider sends its numbers only at the end. An answer
+  stopped before anything was written and before any model call finished is free, and so is one
+  that ends because its conversation is deleted.
 - **A clone on Linux now installs the CPU build of PyTorch.** `uv sync` used to pull
   PyTorch's CUDA build on Linux, about 2.3 GB of NVIDIA libraries on x86 and ARM
   alike, though production never had a GPU and the api image now has to build on a
@@ -512,6 +518,12 @@ Per-spec entries are added by the close-out phase of each spec.
   rides the existing `stream_events` column (served as `events`). When the conversation
   itself was deleted mid-stream there is no reply left to read, so that case still cannot
   show the notice. Nothing about what a turn is charged changes.
+- **An answer cancelled before its first word no longer puts an empty message in the next prompt.**
+  The model reads a short note that the reply was stopped instead, because a provider may refuse
+  an empty assistant message. Every other conversation builds the same prompt as before.
+- **Cancelling a chat turn that has just completed no longer drops the task it agreed to create.**
+  `POST /v1/conversations/{conversation_id}/active-turn/cancel` answers 404 once the answer is
+  saved and charged, and the turn's last steps run to the end.
 - **A voice graph query that fails after its turn dropped it still says why (R9-324).** On a
   voice call the graph query runs beside the turn's store read and is dropped if it is not
   ready in time. A query already running when it was dropped, and that then failed, was
