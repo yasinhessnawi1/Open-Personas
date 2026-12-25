@@ -298,7 +298,7 @@ def test_a_fetched_skills_sections_travel_with_it_under_one_hash(tmp_path: Path)
     checkout = _skill_dir(tmp_path / "checkout", sections={"rubric": _RUBRIC, "Bad Name": "x"})
     spec = _ingest(checkout)
     snapshot = tmp_path / "mirror" / "skill_mirror.json"
-    materialize_skill_mirror([spec], snapshot.parent)
+    materialize_skill_mirror([spec], snapshot.parent, previous=())
     reconcile_skill_mirror([spec], mirror_path=snapshot)
 
     [loaded] = load_skill_mirror(snapshot)
