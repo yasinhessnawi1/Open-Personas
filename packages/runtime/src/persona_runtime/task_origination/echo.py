@@ -17,6 +17,7 @@ re-render.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
@@ -24,8 +25,6 @@ from persona.tasks import UpdateGranularity, UpdatePreference, format_micros
 from persona.tools.categories import ActionCategory
 
 if TYPE_CHECKING:
-    from datetime import datetime
-
     from persona_runtime.task_origination.draft import ContractDraft, GrantSpec, ParsedSchedule
 
 __all__ = [
@@ -99,6 +98,10 @@ ECHO_PROMPT_VOICE = (
 #: The schedule line when no cadence is attached at all — the authoritative one-off statement that
 #: promises no recurrence (rare now that every confirmed task is schedule-backed, but kept honest).
 _NO_SCHEDULE_WHEN = "runs once, with no recurring schedule"
+
+#: A one-time task whose moment is not ahead starts right after the yes. The line says that and
+#: names no clock time: that time has passed before anyone can answer (R9-425).
+_RIGHT_AWAY_WHEN = "once, as soon as you say yes"
 
 #: Offered on a ONE-TIME task — honest now that schedule-attach works: replying with a cadence makes
 #: the task recurring (the amendment path re-parses it against the schedule's timezone).
@@ -206,12 +209,13 @@ def render_clause(draft: ContractDraft, clause: Clause, mode: EchoMode = EchoMod
         # The authoritative schedule line — it always states exactly what will happen, so even a
         # judge goal that reads "brief you every morning" cannot imply a cadence it won't keep:
         #   - recurring   → the real cadence + the concrete timezone (transparent, adjust-by-reply);
-        #   - one-time    → runs once at that instant + an honest invite to make it recurring;
+        #   - one-time    → runs once at that instant, or right after the yes when that is not
+        #     ahead, + an honest invite to make it recurring;
         #   - no schedule → the plain one-off statement (rare now that every task is scheduled).
         sched = draft.schedule
         if sched is None:
             return f"When: {_NO_SCHEDULE_WHEN}"
-        when = f"{sched.human_terms} · {sched.timezone}"
+        when = _when(sched, " · ")
         if sched.cadence_note:
             # The honest degradation rider (R4, BUG A): the asked cadence was
             # unrepresentable and the parse fell back — say so, never silently.
@@ -250,7 +254,7 @@ def _render_clause_voice(draft: ContractDraft, clause: Clause) -> str:
         sched = draft.schedule
         if sched is None:
             return "It runs once, with no recurring schedule."
-        when = f"{sched.human_terms}, {sched.timezone}"
+        when = _when(sched, ", ")
         if sched.cadence_note:
             # The honest degradation rider (R4, BUG A) — spoken too, never silent.
             return f"When: {when}. {sched.cadence_note}"
@@ -263,6 +267,17 @@ def _render_clause_voice(draft: ContractDraft, clause: Clause) -> str:
         return _render_updates_voice(draft.updates)
     msg = f"unknown clause {clause!r}"  # pragma: no cover - exhaustive enum
     raise ValueError(msg)
+
+
+def _when(schedule: ParsedSchedule, separator: str) -> str:
+    """The cadence or the moment with its zone, or that the task starts right after the yes.
+
+    Held against the clock here, when it is said. So a proposal that is shown again after its
+    moment has passed does not promise that moment a second time.
+    """
+    if schedule.one_time_at is not None and schedule.one_time_at <= datetime.now(UTC):
+        return _RIGHT_AWAY_WHEN
+    return f"{schedule.human_terms}{separator}{schedule.timezone}"
 
 
 def _render_criteria(draft: ContractDraft) -> str:

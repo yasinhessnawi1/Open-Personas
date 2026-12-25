@@ -1,7 +1,7 @@
 """Voice entitles a subscriber on the same rule as every other surface (M4, T5c).
 
 ``entitled_plan_code`` settled it for the api: a subscription entitles you while it is being
-PAID FOR, not merely while the row still says "pro". ``mark_past_due`` leaves ``plan_code``
+PAID FOR, not merely while the row still says "pro". A failed payment leaves ``plan_code``
 alone, so reading that column by itself hands a lapsed subscriber the paid tiers.
 
 Voice kept its own copy of the read. It is a deliberate raw ``SELECT`` on the subscription

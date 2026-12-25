@@ -47,17 +47,18 @@
  * scope (flagged here for a future tightening, not silently swallowed).
  *
  * On the immediate POST failing (422 wrong role, 503 unavailable), the toast
- * swaps straight to an error — no poll starts. On the poll exhausting its
- * ceiling without a new artifact, the toast swaps to an honest "still
- * working" message rather than a false error — the job may simply be slow
- * (LLM + sandbox cold start) and its own retry ladder is still live.
+ * swaps straight to an error; no poll starts. On SQLite, where no worker can run
+ * (R9-469), that error is the API's own sentence, which says what to change. On
+ * the poll exhausting its ceiling without a new artifact, the toast swaps to an
+ * honest "still working" message rather than a false error: the job may simply
+ * be slow (LLM + sandbox cold start) and its own retry ladder is still live.
  */
 
 import { useTranslations } from "next-intl";
 import { useCallback, useEffect, useRef } from "react";
 import { useAuth } from "@/auth";
 import { useNotify } from "@/components/providers/notification-provider";
-import { createApiClient } from "@/lib/api/client";
+import { ApiError, createApiClient } from "@/lib/api/client";
 import { notifyConversationFilesChanged } from "@/lib/hooks/use-conversation-artifacts";
 import type { TurnIntoFileFormat } from "@/lib/turn-into-file";
 import { turnMessageIntoFile } from "@/lib/turn-into-file";
@@ -196,10 +197,15 @@ export function useTurnIntoFile({
                 TEMPLATE ? { template: TEMPLATE } : undefined,
               ),
           );
-        } catch {
+        } catch (error) {
+          const noWorker =
+            error instanceof ApiError &&
+            error.code === "background_work_unavailable";
           notify({
             level: "error",
-            title: t("actions.turnIntoFile.errorToast"),
+            title: noWorker
+              ? String(error.detail)
+              : t("actions.turnIntoFile.errorToast"),
             id: toastId,
           });
           finish();

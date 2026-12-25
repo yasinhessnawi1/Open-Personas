@@ -280,12 +280,16 @@ class TaskHold:
             current = self._tasks.get(owner_id, task.id)
             if not current.paused and not is_terminal(current.state):
                 try:
-                    self._tasks.pause(owner_id, task.id, now=now)
+                    paused = self._tasks.pause(owner_id, task.id, now=now)
                 except TaskStateError:
                     # A Pause or a cancel landed first; the hold's own re-read then decides.
                     now_is = self._tasks.get(owner_id, task.id)
                     if not (now_is.paused or is_terminal(now_is.state)):
                         raise
+                else:
+                    from persona_api.services.task_control_service import mirror_schedule_pause
+
+                    mirror_schedule_pause(self._engine, owner_id, paused, paused=True)
 
     def _at_the_cap(self, owner_id: str, task: Task) -> bool:
         from persona_api.approvals.budget import BudgetState

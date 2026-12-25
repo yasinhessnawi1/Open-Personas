@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -40,6 +41,8 @@ class _Result:
 
 
 class _Conn:
+    dialect = SimpleNamespace(name="sqlite")  # no document text beside the row
+
     def __init__(self, engine: _Engine) -> None:
         self._engine = engine
 

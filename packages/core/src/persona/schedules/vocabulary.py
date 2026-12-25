@@ -356,12 +356,18 @@ def render_human_terms(
         local = one_time_at.astimezone(zone or _ZoneInfo(timezone))
         return f"once, on {local:%A %d %B} at {local:%H:%M} your time"
     assert recurrence is not None
+    if recurrence.until is not None:
+        # The last day is a day where the person is: the end of the 10th in New York is the 11th
+        # in UTC.
+        local_end = recurrence.until.astimezone(zone or _ZoneInfo(timezone))
+        recurrence = recurrence.model_copy(update={"until": local_end})
     return render_recurrence_terms(recurrence)
 
 
 def render_recurrence_terms(rule: RecurrenceRule) -> str:
     """Render a recurring rule's cadence in human terms (no raw RRULE, ever)."""
-    if rule.freq is RecurrenceFreq.DAILY and not rule.byday and not rule.bymonthday:
+    grid_days = _grid_days(rule)
+    if grid_days is not None:
         # every-N-minutes (wall-clock minute grid — R4, BUG A): the pinned-DAILY form
         # ("every 15 minutes" → BYHOUR=0..23 × BYMINUTE=0,15,30,45) is rendered as the
         # cadence it IS, with the daily fire VOLUME stated so confirming it is informed
@@ -370,7 +376,8 @@ def render_recurrence_terms(rule: RecurrenceRule) -> str:
         if minute_step is not None and tuple(rule.byhour) == tuple(range(24)):
             per_day = 24 * len(rule.byminute)
             base = (
-                f"every {minute_step} minutes, around the clock, {per_day} times a day, your time"
+                f"every {minute_step} minutes{grid_days}, around the clock, "
+                f"{per_day} times a day, your time"
             )
             return _with_bound(base, rule)
         # every-N-hours (wall-clock) — the same shape as the minute grid above: name the
@@ -386,12 +393,15 @@ def render_recurrence_terms(rule: RecurrenceRule) -> str:
         # string. "your time" is what keeps it wall-clock, and it is still here.
         step = _even_hour_step(rule.byhour)
         if step is not None:
-            minute = rule.byminute[0] if rule.byminute else 0
-            past = "" if minute == 0 else f" at {minute} minutes past"
+            minutes = sorted(set(rule.byminute)) or [0]
+            past = "" if minutes == [0] else f" at {_join([str(m) for m in minutes])} minutes past"
             cadence = "every hour" if step == 1 else f"every {step} hours"
-            # The volume is stated where it is not already obvious from the interval.
-            volume = "" if step == 1 else f", {24 // step} times a day"
-            base = f"{cadence}{past}, around the clock{volume}, your time"
+            # The volume is stated where it is not already obvious from the interval, and always
+            # with several minutes: each of them is a run, and each run is paid.
+            per_day = 24 // step * len(minutes)
+            hourly = step == 1 and len(minutes) == 1
+            volume = "" if hourly else f", {per_day} times a day"
+            base = f"{cadence}{past}{grid_days}, around the clock{volume}, your time"
             return _with_bound(base, rule)
 
     if rule.freq is RecurrenceFreq.YEARLY and rule.bymonth and rule.bymonthday:
@@ -416,6 +426,21 @@ def render_recurrence_terms(rule: RecurrenceRule) -> str:
     if time_phrase:
         parts.append(f"at {time_phrase} your time")
     return _with_bound(" ".join(parts), rule)
+
+
+def _grid_days(rule: RecurrenceRule) -> str | None:
+    """The days an "every N hours" phrase must name: '' for every day, else ' on weekdays'.
+
+    None when the rule's days cannot be said beside such a rhythm; its marks are spelled out.
+    """
+    if rule.bymonthday or rule.bymonth:
+        return None
+    if rule.freq is RecurrenceFreq.DAILY and not rule.byday and rule.interval == 1:
+        return ""
+    if rule.freq is not RecurrenceFreq.WEEKLY or rule.interval != 1 or not rule.byday:
+        return None
+    days = _day_phrase(rule)
+    return f" on {days}s" if days in {"weekday", "weekend"} else f" on {days}"
 
 
 def _day_phrase(rule: RecurrenceRule) -> str:
@@ -466,8 +491,9 @@ def _time_phrase(rule: RecurrenceRule) -> str:
     """
     if not rule.byhour:
         return ""
-    minutes = rule.byminute or (0,)
-    return _join([f"{hour:02d}:{minute:02d}" for hour in rule.byhour for minute in minutes])
+    hours = sorted(set(rule.byhour))
+    minutes = sorted(set(rule.byminute)) or [0]
+    return _join([f"{hour:02d}:{minute:02d}" for hour in hours for minute in minutes])
 
 
 def _with_bound(base: str, rule: RecurrenceRule) -> str:

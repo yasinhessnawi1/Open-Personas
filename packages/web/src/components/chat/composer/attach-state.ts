@@ -61,7 +61,7 @@ export type ImageAttachment =
       file: File;
       /** Validation reason from Spec 13's structured detail (e.g. magic_bytes_mismatch). */
       reason: ValidationReason | "server_rejected";
-      /** Server-provided message for the user (i18n-friendly when reason is known). */
+      /** The sentence for the user, from the message catalogue. */
       detail: string;
     };
 
@@ -188,7 +188,7 @@ export function validateBeforeUpload(
 }
 
 /** Pretty-print byte counts ("20.0 MB"). Used by validation messages. */
-function formatBytes(n: number): string {
+export function formatBytes(n: number): string {
   const mb = n / (1024 * 1024);
   return `${mb.toFixed(1)} MB`;
 }

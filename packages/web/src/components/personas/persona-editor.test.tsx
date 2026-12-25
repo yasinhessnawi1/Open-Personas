@@ -8,10 +8,11 @@
  */
 import { fireEvent, render, waitFor } from "@testing-library/react";
 import { NextIntlClientProvider } from "next-intl";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import messages from "@/i18n/messages/en.json";
 import { getModels } from "@/lib/api/models-client";
 import type { PersonaDoc } from "@/lib/persona-draft";
+import { fetchSpecialities } from "@/lib/specialities/specialities";
 import { PersonaEditor } from "./persona-editor";
 
 // PersonaEditor renders PersonaForm (V6 VoiceSelector → useAuth + /v1/voices) and
@@ -19,16 +20,17 @@ import { PersonaEditor } from "./persona-editor";
 // section (Spec M1, M1-T7 → useAuth + /v1/models). Mock all three so the editor
 // renders without a ClerkProvider or a network call (mirrors persona-form-mcp.test).
 // vitest hoists vi.mock above the imports above.
-vi.mock("@clerk/nextjs", () => ({
-  useAuth: () => ({ getToken: async () => null }),
-}));
+// One getToken for every render, as Clerk gives: a new one per render reads the
+// specialities again on each render.
+const auth = vi.hoisted(() => ({ getToken: async () => null }));
+vi.mock("@clerk/nextjs", () => ({ useAuth: () => auth }));
 vi.mock("@/lib/voice/voices", () => ({
   fetchVoices: async () => ({ provider: null, voices: [] }),
 }));
 // Spec S3 — PersonaForm now renders the self-fetching SpecialitiesChooser; keep it
 // offline so these editor tests stay deterministic.
 vi.mock("@/lib/specialities/specialities", () => ({
-  fetchSpecialities: async () => [],
+  fetchSpecialities: vi.fn(async () => []),
   recordSpecialityConsent: async () => ({}),
 }));
 // Spec M1 (M1-T7) — the Model section self-fetches the catalog; default empty
@@ -80,6 +82,10 @@ function renderEditor(
 }
 
 describe("PersonaEditor — autonomy/consent gating (Spec 31 T6)", () => {
+  beforeEach(() => {
+    vi.mocked(fetchSpecialities).mockClear();
+  });
+
   it("omits the autonomy/consent section in the create wizard (no personaId)", () => {
     const { container } = renderEditor({});
     expect(
@@ -109,8 +115,11 @@ describe("PersonaEditor — autonomy/consent gating (Spec 31 T6)", () => {
     const sw = container.querySelector(
       '[data-slot="consent-switch"]',
     ) as HTMLElement;
+    await waitFor(() => expect(fetchSpecialities).toHaveBeenCalled());
     fireEvent.click(sw);
     await waitFor(() => expect(onConsentChange).toHaveBeenCalledWith(true));
+    // The toggle renders again; the catalog is still read once.
+    expect(fetchSpecialities).toHaveBeenCalledTimes(1);
   });
 
   it("reverts optimistic consent state when the handler returns an error", async () => {

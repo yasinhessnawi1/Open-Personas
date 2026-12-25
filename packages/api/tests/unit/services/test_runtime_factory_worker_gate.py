@@ -14,12 +14,17 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
 from persona.backends.errors import TierNotConfiguredError
 from persona.errors import BackgroundWorkUnavailableError
-from persona.jobs.worker_presence import NO_LIVE_WORKER_NOTE, WorkerReadiness
+from persona.jobs.worker_presence import (
+    NO_LIVE_WORKER_NOTE,
+    SQLITE_NO_WORKER_NOTE,
+    WorkerReadiness,
+)
 from persona.schema.persona import Persona, PersonaIdentity
 from persona.tasks import Contract, Task, TaskState, WaitKind
 from persona_api.db.community import create_community_schema, ensure_owner, make_community_engine
@@ -105,6 +110,10 @@ def _factory(engine: object, *, check: bool) -> RuntimeFactory:
     )
 
 
+#: The gate asks the presence table on Postgres only.
+_POSTGRES = SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
+
+
 def _readiness(monkeypatch: pytest.MonkeyPatch, answer: WorkerReadiness) -> _Readiness:
     fake = _Readiness(answer)
     monkeypatch.setattr(worker_gate, "worker_readiness", fake)
@@ -136,7 +145,7 @@ async def test_the_loop_gets_a_gate_for_scheduled_task_work(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     readiness = _readiness(monkeypatch, WorkerReadiness.NOT_SEEN)
-    kwargs = await _loop_kwargs(monkeypatch, _factory(object(), check=True))
+    kwargs = await _loop_kwargs(monkeypatch, _factory(_POSTGRES, check=True))
 
     gate = kwargs["background_work_gate"]
     assert readiness.asked == [], "built, not asked: no query on an ordinary turn"
@@ -146,7 +155,7 @@ async def test_the_loop_gets_a_gate_for_scheduled_task_work(
 
 @pytest.mark.asyncio
 async def test_with_the_check_off_the_loop_has_no_gate(monkeypatch: pytest.MonkeyPatch) -> None:
-    kwargs = await _loop_kwargs(monkeypatch, _factory(object(), check=False))
+    kwargs = await _loop_kwargs(monkeypatch, _factory(_POSTGRES, check=False))
     assert kwargs["background_work_gate"] is None
 
 
@@ -156,7 +165,7 @@ async def test_with_the_check_off_the_loop_has_no_gate(monkeypatch: pytest.Monke
 @pytest.mark.usefixtures("as_owner")
 def test_the_steering_port_carries_a_gate_for_a_leg(monkeypatch: pytest.MonkeyPatch) -> None:
     readiness = _readiness(monkeypatch, WorkerReadiness.NOT_SEEN)
-    port = _factory(object(), check=True)._build_task_steering_port_provider()()  # noqa: SLF001
+    port = _factory(_POSTGRES, check=True)._build_task_steering_port_provider()()  # noqa: SLF001
 
     assert port is not None
     gate = port._worker_gate  # type: ignore[attr-defined]  # noqa: SLF001
@@ -166,7 +175,7 @@ def test_the_steering_port_carries_a_gate_for_a_leg(monkeypatch: pytest.MonkeyPa
 
 @pytest.mark.usefixtures("as_owner")
 def test_with_the_check_off_the_steering_port_has_no_gate() -> None:
-    port = _factory(object(), check=False)._build_task_steering_port_provider()()  # noqa: SLF001
+    port = _factory(_POSTGRES, check=False)._build_task_steering_port_provider()()  # noqa: SLF001
     assert port is not None
     assert port._worker_gate is None  # type: ignore[attr-defined]  # noqa: SLF001
 
@@ -193,7 +202,8 @@ def _waiting_task(engine: Engine) -> None:
 def test_the_pickup_port_hands_its_gate_to_the_pickup(
     engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    readiness = _readiness(monkeypatch, WorkerReadiness.NOT_SEEN)
+    """The task lives on SQLite here, so the gate has that database's sentence (R9-469)."""
+    readiness = _readiness(monkeypatch, WorkerReadiness.SEEN)
     _waiting_task(engine)
     seen: list[object] = []
 
@@ -209,8 +219,8 @@ def test_the_pickup_port_hands_its_gate_to_the_pickup(
 
     port.pick_up("t1")
 
-    assert seen[0]() == NO_LIVE_WORKER_NOTE  # type: ignore[operator]
-    assert readiness.asked == [TASK_LEG_WORK]
+    assert seen[0]() == SQLITE_NO_WORKER_NOTE  # type: ignore[operator]
+    assert readiness.asked == []
 
 
 @pytest.mark.usefixtures("as_owner")
@@ -255,7 +265,7 @@ def test_with_no_live_worker_the_booking_port_books_nothing(
 ) -> None:
     readiness = _readiness(monkeypatch, WorkerReadiness.NOT_SEEN)
     created = _record_creates(monkeypatch)
-    port = _factory(object(), check=True)._build_schedule_booking_provider(_PERSONA)()  # noqa: SLF001
+    port = _factory(_POSTGRES, check=True)._build_schedule_booking_provider(_PERSONA)()  # noqa: SLF001
     assert port is not None
 
     with pytest.raises(BackgroundWorkUnavailableError) as raised:
@@ -273,7 +283,7 @@ def test_a_live_worker_or_a_failed_check_books_as_before(
 ) -> None:
     _readiness(monkeypatch, answer)
     created = _record_creates(monkeypatch)
-    port = _factory(object(), check=True)._build_schedule_booking_provider(_PERSONA)()  # noqa: SLF001
+    port = _factory(_POSTGRES, check=True)._build_schedule_booking_provider(_PERSONA)()  # noqa: SLF001
     assert port is not None
 
     with pytest.raises(AssertionError, match="stop here"):
@@ -286,7 +296,7 @@ def test_a_live_worker_or_a_failed_check_books_as_before(
 def test_with_the_check_off_the_booking_port_never_asks(monkeypatch: pytest.MonkeyPatch) -> None:
     readiness = _readiness(monkeypatch, WorkerReadiness.NOT_SEEN)
     created = _record_creates(monkeypatch)
-    port = _factory(object(), check=False)._build_schedule_booking_provider(_PERSONA)()  # noqa: SLF001
+    port = _factory(_POSTGRES, check=False)._build_schedule_booking_provider(_PERSONA)()  # noqa: SLF001
     assert port is not None
 
     with pytest.raises(AssertionError, match="stop here"):

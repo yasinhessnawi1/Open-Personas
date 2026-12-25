@@ -40,6 +40,17 @@ export interface ApiErrorBody {
   context?: Record<string, string>;
 }
 
+/**
+ * The structured body itself. A route that raises FastAPI's HTTPException sends it one level
+ * down: {"detail": {"error": "<code>", ...}}.
+ */
+function structured(body: ApiErrorBody | undefined): ApiErrorBody | undefined {
+  const inner = body?.detail as ApiErrorBody | null | undefined;
+  return body?.error === undefined && typeof inner?.error === "string"
+    ? inner
+    : body;
+}
+
 /** Thrown by {@link unwrap} on any non-2xx response so TanStack Query rejects. */
 export class ApiError extends Error {
   readonly status: number;
@@ -53,13 +64,14 @@ export class ApiError extends Error {
     body: ApiErrorBody | undefined,
     rateLimit: RateLimit,
   ) {
-    const code = body?.error ?? "error";
+    const answer = structured(body);
+    const code = answer?.error ?? "error";
     super(`API ${status} (${code})`);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
-    this.detail = body?.detail;
-    this.context = body?.context;
+    this.detail = answer?.detail;
+    this.context = answer?.context;
     this.rateLimit = rateLimit;
   }
 

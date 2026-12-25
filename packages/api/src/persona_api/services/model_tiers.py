@@ -208,7 +208,7 @@ def owner_entitled_plan_code(rls_engine: Engine, user_id: str | None) -> str:
     if row is None:
         return "free"
     # Entitlement is what is CURRENTLY being paid for, not what the row was last set to:
-    # ``mark_past_due`` leaves ``plan_code`` alone, so reading it by itself handed every
+    # a failed payment leaves ``plan_code`` alone, so reading it by itself handed every
     # paid model to a subscriber whose payment had failed.
     return entitled_plan_code(str(row.get("plan_code") or "free"), str(row.get("status") or ""))
 

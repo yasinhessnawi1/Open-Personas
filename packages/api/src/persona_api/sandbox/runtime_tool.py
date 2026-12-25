@@ -61,6 +61,7 @@ if TYPE_CHECKING:
     from sqlalchemy import Engine
 
     from persona_api.editions import CreditsPolicy
+    from persona_api.sandbox.context import SandboxRequestContext
     from persona_api.sandbox.pool import SandboxPool
 
 __all__ = ["make_pool_code_execution_tool"]
@@ -90,8 +91,9 @@ def make_pool_code_execution_tool(
     On dispatch (per call):
 
       1. Read the per-request :class:`SandboxRequestContext` from contextvars
-         (set by ``chat_service.stream_chat``). Without context, the tool
-         dispatches in stateless one-shot mode (no pool acquire).
+         (set by ``chat_service.stream_chat``). Without context, or with one that
+         keeps no sandbox (a step of a task), the tool dispatches in stateless
+         one-shot mode (no pool acquire).
       2. ``pre_execute_hook`` lazily acquires the pool session for
          ``(owner_id, conversation_id)``. Pool ``SandboxError`` (quota,
          unavailability) flows through the T03 catch path → structured
@@ -142,8 +144,18 @@ def make_pool_code_execution_tool(
     # edition's policy; default to metered so a direct call keeps today's behavior.
     policy: CreditsPolicy = credits_policy or MeteredCreditsPolicy()
 
-    def _session_id_provider() -> str | None:
+    def _kept_scope() -> SandboxRequestContext | None:
+        """The bound scope if it keeps a sandbox, else ``None``: the one-shot path.
+
+        Everything below asks here and never the context variable itself. So a step of a
+        task, whose scope is there for its file tools, runs its code as it did without one:
+        no place taken in the person's limit, and no second charge beside the step's own.
+        """
         ctx = get_sandbox_request_context()
+        return ctx if ctx is not None and ctx.keeps_sandbox else None
+
+    def _session_id_provider() -> str | None:
+        ctx = _kept_scope()
         return ctx.session_id if ctx is not None else None
 
     async def _pre_execute_hook() -> None:
@@ -154,7 +166,7 @@ def make_pool_code_execution_tool(
         spawning a second substrate sandbox. Without a request context, this
         is a no-op (CLI / one-shot path).
         """
-        ctx = get_sandbox_request_context()
+        ctx = _kept_scope()
         if ctx is None:
             return
         await pool.acquire(user_id=ctx.owner_id, conversation_id=ctx.conversation_id)
@@ -177,14 +189,14 @@ def make_pool_code_execution_tool(
         bills: the deduct below is the one charge, exactly as before. It is made
         whether or not a request context is bound, because the ledger is an
         accounting of what the work cost and a leg owes that truth regardless of
-        whether the owner deduct fires (the task worker binds no request context).
+        whether the owner deduct fires (a task step's scope keeps no sandbox).
         Outside a leg nobody is listening and the report is dropped.
         """
         # Who owns this charge is decided HERE, once, instead of each side assuming the
         # other did it. ``report_leg_spend`` returns True when a task leg is listening.
         #
         # Until 2026-09-19 both sides assumed and both were wrong: this hook skipped its
-        # deduct inside a leg (the task worker binds no request context, as the paragraph
+        # deduct inside a leg (the task worker bound no request context, as the paragraph
         # below said), while ``TaskLegHandler._bill_leg`` excluded the sandbox spend
         # because it "was billed by the tool itself". Nobody charged for sandbox work in
         # a task leg. The leg's ledger saw it, so the budget cap held; the wallet never did.
@@ -194,7 +206,7 @@ def make_pool_code_execution_tool(
             # leg cannot double-charge. Billing per execution here as well would be a
             # second charge for the same work with a different retry story.
             return
-        ctx = get_sandbox_request_context()
+        ctx = _kept_scope()
         if ctx is None:
             # No request context → CLI / one-shot path; no billing.
             return
@@ -217,7 +229,7 @@ def make_pool_code_execution_tool(
         """
         if workspace_root is None or persona_id is None:
             return None
-        ctx = get_sandbox_request_context()
+        ctx = _kept_scope()
         if ctx is None:
             return None
         # One persona folder below the owner's, or a refusal (fail closed).
@@ -391,7 +403,7 @@ def make_pool_code_execution_tool(
             # but never appear in the panel. ``original_name`` is the produced
             # ref's basename (code_execution keeps real names, e.g.
             # ``marketing_strategy.pdf``), so the viewer shows a human name.
-            ctx = get_sandbox_request_context()
+            ctx = _kept_scope()
             write_artifact_sidecar(
                 target,
                 root=persona_workspace,

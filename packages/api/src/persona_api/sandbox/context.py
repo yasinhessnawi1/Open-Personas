@@ -62,6 +62,10 @@ class SandboxRequestContext:
     #: until a channel can deliver them. Set explicitly by the registry that runs the
     #: turn, never inferred from the ids.
     delivers_images: bool = True
+    #: Whether code run under this scope keeps one sandbox from run to run. That sandbox
+    #: takes a place in the person's limit, its files are saved, and each run is charged on
+    #: its own. Without it every run starts in a fresh sandbox that is gone afterwards.
+    keeps_sandbox: bool = True
 
     def __post_init__(self) -> None:
         # T12 F-T12-INT-01: kickoff trip-up #6 isolation guarantee is
@@ -73,6 +77,22 @@ class SandboxRequestContext:
         if ":" in self.conversation_id:
             msg = f"conversation_id must not contain ':' (got {self.conversation_id!r})"
             raise ValueError(msg)
+
+    @classmethod
+    def for_task_step(cls, *, owner_id: str, task_id: str) -> SandboxRequestContext:
+        """The scope of one step of a task: it says whose folder the step works in (R9-426).
+
+        A step runs outside any request. With no scope at all its file tools refused every
+        file, also the ones attached to the task. What a step costs does not change by having
+        one: its pictures are still not billed (R9-309), and its code still runs without a
+        kept sandbox, charged once with the step.
+        """
+        return cls(
+            owner_id=owner_id,
+            conversation_id=task_id,
+            delivers_images=False,
+            keeps_sandbox=False,
+        )
 
     @property
     def session_id(self) -> str:

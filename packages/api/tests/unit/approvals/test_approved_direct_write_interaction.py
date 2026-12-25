@@ -127,13 +127,15 @@ async def test_a_replay_that_fails_still_ends_its_binding(
 ) -> None:
     graph, facts = _Graph(), _Facts()
     resolver = _resolver(graph, facts, monkeypatch)
+    replay = resolver._executor.execute  # noqa: SLF001
 
-    def broken(*_a: object, **_k: object) -> None:
-        raise RuntimeError("checkpoint store down")
+    async def broken(*args: Any) -> None:  # noqa: ANN401
+        await replay(*args)
+        raise RuntimeError("the process is going down")
 
-    monkeypatch.setattr(resolver, "_write_resolution_checkpoint", broken)
+    monkeypatch.setattr(resolver._executor, "execute", broken)  # noqa: SLF001
     arguments = {"fact": "a durable fact"}
-    with pytest.raises(RuntimeError, match="checkpoint store down"):
+    with pytest.raises(RuntimeError, match="the process is going down"):
         await resolver._execute_and_resume(  # noqa: SLF001
             _OWNER, _proposal(arguments), arguments, "yes", _NOW, carries_edit=False
         )

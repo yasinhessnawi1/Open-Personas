@@ -713,11 +713,9 @@ def test_a_refused_topup_invoice_never_marks_the_subscription_past_due(
 ) -> None:
     """``invoice.payment_failed`` fires for the voided top-up too; it is not a missed
     renewal and must not touch the plan."""
-    marked: list[str] = []
+    synced: list[str] = []
     monkeypatch.setattr(
-        handlers.subscription_service,
-        "mark_past_due",
-        lambda _engine, *, user_id: marked.append(user_id),
+        handlers, "_sync_subscription", lambda _context, *, user_id, **_k: synced.append(user_id)
     )
     policy = _RecordingPolicy()
 
@@ -728,7 +726,7 @@ def test_a_refused_topup_invoice_never_marks_the_subscription_past_due(
         _event("invoice.payment_failed", _subscription_invoice()), _context(policy)
     )
 
-    assert marked == ["u1"]  # the renewal path is unchanged; the top-up was skipped
+    assert synced == ["u1"]  # the renewal path is unchanged; the top-up was skipped
 
 
 @pytest.mark.usefixtures("resolved_user")

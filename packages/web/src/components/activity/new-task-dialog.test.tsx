@@ -21,6 +21,16 @@ vi.mock("@/auth", () => ({
 }));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push }) }));
 vi.mock("@/lib/api/schedule-client", () => ({ createSchedule }));
+// The saved zone is not the one any test machine runs in.
+vi.mock("@/lib/api/use-api", () => {
+  const api = {
+    GET: async () => ({
+      data: { id: "u1", timezone: "Asia/Tokyo" },
+      response: new Response(null, { status: 200 }),
+    }),
+  };
+  return { useApi: () => api };
+});
 
 const PERSONAS = [
   { id: "kai", name: "Kai" },
@@ -73,6 +83,29 @@ describe("NewTaskDialog (R11-B2)", () => {
     expect(start).toBeEnabled();
   });
 
+  it("shows why a task for later was refused and keeps the goal (R9-476)", async () => {
+    createSchedule.mockRejectedValueOnce(
+      Object.assign(new Error("Background work needs a Postgres database."), {
+        code: "background_work_unavailable",
+      }),
+    );
+    renderDialog();
+    fireEvent.click(screen.getByRole("button", { name: /new task/i }));
+    await fillGoalAndPersona("Kai");
+    fireEvent.change(screen.getByLabelText("When (optional)"), {
+      target: { value: "2027-01-05T09:30" },
+    });
+    const later = screen.getByRole("button", { name: /schedule for later/i });
+    await waitFor(() => expect(later).toBeEnabled());
+    fireEvent.click(later);
+    expect(
+      await screen.findByText("Background work needs a Postgres database."),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText("What should get done?")).toHaveValue(
+      "Summarise the papers",
+    );
+  });
+
   it("previews the hand-off in plain words once ready (kit preview line)", async () => {
     renderDialog();
     fireEvent.click(screen.getByRole("button", { name: /new task/i }));
@@ -97,8 +130,20 @@ describe("NewTaskDialog (R11-B2)", () => {
     const scheduleBtn = screen.getByRole("button", {
       name: /schedule for later/i,
     });
-    expect(scheduleBtn).toBeEnabled();
+    await waitFor(() => expect(scheduleBtn).toBeEnabled());
     expect(screen.queryByRole("button", { name: /start now/i })).toBeNull();
+
+    expect(
+      screen.getByText(
+        "Leave empty to start right away. Times are in Asia/Tokyo.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        (_, el) =>
+          el?.tagName === "P" && /on Tue.*09:30/.test(el.textContent ?? ""),
+      ),
+    ).toBeInTheDocument();
 
     fireEvent.click(scheduleBtn);
     await waitFor(() => expect(createSchedule).toHaveBeenCalledTimes(1));
@@ -107,9 +152,24 @@ describe("NewTaskDialog (R11-B2)", () => {
     expect(body.subject).toBe("Summarise the papers");
     expect(body.persona_id).toBe("kai");
     expect(body.pattern).toBeNull();
-    expect(body.one_time_at).toBe(new Date("2027-01-05T09:30").toISOString());
+    // R9-422: the saved zone, which the form names, and not the browser's.
+    expect(body.timezone).toBe("Asia/Tokyo");
+    expect(body.one_time_at).toBe("2027-01-05T00:30:00.000Z");
     await waitFor(() =>
       expect(push).toHaveBeenCalledWith("/activity/tasks/t_new"),
+    );
+  });
+
+  it("shows why a task could not start and keeps the goal (R9-363)", async () => {
+    renderDialog(vi.fn().mockResolvedValue("Background work can't run now."));
+    fireEvent.click(screen.getByRole("button", { name: /new task/i }));
+    await fillGoalAndPersona("Kai");
+    fireEvent.click(screen.getByRole("button", { name: /start now/i }));
+    expect(
+      await screen.findByText("Background work can't run now."),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText("What should get done?")).toHaveValue(
+      "Summarise the papers",
     );
   });
 
@@ -120,7 +180,9 @@ describe("NewTaskDialog (R11-B2)", () => {
     fireEvent.change(screen.getByLabelText("When (optional)"), {
       target: { value: "2020-01-05T09:30" },
     });
-    expect(screen.getByText("Pick a time in the future.")).toBeInTheDocument();
+    expect(
+      await screen.findByText("Pick a time in the future."),
+    ).toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: /schedule for later/i }),
     ).toBeDisabled();
