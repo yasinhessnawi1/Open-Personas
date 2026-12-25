@@ -18,7 +18,7 @@ from persona_api.app import create_app
 from persona_api.auth import AuthenticatedUser
 from persona_api.config import APIConfig
 from persona_api.jobs.queue import HELD_PRIORITY, JobQueue
-from persona_api.middleware.rls_context import make_rls_engine
+from persona_api.middleware.rls_context import current_user_id, make_rls_engine
 from sqlalchemy import text
 
 if TYPE_CHECKING:
@@ -70,15 +70,19 @@ def ctx(
 
 
 def _charge(rls: Engine, user: str, reason: str, amount: int, key: str) -> None:
-    capture_up_to_idempotent(
-        rls_engine=rls,
-        user_id=user,
-        amount=amount,
-        reason=reason,
-        billing_key=key,
-        cost_cents=float(amount),
-        cost_basis="actual_openrouter",
-    )
+    token = current_user_id.set(user)  # the ledger writes as whoever is signed in
+    try:
+        capture_up_to_idempotent(
+            rls_engine=rls,
+            user_id=user,
+            amount=amount,
+            reason=reason,
+            billing_key=key,
+            cost_cents=float(amount),
+            cost_basis="actual_openrouter",
+        )
+    finally:
+        current_user_id.reset(token)
 
 
 def _month(client: TestClient, user: str = _UID) -> dict[str, object]:

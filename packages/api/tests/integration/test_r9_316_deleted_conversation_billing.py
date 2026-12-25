@@ -478,7 +478,8 @@ async def test_a_stopped_turn_is_charged_once_for_the_part_it_used(
     # The row, the entry and the next turn agree: the text so far, marked as stopped, and one
     # entry under that message's key.
     assert status == "cancelled"
-    assert told == [("user", _QUESTION), ("assistant", _NARRATION)]
+    stopped = f"{_NARRATION}\n\n(This reply was stopped. Tools that failed: nope.)"
+    assert told == [("user", _QUESTION), ("assistant", stopped)]
     # 10000 in and 200 out at claude-sonnet-4-6: 3.0 + 0.3 cents, so 4 credits.
     charges = [row for row in ledger if row[0] < 0]
     assert charges == [(-4, "chat_turn:estimate_static", served_turn_billing_key(message_id))]
