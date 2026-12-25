@@ -335,6 +335,8 @@ Per-spec entries are added by the close-out phase of each spec.
   is off by default, so nothing was lost.
 - **A long persona name stays inside its Message button** on the persona page; it ends in dots
   instead of running over the edge.
+- **The same turn saved twice in the same moment from Claude is stored once, without an error.**
+  One of the two calls could answer "Something went wrong on our side" although the turn was saved.
 - **A message with a very long run of spaces is read in one pass.** Three patterns (a clear yes, a
   clear no, and "stop suggesting things") tried every way to split the spaces.
 - **One slow free model no longer holds up a chat reply.** On the free plan, a model that has
@@ -361,6 +363,25 @@ Per-spec entries are added by the close-out phase of each spec.
   `open-persona-alert@.service` by re-running `provision.sh`, or by copying it to
   `/etc/systemd/system` and running `systemctl daemon-reload`; until then `bin/preflight.sh`
   warns, and the old unit still records and sends its alerts, without a reason.
+- **A paid plan is applied whatever Stripe event version or order the webhook gets (R9-391,
+  R9-395).** The webhook read only the event shape from before Stripe API 2025-03-31. With an
+  endpoint on that version or later, a subscription was paid but neither its plan nor its
+  allowance arrived, and nothing was logged. Both shapes are now read. A subscription event no
+  longer writes what it says: the webhook asks Stripe for the customer's subscriptions and
+  stores the one that is live and paid. So a late event cannot give an ended plan back, and the
+  end of an old subscription does not touch a newer one. When Stripe cannot be asked, the
+  webhook answers with an error and Stripe sends the event again. A customer deleted at Stripe
+  has no subscription left, but only when Stripe itself says that it was deleted: "no such
+  customer" alone, which a key for the wrong mode also gets, never ends a plan. A
+  subscription stamped for another user is never stored. A paid subscription that matches no
+  configured plan, or has no period, is now a WARNING, and two live subscriptions for one
+  customer are an ERROR, both with ids only. A subscription made for an account that has been
+  erased is now really cancelled: that check failed on the Stripe SDK's own Customer object.
+  Prices and credit amounts are unchanged.
+- **A subscription made by hand in the Stripe dashboard gives its plan at once (R9-395).** It has
+  no checkout session, and the webhook did not look at `customer.subscription.created`, so the
+  customer paid and got the credits but stayed on the free plan until a later subscription
+  event. That event is now a reason to ask Stripe like the others.
 - **The server's packages are up to date with their published security fixes.** Starlette,
   python-multipart, Pillow, pypdf, cryptography, certifi, aiohttp, urllib3, the MCP SDK and
   others move to a fixed version, and an uploaded picture is only offered to the decoder for its
@@ -713,6 +734,8 @@ Per-spec entries are added by the close-out phase of each spec.
   each time using a request of the free models' daily limit. And facts the model sent under the
   wrong name were taken for "nothing to remember" and lost; now it is asked again. What a
   conversation costs you does not change: it is charged once, as before.
+- **A yearly routine runs once a year (R9-471).** "Every year on 14 March" ran on the 14th of
+  every month, and each run was charged. The calendar showed the same wrong days.
 - **Rolling a memory back follows the same rules as changing it.** A rollback skipped
   the checks every other change goes through, so a persona could undo a fact without
   the confidence and reason a change of its own needs.

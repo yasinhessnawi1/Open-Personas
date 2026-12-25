@@ -20,7 +20,7 @@ from persona.audit import MemoryAuditLogger
 from persona.auth import AuthenticatedUser
 from persona.backends import StreamChunk
 from persona.backends.types import ChatResponse, TokenUsage
-from persona.schema.chunks import PersonaChunk
+from persona.schema.chunks import ChunkProvenance, PersonaChunk, WriteSource
 from persona.schema.conversation import Conversation
 from persona.stores import EpisodicStore
 from persona.stores.postgres import PostgresBackend
@@ -335,6 +335,33 @@ def test_a_failed_save_stores_nothing(
     # The same claim goes through once nothing is in the way, so the failures were the reason.
     assert _insert_raw(app_engine, embedder, [("a", "one"), ("d", "two")]) is True
     assert _chunks(migrated_engine, "p_alice") == ["one", "already here", "two"]
+
+
+def test_every_unique_rule_reads_as_already_stored(
+    migrated_engine: Engine, app_engine: Engine, embedder: HashEmbedder384
+) -> None:
+    """One memory has one current version: a claim that meets that rule is no error either.
+
+    Two calls in the same moment can meet it before they meet the id.
+    """
+    now = datetime.now(UTC)
+
+    def claim(chunk_id: str) -> bool:
+        source = ChunkProvenance(
+            source=WriteSource.SYSTEM, logical_id="turn", version=1, written_at=now, written_by="t"
+        )
+        chunk = PersonaChunk(id=chunk_id, text=chunk_id, created_at=now, provenance=source)
+        token = current_user_id.set("alice")
+        try:
+            return PostgresBackend(engine=app_engine, embedder=embedder).insert_once(
+                persona_id="p_alice", store_kind="episodic", chunks=[chunk]
+            )
+        finally:
+            current_user_id.reset(token)
+
+    assert claim("first") is True
+    assert claim("second") is False
+    assert _chunks(migrated_engine, "p_alice") == ["first"]
 
 
 def test_twenty_turns_cost_nothing_and_leave_no_work(
