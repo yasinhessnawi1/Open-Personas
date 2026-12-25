@@ -1,4 +1,4 @@
-import { renderHook, waitFor } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useChat } from "./use-chat";
 
@@ -138,22 +138,31 @@ describe("useChat.regenerate — R9-025 leg C (real retry, not an echo-resend)",
   });
 
   it("resolves the target id via a fresh reload before regenerating (id-reconciliation)", async () => {
-    // Even when called with a STALE/unknown id (e.g. a just-completed send()'s
-    // client-side optimistic id, never reconciled with the server's real id —
-    // see the docstring in use-chat.ts), regenerate reloads first and falls
-    // back to the conversation's current last assistant message.
+    // A just-completed send()'s reply still has this page's own id, which the
+    // server has never heard of (see the docstring in use-chat.ts), so
+    // regenerate reloads first and finds the reply by its question.
+    const { captured, restore: r } = installRoutedFetch();
+    restore = r;
+
+    const { result } = renderHook(() => useChat("conv_1", [], "p"));
+    await act(async () => result.current.send("hi"));
+    const ownId = result.current.messages.at(-1)?.id ?? "";
+    await act(async () => result.current.regenerate(ownId));
+
+    const call = captured.find((c) => c.url.includes("/regenerate"));
+    // The REAL id from the reload ("m1"), not the page's own.
+    expect(call?.url).toContain("/messages/m1/regenerate");
+  });
+
+  it("sends nothing for a reply that is not on screen (R9-429)", async () => {
+    // It used to fall back to whatever answer was last, and renew (and charge)
+    // that one.
     const { captured, restore: r } = installRoutedFetch();
     restore = r;
 
     const { result } = renderHook(() => useChat("conv_1", initial, "p"));
-    await result.current.regenerate("some-stale-client-side-id");
-    await waitFor(() =>
-      expect(captured.some((c) => c.url.includes("/regenerate"))).toBe(true),
-    );
-
-    const call = captured.find((c) => c.url.includes("/regenerate"));
-    // Falls back to the REAL id from the reload ("m1"), not the stale one.
-    expect(call?.url).toContain("/messages/m1/regenerate");
+    await act(async () => result.current.regenerate("not-on-screen"));
+    expect(captured).toEqual([]);
   });
 
   it("does nothing while a turn is already streaming (mirrors send()'s guard)", async () => {

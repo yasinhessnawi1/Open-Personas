@@ -211,9 +211,11 @@ describe("useChat — Spec P1 reattach-on-mount", () => {
     restore = installRoutedFetch({ active404: true });
     const { result } = renderHook(() => useChat("conv_1", [], "p"));
 
-    // Give the mount effect a tick; it must settle to not-streaming with no turn.
-    await waitFor(() => expect(result.current.streaming).toBe(false));
-    expect(result.current.messages).toEqual([]);
+    // The saved conversation is read instead (R9-437), and nothing streams.
+    await waitFor(() =>
+      expect(result.current.messages.map((m) => m.id)).toEqual(["u1", "m1"]),
+    );
+    expect(result.current.streaming).toBe(false);
   });
 
   it("aborts the live-tail fetch on unmount (the detached turn keeps running)", async () => {

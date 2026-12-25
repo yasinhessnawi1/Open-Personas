@@ -6,16 +6,29 @@ import type { ChatMessageView } from "@/components/chat/message-element";
 import { ApiError, createApiClient, unwrap } from "@/lib/api/client";
 import type { components } from "@/lib/api/schema";
 import { persistedToView, reduceChatEvent } from "@/lib/chat/reduce-chat-event";
+import { savedTailTarget } from "@/lib/chat/tail-target";
 import {
   parseTurnError,
   savedTurnEndedCleanly,
   savedTurnError,
   type TurnError,
 } from "@/lib/chat/turn-error";
+import {
+  asUnsentEdit,
+  isOwnId,
+  lastShownId,
+  ownId,
+  stillUnsent,
+  type Unsent,
+  unsentPair,
+  unsentQuestion,
+  wasRefused,
+} from "@/lib/chat/unsent";
 import { consumeSSE, type RawSSEEvent } from "@/lib/sse";
 import type { ProactiveProposal } from "@/lib/sse-types";
 import { parseChatEvent } from "@/lib/sse-types";
 import { useActiveWork } from "@/lib/work/active-work-context";
+import { useWaitingMessages } from "./use-waiting-messages";
 
 const API = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 const TEMPLATE = process.env.NEXT_PUBLIC_CLERK_JWT_TEMPLATE;
@@ -49,18 +62,54 @@ const STOP_END_MS = 5000;
 
 type Patch = (fn: (a: ChatMessageView) => ChatMessageView) => void;
 
-/** How a reattach behaves when it finds no live turn. */
+/** How long the saved conversation may take, before it counts as not read (R9-429). */
+const READ_MS = 20_000;
+
+/** What `work` gives, unless it takes longer than `ms`. Its signal ends it then. */
+function within<T>(
+  ms: number,
+  work: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const limit = AbortSignal.timeout(ms);
+  return Promise.race([
+    work(limit),
+    new Promise<never>((_, reject) => {
+      limit.addEventListener("abort", () => reject(limit.reason));
+    }),
+  ]);
+}
+
+type SavedMessage = components["schemas"]["MessageView"];
+
+/** Why the last turn, or the attempt at one, ended badly (R9-430). */
+interface Failure {
+  /** The turn's own `error` frame, when one arrived (R9-316 / ASK-50). */
+  turnError?: TurnError;
+  /** What the request threw, when it was refused or broke off. */
+  cause?: unknown;
+  /** The saved conversation was loaded because of it. */
+  reloaded?: boolean;
+}
+
+/** A 409: another answer was still running. */
+function isBusy(cause: unknown): boolean {
+  return cause instanceof ApiError && cause.status === 409;
+}
+
+/** What a reattach has to know about the request before it. */
 interface ReattachOptions {
   /**
-   * R9-333: reconcile from the saved conversation when no turn is live. Set by
-   * the dropped-stream recovery, and only once the stream had delivered a
-   * frame: the turn then existed and may have ended in the gap (its last
-   * frames lost), so the saved reply is the only record of how it ended. A
-   * request that failed before any frame may never have reached the server,
-   * so reloading would drop the user's unsent message; and a plain mount
-   * leaves it unset, since the page already rendered the saved conversation.
+   * R9-429: the request broke off before its first frame, so it may never have
+   * arrived. This is the message that is gone from the conversation once it has:
+   * the unsent one, or the one a rerun replaces. While it is still there, so is
+   * the failure.
    */
-  reconcileWhenIdle?: boolean;
+  about?: string;
+  /**
+   * R9-442: the answer on screen whose stream broke off. The page gave it its id,
+   * and the live turn has the server's.
+   */
+  reply?: string;
 }
 
 /** How a reload maps the saved conversation onto the view. */
@@ -125,15 +174,22 @@ export function useChat(
   personaId: string,
 ) {
   const { getToken } = useAuth();
-  const [messages, setMessages] = useState<ChatMessageView[]>(initial);
+  const [messages, showMessages] = useState<ChatMessageView[]>(initial);
+  // The list as it is now. The state above follows at the next render, too late
+  // for what is decided right after a change (R9-429: was this message saved?).
+  const messagesRef = useRef(messages);
+  const setMessages = useCallback(
+    (update: (shown: ChatMessageView[]) => ChatMessageView[]) => {
+      messagesRef.current = update(messagesRef.current);
+      showMessages(messagesRef.current);
+    },
+    [],
+  );
+  // Before the mount effect below, so its reload sees what this puts back.
+  useWaitingMessages(conversationId, messages, setMessages);
   const [streaming, setStreaming] = useState(false);
-  const [error, setError] = useState(false);
-  // R9-316 / ASK-50: the failed turn's `error` frame, when one arrived (null for
-  // a transport failure). Cleared with `error` when the next turn starts.
-  const [turnError, setTurnError] = useState<TurnError | null>(null);
-  // Spec 30 (D-30-2): the last user message, so an in-chat consent accept can
-  // re-send it (surface-and-retry) once the capability is granted.
-  const lastUserMessage = useRef<string>("");
+  // Cleared when the next turn starts.
+  const [failure, setFailure] = useState<Failure | null>(null);
   // Spec P1: the active turn's fetch controller — aborted on unmount so a
   // navigate-away stops the stream WITHOUT cancelling the detached server turn.
   const abortRef = useRef<AbortController | null>(null);
@@ -156,8 +212,12 @@ export function useChat(
   const noteTurnId = useCallback((response: Response) => {
     turnMessageId.current = response.headers.get("X-Turn-Message-Id");
   }, []);
+  // How many turns this page has begun, so a reload can tell that one began
+  // while it was reading.
+  const turnsRef = useRef(0);
   // R9-405: what the page shows now. `send` tells the server the last message of the persona
-  // on it, so a yes counts only for a question this page has shown.
+  // on it, so a yes counts only for a question this page has shown. Not `messagesRef`,
+  // which is ahead of the page.
   const shownRef = useRef<ChatMessageView[]>(initial);
   useEffect(() => {
     shownRef.current = messages;
@@ -186,37 +246,36 @@ export function useChat(
     [getToken],
   );
 
-  const reload = useCallback(
-    async (opts?: ReloadOptions) => {
-      const jwt = await token();
-      const client = createApiClient(() => Promise.resolve(jwt));
-      const conv = await unwrap(
-        await client.GET("/v1/conversations/{conversation_id}", {
-          params: { path: { conversation_id: conversationId } },
-        }),
-      );
-      // Read + validate the history SYNCHRONOUSLY here (in the async body, NOT inside
-      // the setMessages updater): a malformed / empty GET that lacks `messages` throws
-      // on THIS line, where it rejects the `reload` promise and is swallowed by the
-      // caller's `.catch`. If the `.map` were the FIRST contact with a missing
-      // `messages`, that throw would happen later inside the React render phase (the
-      // updater runs during render), uncatchable, crashing the whole hook (and any
-      // turn already rendered, e.g. a just-landed proactive rail). Validating up front
-      // keeps the failure inside the catchable async boundary.
-      const incoming = conv.messages;
-      if (!Array.isArray(incoming)) {
-        throw new Error("reload: conversation GET returned no messages array");
-      }
-      // Spec P3 (P3-D-4/5a): reconstruct the interleaved view from the persisted
-      // ordered log via the SHARED `persistedToView`, the one mapper that replaced
-      // the old two divergent text-only maps. This is what makes a refresh /
-      // conversation-switch / reconnect-reconcile reproduce the rich turn instead of
-      // flattening it to text (the "disappears by itself" bug). On the P1 reattach
-      // reconcile (stream end) this STRICTLY IMPROVES the old behaviour: the
-      // authoritative final still wins, it just no longer drops the rich content.
+  /**
+   * Take the page's one turn. Null while another runs, also for a second press
+   * in the same tick, which would not see `streaming` yet (R9-429).
+   */
+  const begin = useCallback((): AbortController | null => {
+    if (streamingRef.current) return null;
+    streamingRef.current = true;
+    setStreaming(true);
+    turnsRef.current += 1;
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+    return ctrl;
+  }, []);
+
+  /** Give it back, so that the next one (or a reattach) can begin. */
+  const end = useCallback((ctrl: AbortController) => {
+    if (abortRef.current === ctrl) abortRef.current = null;
+    streamingRef.current = false;
+    setStreaming(false);
+  }, []);
+
+  /**
+   * Show a fresh copy of the saved conversation, with what could not be sent
+   * still under it (R9-429).
+   */
+  const showSaved = useCallback(
+    (saved: readonly SavedMessage[], opts?: ReloadOptions) => {
       setMessages((prev) => {
         const prevById = new Map(prev.map((m) => [m.id, m]));
-        const views = incoming.map((m) => {
+        const views = saved.map((m) => {
           // P3-D-5b merge-not-replace: when the persisted log is absent (legacy /
           // NULL row) but we already hold a rich in-memory turn for this id, KEEP
           // the rich version rather than overwriting it with the text-only render.
@@ -229,22 +288,56 @@ export function useChat(
               ((prevMsg.events?.length ?? 0) > 0 ||
                 (prevMsg.tools?.length ?? 0) > 0)
             ) {
-              return prevMsg;
+              return { ...prevMsg, brokeOff: undefined };
             }
           }
           return persistedToView(m);
         });
         const tail = views.at(-1);
-        if (!opts?.clearTailOutcome || !tail?.turnOutcome) return views;
-        return [...views.slice(0, -1), withoutTurnOutcome(tail)];
+        if (opts?.clearTailOutcome && tail?.turnOutcome) {
+          views[views.length - 1] = withoutTurnOutcome(tail);
+        }
+        return [...views, ...stillUnsent(prev, views)];
       });
+    },
+    [setMessages],
+  );
+
+  const reload = useCallback(
+    async (opts?: ReloadOptions) => {
+      const turn = turnsRef.current;
+      const read = async (signal: AbortSignal) => {
+        const jwt = await token();
+        const client = createApiClient(() => Promise.resolve(jwt));
+        return unwrap(
+          await client.GET("/v1/conversations/{conversation_id}", {
+            params: { path: { conversation_id: conversationId } },
+            signal,
+          }),
+        );
+      };
+      const conv = await within(READ_MS, read);
+      // A malformed / empty GET that lacks `messages` rejects here, for the caller's
+      // `.catch`, and leaves what is on screen alone.
+      const incoming = conv.messages;
+      if (!Array.isArray(incoming)) {
+        throw new Error("reload: conversation GET returned no messages array");
+      }
+      // Spec P3 (P3-D-4/5a): reconstruct the interleaved view from the persisted
+      // ordered log via the SHARED `persistedToView`, the one mapper that replaced
+      // the old two divergent text-only maps. This is what makes a refresh /
+      // conversation-switch / reconnect-reconcile reproduce the rich turn instead of
+      // flattening it to text (the "disappears by itself" bug). On the P1 reattach
+      // reconcile (stream end) this STRICTLY IMPROVES the old behaviour: the
+      // authoritative final still wins, it just no longer drops the rich content.
+      // R9-429: a turn that began while this was read is not in it, so showing it
+      // would take that turn's message off the screen.
+      if (turnsRef.current === turn) showSaved(incoming, opts);
       // R9-025 leg C: the RAW server list (real persisted ids), returned so
-      // `regenerate` / `editAndRerun` can resolve their tail target's REAL id
-      // synchronously: `setMessages` above is React-scheduled, so the `messages`
-      // state closure isn't updated yet when this function returns.
+      // `regenerate` / `editAndRerun` can resolve their tail target's REAL id.
       return incoming;
     },
-    [conversationId, token],
+    [conversationId, token, showSaved],
   );
 
   const send = useCallback(
@@ -252,16 +345,16 @@ export function useChat(
       content: string,
       attachedImages: ImageRef[] = [],
       attachedDocs: AttachedDoc[] = [],
+      // R9-429: set when words written earlier are sent again.
+      again?: Unsent,
     ) => {
-      if (!content.trim() || streaming) return;
-      setError(false);
-      setTurnError(null);
-      lastUserMessage.current = content;
-      const lastShown = shownRef.current
-        .filter((m) => m.role === "assistant")
-        .at(-1);
-      const userId = crypto.randomUUID();
-      const asstId = crypto.randomUUID();
+      if (!content.trim()) return;
+      const ctrl = begin();
+      if (!ctrl) return;
+      setFailure(null);
+      const userId = ownId();
+      const asstId = ownId();
+      const lastShown = again ? again.lastShown : lastShownId(shownRef.current);
       setMessages((m) => [
         ...m,
         // F3 (T06): the optimistic user-turn carries `images` so the bubble can
@@ -273,6 +366,7 @@ export function useChat(
           content,
           images: attachedImages.length > 0 ? attachedImages : undefined,
           documents: attachedDocs.length > 0 ? attachedDocs : undefined,
+          sending: { lastShown },
         },
         {
           id: asstId,
@@ -284,16 +378,18 @@ export function useChat(
           streaming: true,
         },
       ]);
-      setStreaming(true);
-      streamingRef.current = true;
 
       const patch: Patch = (fn) =>
         setMessages((m) => m.map((msg) => (msg.id === asstId ? fn(msg) : msg)));
 
-      const ctrl = new AbortController();
-      abortRef.current = ctrl;
       // Whether the stream delivered a frame, so the turn exists server side.
       let opened = false;
+      const accepted = () =>
+        setMessages((m) =>
+          m.map((msg) =>
+            msg.id === userId ? { ...msg, sending: undefined } : msg,
+          ),
+        );
       try {
         const jwt = await token();
         // F3 (T06) — store-by-reference: omit `images` entirely (NOT `[]`) when
@@ -307,8 +403,7 @@ export function useChat(
           content,
         };
         if (attachedImages.length > 0) requestBody.images = attachedImages;
-        if (lastShown)
-          requestBody.last_message_id = lastShown.savedId ?? lastShown.id;
+        if (lastShown) requestBody.last_message_id = lastShown;
         for await (const raw of consumeSSE(
           `${API}/v1/conversations/${conversationId}/messages`,
           {
@@ -322,52 +417,56 @@ export function useChat(
           },
           noteTurnId,
         )) {
+          if (!opened) accepted();
           opened = true;
-          const failure = applyTurnFrame(raw, patch);
-          if (failure) {
-            setTurnError(failure);
-            setError(true);
+          const frame = applyTurnFrame(raw, patch);
+          if (frame) {
+            setFailure({ turnError: frame });
             break;
           }
         }
+        if (!opened) accepted();
         patch((a) => ({ ...a, streaming: false, working: false }));
-        setStreaming(false);
-        streamingRef.current = false;
+        end(ctrl);
       } catch (e) {
         // Navigate-away aborts the fetch — the detached turn keeps running; do
         // NOT mark the turn failed or reload (the next mount reattaches).
         if ((e as Error)?.name === "AbortError") return;
-        setStreaming(false);
-        streamingRef.current = false;
+        // Released now, so the recovery reattach below isn't bailed by the
+        // in-flight guard.
+        end(ctrl);
         patch((a) => ({ ...a, streaming: false, working: false }));
-        // Release THIS turn's controller now so the recovery reattach below isn't
-        // bailed by the in-flight guard (the `finally` also clears it — harmless
-        // double; clearing here is what makes the 409 + disconnect reattach reach
-        // the active-turn check instead of no-op'ing on a stale controller).
-        if (abortRef.current === ctrl) abortRef.current = null;
-        // A 409 means a turn is already active for this conversation (one-active-
-        // turn): reattach to it rather than showing an error.
-        if (e instanceof ApiError && e.status === 409) {
-          await reattachRef.current();
-          return;
+        if (!opened) {
+          // R9-429: not sent, as far as this page knows. It stays, marked, and
+          // Retry and Edit on it send it again.
+          const unsent: Unsent = wasRefused(e)
+            ? { lastShown }
+            : { maybeSaved: content, lastShown };
+          setMessages((m) =>
+            m.map((msg) =>
+              msg.id === userId || msg.id === asstId
+                ? { ...msg, unsent, sending: undefined }
+                : msg,
+            ),
+          );
         }
-        setError(true);
-        // Spec P3 (P3-D-5b) — true-disconnect-only recovery: a non-ApiError throw
-        // is a transport disconnect, and the detached server turn may STILL be
-        // running (P1). Route through reattach — resubscribe to the live tail if
-        // it's live; if it already finished, the active-turn 404 falls through to
-        // reattach's now-rich reconcile (`reload` via `persistedToView`). A clean
-        // ApiError (e.g. 429) is NOT a disconnect — keep the optimistic turn so it
-        // can retry (no reload, no reattach).
-        if (!(e instanceof ApiError))
+        // A 409 means a turn is already active for this conversation (one-active-
+        // turn): the reattach below shows it, and the notice says to wait for it.
+        setFailure({ cause: e });
+        // Spec P3 (P3-D-5b): unless the server said no, the detached turn may
+        // STILL be running (P1). Route through reattach: resubscribe to the live
+        // tail if it's live; if it already finished, the active-turn 404 falls
+        // through to the saved conversation. That also shows whether a message
+        // with no answer to its request arrived all the same (R9-429).
+        if (!wasRefused(e))
           await reattachRef
-            .current({ reconcileWhenIdle: opened })
+            .current(opened ? { reply: asstId } : { about: userId })
             .catch(() => {});
       } finally {
         if (abortRef.current === ctrl) abortRef.current = null;
       }
     },
-    [conversationId, streaming, token, noteTurnId],
+    [conversationId, token, noteTurnId, begin, end, setMessages],
   );
 
   /**
@@ -378,15 +477,15 @@ export function useChat(
    * target and re-runs the SAME preceding user turn with the old reply
    * provably absent from the prompt.
    *
-   * `reload()` runs FIRST: `send()`'s optimistic assistant turn carries a
-   * CLIENT-side random id until the next natural reload reconciles it with
+   * `reload()` runs FIRST: `send()`'s optimistic assistant turn carries an id
+   * of this page's own until the next natural reload reconciles it with
    * the server's real persisted id (`send()` itself never reloads on clean
    * completion) — the MOST common regenerate click (right after a reply just
    * finished streaming) would otherwise target an id the server has never
-   * heard of. Falls back to the CURRENT last message when the clicked id
-   * isn't found post-reload (that stale-id case) — chat-window.tsx only ever
-   * wires `onRetryMessage` onto the tail assistant message (v1 scope), so
-   * "whatever is now last" IS what was clicked, reconciled.
+   * heard of. `savedTailTarget` finds the reply that was clicked in the saved
+   * conversation, and nothing is sent when it is no longer the last one. Nor when
+   * the answer broke off here and the server has all of it, or still writes it
+   * (R9-429): that one is shown, and only the next press asks for another.
    *
    * Streams the SAME frame shapes as `send()` via the identical
    * `applyTurnFrame` reducer, replacing the target bubble'S content IN PLACE
@@ -395,18 +494,27 @@ export function useChat(
    */
   const regenerate = useCallback(
     async (assistantMessageId: string) => {
-      if (streaming) return;
-      setError(false);
-      setTurnError(null);
+      const shown = messagesRef.current;
+      const ctrl = begin();
+      if (!ctrl) return;
+      setFailure(null);
       const fresh = await reload({ clearTailOutcome: true }).catch(() => null);
-      if (!fresh) {
-        setError(true);
+      if (ctrl.signal.aborted) return;
+      const target =
+        fresh && savedTailTarget(fresh, shown, assistantMessageId, "assistant");
+      const status = target?.streaming_status;
+      const pressed = shown.find((m) => m.id === assistantMessageId);
+      const unread =
+        (pressed?.brokeOff || pressed?.streamingStatus === "running") &&
+        (status === "complete" || status === "running");
+      if (!target || unread) {
+        end(ctrl);
+        // Renewed already, or another tab went on: the reload shows that, and an
+        // answer that still runs is followed.
+        if (fresh) await reattachRef.current().catch(() => {});
+        else setFailure({});
         return;
       }
-      const target =
-        fresh.find((m) => m.id === assistantMessageId) ??
-        fresh[fresh.length - 1];
-      if (!target || target.role !== "assistant") return;
       const targetId = target.id;
 
       setMessages((m) =>
@@ -421,20 +529,17 @@ export function useChat(
                 working: false,
                 // R9-333: the rerun replaces the reply, and its saved outcome with it.
                 turnOutcome: undefined,
+                savedId: null,
               }
             : msg,
         ),
       );
-      setStreaming(true);
-      streamingRef.current = true;
 
       const patch: Patch = (fn) =>
         setMessages((m) =>
           m.map((msg) => (msg.id === targetId ? fn(msg) : msg)),
         );
 
-      const ctrl = new AbortController();
-      abortRef.current = ctrl;
       // Whether the stream delivered a frame, so the turn exists server side.
       let opened = false;
       try {
@@ -449,40 +554,43 @@ export function useChat(
           noteTurnId,
         )) {
           opened = true;
-          const failure = applyTurnFrame(raw, patch);
-          if (failure) {
-            setTurnError(failure);
-            setError(true);
+          const frame = applyTurnFrame(raw, patch);
+          if (frame) {
+            setFailure({ turnError: frame });
             break;
           }
         }
         patch((a) => ({ ...a, streaming: false, working: false }));
-        setStreaming(false);
-        streamingRef.current = false;
+        end(ctrl);
         // Reconcile the NEW reply's real id + persisted content — the clean-
         // completion reload send() itself skips, but regenerate needs (the
         // NEXT regenerate click must resolve a REAL id again).
         await reload().catch(() => {});
       } catch (e) {
         if ((e as Error)?.name === "AbortError") return;
-        setStreaming(false);
-        streamingRef.current = false;
+        end(ctrl);
         patch((a) => ({ ...a, streaming: false, working: false }));
-        if (abortRef.current === ctrl) abortRef.current = null;
-        if (e instanceof ApiError && e.status === 409) {
-          await reattachRef.current();
-          return;
-        }
-        setError(true);
-        if (!(e instanceof ApiError))
+        // R9-429: no new answer came, so the old one goes back in its place.
+        if (!opened) showSaved(fresh);
+        setFailure({ cause: e });
+        if (!wasRefused(e))
           await reattachRef
-            .current({ reconcileWhenIdle: opened })
+            .current(opened ? { reply: targetId } : { about: targetId })
             .catch(() => {});
       } finally {
         if (abortRef.current === ctrl) abortRef.current = null;
       }
     },
-    [conversationId, streaming, token, reload, noteTurnId],
+    [conversationId, token, noteTurnId, begin, end, setMessages, showSaved, reload],
+  );
+
+  /** The read before an unsent message is sent is over. */
+  const stopLooking = useCallback(
+    (id: string) =>
+      setMessages((m) =>
+        m.map((msg) => (msg.id === id ? { ...msg, looking: undefined } : msg)),
+      ),
+    [setMessages],
   );
 
   /**
@@ -493,89 +601,99 @@ export function useChat(
    * regenerated reply is.
    *
    * Same `reload()`-first id reconciliation as `regenerate` (see its
-   * docstring) — PLUS a position-based fallback when the clicked id isn't
-   * found post-reload: falls back to whichever message IS the current last
-   * user message (the true tail, or the second-to-last when the tail is that
-   * message's own assistant reply — the normal completed-turn shape).
-   * message-element.tsx only ever wires `onEditMessage` onto that ONE message
-   * (v1 tail-only scope), so this recovers the common "just sent, never
-   * reloaded" case rather than silently dropping the edit.
+   * docstring). R9-429: the new wording is on screen as an unsent message (`again`
+   * is the id of one that is there already) until the update that writes it into the
+   * edited row. When the edit is not taken, or its turn ends without a word, the old
+   * pair goes back in place and the wording under it (`stillUnsent`).
+   * False when the conversation could not be read, so nothing was sent.
    */
   const editAndRerun = useCallback(
-    async (userMessageId: string, newContent: string) => {
+    async (userMessageId: string, newContent: string, again?: string) => {
       const trimmed = newContent.trim();
-      if (!trimmed || streaming) return;
-      setError(false);
-      setTurnError(null);
+      if (!trimmed) return;
+      const shown = messagesRef.current;
+      const ctrl = begin();
+      if (!ctrl) return;
+      setFailure(null);
+      const pair = again ?? ownId();
+      setMessages((m) =>
+        again
+          ? m.map((msg) =>
+              msg.id === pair
+                ? { ...msg, content: trimmed, looking: true }
+                : msg,
+            )
+          : [
+              ...m,
+              ...unsentPair({
+                id: pair,
+                role: "user",
+                content: trimmed,
+                looking: true,
+                unsent: {
+                  edits: userMessageId,
+                  editsWords: isOwnId(userMessageId)
+                    ? shown.find((msg) => msg.id === userMessageId)?.content
+                    : undefined,
+                },
+              }),
+            ],
+      );
       const fresh = await reload({ clearTailOutcome: true }).catch(() => null);
-      if (!fresh) {
-        setError(true);
+      if (ctrl.signal.aborted) return;
+      // None when the words had arrived after all.
+      const unsent = messagesRef.current.find((m) => m.id === pair)?.unsent;
+      const target =
+        fresh &&
+        unsent?.edits &&
+        savedTailTarget(fresh, shown, unsent.edits, "user");
+      if (!unsent || !target) {
+        end(ctrl);
+        stopLooking(pair);
+        if (!fresh) {
+          setFailure({});
+          return false;
+        }
+        // Another tab went on: there is nothing left to replace (see regenerate).
+        const alone: Unsent = {};
+        setMessages((m) =>
+          m.map((msg) =>
+            unsent && msg.unsent === unsent ? { ...msg, unsent: alone } : msg,
+          ),
+        );
+        await reattachRef.current().catch(() => {});
         return;
       }
+      const targetId = target.id;
+      const oldReply = fresh.at(-1)?.role === "assistant" && fresh.at(-1)?.id;
+      const asstId = oldReply || ownId();
 
-      let targetIdx = fresh.findIndex((m) => m.id === userMessageId);
-      if (targetIdx === -1 || fresh[targetIdx]?.role !== "user") {
-        if (fresh.length > 0 && fresh[fresh.length - 1].role === "user") {
-          targetIdx = fresh.length - 1;
-        } else if (
-          fresh.length > 1 &&
-          fresh[fresh.length - 1].role === "assistant" &&
-          fresh[fresh.length - 2].role === "user"
-        ) {
-          targetIdx = fresh.length - 2;
-        } else {
-          targetIdx = -1;
-        }
-      }
-      if (targetIdx === -1) return;
-      const targetId = fresh[targetIdx].id;
-      const hasTrailingReply =
-        targetIdx === fresh.length - 2 &&
-        fresh[fresh.length - 1]?.role === "assistant";
-      const asstId = hasTrailingReply
-        ? fresh[fresh.length - 1].id
-        : crypto.randomUUID();
-
-      setMessages((prev) => {
-        const base = prev.map((msg) =>
-          msg.id === targetId ? { ...msg, content: trimmed } : msg,
-        );
-        if (hasTrailingReply) {
-          return base.map((msg) =>
-            msg.id === asstId
-              ? {
-                  ...msg,
-                  content: "",
-                  tools: [],
-                  events: [],
-                  streaming: true,
-                  working: false,
-                  // R9-333: the rerun replaces the reply and its saved outcome.
-                  turnOutcome: undefined,
-                }
-              : msg,
-          );
-        }
-        return [
-          ...base,
-          {
-            id: asstId,
-            role: "assistant" as const,
-            content: "",
-            tools: [],
-            events: [],
-            streaming: true,
-          },
-        ];
-      });
-      setStreaming(true);
-      streamingRef.current = true;
+      setMessages((prev) =>
+        prev.flatMap((msg) => {
+          if (msg.unsent === unsent || msg.id === oldReply) return [];
+          if (msg.id !== targetId) return [msg];
+          return [
+            { ...msg, content: trimmed, sending: { pair } },
+            {
+              ...prev.find((m) => m.id === oldReply),
+              id: asstId,
+              role: "assistant",
+              content: "",
+              tools: [],
+              events: [],
+              streaming: true,
+              working: false,
+              // R9-333: the rerun replaces the reply and its saved outcome.
+              turnOutcome: undefined,
+              savedId: null,
+            },
+          ];
+        }),
+      );
 
       const patch: Patch = (fn) =>
         setMessages((m) => m.map((msg) => (msg.id === asstId ? fn(msg) : msg)));
 
-      const ctrl = new AbortController();
-      abortRef.current = ctrl;
       // Whether the stream delivered a frame, so the turn exists server side.
       let opened = false;
       try {
@@ -594,37 +712,40 @@ export function useChat(
           noteTurnId,
         )) {
           opened = true;
-          const failure = applyTurnFrame(raw, patch);
-          if (failure) {
-            setTurnError(failure);
-            setError(true);
+          const frame = applyTurnFrame(raw, patch);
+          if (frame) {
+            setFailure({ turnError: frame });
             break;
           }
         }
         patch((a) => ({ ...a, streaming: false, working: false }));
-        setStreaming(false);
-        streamingRef.current = false;
+        end(ctrl);
         await reload().catch(() => {});
       } catch (e) {
         if ((e as Error)?.name === "AbortError") return;
-        setStreaming(false);
-        streamingRef.current = false;
+        end(ctrl);
         patch((a) => ({ ...a, streaming: false, working: false }));
-        if (abortRef.current === ctrl) abortRef.current = null;
-        if (e instanceof ApiError && e.status === 409) {
-          await reattachRef.current();
-          return;
-        }
-        setError(true);
-        if (!(e instanceof ApiError))
+        if (!opened) showSaved(fresh);
+        setFailure({ cause: e });
+        if (!wasRefused(e))
           await reattachRef
-            .current({ reconcileWhenIdle: opened })
+            .current(opened ? { reply: asstId } : { about: targetId })
             .catch(() => {});
       } finally {
         if (abortRef.current === ctrl) abortRef.current = null;
       }
     },
-    [conversationId, streaming, token, reload, noteTurnId],
+    [
+      conversationId,
+      token,
+      noteTurnId,
+      begin,
+      end,
+      setMessages,
+      showSaved,
+      stopLooking,
+      reload,
+    ],
   );
 
   /**
@@ -677,9 +798,7 @@ export function useChat(
       gaveUp = running() && !turn.signal.aborted;
       if (gaveUp) {
         turn.abort();
-        abortRef.current = null;
-        streamingRef.current = false;
-        setStreaming(false);
+        end(turn);
         // Also when the reload below fails: the answer must not look alive.
         setMessages((m) =>
           m.map((msg) =>
@@ -697,7 +816,7 @@ export function useChat(
         setStopping(false);
       }
     }
-  }, [conversationId, token, reload]);
+  }, [conversationId, token, end, setMessages, reload]);
 
   // Spec P1 — reattach to a live turn on mount/return. Detect via
   // `GET …/active-turn` (404 ⇒ nothing live), mark the assistant turn streaming,
@@ -705,16 +824,33 @@ export function useChat(
   // R9-333 review: after a lost stream, reload the saved conversation; when its
   // tail reply finished cleanly, the failure assumed when the stream broke is
   // cleared (the answer is all there, and a Retry would charge it again).
-  const reconcile = useCallback(async () => {
-    const fresh = await reload().catch(() => null);
-    if (fresh && savedTurnEndedCleanly(fresh.map((m) => persistedToView(m)))) {
-      setError(false);
-      setTurnError(null);
-    }
-  }, [reload]);
+  // R9-429: not while the message that failed is still there (`about`): then the
+  // tail reply is an older one, and says nothing about it.
+  // False when the conversation could not be read.
+  const reconcile = useCallback(
+    async (about?: string): Promise<boolean> => {
+      const fresh = await reload().catch(() => null);
+      if (!fresh) return false;
+      const notSent = messagesRef.current.some((m) => m.id === about);
+      const clean = savedTurnEndedCleanly(fresh.map((m) => persistedToView(m)));
+      setFailure((now) => {
+        // The answer that was in the way has ended, and the reason with it.
+        if (!now || isBusy(now.cause)) return null;
+        if (notSent) return now;
+        return clean ? null : { ...now, reloaded: true };
+      });
+      return true;
+    },
+    [reload],
+  );
 
   const reattach = useCallback(
     async (opts?: ReattachOptions) => {
+      const reply = opts?.reply;
+      if (reply)
+        setMessages((m) =>
+          m.map((msg) => (msg.id === reply ? { ...msg, brokeOff: true } : msg)),
+        );
       // P3-D-5b: guard on the ref (not the `streaming` state closure) so a reattach
       // invoked from `send`'s disconnect catch, right after `setStreaming(false)`,
       // before the re-render, sees the current value instead of a stale `true`.
@@ -730,11 +866,15 @@ export function useChat(
           `${API}/v1/conversations/${conversationId}/active-turn`,
           { headers: { Authorization: `Bearer ${jwt}` } },
         );
+        // A message was sent meanwhile: this is about the time before it, or about
+        // its own turn, which has a reader already.
+        if (streamingRef.current) return;
         if (res.status === 404) {
-          // No live turn: a normal mount. After a dropped stream the turn may
-          // have ended in the gap, so reconcile from the saved conversation
-          // (R9-333: its tail reply says whether the answer was delivered).
-          if (opts?.reconcileWhenIdle) await reconcile();
+          // No live turn, so the saved conversation is all there is. After a
+          // dropped stream the turn may have ended in the gap (R9-333: its tail
+          // reply says whether the answer was delivered). On a mount after the
+          // Back button the page is an old copy of it (R9-437).
+          await reconcile(opts?.about);
           return;
         }
         if (!res.ok) return;
@@ -745,9 +885,22 @@ export function useChat(
       if (!active) return;
       const asstId = active.message_id;
       turnMessageId.current = asstId;
+      // R9-442: the answer that broke off goes on in its own bubble, from the text
+      // it already shows.
+      if (reply && !messagesRef.current.some((m) => m.id === asstId))
+        setMessages((m) =>
+          m.map((msg) =>
+            msg.id === reply ? { ...msg, id: asstId, savedId: undefined } : msg,
+          ),
+        );
+      // R9-429: a live answer that is not on screen has a question that is not
+      // either: another tab's, or the one whose request broke off. The saved
+      // conversation has both.
+      if (!messagesRef.current.some((m) => m.id === asstId))
+        await reload().catch(() => {});
 
-      setStreaming(true);
-      streamingRef.current = true;
+      const ctrl = begin();
+      if (!ctrl) return; // a message was sent during the reload
       // Seed: mark the in-progress assistant row (already present from the
       // server-fetched history) as streaming. Its content is the persisted
       // checkpoint; the live tail APPENDS new deltas, and the reconcile on end
@@ -775,23 +928,19 @@ export function useChat(
       const patch: Patch = (fn) =>
         setMessages((m) => m.map((msg) => (msg.id === asstId ? fn(msg) : msg)));
 
-      const ctrl = new AbortController();
-      abortRef.current = ctrl;
       try {
         for await (const raw of consumeSSE(
           `${API}/v1/conversations/${conversationId}/active-turn/events`,
           { headers: { Authorization: `Bearer ${jwt}` }, signal: ctrl.signal },
         )) {
-          const failure = applyTurnFrame(raw, patch);
-          if (failure) {
-            setTurnError(failure);
-            setError(true);
+          const frame = applyTurnFrame(raw, patch);
+          if (frame) {
+            setFailure({ turnError: frame });
             break;
           }
         }
         patch((a) => ({ ...a, streaming: false, working: false }));
-        setStreaming(false);
-        streamingRef.current = false;
+        end(ctrl);
         // Reconcile: the persisted final is authoritative (covers the throttled-
         // checkpoint seed boundary). Never resume the raw SSE. Spec P3 (P3-D-5a):
         // `reload` now reconstructs the rich interleaved view via `persistedToView`,
@@ -799,19 +948,24 @@ export function useChat(
         // the just-tailed turn to text: the must-not-regress guard for the P1
         // reattach reconcile. (R9-333 review: through `reconcile`, which also clears
         // a failure the dropped originating stream assumed, once the turn completed.)
-        await reconcile();
+        await reconcile(opts?.about);
       } catch (e) {
         if ((e as Error)?.name === "AbortError") return; // unmount; turn keeps running
-        setStreaming(false);
-        streamingRef.current = false;
-        patch((a) => ({ ...a, streaming: false, working: false }));
+        end(ctrl);
+        // R9-429: the server may have all of this answer, so Retry reads it first.
+        patch((a) => ({
+          ...a,
+          streaming: false,
+          working: false,
+          brokeOff: true,
+        }));
         // 404 ⇒ the turn finished between detect and tail; reconcile (now rich).
-        await reconcile();
+        if (!(await reconcile(opts?.about))) setFailure((now) => now ?? {});
       } finally {
         if (abortRef.current === ctrl) abortRef.current = null;
       }
     },
-    [conversationId, token, reconcile],
+    [conversationId, token, begin, end, setMessages, reload, reconcile],
   );
 
   // Keep the ref pointing at the latest `reattach` (closes over current state).
@@ -828,9 +982,8 @@ export function useChat(
   useEffect(() => {
     // R9-316 / ASK-50: a failed turn's notice belongs to its own conversation;
     // the next one opens without it (and with its Retry back).
-    setError(false);
-    setTurnError(null);
-    void reattachRef.current();
+    setFailure(null);
+    void reattachRef.current().catch(() => {});
     return () => {
       abortRef.current?.abort();
       abortRef.current = null;
@@ -839,6 +992,139 @@ export function useChat(
       setStopping(false);
     };
   }, [conversationId]);
+
+  // R9-429: a look that found no network is made again once there is one, for an
+  // answer that broke off and for a message that may have arrived.
+  useEffect(() => {
+    const onOnline = () => {
+      const shown = messagesRef.current;
+      const reply = shown.find((m) => m.brokeOff)?.id;
+      const about = shown.find((m) => m.unsent?.maybeSaved !== undefined)?.id;
+      if (reply || about)
+        void reattachRef.current({ reply, about }).catch(() => {});
+    };
+    window.addEventListener("online", onOnline);
+    return () => window.removeEventListener("online", onOnline);
+  }, []);
+
+  /**
+   * R9-429: send an unsent message again, with its pictures and documents.
+   *
+   * After a request that broke off, the saved conversation is read first: the
+   * server may have taken the message although its answer never came back, and
+   * it is not sent twice.
+   */
+  const sendAgain = useCallback(
+    async (question: ChatMessageView, words: string) => {
+      if (streamingRef.current) return;
+      if (question.unsent?.edits)
+        return editAndRerun(question.unsent.edits, words, question.id);
+      setFailure(null);
+      if (question.unsent?.maybeSaved !== undefined) {
+        const ctrl = begin();
+        if (!ctrl) return;
+        setMessages((m) =>
+          m.map((msg) =>
+            msg.id === question.id
+              ? { ...msg, content: words, looking: true }
+              : msg,
+          ),
+        );
+        const fresh = await reload().catch(() => null);
+        if (ctrl.signal.aborted) return;
+        end(ctrl);
+        stopLooking(question.id);
+        if (!fresh) {
+          setFailure({});
+          return;
+        }
+      }
+      const unsent = messagesRef.current.find(
+        (m) => m.id === question.id,
+      )?.unsent;
+      if (!unsent) {
+        // It arrived after all: show its answer, or follow it while it runs.
+        await reattachRef.current().catch(() => {});
+        return;
+      }
+      // Its words were changed, and it had arrived as it was.
+      if (unsent.edits) return editAndRerun(unsent.edits, words, question.id);
+      setMessages((m) => m.filter((msg) => msg.unsent !== unsent));
+      await send(
+        words,
+        question.images as ImageRef[] | undefined,
+        question.documents,
+        unsent,
+      );
+    },
+    [begin, end, setMessages, stopLooking, reload, send, editAndRerun],
+  );
+
+  /**
+   * The unsent message that a pressed row belongs to. Also an edit whose turn is over
+   * but whose end could not be read (R9-429): the server may have undone it, and has
+   * the old question then. It becomes an unsent message, which is looked up first.
+   *
+   * Null for a Retry on such an edit that has other words waiting under it: those were
+   * not pressed, so the conversation is only read. An Edit there adds its own.
+   */
+  const unsentFor = useCallback(
+    (messageId: string, words?: string): ChatMessageView | null | undefined => {
+      const shown = messagesRef.current;
+      const row = shown.findIndex((m) => m.id === messageId);
+      const asked = shown[row]?.role === "assistant" ? row - 1 : row;
+      const edit = shown[asked]?.sending && asUnsentEdit(shown[asked]);
+      if (!edit || streamingRef.current)
+        return unsentQuestion(shown, messageId);
+      const others = shown.some((m) => m.id === edit.id);
+      if (others && words === undefined) return null;
+      const question = others ? { ...edit, id: ownId() } : edit;
+      setMessages((m) => [
+        ...m.slice(0, asked),
+        ...unsentPair(question),
+        ...m.slice(asked + 2),
+      ]);
+      return question;
+    },
+    [setMessages],
+  );
+
+  // What Retry and Edit (with `words`) do: send an unsent message, or run a saved
+  // turn again.
+  const press = useCallback(
+    async (messageId: string, words?: string) => {
+      const before = messagesRef.current;
+      const question = unsentFor(messageId, words);
+      if (question === null) {
+        await reattachRef.current().catch(() => {});
+        return;
+      }
+      if (!question) {
+        if (words === undefined) await regenerate(messageId);
+        else await editAndRerun(messageId, words);
+        return;
+      }
+      const read = await sendAgain(question, words ?? question.content);
+      if (read !== false || before.some((m) => m.id === question.id)) return;
+      // The server could not be asked about this edit: its answer, or what there is of
+      // it, goes back on screen. New words stay under it.
+      setMessages((now) => {
+        const kept = now.find((m) => m.id === question.id)?.unsent;
+        return words === undefined
+          ? before
+          : [...before, ...now.filter((m) => kept && m.unsent === kept)];
+      });
+    },
+    [unsentFor, sendAgain, regenerate, editAndRerun, setMessages],
+  );
+  const retry = useCallback((messageId: string) => press(messageId), [press]);
+  const edit = useCallback(
+    async (messageId: string, newContent: string) => {
+      const words = newContent.trim();
+      if (words) await press(messageId, words);
+    },
+    [press],
+  );
 
   // Spec 30 (D-30-2): grant a capability the runtime offered (the rail's accept
   // path). Persisting the grant is what makes the retry effective.
@@ -857,14 +1143,23 @@ export function useChat(
   );
 
   // Spec 30 (D-30-2): answer an in-chat proactive question. The enable option
-  // grants the capability then RE-SENDS the prior user message (surface-and-
-  // retry). Every other answer is just the next user message.
+  // grants the capability then RE-SENDS the message the question belongs to
+  // (surface-and-retry), read from the list, so it is there after a refresh too
+  // (R9-441). Every other answer is just the next user message.
   const respondToProactive = useCallback(
     async (
       messageId: string,
       answer: string,
       opts: { isAccept: boolean; proposal?: ProactiveProposal },
     ) => {
+      const shown = messagesRef.current;
+      const asked = shown
+        .slice(
+          0,
+          shown.findIndex((m) => m.id === messageId),
+        )
+        .reverse()
+        .find((m) => m.role === "user");
       setMessages((m) =>
         m.map((msg) =>
           msg.id === messageId ? { ...msg, proactive: undefined } : msg,
@@ -872,32 +1167,45 @@ export function useChat(
       );
       if (opts.isAccept && opts.proposal?.action === "grant_tool") {
         await grantCapability(opts.proposal.name);
-        await send(lastUserMessage.current);
+        if (asked)
+          await send(
+            asked.content,
+            asked.images as ImageRef[] | undefined,
+            asked.documents,
+            // Its words are older than the question above, so they do not answer it.
+            {},
+          );
         return;
       }
       await send(answer);
     },
-    [grantCapability, send],
+    [grantCapability, send, setMessages],
   );
 
   // R9-333: a delivered-but-unsaved tail reply read back from the saved
   // conversation (a refresh, or a dropped stream's reconcile) shows as if its
   // `turn_unsaved` frame had arrived. A live frame wins; the next turn moves the
   // tail on, which clears it.
-  const savedFailure = savedTurnError(messages);
+  // R9-429: a message that could not be sent has its own reason, not that one.
+  const savedFailure =
+    failure && !failure.reloaded ? null : savedTurnError(messages);
 
   return {
     messages,
     streaming,
     stopping,
     stop,
-    error: error || savedFailure !== null,
-    turnError: turnError ?? savedFailure,
+    error: failure !== null || savedFailure !== null,
+    turnError: failure?.turnError ?? savedFailure,
+    /** What a refused or broken request threw; `readRefusal` says why. */
+    cause: failure?.cause,
+    /** Whether the saved conversation was loaded because of the failure. */
+    reloaded: failure?.reloaded === true,
     send,
     reload,
     reattach,
     respondToProactive,
-    regenerate,
-    editAndRerun,
+    regenerate: retry,
+    editAndRerun: edit,
   };
 }

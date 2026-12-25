@@ -19,15 +19,17 @@ import { Textarea } from "@/components/ui/textarea";
 import type { ApiError } from "@/lib/api/client";
 import { CHAT_STOP_ENABLED } from "@/lib/chat/stop-switch";
 import {
+  isAnswered,
   isLastAssistantMessage,
   isLastUserMessage,
 } from "@/lib/chat/tail-target";
-import { turnRetryAllowed } from "@/lib/chat/turn-error";
+import { savedTurnError, turnRetryAllowed } from "@/lib/chat/turn-error";
 import { removeDocument } from "@/lib/document-actions";
 import type { Hologram } from "@/lib/hologram/figure";
 import { useChat } from "@/lib/hooks/use-chat";
 import { notifyConversationFilesChanged } from "@/lib/hooks/use-conversation-artifacts";
 import { useConversationDocuments } from "@/lib/hooks/use-conversation-documents";
+import { useDraft } from "@/lib/hooks/use-draft";
 import { useTurnIntoFile } from "@/lib/hooks/use-turn-into-file";
 import type { DocumentRef } from "@/lib/upload";
 import { cn } from "@/lib/utils";
@@ -126,6 +128,8 @@ export function ChatWindow({
     stop,
     error,
     turnError,
+    cause,
+    reloaded,
     send,
     respondToProactive,
     reload,
@@ -185,7 +189,8 @@ export function ChatWindow({
   }, [streaming, reload]);
   useMeEvent("message.delivered", onMessageDelivered);
   useMeEvent("resync", onResync);
-  const [input, setInput] = useState("");
+  // R9-432: what is typed survives a page that loads anew.
+  const [input, setInput] = useDraft(conversationId);
   const [sendError, setSendError] = useState<ApiError | null>(null);
   // Spec 35: documents attached for the NEXT message (so they ride that turn's
   // bubble as chips). Distinct from `documents` (the conversation's full doc
@@ -352,7 +357,9 @@ export function ChatWindow({
     }
   }
 
-  const retryAllowed = turnRetryAllowed(turnError);
+  // The saved outcome too, which the failure of an unsent message under it covers.
+  const retryAllowed =
+    turnRetryAllowed(turnError) && turnRetryAllowed(savedTurnError(messages));
 
   const sendBlocked =
     busy ||
@@ -428,17 +435,21 @@ export function ChatWindow({
                     message={m}
                     persona={persona}
                     prevMessage={i > 0 ? messages[i - 1] : undefined}
-                    onRespondToProactive={respondToProactive}
+                    onRespondToProactive={
+                      isAnswered(messages, i) ? undefined : respondToProactive
+                    }
                     onRetryMessage={
                       // R9-316 / ASK-50: no retry on a delivered-but-unsaved
                       // answer; the user has it, and a retry is charged again.
-                      isLastAssistantMessage(messages, i) && retryAllowed
+                      // R9-429: an unsent message is sent again.
+                      m.unsent ||
+                      (isLastAssistantMessage(messages, i) && retryAllowed)
                         ? handleRetryMessage
                         : undefined
                     }
                     retryDisabled={busy}
                     onEditMessage={
-                      isLastUserMessage(messages, i)
+                      m.unsent || isLastUserMessage(messages, i)
                         ? handleEditMessage
                         : undefined
                     }
@@ -448,7 +459,13 @@ export function ChatWindow({
                   />
                 );
               })}
-              {error ? <TurnErrorNotice turnError={turnError} /> : null}
+              {error ? (
+                <TurnErrorNotice
+                  turnError={turnError}
+                  cause={cause}
+                  reloaded={reloaded}
+                />
+              ) : null}
             </div>
           </div>
 

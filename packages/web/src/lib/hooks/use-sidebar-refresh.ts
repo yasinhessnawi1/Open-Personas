@@ -58,6 +58,9 @@ export function useDebouncedSidebarRefresh(
     if (timer.current !== null) clearTimeout(timer.current);
     timer.current = setTimeout(() => {
       timer.current = null;
+      // R9-432: a refresh that fails loads the page anew, and takes what someone
+      // was typing with it. MeLiveRefresh refreshes when the network is back.
+      if (!navigator.onLine) return;
       router.refresh();
     }, delayMs);
   }, [router, delayMs]);

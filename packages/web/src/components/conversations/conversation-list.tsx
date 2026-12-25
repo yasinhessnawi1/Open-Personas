@@ -16,6 +16,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { useApi } from "@/lib/api/use-api";
+import { forgetDraft } from "@/lib/chat/drafts";
 import { useSidebarRefresh } from "@/lib/hooks/use-sidebar-refresh";
 import { cn } from "@/lib/utils";
 import {
@@ -158,6 +159,7 @@ export function ConversationList({
           },
         },
       );
+      if (!error || response.status === 404) forgetDraft(id);
       if (error && response.status === 404) {
         // Already gone (deleted in another tab): show the list as it is now.
         refreshSidebar();

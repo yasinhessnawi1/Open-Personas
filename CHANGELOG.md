@@ -857,6 +857,45 @@ Per-spec entries are added by the close-out phase of each spec.
   before it could clean up, so every later message was refused until the server restarted. A
   cancel while a task is being paused or resumed now lets the reply say what happened, and two
   tabs open on the same answer both see it end.
+- **A Retry or an Edit that is refused leaves the old answer in place (R9-429).** The API hid
+  the old answer before it checked whether a new one could start. With too many answers
+  running at once, the refusal left an empty place for good. The old answer is now hidden in
+  the same step that saves the new turn. A Retry or an Edit that starts and then fails before
+  its first word, or that a server restart cuts off there, brings the old answer back. One
+  that had already used a tool stays, so that the next Retry does not make a second picture
+  or send a second mail.
+- **A message that could not be sent stays yours, and Retry on it leaves older answers alone
+  (R9-429).** When a chat message did not go through (no connection, no credits left, too many
+  requests at once), Retry or Edit under it threw it away and replaced the answer before it,
+  which was charged again. Now the message says "Sending failed", and Retry or Edit sends it
+  again with its pictures and documents. It stays under the saved messages when the chat is
+  brought up to date. After a connection that broke off, the chat first looks whether the
+  message arrived, so it is not sent twice. It looks again once you are online. The new words
+  of an Edit are kept in the same way, also when a server restart cuts off its answer before
+  the first word. When an answer broke off on your screen and the server has all of it, Retry
+  shows that answer instead of charging for a new one.
+- **The chat says why a message was refused (R9-430).** Without credits, while another answer
+  was running, or after too many messages, the chat only said that something had gone wrong
+  and that the conversation was reloaded, which it was not. Now you read the reason, and
+  without credits there is a link to billing that opens in a new tab. When the models are too
+  busy to answer, the chat says that too. It speaks of a reload only when there was one.
+- **The Back button shows the whole conversation (R9-437).** Going back to a chat from another
+  page could show it without its latest messages, as if they were lost, and Retry on the old
+  last answer was refused. A chat now reads the saved messages once when it opens.
+- **What you type in a chat survives a page that loads anew (R9-432).** Coming back to the
+  window before the network was up made the browser load the page again, and a half-written
+  message was gone. The app now waits until you are online. The text in the message box is
+  kept for each conversation in this browser tab until the message is sent, you sign out (in
+  any tab) or you delete the conversation. Pictures and documents still have to be attached again. A
+  message that was on its way comes back in the chat, not in the message box, and only if it
+  did not arrive.
+- **A question you answered in a chat stays answered (R9-441).** After a refresh the buttons
+  under it were back, and "Enable it and retry" then switched the tool on without asking your
+  question again. The buttons are now gone once you have written on. A question that still
+  waits keeps them, and that button sends the message it belongs to.
+- **An answer stands in the chat once when the connection drops (R9-442).** While the answer
+  went on, a second copy of it appeared below the first until it was done. It now goes on in
+  its own place, from where it stopped.
 - **A voice graph query that fails after its turn dropped it still says why (R9-324).** On a
   voice call the graph query runs beside the turn's store read and is dropped if it is not
   ready in time. A query already running when it was dropped, and that then failed, was
