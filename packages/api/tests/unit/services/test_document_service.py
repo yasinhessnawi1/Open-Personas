@@ -250,8 +250,8 @@ class TestAWriteThatFails:
         [
             ("100", ".txt"),
             ("100", ".meta.json"),
-            ("100", ".txt.f5.json"),
-            ("100000", ".meta.json"),  # after the text of a small document
+            ("100000", ".txt.text.f5.json"),  # the text of a small document
+            ("100000", ".meta.json"),
         ],
     )
     def test_nothing_of_the_document_stays(
