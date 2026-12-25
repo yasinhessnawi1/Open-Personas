@@ -166,7 +166,7 @@ def _recon() -> str:
     }
     info["env_keys"] = sorted(os.environ)
     try:
-        info["oom_score_adj"] = Path("/proc/self/oom_score_adj").read_text().strip()
+        info["oom_score_adj"] = Path("/proc/self/oom_score_adj").read_text(encoding="utf-8").strip()
     except OSError as exc:
         info["oom_score_adj"] = repr(exc)
     try:
@@ -185,7 +185,7 @@ def main() -> None:
         job = read_frame(sys.stdin.buffer)
         if job is None:
             return
-        mode = Path(str(job["path"])).read_text().strip()
+        mode = Path(str(job["path"])).read_text(encoding="utf-8").strip()
         if mode.startswith("file:"):
             _file_job(job, frames, mode)
             continue
@@ -206,7 +206,7 @@ def main() -> None:
             target = render / "page-0001.png"
             if kind == "symlink":
                 secret = render.parent / "secret.txt"
-                secret.write_text("not for the user")
+                secret.write_text("not for the user", encoding="utf-8")
                 target.symlink_to(secret)
             elif kind == "notpng":
                 target.write_bytes(b"GIF89a" + b"\0" * 100)

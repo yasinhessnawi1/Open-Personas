@@ -106,7 +106,7 @@ class _Turns:
         path = self.world.workspace.parent / "audit" / f"{self.pid}.tools.jsonl"
         if not path.exists():
             return []
-        return [json.loads(x) for x in path.read_text().splitlines() if x.strip()]
+        return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
 
 
 @pytest.fixture

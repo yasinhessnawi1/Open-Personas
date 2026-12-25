@@ -465,14 +465,16 @@ def test_consent_names_the_capability() -> None:
 @pytest.mark.parametrize("job_id", ["", "XYZ", "0" * 31, "0" * 33, "A" * 32])
 def test_a_job_id_is_32_lowercase_hex(job_id: str) -> None:
     with pytest.raises(ValidationError):
-        JOB.validate_python({"type": "render", "job_id": job_id, "path": "/a", "kind": "txt"})
+        JOB.validate_python(
+            {"type": "render", "job_id": job_id, "path": f"{ex.ROOT}a", "kind": "txt"}
+        )
     with pytest.raises(ValidationError):
         REPLY.validate_python(
             {"kind": "error", "job_id": job_id, "error": "internal", "message": "x"}
         )
 
 
-@pytest.mark.parametrize("path", ["relative/in.xlsx", "/tmp/a\x00b", ""])
+@pytest.mark.parametrize("path", ["relative/in.xlsx", f"{ex.ROOT}a\x00b", ""])
 def test_a_worker_path_is_absolute(path: str) -> None:
     with pytest.raises(ValidationError):
         JOB.validate_python({"type": "inspect", "job_id": ex.JOB, "path": path, "kind": "csv"})
@@ -484,7 +486,7 @@ def test_a_job_takes_its_kinds_window() -> None:
             {
                 "type": "inspect",
                 "job_id": ex.JOB,
-                "path": "/a",
+                "path": f"{ex.ROOT}a",
                 "kind": "csv",
                 "window": {"type": "lines"},
             }
@@ -499,7 +501,9 @@ def test_an_edit_job_edits_the_files_own_kind() -> None:
 
 def test_other_files_have_no_worker_job() -> None:
     with pytest.raises(ValidationError):
-        JOB.validate_python({"type": "inspect", "job_id": ex.JOB, "path": "/a", "kind": "other"})
+        JOB.validate_python(
+            {"type": "inspect", "job_id": ex.JOB, "path": f"{ex.ROOT}a", "kind": "other"}
+        )
 
 
 def test_an_edit_reply_names_its_output_only_when_it_changed() -> None:

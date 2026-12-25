@@ -229,7 +229,7 @@ def test_a_sidecar_a_persona_writes_never_makes_an_upload_its_own(world: _World)
     # run, a copy) is ignored for origin (B-H2).
     assert _file_write(world, "uploads/budget.txt.f5.json", sidecar).is_error
     (world.workspace / world.owner / world.pid / "uploads" / "budget.txt.f5.json").write_text(
-        sidecar
+        sidecar, encoding="utf-8"
     )
 
     with pytest.raises(FileEditConsentRequiredError):

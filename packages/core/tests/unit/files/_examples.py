@@ -5,6 +5,7 @@ Each union member has an entry; the round-trip test fails if a member is added w
 
 from __future__ import annotations
 
+import sys
 from datetime import UTC, datetime
 from typing import Any
 
@@ -15,6 +16,8 @@ from persona.files import jobs, model, operations, reads, windows
 NOW = datetime(2026, 10, 10, 9, 30, tzinfo=UTC)
 HASH = "0123456789abcdef0123456789abcdef"
 JOB = "fedcba9876543210fedcba9876543210"
+#: The start of an absolute path here: Windows wants a drive, and "/tmp" has none.
+ROOT = "C:/" if sys.platform == "win32" else "/"
 
 FILE = model.FileRef(
     file_id="f_1",
@@ -261,31 +264,31 @@ _PARSED = ParseResult(
 
 JOBS: dict[type, Any] = {
     jobs.ParseJob: jobs.ParseJob(
-        job_id=JOB, path="/tmp/job/in.pdf", render_dir="/tmp/job/pages", dpi=150
+        job_id=JOB, path=f"{ROOT}job/in.pdf", render_dir=f"{ROOT}job/pages", dpi=150
     ),
     jobs.InspectJob: jobs.InspectJob(
-        job_id=JOB, path="/tmp/job/in.xlsx", kind="xlsx", window=windows.CellWindow(sheet="Q3")
+        job_id=JOB, path=f"{ROOT}job/in.xlsx", kind="xlsx", window=windows.CellWindow(sheet="Q3")
     ),
-    jobs.RenderJob: jobs.RenderJob(job_id=JOB, path="/tmp/job/in.csv", kind="csv"),
+    jobs.RenderJob: jobs.RenderJob(job_id=JOB, path=f"{ROOT}job/in.csv", kind="csv"),
     jobs.EditJob: jobs.EditJob(
         job_id=JOB,
-        path="/tmp/job/in.xlsx",
+        path=f"{ROOT}job/in.xlsx",
         kind="xlsx",
         edit=EDITS[operations.XlsxEdit],
-        output_dir="/tmp/job/out",
+        output_dir=f"{ROOT}job/out",
     ),
 }
 
 REPLIES: dict[type, Any] = {
     jobs.ParseReply: jobs.ParseReply(
-        job_id=JOB, parse_result=_PARSED, page_images=("/tmp/job/pages/page-0001.png",)
+        job_id=JOB, parse_result=_PARSED, page_images=(f"{ROOT}job/pages/page-0001.png",)
     ),
     jobs.InspectReply: jobs.InspectReply(job_id=JOB, read=READS[reads.XlsxRead]),
     jobs.RenderReply: jobs.RenderReply(job_id=JOB, rendered=RENDERED, leaving=True),
     jobs.EditReply: jobs.EditReply(
         job_id=JOB,
         changed=True,
-        output_path="/tmp/job/out/out.xlsx",
+        output_path=f"{ROOT}job/out/out.xlsx",
         size_bytes=5000,
         content_hash=HASH,
         parse_result=_PARSED,

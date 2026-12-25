@@ -554,7 +554,9 @@ class TestOnlyPlainDataCrosses:
         assert {"DATABASE_URL", "APP_DATABASE_URL", "MCP_CREDENTIAL_KEY"} <= secret_names
 
         example = Path(__file__).resolve().parents[5] / ".env.example"
-        declared = set(re.findall(r"^#?\s*([A-Z][A-Z0-9_]+)=", example.read_text(), re.M))
+        declared = set(
+            re.findall(r"^#?\s*([A-Z][A-Z0-9_]+)=", example.read_text(encoding="utf-8"), re.M)
+        )
         assert len(declared) > 100, "precondition: .env.example was read"
 
         environ = dict.fromkeys(secret_names | declared, "a-secret-value")
@@ -849,7 +851,7 @@ class TestACompromisedWorkerIsContained:
         try:
             await _parse(pool, memo)
             (pid,) = pool.worker_pids
-            score = Path(f"/proc/{pid}/oom_score_adj").read_text().strip()
+            score = Path(f"/proc/{pid}/oom_score_adj").read_text(encoding="utf-8").strip()
         finally:
             await pool.aclose()
         assert score == "1000"

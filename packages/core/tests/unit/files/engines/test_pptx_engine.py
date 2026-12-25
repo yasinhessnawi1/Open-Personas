@@ -127,7 +127,7 @@ PLAIN = Deck(
 def test_the_engine_never_uses_python_pptx_presentation_or_save() -> None:
     """``Presentation`` parses with ``remove_blank_text`` and its save rewrites every part;
     ``notes_slide`` would make a notes slide where there was none."""
-    tree = ast.parse(Path(pptxfile.__file__).read_text())
+    tree = ast.parse(Path(pptxfile.__file__).read_text(encoding="utf-8"))
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute):
             assert node.attr not in ("Presentation", "save", "notes_slide", "api"), ast.unparse(

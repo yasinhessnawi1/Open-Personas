@@ -88,7 +88,7 @@ def test_every_write_is_incremental_and_no_flag_is_forced() -> None:
     """The engine builds its writer only with ``incremental=True``, never asks pypdf to set
     ``/NeedAppearances``, and never runs pypdf's page-wide field update (which matches
     fields by partial name and would set the flag)."""
-    tree = ast.parse(Path(pdffile.__file__).read_text())
+    tree = ast.parse(Path(pdffile.__file__).read_text(encoding="utf-8"))
     writers = [
         n
         for n in ast.walk(tree)
@@ -98,7 +98,7 @@ def test_every_write_is_incremental_and_no_flag_is_forced() -> None:
     for call in writers:
         keywords = {k.arg: ast.unparse(k.value) for k in call.keywords}
         assert keywords.get("incremental") == "True", ast.unparse(call)
-    source = Path(pdffile.__file__).read_text()
+    source = Path(pdffile.__file__).read_text(encoding="utf-8")
     for forbidden in ("update_page_form_field_values", "set_need_appearances", 'NeedAppearances"]'):
         assert forbidden not in source
 

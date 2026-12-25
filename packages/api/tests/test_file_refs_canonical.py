@@ -190,7 +190,7 @@ def test_a_by_name_artifact_no_file_names_is_still_deleted(world: _World) -> Non
     target = world.workspace / world.owner / world.pid / "uploads" / "old.md"
     target.parent.mkdir(parents=True)
     target.write_bytes(b"# old\n")
-    Path(f"{target}.f5.json").write_text("{}")
+    Path(f"{target}.f5.json").write_text("{}", encoding="utf-8")
     r = world.client.delete(f"/v1/personas/{world.pid}/artifacts/uploads/old.md")
     assert r.status_code == 204, r.text
     assert not target.exists()

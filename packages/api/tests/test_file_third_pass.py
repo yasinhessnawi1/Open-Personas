@@ -408,7 +408,7 @@ def test_the_same_output_in_two_conversations_is_listed_in_both(world: _World) -
     assert len(world.rows()) == 2  # noqa: PLR2004
     assert _panel(world, a) == [ref]
     assert _panel(world, b) == [ref]
-    sidecar = json.loads(_at(world, ref + ".f5.json").read_text())
+    sidecar = json.loads(_at(world, ref + ".f5.json").read_text(encoding="utf-8"))
     assert sidecar["conversation_id"] == a  # written once, by the first
 
     gone = world.client.delete(

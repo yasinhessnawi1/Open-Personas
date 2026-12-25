@@ -107,7 +107,7 @@ def _assert_only_the_edit_changed(before: bytes, after: bytes, edited: dict[int,
 def test_the_engine_never_uses_python_docx_document_or_save_or_the_paragraph_setter() -> None:
     """python-docx's ``Document`` would parse with ``remove_blank_text`` and its save would
     rewrite every part; ``paragraph.text =`` drops run formatting and comment anchors."""
-    tree = ast.parse(Path(docxfile.__file__).read_text())
+    tree = ast.parse(Path(docxfile.__file__).read_text(encoding="utf-8"))
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute):
             assert node.attr not in ("Document", "save", "api"), ast.unparse(node)

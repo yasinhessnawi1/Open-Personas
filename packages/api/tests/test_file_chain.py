@@ -56,7 +56,9 @@ def chain(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, embedder: Embedder) -
         def _audit() -> list[dict[str, Any]]:
             if not log.exists():
                 return []
-            return [json.loads(x) for x in log.read_text().splitlines() if x.strip()]
+            return [
+                json.loads(x) for x in log.read_text(encoding="utf-8").splitlines() if x.strip()
+            ]
 
         yield Chain(
             client,

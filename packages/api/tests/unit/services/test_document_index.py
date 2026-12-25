@@ -1877,7 +1877,7 @@ def tiny_embedder(tmp_path_factory: pytest.TempPathFactory) -> Any:
     vocab = ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]"]
     chars = string.ascii_lowercase + string.digits + string.punctuation
     vocab += list(chars) + ["##" + c for c in chars]
-    (out / "vocab.txt").write_text("\n".join(vocab))
+    (out / "vocab.txt").write_text("\n".join(vocab), encoding="utf-8")
     tokenizer = BertTokenizerFast(vocab_file=str(out / "vocab.txt"), do_lower_case=True)
     config = BertConfig(
         vocab_size=len(vocab),

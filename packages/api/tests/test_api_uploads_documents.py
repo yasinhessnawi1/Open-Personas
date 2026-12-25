@@ -1062,7 +1062,7 @@ class TestReparseGoesThroughTheParserPort:
 
         def _legacy_ref(root: Path, doc_ref: str) -> document_service.DocumentRef:
             (meta,) = root.rglob(f"{doc_ref}.txt.meta.json")
-            ref = document_service.DocumentRef.model_validate_json(meta.read_text())
+            ref = document_service.DocumentRef.model_validate_json(meta.read_text(encoding="utf-8"))
             return ref.model_copy(update={"text_stored": False})
 
         calls: list[tuple[str, Path | None, str, str]] = []

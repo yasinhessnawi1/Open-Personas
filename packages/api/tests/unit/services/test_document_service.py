@@ -653,7 +653,9 @@ class TestExtractedTextSidecar:
         self, sandbox_root: Path, document_store: DocumentStore
     ) -> None:
         ref = _legacy_doc(sandbox_root, document_store)
-        (_documents_dir(sandbox_root) / f"{ref.doc_ref}.txt.text.json").write_text("{not json")
+        (_documents_dir(sandbox_root) / f"{ref.doc_ref}.txt.text.json").write_text(
+            "{not json", encoding="utf-8"
+        )
         assert "twelve months" in _text_for(sandbox_root, ref, ThreadDocumentParser())
 
     def test_the_sidecar_is_never_taken_for_the_original(
