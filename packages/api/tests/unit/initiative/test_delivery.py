@@ -27,6 +27,7 @@ from persona.initiative import (
     Urgency,
 )
 from persona.initiative.envelope import EnvelopeAction
+from persona.tasks import TaskKind
 from persona.tools.categories import ActionCategory
 from persona_api.initiative.delivery import InitiativeDeliveryExecutor, implicit_task_id
 from persona_api.initiative.store import NoticeDisposition, NoticeRecord
@@ -162,6 +163,16 @@ def test_act_creates_the_implicit_task_and_run_once_schedule() -> None:
     assert schedule.one_time_at is not None  # run-once (Option B — never an inert row)
     assert schedule.payload_template == {"task_id": task.id}
     assert task.schedule_id == schedule.id
+
+
+def test_work_a_persona_starts_by_itself_is_standing_and_a_confirmed_one_is_a_one_off() -> None:
+    started, by_itself, _ = _executor(_notice())
+    assert asyncio.run(started.deliver("u1", "n-1", EnvelopeAction.ACT)) is True
+    confirmed, on_request, _ = _executor(_notice())
+    assert asyncio.run(confirmed.execute_confirmed("u1", "n-1")) is True
+
+    assert [task.kind for task in by_itself.created] == [TaskKind.STANDING]
+    assert [task.kind for task in on_request.created] == [TaskKind.AD_HOC]
 
 
 def test_replayed_delivery_converges_exactly_once() -> None:
