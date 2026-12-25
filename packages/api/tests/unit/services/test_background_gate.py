@@ -16,7 +16,9 @@ from persona_api.db.models import credit_transactions as credit_transactions_t
 from persona_api.db.models import notifications as notifications_t
 from persona_api.db.models import subscription as subscription_t
 from persona_api.services.background_limit import (
+    CATCH_UP_WITHIN,
     BackgroundGate,
+    catch_up_at,
     month_window,
     paused_or_at_limit,
 )
@@ -127,6 +129,24 @@ def test_work_starts_one_credit_below_half_of_the_month_and_not_at_it(
 
     account.spend(1)
     assert account.may_start() is False
+
+
+def test_work_that_has_to_wait_goes_on_after_the_month_turned(account: _Account) -> None:
+    """Not at once: the credits of a paid month come with the invoice. And always the same time,
+    or a retry would move it."""
+    start = datetime.now(UTC) - timedelta(days=3)
+    account.subscribe("plus", period_start=start)
+    assert account.gate.held_until(_OWNER, "c1") is None
+
+    account.spend(1000)
+    ends = month_window(start, now=datetime.now(UTC)).end
+    times = [account.gate.held_until(_OWNER, f"c{n}") for n in range(50)]
+    assert times == [account.gate.held_until(_OWNER, f"c{n}") for n in range(50)]
+    due = [time for time in times if time is not None]
+    assert timedelta(0) < max(due) - min(due) < timedelta(hours=1)
+    people = [catch_up_at(ends, f"user{n}", "c1") for n in range(200)]
+    assert ends + timedelta(hours=2) <= min(people) < max(people) <= ends + CATCH_UP_WITHIN
+    assert max(people) - min(people) > timedelta(hours=5)
 
 
 def test_somebody_without_a_subscription_row_is_free(account: _Account) -> None:

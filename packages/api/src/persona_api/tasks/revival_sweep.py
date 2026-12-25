@@ -50,6 +50,7 @@ from persona_api.db.models import audit_log as audit_log_t
 from persona_api.db.models import jobs as jobs_t
 from persona_api.db.models import jobs_archive as jobs_archive_t
 from persona_api.db.models import tasks as tasks_t
+from persona_api.services.background_limit import STRANDED_REASON
 from persona_api.tasks.handler import TASK_LEG_JOB_TYPE, leg_anchor
 from persona_api.tasks.live_legs import live_task_leg_ids
 from persona_api.tasks.store import STUCK_AUDIT_ACTION
@@ -90,9 +91,6 @@ REVIVAL_AUDIT_ACTION = "task.revived"
 
 #: The one-line note the revival records, so the audit trail says who moved the task and why.
 _STRANDED_NOTE = "stranded: no live leg"
-#: What the revived leg is TOLD, in the reconstruction it reads (D-W1-38). The audit note above
-#: is for the operator; this is for the persona, so it says the thing in the persona's terms.
-_STRANDED_REASON = "nothing was running it, so it was put back where it stopped"
 _TRANSIENT_NOTE = "transient failure retried"
 
 
@@ -341,7 +339,9 @@ class RevivalSweeper:
                 # Spec W1 (D-W1-38): nothing failed and no schedule fired, so the next leg is
                 # told what actually happened. A ScheduledFire here would have it believe its
                 # own schedule woke it.
-                else Revived(reason=_STRANDED_REASON, revived_at=now),
+                # The audit note is for the operator; this text is for the persona. The limit
+                # for background work knows by it that nobody pressed Resume (R9-094).
+                else Revived(reason=STRANDED_REASON, revived_at=now),
                 now=now,
             )
             # AFTER the enqueue, never before. A marker written first would survive a resume

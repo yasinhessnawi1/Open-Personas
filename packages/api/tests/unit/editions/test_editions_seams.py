@@ -16,6 +16,7 @@ from persona_api.editions import (
     MeteredCreditsPolicy,
     UnlimitedCreditsPolicy,
     build_background_gate,
+    build_background_hold,
     build_credits_policy,
     build_owner_resolver,
     check_gateway_edition_posture,
@@ -81,6 +82,11 @@ def test_without_the_limit_the_gate_is_open_and_asks_nothing(
     )
     assert gate is always_open
     assert gate("somebody") is True
+    hold = build_background_hold(
+        APIConfig(edition=edition, background_limit_enabled=enabled),
+        rls_engine=untouched,  # type: ignore[arg-type]
+    )
+    assert hold is None
 
 
 def test_the_cloud_with_the_flag_on_has_the_limit() -> None:

@@ -29,10 +29,11 @@ if TYPE_CHECKING:
     from persona_api.billing import StripeGateway
     from persona_api.config import APIConfig
     from persona_api.realtime.channel import UserEventChannel
-    from persona_api.services.background_limit import MayStart
+    from persona_api.services.background_limit import BackgroundGate, HeldUntil, MayStart
 
 __all__ = [
     "build_background_gate",
+    "build_background_hold",
     "build_credits_policy",
     "build_owner_resolver",
     "build_stripe_gateway",
@@ -71,14 +72,31 @@ def build_background_gate(
     Anywhere else the answer is always yes, and nothing is read or written for it.
     """
     # Here and not above: the services import the credits policy of this package.
-    from persona_api.services.background_limit import (  # noqa: PLC0415
-        BackgroundGate,
-        always_open,
-    )
+    from persona_api.services.background_limit import always_open  # noqa: PLC0415
 
-    if config.edition is Edition.cloud and config.background_limit_enabled:
-        return BackgroundGate(rls_engine, event_channel=event_channel).may_start
-    return always_open
+    gate = _the_limit(config, rls_engine=rls_engine, event_channel=event_channel)
+    return always_open if gate is None else gate.may_start
+
+
+def build_background_hold(
+    config: APIConfig, *, rls_engine: Engine, event_channel: UserEventChannel | None = None
+) -> HeldUntil | None:
+    """The same gate for work that waits instead of being left out: memory, a task's step.
+
+    ``None`` where there is no limit, so that nothing is read to find out what is background.
+    """
+    gate = _the_limit(config, rls_engine=rls_engine, event_channel=event_channel)
+    return None if gate is None else gate.held_until
+
+
+def _the_limit(
+    config: APIConfig, *, rls_engine: Engine, event_channel: UserEventChannel | None
+) -> BackgroundGate | None:
+    if config.edition is not Edition.cloud or not config.background_limit_enabled:
+        return None
+    from persona_api.services.background_limit import BackgroundGate  # noqa: PLC0415
+
+    return BackgroundGate(rls_engine, event_channel=event_channel)
 
 
 def build_stripe_gateway(config: APIConfig) -> StripeGateway | None:
