@@ -100,6 +100,20 @@ def test_a_text_that_changes_again_before_the_next_turn_leaves_too(engine: Engin
     assert "goats" not in _everything(engine)
 
 
+def test_what_a_take_over_that_died_left_behind_leaves_too(engine: Engine) -> None:
+    """It had marked the copy and written some of the bees; the owner then took them out again."""
+    copy_id = _copy(engine, MEMBER)
+    now = shared_definition_of(document()).document
+    held = "UPDATE personas SET yaml = :y, shared_revision = '' WHERE id = :p"
+    run(engine, held, y=now, p=copy_id)
+    _edit(engine, document())
+    assert SharedCopySweep(engine)() == 1
+    after = _everything(engine)
+    assert "bees" not in after
+    assert "said by the member" in after
+    assert SharedCopySweep(engine)() == 0
+
+
 @pytest.mark.parametrize("broken", [PERSONA, MEMBERS_OWN])
 def test_one_bad_copy_does_not_stop_the_others(engine: Engine, broken: str) -> None:
     """Whichever of the two is looked at first."""

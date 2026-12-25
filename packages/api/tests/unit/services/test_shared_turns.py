@@ -149,6 +149,24 @@ def test_a_take_over_that_dies_is_done_again(
         assert len(factory.taken) == 1
 
 
+def test_a_take_over_that_dies_is_done_again_when_the_owner_puts_the_old_text_back(
+    engine: Engine, turns: SharedTurns, factory: _Factory, copy_id: str
+) -> None:
+    """The stores were touched, so the copy must not count as having the text it had before."""
+    with turns.source_for(MEMBER, copy_id):
+        pass
+    edit = "UPDATE personas SET yaml = :y WHERE id = :p"
+    before = scalar(engine, "SELECT yaml FROM personas WHERE id = :p", p=PERSONA)
+    run(engine, edit, y=document(self_facts=[{"fact": "I like maps."}]), p=PERSONA)
+    factory.fail = True
+    with pytest.raises(RuntimeError), turns.source_for(MEMBER, copy_id):
+        pytest.fail("no turn on a half-written copy")
+    run(engine, edit, y=before, p=PERSONA)
+    factory.fail = False
+    with turns.source_for(MEMBER, copy_id):
+        assert [len(taken.self_facts) for taken in factory.taken] == [0, 0]
+
+
 @pytest.mark.parametrize("how", ["removed", "left", "stopped"])
 def test_every_call_after_the_end_is_refused(
     engine: Engine, turns: SharedTurns, factory: _Factory, copy_id: str, how: str

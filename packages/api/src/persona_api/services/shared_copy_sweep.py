@@ -106,18 +106,20 @@ class SharedCopySweep:
                 )
             ).one()
             newest = shared_definition_of(source)
-            waiting = held.shared_revision == NOT_INDEXED and held.yaml == newest.document
-            if waiting or held.shared_revision == newest.revision:
+            if held.shared_revision == newest.revision:
                 return False
-            conn.execute(
-                update(personas)
-                .where(personas.c.id == member.copy_id, shared_copy)
-                .values(yaml=newest.document, shared_revision=NOT_INDEXED)
-            )
-            conn.execute(
+            removed = conn.execute(
                 delete(memory_chunks).where(
                     memory_chunks.c.persona_id == member.copy_id,
                     memory_chunks.c.kind.in_(AUTHORED_KINDS),
                 )
+            ).rowcount
+            if held.shared_revision == NOT_INDEXED and held.yaml == newest.document:
+                # Waiting for its next turn. Rows are only here when a take-over died half way.
+                return removed > 0
+            conn.execute(
+                update(personas)
+                .where(personas.c.id == member.copy_id, shared_copy)
+                .values(yaml=newest.document, shared_revision=NOT_INDEXED)
             )
         return True

@@ -8,8 +8,10 @@ proves that the sharing still stands, and takes over the owner's newest definiti
    save is stored whole before the removal, or not at all.
 2. The owner's definition, as it is stored now, is compared with the one the copy holds. When it
    differs, the copy is rewritten with the member row held for this call alone (``FOR UPDATE``),
-   so no other turn reads a half-written persona. The revision is written last: a crash in
-   between leaves the old one, and the next call does the work again.
+   so no other turn reads a half-written persona. The stores commit on their own, so before they
+   are touched the copy is marked as not indexed, and that is committed; the new revision is
+   written last. A crash in between leaves the mark, which no definition matches, and the next
+   call does the work again, also when the owner has put the older text back meanwhile.
 
 The copy recalls what this member told this persona, and nothing else: no knowledge graph, no
 account name, no summary of the person (:meth:`TurnFactory.build_shared_turn_preparer`).
@@ -36,7 +38,11 @@ from persona_api.db.models import (
 )
 from persona_api.errors import SensitiveDataAnswerRequiredError, SharingEndedError
 from persona_api.services.claude_connector_service import TurnSource
-from persona_api.services.shared_definition import SharedDefinition, shared_definition_of
+from persona_api.services.shared_definition import (
+    NOT_INDEXED,
+    SharedDefinition,
+    shared_definition_of,
+)
 from persona_api.services.shared_persona_service import answered_sensitive_data, list_shared_with
 
 if TYPE_CHECKING:
@@ -45,7 +51,7 @@ if TYPE_CHECKING:
     from persona.schema.persona import Persona
     from persona.stores.episodic import EpisodicStore
     from persona_runtime.turn_preparer import TurnPreparer
-    from sqlalchemy import Engine
+    from sqlalchemy import Engine, Update
     from sqlalchemy.engine import Connection
 
 __all__ = ["ConnectorPersona", "SharedTurns", "TurnFactory"]
@@ -127,31 +133,42 @@ class SharedTurns:
             return
         for _ in range(_ROUNDS):
             with self._platform.begin() as conn:
-                newest = _hold(conn, user_id=user_id, copy_id=persona_id, alone=False)
-                if newest is None:
+                newest, held = _hold(conn, user_id=user_id, copy_id=persona_id, alone=False)
+                if held == newest.revision:
                     yield _CopyTurns(self._factory)
                     return
+            self._mark_not_indexed(user_id=user_id, copy_id=persona_id)
             self._take_over(user_id=user_id, copy_id=persona_id)
         msg = "the shared persona kept changing while a turn began"
         raise PersonaError(msg)
 
+    def _mark_not_indexed(self, *, user_id: str, copy_id: str) -> None:
+        with self._platform.begin() as conn:
+            newest, held = _hold(conn, user_id=user_id, copy_id=copy_id, alone=True)
+            if held not in (NOT_INDEXED, newest.revision):
+                conn.execute(_copy_row(copy_id).values(shared_revision=NOT_INDEXED))
+
     def _take_over(self, *, user_id: str, copy_id: str) -> None:
         with self._platform.begin() as conn:
-            newest = _hold(conn, user_id=user_id, copy_id=copy_id, alone=True)
-            if newest is None:
-                return  # another call was quicker
+            newest, held = _hold(conn, user_id=user_id, copy_id=copy_id, alone=True)
+            if held != NOT_INDEXED:
+                return  # another call was quicker; the next round looks at what it wrote
             self._factory.replace_shared_definition(
                 newest.persona_for(copy_id=copy_id, member_id=user_id)
             )
             conn.execute(
-                update(personas)
-                .where(personas.c.id == copy_id, shared_copy)
-                .values(yaml=newest.document, shared_revision=newest.revision)
+                _copy_row(copy_id).values(yaml=newest.document, shared_revision=newest.revision)
             )
 
 
-def _hold(conn: Connection, *, user_id: str, copy_id: str, alone: bool) -> SharedDefinition | None:
-    """Hold the membership; return the owner's definition when the copy does not have it yet.
+def _copy_row(copy_id: str) -> Update:
+    return update(personas).where(personas.c.id == copy_id, shared_copy)
+
+
+def _hold(
+    conn: Connection, *, user_id: str, copy_id: str, alone: bool
+) -> tuple[SharedDefinition, str | None]:
+    """Hold the membership; return the owner's definition and the revision the copy holds.
 
     Raises:
         SharingEndedError: There is no membership (any more).
@@ -175,5 +192,4 @@ def _hold(conn: Connection, *, user_id: str, copy_id: str, alone: bool) -> Share
     held = conn.execute(
         select(personas.c.shared_revision).where(personas.c.id == copy_id, shared_copy)
     ).scalar_one()
-    newest = shared_definition_of(source)
-    return None if newest.revision == held else newest
+    return shared_definition_of(source), held
