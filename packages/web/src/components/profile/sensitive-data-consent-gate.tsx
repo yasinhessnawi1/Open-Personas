@@ -36,8 +36,9 @@ type Phase = "loading" | "asking" | "answered";
  * slow read cannot let a first message out unasked. No answer, or one given to older
  * wording, opens the dialog; a failed read opens it too, because asking is the safe side.
  * An answer recorded anywhere in the session (this dialog, or the Settings card) is
- * published, and the gate opens on it. Only the web asks: the api never gates a turn on the
- * answer, so connector channels never block on it.
+ * published, and the gate opens on it. Only the web asks. Chat channels never block on the
+ * answer; the Claude connector sends a person who never answered here, where personas can be
+ * shared.
  */
 export function SensitiveDataConsentGate({
   enabled,

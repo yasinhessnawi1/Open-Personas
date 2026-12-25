@@ -22,6 +22,7 @@ import { MeEventsProvider } from "@/components/providers/me-events-provider";
 import { MeLiveRefresh } from "@/components/providers/me-live-refresh";
 import { NotificationProvider } from "@/components/providers/notification-provider";
 import { ServerNotificationsProvider } from "@/components/providers/server-notifications-provider";
+import { InviteForwarder } from "@/components/sharing/invite-forwarder";
 import { CommandPalette } from "@/components/shell/command-palette";
 import { LowBalanceWatcher } from "@/components/shell/low-balance-watcher";
 import { NotificationBell } from "@/components/shell/notification-bell";
@@ -133,6 +134,8 @@ export async function AppShell({
                       {/* Spec V7 D-V7-3: the resume-after-reload prompt — shown only when a
                 recent call is found in sessionStorage on load. */}
                       <ResumeCallPrompt />
+                      {/* An invite opened before signing in: on to its question. */}
+                      <InviteForwarder />
                     </div>
                   </HologramsProvider>
                 </SensitiveDataConsentGate>

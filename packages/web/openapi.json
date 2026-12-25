@@ -5320,6 +5320,416 @@
         }
       }
     },
+    "/v1/personas/{persona_id}/share": {
+      "get": {
+        "tags": ["shared-personas"],
+        "summary": "Get Share",
+        "description": "Whether this persona is shared, who joined and which invites are open.\n\nWhile sharing is switched off, a persona that is not shared is a 404: there is nothing to offer.",
+        "operationId": "get_share_v1_personas__persona_id__share_get",
+        "parameters": [
+          {
+            "name": "persona_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^persona_[0-9a-f]{32}$",
+              "description": "A persona id: persona_ followed by 32 lower-case hex digits.",
+              "title": "Persona Id"
+            },
+            "description": "A persona id: persona_ followed by 32 lower-case hex digits."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonaShareState"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": ["shared-personas"],
+        "summary": "Start Sharing",
+        "description": "Share this persona, or change the name its owner is shown by.",
+        "operationId": "start_sharing_v1_personas__persona_id__share_put",
+        "parameters": [
+          {
+            "name": "persona_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^persona_[0-9a-f]{32}$",
+              "description": "A persona id: persona_ followed by 32 lower-case hex digits.",
+              "title": "Persona Id"
+            },
+            "description": "A persona id: persona_ followed by 32 lower-case hex digits."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartSharingRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonaShareState"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": ["shared-personas"],
+        "summary": "Stop Sharing",
+        "description": "End the sharing for everyone. Members keep what they told it and lose the persona.",
+        "operationId": "stop_sharing_v1_personas__persona_id__share_delete",
+        "parameters": [
+          {
+            "name": "persona_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^persona_[0-9a-f]{32}$",
+              "description": "A persona id: persona_ followed by 32 lower-case hex digits.",
+              "title": "Persona Id"
+            },
+            "description": "A persona id: persona_ followed by 32 lower-case hex digits."
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/personas/{persona_id}/share/invites": {
+      "post": {
+        "tags": ["shared-personas"],
+        "summary": "Create Invite",
+        "description": "A new invite for one person. The answer holds its token, which is not shown again.",
+        "operationId": "create_invite_v1_personas__persona_id__share_invites_post",
+        "parameters": [
+          {
+            "name": "persona_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^persona_[0-9a-f]{32}$",
+              "description": "A persona id: persona_ followed by 32 lower-case hex digits.",
+              "title": "Persona Id"
+            },
+            "description": "A persona id: persona_ followed by 32 lower-case hex digits."
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NewPersonaShareInvite"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/personas/{persona_id}/share/invites/{invite_id}": {
+      "delete": {
+        "tags": ["shared-personas"],
+        "summary": "Cancel Invite",
+        "description": "Take an open invite back.",
+        "operationId": "cancel_invite_v1_personas__persona_id__share_invites__invite_id__delete",
+        "parameters": [
+          {
+            "name": "persona_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^persona_[0-9a-f]{32}$",
+              "description": "A persona id: persona_ followed by 32 lower-case hex digits.",
+              "title": "Persona Id"
+            },
+            "description": "A persona id: persona_ followed by 32 lower-case hex digits."
+          },
+          {
+            "name": "invite_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^(invite|member)_[0-9a-f]{32}$",
+              "title": "Invite Id"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/personas/{persona_id}/share/members/{membership_id}": {
+      "delete": {
+        "tags": ["shared-personas"],
+        "summary": "Remove Member",
+        "description": "Take the persona away from one member, at once.",
+        "operationId": "remove_member_v1_personas__persona_id__share_members__membership_id__delete",
+        "parameters": [
+          {
+            "name": "persona_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^persona_[0-9a-f]{32}$",
+              "description": "A persona id: persona_ followed by 32 lower-case hex digits.",
+              "title": "Persona Id"
+            },
+            "description": "A persona id: persona_ followed by 32 lower-case hex digits."
+          },
+          {
+            "name": "membership_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^(invite|member)_[0-9a-f]{32}$",
+              "title": "Membership Id"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/persona-invites/look": {
+      "post": {
+        "tags": ["shared-personas"],
+        "summary": "Look At Invite",
+        "description": "What an invite is for, before saying yes. Changes nothing and tells the owner nothing.",
+        "operationId": "look_at_invite_v1_persona_invites_look_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InviteTokenRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonaInvitePreview"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/persona-invites/accept": {
+      "post": {
+        "tags": ["shared-personas"],
+        "summary": "Accept Invite",
+        "description": "Join. Safe to send again: the same person gets the same copy.",
+        "operationId": "accept_invite_v1_persona_invites_accept_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AcceptInviteRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AcceptedInvite"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/shared-personas": {
+      "get": {
+        "tags": ["shared-personas"],
+        "summary": "List Shared Personas",
+        "description": "The personas others shared with this person, also those whose sharing has ended.",
+        "operationId": "list_shared_personas_v1_shared_personas_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/SharedPersonaOut"
+                  },
+                  "type": "array",
+                  "title": "Response List Shared Personas V1 Shared Personas Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/shared-personas/{persona_id}/membership": {
+      "delete": {
+        "tags": ["shared-personas"],
+        "summary": "Leave",
+        "description": "Leave a shared persona. What this person told it stays theirs until they delete it.\n\nDeleting the copy with everything in it is ``DELETE /v1/personas/{persona_id}``, as for any\npersona.",
+        "operationId": "leave_v1_shared_personas__persona_id__membership_delete",
+        "parameters": [
+          {
+            "name": "persona_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^persona_[0-9a-f]{32}$",
+              "description": "A persona id: persona_ followed by 32 lower-case hex digits.",
+              "title": "Persona Id"
+            },
+            "description": "A persona id: persona_ followed by 32 lower-case hex digits."
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/billing/config": {
       "get": {
         "tags": ["billing"],
@@ -5467,6 +5877,26 @@
   },
   "components": {
     "schemas": {
+      "AcceptInviteRequest": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 100,
+            "title": "Name"
+          },
+          "token": {
+            "type": "string",
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Token"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["name", "token"],
+        "title": "AcceptInviteRequest",
+        "description": "``name`` is the only thing about this person the owner will see, with the day."
+      },
       "AcceptanceCriterionOut": {
         "properties": {
           "id": {
@@ -5486,6 +5916,18 @@
         "type": "object",
         "required": ["id", "statement", "status"],
         "title": "AcceptanceCriterionOut"
+      },
+      "AcceptedInvite": {
+        "properties": {
+          "persona_id": {
+            "type": "string",
+            "title": "Persona Id"
+          }
+        },
+        "type": "object",
+        "required": ["persona_id"],
+        "title": "AcceptedInvite",
+        "description": "The member's own copy."
       },
       "AccountEraseConfirmation": {
         "properties": {
@@ -7554,6 +7996,21 @@
         "title": "InitiativeHoldResponse",
         "description": "A conversation's \"fine to bring this up\" control (D-ORCH-11-18-u).\n\n``held``: a disclosure keeps the conversation out of the persona's unprompted\ninitiative. ``released``: the user said it may be drawn on again (``released_at``).\n``not_held``: nothing keeps it out. ``version`` is an opaque token that goes back with a\nrelease (it names no count)."
       },
+      "InviteTokenRequest": {
+        "properties": {
+          "token": {
+            "type": "string",
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Token"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["token"],
+        "title": "InviteTokenRequest",
+        "description": "The secret part of an invite link."
+      },
       "JsonValue": {},
       "LedgerEntry": {
         "properties": {
@@ -8691,6 +9148,28 @@
         "title": "NavCountsResponse",
         "description": "The owner-scoped totals behind the sidebar nav badges (R9-010).\n\nOne cheap round-trip for every nav-row count \u2014 each field is an\nindex-friendly ``COUNT`` over the caller's own rows (RLS-scoped like the\nsibling ``/v1/me`` routes):\n\n- ``personas`` / ``conversations``: honest TOTALS (the sidebar previously\n  derived these from its truncated preview lists). ``conversations``\n  counts chat-born threads only (``origin != 'call'`` \u2014 call transcripts\n  belong to the Calls surface).\n- ``calls``: all call records.\n- ``memory_nodes``: canonical knowledge-graph nodes (``merged_into IS\n  NULL``, matching what the Memory surface shows); ``0`` when no graph\n  store is wired (the Memory nav row is hidden then anyway).\n- ``active_tasks``: the active working set \u2014 non-terminal states only\n  (from :data:`persona.tasks.state.TERMINAL_STATES`'s complement), never\n  completed/failed/cancelled history.\n- ``schedules``: schedule ROWS \u2014 a recurring schedule counts once, never\n  its occurrences/fires."
       },
+      "NewPersonaShareInvite": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "token": {
+            "type": "string",
+            "title": "Token"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Expires At"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["id", "token", "expires_at"],
+        "title": "NewPersonaShareInvite",
+        "description": "A new invite with its token, the only time anyone can read it."
+      },
       "NotificationMarkReadResult": {
         "properties": {
           "updated": {
@@ -9177,6 +9656,36 @@
         "title": "PersonaHologram",
         "description": "Which 3D figure stands for this persona (Spec HG0).\n\nA figure is one from the library we made, or ``made``: a :class:`HologramDesign` of\nsimple solids a language model wrote from the persona's identity. Neither can carry a\npicture, a link or a description for a generator, so no real person can be copied\nthrough it. Like :class:`PersonaPresentation` it is never derived from a name.\n\nAttributes:\n    figure: The library figure's id, or ``made``. A figure is only ever added here,\n        never renamed or removed: stored personas name it.\n    design: The made figure. Needed when ``figure`` is ``made``, refused otherwise."
       },
+      "PersonaInvitePreview": {
+        "properties": {
+          "persona_name": {
+            "type": "string",
+            "title": "Persona Name"
+          },
+          "persona_role": {
+            "type": "string",
+            "title": "Persona Role"
+          },
+          "shared_by": {
+            "type": "string",
+            "title": "Shared By"
+          },
+          "already_joined": {
+            "type": "boolean",
+            "title": "Already Joined"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "persona_name",
+          "persona_role",
+          "shared_by",
+          "already_joined"
+        ],
+        "title": "PersonaInvitePreview",
+        "description": "What someone would join."
+      },
       "PersonaMemoriesResponse": {
         "properties": {
           "available": {
@@ -9289,6 +9798,116 @@
         "required": ["form"],
         "title": "PersonaPresentation",
         "description": "How this persona shows up, written down once instead of guessed twice (R9-155).\n\nA persona used to have its look and its voice decided independently, by two\nsubsystems reading two different inputs, so the portrait could contradict\nthe voice and both could contradict the background paragraph the user just\nread. Personas that are not people fared worst: a human portrait for a ship's\ncomputer is not a safe default, it is simply wrong. This is the single\nauthored answer both of them read.\n\n**Authored, not inferred.** The value is written at authoring time alongside\nthe rest of the persona, where a person can see it and correct it. Nothing\ndownstream derives presentation from a ``name``, ever: that was the\nstereotyping risk D-29-1 named, and it still holds. What D-29-1 got wrong\nwas the remedy. Leaving the image prompt demographic-silent did not avoid a\ndemographic choice, it handed the choice to the image model's priors, where\nnobody could see it and nothing could correct it.\n\nBe honest about what this does and does not buy: the authoring model reads a\ndescription that contains a name, so a name can still colour the value it\nwrites. The gain is that the judgement happens ONCE, in the open, in a field\nthat can be edited, rather than twice, invisibly, in two model's priors that\ncannot see each other.\n\nAttributes:\n    form: Whether this persona is a person or not. ``\"synthetic\"`` covers\n        ships' computers, robots, disembodied assistants and anything else\n        a portrait of a human face would misrepresent. A synthetic persona\n        is never given a generated portrait at all; it is drawn as its own\n        generated mark instead.\n    presents: The persona's gender presentation, and the only field the\n        voice picker reads. ``\"unspecified\"`` is a real answer and the right\n        one whenever the persona's own text does not say: the picker then\n        chooses on character alone, exactly as it did before this field\n        existed. The vocabulary deliberately matches the normalised voice\n        catalogue tags (``persona_voice.tts.types.VoiceGender``) so the\n        picker can filter candidates by set membership with no mapping layer\n        between the two.\n    appearance: Optional prose describing WHO is in the portrait, in the\n        persona's own terms, for a ``\"human\"`` form. Its sibling\n        ``PersonaIdentity.visual_style`` describes HOW the portrait is\n        rendered: subject versus medium, never both describing the subject.\n        Omit it and the crafted prompt stays exactly as silent on appearance\n        as it is today. Forbidden on a ``\"synthetic\"`` form, which has no\n        portrait for it to describe."
+      },
+      "PersonaShare": {
+        "properties": {
+          "share_id": {
+            "type": "string",
+            "title": "Share Id"
+          },
+          "owner_name": {
+            "type": "string",
+            "title": "Owner Name"
+          },
+          "members": {
+            "items": {
+              "$ref": "#/components/schemas/PersonaShareMember"
+            },
+            "type": "array",
+            "title": "Members"
+          },
+          "invites": {
+            "items": {
+              "$ref": "#/components/schemas/PersonaShareInvite"
+            },
+            "type": "array",
+            "title": "Invites"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["share_id", "owner_name", "members", "invites"],
+        "title": "PersonaShare",
+        "description": "A shared persona, as its owner sees it."
+      },
+      "PersonaShareInvite": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Expires At"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["id", "created_at", "expires_at"],
+        "title": "PersonaShareInvite",
+        "description": "An invite nobody has used yet. Its token is not here: it is shown once."
+      },
+      "PersonaShareMember": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "joined_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Joined At"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["id", "name", "joined_at"],
+        "title": "PersonaShareMember",
+        "description": "One person who joined, as the owner sees them. ``id`` names the membership only."
+      },
+      "PersonaShareState": {
+        "properties": {
+          "share": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PersonaShare"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "paused": {
+            "type": "boolean",
+            "title": "Paused",
+            "default": false
+          },
+          "connector_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Connector Url"
+          }
+        },
+        "type": "object",
+        "required": ["share"],
+        "title": "PersonaShareState",
+        "description": "Whether a persona is shared, and with whom.\n\n``paused``: sharing is switched off here. Nobody can join or talk to it, and ending it works.\n``connector_url`` is what the people who join add in Claude; ``None`` while it is switched off."
       },
       "PersonaSpecialitySummary": {
         "properties": {
@@ -10280,6 +10899,58 @@
         "title": "SetSkillConsentRequest",
         "description": "Record consent for a community/third-party speciality (Spec S3, S3-D-2).\n\n``granted``: ``True`` = grant (the skill may inject at its current hash),\n``False`` = revoke. That is the ONLY field a client may send \u2014 the\n``content_hash`` consent binds to and the trust ``tier`` are **server-derived**\nfrom the catalog on every request, never accepted from the client (the\nforge-prevention invariant, S3-D-2). ``extra=\"forbid\"`` (inherited from\n``_Input``) rejects a client that tries to supply either \u2192 422."
       },
+      "SharedPersonaOut": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "role": {
+            "type": "string",
+            "title": "Role"
+          },
+          "active": {
+            "type": "boolean",
+            "title": "Active"
+          },
+          "shared_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Shared By"
+          },
+          "joined_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Joined At"
+          },
+          "paused": {
+            "type": "boolean",
+            "title": "Paused",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": ["id", "name", "role", "active", "shared_by", "joined_at"],
+        "title": "SharedPersonaOut",
+        "description": "A persona somebody shared with this person. An ended one still holds their memories.\n\n``paused``: sharing is switched off here, so an active one cannot be talked to for now."
+      },
       "SpecialitySummary": {
         "properties": {
           "name": {
@@ -10381,6 +11052,20 @@
         "required": ["task"],
         "title": "StartRunRequest",
         "description": "Start an agentic run for a task (\u00a75.3)."
+      },
+      "StartSharingRequest": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 100,
+            "title": "Name"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["name"],
+        "title": "StartSharingRequest",
+        "description": "``name`` is what the people the owner invites see."
       },
       "TaskAttachmentIn": {
         "properties": {

@@ -10,6 +10,7 @@ import { type ToolSummary, unwrap } from "@/lib/api";
 import type { components } from "@/lib/api/schema";
 import { serverApi } from "@/lib/api/server";
 import { yamlToDoc } from "@/lib/persona-draft";
+import { sharingAnswer } from "@/lib/sharing";
 
 /**
  * R11-B6 (owner-ruled consolidation) — THE persona page. Detail, edit and the
@@ -37,7 +38,7 @@ export default async function PersonaDetailPage({
   if (personaRes.response.status === 404) notFound();
   const detail = await unwrap(personaRes);
 
-  const [tools, skills, mcpCatalog, mcpConnections, artifactsRes] =
+  const [tools, skills, mcpCatalog, mcpConnections, artifactsRes, share] =
     await Promise.all([
       api.GET("/v1/tools").then(unwrap),
       api.GET("/v1/skills").then(unwrap),
@@ -51,6 +52,12 @@ export default async function PersonaDetailPage({
       api.GET("/v1/personas/{persona_id}/artifacts", {
         params: { path: { persona_id: id } },
       }),
+      // A 404 is an api without sharing: the page then has no share section.
+      sharingAnswer(
+        api.GET("/v1/personas/{persona_id}/share", {
+          params: { path: { persona_id: id } },
+        }),
+      ),
     ]);
   const catalog = mcpCatalog as components["schemas"]["MCPCatalogResponse"];
   const initialArtifacts =
@@ -75,6 +82,7 @@ export default async function PersonaDetailPage({
       createdAt={detail.created_at ?? null}
       initialArtifacts={initialArtifacts}
       newTaskAction={startTask}
+      share={share}
       hologramPending={detail.hologram_status === "pending"}
       // R9-359: the version the editor edits; each save sends its stamp back.
       initialVersion={{ yaml: detail.yaml, updatedAt: detail.updated_at }}

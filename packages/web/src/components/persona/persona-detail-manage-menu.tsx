@@ -7,6 +7,7 @@ import { useTranslations } from "next-intl";
 import { useState } from "react";
 import { useConfirm } from "@/components/providers/confirm-provider";
 import { useNotify } from "@/components/providers/notification-provider";
+import { useSharedDeleteWarning } from "@/components/sharing/use-shared-delete-warning";
 import { buttonVariants } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -43,6 +44,7 @@ export function PersonaDetailManageMenu({
   const tc = useTranslations("confirm");
   const tn = useTranslations("notifications");
   const confirm = useConfirm();
+  const sharedDeleteWarning = useSharedDeleteWarning();
   const { notify } = useNotify();
   const router = useRouter();
   const refreshSidebar = useSidebarRefresh();
@@ -85,9 +87,11 @@ export function PersonaDetailManageMenu({
 
   async function handleDelete() {
     if (busy) return;
+    const warning = await sharedDeleteWarning(personaId);
     const ok = await confirm({
       title: tc("deleteTitle", { name: personaName }),
-      description: t("library.deleteConfirm", { name: personaName }),
+      description:
+        `${t("library.deleteConfirm", { name: personaName })} ${warning}`.trim(),
       confirmLabel: tc("delete"),
       tone: "danger",
     });

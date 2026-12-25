@@ -148,6 +148,7 @@ from persona_api.services.forget_graph import ForgetReleaser
 from persona_api.services.hologram_design_service import hologram_backend
 from persona_api.services.model_tiers import plan_scoped_background_backend
 from persona_api.services.notifications_service import publish_task_updated
+from persona_api.services.shared_copy_sweep import SharedCopySweep
 from persona_api.tasks.continuation import TaskContinuation
 from persona_api.tasks.drain import LegDrainSignal
 from persona_api.tasks.handler import (
@@ -1461,6 +1462,15 @@ def _register_delegated_turn_tenant(
     )
 
 
+def _shared_copy_hooks(
+    config: APIConfig, platform_engine: Engine | None
+) -> tuple[SharedCopySweep, ...]:
+    """What an owner takes out of a shared persona leaves the copies. Nothing with sharing off."""
+    if platform_engine is None or not config.shared_personas_enabled:
+        return ()
+    return (SharedCopySweep(platform_engine),)
+
+
 def _build_milestone_hook(
     *,
     rls_engine: Engine,
@@ -2015,7 +2025,10 @@ def start_in_process_worker(
         # R9-284 (review M2): erasures whose job died, or whose request failed between the
         # row delete and the enqueue, are resumed on the maintenance cadence; the erasure
         # lock makes a resume beside a live run a no-op.
-        maintenance_hooks=(erase_sweep,) if erase_sweep is not None else (),
+        maintenance_hooks=(
+            *((erase_sweep,) if erase_sweep is not None else ()),
+            *_shared_copy_hooks(config, platform_engine),
+        ),
     )
     handle = InProcessWorker(worker, job_types=frozenset(registry.types()))
     handle.start()
