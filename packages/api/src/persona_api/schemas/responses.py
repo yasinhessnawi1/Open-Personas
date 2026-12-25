@@ -714,8 +714,8 @@ class WalletResponse(_Output):
 
     Spec M5 (B4 + B6, D-M5-27) adds the three renewal/status fields. All three are
     EXPOSE-ONLY: the columns already exist and the Stripe webhook already writes them
-    (``customer.subscription.updated`` → ``subscription_service.upsert_subscription``;
-    ``invoice.payment_failed`` → ``mark_past_due``). No new webhook events, no
+    (``customer.subscription.updated`` → ``subscription_service.store_subscription_state``;
+    ``invoice.payment_failed`` → the same). No new webhook events, no
     migration — the data was simply unreadable. ``subscription_status`` is what lets
     the billing page tell a ``past_due`` user their payment failed and their allowance
     will not renew until it is fixed (D-M5-14), instead of leaving them to wonder why

@@ -1590,10 +1590,9 @@ export interface paths {
      *
      *     Cross-tenant persona id → 404 (persona pre-flight); cross-tenant
      *     conversation_id → 404 (chat_service.get_conversation under RLS).
-     *     Validation errors → 422 with structured body. A scanned PDF is not one of
-     *     them: T21 rasterises its pages and the returned
-     *     :class:`document_service.DocumentRef` carries them as ``ImageContent``
-     *     references for the vision tier (Spec 13's PDF contract).
+     *     Validation errors → 422 with structured body. A scanned PDF is one of them:
+     *     there is no text in it to read. A PDF where only some pages are scans is
+     *     accepted, and ``pages_without_text`` in the answer names those pages.
      */
     post: operations["create_upload_v1_personas__persona_id__uploads_post"];
     delete?: never;
@@ -3871,15 +3870,12 @@ export interface components {
       token_count: number;
       /** Page Count */
       page_count?: number | null;
+      /** Pages Without Text */
+      pages_without_text?: string | null;
       /** Sheet Names */
       sheet_names?: string[] | null;
       /** Size Bytes */
       size_bytes?: number | null;
-      /**
-       * Images
-       * @default []
-       */
-      images: components["schemas"]["ImageContent"][];
     };
     /**
      * EditMessageRequest
@@ -4157,59 +4153,6 @@ export interface components {
       move?: ("spin" | "sway" | "bob" | "flap" | "pulse" | "talk") | null;
     };
     /**
-     * ImageContent
-     * @description An image *reference* block within a multimodal message ``content`` list.
-     *
-     *     Per Spec 13 D-13-X-now option (c), the message store carries only the
-     *     workspace reference — image bytes live exactly once under the persona's
-     *     Spec 03 workspace and are resolved at send time by the backend
-     *     serialisers (Spec 13 T05/T06). This is the structural guard behind
-     *     Dominant Concern #2: the ``messages`` table size grows with reference
-     *     count, not with image bytes. See
-     *     ``docs/specs/phase2/spec_13/decisions.md`` (D-13-X-now) and the T13
-     *     store-by-reference regression test.
-     *
-     *     Attributes:
-     *         type: Discriminator tag — always the literal ``"image"`` so the
-     *             :data:`MessageContent` tagged union can resolve this block by
-     *             its ``type`` field on deserialisation.
-     *         workspace_path: The reference into the persona workspace (Spec 03).
-     *             Resolved to bytes only at backend-send time; the message store
-     *             never holds the bytes themselves.
-     *         media_type: One of the four supported image MIME types per
-     *             **D-13-3**: ``image/png``, ``image/jpeg``, ``image/webp``,
-     *             ``image/gif``. Any other value is rejected at validation time.
-     *         inline_bytes: Optional already-resolved raw image bytes. When a caller
-     *             (e.g. the hosted ``chat_service``, which resolves upload bytes at
-     *             the API boundary) sets this, the backend vision serialisers
-     *             base64-encode it DIRECTLY and skip both the ``workspace_root``
-     *             filesystem read and the ``workspace_root is None`` guard. This is
-     *             the transport for the live image-workspace cascade: the chat tier
-     *             backend is app-scoped/cached and never receives a per-request
-     *             ``workspace_root``, so without inline bytes the image would never
-     *             reach the model. ``None`` keeps the legacy workspace-path resolution
-     *             path (used by the persisted-history replay path). This field is
-     *             NEVER persisted — the API collapses message content to its
-     *             :class:`TextContent` blocks at the store boundary (D-13-X-now
-     *             option c keeps the ``messages`` table bounded by reference count,
-     *             not image bytes), so the store invariant is unaffected.
-     */
-    ImageContent: {
-      /**
-       * Type
-       * @default image
-       * @constant
-       */
-      type: "image";
-      /** Workspace Path */
-      workspace_path: string;
-      /**
-       * Media Type
-       * @enum {string}
-       */
-      media_type: "image/png" | "image/jpeg" | "image/webp" | "image/gif";
-    };
-    /**
      * ImageGenRequest
      * @description Body of ``POST /v1/personas/:id/imagegen``.
      *
@@ -4282,19 +4225,11 @@ export interface components {
      * IngestStrategy
      * @description The ingestion paths a document can take.
      *
-     *     ``VISION_HANDOFF_REQUIRED`` is what :func:`ingest_document` returns when
-     *     the parser sets ``needs_vision_handoff=True`` — the caller (T13's
-     *     :func:`persona_api.services.document_service.upload`) detects this and
-     *     performs the actual rasterisation + ImageContent creation (T21). The
-     *     caller-side outcome ``VISION_HANDOFF`` records the completed handoff
-     *     on the persisted :class:`DocumentRef`.
+     *     ``VISION_HANDOFF`` is no longer taken: it marks a scanned PDF that an earlier
+     *     version stored, which can still be listed and removed.
      * @enum {string}
      */
-    IngestStrategy:
-      | "whole_inject"
-      | "retrieval"
-      | "vision_handoff_required"
-      | "vision_handoff";
+    IngestStrategy: "whole_inject" | "retrieval" | "vision_handoff";
     /**
      * InitiativeDeclineOut
      * @description A declined initiative opportunity — user-level, LEDGER-anchored, reflect never error (B4).
@@ -6522,8 +6457,8 @@ export interface components {
      *
      *     Spec M5 (B4 + B6, D-M5-27) adds the three renewal/status fields. All three are
      *     EXPOSE-ONLY: the columns already exist and the Stripe webhook already writes them
-     *     (``customer.subscription.updated`` → ``subscription_service.upsert_subscription``;
-     *     ``invoice.payment_failed`` → ``mark_past_due``). No new webhook events, no
+     *     (``customer.subscription.updated`` → ``subscription_service.store_subscription_state``;
+     *     ``invoice.payment_failed`` → the same). No new webhook events, no
      *     migration — the data was simply unreadable. ``subscription_status`` is what lets
      *     the billing page tell a ``past_due`` user their payment failed and their allowance
      *     will not renew until it is fixed (D-M5-14), instead of leaving them to wonder why

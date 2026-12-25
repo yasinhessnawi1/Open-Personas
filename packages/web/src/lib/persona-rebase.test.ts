@@ -3,7 +3,8 @@
  * when the two changes do not touch the same thing. base is the version the
  * editor started from, mine is the editor's document now, theirs is the stored
  * document now. Each path through nested mappings is compared on its own; a
- * list (such as tools) and a scalar are one value each.
+ * scalar and a list of facts are one value each, and the lists of names (tools,
+ * skills) merge as sets (R9-366).
  */
 import { describe, expect, it } from "vitest";
 import { followSaved, rebasePersona } from "./persona-rebase";
@@ -70,15 +71,46 @@ describe("rebasePersona", () => {
     ]);
   });
 
-  it("calls a tool removed here and a tool granted elsewhere a real conflict", () => {
-    const mine = clone(BASE);
-    mine.tools = ["web_search"];
-    const theirs = clone(BASE);
-    theirs.tools = ["web_search", "calculator", "datetime"];
+  it.each(["tools", "skills"])(
+    "applies what each side added and removed in %s",
+    (key) => {
+      const doc = (names?: string[]) => ({ ...clone(BASE), [key]: names });
+      const merge = (base?: string[], mine?: string[], theirs?: string[]) =>
+        rebasePersona(doc(base), doc(mine), doc(theirs));
 
-    const result = rebasePersona(BASE, mine, theirs);
+      const added = merge(["a"], ["a", "mine"], ["a", "theirs"]);
+      expect(added.merged[key]).toEqual(["a", "mine", "theirs"]);
+      expect(added.conflicts).toEqual([]);
+      expect(added.taken).toEqual([[key]]);
 
-    expect(result.conflicts).toEqual([["tools"]]);
+      expect(merge(["a", "b"], ["a"], ["a", "b", "c"]).merged[key]).toEqual([
+        "a",
+        "c",
+      ]);
+      expect(merge(["a", "b"], ["a", "b", "c"], ["b"]).merged[key]).toEqual([
+        "b",
+        "c",
+      ]);
+      expect(
+        merge(["a", "b", "c"], ["b", "c"], ["a", "c"]).merged[key],
+      ).toEqual(["c"]);
+      expect(merge(undefined, ["mine"], ["theirs"]).merged[key]).toEqual([
+        "mine",
+        "theirs",
+      ]);
+    },
+  );
+
+  it("keeps a list of sentences changed on both sides a real conflict", () => {
+    const doc = (...constraints: string[]) => ({
+      ...BASE,
+      identity: { ...BASE.identity, constraints },
+    });
+
+    expect(
+      rebasePersona(doc("Be kind."), doc("Be brief."), doc("Be kind.", "Ask."))
+        .conflicts,
+    ).toEqual([["identity", "constraints"]]);
   });
 
   it("finds no conflict when both sides made the same change", () => {
@@ -134,7 +166,7 @@ describe("rebasePersona", () => {
 describe("followSaved", () => {
   const doc = (tools: string[]) => ({ identity: { name: "Astrid" }, tools });
 
-  it("lets the screen win over the server putting back a default tool", () => {
+  it("keeps a tool added since when the server puts back a default tool", () => {
     const result = followSaved({
       sentScreen: doc(["calc"]),
       sent: doc(["calc"]),
@@ -143,7 +175,20 @@ describe("followSaved", () => {
     });
 
     expect(result.conflicts).toEqual([]);
-    expect(result.merged.tools).toEqual(["calc", "web_search"]);
+    expect(result.merged.tools).toEqual(["calc", "web_search", "file_read"]);
+  });
+
+  it("lets the screen win where it clashes with the server's rewrite", () => {
+    const named = (name: string) => ({ identity: { name }, tools: [] });
+    const result = followSaved({
+      sentScreen: named(" Astrid"),
+      sent: named(" Astrid"),
+      stored: named("Astrid"),
+      screen: named(" Astrid Two"),
+    });
+
+    expect(result.conflicts).toEqual([]);
+    expect(result.merged).toEqual(named(" Astrid Two"));
     expect(result.taken).toEqual([]);
   });
 
@@ -165,14 +210,15 @@ describe("followSaved", () => {
   });
 
   it("calls a value from elsewhere that clashes with an edit made since a real conflict", () => {
+    const named = (name: string) => ({ identity: { name } });
     const result = followSaved({
-      sentScreen: doc([]),
-      sent: doc(["web_search"]),
-      stored: doc(["web_search"]),
-      screen: doc(["datetime"]),
+      sentScreen: named("Astrid"),
+      sent: named("Astrid Elsewhere"),
+      stored: named("Astrid Elsewhere"),
+      screen: named("Astrid Here"),
     });
 
-    expect(result.conflicts).toEqual([["tools"]]);
+    expect(result.conflicts).toEqual([["identity", "name"]]);
   });
 
   it("takes values from elsewhere and the server's rewrite together", () => {

@@ -6,11 +6,14 @@
  * not rendered: what matters here is where the gate sits (around the routed pages, so the
  * composer inside them waits on it) and when it asks (cloud yes, community no). The gate's
  * behaviour has its own suite.
+ *
+ * R9-422: the shell also mounts the time zone saver, once, in both editions.
  */
 
 import { isValidElement, type ReactElement, type ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { SensitiveDataConsentGate } from "@/components/profile/sensitive-data-consent-gate";
+import { TimezoneSaver } from "@/components/profile/timezone-saver";
 
 const build = vi.hoisted(() => ({ edition: "cloud" as "cloud" | "community" }));
 
@@ -68,4 +71,21 @@ describe("app shell: the sensitive-data gate", () => {
       ),
     ).toBe(true);
   });
+});
+
+describe("app shell: the time zone saver", () => {
+  it.each(["cloud", "community"] as const)(
+    "is mounted once on %s",
+    async (edition) => {
+      build.edition = edition;
+      try {
+        const mounted = (await shell()).filter(
+          (el) => el.type === TimezoneSaver,
+        );
+        expect(mounted).toHaveLength(1);
+      } finally {
+        build.edition = "cloud";
+      }
+    },
+  );
 });

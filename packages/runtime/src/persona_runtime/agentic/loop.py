@@ -943,6 +943,8 @@ class AgenticLoop:
     def _is_ask_user(self, response: ChatResponse) -> bool:
         if _ASK_USER_MARKER in response.content:
             return True
+        if self._is_final(response):  # R9-421: marked final is final, question mark or not
+            return False
         # Heuristic fallback (D-06-5 / steer #5): a short, tool-call-free response
         # ending in a question. No classifier.
         text = response.content.strip()

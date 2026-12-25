@@ -213,6 +213,7 @@ def client(
             raise AssertionError(f"the api never builds a loop here ({persona_id})")
 
         app.state.build_agentic_loop = _build
+        app.state.task_leg_gate = None  # R9-363: no worker publishes its job types here
         su = make_rls_engine(os.environ["DATABASE_URL"])
         with su.begin() as conn:
             for uid in (_UID, _OTHER):

@@ -96,6 +96,7 @@ def test_it_builds_the_api_image_and_smoke_tests_it() -> None:
         "torch.cuda.is_available()",
         "+cpu",
         "persona_voice",
+        "document_reader_check.py",
     ):
         assert needle in run, f"the smoke test does not check {needle}"
     assert "MAX_IMAGE_BYTES" in run

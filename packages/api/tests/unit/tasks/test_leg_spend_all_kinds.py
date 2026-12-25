@@ -148,14 +148,20 @@ def _mcp_adapter() -> MCPToolAdapter:
 
 
 async def _dispatch_sandbox_in_a_leg(tool: AsyncTool) -> None:
-    """Dispatch the sandbox tool the way the TASK WORKER does: with NO request context.
+    """Dispatch the sandbox tool the way the TASK WORKER does: in the scope of a step.
 
-    This is the difference the original test missed. ``_dispatch_sandbox`` binds a context
-    because that is what the interactive worker does; nothing under ``tasks/`` ever binds
-    one (only ``chat_turn_worker`` and ``run_worker`` do), so in a real leg the tool cannot
-    bill and must not try.
+    This is the difference the original test missed. ``_dispatch_sandbox`` binds a request
+    context because that is what the interactive worker does. A step bound none, and since
+    R9-426 it binds one that only says whose folder it works in, so in a real leg the tool
+    cannot bill and must not try.
     """
-    result = await tool.execute(code="print('ok')")
+    token = set_sandbox_request_context(
+        SandboxRequestContext.for_task_step(owner_id="user_a", task_id="t1")
+    )
+    try:
+        result = await tool.execute(code="print('ok')")
+    finally:
+        reset_sandbox_request_context(token)
     assert result.is_error is False
 
 
@@ -193,7 +199,7 @@ class _ToolRunningRunner:
         self._mcp = mcp
         self._model_cost_usd = model_cost_usd
         #: How the sandbox tool is dispatched: with a request context (the interactive
-        #: worker) or without one (the task worker). The difference decides who bills.
+        #: worker) or in the scope of a step (the task worker). That decides who bills.
         self._dispatch = dispatch
         self.steps_run = 0
 
@@ -386,20 +392,20 @@ async def test_in_a_real_leg_the_owner_is_charged_for_the_sandbox_exactly_once(
 ) -> None:
     """Nobody charged for sandbox work inside a task leg, and each side said the other had.
 
-    The tool skipped its deduct because the task worker binds no request context (its own
-    docstring says so), and ``_bill_leg`` excluded the sandbox spend believing "it was billed
+    The tool skipped its deduct because the task worker bound no request context (its own
+    docstring said so), and ``_bill_leg`` excluded the sandbox spend believing "it was billed
     by the tool itself". Both statements were in the tree; only one could be true.
 
     The previous version of this test bound a request context through ``_dispatch_sandbox``,
     which is what the INTERACTIVE worker does, and then concluded that the leg deduct should
     carry the model cost alone. It simulated the path it was not testing, so it went green
-    over the hole. This drives the leg path as production has it: no context bound.
+    over the hole. This drives the leg path as production has it: in the scope of a step.
     """
     tool, policy, _ = sandbox_tool
     runner = _ToolRunningRunner(steps=2, sandbox=tool, dispatch=_dispatch_sandbox_in_a_leg)
     _, sink, cost = await _run_leg(runner)
 
-    assert policy.deduct.call_count == 0, "the tool cannot bill in a leg: no request context"
+    assert policy.deduct.call_count == 0, "the tool does not bill in a leg"
     assert sink.spend[SpendKind.SANDBOX] == 2 * _EXEC_MICROS  # the cap still sees it
 
     leg_policy = MagicMock()
