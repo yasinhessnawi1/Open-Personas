@@ -23,7 +23,7 @@ from persona_api.middleware.rate_limit import InMemoryRateLimitStore, RateLimite
 from persona_api.services import shared_persona_service as service
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "services"))
-from _shared_seed import MEMBER, OWNER, PERSONA, make_engine, run  # noqa: E402
+from _shared_seed import MEMBER, MEMBERS_OWN, OWNER, PERSONA, make_engine, run  # noqa: E402
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -73,7 +73,8 @@ _ELSEWHERE = {
     ("POST", "/v1/me/schedule"),  # refused, below
     # Filters the caller's own schedules, and a copy can have none.
     ("GET", "/v1/me/schedule/occurrences"),
-    # What a member told a copy is theirs to read and to delete.
+    # What a member told a copy is theirs to read and to delete. That a forget offers and deletes
+    # it is in unit/services/test_forget_reaches_shared_copies.py.
     ("GET", "/v1/memory/episodic"),
     ("GET", "/v1/memory/episodic/{gist_id}/members"),
     ("DELETE", "/v1/memory/episodic/{chunk_id}"),
@@ -199,3 +200,21 @@ def test_nothing_can_be_scheduled_for_a_copy(client: TestClient, copy_id: str) -
     }
     refused = client.post("/v1/me/schedule", json=body, headers=_SIGNED_IN)
     assert (refused.status_code, refused.json()["detail"]) == (404, "executor persona not found")
+
+
+def test_an_ordinary_persona_keeps_its_app_routes(client: TestClient) -> None:
+    """The three app routes that look at the persona first still answer its owner as before."""
+    path = f"/v1/personas/{MEMBERS_OWN}"
+    server = f"{path}/mcp-servers/some_server"
+    assert client.put(server, headers=_SIGNED_IN).status_code == 204  # noqa: PLR2004
+
+    listed = client.get(f"{path}/mcp-servers", headers=_SIGNED_IN)
+    assert listed.status_code == 200, listed.text  # noqa: PLR2004
+    assert [found["id"] for found in listed.json()] == ["some_server"]
+    connected = client.get(f"{path}/mcp-connections", headers=_SIGNED_IN)
+    assert connected.status_code == 200, connected.text  # noqa: PLR2004
+    assert [found["server_name"] for found in connected.json()] == ["s"]
+
+    removed = client.delete(server, headers=_SIGNED_IN)
+    assert removed.status_code == 204, removed.text  # noqa: PLR2004
+    assert client.get(f"{path}/mcp-servers", headers=_SIGNED_IN).json() == []

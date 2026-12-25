@@ -29,7 +29,10 @@ from persona.stores.connector_chunks import (
 from persona.stores.episodic import EpisodicStore
 from pydantic import Field, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy import or_, select
 
+from persona_api.db.models import persona_complete, shared_copy
+from persona_api.db.models import personas as personas_t
 from persona_api.schemas.responses import (
     EpisodicGistView,
     EpisodicMembersResponse,
@@ -47,7 +50,7 @@ from persona_api.schemas.responses import (
     MemoryWindowResponse,
     PersonaMemoryItem,
 )
-from persona_api.services import claude_connector_service, persona_service
+from persona_api.services import claude_connector_service
 from persona_api.services.persona_service import persona_name_from_yaml
 
 if TYPE_CHECKING:
@@ -598,24 +601,28 @@ def delete(store: GraphStore, owner_id: str, node_id: str) -> bool:
 
 
 def _list_all_owner_personas(rls_engine: Engine) -> list[dict[str, object]]:
-    """Every one of the owner's personas — paged, never truncated.
+    """Every persona of the owner's that can hold episodic memory: paged, never truncated.
 
-    Spec K11: a forget is a privacy action, and a privacy action must never silently
-    skip data. ``persona_service.list_personas`` is itself paginated (``limit``/
-    ``offset``), so we loop pages of ``_PERSONA_SCAN_PAGE_SIZE`` until a short page
-    signals the end, accumulating every persona regardless of how many the owner has.
+    Spec K11: a forget is a privacy action, and a privacy action must never silently skip data.
+    So the person's copies of personas shared with them are here too, ended ones as well: what
+    they told those is theirs, though ``list_personas`` leaves a copy out. A read filters by row
+    security, so these are the caller's rows only.
     """
-    personas: list[dict[str, object]] = []
-    offset = 0
+    query = (
+        select(personas_t.c.id, personas_t.c.yaml)
+        .where(or_(persona_complete, shared_copy))
+        .order_by(personas_t.c.id)
+        .limit(_PERSONA_SCAN_PAGE_SIZE)
+    )
+    found: list[dict[str, object]] = []
+    after = ""
     while True:
-        page = persona_service.list_personas(
-            rls_engine=rls_engine, limit=_PERSONA_SCAN_PAGE_SIZE, offset=offset
-        )
-        personas.extend(page)
+        with rls_engine.connect() as conn:
+            page = conn.execute(query.where(personas_t.c.id > after)).mappings().all()
+        found.extend(dict(row) for row in page)
         if len(page) < _PERSONA_SCAN_PAGE_SIZE:
-            break
-        offset += _PERSONA_SCAN_PAGE_SIZE
-    return personas
+            return found
+        after = str(page[-1]["id"])
 
 
 def forget_preview(
@@ -771,7 +778,7 @@ def forget(
     evidence delete failed after the node went is retried with the same body and removes
     the evidence then.
 
-    ``rls_engine`` re-derives the owner's persona-id set (``list_personas``) and any
+    ``rls_engine`` re-derives the owner's persona-id set, copies included, and any
     pair naming a persona outside it is dropped before deletion — defense in depth
     on top of RLS (which already fails a foreign ``persona_id`` closed at the
     ``memory_backend`` connection, matching zero rows, never an error, never a leak —
