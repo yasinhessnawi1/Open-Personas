@@ -1,10 +1,8 @@
 """Domain exceptions raised by document ingestion (spec 14).
 
-Three leaf subclasses of :class:`persona.errors.PersonaError`, flat under it
-(D-03-1 precedent: introduce an intermediate ``DocumentError`` parent only
-when a fourth subclass lands). All carry the standard
-``context: dict[str, str]`` keyword so log lines + audit events get
-structured data.
+Four leaf subclasses of :class:`DocumentError` (D-03-1 precedent: the parent
+came with the fourth). All carry the standard ``context: dict[str, str]``
+keyword so log lines + audit events get structured data.
 """
 
 from __future__ import annotations
@@ -13,12 +11,18 @@ from persona.errors import PersonaError
 
 __all__ = [
     "CorruptDocumentError",
+    "DocumentError",
+    "DocumentTooLongError",
     "MissingDependencyError",
     "UnsupportedFormatError",
 ]
 
 
-class UnsupportedFormatError(PersonaError):
+class DocumentError(PersonaError):
+    """A document could not be read. Raised only as one of its subclasses."""
+
+
+class UnsupportedFormatError(DocumentError):
     """Raised when an upload's format is not in the supported list.
 
     The supported formats are PDF / docx / xlsx / csv / txt / md / source
@@ -40,15 +44,15 @@ class UnsupportedFormatError(PersonaError):
     """
 
 
-class CorruptDocumentError(PersonaError):
+class CorruptDocumentError(DocumentError):
     """Raised when a supported-format file cannot be parsed at all.
 
     The §6 fail-safe convention is *partial extraction + a flag*, NOT raise —
     a docx that loses one table extracts the rest and flags the loss in the
     parse result. This exception is reserved for the genuinely-unrecoverable
-    cases: an encrypted PDF without the passphrase, a corrupt xlsx whose
-    central directory is unreadable, a docx that ``python-docx`` rejects as
-    not-a-docx, etc.
+    cases: an encrypted PDF without the passphrase, a PDF that is a scan and so has
+    no text to read, a corrupt xlsx whose central directory is unreadable, a docx
+    that ``python-docx`` rejects as not-a-docx, etc.
 
     The ``context`` always carries:
 
@@ -56,8 +60,8 @@ class CorruptDocumentError(PersonaError):
       (``"pdf"`` / ``"docx"`` / ``"xlsx"`` / ``"csv"`` / ``"txt"`` / ``"md"`` /
       ``"code"``).
     - ``"reason"``: a short discriminator
-      (``"encrypted"`` / ``"truncated"`` / ``"not_a_zip"`` /
-      ``"central_directory_missing"`` / ``"unknown"``).
+      (``"encrypted"`` / ``"scan"`` / ``"truncated"`` / ``"not_a_zip"`` /
+      ``"central_directory_missing"`` / ``"cell_too_long"`` / ``"unknown"``).
     - ``"filename"``: the uploaded filename (control-char-stripped).
 
     Surfaces from :mod:`persona.documents.parsers.pdf` /
@@ -69,13 +73,22 @@ class CorruptDocumentError(PersonaError):
     """
 
 
-class MissingDependencyError(PersonaError):
+class DocumentTooLongError(DocumentError):
+    """Raised when a document holds more than is read of one document.
+
+    ``message`` is for the person: it says what to do. ``context["reason"]`` says which
+    limit it was: ``"text"``, ``"cells"`` (of a spreadsheet), ``"unpacked_size"`` (of a docx
+    or xlsx, which are zip files) or ``"effort"`` (it took too much time or memory).
+    """
+
+
+class MissingDependencyError(DocumentError):
     """Raised when a parser's underlying library isn't installed.
 
-    The parser libraries (``pypdf`` / ``pypdfium2`` / ``python-docx`` /
-    ``openpyxl``) gate behind the ``[documents]`` optional extra
-    (D-14-X-documents-extra). A minimal install (``pip install persona-core``
-    without the extra) can ``import persona.documents.parsers`` cleanly —
+    The parser libraries (``pypdf`` / ``python-docx`` / ``openpyxl``) gate
+    behind the ``[documents]`` optional extra (D-14-X-documents-extra). A
+    minimal install (``pip install persona-core`` without the extra) can
+    ``import persona.documents.parsers`` cleanly:
     only the per-format dispatch (T11) raises this when a user tries to
     parse a format whose library isn't installed.
 
@@ -91,12 +104,3 @@ class MissingDependencyError(PersonaError):
     The API translates this into a structured 4xx error with the install
     hint included so the operator sees the fix immediately.
     """
-
-
-# NOTE: ``VisionHandoffRequiredError`` lived here as the Phase 5 interim
-# contract until T21 landed. T21 wires the real vision handoff (rasterise +
-# ``ImageContent``); the exception class is removed per the TODO(T21)
-# close-out discipline. Scanned PDFs now succeed via
-# :data:`persona.documents.ingest.IngestStrategy.VISION_HANDOFF` and the
-# returned :class:`DocumentRef` carries the rasterised pages as
-# :class:`~persona.schema.content.ImageContent` references.

@@ -142,7 +142,7 @@ class SetConsentRequest(_Input):
 class SetSkillConsentRequest(_Input):
     """Record consent for a community/third-party speciality (Spec S3, S3-D-2).
 
-    ``granted``: ``True`` = grant (the skill may inject at its current body hash),
+    ``granted``: ``True`` = grant (the skill may inject at its current hash),
     ``False`` = revoke. That is the ONLY field a client may send — the
     ``content_hash`` consent binds to and the trust ``tier`` are **server-derived**
     from the catalog on every request, never accepted from the client (the

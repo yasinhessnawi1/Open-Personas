@@ -24,6 +24,7 @@ Decisions in force here:
 
 from __future__ import annotations
 
+import uuid
 from datetime import datetime
 
 from pgvector.sqlalchemy import Vector
@@ -117,6 +118,15 @@ STORE_KINDS = ("identity", "self_facts", "worldview", "episodic")
 metadata = MetaData()
 
 _uuid_pk = text("gen_random_uuid()::text")
+
+
+def _new_id() -> str:
+    """The id of a new row whose insert names none.
+
+    Only Postgres can run ``_uuid_pk``. Without this, on SQLite every insert that relies on it
+    fails with ``NOT NULL constraint failed``.
+    """
+    return str(uuid.uuid4())
 
 
 users = Table(
@@ -271,7 +281,7 @@ def persona_stamp_after() -> PersonaStampAfter:
 personas = Table(
     "personas",
     metadata,
-    Column("id", Text, primary_key=True, server_default=_uuid_pk),
+    Column("id", Text, primary_key=True, default=_new_id, server_default=_uuid_pk),
     Column("owner_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
     Column("yaml", Text, nullable=False),
     Column("schema_version", Text, nullable=False, server_default=text("'1.0'")),
@@ -342,7 +352,7 @@ persona_complete = personas.c.create_complete == true()
 conversations = Table(
     "conversations",
     metadata,
-    Column("id", Text, primary_key=True, server_default=_uuid_pk),
+    Column("id", Text, primary_key=True, default=_new_id, server_default=_uuid_pk),
     Column("owner_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
     Column("persona_id", Text, nullable=False),
     Column("title", Text, nullable=False, server_default=text("''")),
@@ -373,7 +383,7 @@ conversations = Table(
 messages = Table(
     "messages",
     metadata,
-    Column("id", Text, primary_key=True, server_default=_uuid_pk),
+    Column("id", Text, primary_key=True, default=_new_id, server_default=_uuid_pk),
     Column(
         "conversation_id",
         Text,
@@ -467,7 +477,7 @@ messages = Table(
 runs = Table(
     "runs",
     metadata,
-    Column("id", Text, primary_key=True, server_default=_uuid_pk),
+    Column("id", Text, primary_key=True, default=_new_id, server_default=_uuid_pk),
     Column("owner_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
     Column("persona_id", Text, nullable=False),
     # The human label the run viewer shows (free text). NOT the association: that is
@@ -534,7 +544,7 @@ runs = Table(
 jobs = Table(
     "jobs",
     metadata,
-    Column("id", Text, primary_key=True, server_default=_uuid_pk),
+    Column("id", Text, primary_key=True, default=_new_id, server_default=_uuid_pk),
     Column("type", Text, nullable=False),
     Column("owner_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
     Column("payload", _json(), nullable=False, server_default=text("'{}'")),
@@ -646,7 +656,7 @@ jobs_archive = Table(
 schedules = Table(
     "schedules",
     metadata,
-    Column("id", Text, primary_key=True, server_default=_uuid_pk),
+    Column("id", Text, primary_key=True, default=_new_id, server_default=_uuid_pk),
     Column("owner_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
     Column("timezone", Text, nullable=False),
     # The RFC-5545 RRULE string (NULL for a one-time schedule).
@@ -813,7 +823,7 @@ memory_chunks = Table(
 turn_logs = Table(
     "turn_logs",
     metadata,
-    Column("id", Text, primary_key=True, server_default=_uuid_pk),
+    Column("id", Text, primary_key=True, default=_new_id, server_default=_uuid_pk),
     Column(
         "conversation_id",
         Text,
@@ -898,7 +908,7 @@ credits = Table(  # noqa: A001 — schema table name (spec §5), not the stdlib 
 payg_grants = Table(
     "payg_grants",
     metadata,
-    Column("id", Text, primary_key=True, server_default=_uuid_pk),
+    Column("id", Text, primary_key=True, default=_new_id, server_default=_uuid_pk),
     Column("user_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
     # ``credits_total`` = the lot's original size (¢); ``credits_remaining`` = current
     # spendable remainder (drawn down by the FIFO deduct, never below 0).
@@ -973,7 +983,7 @@ subscription = Table(
 credit_transactions = Table(
     "credit_transactions",
     metadata,
-    Column("id", Text, primary_key=True, server_default=_uuid_pk),
+    Column("id", Text, primary_key=True, default=_new_id, server_default=_uuid_pk),
     Column("user_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
     Column("delta", Integer, nullable=False),
     Column("reason", Text, nullable=False),
@@ -1002,7 +1012,7 @@ credit_transactions = Table(
 audit_log = Table(
     "audit_log",
     metadata,
-    Column("id", Text, primary_key=True, server_default=_uuid_pk),
+    Column("id", Text, primary_key=True, default=_new_id, server_default=_uuid_pk),
     Column("user_id", Text, nullable=False),
     Column("action", Text, nullable=False),
     Column("target", Text, nullable=False),
@@ -1050,7 +1060,7 @@ day_spend = Table(
 inflight_ops = Table(
     "inflight_ops",
     metadata,
-    Column("id", Text, primary_key=True, server_default=_uuid_pk),
+    Column("id", Text, primary_key=True, default=_new_id, server_default=_uuid_pk),
     Column("user_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
     Column("op_class", Text, nullable=False),
     Column("started_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
@@ -1078,7 +1088,7 @@ inflight_ops = Table(
 store_audit_events = Table(
     "store_audit_events",
     metadata,
-    Column("id", Text, primary_key=True, server_default=_uuid_pk),
+    Column("id", Text, primary_key=True, default=_new_id, server_default=_uuid_pk),
     Column("timestamp", DateTime(timezone=True), nullable=False),
     Column("persona_id", Text, nullable=False),
     Column("action", Text, nullable=False),
@@ -1107,7 +1117,7 @@ store_audit_events = Table(
 tool_audit_events = Table(
     "tool_audit_events",
     metadata,
-    Column("id", Text, primary_key=True, server_default=_uuid_pk),
+    Column("id", Text, primary_key=True, default=_new_id, server_default=_uuid_pk),
     Column("timestamp", DateTime(timezone=True), nullable=False),
     Column("persona_id", Text),
     Column("tool_name", Text, nullable=False),
@@ -1133,7 +1143,7 @@ tool_audit_events = Table(
 request_telemetry = Table(
     "request_telemetry",
     metadata,
-    Column("id", Text, primary_key=True, server_default=_uuid_pk),
+    Column("id", Text, primary_key=True, default=_new_id, server_default=_uuid_pk),
     Column("timestamp", DateTime(timezone=True), nullable=False),
     Column("method", Text, nullable=False),
     Column("route_template", Text, nullable=False),
@@ -1157,7 +1167,7 @@ request_telemetry = Table(
 user_mcp_servers = Table(
     "user_mcp_servers",
     metadata,
-    Column("id", Text, primary_key=True, server_default=_uuid_pk),
+    Column("id", Text, primary_key=True, default=_new_id, server_default=_uuid_pk),
     Column("owner_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
     Column("name", Text, nullable=False),
     Column("url", Text, nullable=False),
@@ -1212,7 +1222,7 @@ user_mcp_servers = Table(
 mcp_oauth_states = Table(
     "mcp_oauth_states",
     metadata,
-    Column("id", Text, primary_key=True, server_default=_uuid_pk),
+    Column("id", Text, primary_key=True, default=_new_id, server_default=_uuid_pk),
     Column("owner_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
     Column(
         "server_id",
@@ -1271,7 +1281,7 @@ persona_mcp_assignments = Table(
 mcp_runtime_instances = Table(
     "mcp_runtime_instances",
     metadata,
-    Column("id", Text, primary_key=True, server_default=_uuid_pk),
+    Column("id", Text, primary_key=True, default=_new_id, server_default=_uuid_pk),
     Column("owner_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
     Column(
         "server_id",
@@ -1313,12 +1323,13 @@ mcp_runtime_instances = Table(
 # Spec S3 — per-persona speciality (skill) consent (S1-D-6 / S3-D-1).
 #
 # Append-only consent EVENTS: one row per grant/revoke, NEVER updated — the
-# consent history survives (granted at hash H, revoked, re-granted at H' after a
-# body change). Current consent = the latest row for
+# consent history survives (granted at hash H, revoked, re-granted at H' after the
+# skill changed). Current consent = the latest row for
 # (persona_id, skill_name, content_hash) with ``granted = true``; **absence →
-# denied** (default-deny, S1-D-4). Consent binds to the SKILL.md body hash
-# (``content_hash``, S1-D-5), so a synced body change → new hash → no matching
-# row → the runtime re-gates. Owner-scoped via the persona FK-chain.
+# denied** (default-deny, S1-D-4). Consent binds to ``content_hash`` (S1-D-5),
+# which covers the SKILL.md body and every section, so a synced change to either
+# → new hash → no matching row → the runtime re-gates. Owner-scoped via the
+# persona FK-chain.
 #
 # Its RLS lives ENTIRELY in migration ``026_skill_consents`` (mirroring 009/011 —
 # so ``001``'s downgrade never ALTERs a later table) and is therefore NOT in
@@ -1329,7 +1340,7 @@ mcp_runtime_instances = Table(
 skill_consents = Table(
     "skill_consents",
     metadata,
-    Column("id", Text, primary_key=True, server_default=_uuid_pk),
+    Column("id", Text, primary_key=True, default=_new_id, server_default=_uuid_pk),
     Column("persona_id", Text, ForeignKey("personas.id", ondelete="CASCADE"), nullable=False),
     Column("skill_name", Text, nullable=False),
     Column("content_hash", Text, nullable=False),
@@ -1578,7 +1589,7 @@ graph_consolidation_markers = Table(
 connector_link_tokens = Table(
     "connector_link_tokens",
     metadata,
-    Column("id", Text, primary_key=True, server_default=_uuid_pk),
+    Column("id", Text, primary_key=True, default=_new_id, server_default=_uuid_pk),
     Column("token_hash", Text, nullable=False),
     Column("owner_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
     # Opaque platform key (D-08-3) — never branched on.
@@ -1606,7 +1617,7 @@ connector_link_tokens = Table(
 connector_identities = Table(
     "connector_identities",
     metadata,
-    Column("id", Text, primary_key=True, server_default=_uuid_pk),
+    Column("id", Text, primary_key=True, default=_new_id, server_default=_uuid_pk),
     Column("platform", Text, nullable=False),
     # Opaque string — allows a composite identity (e.g. Slack's (team_id, user_id)).
     Column("platform_identity", Text, nullable=False),
@@ -1646,7 +1657,7 @@ connector_identities = Table(
 connector_channels = Table(
     "connector_channels",
     metadata,
-    Column("id", Text, primary_key=True, server_default=_uuid_pk),
+    Column("id", Text, primary_key=True, default=_new_id, server_default=_uuid_pk),
     Column("owner_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
     # Opaque platform key (D-08-3) + the platform conversation key.
     Column("platform", Text, nullable=False),
@@ -1680,7 +1691,7 @@ connector_channels = Table(
 connector_conversations = Table(
     "connector_conversations",
     metadata,
-    Column("id", Text, primary_key=True, server_default=_uuid_pk),
+    Column("id", Text, primary_key=True, default=_new_id, server_default=_uuid_pk),
     Column("owner_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
     Column("platform", Text, nullable=False),
     Column("channel_key", Text, nullable=False),
@@ -1739,7 +1750,7 @@ connector_conversations = Table(
 synthesis_markers = Table(
     "synthesis_markers",
     metadata,
-    Column("id", Text, primary_key=True, server_default=_uuid_pk),
+    Column("id", Text, primary_key=True, default=_new_id, server_default=_uuid_pk),
     Column("owner_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
     # 'conversation' | 'agentic_run' | 'voice' — the channel-agnostic discriminator.
     Column("interaction_kind", Text, nullable=False),
@@ -1810,7 +1821,7 @@ wellbeing_disclosures = Table(
 sensitive_data_consent_history = Table(
     "sensitive_data_consent_history",
     metadata,
-    Column("id", Text, primary_key=True, server_default=_uuid_pk),
+    Column("id", Text, primary_key=True, default=_new_id, server_default=_uuid_pk),
     Column("owner_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
     Column("choice", Text, nullable=False),
     Column("wording_version", Text, nullable=False),
@@ -1899,7 +1910,7 @@ calls = Table(
 tasks = Table(
     "tasks",
     metadata,
-    Column("id", Text, primary_key=True, server_default=_uuid_pk),
+    Column("id", Text, primary_key=True, default=_new_id, server_default=_uuid_pk),
     Column("owner_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
     Column("persona_id", Text, ForeignKey("personas.id", ondelete="CASCADE"), nullable=False),
     # The frozen, A4-authored Contract (goal/scope/criteria/bounds). Written once at
@@ -1968,7 +1979,7 @@ tasks = Table(
 task_checkpoints = Table(
     "task_checkpoints",
     metadata,
-    Column("id", Text, primary_key=True, server_default=_uuid_pk),
+    Column("id", Text, primary_key=True, default=_new_id, server_default=_uuid_pk),
     Column("task_id", Text, ForeignKey("tasks.id", ondelete="CASCADE"), nullable=False),
     Column("owner_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
     Column("checkpoint_seq", Integer, nullable=False),
@@ -1992,7 +2003,7 @@ task_checkpoints = Table(
 approval_proposals = Table(
     "approval_proposals",
     metadata,
-    Column("id", Text, primary_key=True, server_default=_uuid_pk),
+    Column("id", Text, primary_key=True, default=_new_id, server_default=_uuid_pk),
     Column("owner_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
     Column("task_id", Text, ForeignKey("tasks.id", ondelete="CASCADE"), nullable=False),
     Column("persona_id", Text, ForeignKey("personas.id", ondelete="CASCADE"), nullable=False),
@@ -2038,7 +2049,7 @@ approval_proposals = Table(
 approval_decisions = Table(
     "approval_decisions",
     metadata,
-    Column("id", Text, primary_key=True, server_default=_uuid_pk),
+    Column("id", Text, primary_key=True, default=_new_id, server_default=_uuid_pk),
     Column("owner_id", Text, nullable=False),
     Column("proposal_id", Text, nullable=False),
     Column("type", Text, nullable=False),
@@ -2161,7 +2172,7 @@ owner_autonomy_pause = Table(
 deferred_digest = Table(
     "deferred_digest",
     metadata,
-    Column("id", Text, primary_key=True, server_default=_uuid_pk),
+    Column("id", Text, primary_key=True, default=_new_id, server_default=_uuid_pk),
     Column("owner_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
     Column("persona_id", Text, ForeignKey("personas.id", ondelete="CASCADE"), nullable=False),
     Column("content", Text, nullable=False),
@@ -2195,7 +2206,7 @@ deferred_digest = Table(
 notifications = Table(
     "notifications",
     metadata,
-    Column("id", Text, primary_key=True, server_default=_uuid_pk),
+    Column("id", Text, primary_key=True, default=_new_id, server_default=_uuid_pk),
     Column("owner_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
     Column("kind", Text, nullable=False),
     # The deep-link target's id (a run_id or persona_id). Also the idempotency
@@ -2250,7 +2261,7 @@ notifications = Table(
 initiative_declines = Table(
     "initiative_declines",
     metadata,
-    Column("id", Text, primary_key=True, server_default=_uuid_pk),
+    Column("id", Text, primary_key=True, default=_new_id, server_default=_uuid_pk),
     Column("owner_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
     # The persona the decline was said TO (audit/A6 context only). Nullable — the
     # SUPPRESSION is user-level regardless (A5-D-4: one decline binds all personas).
@@ -2280,7 +2291,7 @@ initiative_declines = Table(
 initiative_notices = Table(
     "initiative_notices",
     metadata,
-    Column("id", Text, primary_key=True, server_default=_uuid_pk),
+    Column("id", Text, primary_key=True, default=_new_id, server_default=_uuid_pk),
     Column("owner_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
     # The ARBITRATED voicing persona (A5-D-6) — may differ from the scanning persona.
     Column("persona_id", Text, nullable=False),
@@ -2332,7 +2343,7 @@ initiative_notices = Table(
 event_triggers = Table(
     "event_triggers",
     metadata,
-    Column("id", Text, primary_key=True, server_default=_uuid_pk),
+    Column("id", Text, primary_key=True, default=_new_id, server_default=_uuid_pk),
     Column("owner_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
     # The voicing persona. CASCADE: deleting a persona removes its triggers (no orphan reaction).
     Column("persona_id", Text, ForeignKey("personas.id", ondelete="CASCADE"), nullable=False),
@@ -2380,7 +2391,7 @@ event_triggers = Table(
 schedule_tombstones = Table(
     "schedule_tombstones",
     metadata,
-    Column("id", Text, primary_key=True, server_default=_uuid_pk),
+    Column("id", Text, primary_key=True, default=_new_id, server_default=_uuid_pk),
     Column("owner_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
     Column("schedule_id", Text, nullable=False),
     Column("persona_id", Text),
@@ -2469,7 +2480,7 @@ erasures = Table(
 retained_billing_records = Table(
     "retained_billing_records",
     metadata,
-    Column("id", Text, primary_key=True, server_default=_uuid_pk),
+    Column("id", Text, primary_key=True, default=_new_id, server_default=_uuid_pk),
     Column("erasure_id", Text, nullable=False),
     # Which live table the row was copied from, and its id there (a resumed copy adds nothing).
     Column("source_table", Text, nullable=False),

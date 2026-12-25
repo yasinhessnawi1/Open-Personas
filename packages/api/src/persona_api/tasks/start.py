@@ -36,13 +36,17 @@ if TYPE_CHECKING:
     from persona_api.editions.credits_policy import CreditsPolicy
     from persona_api.realtime.channel import UserEventChannel
 
-__all__ = ["CREDITS_RECHECK", "StepStart", "StepWait"]
+__all__ = ["CREDITS_RECHECK", "PAUSE_RECHECK", "StepStart", "StepWait"]
 
 _log = get_logger("api.tasks.start")
 
 #: How soon a step that waits for credits looks again. Looking is cheap, and it covers every
 #: way credits arrive (a top-up, a refund, the new month's allowance) without asking each one.
 CREDITS_RECHECK: Final = timedelta(minutes=5)
+
+#: How soon a step that a pause holds looks again. The three pauses (this task, everything, one
+#: persona) are lifted in different places, and none of them has to know which steps wait.
+PAUSE_RECHECK: Final = timedelta(minutes=5)
 
 #: The bell's kind for a waiting step. ``notifications.kind`` is a closed list in the database,
 #: and this is the one it has for credits; ``ref_id`` and ``message_key`` tell the rows apart.

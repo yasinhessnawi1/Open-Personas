@@ -23,7 +23,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -352,9 +352,17 @@ def _build_schedule(
 
     The JSON-payload parsing is A4's (the runtime→api event crosses as data); the
     fire-bridge/one-mechanism construction is the shared module's.
+
+    A one-time moment that is not after ``now`` becomes one second from now (R9-425). "Run it
+    once", said when no time was named, is the moment of the question, and a time that was named
+    can pass before the yes. A next fire is only looked for after the schedule is made, so such a
+    row was never picked up: the person was told it is set up, and nothing ran.
     """
     recurrence_payload = payload.get("recurrence")
     one_time_raw = payload.get("one_time_at")
+    one_time_at = datetime.fromisoformat(one_time_raw) if isinstance(one_time_raw, str) else None
+    if one_time_at is not None and one_time_at <= now:
+        one_time_at = now + timedelta(seconds=1)
     return build_backing_schedule(
         schedule_id=schedule_id,
         owner_id=owner_id,
@@ -362,7 +370,7 @@ def _build_schedule(
         recurrence=RecurrenceRule.model_validate(recurrence_payload)
         if recurrence_payload
         else None,
-        one_time_at=datetime.fromisoformat(one_time_raw) if isinstance(one_time_raw, str) else None,
+        one_time_at=one_time_at,
         task_id=task_id,
         now=now,
         # A chat/voice-originated schedule reaches here ONLY from a user-CONFIRMED contract

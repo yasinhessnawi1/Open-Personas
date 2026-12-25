@@ -17,12 +17,12 @@ worker runs after the turn already streamed its reply), so it is a loud, specifi
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Protocol
 
 from persona.errors import ScheduleNotFoundError, ScheduleStateError, TaskNotFoundError
 from persona.logging import get_logger
-from persona.schedules import RecurrenceRule
+from persona.schedules import RecurrenceRule, next_fire_after
 
 from persona_api.schedules.reschedule import RescheduleActor, reschedule
 
@@ -38,6 +38,10 @@ if TYPE_CHECKING:
 __all__ = ["TaskScheduleReader", "TaskRescheduleService"]
 
 _logger = get_logger("api.task_reschedule")
+
+#: How long after the user's yes a change can reach this service: it is applied when the turn that
+#: took the yes has ended.
+_YES_TO_SAVED = timedelta(minutes=1)
 
 
 class TaskScheduleReader(Protocol):
@@ -109,6 +113,10 @@ class TaskRescheduleService:
             if isinstance(one_time_raw, str)
             else None
         )
+        if one_time is not None and timedelta(0) <= now - one_time <= _YES_TO_SAVED:
+            # The turn refuses a moment that has passed at the yes, so this one passed in the
+            # seconds since: it runs now, as agreed.
+            one_time = now + timedelta(seconds=1)
         new_schedule: Schedule = current.model_copy(
             update={
                 "recurrence": recurrence,
@@ -117,6 +125,14 @@ class TaskRescheduleService:
                 "updated_at": now,
             }
         )
+        if next_fire_after(new_schedule, after=now) is None:
+            # Stored, it would never run again, and the routine it replaces would be gone. Counted
+            # from the schedule's own start, which an edit keeps.
+            _logger.warning(
+                "reschedule leaves no run to come; the schedule is left as it was",
+                schedule_id=schedule_id,
+            )
+            return
         reschedule(
             self._schedules,
             self._engine,

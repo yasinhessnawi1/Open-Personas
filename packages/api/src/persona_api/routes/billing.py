@@ -95,6 +95,54 @@ def _stripe_call(what: str, call: Callable[[], _T]) -> _T:
         ) from BillingProviderUnavailableError(_STRIPE_UNAVAILABLE_DETAIL)
 
 
+def _call_with_customer(
+    request: Request,
+    gateway: StripeGateway,
+    user: AuthenticatedUser,
+    what: str,
+    call: Callable[[str], _T],
+) -> _T:
+    """Run ``call`` with the caller's own Stripe customer id, created if there is none yet.
+
+    When the stored customer was deleted at Stripe (by hand, in the dashboard), Stripe refuses
+    every session for it, and the caller could never buy or open the portal again (R9-453).
+    Then a new customer takes its place on the caller's row and ``call`` runs once more.
+    Nothing was opened for the deleted one. Stripe is asked only after a refusal, so a normal
+    checkout makes no extra call. Every other failure is :func:`_stripe_call`'s 502.
+    """
+    rls_engine = request.app.state.rls_engine
+    customer_id = _stripe_call(
+        "resolve_customer",
+        lambda: subscription_service.resolve_stripe_customer(
+            rls_engine, user_id=user.id, email=user.email, gateway=gateway
+        ),
+    )
+
+    def _once_more_if_deleted() -> _T:
+        try:
+            return call(customer_id)
+        except Exception as exc:
+            if not gateway.customer_was_deleted(customer_id=customer_id, error=exc):
+                raise
+        _log.warning(
+            "the stored stripe customer was deleted at Stripe; making a new one "
+            "(user {user_id}, deleted customer {customer_id})",
+            user_id=user.id,
+            customer_id=customer_id,
+        )
+        return call(
+            subscription_service.set_replacement_customer(
+                rls_engine,
+                user_id=user.id,
+                email=user.email,
+                deleted_customer_id=customer_id,
+                gateway=gateway,
+            )
+        )
+
+    return _stripe_call(what, _once_more_if_deleted)
+
+
 @router.get("/config", response_model=BillingConfigResponse)
 async def get_billing_config(
     request: Request,
@@ -171,8 +219,8 @@ def _refuse_a_second_subscription(
 
     A subscribe Checkout Session always creates a NEW Stripe subscription on the
     customer; it never replaces one. Without this a Plus subscriber who picked Pro got
-    a second subscription, ``bind_subscription`` overwrote the stored id, and the first
-    kept billing with nothing in the app pointing at it.
+    a second subscription, the webhook overwrote the stored id, and the first kept
+    billing with nothing in the app pointing at it.
 
     Stripe decides, not the stored row: the row lags the webhooks (a refusal from it
     alone races them) and can go stale (a refusal from it alone could lock a user out
@@ -235,15 +283,12 @@ async def create_checkout(
             detail=f"plan {body.plan_code!r} is not purchasable (no Stripe Price configured)",
         )
     _refuse_a_second_subscription(request, gateway, user_id=user.id)
-    customer_id = _stripe_call(
-        "resolve_customer",
-        lambda: subscription_service.resolve_stripe_customer(
-            request.app.state.rls_engine, user_id=user.id, email=user.email, gateway=gateway
-        ),
-    )
-    url = _stripe_call(
+    url = _call_with_customer(
+        request,
+        gateway,
+        user,
         "create_subscription_checkout",
-        lambda: gateway.create_subscription_checkout(
+        lambda customer_id: gateway.create_subscription_checkout(
             customer_id=customer_id,
             price_id=price_id,
             success_url=config.stripe_checkout_success_url,
@@ -280,15 +325,12 @@ async def create_pack_checkout(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"pack {body.pack!r} is not purchasable (no Stripe Price configured)",
         )
-    customer_id = _stripe_call(
-        "resolve_customer",
-        lambda: subscription_service.resolve_stripe_customer(
-            request.app.state.rls_engine, user_id=user.id, email=user.email, gateway=gateway
-        ),
-    )
-    url = _stripe_call(
+    url = _call_with_customer(
+        request,
+        gateway,
+        user,
         "create_payg_checkout",
-        lambda: gateway.create_payg_checkout(
+        lambda customer_id: gateway.create_payg_checkout(
             customer_id=customer_id,
             price_id=price_id,
             credit_amount=pack.granted_credits,
@@ -314,15 +356,12 @@ async def create_portal(
     """
     gateway = require_billing_gateway(request)
     config = request.app.state.config
-    customer_id = _stripe_call(
-        "resolve_customer",
-        lambda: subscription_service.resolve_stripe_customer(
-            request.app.state.rls_engine, user_id=user.id, email=user.email, gateway=gateway
-        ),
-    )
-    url = _stripe_call(
+    url = _call_with_customer(
+        request,
+        gateway,
+        user,
         "create_portal_session",
-        lambda: gateway.create_portal_session(
+        lambda customer_id: gateway.create_portal_session(
             customer_id=customer_id, return_url=config.stripe_portal_return_url
         ),
     )
@@ -350,9 +389,12 @@ async def stripe_webhook(request: Request) -> dict[str, bool]:
     sig_header = request.headers.get("stripe-signature")
     stripe_client = gateway.client
     if stripe_client is None and request.app.state.config.edition is Edition.cloud:
-        # R9-284 T9 (round 3 LOW-6): without it the erased-account guard cannot cancel a
-        # subscription made for an erased account's Customer.
-        _log.warning("stripe webhook: the gateway has no client; the erased-account guard is off")
+        # Without it a subscription event fails (R9-395), and a subscription made for an erased
+        # account's Customer cannot be cancelled (R9-284 T9, round 3 LOW-6).
+        _log.warning(
+            "stripe webhook: the gateway has no client; subscription events fail and the "
+            "erased-account guard is off"
+        )
     context = WebhookContext(
         rls_engine=request.app.state.rls_engine,
         # admin_engine is used ONLY for the read-only customer→user resolve (never a write).
@@ -362,8 +404,8 @@ async def stripe_webhook(request: Request) -> dict[str, bool]:
         stripe_client=stripe_client,
     )
     try:
-        # In the threadpool: the handlers read the database and, for an erased account's
-        # Customer, call Stripe (R9-284 T9 review L-2); neither may block the event loop.
+        # In the threadpool: the handlers read the database and call Stripe (R9-284 T9
+        # review L-2, R9-395); neither may block the event loop.
         await run_in_threadpool(
             verify_and_dispatch,
             gateway=gateway,

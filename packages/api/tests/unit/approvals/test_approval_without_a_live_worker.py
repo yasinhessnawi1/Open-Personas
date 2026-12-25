@@ -14,6 +14,7 @@ community engine; A0's enqueue is recorded rather than inserted (it is Postgres-
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -308,6 +309,8 @@ class _BrokenConn:
 class _BrokenEngine:
     """The presence table's engine, failing on the read (the real check fails open)."""
 
+    dialect = SimpleNamespace(name="postgresql")
+
     def begin(self) -> _BrokenConn:
         return _BrokenConn()
 
@@ -374,15 +377,16 @@ async def test_a_declined_approval_with_a_live_worker_adds_no_note(
 
 
 @pytest.mark.asyncio
-async def test_an_approval_whose_leg_is_held_never_asks_the_gate(
-    engine: Engine, enqueued: list[str]
+@pytest.mark.parametrize(("decision", "ran"), [(InboxDecision.APPROVE, 1), (InboxDecision.DENY, 0)])
+async def test_an_answer_whose_leg_is_held_never_asks_the_gate(
+    engine: Engine, enqueued: list[str], decision: InboxDecision, ran: int
 ) -> None:
     """No leg queued (the task is paused), so there is nothing for a worker to pick up yet."""
     store = _waiting_on_an_approval(engine)
     task_control_service.pause_task(engine, _OWNER, store.get(_OWNER, "t1"), now=_NOW)
     executor, gate = _Executor(), _Gate(answer=APPROVAL_DONE_NO_LIVE_WORKER)
 
-    outcome = await _decide_in_inbox(engine, executor, gate, InboxDecision.APPROVE)
+    outcome = await _decide_in_inbox(engine, executor, gate, decision)
 
-    assert (executor.calls, outcome.note, enqueued) == (1, APPROVAL_HELD_WHILE_PAUSED, [])
+    assert (executor.calls, outcome.note, enqueued) == (ran, APPROVAL_HELD_WHILE_PAUSED, [])
     assert gate.calls == 0

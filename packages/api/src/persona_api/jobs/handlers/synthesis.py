@@ -126,7 +126,11 @@ class SynthesisRepository(Protocol):
         ...
 
     def exists(self, conn: Connection, *, owner_id: str, payload: SynthesisJobPayload) -> bool:
-        """Whether the interaction is still there, held until the caller's commit (R9-352)."""
+        """Whether the interaction is still there: one row, not the transcript (R9-284).
+
+        Asked right before :meth:`advance`. When it is there it is held for the rest of the
+        transaction, so a delete waits for the marker and then removes it (R9-352).
+        """
         ...
 
     def advance(
@@ -241,7 +245,8 @@ class SynthesisHandler:
             # R9-284 review H2: the conversation (or its persona) can be erased while the
             # model call is awaited. The synthesizer checks the persona before each merge;
             # this is the handler's own look, before it writes the marker. A window to be
-            # retried (R9-254) is not marked at all.
+            # retried (R9-254) is not marked at all. The look holds the conversation until
+            # this block commits, so nothing but the marker may come after it (R9-352).
             if retry_later:
                 pass  # left unread: the raise below hands it to the executor's retry
             elif not self._repo.exists(conn, owner_id=context.owner_id, payload=payload):
@@ -378,13 +383,14 @@ class PgSynthesisRepository:
         owner_id: str,
         payload: SynthesisJobPayload,
     ) -> bool:
-        """Whether the conversation is still there, holding it ``FOR KEY SHARE`` if so.
+        """See the port. Holds the owner, the persona and the conversation, in that order.
 
-        R9-352: a delete that starts after this look waits for the job's commit and then
-        deletes the marker the job wrote; without the lock the marker could land after the
-        delete, where nothing reaches it. The owner and the persona are held first, the order
-        every erasure takes these rows in (:func:`hold_owners`). Nothing waits on a model
-        here: the caller writes the marker and commits.
+        R9-352: without the conversation's lock, a delete landing between this look and the
+        commit left a marker that nothing reached before the account was erased. The other two
+        come first because the erasures lock in that order, and a persona erasure deletes the
+        markers before its cascade reaches the conversations: holding only the conversation,
+        this job and that erasure could each wait for the other. ``FOR KEY SHARE`` stops a
+        delete and nothing else: a turn, a rename and another job go on.
         """
         if payload.interaction_kind != InteractionKind.CONVERSATION.value:
             return False

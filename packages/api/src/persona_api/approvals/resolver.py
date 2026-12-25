@@ -50,6 +50,7 @@ from persona.approvals import (
     Materiality,
     ProposalStatus,
     RawInterpretation,
+    ResolvedReply,
     resolve_reply,
 )
 from persona.logging import get_logger
@@ -62,7 +63,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
     from datetime import datetime
 
-    from persona.approvals import ReplyInterpreter, ResolvedReply
+    from persona.approvals import ReplyInterpreter
     from persona.schema.tools import PersistedArtifact
     from persona.tasks import ArtifactPointer
     from pydantic import JsonValue
@@ -289,6 +290,12 @@ class ApprovalResolver:
         resolved = resolve_reply(
             raw, original_arguments=proposal.arguments, clarifications_used=clarifications_used
         )
+        if resolved.outcome is DecisionType.MODIFY and dict(
+            resolved.edited_arguments or {}
+        ) == dict(proposal.arguments):
+            # "Approve with my changes" with nothing changed: a yes to exactly this payload, so
+            # neither the decision trail nor the status may speak of an edit (R9-431).
+            resolved = ResolvedReply(outcome=DecisionType.APPROVE)
         self._approvals.record_decision(
             owner_id,
             ApprovalDecision(

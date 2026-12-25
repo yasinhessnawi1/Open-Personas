@@ -96,7 +96,10 @@ class Backend(Protocol):
           :class:`persona.errors.ChainConflictError`; otherwise its ``superseded_by`` moves to the
           new id, and nothing else about it changes. A forget that deleted or renumbered it in
           between is how it stops holding, and without this check the write put the deleted
-          version back.
+          version back. A version named as its own replacement is being retired (R9-390):
+          nothing replaces it and it stops being current. ``chunks`` may then be empty. A
+          retired version still counts as replaceable, which revives its chain
+          (:func:`persona.stores.versioning.can_be_superseded`).
         - ``requires`` names the ids this write was built from, to be found in one of
           ``requires_kinds`` for the persona, or this raises
           :class:`persona.errors.ForgottenEvidenceError`. A derived memory (a core block, a gist)

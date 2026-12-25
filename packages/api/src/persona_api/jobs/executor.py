@@ -164,7 +164,11 @@ class JobExecutor:
         except JobPostponedError as exc:
             # The work cannot start yet: the same job waits its turn, no retry spent.
             self._queue.postpone(
-                job_id=record.id, worker_id=self._worker_id, reason=str(exc), until=exc.until
+                job_id=record.id,
+                worker_id=self._worker_id,
+                reason=str(exc),
+                until=exc.until,
+                gives_way_to=exc.gives_way_to,
             )
             _log.info(
                 "job postponed",

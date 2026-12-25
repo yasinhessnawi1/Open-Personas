@@ -12,9 +12,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import messages from "@/i18n/messages/en.json";
 import { NameNudge } from "./name-nudge";
 
-vi.mock("@clerk/nextjs", () => ({
-  useAuth: () => ({ getToken: () => Promise.resolve("jwt") }),
-}));
+// One getToken for every render, as Clerk gives: a new one per render makes a new
+// api client per render, and the profile is then read again each time.
+const auth = vi.hoisted(() => ({ getToken: () => Promise.resolve("jwt") }));
+vi.mock("@clerk/nextjs", () => ({ useAuth: () => auth }));
 
 interface Captured {
   url: string;
@@ -130,9 +131,9 @@ describe("NameNudge (Spec K6 T5)", () => {
         screen.queryByText("What should we call you?"),
       ).not.toBeInTheDocument(),
     );
-    const patch = captured.find((c) => c.method === "PATCH");
-    expect(patch).toBeDefined();
-    expect(JSON.parse(patch?.body ?? "{}")).toEqual({
+    // One read on mount and one write; typing reads nothing.
+    expect(captured.map((c) => c.method)).toEqual(["GET", "PATCH"]);
+    expect(JSON.parse(captured[1].body)).toEqual({
       first_name: "Ada",
       last_name: "Lovelace",
     });
@@ -155,7 +156,7 @@ describe("NameNudge (Spec K6 T5)", () => {
         screen.queryByText("What should we call you?"),
       ).not.toBeInTheDocument(),
     );
-    expect(captured.some((c) => c.method === "PATCH")).toBe(false);
+    expect(captured.map((c) => c.method)).toEqual(["GET"]);
     expect(sessionStorage.getItem("op.nameNudge.dismissed")).toBe("1");
   });
 });

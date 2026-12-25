@@ -27,9 +27,11 @@ vi.mock("./conversation-files", () => ({
 
 vi.mock("./conversation-calendar", () => ({
   ConversationCalendar: ({
+    personaAvatarUrl,
     open,
     onOpenChange,
   }: {
+    personaAvatarUrl?: string | null;
     open: boolean;
     onOpenChange: (open: boolean) => void;
   }) => (
@@ -37,7 +39,7 @@ vi.mock("./conversation-calendar", () => ({
       <button type="button" onClick={() => onOpenChange(true)}>
         Calendar
       </button>
-      {open ? <div data-testid="calendar-panel">calendar open</div> : null}
+      {open ? <div data-testid="calendar-panel">{personaAvatarUrl}</div> : null}
     </>
   ),
 }));
@@ -48,6 +50,7 @@ function renderGroup() {
       personaId="mara"
       conversationId="conv_1"
       personaName="Mara"
+      personaAvatarUrl="https://example.test/mara.png"
     />,
   );
 }
@@ -64,6 +67,14 @@ describe("ChatRightPanelGroup — one right panel at a time (R9-024)", () => {
     fireEvent.click(screen.getByText("Files"));
     expect(screen.getByTestId("files-panel")).toBeInTheDocument();
     expect(screen.queryByTestId("calendar-panel")).toBeNull();
+  });
+
+  it("gives the calendar the persona's picture for its locked executor (R9-374)", () => {
+    renderGroup();
+    fireEvent.click(screen.getByText("Calendar"));
+    expect(screen.getByTestId("calendar-panel")).toHaveTextContent(
+      "https://example.test/mara.png",
+    );
   });
 
   it("opening Calendar after Files closes Files (only one panel at a time)", () => {

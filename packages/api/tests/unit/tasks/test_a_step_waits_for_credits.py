@@ -29,7 +29,15 @@ from persona.schedules import (
     fire_idempotency_key,
     fire_payload,
 )
-from persona.tasks import Contract, ContractBounds, Revived, TaskState, WaitKind
+from persona.tasks import (
+    Contract,
+    ContractBounds,
+    Revived,
+    ScheduledFire,
+    TaskState,
+    WaitKind,
+)
+from persona_api.approvals.kill_switch import KillSwitchStore
 from persona_api.db.community import create_community_schema, ensure_owner, make_community_engine
 from persona_api.db.engine import aware_utc
 from persona_api.db.models import credit_transactions as credit_transactions_t
@@ -44,7 +52,7 @@ from persona_api.jobs.queue import JobQueue, JobRecord
 from persona_api.realtime.channel import UserEventChannel
 from persona_api.schedules import ScheduleStore
 from persona_api.services.schedule_create_service import create_user_schedule
-from persona_api.services.task_control_service import reply_to_task
+from persona_api.services.task_control_service import pause_task, reply_to_task, resume_task
 from persona_api.tasks import TaskLegPayload
 from persona_api.tasks.continuation import TaskContinuation
 from persona_api.tasks.handler import TASK_LEG_JOB_TYPE, register_task_leg_handler
@@ -140,6 +148,7 @@ class _House:
     """One owner's background work, wired the way the worker wires it."""
 
     def __init__(self, engine: Engine, policy: CreditsPolicy | None = None) -> None:
+        self.stops = KillSwitchStore(engine)
         self.engine = engine
         self.tasks = TaskStore(engine)
         self.schedules = ScheduleStore(engine)
@@ -170,6 +179,7 @@ class _House:
             ),
             rls_engine=engine,
             credits_policy=policy or _Balance(),  # type: ignore[arg-type]
+            runnable_guard=self.stops,
             on_leg_settled=ReminderRanNotice(
                 schedule_store=self.schedules, rls_engine=engine, event_channel=channel
             ).on_leg_settled,
@@ -511,6 +521,204 @@ async def test_a_reminder_that_comes_due_adds_no_step_beside_a_waiting_answer(
     await house.work()
 
     assert [step["payload"]["trigger"]["kind"] for step in house.waiting_steps()] == ["user_reply"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("the_step_goes_back", ["after the answer is queued", "before it is"])
+async def test_an_answer_given_while_a_worker_holds_the_step_leaves_one_step(
+    house: _House, engine: Engine, monkeypatch: pytest.MonkeyPatch, the_step_goes_back: str
+) -> None:
+    """The worker holds the reminder's step to look at the credits. The answer cannot retire a
+    held step, and both started from the same notes: one would be thrown away, and paid for."""
+    task_id, schedule_id = house.remind()
+    _ask(house, task_id)
+    house.come_due(schedule_id)
+    fire = house._claim(datetime.now(UTC) + _NOW)
+    assert fire is not None
+    await house._executor.execute(fire)
+    step = house._claim(datetime.now(UTC) + _NOW)
+    assert step is not None
+
+    def _answer() -> None:
+        task = house.tasks.get(_OWNER, task_id)
+        reply_to_task(engine, _OWNER, task, "Two glasses, please.", now=datetime.now(UTC))
+
+    if the_step_goes_back == "before it is":
+        enqueue = JobQueue.enqueue
+        house.queue.mark_running(job_id=step.id, worker_id="w1")
+
+        def _just_before(self: JobQueue, **kwargs: Any) -> object:  # noqa: ANN401
+            house.queue.postpone(
+                job_id=step.id,
+                worker_id="w1",
+                reason="out of credits",
+                until=datetime.now(UTC) + _LATER,
+                gives_way_to="user_reply",
+            )
+            return enqueue(self, **kwargs)
+
+        monkeypatch.setattr(JobQueue, "enqueue", _just_before)
+        _answer()
+    else:
+        postpone = JobQueue.postpone
+
+        def _just_after(self: JobQueue, **kwargs: Any) -> bool:  # noqa: ANN401
+            _answer()
+            return postpone(self, **kwargs)
+
+        monkeypatch.setattr(JobQueue, "postpone", _just_after)
+        await house._executor.execute(step)
+
+    assert [s["payload"]["trigger"]["kind"] for s in house.waiting_steps()] == ["user_reply"]
+
+
+@pytest.mark.asyncio
+async def test_an_answer_does_not_retire_what_its_own_step_queued(
+    house: _House, engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The process that queued the answer stalls. Its step runs meanwhile, and leaves a step
+    for tomorrow behind: the second look must not take that one for an older step."""
+    task_id, _ = house.remind()
+    _ask(house, task_id)
+    tomorrow = datetime.now(UTC) + timedelta(days=1)
+    enqueue = JobQueue.enqueue
+
+    def _runs_at_once(self: JobQueue, **kwargs: Any) -> object:  # noqa: ANN401
+        queued = enqueue(self, **kwargs)
+        follow_up = TaskLegPayload(
+            task_id=task_id,
+            predecessor_seq=0,
+            trigger=ScheduledFire(schedule_id=f"self:{task_id}", fire_time=tomorrow),
+        )
+        enqueue(
+            self,
+            type=TASK_LEG_JOB_TYPE,
+            owner_id=_OWNER,
+            payload=follow_up.model_dump(mode="json"),
+            idempotency_key=f"task:{task_id}:after:0",
+            scheduled_at=tomorrow,
+        )
+        return queued
+
+    monkeypatch.setattr(JobQueue, "enqueue", _runs_at_once)
+    task = house.tasks.get(_OWNER, task_id)
+    reply_to_task(engine, _OWNER, task, "Two glasses, please.", now=datetime.now(UTC))
+
+    kinds = {step["payload"]["trigger"]["kind"] for step in house.waiting_steps()}
+    assert kinds == {"user_reply", "scheduled_fire"}
+
+
+# --- a pause while a step waits ---------------------------------------------------------------
+
+
+class _Pause:
+    """The three ways to stop background work, each with the way to lift it."""
+
+    def __init__(self, house: _House, which: str) -> None:
+        self._house, self._which = house, which
+
+    def press(self, task_id: str) -> None:
+        now, stops = datetime.now(UTC), self._house.stops
+        if self._which == "the task":
+            task = self._house.tasks.get(_OWNER, task_id)
+            assert pause_task(self._house.engine, _OWNER, task, now=now).changed
+        elif self._which == "everything":
+            stops.pause_owner(_OWNER, actor="user", now=now)
+        else:
+            stops.suspend_persona(_OWNER, _PERSONA, now=now)
+
+    def lift(self, task_id: str) -> None:
+        now, stops = datetime.now(UTC), self._house.stops
+        if self._which == "the task":
+            task = self._house.tasks.get(_OWNER, task_id)
+            assert resume_task(self._house.engine, _OWNER, task, now=now).changed
+        elif self._which == "everything":
+            stops.resume_owner(_OWNER, now=now)
+        else:
+            stops.resume_persona(_OWNER, _PERSONA, now=now)
+
+
+@pytest.fixture(params=["the task", "everything", "the persona"])
+def pause(house: _House, request: pytest.FixtureRequest) -> _Pause:
+    return _Pause(house, request.param)
+
+
+@pytest.mark.asyncio
+async def test_a_one_time_task_paused_while_it_waits_runs_after_the_pause(
+    house: _House, pause: _Pause
+) -> None:
+    """Its time has passed, so nothing would ever have started it again."""
+    due = datetime.now(UTC) + timedelta(hours=1)
+    task_id, schedule_id = house.remind(one_time_at=due)
+    house.come_due(schedule_id, due)
+    await house.work()
+
+    pause.press(task_id)
+    house.top_up()
+    assert await house.work(_LATER) == [JobState.QUEUED]  # nothing runs under the pause
+    assert house.runner.told == []
+
+    pause.lift(task_id)
+    await house.work(_LATER)
+    assert len(house.runner.told) == 1
+    assert house.state(task_id) == (TaskState.COMPLETED, None)
+
+
+@pytest.mark.asyncio
+async def test_an_answer_given_before_the_pause_is_not_lost(
+    house: _House, engine: Engine, pause: _Pause
+) -> None:
+    """The answer is written only in its own step."""
+    task_id, _ = house.remind()
+    _ask(house, task_id)
+    task = house.tasks.get(_OWNER, task_id)
+    assert reply_to_task(
+        engine, _OWNER, task, "Two glasses, please.", now=datetime.now(UTC)
+    ).changed
+
+    pause.press(task_id)
+    house.top_up()
+    assert await house.work() == [JobState.QUEUED]
+    assert house.state(task_id) == (TaskState.ACTIVE, None)  # taken in, the question is closed
+    assert house.runner.told == []
+
+    pause.lift(task_id)
+    await house.work(_LATER)
+    (told,) = house.runner.told
+    assert "Two glasses, please." in told
+
+
+@pytest.mark.asyncio
+async def test_resume_lets_the_answer_go_on_at_once(house: _House, engine: Engine) -> None:
+    """Resume queues a step for an active task. Beside the answer's own it would be a second."""
+    house.top_up()
+    task_id, _ = house.remind()
+    _ask(house, task_id)
+    task = house.tasks.get(_OWNER, task_id)
+    reply_to_task(engine, _OWNER, task, "Two glasses, please.", now=datetime.now(UTC))
+    the_task = _Pause(house, "the task")
+    the_task.press(task_id)
+    await house.work()
+
+    the_task.lift(task_id)
+
+    assert [step["payload"]["trigger"]["kind"] for step in house.waiting_steps()] == ["user_reply"]
+    assert await house.work() == [JobState.SUCCEEDED]
+
+
+@pytest.mark.asyncio
+async def test_a_routine_paused_while_it_waits_goes_on_with_its_next_time(
+    house: _House, pause: _Pause
+) -> None:
+    """A later time will come, so the one it missed is not made up for."""
+    task_id, schedule_id = house.remind()
+    house.come_due(schedule_id)
+    await house.work()
+
+    pause.press(task_id)
+    assert await house.work(_LATER) == [JobState.SUCCEEDED]
+
+    assert (house.runner.told, house.waiting_steps()) == ([], [])
 
 
 # --- "ran" is said by a step that ran -------------------------------------------------------

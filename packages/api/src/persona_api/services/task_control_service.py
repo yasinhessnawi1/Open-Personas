@@ -84,7 +84,13 @@ def mirror_schedule_pause(engine: Engine, owner_id: str, task: Task, *, paused: 
     here: A10-D-9 permits exactly one schedule write path, and a second one is the
     very drift this is fixing. Best-effort — a task whose schedule is already gone,
     or a mirror that fails, must never block the task control the user pressed.
+
+    A pause is mirrored after it is written, and a Resume or a Raise cap can land in between.
+    So the task is read again once the schedule is paused, and the schedule follows what the
+    task says then: a live task with a paused schedule would never come due again.
     """
+    from persona.tasks import is_terminal
+
     if task.schedule_id is None:
         return
     now = datetime.now(UTC)
@@ -92,6 +98,9 @@ def mirror_schedule_pause(engine: Engine, owner_id: str, task: Task, *, paused: 
         store = ScheduleStore(engine)
         if paused:
             store.pause(owner_id, task.schedule_id, now=now)
+            current = TaskStore(engine).get(owner_id, task.id)
+            if not current.paused and not is_terminal(current.state):
+                store.resume(owner_id, task.schedule_id, now=now)
         else:
             store.resume(owner_id, task.schedule_id, now=now)
     except Exception as exc:  # noqa: BLE001 — the task control already succeeded

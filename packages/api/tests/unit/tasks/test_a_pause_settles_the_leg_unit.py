@@ -117,6 +117,9 @@ class _DedupQueue:
     def count_live_attempts(self, **_: object) -> int:
         return 0
 
+    def bring_forward(self, **_: object) -> bool:
+        return False
+
     def enqueue(self, **kwargs: object) -> None:
         key = str(kwargs["idempotency_key"])
         if key in self._held:

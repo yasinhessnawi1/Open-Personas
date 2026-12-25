@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { getTranslations } from "next-intl/server";
+import { auth } from "@/auth/server";
 import { PageBody, PageHeader, Stack } from "@/components/layout";
 import { AutoTopupCard } from "@/components/settings/auto-topup-card";
 import { BillingPlans } from "@/components/settings/billing-plans";
@@ -27,7 +28,7 @@ import { serverApi } from "@/lib/api/server";
  * claim credits were added. Stripe redirects before the webhook necessarily
  * lands, and the grant happens in the webhook. We confirm the payment (a true
  * statement) and hand the balance to `<BillingWallet>`, which re-polls the
- * wallet until it OBSERVES the balance move (the R9-050 honest-loading rule).
+ * wallet until it OBSERVES more than before the payment (the R9-050 honest-loading rule).
  *
  * T2c composes the two caller-state surfaces over `GET /v1/me/wallet` (D-M5-12,
  * the endpoint M4 built for this page): `<SubscriptionStatusCard>` for renewal +
@@ -42,6 +43,7 @@ interface BillingPageProps {
 export default async function BillingPage({ searchParams }: BillingPageProps) {
   const t = await getTranslations("billing");
   const { checkout } = await searchParams;
+  const { userId } = await auth();
 
   // Runtime capability probe. A 404 here is the expected community / flag-off
   // answer, not an error worth surfacing as one — hence the soft fallback.
@@ -103,7 +105,10 @@ export default async function BillingPage({ searchParams }: BillingPageProps) {
 
         {enabled ? (
           <>
-            <BillingWallet awaitingGrant={checkout === "success"} />
+            <BillingWallet
+              awaitingGrant={checkout === "success"}
+              accountId={userId}
+            />
             {wallet && catalog ? (
               <AutoTopupCard
                 planCode={wallet.plan_code}
@@ -113,7 +118,7 @@ export default async function BillingPage({ searchParams }: BillingPageProps) {
                 amountCredits={catalog.auto_topup_amount_credits}
               />
             ) : null}
-            <BillingPlans />
+            <BillingPlans accountId={userId} />
             {wallet ? <PaygLotsCard lots={wallet.payg_lots} /> : null}
           </>
         ) : (

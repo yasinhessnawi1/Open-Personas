@@ -249,13 +249,17 @@ export function EpisodicGraph({
       if (!ok) return;
       setBusy(true);
       try {
-        await api.DELETE("/v1/memory/episodic/{chunk_id}", {
+        const answer = await api.DELETE("/v1/memory/episodic/{chunk_id}", {
           params: {
             path: { chunk_id: node.id },
             query: { persona_id: personaId, is_gist: node.kind === "gist" },
           },
         });
-        notify({ level: "success", title: t("episodicForgotten") });
+        // A 404: forgotten in another tab. The fresh window shows what is left.
+        if (answer.response.status !== 404) {
+          await unwrap(answer);
+          notify({ level: "success", title: t("episodicForgotten") });
+        }
         // The cascade (D-K11-6) removes more than just this node — a raw
         // chunk's forget also removes its covering gist — so the fresh window
         // is re-fetched rather than reconciled locally.

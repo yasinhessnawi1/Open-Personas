@@ -24,6 +24,7 @@ import { useEffect, useState } from "react";
 
 import { Input } from "@/components/ui/input";
 import type { RecurrencePatternInput } from "@/lib/api/schedule-client";
+import { fromWallClock, toWallClock } from "@/lib/timezone";
 
 /** RRULE weekday tokens; the visible label comes from
  * `schedule.recurrence.weekday.<token>` so it translates with the locale. */
@@ -88,22 +89,17 @@ export function canSeedBuilder(
 
 const pad = (n: number) => String(n).padStart(2, "0");
 
-/** An ISO instant as the browser-local `datetime-local` value (the inverse of emit's Date). */
-function toLocalInput(iso: string): string {
-  const d = new Date(iso);
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(
-    d.getHours(),
-  )}:${pad(d.getMinutes())}`;
-}
-
 /** Picker state for a cadence the builder can seed from, else the default. */
-function seedState(initial: CadenceInput | null | undefined): PickerState {
+function seedState(
+  initial: CadenceInput | null | undefined,
+  timezone: string,
+): PickerState {
   if (!initial || !canSeedBuilder(initial)) return DEFAULT_STATE;
   if (initial.one_time_at) {
     return {
       ...DEFAULT_STATE,
       kind: "once",
-      onceAt: toLocalInput(initial.one_time_at),
+      onceAt: toWallClock(initial.one_time_at, timezone),
     };
   }
   const p = initial.pattern as RecurrencePatternInput; // canSeedBuilder proved it
@@ -125,7 +121,7 @@ export function RecurrenceBuilder({
   initial,
 }: RecurrenceBuilderProps) {
   const t = useTranslations("schedule.recurrence");
-  const [seed] = useState(() => seedState(initial));
+  const [seed] = useState(() => seedState(initial, timezone));
   const [kind, setKind] = useState<Kind>(seed.kind);
   const [interval, setInterval] = useState(seed.interval);
   const [weekdays, setWeekdays] = useState<string[]>(seed.weekdays);
@@ -149,9 +145,9 @@ export function RecurrenceBuilder({
     const md = next.monthDay ?? monthDay;
     if (k === "once") {
       const raw = next.onceAt ?? onceAt;
-      // datetime-local is the BROWSER's wall clock; Date converts it to the absolute
-      // instant. A one-time is an instant — the server renders it in the schedule tz.
-      const instant = raw ? new Date(raw).toISOString() : null;
+      // The field carries no zone. It means the zone named beside it, as for every other
+      // cadence, and not the browser's, which can be another one (R9-422).
+      const instant = raw ? fromWallClock(raw, timezone) : null;
       onChange({ pattern: null, one_time_at: instant });
       return;
     }

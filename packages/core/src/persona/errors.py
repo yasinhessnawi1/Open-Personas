@@ -65,6 +65,7 @@ __all__ = [
     "SkillArgumentValidationError",
     "SkillCompositionDepthError",
     "SkillCycleError",
+    "SkillSectionError",
     "SkillManifestError",
     "SkillNameCollisionError",
     "StoreNotFoundError",
@@ -500,6 +501,14 @@ class SkillCycleError(PersonaError):
     """
 
 
+class SkillSectionError(PersonaError):
+    """Raised when a skill section cannot be read as the text that was hashed (Spec S4).
+
+    The section is unknown, too large, a link, gone, or changed since the skill was loaded.
+    The runtime catches this and tells the model to continue from the front page.
+    """
+
+
 class SkillCompositionDepthError(PersonaError):
     """Raised when a ``use_skill`` activation would exceed the composition depth cap.
 
@@ -600,8 +609,9 @@ class BackgroundWorkUnavailableError(PersonaError):
 
     The worker publishes the job types it runs (``persona.jobs.worker_presence``); a door
     that finds none of them live refuses before it writes anything. The message is the
-    sentence the user is told (``NO_LIVE_WORKER_NOTE``); ``context`` carries the
-    ``job_types`` the door asked about. A failed check never raises this: it fails open.
+    sentence the user is told (``NO_LIVE_WORKER_NOTE``, or ``SQLITE_NO_WORKER_NOTE`` on a
+    database no worker can run on); ``context`` carries the ``job_types`` the door asked
+    about. A failed check never raises this: it fails open.
     """
 
 
@@ -627,14 +637,22 @@ class JobPostponedError(PersonaError):
     Args:
         message: Why the work cannot start now, kept in ``jobs.last_error``.
         until: When to try again (timezone-aware).
+        gives_way_to: The trigger kind of a job of the same type and task that does this
+            one's work: when one is there, this job is retired instead of waiting beside it.
         context: Structured context for the log line.
     """
 
     def __init__(
-        self, message: str, *, until: datetime, context: dict[str, str] | None = None
+        self,
+        message: str,
+        *,
+        until: datetime,
+        gives_way_to: str | None = None,
+        context: dict[str, str] | None = None,
     ) -> None:
         super().__init__(message, context=context)
         self.until = until
+        self.gives_way_to = gives_way_to
 
 
 class MemoryOwnerMissingError(PermanentJobError):

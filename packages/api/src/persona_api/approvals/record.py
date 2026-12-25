@@ -215,15 +215,24 @@ def _checkpoint(
     """The task's notes with ``note`` as the newest finding, inside ``token_budget``."""
     earlier = prior.progress_conclusions if prior is not None else ()
     # Spec W1 (D-W1-16): an approval decision is not a leg and asks the world nothing, so it
-    # carries both ledgers forward untouched. Dropping them here would make every approved
-    # task re-run every search it had already run. Only a budget that was lowered under what
-    # is already kept leaves no room for them.
+    # carries everything else forward untouched. Dropping the ledgers here would make every
+    # approved task re-run every search it had already run, and dropping what it learned and
+    # decided would make it repeat its mistakes. Only what leaves too little room for the
+    # answer goes: the ledgers first, a search can be run again.
+    decisions = prior.decisions if prior is not None else ()
+    lessons = prior.lessons if prior is not None else ()
     queries = prior.queries_run if prior is not None else ()
     sources = prior.sources_seen if prior is not None else ()
+    learned = count_tokens(
+        " ".join((*(f"{d.decision} {d.rationale}" for d in decisions), *lessons))
+    )
     asked = count_tokens(" ".join((*queries, *sources)))
-    if asked > token_budget // 2:
+    most = token_budget * 3 // 5
+    if learned + asked > most:
         queries, sources, asked = (), (), 0
-    free = token_budget - _SPARE_TOKENS - asked
+    if learned > most:
+        decisions, lessons, learned = (), (), 0
+    free = token_budget - _SPARE_TOKENS - learned - asked
     if plain:
         text = note.plain
     else:
@@ -241,6 +250,9 @@ def _checkpoint(
             *fold_oldest(earlier, target_tokens=free - count_tokens(text), noun="findings"),
             text,
         ),
+        decisions=decisions,
+        lessons=lessons,
+        current_plan=prior.current_plan if prior is not None else (),
         next_step=prior.next_step if prior is not None else "",
         open_questions=prior.open_questions if prior is not None else (),
         # R9-162: an approved action that wrote a file leaves the file in the pointer list,
@@ -251,6 +263,7 @@ def _checkpoint(
         ),
         queries_run=queries,
         sources_seen=sources,
+        event_log_cursor=prior.event_log_cursor if prior is not None else None,
         blocked_on=None,
         updated_at=now,
     )

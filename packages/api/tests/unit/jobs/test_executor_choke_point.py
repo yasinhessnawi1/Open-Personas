@@ -65,7 +65,15 @@ class _FakeQueue:
         self.retried_called = True
         return True
 
-    def postpone(self, *, job_id: str, worker_id: str, reason: str, until: datetime) -> bool:  # noqa: ARG002
+    def postpone(
+        self,
+        *,
+        job_id: str,  # noqa: ARG002
+        worker_id: str,  # noqa: ARG002
+        reason: str,
+        until: datetime,
+        gives_way_to: str | None,  # noqa: ARG002
+    ) -> bool:
         assert "out of credits" in reason
         self.postponed.append(until)
         return True
