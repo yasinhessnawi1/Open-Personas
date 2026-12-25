@@ -528,6 +528,9 @@ Per-spec entries are added by the close-out phase of each spec.
   and that the conversation was reloaded, which it was not. Now you read the reason, and
   without credits there is a link to billing that opens in a new tab. When the models are too
   busy to answer, the chat says that too. It speaks of a reload only when there was one.
+- **The Back button shows the whole conversation (R9-437).** Going back to a chat from another
+  page could show it without its latest messages, as if they were lost, and Retry on the old
+  last answer was refused. A chat now reads the saved messages once when it opens.
 - **A voice graph query that fails after its turn dropped it still says why (R9-324).** On a
   voice call the graph query runs beside the turn's store read and is dropped if it is not
   ready in time. A query already running when it was dropped, and that then failed, was

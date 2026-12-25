@@ -496,7 +496,9 @@ describe("useChat: a plain mount", () => {
   let restore: () => void = () => {};
   afterEach(() => restore());
 
-  it("finds no live turn and fetches nothing", async () => {
+  // R9-437: it used to fetch nothing. After the Back button the page is an old
+  // copy, so without a running turn the saved conversation is read once.
+  it("finds no live turn and reads the saved conversation once", async () => {
     restore = installFetch({ saved: [USER_ROW, DELIVERED_ROW] });
     const { result } = renderHook(() =>
       useChat("conv_1", refreshed([USER_ROW, FAILED_ROW]), "p"),
@@ -506,8 +508,8 @@ describe("useChat: a plain mount", () => {
       expect(vi.mocked(globalThis.fetch).mock.calls.length).toBeGreaterThan(0),
     );
     await new Promise((r) => setTimeout(r, 50));
-    expect(conversationGets).toBe(0);
-    expect(result.current.messages.at(-1)?.content).toBe("partial");
+    expect(conversationGets).toBe(1);
+    expect(result.current.messages.at(-1)?.content).toBe("the whole answer");
   });
 });
 
@@ -518,6 +520,9 @@ describe("useChat: reload for a rerun", () => {
   it("drops the tail reply's outcome in the same update", async () => {
     restore = installFetch({ saved: [USER_ROW, DELIVERED_ROW] });
     const { result } = renderHook(() => useChat("conv_1", [], "p"));
+    // The page reads the conversation once on its own (R9-437). A rerun counts as
+    // a turn, so there that read can never land after this one.
+    await waitFor(() => expect(result.current.messages).toHaveLength(2));
 
     await act(async () => {
       await result.current.reload({ clearTailOutcome: true });

@@ -1,4 +1,4 @@
-import { act, renderHook } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { persistedToView } from "@/lib/chat/reduce-chat-event";
 import { isOwnId } from "@/lib/chat/unsent";
@@ -39,6 +39,7 @@ let bodies: { content?: string; images?: ImageRef[] }[];
 /** The answer of a turn that runs in another tab. */
 let running: Row | null;
 let offline: boolean;
+let conversationReads: number;
 /** Holds back what the next read of the conversation returns. */
 let heldRead: Promise<void> | null;
 /** Holds back the end of the answer that runs in another tab. */
@@ -120,6 +121,7 @@ beforeEach(() => {
   bodies = [];
   running = null;
   offline = false;
+  conversationReads = 0;
   heldRead = null;
   heldLook = null;
   heldTail = null;
@@ -165,6 +167,7 @@ beforeEach(() => {
         bodies.push(body);
         return ask(`send ${body.content}`, () => save(body.content)[1].content);
       }
+      conversationReads += 1;
       const answer = json({ id: "conv_1", persona_id: "p", messages: saved });
       await heldRead;
       return answer;
@@ -565,5 +568,38 @@ describe("useChat: why it failed (R9-430)", () => {
     await send("typed");
     expect(chat.current.error).toBe(true);
     expect(chat.current.reloaded).toBe(false);
+  });
+});
+
+describe("useChat: opened from an old copy of the page (R9-437)", () => {
+  /** Open the conversation as the Back button does: without its last exchange. */
+  function openOldCopy() {
+    const old = saved.map((m) => persistedToView(m));
+    save("later");
+    const { result } = renderHook(() => useChat("conv_1", old, "p"));
+    return {
+      chat: result,
+      words: () => result.current.messages.map((m) => m.content),
+    };
+  }
+
+  it("shows what was said since", async () => {
+    const { chat, words } = openOldCopy();
+    await waitFor(() =>
+      expect(words()).toEqual([...FIRST, "later", "answer to later"]),
+    );
+    expect(chat.current.error).toBe(false);
+  });
+
+  it("leaves a message alone that was sent in the meantime", async () => {
+    let release = () => {};
+    heldRead = new Promise((resolve) => {
+      release = resolve;
+    });
+    const { chat, words } = openOldCopy();
+    await waitFor(() => expect(conversationReads).toBe(1));
+    await act(async () => chat.current.send("typed"));
+    await act(async () => release());
+    expect(words()).toEqual([...FIRST, "typed", "answer to typed"]);
   });
 });

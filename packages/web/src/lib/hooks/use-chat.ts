@@ -68,16 +68,8 @@ function isBusy(cause: unknown): boolean {
   return cause instanceof ApiError && cause.status === 409;
 }
 
-/** How a reattach behaves when it finds no live turn. */
+/** What a reattach has to know about the request before it. */
 interface ReattachOptions {
-  /**
-   * R9-333: reconcile from the saved conversation when no turn is live. Set by
-   * the dropped-stream recovery: the turn may have ended in the gap (its last
-   * frames lost), so the saved reply is the only record of how it ended. A plain
-   * mount leaves it unset, since the page already rendered the saved
-   * conversation.
-   */
-  reconcileWhenIdle?: boolean;
   /**
    * R9-429: the request broke off before its first frame, so it may never have
    * arrived. This is the message that is gone from the conversation once it has:
@@ -390,10 +382,7 @@ export function useChat(
         // with no answer to its request arrived all the same (R9-429).
         if (!wasRefused(e))
           await reattachRef
-            .current({
-              reconcileWhenIdle: true,
-              about: opened ? undefined : userId,
-            })
+            .current({ about: opened ? undefined : userId })
             .catch(() => {});
       } finally {
         if (abortRef.current === ctrl) abortRef.current = null;
@@ -499,10 +488,7 @@ export function useChat(
         setFailure({ cause: e });
         if (!wasRefused(e))
           await reattachRef
-            .current({
-              reconcileWhenIdle: true,
-              about: opened ? undefined : targetId,
-            })
+            .current({ about: opened ? undefined : targetId })
             .catch(() => {});
       } finally {
         if (abortRef.current === ctrl) abortRef.current = null;
@@ -628,10 +614,7 @@ export function useChat(
         setFailure({ cause: e });
         if (!wasRefused(e))
           await reattachRef
-            .current({
-              reconcileWhenIdle: true,
-              about: opened ? undefined : targetId,
-            })
+            .current({ about: opened ? undefined : targetId })
             .catch(() => {});
       } finally {
         if (abortRef.current === ctrl) abortRef.current = null;
@@ -685,10 +668,11 @@ export function useChat(
         // its own turn, which has a reader already.
         if (streamingRef.current) return;
         if (res.status === 404) {
-          // No live turn: a normal mount. After a dropped stream the turn may
-          // have ended in the gap, so reconcile from the saved conversation
-          // (R9-333: its tail reply says whether the answer was delivered).
-          if (opts?.reconcileWhenIdle) await reconcile(opts.about);
+          // No live turn, so the saved conversation is all there is. After a
+          // dropped stream the turn may have ended in the gap (R9-333: its tail
+          // reply says whether the answer was delivered). On a mount after the
+          // Back button the page is an old copy of it (R9-437).
+          await reconcile(opts?.about);
           return;
         }
         if (!res.ok) return;
@@ -782,7 +766,7 @@ export function useChat(
     // R9-316 / ASK-50: a failed turn's notice belongs to its own conversation;
     // the next one opens without it (and with its Retry back).
     setFailure(null);
-    void reattachRef.current();
+    void reattachRef.current().catch(() => {});
     return () => {
       abortRef.current?.abort();
       abortRef.current = null;
@@ -821,7 +805,7 @@ export function useChat(
       )?.unsent;
       if (!unsent) {
         // It arrived after all: show its answer, or follow it while it runs.
-        await reattachRef.current({ reconcileWhenIdle: true }).catch(() => {});
+        await reattachRef.current().catch(() => {});
         return;
       }
       setMessages((m) => m.filter((msg) => msg.unsent !== unsent));

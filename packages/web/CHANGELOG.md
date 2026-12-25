@@ -59,6 +59,8 @@ mirrors only the `persona-web`-touching surface.
 - **The chat says why a message was refused (R9-430)**: `useChat` hands over what the request
   threw (`cause`) and whether the conversation was reloaded; `TurnErrorNotice` shows the API's
   own sentence through `readRefusal` (`lib/api/refusal.ts`), with a link to billing on a 402.
+- **The Back button shows the whole conversation (R9-437)**: `useChat` reads the saved messages
+  once when it opens and no turn is running. A message sent in the meantime wins.
 
 ---
 
