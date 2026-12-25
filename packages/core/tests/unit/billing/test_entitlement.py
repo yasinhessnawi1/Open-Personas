@@ -3,7 +3,7 @@
 ``subscription`` carries a ``plan_code`` and a ``status``, and the status is written verbatim
 from Stripe (``handlers.py`` passes ``sub.status`` straight through), so it is Stripe's whole
 vocabulary: active, trialing, past_due, unpaid, incomplete, incomplete_expired, canceled,
-paused. Entitlement read ONLY ``plan_code``, and ``mark_past_due`` leaves ``plan_code`` alone,
+paused. Entitlement read ONLY ``plan_code``, and a failed payment leaves ``plan_code`` alone,
 so a subscriber whose payment failed kept every paid model. The free monthly allowance is
 guarded by the same shape, from the other side: its SQL skipped anyone with a non-free
 ``plan_code``, so that same user was also denied the free allowance they had fallen back to.
