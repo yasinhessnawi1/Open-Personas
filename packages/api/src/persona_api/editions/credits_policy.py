@@ -11,8 +11,9 @@ import the concrete service and there are no scattered ``if edition`` checks
   are no-ops, balance reads return a large constant. Never touches the DB
   (community has no credits ledger to consult).
 
-The method surface mirrors ``persona.credits`` exactly (keyword-only,
-``rls_engine`` + ``user_id`` …) so the swap is a drop-in at every call site.
+The method surface mirrors ``persona.credits`` (keyword-only, ``rls_engine`` +
+``user_id`` …) so the swap is a drop-in at every call site. ``month_usage`` is the
+one read that comes from ``services/background_limit.py`` instead.
 """
 
 # The community no-op methods intentionally ignore their interface arguments
@@ -69,7 +70,11 @@ from persona.credits import (
 from persona.errors import DailySpendCapExceededError
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
     from sqlalchemy import Engine
+
+    from persona_api.services.background_limit import MonthUsage
 
 __all__ = [
     "CreditsPolicy",
@@ -249,6 +254,10 @@ class CreditsPolicy(Protocol):
 
     def wallet_snapshot(self, *, rls_engine: Engine, user_id: str) -> dict[str, object]:
         """The two-bucket wallet read (Spec M4 T8): allowance + PAYG lots + total."""
+        ...
+
+    def month_usage(self, *, rls_engine: Engine, user_id: str, now: datetime) -> MonthUsage:
+        """What the user spent in their current month, by source (R9-094)."""
         ...
 
     def list_usage(
@@ -558,6 +567,12 @@ class MeteredCreditsPolicy:
         self._refresh_free_allowance(rls_engine=rls_engine, user_id=user_id)
         return _wallet_snapshot(rls_engine=rls_engine, user_id=user_id)
 
+    def month_usage(self, *, rls_engine: Engine, user_id: str, now: datetime) -> MonthUsage:
+        # Imported here: persona_api.services imports modules that import this one.
+        from persona_api.services.background_limit import month_usage  # noqa: PLC0415
+
+        return month_usage(rls_engine, user_id=user_id, now=now)
+
     def list_usage(
         self, *, rls_engine: Engine, user_id: str, limit: int, offset: int
     ) -> list[dict[str, object]]:
@@ -693,6 +708,11 @@ class UnlimitedCreditsPolicy:
             "payg_lots": [],
             "total_balance": _UNLIMITED_BALANCE,
         }
+
+    def month_usage(self, *, rls_engine: Engine, user_id: str, now: datetime) -> MonthUsage:
+        from persona_api.services.background_limit import unmetered_month  # noqa: PLC0415
+
+        return unmetered_month(now=now)
 
     def list_usage(
         self, *, rls_engine: Engine, user_id: str, limit: int, offset: int

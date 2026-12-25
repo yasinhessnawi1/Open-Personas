@@ -55,8 +55,8 @@ class Task(BaseModel):
         owner_id: The tenant the task runs as — the RLS scope.
         persona_id: The persona executing the task.
         contract: The A4-authored anchor (goal/scope/criteria/bounds). Immutable here.
-        kind: ``STANDING`` (confirmed, usually scheduled) or ``AD_HOC`` (a one-off
-            dispatch with a degenerate contract). Fixed at create (Spec W1, D-W1-2).
+        kind: ``STANDING`` (goes on by itself) or ``AD_HOC`` (one piece of work the
+            person asked for). Fixed at create (Spec W1, D-W1-2).
         state: Lifecycle state (defaults to ``DEFINED``).
         paused: User-imposed overlay — no new legs while ``True`` (orthogonal to ``state``).
         wait_kind: Why the task is waiting; set iff ``state == WAITING``.

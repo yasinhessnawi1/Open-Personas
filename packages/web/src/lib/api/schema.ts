@@ -1005,6 +1005,30 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v1/me/usage/month": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * Get Month Usage
+     * @description What the caller spent in their current month, by source (R9-094).
+     *
+     *     Every charge since the month began counts, where ``/v1/me/usage/ledger`` returns the
+     *     newest rows only. Self-hosted meters nothing: the month comes back empty, without a
+     *     query.
+     */
+    get: operations["get_month_usage_v1_me_usage_month_get"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v1/me/nav-counts": {
     parameters: {
       query?: never;
@@ -5157,6 +5181,55 @@ export interface components {
       stale: boolean;
     };
     /**
+     * MonthSpend
+     * @description What one source cost in the month: a chat, a routine's steps, a voice call (R9-094).
+     *
+     *     * ``source`` is the ledger reason without its price basis, such as ``"chat_turn"``.
+     *     * ``credits`` is what was spent. A refund has a source of its own and is below zero.
+     *     * ``cost_cents`` is what the providers charged; ``None`` when no row recorded it.
+     *     * ``cost_basis`` is how it was priced, or ``"mixed"`` when that differs between rows.
+     */
+    MonthSpend: {
+      /** Source */
+      source: string;
+      /** Credits */
+      credits: number;
+      /** Events */
+      events: number;
+      /** Cost Cents */
+      cost_cents?: number | null;
+      /** Cost Basis */
+      cost_basis?: string | null;
+    };
+    /**
+     * MonthUsageResponse
+     * @description The caller's current month: what was spent, by source, and on background work (R9-094).
+     *
+     *     The month runs from ``month_start`` up to ``month_end``: the calendar month in UTC on
+     *     Free, the monthly return of the day the paid period began on a plan. ``month_credits`` is
+     *     what the plan includes for a month, and ``None`` where nothing is metered (self-hosted).
+     *     ``background_used`` is the part of ``spent`` that went to work nobody asked for at that
+     *     moment: routines, memory, and personas that speak first.
+     */
+    MonthUsageResponse: {
+      /**
+       * Month Start
+       * Format: date-time
+       */
+      month_start: string;
+      /**
+       * Month End
+       * Format: date-time
+       */
+      month_end: string;
+      /** Month Credits */
+      month_credits: number | null;
+      /** Spent */
+      spent: components["schemas"]["MonthSpend"][];
+      /** Background Used */
+      background_used: number;
+    };
+    /**
      * MorningDigest
      * @description The render-agnostic morning review — the same content the web surface and C0 both render.
      */
@@ -8225,6 +8298,26 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  get_month_usage_v1_me_usage_month_get: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MonthUsageResponse"];
         };
       };
     };
