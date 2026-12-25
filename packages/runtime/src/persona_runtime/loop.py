@@ -1060,15 +1060,15 @@ class ConversationLoop:
             ),
         )
         # The search to do again once no gate can end the turn any more. ``None`` when there
-        # is nothing to gain (no words, everything stored was already found), and for a person
-        # in distress, who gets the answer without the extra wait.
+        # is nothing to gain (no words, or :attr:`EpisodicSearch.worth_repeating` says so), and
+        # for a person in distress, who gets the answer without the extra wait.
         search_to_repeat = next(
             (
                 search
                 for search in searches
                 if safety_verdict.action is InterceptAction.NONE
                 and user_message.strip()
-                and not search.saw_everything
+                and search.worth_repeating
             ),
             None,
         )
@@ -2539,6 +2539,9 @@ class ConversationLoop:
         first search made it. A cancelled turn still ends here. The model call is priced with
         the turn (:meth:`_side_calls`); one cut off at the time limit reports no usage and is
         not.
+
+        A turn that a gate answers never gets here, and shows no memory: when this search was
+        still to come, such a turn reinforces nothing.
         """
         assert self._second_search_interpreter is not None  # noqa: S101 - the caller checked
         started = time.perf_counter()

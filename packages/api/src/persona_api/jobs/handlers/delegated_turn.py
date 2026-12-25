@@ -206,7 +206,10 @@ class DelegatedTurnHandler:
         served: object | None = None
         try:
             conversation = self._load_conversation(conversation_id, persona_id)
-            loop = await self._factory.build_conversation_loop(persona_id)
+            # The ask was spoken, and the second memory search is for typed chat.
+            loop = await self._factory.build_conversation_loop(
+                persona_id, second_memory_search=False
+            )
 
             events: list[dict[str, object]] = []
             reply: list[str] = []

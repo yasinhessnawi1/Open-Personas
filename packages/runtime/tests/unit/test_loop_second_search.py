@@ -239,7 +239,7 @@ async def test_the_second_search_uses_the_message_the_words_and_the_sentence() -
     [first, second] = turn.episodic.asks
     assert first == ("astrid", _MESSAGE, _K)
     # Same persona, so the same scope, and the same budget.
-    assert second == ("astrid", f"{_MESSAGE}\nHavfruen sailing\nWe named her Havfruen.", _K)
+    assert second == ("astrid", f"Havfruen sailing\nWe named her Havfruen.\n{_MESSAGE}", _K)
 
 
 async def test_the_model_reads_the_message_the_chat_and_the_first_hits() -> None:
@@ -262,6 +262,65 @@ async def test_both_lists_are_joined_within_the_same_budget() -> None:
     assert len(shown) == _K
     assert {c.id for c in _RECENT} <= shown, "the newest memories keep their place"
     assert shown - {c.id for c in _RECENT} == {"first3", "first0", "first1", "again0"}
+
+
+@pytest.mark.parametrize("prior", [4, 0], ids=["two places", "four places"])
+@pytest.mark.parametrize("again_id", ["a", "z"], ids=["lower id", "higher id"])
+async def test_on_equal_ranks_the_first_searchs_hit_wins(prior: int, again_id: str) -> None:
+    """``first0`` and the second search's best both rank first. Both orders of the ids."""
+    second = [
+        c.model_copy(update={"id": f"{again_id}{i}", "text": f"NEW{i}."})
+        for i, c in enumerate(_SECOND)
+    ]
+    turn = _Turn(_SmallModel(), episodic=_Episodic(second=second))
+    await turn.run(prior=prior)
+
+    ranks = 1 if prior else 2  # two places hold one rank of each search, four hold two
+    [reinforced] = turn.episodic.reinforced
+    expected = {f"{who}{rank}" for who in ("first", again_id) for rank in range(ranks)}
+    assert {i for i in reinforced if not i.startswith("recent")} == expected
+
+
+async def test_an_odd_place_goes_to_the_first_search_whatever_the_ids() -> None:
+    # Three newest memories are stored, so a first turn has five places beside them.
+    class _ThreeRecent(_Episodic):
+        def recent(self, persona_id: str, limit: int) -> list[PersonaChunk]:
+            return super().recent(persona_id, 3)
+
+    turn = _Turn(_SmallModel(), episodic=_ThreeRecent())  # "again2" sorts before "first2"
+    await turn.run()
+
+    found = {i for i in turn.episodic.reinforced[0] if not i.startswith("recent")}
+    assert found == {"first0", "again0", "first1", "again1", "first2"}
+
+
+async def test_with_one_place_left_there_is_no_second_search(lines: list[str]) -> None:
+    turn = _Turn(_SmallModel())
+    await turn.run(prior=5)
+
+    assert turn.episodic.asks == [("astrid", _MESSAGE, 3)]
+    assert turn.model is not None
+    assert turn.model.calls == 0
+    assert "first0" in turn.shown(), "the best hit keeps the one place"
+    assert _of_the_search(lines) == ["INFO memory second search ran=0 ms=0 new=0"]
+
+
+async def test_a_memory_both_searches_found_beats_the_best_of_one() -> None:
+    # Fourth in both lists: 2/64 is more than 1/61. A small constant would turn that around.
+    second = [*_SECOND[:3], _FIRST[3]]
+    turn = _Turn(_SmallModel(), episodic=_Episodic(second=second))
+    await turn.run(prior=4)
+
+    assert {i for i in turn.shown() if not i.startswith("recent")} == {"first3", "first0"}
+
+
+async def test_a_memory_both_searches_found_is_the_first_searchs_copy() -> None:
+    other_copy = _FIRST[0].model_copy(update={"text": "OTHER COPY"})
+    turn = _Turn(_SmallModel(), episodic=_Episodic(second=[other_copy, *_SECOND]))
+    await turn.run()
+
+    assert "first0" in turn.shown()
+    assert "OTHER COPY" not in turn.answer.prompt
 
 
 async def test_the_memories_shown_are_the_ones_reinforced_and_only_once() -> None:
@@ -359,6 +418,18 @@ async def test_a_turn_a_gate_answers_does_not_pay_for_it() -> None:
     assert turn.queries == [_DIAL_MESSAGE]
 
 
+async def test_a_turn_a_gate_answers_reinforces_nothing_when_switched_on() -> None:
+    """It shows no memory. Switched off, it reinforces what it found, as before."""
+    reinforced = []
+    for model in (_SmallModel(), None):
+        verbs = _DialVerbs(_MeteredSideModel(), InitiativeVerb.DIAL_ACT)
+        turn = _Turn(model, initiative_verb_interpreter=verbs)
+        await turn.run(_DIAL_MESSAGE)
+        assert turn.answer.prompt == "", "the gate answered"
+        reinforced.append(len(turn.episodic.reinforced))
+    assert reinforced == [0, 1]
+
+
 async def test_a_memory_that_was_seen_whole_is_not_searched_again(lines: list[str]) -> None:
     turn = _Turn(_SmallModel(), episodic=_Episodic(first=_FIRST[: _K - 1]))
     await turn.run()
@@ -400,17 +471,18 @@ async def test_with_the_unified_recall_there_is_no_second_search() -> None:
 
 
 @pytest.mark.parametrize(
-    ("model", "store_fails", "reason"),
+    ("reply", "store_fails", "reason"),
     [
-        (_SmallModel(RuntimeError(f"provider said no to {_MESSAGE}")), False, "RuntimeError"),
-        (_SmallModel(f"about {_FIRST[0].text}: nothing"), False, "unusable model reply"),
-        (_SmallModel(), True, "RuntimeError"),
+        (RuntimeError(f"provider said no to {_MESSAGE}"), False, "RuntimeError"),
+        (f"about {_FIRST[0].text}: nothing", False, "unusable model reply"),
+        (_REPLY, True, "RuntimeError"),
     ],
     ids=["model error", "bad output", "store error"],
 )
 async def test_a_failure_leaves_the_first_result_and_logs_no_text(
-    model: _SmallModel, store_fails: bool, reason: str, lines: list[str]
+    reply: str | Exception, store_fails: bool, reason: str, lines: list[str]
 ) -> None:
+    model = _SmallModel(reply)
     turn = _Turn(model)
     turn.episodic.fail_second = store_fails
     await turn.run()

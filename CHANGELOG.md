@@ -45,8 +45,8 @@ Per-spec entries are added by the close-out phase of each spec.
   small model reads what was found and suggests other words, and the memory of past conversations
   is searched once more with them. The prompt holds as many memories as before. It costs one small
   model call per message, priced with the turn; if that call fails or takes longer than
-  `PERSONA_MEMORY_SECOND_SEARCH_TIMEOUT_S` (2 seconds), the first result is used. Text chat only,
-  and not together with the unified recall. Operators turn it on with
+  `PERSONA_MEMORY_SECOND_SEARCH_TIMEOUT_S` (2 seconds), the first result is used. Typed chat only,
+  while a chat has fewer than 5 earlier messages, and not together with the unified recall. Operators turn it on with
   `PERSONA_MEMORY_SECOND_SEARCH_ENABLED=true`.
 - **Pictures can be made with OpenAI's GPT Image models through OpenRouter.** Set
   `PERSONA_IMAGEGEN_MODELS=openrouter/openai/gpt-image-2`. They are always asked for at medium

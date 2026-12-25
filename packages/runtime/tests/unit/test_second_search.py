@@ -3,7 +3,6 @@
 # ruff: noqa: ANN401
 from __future__ import annotations
 
-import asyncio
 import json
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -11,6 +10,7 @@ from typing import Any
 
 import pytest
 from persona.schema.conversation import ConversationMessage
+from persona_runtime import second_search
 from persona_runtime.second_search import (
     ModelSecondSearchInterpreter,
     SearchSuggestion,
@@ -24,9 +24,11 @@ class _Model:
     def __init__(self, reply: str = "{}") -> None:
         self.reply = reply
         self.messages: list[ConversationMessage] = []
+        self.asked: dict[str, Any] = {}
 
-    async def chat(self, messages: list[ConversationMessage], **_kwargs: Any) -> Any:
+    async def chat(self, messages: list[ConversationMessage], **kwargs: Any) -> Any:
         self.messages = messages
+        self.asked = kwargs
         return SimpleNamespace(content=self.reply)
 
 
@@ -120,21 +122,30 @@ async def test_long_input_is_shortened() -> None:
     assert {len(m) for m in data["memories"]} == {300}
 
 
-async def test_a_long_message_leaves_room_for_the_words() -> None:
-    query = build_second_query("m" * 9000, SearchSuggestion(words=("Oslo",), sentence="Ferry."))
-    assert query == "m" * 1000 + "\nOslo\nFerry."
+async def test_a_long_message_does_not_push_the_words_out() -> None:
+    message = (
+        "\u0645\u0631\u062d\u0628\u0627 " * 1500
+    )  # Arabic: a few hundred characters fill an embedder
+    query = build_second_query(message, SearchSuggestion(words=("Oslo", "ferry"), sentence="We."))
+    assert query.startswith("Oslo ferry\nWe.\n" + message[:100])
+    assert len(query) == len("Oslo ferry\nWe.\n") + 1000
 
 
 async def test_a_suggestion_of_words_only_adds_no_empty_line() -> None:
-    assert build_second_query("m", SearchSuggestion(words=("a", "b"))) == "m\na b"
+    assert build_second_query("m", SearchSuggestion(words=("a", "b"))) == "a b\nm"
 
 
-async def test_the_given_time_limit_is_the_one_that_holds() -> None:
-    class _Slow(_Model):
-        async def chat(self, messages: list[ConversationMessage], **kwargs: Any) -> Any:
-            await asyncio.sleep(1)  # a hundred times the limit, on any machine
-            return await super().chat(messages, **kwargs)
+async def test_the_call_is_bounded_by_the_given_time_and_by_its_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    limits: list[float] = []
 
-    slow = ModelSecondSearchInterpreter(backend=_Slow(), timeout_s=0.01)  # type: ignore[arg-type]
-    with pytest.raises(TimeoutError):
-        await slow.suggest("m", [], [])
+    async def _wait_for(work: Any, timeout: float) -> Any:  # noqa: ASYNC109 - asyncio's own name
+        limits.append(timeout)
+        return await work
+
+    monkeypatch.setattr(second_search, "asyncio", SimpleNamespace(wait_for=_wait_for))
+    model = _Model()
+    await ModelSecondSearchInterpreter(backend=model, timeout_s=0.7).suggest("m", [], [])  # type: ignore[arg-type]
+    assert limits == [0.7]
+    assert model.asked == {"temperature": 0.0, "max_tokens": 1024}

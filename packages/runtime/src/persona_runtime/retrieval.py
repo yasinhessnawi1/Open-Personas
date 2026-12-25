@@ -86,9 +86,15 @@ class EpisodicSearch:
     k: int
 
     @property
-    def saw_everything(self) -> bool:
-        """Fewer hits than asked for: nothing is stored that this search did not return."""
-        return len(self.similar) < self.k
+    def worth_repeating(self) -> bool:
+        """Whether a second search can add something without costing the best first hit.
+
+        Not when there were fewer hits than asked for: then everything stored was seen. An
+        approximate index may also return fewer than are stored, so the second search may be
+        skipped once too often, which does no harm. And not with fewer than two places beside
+        the newest memories: the best first hit needs one of them.
+        """
+        return len(self.similar) >= self.k and self.k - len(self.recent) >= 2
 
 
 def dynamic_top_k(
@@ -204,8 +210,10 @@ def search_episodic_again(
 
     The two ranked lists are fused by reciprocal rank and go through the same budget, the
     same recency guarantee and the same display rules as the first search, so the prompt
-    holds no more pieces than before. Only ``context``'s episodic part changes: ``query`` can
-    hold words a model wrote, and the knowledge graph must never be asked with those.
+    holds no more pieces than before. On equal scores the first search's hit wins.
+
+    Only ``context``'s episodic part changes: ``query`` can hold words a model wrote, and
+    the knowledge graph must never be asked with those.
 
     ``persona_id`` is the store's only scope, so this reads exactly the memories the first
     search could read.
@@ -215,14 +223,14 @@ def search_episodic_again(
     """
     again = store.query(persona_id, query, first.k)
     chunks = {c.id: c for c in (*again, *first.similar)}  # the first search's copy wins
-    ranked = [
-        chunks[chunk_id]
-        for _, chunk_id in fuse_ranked_ids(
-            [([c.id for c in first.similar], 1.0), ([c.id for c in again], 1.0)],
-            rrf_k=_SEARCH_AGAIN_RRF_K,
-        )
-    ]
-    found = _with_recent(ranked, first.recent, first.k)
+    fused = fuse_ranked_ids(
+        [([c.id for c in first.similar], 1.0), ([c.id for c in again], 1.0)],
+        rrf_k=_SEARCH_AGAIN_RRF_K,
+    )
+    # Two ids tie only when at least one is a hit of the first search, so its rank settles it.
+    first_rank = {c.id: rank for rank, c in enumerate(first.similar)}
+    fused.sort(key=lambda item: (-item[0], first_rank.get(item[1], len(first_rank))))
+    found = _with_recent([chunks[chunk_id] for _, chunk_id in fused], first.recent, first.k)
     before = {c.id for c in _with_recent(first.similar, first.recent, first.k)}
     displayed, found_ids = _display_found(store, persona_id, found)
     joined = context.model_copy(update={"episodic": displayed, "episodic_recalled_ids": found_ids})

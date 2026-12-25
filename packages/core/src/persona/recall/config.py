@@ -153,8 +153,8 @@ class SecondSearchSettings(BaseSettings):
 
     Attributes:
         enabled: Search a second time, with words a small model suggests after reading the
-            first hits. Default ``False``. On, it costs one small model call per message,
-            priced with the turn.
+            first hits. Default ``False``. On, it costs one small model call per message
+            that searches twice, priced with the turn.
         timeout_s: How long that call may take, in seconds. Past it the turn goes on with
             what the first search found.
     """
