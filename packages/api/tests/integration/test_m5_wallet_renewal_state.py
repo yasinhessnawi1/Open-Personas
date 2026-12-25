@@ -7,10 +7,9 @@ webhook changed: the data was simply unreadable, so a paying customer could not 
 when their plan renews, and a ``past_due`` customer was never told their payment failed
 (§1c.10, §1c.14).
 
-These tests drive the REAL columns through the REAL route. The ``past_due`` case is
-written to go through ``store_subscription_state``, the actual function the webhook
-handler calls, rather than hand-setting the column, so a change that stops the webhook
-writing the status fails here (the A4/V8 real-trigger rule).
+These tests drive the REAL columns through the REAL route: what is stored is what the
+wallet says. No webhook runs here. That a failed payment stores ``past_due`` is shown by
+``test_stripe_webhook_handlers.py`` and ``unit/billing/test_subscription_webhook_sync.py``.
 
 Own file rather than edits to ``test_m4_wallet_surface.py``: M4's suite guards M4's
 contract, and it should keep failing for M4 reasons only.
@@ -206,16 +205,15 @@ def test_a_stale_paid_plan_without_an_id_is_not_a_live_subscription(
         c.__exit__(None, None, None)
 
 
-def test_past_due_reaches_the_wallet_through_the_real_webhook_write(
+def test_a_stored_past_due_status_reaches_the_wallet(
     tmp_path: Path, migrated_engine: Engine
 ) -> None:
     """B6 + D-M5-14: the silent failure this closes.
 
-    Drives ``subscription_service.store_subscription_state``, the function the
-    ``invoice.payment_failed`` handler actually calls, rather than hand-setting the
-    column, so this fails if the webhook path stops writing the status. Without the
-    exposure a Pro user whose card expires is moved to ``past_due``, their allowance
-    quietly stops renewing, and the app never says why they are running dry.
+    The status is stored with ``subscription_service.store_subscription_state``, as the
+    webhook stores it, and the wallet must say it. Without the exposure a Pro
+    user whose card expires is moved to ``past_due``, their allowance quietly stops
+    renewing, and the app never says why they are running dry.
     """
     uid = "u_m5_wallet_past_due"
     su = migrated_engine
@@ -226,7 +224,6 @@ def test_past_due_reaches_the_wallet_through_the_real_webhook_write(
         _seed_sub_with_period(su, uid, "pro", period_end_days=9, cancel_at_period_end=False)
         assert c.get("/v1/me/wallet", headers=_auth(uid)).json()["subscription_status"] == "active"
 
-        # The real webhook-handler call site.
         row = subscription_service.get_subscription(su, user_id=uid)
         assert row is not None
         assert subscription_service.store_subscription_state(
