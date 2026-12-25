@@ -18,8 +18,9 @@
  */
 
 import { ChevronRight, Info } from "lucide-react";
+import { useSearchParams } from "next/navigation";
 import { useTranslations } from "next-intl";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAuth } from "@/auth";
 import { useConfirm } from "@/components/providers/confirm-provider";
 import { useNotify } from "@/components/providers/notification-provider";
@@ -118,6 +119,10 @@ export function CalendarView({
   const [error, setError] = useState<string | null>(null);
   const [editing, setEditing] = useState<Occurrence | null>(null);
   const [creating, setCreating] = useState(false);
+  // R9-372: `/schedule?new=<persona id>` opens the create dialog for that persona.
+  const newFor = useSearchParams().get("new");
+  const newForPersona = personas.find((p) => p.id === newFor);
+  const newButtonRef = useRef<HTMLButtonElement>(null);
   const [view, setView] = useState<View>("agenda");
   const tz = useSavedTimezone(defaultTimezone);
 
@@ -151,6 +156,20 @@ export function CalendarView({
   // The grids are laid out around today in that zone, which can be another date than the browser's.
   const [year, month] = today.split("-").map(Number);
   const panel = variant === "panel";
+  const closeCreate = () => {
+    if (newFor) {
+      // While the routine was being created the person may have left the page, or
+      // opened the form for another persona: that address is not this form's.
+      const { pathname, search } = window.location;
+      const own =
+        pathname === "/schedule" &&
+        new URLSearchParams(search).get("new") === newFor;
+      if (!own) return;
+      // Next follows this, so the dialog closes and a reload does not reopen it.
+      window.history.replaceState(null, "", "/schedule");
+    }
+    setCreating(false);
+  };
   const nameOf = (id: string | null) =>
     !panel && id ? (personas.find((p) => p.id === id)?.name ?? null) : null;
 
@@ -233,7 +252,11 @@ export function CalendarView({
       <div className="v-schedule-toolbar">
         {/* Spec A10 (T5): the user's direct create door (A10-D-9 — preview→confirm IS
             the one explicit confirmation; the write path stays A8's ScheduleStore). */}
-        <Button type="button" onClick={() => setCreating(true)}>
+        <Button
+          ref={newButtonRef}
+          type="button"
+          onClick={() => setCreating(true)}
+        >
           {t("newRoutine")}
         </Button>
         <div className="v-schedule-views">
@@ -308,13 +331,16 @@ export function CalendarView({
         />
       )}
 
-      {creating && (
+      {(creating || newForPersona) && (
         <CreateReminderDialog
+          key={newForPersona?.id}
           personas={personas}
+          lockedPersona={newForPersona}
+          returnFocusTo={newForPersona ? newButtonRef : undefined}
           defaultTimezone={tz}
-          onClose={() => setCreating(false)}
+          onClose={closeCreate}
           onCreated={async () => {
-            setCreating(false);
+            closeCreate();
             await load(); // the new occurrence appears immediately — same engine read
             // R9-012: the shared sidebar-refresh seam — the Schedule badge
             // re-resolves server-side (soft refresh; calendar state preserved).

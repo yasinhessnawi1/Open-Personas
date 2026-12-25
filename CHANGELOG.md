@@ -657,6 +657,16 @@ Per-spec entries are added by the close-out phase of each spec.
   was dropped: the persona said it was on it, and nothing ran and nothing was charged. The
   worker now sets it up whenever it can run chat turns, whatever the initiative setting.
   Nothing changes when initiative is on.
+- **Smaller gaps in the web app are closed.** A tool or skill you add on a persona's page is
+  kept together with one added somewhere else, instead of asking you to choose (R9-366). A
+  screen reader hears whether the page is saving, saved or not saved, and when a hologram could
+  not be made; a save that failed because of the connection or the server has a "Try again"
+  button, and one refused for an empty line says to fill it in (R9-367). Closing the raw YAML
+  while the page is saving no longer brings back a tool that was switched off somewhere else. In
+  a chat, a new routine shows the persona's own picture (R9-374), a file's created date follows
+  the app's language and writes the month as a word (R9-375), and the command palette has "New
+  routine for" the persona you picked. The "New routine" form now takes the keyboard when it
+  opens, closes on Escape and gives the focus back (R9-372).
 - **A time you say in chat or on a call now means your own time (R9-422).** Nothing ever
   saved your time zone, so "every morning at 8" was read in the server's default
   (Europe/Oslo unless `PERSONA_DEFAULT_TIMEZONE` says otherwise), and moving a reminder in

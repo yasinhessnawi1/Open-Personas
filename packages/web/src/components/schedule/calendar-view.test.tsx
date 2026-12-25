@@ -14,7 +14,7 @@
 
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { NextIntlClientProvider } from "next-intl";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import enMessages from "@/i18n/messages/en.json";
 // Resolves through the mock below (which spreads `...actual`) — the REAL
 // ScheduleApiError class, so `instanceof` checks in calendar-view.tsx hold.
@@ -27,6 +27,8 @@ const h = vi.hoisted(() => ({
   deleteSchedule: vi.fn(async () => undefined),
   applyReschedule: vi.fn(),
   previewReschedule: vi.fn(),
+  previewCreate: vi.fn(),
+  createSchedule: vi.fn(),
   confirm: vi.fn(async (_options: { title: string; tone?: string }) => true),
   notify: vi.fn(),
   refreshSidebar: vi.fn(),
@@ -36,8 +38,13 @@ const h = vi.hoisted(() => ({
   // re-render (an artifact of the test double, not of production code,
   // where Clerk's real useAuth() returns a stable function).
   getToken: vi.fn(async () => "test-token"),
+  search: "",
   savedTimezone: null as string | null,
   readProfile: vi.fn(),
+}));
+
+vi.mock("next/navigation", () => ({
+  useSearchParams: () => new URLSearchParams(h.search),
 }));
 
 vi.mock("@/lib/api/use-api", () => {
@@ -74,6 +81,8 @@ vi.mock("@/lib/api/schedule-client", async (importOriginal) => {
     deleteSchedule: h.deleteSchedule,
     applyReschedule: h.applyReschedule,
     previewReschedule: h.previewReschedule,
+    previewCreate: h.previewCreate,
+    createSchedule: h.createSchedule,
   };
 });
 
@@ -111,6 +120,115 @@ function renderCalendar(personaId?: string) {
     </NextIntlClientProvider>,
   );
 }
+
+describe("CalendarView: the way in from the command palette (R9-372)", () => {
+  const personas = [
+    { id: "mara", name: "Mara" },
+    { id: "astrid", name: "Astrid" },
+  ];
+  const page = () => (
+    <NextIntlClientProvider locale="en" messages={messages}>
+      <CalendarView personas={personas} />
+    </NextIntlClientProvider>
+  );
+  beforeEach(() => {
+    h.fetchOccurrences.mockReset().mockResolvedValue(resultWith("sched-1"));
+  });
+  afterEach(() => {
+    h.search = "";
+    window.history.replaceState(null, "", "/");
+  });
+  const locked = () => document.querySelector('[data-slot="locked-executor"]');
+  const goTo = (href: string) => {
+    h.search = href.split("?")[1] ?? "";
+    window.history.replaceState(null, "", href);
+  };
+  /** Mara's form from the palette, confirmed; the answer waits for the returned call. */
+  async function confirmForMara() {
+    h.previewCreate.mockResolvedValue({
+      human_terms: "every day at 09:00",
+      timezone: "Europe/Oslo",
+      next_fire: inTwoDays(),
+      quiet_hours_offer: null,
+    });
+    let answer: () => void = () => {};
+    h.createSchedule.mockReturnValue(
+      new Promise<void>((resolve) => {
+        answer = resolve;
+      }),
+    );
+    h.refreshSidebar.mockReset();
+    goTo("/schedule?new=mara");
+    const view = render(page());
+    fireEvent.change(
+      await screen.findByLabelText(messages.schedule.create.subjectLabel),
+      { target: { value: "send me a morning brief" } },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm" }));
+    await waitFor(() => expect(h.createSchedule).toHaveBeenCalled());
+    return { view, answer: () => answer() };
+  }
+
+  it("opens the create dialog for the persona in the address, and closes it for good", async () => {
+    h.search = "new=astrid";
+    window.history.replaceState(null, "", "/schedule?new=astrid");
+    const view = render(page());
+    await waitFor(() => expect(locked()).toHaveTextContent("Astrid"));
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(window.location.search).toBe("");
+    h.search = ""; // Next gives the new address to useSearchParams
+    view.rerender(page());
+    expect(locked()).toBeNull();
+  });
+
+  it("closes the form and clears the address when the routine is made", async () => {
+    const { view, answer } = await confirmForMara();
+
+    answer();
+
+    await waitFor(() => expect(window.location.search).toBe(""));
+    expect(window.location.pathname).toBe("/schedule");
+    h.search = "";
+    view.rerender(page());
+    expect(locked()).toBeNull();
+  });
+
+  it("leaves a person who went to a chat meanwhile where they are", async () => {
+    const { view, answer } = await confirmForMara();
+    goTo("/chat/c1");
+    view.unmount();
+
+    answer();
+
+    // The last thing the answer does, so the address was looked at before.
+    await waitFor(() => expect(h.refreshSidebar).toHaveBeenCalled());
+    expect(window.location.pathname).toBe("/chat/c1");
+  });
+
+  it("keeps another persona's form that was opened meanwhile", async () => {
+    const { view, answer } = await confirmForMara();
+    goTo("/schedule?new=astrid");
+    view.rerender(page());
+    await waitFor(() => expect(locked()).toHaveTextContent("Astrid"));
+
+    answer();
+
+    await waitFor(() => expect(h.refreshSidebar).toHaveBeenCalled());
+    expect(window.location.search).toBe("?new=astrid");
+    expect(locked()).toHaveTextContent("Astrid");
+  });
+
+  it("only shows the calendar for a persona that is not there", async () => {
+    h.search = "new=gone";
+    render(page());
+    expect(
+      await screen.findByRole("button", { name: "New routine" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+  });
+});
 
 describe("CalendarView: one zone for what it shows and what it books (R9-422)", () => {
   beforeEach(() => {

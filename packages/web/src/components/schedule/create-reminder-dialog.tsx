@@ -10,10 +10,14 @@
  * one tap re-times to the nearest edge and re-previews; confirming anyway is the override
  * (warn, never block, never silently shift — criterion 7). The idempotency key is minted
  * once per dialog-open (A10-D-6): double-clicks converge, two deliberate opens stay distinct.
+ *
+ * It is the app's own modal (base-ui `Dialog`, as in new-task-dialog): the keyboard starts in
+ * the first field, stays in the form, Escape closes it and focus goes back to where it was.
  */
 
+import { Dialog } from "@base-ui/react/dialog";
 import { useLocale, useTranslations } from "next-intl";
-import { useMemo, useRef, useState } from "react";
+import { type RefObject, useMemo, useRef, useState } from "react";
 
 import { useAuth } from "@/auth";
 import { MicDictation } from "@/components/chat/mic-dictation";
@@ -49,6 +53,8 @@ export interface CreateReminderDialogProps {
    * a fixed identity row instead (the kit's pre-locked executor). */
   lockedPersona?: ReminderPersona;
   defaultTimezone: string;
+  /** Where focus goes on closing when nothing on the page opened the form. */
+  returnFocusTo?: RefObject<HTMLElement | null>;
   onClose: () => void;
   onCreated: () => Promise<void>;
 }
@@ -80,6 +86,7 @@ export function CreateReminderDialog({
   personas,
   lockedPersona,
   defaultTimezone,
+  returnFocusTo,
   onClose,
   onCreated,
 }: CreateReminderDialogProps) {
@@ -160,156 +167,181 @@ export function CreateReminderDialog({
   }
 
   return (
-    <div
-      className="v-create-reminder"
-      role="dialog"
-      aria-label={t("title")}
-      data-testid="create-reminder-dialog"
+    <Dialog.Root
+      open
+      // A press beside the form does not throw away what was typed. Like Cancel,
+      // Escape waits while something is being sent.
+      disablePointerDismissal
+      onOpenChange={(open) => {
+        if (!open && !busy) onClose();
+      }}
     >
-      <h2 className="v-dialog-title">{t("title")}</h2>
-      <p className="v-dialog-sub">{t("intro")}</p>
+      <Dialog.Portal>
+        {/* z-50: the persona picker's menu, at z-50 too, opens above it. */}
+        <Dialog.Popup
+          className="v-create-reminder z-50 outline-none"
+          finalFocus={returnFocusTo}
+          data-testid="create-reminder-dialog"
+        >
+          <Dialog.Title className="v-dialog-title">{t("title")}</Dialog.Title>
+          <Dialog.Description className="v-dialog-sub">
+            {t("intro")}
+          </Dialog.Description>
 
-      <label htmlFor="reminder-subject">
-        {t("subjectLabel")}
-        <Input
-          id="reminder-subject"
-          ref={subjectRef}
-          value={subject}
-          maxLength={500}
-          placeholder={t("subjectPlaceholder")}
-          onChange={(e) => {
-            setSubject(e.target.value);
-            setPreview(null);
-          }}
-        />
-      </label>
+          <label htmlFor="reminder-subject">
+            {t("subjectLabel")}
+            <Input
+              id="reminder-subject"
+              ref={subjectRef}
+              value={subject}
+              maxLength={500}
+              placeholder={t("subjectPlaceholder")}
+              onChange={(e) => {
+                setSubject(e.target.value);
+                setPreview(null);
+              }}
+            />
+          </label>
 
-      {/* Issue #16: attach a file to the routine, or dictate what it should do. */}
-      <div className="flex flex-col gap-1.5">
-        <div className="flex items-center gap-1">
-          <HandOffAttachButton
-            onFile={files.attach}
-            remaining={files.remaining}
-          />
-          <MicDictation
-            value={subject}
-            onChange={(next) => {
-              setSubject(next);
-              setPreview(null);
-            }}
-            textareaRef={subjectRef}
-            language={locale}
-          />
-          {files.attachments.length > 0 && personaId === "" ? (
-            <span className="ml-1 text-xs text-muted-foreground">
-              {tAttach("waiting")}
-            </span>
-          ) : null}
-        </div>
-        <HandOffAttachmentChips
-          attachments={files.attachments}
-          onRemove={files.remove}
-        />
-      </div>
+          {/* Issue #16: attach a file to the routine, or dictate what it should do. */}
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center gap-1">
+              <HandOffAttachButton
+                onFile={files.attach}
+                remaining={files.remaining}
+              />
+              <MicDictation
+                value={subject}
+                onChange={(next) => {
+                  setSubject(next);
+                  setPreview(null);
+                }}
+                textareaRef={subjectRef}
+                language={locale}
+              />
+              {files.attachments.length > 0 && personaId === "" ? (
+                <span className="ml-1 text-xs text-muted-foreground">
+                  {tAttach("waiting")}
+                </span>
+              ) : null}
+            </div>
+            <HandOffAttachmentChips
+              attachments={files.attachments}
+              onRemove={files.remove}
+            />
+          </div>
 
-      {/* R11-B3 (owner-ruled): the SHARED persona picker — same control as new
+          {/* R11-B3 (owner-ruled): the SHARED persona picker — same control as new
           chat / new call — never a bare select of name strings. In the chat
           panel the executor is LOCKED to the panel persona (kit): a fixed
           identity row, no picker. */}
-      <div className="flex flex-col gap-2">
-        <span className="text-sm font-medium">{t("whoLabel")}</span>
-        {lockedPersona ? (
-          <div
-            className="flex h-10 items-center gap-2 rounded-md border border-border bg-muted/40 px-3 text-sm"
-            data-slot="locked-executor"
-            style={personaIdentityStyle(lockedPersona)}
-          >
-            <PersonaAvatar persona={lockedPersona} size="sm" />
-            <span className="truncate font-medium">{lockedPersona.name}</span>
+          <div className="flex flex-col gap-2">
+            <span className="text-sm font-medium">{t("whoLabel")}</span>
+            {lockedPersona ? (
+              <div
+                className="flex h-10 items-center gap-2 rounded-md border border-border bg-muted/40 px-3 text-sm"
+                data-slot="locked-executor"
+                style={personaIdentityStyle(lockedPersona)}
+              >
+                <PersonaAvatar persona={lockedPersona} size="sm" />
+                <span className="truncate font-medium">
+                  {lockedPersona.name}
+                </span>
+              </div>
+            ) : (
+              <ExecutorPicker
+                personas={personas}
+                value={personaId}
+                onSelect={setPersonaId}
+                label={t("whoLabel")}
+                placeholder={t("whoPlaceholder")}
+              />
+            )}
           </div>
-        ) : (
-          <ExecutorPicker
-            personas={personas}
-            value={personaId}
-            onSelect={setPersonaId}
-            label={t("whoLabel")}
-            placeholder={t("whoPlaceholder")}
+
+          <RecurrenceBuilder
+            timezone={defaultTimezone}
+            onChange={(next) => {
+              setCadence(next);
+              setPreview(null); // a changed cadence invalidates the shown echo — re-preview
+            }}
           />
-        )}
-      </div>
 
-      <RecurrenceBuilder
-        timezone={defaultTimezone}
-        onChange={(next) => {
-          setCadence(next);
-          setPreview(null); // a changed cadence invalidates the shown echo — re-preview
-        }}
-      />
+          {/* Default ON — it's a reminder, so ping the bell when it runs; unset to keep it quiet. */}
+          <label className="v-create-notify" htmlFor="reminder-notify">
+            <input
+              id="reminder-notify"
+              type="checkbox"
+              checked={notifyOnFire}
+              onChange={(e) => {
+                setNotifyOnFire(e.target.checked);
+              }}
+            />
+            {t("notify")}
+          </label>
 
-      {/* Default ON — it's a reminder, so ping the bell when it runs; unset to keep it quiet. */}
-      <label className="v-create-notify" htmlFor="reminder-notify">
-        <input
-          id="reminder-notify"
-          type="checkbox"
-          checked={notifyOnFire}
-          onChange={(e) => {
-            setNotifyOnFire(e.target.checked);
-          }}
-        />
-        {t("notify")}
-      </label>
+          {/* The confirm echo — the SAME engine-framed clause the reschedule twin shows. */}
+          {preview && (
+            <p className="v-create-preview" data-testid="create-preview">
+              <b>{tCommon("whenLabel")}</b> {preview.human_terms} ·{" "}
+              {preview.timezone}
+              {preview.next_fire &&
+                `, ${tCommon("nextRun", {
+                  when: new Intl.DateTimeFormat(undefined, {
+                    timeZone: defaultTimezone,
+                    weekday: "short",
+                    day: "numeric",
+                    month: "short",
+                    hour: "2-digit",
+                    minute: "2-digit",
+                  }).format(new Date(preview.next_fire)),
+                })}`}
+            </p>
+          )}
+          {preview?.quiet_hours_offer && (
+            <p className="v-create-quiet" data-testid="quiet-offer">
+              {t("quietTitle")}
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => acceptEdge(preview.quiet_hours_offer as string)}
+              >
+                {t("quietMove", { edge: preview.quiet_hours_offer })}
+              </Button>
+              {t("quietOr")}
+            </p>
+          )}
+          {error && <p className="v-create-error">{error}</p>}
 
-      {/* The confirm echo — the SAME engine-framed clause the reschedule twin shows. */}
-      {preview && (
-        <p className="v-create-preview" data-testid="create-preview">
-          <b>{tCommon("whenLabel")}</b> {preview.human_terms} ·{" "}
-          {preview.timezone}
-          {preview.next_fire &&
-            `, ${tCommon("nextRun", {
-              when: new Intl.DateTimeFormat(undefined, {
-                timeZone: defaultTimezone,
-                weekday: "short",
-                day: "numeric",
-                month: "short",
-                hour: "2-digit",
-                minute: "2-digit",
-              }).format(new Date(preview.next_fire)),
-            })}`}
-        </p>
-      )}
-      {preview?.quiet_hours_offer && (
-        <p className="v-create-quiet" data-testid="quiet-offer">
-          {t("quietTitle")}
-          <Button
-            type="button"
-            variant="outline"
-            onClick={() => acceptEdge(preview.quiet_hours_offer as string)}
-          >
-            {t("quietMove", { edge: preview.quiet_hours_offer })}
-          </Button>
-          {t("quietOr")}
-        </p>
-      )}
-      {error && <p className="v-create-error">{error}</p>}
-
-      <div className="v-create-actions">
-        <Button type="button" variant="ghost" onClick={onClose} disabled={busy}>
-          {tCommon("cancel")}
-        </Button>
-        {preview ? (
-          <Button type="button" onClick={doCreate} disabled={busy || !ready}>
-            {tCommon("confirm")}
-          </Button>
-        ) : (
-          <Button
-            type="button"
-            onClick={() => runPreview()}
-            disabled={busy || !ready}
-          >
-            {tCommon("preview")}
-          </Button>
-        )}
-      </div>
-    </div>
+          <div className="v-create-actions">
+            <Button
+              type="button"
+              variant="ghost"
+              onClick={onClose}
+              disabled={busy}
+            >
+              {tCommon("cancel")}
+            </Button>
+            {preview ? (
+              <Button
+                type="button"
+                onClick={doCreate}
+                disabled={busy || !ready}
+              >
+                {tCommon("confirm")}
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                onClick={() => runPreview()}
+                disabled={busy || !ready}
+              >
+                {tCommon("preview")}
+              </Button>
+            )}
+          </div>
+        </Dialog.Popup>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }

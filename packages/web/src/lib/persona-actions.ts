@@ -122,7 +122,18 @@ function errorText(res: PatchResult): string {
 
 function failure(res: PatchResult): InlineSaveResult {
   const error = errorText(res);
-  return isChangedElsewhere(res) ? { error, conflict: true } : { error };
+  if (isChangedElsewhere(res)) return { error, conflict: true };
+  const { status } = res.response;
+  if (status >= 500 || status === 429) return { error, again: true };
+  return refusesEmptyLine(res) ? { error, emptyLine: true } : { error };
+}
+
+/** The error on show is about a text that must not be empty (a name, a fact or
+ * claim just added). The schema's own words for it name no way out. */
+function refusesEmptyLine(res: PatchResult): boolean {
+  const detail = (res.error as { detail?: unknown } | undefined)?.detail;
+  const first = Array.isArray(detail) ? detail[0] : undefined;
+  return first?.type === "string_too_short" && first.input === "";
 }
 
 /** The version a PATCH stored and what it sent, or its error. */
