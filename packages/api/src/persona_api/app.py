@@ -74,6 +74,7 @@ from persona_api.mcp.fly_runtime import FlyPerTenantMCPRuntime
 from persona_api.mcp.runtime_config import FlyRuntimeConfig
 from persona_api.mcp.server import SAVE_RATE_LIMIT_KEY, mount_mcp_server, serve_mcp
 from persona_api.middleware.rate_limit import (
+    MESSAGE_CHECK,
     InMemoryRateLimitStore,
     PostgresRateLimitStore,
     RateLimiter,
@@ -864,7 +865,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 app.state.crisis_encoder_warmup = start_crisis_encoder_warmup(crisis_encoder)
         # R9-403: the same crisis check in front of the chat routes, before anything can refuse
         # a message. It shares the loop's encoder; a boot without a model has the word list.
-        app.state.crisis_help = CrisisHelp(rls_engine, encoder=crisis_encoder)
+        app.state.crisis_help = CrisisHelp(
+            rls_engine, limiter=app.state.rate_limiter, encoder=crisis_encoder
+        )
 
     # Spec K2 (T8d): the CONSUMER. Single-process deploy (D-08-5) ⇒ the durable A0
     # worker + A1 scheduler tick run as an in-process background task. Composes the
@@ -1381,6 +1384,7 @@ def _build_rate_limiter(config: APIConfig, rls_engine: Engine | None) -> RateLim
     else in-memory (dev/tests)."""
     per_endpoint = {
         "messages": config.rate_limit_messages,
+        MESSAGE_CHECK: 3 * config.rate_limit_messages,
         "runs": config.rate_limit_runs,
         "author": config.rate_limit_author,
         SAVE_RATE_LIMIT_KEY: config.rate_limit_messages,

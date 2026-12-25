@@ -6,6 +6,10 @@ through. :class:`CrisisHelp` is the same check for the doors in front of the loo
 first. A clear crisis gets the help text the loop would give, saved like any other exchange, with
 no turn, no model and no charge. ``None`` means the message is not a clear crisis, and the door
 goes on as before.
+
+The word list reads every message. The encoder is heavier, and here no other limit stands in front
+of it, so it has one per person. Over that limit the word list decides alone, and a message that
+goes on to its turn is scored there.
 """
 
 from __future__ import annotations
@@ -17,10 +21,12 @@ from persona.logging import get_logger
 from persona_runtime.safety_intercept import (
     InterceptAction,
     classify_before_turn,
+    classify_user_message,
     safe_completion,
 )
 
-from persona_api.errors import ConversationNotFoundError
+from persona_api.errors import ConversationNotFoundError, RateLimitExceededError
+from persona_api.middleware.rate_limit import MESSAGE_CHECK
 from persona_api.services import chat_service, persona_service
 from persona_api.services.chat_turn_sink import MessagesTurnSink
 
@@ -28,6 +34,7 @@ if TYPE_CHECKING:
     from persona_runtime.crisis_encoder import CrisisScorer
     from sqlalchemy import Engine
 
+    from persona_api.middleware.rate_limit import RateLimiter
     from persona_api.schemas import ChannelContext, ImageRef
 
 __all__ = ["CrisisHelp"]
@@ -44,55 +51,77 @@ class CrisisHelp:
 
     Args:
         rls_engine: The request engine.
+        limiter: Counts the messages the encoder scores here, per person.
         encoder: The app's one crisis encoder, the same the conversation loop has. ``None``
             leaves the word list.
     """
 
-    def __init__(self, rls_engine: Engine, *, encoder: CrisisScorer | None = None) -> None:
+    def __init__(
+        self, rls_engine: Engine, *, limiter: RateLimiter, encoder: CrisisScorer | None = None
+    ) -> None:
         self._engine = rls_engine
+        self._limiter = limiter
         self._encoder = encoder
         self._sink = MessagesTurnSink(rls_engine)
 
     async def answer(
         self,
         *,
+        user_id: str,
         conversation_id: str,
         message: str,
         channel: ChannelContext | None = None,
         images: list[ImageRef] | None = None,
     ) -> str | None:
         """The help text for a new message, or ``None`` when it is not a clear crisis."""
-        if not await self._is_clear_crisis(message):
+        if not await self._is_clear_crisis(message, user_id):
             return None
         return await asyncio.to_thread(
             self._respond, conversation_id, message, channel=channel, images=images
         )
 
     async def answer_edit(
-        self, *, conversation_id: str, message_id: str, message: str
+        self, *, user_id: str, conversation_id: str, message_id: str, message: str
     ) -> str | None:
         """The help text for an edited message. It takes the old message's place.
 
         If ``message_id`` is no longer the last message, the edit is saved as a new one.
         """
-        if not await self._is_clear_crisis(message):
+        if not await self._is_clear_crisis(message, user_id):
             return None
         return await asyncio.to_thread(self._respond, conversation_id, message, edit_of=message_id)
 
-    async def answer_retry(self, *, conversation_id: str, reply_id: str) -> str | None:
+    async def answer_retry(
+        self, *, user_id: str, conversation_id: str, reply_id: str
+    ) -> str | None:
         """The help text for a Retry. It takes the old reply's place.
 
         Only the last reply can be retried, so a Retry is about the last message. If
         ``reply_id`` is no longer the last reply, there is nothing to replace and nothing is saved.
         """
         message = await asyncio.to_thread(self._last_message, conversation_id)
-        if message is None or not await self._is_clear_crisis(message):
+        if message is None or not await self._is_clear_crisis(message, user_id):
             return None
         return await asyncio.to_thread(self._respond, conversation_id, message, retry_of=reply_id)
 
-    async def _is_clear_crisis(self, message: str) -> bool:
+    async def _is_clear_crisis(self, message: str, user_id: str) -> bool:
+        # The words first. They are cheap, and nothing about them can be used up or fail.
+        if classify_user_message(message).action is InterceptAction.HARD:
+            return True
+        if self._encoder is None or not await asyncio.to_thread(self._may_score, user_id):
+            return False
         verdict = await classify_before_turn(message, encoder=self._encoder)
         return verdict.action is InterceptAction.HARD
+
+    def _may_score(self, user_id: str) -> bool:
+        """Count this message for the encoder. ``False`` over the limit."""
+        try:
+            self._limiter.check(user_id, MESSAGE_CHECK)
+        except RateLimitExceededError:
+            return False
+        except Exception as exc:  # noqa: BLE001 - a counter that fails must not cost the help
+            _log.warning("a message was not counted ({kind})", kind=type(exc).__name__)
+        return True
 
     def _last_message(self, conversation_id: str) -> str | None:
         try:

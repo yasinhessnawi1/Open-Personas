@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from sqlalchemy import Engine
 
 __all__ = [
+    "MESSAGE_CHECK",
     "InMemoryRateLimitStore",
     "PostgresRateLimitStore",
     "RateLimitDecision",
@@ -39,6 +40,10 @@ __all__ = [
 ]
 
 _WINDOW_SECONDS = 60
+
+#: Messages scored by the crisis encoder in front of a turn (R9-403). Its own key: that check comes
+#: before the ``messages`` limit, and only the scoring stops here, never the message.
+MESSAGE_CHECK = "message_check"
 
 
 @runtime_checkable

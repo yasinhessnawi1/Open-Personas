@@ -455,6 +455,7 @@ async def post_message(
     byte-for-byte — T03/T13 regression invariants hold.
     """
     help_text = await request.app.state.crisis_help.answer(
+        user_id=user.id,
         conversation_id=conversation_id,
         message=body.content,
         channel=body.channel,
@@ -603,7 +604,7 @@ async def regenerate_message(
     supersedes a reply with nothing queued to replace it.
     """
     help_text = await request.app.state.crisis_help.answer_retry(
-        conversation_id=conversation_id, reply_id=assistant_message_id
+        user_id=user.id, conversation_id=conversation_id, reply_id=assistant_message_id
     )
     if help_text is not None:
         return _help_response(help_text)
@@ -658,7 +659,10 @@ async def edit_message(
     normal completed-turn shape; see ``chat_service._tail_target``).
     """
     help_text = await request.app.state.crisis_help.answer_edit(
-        conversation_id=conversation_id, message_id=message_id, message=body.content
+        user_id=user.id,
+        conversation_id=conversation_id,
+        message_id=message_id,
+        message=body.content,
     )
     if help_text is not None:
         return _help_response(help_text)

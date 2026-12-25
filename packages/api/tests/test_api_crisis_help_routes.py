@@ -31,8 +31,13 @@ from persona.approvals import DecisionType
 from persona.errors import CreditsExhaustedError
 from persona_api.approvals.resolver import ResolutionOutcome
 from persona_api.billing.messages import CREDITS_EXHAUSTED_DETAIL
-from persona_api.middleware.rate_limit import InMemoryRateLimitStore, RateLimiter
+from persona_api.middleware.rate_limit import (
+    MESSAGE_CHECK,
+    InMemoryRateLimitStore,
+    RateLimiter,
+)
 from persona_api.services.chat_turn_sink import MessagesTurnSink
+from persona_api.services.crisis_help import CrisisHelp
 from persona_runtime.safety_intercept import InterceptAction, safe_completion
 
 if TYPE_CHECKING:
@@ -307,6 +312,53 @@ def test_a_crisis_does_not_open_the_message_limit(
     assert refused.headers["X-RateLimit-Remaining"] == "0"
     assert refused.headers["Retry-After"] == "30"
     assert chat.loop.asked == [_ORDINARY]
+
+
+# -- the encoder's own limit -------------------------------------------------------------
+
+
+def _score_at_most(chat: Chat, patch: pytest.MonkeyPatch, times: int) -> None:
+    held = datetime(2026, 5, 28, 12, 0, 30, tzinfo=UTC)
+    limiter = RateLimiter(
+        InMemoryRateLimitStore(), per_endpoint={MESSAGE_CHECK: times}, clock=lambda: held
+    )
+    help_ = CrisisHelp(chat.state.rls_engine, limiter=limiter, encoder=_ENCODER)
+    patch.setattr(chat.state, "crisis_help", help_)
+
+
+def test_over_its_own_limit_the_check_reads_only_the_words(
+    chat: Chat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _score_at_most(chat, monkeypatch, 1)
+    _no_credits(chat, monkeypatch)  # no turn runs, so every score is one of this check
+
+    assert chat.send(_ORDINARY).status_code == 402
+    assert _ENCODER.scored == [_ORDINARY]
+
+    assert chat.send(_ORDINARY).status_code == 402
+    assert said(chat.send(_CRISIS)) == _HELP
+    assert _ENCODER.scored == [_ORDINARY]
+
+
+def test_a_message_the_check_did_not_score_is_scored_in_its_turn(
+    chat: Chat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _score_at_most(chat, monkeypatch, 0)
+
+    chat.send(CRISIS_FOR_THE_ENCODER)
+
+    assert chat.loop.verdicts == [InterceptAction.HARD]
+
+
+def test_a_counter_that_fails_does_not_cost_the_help(
+    chat: Chat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _fails(*_a: object) -> int:
+        raise RuntimeError("no database")
+
+    monkeypatch.setattr(InMemoryRateLimitStore, "incr", _fails)
+
+    assert said(chat.send(CRISIS_FOR_THE_ENCODER)) == _HELP
 
 
 def test_the_message_limit_comes_before_a_waiting_approval(
