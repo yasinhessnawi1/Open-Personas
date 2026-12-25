@@ -141,12 +141,18 @@ describe("startTask when no task was started (R9-430)", () => {
     expect((await startTask(carryOn()))?.message).toBe(
       messages.tasks.dispatchError,
     );
-    post.mockRejectedValue(new TypeError("fetch failed"));
-    expect(await startTask(carryOn())).toEqual({
+    const mayHaveStarted = {
       message: messages.tasks.dispatchUnknown,
       see: "tasks",
-    });
-    expect(logged).toHaveBeenCalledTimes(2);
+    };
+    post.mockRejectedValue(new TypeError("fetch failed"));
+    expect(await startTask(carryOn())).toEqual(mayHaveStarted);
+    // A proxy that gave up waiting does not know either.
+    for (const status of [502, 504]) {
+      post.mockResolvedValue(refused(status, "bad_gateway", ""));
+      expect(await startTask(carryOn())).toEqual(mayHaveStarted);
+    }
+    expect(logged).toHaveBeenCalledTimes(4);
     logged.mockRestore();
   });
 

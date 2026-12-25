@@ -2,7 +2,8 @@
 
 import { redirect, unstable_rethrow } from "next/navigation";
 import { getTranslations } from "next-intl/server";
-import { ApiError, unwrap } from "@/lib/api";
+import { unwrap } from "@/lib/api";
+import { isAnswerLost } from "@/lib/api/lost-answer";
 import { serverApi } from "@/lib/api/server";
 import { type Refusal, readRefusal } from "@/lib/refusal";
 
@@ -78,9 +79,9 @@ export async function startTask(
     if (refusal) return refusal;
     console.error("Could not start a task:", e);
     // Without an answer the task may be there all the same, and a second one costs again.
-    return e instanceof ApiError
-      ? { message: t("dispatchError") }
-      : { message: t("dispatchUnknown"), see: "tasks" };
+    return isAnswerLost(e)
+      ? { message: t("dispatchUnknown"), see: "tasks" }
+      : { message: t("dispatchError") };
   }
   // Spec W1 (D-W1-3): a one-off is an ad hoc task; its detail hosts the run as the worker
   // opens it, so the dialog lands there rather than on a run that does not exist yet.
