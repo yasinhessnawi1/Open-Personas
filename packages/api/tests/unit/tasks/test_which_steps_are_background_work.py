@@ -14,7 +14,13 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
-from persona.schedules import RecurrenceFreq, RecurrenceKind, RecurrencePattern, RecurrenceRule
+from persona.schedules import (
+    RecurrenceFreq,
+    RecurrenceKind,
+    RecurrencePattern,
+    RecurrenceRule,
+    Schedule,
+)
 from persona.tasks import (
     AutoRetry,
     Contract,
@@ -30,6 +36,7 @@ from persona_api.db.community import create_community_schema, ensure_owner, make
 from persona_api.db.models import personas as personas_t
 from persona_api.db.models import schedules as schedules_t
 from persona_api.schedules import ScheduleStore
+from persona_api.services import task_control_service
 from persona_api.services.schedule_create_service import create_user_schedule
 from persona_api.tasks import CheckpointStore, TaskLegHandler, TaskLegPayload, TaskStore
 from persona_api.tasks.scheduled_task_builders import build_backing_task
@@ -105,6 +112,16 @@ class _Runner:
         )
 
 
+class _Queue:
+    """Takes the first step of a retried task; the test runs it itself."""
+
+    def count_spent_attempts(self, **_: object) -> int:
+        return 0
+
+    def enqueue(self, **_: object) -> None:
+        return None
+
+
 class _House:
     def __init__(self, engine: Engine) -> None:
         self.engine = engine
@@ -146,8 +163,34 @@ class _House:
         self.tasks.start(_OWNER, task.id, now=_NOW)
         return task.id
 
-    async def step(self, task_id: str, trigger: ResumeTrigger) -> list[str]:
-        """Run one step; the reasons it was booked under."""
+    def booked_before(self, task_id: str) -> str:
+        """A booking for one time as it was stored before kinds were told apart."""
+        schedule = Schedule(
+            id=f"sched_{task_id}",
+            owner_id=_OWNER,
+            timezone="Europe/Oslo",
+            one_time_at=_NOW + timedelta(days=1),
+            target_job_type="task_scheduled_fire",
+            created_at=_NOW,
+            updated_at=_NOW,
+        )
+        self.schedules.create(schedule)
+        task = build_backing_task(
+            task_id=task_id,
+            owner_id=_OWNER,
+            persona_id=_PERSONA,
+            contract=Contract(goal="read the news"),
+            conversation_id=None,
+            schedule_id=schedule.id,
+            now=_NOW,
+            kind=TaskKind.STANDING,
+        )
+        self.tasks.create(task)
+        return task.id
+
+    async def step(self, task_id: str, trigger: ResumeTrigger, *, seq: int = 0) -> list[str]:
+        """Run step ``seq`` of the task; the reasons it was booked under."""
+        self.ledger.booked.clear()
         handler = TaskLegHandler(
             task_store=self.tasks,
             checkpoint_store=CheckpointStore(self.engine),
@@ -156,11 +199,13 @@ class _House:
             rls_engine=self.engine,
         )
         await handler.handle(
-            TaskLegPayload(task_id=task_id, predecessor_seq=None, trigger=trigger),
+            TaskLegPayload(
+                task_id=task_id, predecessor_seq=seq - 1 if seq else None, trigger=trigger
+            ),
             SimpleNamespace(owner_id=_OWNER, meter=lambda **_: None),  # type: ignore[arg-type]
         )
         # The key that keeps one step from being charged twice is the same for both reasons.
-        assert {key for _, key in self.ledger.booked} == {f"{task_id}:leg:0"}
+        assert {key for _, key in self.ledger.booked} == {f"{task_id}:leg:{seq}"}
         return [reason for reason, _ in self.ledger.booked]
 
 
@@ -230,9 +275,48 @@ async def test_what_set_the_step_going_decides(
 
 
 @pytest.mark.asyncio
-async def test_a_schedule_that_cannot_be_read_does_not_cost_the_charge(house: _House) -> None:
-    task_id = house.book(every_day=False)
+@pytest.mark.parametrize(
+    ("task_id", "booked"),
+    [("task_mine", _ASKED_FOR), ("itask_n1", _BACKGROUND)],
+    ids=["a booking of the person", "a task the persona started"],
+)
+async def test_a_one_time_task_from_before_kinds_were_told_apart(
+    house: _House, task_id: str, booked: str
+) -> None:
+    """Both are stored as standing with a one-time schedule; only one was asked for."""
+    assert await house.step(house.booked_before(task_id), _FIRE) == [booked]
+
+
+@pytest.mark.asyncio
+async def test_every_step_of_a_retried_routine_is_work_the_person_asked_for(
+    house: _House,
+) -> None:
+    """The second step is set going by the task itself, like one of a persona's own."""
+    failed = house.make(TaskKind.STANDING)
+    outcome = task_control_service.retry_task(
+        house.engine,
+        _OWNER,
+        house.tasks.fail(_OWNER, failed, now=_NOW),
+        now=_NOW,
+        queue=_Queue(),  # type: ignore[arg-type]
+    )
+    assert outcome.successor is not None
+    retried = outcome.successor.id
+    itself = ScheduledFire(schedule_id=f"self:{retried}", fire_time=_NOW)
+
+    assert await house.step(retried, UserDispatch(dispatched_at=_NOW)) == [_ASKED_FOR]
+    assert await house.step(retried, itself, seq=1) == [_ASKED_FOR]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("every_day", "booked"), [(False, _ASKED_FOR), (True, _BACKGROUND)], ids=["booking", "routine"]
+)
+async def test_a_schedule_that_cannot_be_read_does_not_cost_the_charge(
+    house: _House, every_day: bool, booked: str
+) -> None:
+    task_id = house.book(every_day=every_day)
     with house.engine.begin() as conn:
         conn.execute(update(schedules_t).values(timezone="Nowhere/Land"))
 
-    assert await house.step(task_id, _FIRE) == [_ASKED_FOR]
+    assert await house.step(task_id, _FIRE) == [booked]

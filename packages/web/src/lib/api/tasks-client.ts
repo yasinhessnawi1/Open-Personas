@@ -17,7 +17,7 @@ export interface TaskSummary {
   task_id: string;
   persona_id: string;
   goal: string;
-  /** `standing` (confirmed, usually scheduled) or `ad_hoc` (a one-off; Spec W1). */
+  /** `standing` (goes on by itself) or `ad_hoc` (a one-off); the schedule decides, if any. */
   kind: string;
   status: string; // just_created | progressing | waiting_on_user | scheduled | paused | completed | failed | cancelled
   paused: boolean;

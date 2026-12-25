@@ -41,6 +41,7 @@ if TYPE_CHECKING:
 __all__ = [
     "BACKGROUND_STEP_REASON",
     "LEDGER_GROUPS",
+    "PERSONA_STARTED_PREFIX",
     "STEP_REASON",
     "LedgerGroup",
     "Month",
@@ -55,6 +56,10 @@ __all__ = [
 #: The ledger reason of a task step the person asked for, and of one that ran by itself.
 STEP_REASON: Final = "task_leg"
 BACKGROUND_STEP_REASON: Final = "task_leg_background"
+
+#: How the id of a task begins that came from a persona's own suggestion. Such a task is booked
+#: for one time too, so only its id tells it from a booking the person made.
+PERSONA_STARTED_PREFIX: Final = "itask_"
 
 #: What :attr:`SourceSpend.cost_basis` says when the rows of one source were priced differently.
 _MIXED_BASIS: Final = "mixed"
@@ -238,21 +243,23 @@ def is_background_step(
 ) -> bool:
     """Whether this step of ``task`` is work nobody asked for at that moment.
 
-    A step the person set going (their answer, their dispatch, Resume) never is. Any other is
-    when the task goes on by itself: it is standing, or it was booked once and has since been
-    edited into a routine, which leaves its kind as it was. Only for such a booking is the
-    schedule read.
+    A step the person set going (their answer, their dispatch, Resume) never is. For any other
+    the schedule decides, since an edit in the calendar changes that and not the task's kind,
+    and a booking made before kinds were told apart is standing: a routine is background work,
+    a booking for one time is not. The kind decides where there is no schedule (a watch), and
+    for a task a persona started by itself, which runs once like a booking.
     """
     if isinstance(trigger, (UserReply, UserDispatch, Revived)):
         return False
-    if task.kind is TaskKind.STANDING:
+    standing = task.kind is TaskKind.STANDING
+    if standing and task.id.startswith(PERSONA_STARTED_PREFIX):
         return True
     if task.schedule_id is None or schedules is None:
-        return False
+        return standing
     try:
         schedule = schedules.get(task.owner_id, task.schedule_id)
     except ScheduleNotFoundError:
-        return False
+        return standing
     return schedule.recurrence is not None
 
 

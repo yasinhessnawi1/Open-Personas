@@ -55,6 +55,7 @@ from persona.tasks import Contract, Task, TaskKind, TaskState, WaitKind
 
 from persona_api.approvals.cadence import MessagePriority
 from persona_api.schedules.reschedule import propose_reschedule
+from persona_api.services.background_limit import PERSONA_STARTED_PREFIX
 from persona_api.tasks.scheduled_fire import TASK_SCHEDULED_FIRE_JOB_TYPE
 
 if TYPE_CHECKING:
@@ -82,7 +83,7 @@ _log = get_logger("api.initiative.delivery")
 
 def implicit_task_id(notice_id: str) -> str:
     """The deterministic implicit-task id — one notice, one task (replay-safe)."""
-    return f"itask_{notice_id}"
+    return f"{PERSONA_STARTED_PREFIX}{notice_id}"
 
 
 def _implicit_schedule_id(notice_id: str) -> str:

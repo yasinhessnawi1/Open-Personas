@@ -1659,7 +1659,8 @@ class TaskSummaryOut(_Output):
     task_id: str
     persona_id: str
     goal: str
-    #: ``standing`` (confirmed, usually scheduled) or ``ad_hoc`` (a one-off; Spec W1, D-W1-2).
+    #: ``standing`` (goes on by itself) or ``ad_hoc`` (a one-off; Spec W1, D-W1-2). With a
+    #: schedule, that says which: it can be edited, the task's stored kind cannot.
     kind: str
     status: str  # IntrospectionStatus (just_created/progressing/waiting_on_user/scheduled/…)
     paused: bool

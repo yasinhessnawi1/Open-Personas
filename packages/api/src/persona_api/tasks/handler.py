@@ -60,6 +60,7 @@ from persona.tasks import (
     Revived,
     ScheduledFire,
     SpendKind,
+    TaskKind,
     TaskState,
     UserReply,
     WaitKind,
@@ -813,7 +814,7 @@ class TaskLegHandler:
             if credits_policy is not None and rls_engine is not None
             else None
         )
-        # Only a task booked once is ever looked up: it may have been edited into a routine.
+        # Whether a task repeats is read off its schedule, which an edit changes.
         self._schedules = ScheduleStore(rls_engine) if rls_engine is not None else None
 
     def _billing_enabled(self) -> bool:
@@ -822,8 +823,8 @@ class TaskLegHandler:
     def _ledger_reason(self, task: Task, trigger: ResumeTrigger) -> str:
         """Which ledger reason this step is booked under: asked for, or background work.
 
-        A schedule that cannot be read never costs the charge: the step is then booked as
-        what the task was made for, one piece of work the person asked for.
+        A schedule that cannot be read never costs the charge: the step is then booked by
+        the kind the task was made with.
         """
         try:
             background = is_background_step(task, trigger, schedules=self._schedules)
@@ -833,7 +834,7 @@ class TaskLegHandler:
                 tid=task.id,
                 err=str(exc),
             )
-            background = False
+            background = task.kind is TaskKind.STANDING
         return BACKGROUND_STEP_REASON if background else STEP_REASON
 
     async def _bill_leg(

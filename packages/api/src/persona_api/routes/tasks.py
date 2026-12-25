@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 from fastapi import APIRouter, Depends, HTTPException, Request
 from persona.errors import ScheduleNotFoundError, TaskNotFoundError
 from persona.logging import get_logger
-from persona.tasks import TaskState, format_micros, is_terminal
+from persona.tasks import TaskKind, TaskState, format_micros, is_terminal
 from persona.tasks.reader import IntrospectionStatus, project_task_state, summarise_task
 from persona.tasks.reports import (
     build_cancellation_summary,
@@ -35,6 +35,7 @@ from persona_api.approvals.budget import (
 from persona_api.auth import AuthenticatedUser, get_current_user
 from persona_api.db.engine import rls_connection
 from persona_api.db.models import audit_log as audit_log_t
+from persona_api.db.models import schedules as schedules_t
 from persona_api.db.models import task_checkpoints as checkpoints_t
 from persona_api.errors import WorkBriefTooLongError
 from persona_api.jobs.queue import JobQueue
@@ -151,14 +152,46 @@ def _clean_list(values: Iterable[str]) -> list[str]:
     return [_clean(v) for v in values]
 
 
+def _shown_kinds(engine: Engine, owner_id: str, tasks: Iterable[Task]) -> dict[str, str]:
+    """The kind each task is shown with: with a schedule, whether that repeats (R9-094).
+
+    A task keeps the kind it was made with, but the person can edit its schedule: a booking for
+    one time changed to every day is no longer a one-off. In ONE query, like the stuck causes.
+    """
+    tasks = list(tasks)
+    schedule_ids = [t.schedule_id for t in tasks if t.schedule_id is not None]
+    repeats: dict[str, bool] = {}
+    if schedule_ids:
+        with rls_connection(engine, owner_id) as conn:
+            rows = conn.execute(
+                select(schedules_t.c.id, schedules_t.c.recurrence).where(
+                    schedules_t.c.owner_id == owner_id, schedules_t.c.id.in_(schedule_ids)
+                )
+            ).all()
+        repeats = {r.id: r.recurrence is not None for r in rows}
+    return {
+        t.id: (
+            (TaskKind.STANDING if repeats[t.schedule_id] else TaskKind.AD_HOC)
+            if t.schedule_id in repeats
+            else t.kind
+        ).value
+        for t in tasks
+    }
+
+
 def _summary(
-    task: Task, budget: BudgetEnforcer, owner_id: str, *, stuck_cause: str | None = None
+    task: Task,
+    budget: BudgetEnforcer,
+    owner_id: str,
+    *,
+    kind: str,
+    stuck_cause: str | None = None,
 ) -> TaskSummaryOut:
     return TaskSummaryOut(
         task_id=task.id,
         persona_id=task.persona_id,
         goal=task.contract.goal,
-        kind=task.kind.value,
+        kind=kind,
         status=summarise_task(task).status.value,
         paused=task.paused,
         spent_micros=task.ledger.total_micros,
@@ -256,7 +289,10 @@ async def list_tasks(
     # the stuck subset carries a cause at list level (A6-D-5) — derived in ONE query, not N.
     stuck_ids = [t.id for t in tasks if summarise_task(t).status in _STUCK_STATUSES]
     causes = _stuck_causes(engine, user.id, stuck_ids)
-    return [_summary(t, budget, user.id, stuck_cause=causes.get(t.id)) for t in tasks]
+    kinds = _shown_kinds(engine, user.id, tasks)
+    return [
+        _summary(t, budget, user.id, kind=kinds[t.id], stuck_cause=causes.get(t.id)) for t in tasks
+    ]
 
 
 @router.get("/{task_id}", response_model=TaskDetailOut)
@@ -286,7 +322,7 @@ async def get_task(
         persona_id=task.persona_id,
         goal=contract.goal,
         scope=contract.scope,
-        kind=task.kind.value,
+        kind=_shown_kinds(engine, user.id, [task])[task.id],
         status=view.status.value,
         paused=task.paused,
         grants=[
