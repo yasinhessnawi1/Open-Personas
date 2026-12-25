@@ -908,6 +908,27 @@ To turn it off, set the flag to false and restart. An access token works until i
 a day), also after the person takes the access back in Clerk, so the flag is the fast way to stop
 everyone.
 
+## Shared personas
+
+An owner shares a persona with named people through a one-time link. Each of them uses it from
+Claude with their own account and has a copy with memories of their own. Off until
+`PERSONA_API_SHARED_PERSONAS_ENABLED=true` in `api.env`; the routes answer 404 while it is off.
+
+1. Turn on the Claude connector first (above): it is the only place a member can use the persona.
+2. Migrate to 074 or later, and deploy the api, the voice service and the web app of the same
+   release. The voice service reads a column that 074 adds, so migrate before it restarts.
+3. Set the flag and restart the api. The web app shows sharing as soon as the api answers.
+
+With it on, everyone who uses the connector, also with their own personas, must once have answered
+the web app's question about sensitive information. Someone who never did reads that in Claude.
+
+To turn it off, set the flag to false and restart: members can no longer use shared personas, and
+nothing is deleted. Memberships work again when it is turned back on. To end one for good, the
+owner removes the person or stops sharing.
+
+Going back below 074 closes every copy: members keep what they told it, and who shared with whom
+is lost. A copy then shows in its member's list, with its name and the role "No longer shared".
+
 ## Sizing and the host profile
 
 `hosts/oracle.env` holds every size: the memory budget (12 GB with 3.5 GB kept free of

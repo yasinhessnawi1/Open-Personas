@@ -1,0 +1,328 @@
+"""Who may use a shared persona: starting, inviting, joining and ending it."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import pytest
+from persona.errors import PersonaNotFoundError
+from persona_api.errors import (
+    InviteInvalidError,
+    OwnInviteError,
+    SensitiveDataAnswerRequiredError,
+    SharedPersonaNotFoundError,
+    ShareLimitError,
+)
+from persona_api.services import persona_service
+from persona_api.services import shared_persona_service as service
+
+sys.path.insert(0, str(Path(__file__).parent))
+from _shared_seed import (  # noqa: E402
+    MEMBER,
+    MEMBERS_OWN,
+    OTHER,
+    OWNER,
+    PERSONA,
+    make_engine,
+    run,
+    scalar,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+    from sqlalchemy import Engine
+
+
+@pytest.fixture
+def engine(tmp_path: Path) -> Iterator[Engine]:
+    found = make_engine(tmp_path)
+    yield found
+    found.dispose()
+
+
+def _invite(engine: Engine) -> str:
+    service.start_sharing(engine, owner_id=OWNER, persona_id=PERSONA, owner_name="Ada")
+    return service.create_invite(engine, owner_id=OWNER, persona_id=PERSONA).token
+
+
+def _join(engine: Engine, user: str = MEMBER, name: str = "Bo") -> str:
+    return service.accept_invite(engine, token=_invite(engine), user_id=user, member_name=name)
+
+
+def _share(engine: Engine) -> service.PersonaShare:
+    found = service.share_of(engine, owner_id=OWNER, persona_id=PERSONA)
+    assert found is not None
+    return found
+
+
+# --- the owner ------------------------------------------------------------------------------
+
+
+def test_the_owner_sees_the_name_and_the_day_and_nothing_else(engine: Engine) -> None:
+    copy_id = _join(engine)
+    share = _share(engine)
+    [member] = share.model_dump()["members"]
+    assert set(member) == {"id", "name", "joined_at"}
+    assert member["name"] == "Bo"
+    shown = share.model_dump_json()
+    assert MEMBER not in shown
+    assert copy_id not in shown
+
+
+@pytest.mark.parametrize("stranger", [MEMBER, OTHER])
+def test_nobody_else_can_share_look_or_invite(engine: Engine, stranger: str) -> None:
+    _join(engine)
+    mine = {"owner_id": stranger, "persona_id": PERSONA}
+    with pytest.raises(PersonaNotFoundError):
+        service.start_sharing(engine, **mine, owner_name="x")
+    with pytest.raises(PersonaNotFoundError):
+        service.share_of(engine, **mine)
+    with pytest.raises(PersonaNotFoundError):
+        service.stop_sharing(engine, **mine)
+    with pytest.raises(SharedPersonaNotFoundError):
+        service.create_invite(engine, **mine)
+    with pytest.raises(SharedPersonaNotFoundError):
+        service.remove_member(engine, **mine, membership_id=_share(engine).members[0].id)
+    assert len(_share(engine).members) == 1
+
+
+def test_a_copy_cannot_be_shared_onward(engine: Engine) -> None:
+    copy_id = _join(engine)
+    with pytest.raises(PersonaNotFoundError):
+        service.start_sharing(engine, owner_id=MEMBER, persona_id=copy_id, owner_name="Bo")
+
+
+def test_one_owner_cannot_remove_from_or_cancel_in_anothers_share(engine: Engine) -> None:
+    _join(engine)
+    token = service.create_invite(engine, owner_id=OWNER, persona_id=PERSONA)
+    member = _share(engine).members[0].id
+    service.start_sharing(engine, owner_id=MEMBER, persona_id=MEMBERS_OWN, owner_name="Bo")
+    theirs = {"owner_id": MEMBER, "persona_id": MEMBERS_OWN}
+    service.remove_member(engine, **theirs, membership_id=member)
+    service.cancel_invite(engine, **theirs, invite_id=token.id)
+    assert len(_share(engine).members) == 1
+    assert len(_share(engine).invites) == 1
+
+
+def test_sharing_again_changes_the_name_and_keeps_the_share(engine: Engine) -> None:
+    _join(engine)
+    before = _share(engine)
+    after = service.start_sharing(engine, owner_id=OWNER, persona_id=PERSONA, owner_name="Ada L")
+    assert after.owner_name == "Ada L"
+    assert (after.share_id, after.members) == (before.share_id, before.members)
+
+
+def test_open_invites_are_capped(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(service, "MAX_OPEN_INVITES", 1)
+    _invite(engine)
+    with pytest.raises(ShareLimitError):
+        service.create_invite(engine, owner_id=OWNER, persona_id=PERSONA)
+
+
+# --- the invite -----------------------------------------------------------------------------
+
+
+def test_the_token_is_stored_as_a_hash_only(engine: Engine) -> None:
+    token = _invite(engine)
+    assert len(token) >= 43  # noqa: PLR2004 - 256 bits in base64
+    stored = str(scalar(engine, "SELECT token_hash FROM persona_share_invites"))
+    assert token not in stored
+    assert "token" not in _share(engine).model_dump()["invites"][0]
+
+
+def test_wrong_used_canceled_and_expired_read_the_same(engine: Engine) -> None:
+    used = _invite(engine)
+    service.accept_invite(engine, token=used, user_id=MEMBER, member_name="Bo")
+    canceled = service.create_invite(engine, owner_id=OWNER, persona_id=PERSONA)
+    service.cancel_invite(engine, owner_id=OWNER, persona_id=PERSONA, invite_id=canceled.id)
+    expired = _invite(engine)
+    run(engine, "UPDATE persona_share_invites SET expires_at = '2020-01-01 00:00:00.000000'")
+    answers = set()
+    for token in ("wrong", used, canceled.token, expired):
+        with pytest.raises(InviteInvalidError) as looked:
+            service.look_at_invite(engine, token=token, user_id=OTHER)
+        with pytest.raises(InviteInvalidError) as accepted:
+            service.accept_invite(engine, token=token, user_id=OTHER, member_name="x")
+        for refused in (looked, accepted):
+            answers.add((refused.value.message, str(refused.value.context)))
+    assert len(answers) == 1
+    assert len(_share(engine).members) == 1
+
+
+def test_looking_says_what_it_is_and_changes_nothing(engine: Engine) -> None:
+    token = _invite(engine)
+    for _ in range(2):
+        seen = service.look_at_invite(engine, token=token, user_id=MEMBER)
+    assert seen.model_dump() == {
+        "persona_name": "Astrid",
+        "persona_role": "guide",
+        "shared_by": "Ada",
+        "already_joined": False,
+    }
+    assert _share(engine).members == []
+    assert len(_share(engine).invites) == 1
+
+
+def test_an_invite_lets_one_person_in(engine: Engine) -> None:
+    token = _invite(engine)
+    copy_id = service.accept_invite(engine, token=token, user_id=MEMBER, member_name="Bo")
+    with pytest.raises(InviteInvalidError):
+        service.accept_invite(engine, token=token, user_id=OTHER, member_name="Cy")
+    # The same person again: a lost answer or a double click.
+    again = service.accept_invite(engine, token=token, user_id=MEMBER, member_name="Bo")
+    assert again == copy_id
+    assert service.look_at_invite(engine, token=token, user_id=MEMBER).already_joined
+
+
+def test_a_member_does_not_use_up_somebody_elses_invite(engine: Engine) -> None:
+    _join(engine)
+    second = service.create_invite(engine, owner_id=OWNER, persona_id=PERSONA).token
+    service.accept_invite(engine, token=second, user_id=MEMBER, member_name="Bo")
+    service.accept_invite(engine, token=second, user_id=OTHER, member_name="Cy")
+    assert [m.name for m in _share(engine).members] == ["Bo", "Cy"]
+
+
+def test_the_owner_cannot_use_their_own_invite_up(engine: Engine) -> None:
+    token = _invite(engine)
+    with pytest.raises(OwnInviteError):
+        service.look_at_invite(engine, token=token, user_id=OWNER)
+    with pytest.raises(OwnInviteError):
+        service.accept_invite(engine, token=token, user_id=OWNER, member_name="x")
+    assert len(_share(engine).invites) == 1
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param("sensitive_data_consent = NULL", id="never asked"),
+        pytest.param("sensitive_data_consent_version = 'older'", id="an older wording"),
+    ],
+)
+def test_joining_needs_an_answer_about_sensitive_information(engine: Engine, answer: str) -> None:
+    token = _invite(engine)
+    run(engine, f"UPDATE users SET {answer} WHERE id = :u", u=MEMBER)
+    with pytest.raises(SensitiveDataAnswerRequiredError):
+        service.accept_invite(engine, token=token, user_id=MEMBER, member_name="Bo")
+    assert len(_share(engine).invites) == 1, "the invite is still good once they answered"
+
+
+def test_members_are_capped_and_the_invite_survives(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(service, "MAX_MEMBERS", 0)
+    with pytest.raises(ShareLimitError):
+        _join(engine)
+    assert len(_share(engine).invites) == 1
+
+
+# --- the copy -------------------------------------------------------------------------------
+
+
+def test_a_copy_is_not_one_of_the_members_own_personas(engine: Engine) -> None:
+    copy_id = _join(engine)
+    own = persona_service.list_personas(rls_engine=engine, limit=50, offset=0)
+    assert copy_id not in {row["id"] for row in own}
+    with pytest.raises(PersonaNotFoundError):
+        persona_service.get_persona(rls_engine=engine, persona_id=copy_id)
+    assert scalar(engine, "SELECT initiative_dial FROM personas WHERE id = :p", p=copy_id) == "off"
+
+
+def test_each_person_lists_their_own_copies_only(engine: Engine) -> None:
+    copy_id = _join(engine)
+    [mine] = service.list_shared_with(engine, user_id=MEMBER)
+    assert (mine.id, mine.active, mine.shared_by, mine.name) == (copy_id, True, "Ada", "Astrid")
+    assert mine.share_id == _share(engine).share_id
+    assert service.list_shared_with(engine, user_id=OTHER) == []
+    assert service.list_shared_with(engine, user_id=OWNER) == []
+
+
+# --- ending it ------------------------------------------------------------------------------
+
+
+def _remember(engine: Engine, copy_id: str) -> None:
+    for kind in ("identity", "self_facts", "worldview", "episodic"):
+        run(engine, "INSERT INTO memory_chunks VALUES (:k, :p, :k, 'x')", k=kind, p=copy_id)
+
+
+def _kinds(engine: Engine, copy_id: str) -> str:
+    return str(
+        scalar(
+            engine, "SELECT group_concat(kind) FROM memory_chunks WHERE persona_id = :p", p=copy_id
+        )
+    )
+
+
+@pytest.mark.parametrize("how", ["removed", "left", "stopped", "erased"])
+def test_an_ended_copy_keeps_the_members_words_and_nothing_of_the_owners(
+    engine: Engine, how: str
+) -> None:
+    copy_id = _join(engine)
+    other_copy = _join(engine, OTHER, "Cy")
+    _remember(engine, copy_id)
+    _remember(engine, other_copy)
+    owners = {"owner_id": OWNER, "persona_id": PERSONA}
+    if how == "removed":
+        first = _share(engine).members[0]
+        service.remove_member(engine, **owners, membership_id=first.id)
+    elif how == "left":
+        service.leave(engine, user_id=MEMBER, copy_id=copy_id)
+    elif how == "stopped":
+        service.stop_sharing(engine, **owners)
+    else:
+        assert service.end_sharing_of(engine, **owners) == {
+            "shares": 1,
+            "copies": 2,
+            "memberships": 0,
+        }
+    document = str(scalar(engine, "SELECT yaml FROM personas WHERE id = :p", p=copy_id))
+    assert "harbour" not in document
+    assert _kinds(engine, copy_id) == "episodic"
+    [mine] = service.list_shared_with(engine, user_id=MEMBER)
+    assert (mine.active, mine.name, mine.shared_by) == (False, "Astrid", None)
+    everyone_out = how in ("stopped", "erased")
+    assert _kinds(engine, other_copy) == (
+        "episodic" if everyone_out else "identity,self_facts,worldview,episodic"
+    )
+    assert scalar(engine, "SELECT count(*) FROM persona_shares") == (0 if everyone_out else 1)
+    if everyone_out:
+        assert scalar(engine, "SELECT count(*) FROM persona_share_invites") == 0
+
+
+def test_only_the_member_can_leave(engine: Engine) -> None:
+    copy_id = _join(engine)
+    for someone in (OWNER, OTHER):
+        with pytest.raises(SharedPersonaNotFoundError):
+            service.leave(engine, user_id=someone, copy_id=copy_id)
+    with pytest.raises(SharedPersonaNotFoundError):
+        service.leave(engine, user_id=MEMBER, copy_id=MEMBERS_OWN)
+    assert len(_share(engine).members) == 1
+
+
+def test_a_removed_person_cannot_come_back_with_the_old_link(engine: Engine) -> None:
+    token = _invite(engine)
+    service.accept_invite(engine, token=token, user_id=MEMBER, member_name="Bo")
+    service.remove_member(
+        engine, owner_id=OWNER, persona_id=PERSONA, membership_id=_share(engine).members[0].id
+    )
+    with pytest.raises(InviteInvalidError):
+        service.accept_invite(engine, token=token, user_id=MEMBER, member_name="Bo")
+
+
+def test_coming_back_with_a_new_invite_returns_the_old_copy(engine: Engine) -> None:
+    copy_id = _join(engine)
+    _remember(engine, copy_id)
+    service.leave(engine, user_id=MEMBER, copy_id=copy_id)
+    assert _join(engine) == copy_id
+    assert _kinds(engine, copy_id) == "episodic"
+    assert scalar(engine, "SELECT shared_revision FROM personas WHERE id = :p", p=copy_id) == ""
+
+
+def test_a_copy_being_erased_ends_its_membership(engine: Engine) -> None:
+    copy_id = _join(engine)
+    for expected in (1, 0):  # and again, as a resumed erasure does
+        ended = service.end_sharing_of(engine, owner_id=MEMBER, persona_id=copy_id)
+        assert ended == {"shares": 0, "copies": 0, "memberships": expected}
+    assert _share(engine).members == []

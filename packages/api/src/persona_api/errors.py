@@ -67,6 +67,12 @@ __all__ = [
     "MCPRuntimeCapacityError",
     "MCPServerNotFoundError",
     "MemoryNodeNotFoundError",
+    "InviteInvalidError",
+    "OwnInviteError",
+    "SensitiveDataAnswerRequiredError",
+    "ShareLimitError",
+    "SharedPersonaNotFoundError",
+    "SharingEndedError",
     "PersonaChangedElsewhereError",
     "MCPServerValidationError",
     "ModelBackendUnavailableError",
@@ -327,6 +333,34 @@ class PersonaChangedElsewhereError(PersonaError):
     editor's whole document would write over that change. Nothing is written; the editor
     keeps the user's edits and offers to reload. ``context`` carries the persona ``id``.
     """
+
+
+class InviteInvalidError(PersonaError):
+    """An invite to a shared persona cannot be used (→ 404).
+
+    One answer for a token that is wrong, used, canceled or expired, so nobody learns which of
+    them they hold.
+    """
+
+
+class OwnInviteError(PersonaError):
+    """The owner of a shared persona opened their own invite (→ 409)."""
+
+
+class SensitiveDataAnswerRequiredError(PersonaError):
+    """The person has not answered the question about sensitive information (→ 409)."""
+
+
+class ShareLimitError(PersonaError):
+    """A shared persona has as many members or open invites as it can (→ 409)."""
+
+
+class SharedPersonaNotFoundError(PersonaError):
+    """No share, or no copy, of this person's with that id (→ 404)."""
+
+
+class SharingEndedError(PersonaError):
+    """A turn was asked of a copy whose sharing has ended. The Claude connector answers it."""
 
 
 class MemoryNodeNotFoundError(PersonaError):
@@ -732,6 +766,39 @@ def register_exception_handlers(app: FastAPI) -> None:
                 exc.message or "this persona changed somewhere else after it was loaded",
                 exc.context,
             ),
+        )
+
+    @app.exception_handler(InviteInvalidError)
+    async def _invite_404(_: Request, exc: InviteInvalidError) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_404_NOT_FOUND,
+            content=_body("invite_invalid", exc.message, {}),
+        )
+
+    @app.exception_handler(SharedPersonaNotFoundError)
+    async def _shared_404(_: Request, exc: SharedPersonaNotFoundError) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_404_NOT_FOUND,
+            content=_body("shared_persona_not_found", exc.message, {}),
+        )
+
+    @app.exception_handler(OwnInviteError)
+    async def _own_invite_409(_: Request, exc: OwnInviteError) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT, content=_body("own_invite", exc.message, {})
+        )
+
+    @app.exception_handler(ShareLimitError)
+    async def _share_limit_409(_: Request, exc: ShareLimitError) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT, content=_body("share_limit", exc.message, {})
+        )
+
+    @app.exception_handler(SensitiveDataAnswerRequiredError)
+    async def _answer_first_409(_: Request, exc: SensitiveDataAnswerRequiredError) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content=_body("sensitive_data_answer_required", exc.message, {}),
         )
 
     @app.exception_handler(MemoryNodeNotFoundError)
