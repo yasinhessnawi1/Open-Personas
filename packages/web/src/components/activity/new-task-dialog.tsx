@@ -49,7 +49,7 @@ export interface NewTaskPersona {
 /** The dispatch server action (the /runs `startTask` door), passed down from a
  * server page — same pattern as `NewTaskForm` — so this client component never
  * imports server-only modules. */
-export type NewTaskAction = (formData: FormData) => void | Promise<void>;
+export type NewTaskAction = (formData: FormData) => Promise<string | undefined>;
 
 function SubmitButton({ disabled }: { disabled: boolean }) {
   const { pending } = useFormStatus();
@@ -120,8 +120,14 @@ function DialogBody({
     }
   }
 
+  // R9-363: a refusal comes back as a sentence; the dialog stays open with the goal in it.
+  async function startNow(formData: FormData) {
+    setError(null);
+    setError((await action(formData)) ?? null);
+  }
+
   return (
-    <form action={action} className="flex flex-col gap-4 px-6 pt-4">
+    <form action={startNow} className="flex flex-col gap-4 px-6 pt-4">
       <div className="flex flex-col gap-1.5">
         <label htmlFor="nt-goal" className="text-sm font-medium">
           {t("goalLabel")}

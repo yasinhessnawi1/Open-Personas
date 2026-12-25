@@ -127,6 +127,7 @@ from persona_api.services.origination_delivery import ChannelDeliverers
 from persona_api.services.runtime_factory import RuntimeFactory
 from persona_api.services.turn_log_writer import PostgresTurnLogWriter
 from persona_api.services.verb_service_composition import build_conversational_verb_services
+from persona_api.services.worker_gate import TASK_LEG_WORK, worker_gate
 from persona_api.storage import build_file_storage
 
 if TYPE_CHECKING:
@@ -320,6 +321,11 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         if rls_engine is not None:
             memory_backend = PostgresBackend(engine=rls_engine, embedder=app.state.embedder)
     app.state.rls_engine = rls_engine
+    # R9-363: the task page's own actions (new task, pickup, reply, resume, retry) ask this
+    # right before they queue a leg, and refuse plainly when no live worker would run it.
+    app.state.task_leg_gate = (
+        worker_gate(rls_engine, TASK_LEG_WORK) if rls_engine is not None else None
+    )
     app.state.admin_engine = admin_engine
     # R9-284: the engine an erasure works on. It must see every row the persona left behind,
     # which persona_app cannot once the persona row is gone: the persona_platform engine on
