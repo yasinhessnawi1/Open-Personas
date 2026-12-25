@@ -1,4 +1,4 @@
-"""Everything a person can do in the app has a stated place in MCP, and the list is true.
+"""Everything this API lets a person do has a stated place in MCP, and the list is true.
 
 The operations come from the app itself, the persona's tools from the registry that decides what a
 model can reach, and the MCP tools from the server the app runs. Nothing is compared with a file.
@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
 
 import pytest
+from fastapi.routing import APIRoute
 from persona.tools._factory import SELF_KNOWLEDGE_TOOLS
 from persona.tools.catalog import known_tool_names
 from persona_api.app import create_app
@@ -23,6 +24,7 @@ from persona_api.mcp.server import _build_server
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable
 
+    from fastapi import FastAPI
     from mcp.types import Tool
 
 _HTTP_METHODS = {"get", "post", "put", "patch", "delete", "head", "options", "trace"}
@@ -30,9 +32,15 @@ _WHERE = "packages/api/src/persona_api/mcp/parity.py"
 
 
 @pytest.fixture(scope="module")
-def operations() -> set[str]:
+def app() -> FastAPI:
+    """The app before it starts, so without the webhooks of the chat platforms."""
+    return create_app(APIConfig(edition=Edition.community))
+
+
+@pytest.fixture(scope="module")
+def operations(app: FastAPI) -> set[str]:
     """``METHOD /path`` of every operation the app has."""
-    paths = create_app(APIConfig(edition=Edition.community)).openapi()["paths"]
+    paths = app.openapi()["paths"]
     return {f"{m.upper()} {p}" for p, item in paths.items() for m in item if m in _HTTP_METHODS}
 
 
@@ -121,6 +129,16 @@ def test_every_operation_of_the_app_has_exactly_one_place(operations: set[str]) 
         list_name="OPERATIONS",
     )
     assert not problems, _show(problems)
+
+
+def test_no_operation_hides_from_the_list(app: FastAPI) -> None:
+    """A route kept out of the OpenAPI document would pass the test above unseen."""
+    routes = [r for r in app.routes if isinstance(r, APIRoute)]
+    assert routes
+    hidden = [
+        f"{r.path}: is not in the OpenAPI document" for r in routes if not r.include_in_schema
+    ]
+    assert not hidden, _show(hidden)
 
 
 def test_every_builtin_tool_of_a_persona_has_exactly_one_place() -> None:
