@@ -17,6 +17,7 @@ import {
 } from "@/components/tasks/hand-off-attachments";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
+import { backgroundWorkRefusal } from "@/lib/api/background-work";
 import { createSchedule } from "@/lib/api/schedule-client";
 import { cn } from "@/lib/utils";
 
@@ -114,8 +115,8 @@ function DialogBody({
         attachments: files.refs,
       });
       router.push(`/activity/tasks/${encodeURIComponent(result.task_id)}`);
-    } catch {
-      setError(t("scheduleError"));
+    } catch (e) {
+      setError(backgroundWorkRefusal(e) ?? t("scheduleError"));
       setBusy(false);
     }
   }

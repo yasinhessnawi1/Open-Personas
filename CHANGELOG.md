@@ -169,7 +169,7 @@ Per-spec entries are added by the close-out phase of each spec.
   first words of your first message instead of staying untitled. Editing your first message
   now renames the conversation through the same job, from your new wording. Self-hosters:
   titles now come only from the background job worker, so an install on
-  `PERSONA_COMMUNITY_DB_MODE=legacy-sqlite` (no job queue), or with
+  `PERSONA_COMMUNITY_DB_MODE=legacy-sqlite` (no job worker), or with
   `PERSONA_API_IN_PROCESS_WORKER=false` and no separate worker, gets no conversation titles.
 - **Tool and capability suggestions use your plan's models, and paid plans pay what they
   cost (R9-339).** The suggestions on the persona page ran on a paid frontier model for
@@ -335,6 +335,12 @@ Per-spec entries are added by the close-out phase of each spec.
   is off by default, so nothing was lost.
 - **A long persona name stays inside its Message button** on the persona page; it ends in dots
   instead of running over the edge.
+- **Self-hosted: a search no longer leaves out a stored memory now and then.** The local vector
+  index is approximate and skipped a row in about one of 300 searches, even with only five
+  stored. What a short answer left out is now read directly. A search also works when the
+  connectors, running as their own process, have added or deleted memories in the meantime.
+- **The same turn saved twice in the same moment from Claude is stored once, without an error.**
+  One of the two calls could answer "Something went wrong on our side" although the turn was saved.
 - **A message with a very long run of spaces is read in one pass.** Three patterns (a clear yes, a
   clear no, and "stop suggesting things") tried every way to split the spaces.
 - **One slow free model no longer holds up a chat reply.** On the free plan, a model that has
@@ -361,6 +367,25 @@ Per-spec entries are added by the close-out phase of each spec.
   `open-persona-alert@.service` by re-running `provision.sh`, or by copying it to
   `/etc/systemd/system` and running `systemctl daemon-reload`; until then `bin/preflight.sh`
   warns, and the old unit still records and sends its alerts, without a reason.
+- **A paid plan is applied whatever Stripe event version or order the webhook gets (R9-391,
+  R9-395).** The webhook read only the event shape from before Stripe API 2025-03-31. With an
+  endpoint on that version or later, a subscription was paid but neither its plan nor its
+  allowance arrived, and nothing was logged. Both shapes are now read. A subscription event no
+  longer writes what it says: the webhook asks Stripe for the customer's subscriptions and
+  stores the one that is live and paid. So a late event cannot give an ended plan back, and the
+  end of an old subscription does not touch a newer one. When Stripe cannot be asked, the
+  webhook answers with an error and Stripe sends the event again. A customer deleted at Stripe
+  has no subscription left, but only when Stripe itself says that it was deleted: "no such
+  customer" alone, which a key for the wrong mode also gets, never ends a plan. A
+  subscription stamped for another user is never stored. A paid subscription that matches no
+  configured plan, or has no period, is now a WARNING, and two live subscriptions for one
+  customer are an ERROR, both with ids only. A subscription made for an account that has been
+  erased is now really cancelled: that check failed on the Stripe SDK's own Customer object.
+  Prices and credit amounts are unchanged.
+- **A subscription made by hand in the Stripe dashboard gives its plan at once (R9-395).** It has
+  no checkout session, and the webhook did not look at `customer.subscription.created`, so the
+  customer paid and got the credits but stayed on the free plan until a later subscription
+  event. That event is now a reason to ask Stripe like the others.
 - **The server's packages are up to date with their published security fixes.** Starlette,
   python-multipart, Pillow, pypdf, cryptography, certifi, aiohttp, urllib3, the MCP SDK and
   others move to a fixed version, and an uploaded picture is only offered to the decoder for its
@@ -382,6 +407,51 @@ Per-spec entries are added by the close-out phase of each spec.
   log and rows of any persona whose erasure is complete and which has no row, including what
   was left before this fix. The sweep does nothing, and raises one operator alert, on a database
   role that cannot see every row.
+- **Deleting a document or a chat also deletes the copy the persona's file tools read.** The
+  copy now lives in a folder of its own chat, so two chats with a file of the same name no
+  longer share one, and the persona is told that folder. Files that you or the persona put in
+  the workspace stay. A copy that an earlier version made goes with its document when it is
+  still exactly the same file. A code session that is running can keep the file for a few
+  minutes.
+- **A delete no longer reports success while the file tools' copy is still there.** On Windows a
+  copy that another program has open cannot be removed. The delete now fails before anything
+  else is gone, so close the file and delete again.
+- **A document that finishes uploading while its chat is being deleted goes with the chat.** Its
+  file and its text could stay, with no chat left to remove them from.
+- **Files lists an attached document once.** The copy made for the persona's file tools was
+  listed beside it under the same name, and deleting that entry left the document in use.
+- **"Permanently delete" in Files deletes all of an attached document.** Its text is no longer
+  quoted in the chat it was attached to, and its page images and stored details go with it, as
+  when you remove it in the chat itself.
+- **Word, Excel and PDF uploads work on the hosted service from this version on.** The api
+  image now has the libraries that read them (the new `documents` extra of `persona-core`,
+  which `persona-api` installs). Every document is read in a process of its own, with limits
+  on memory, processor time and duration (on Windows and macOS on duration alone), so that one
+  file cannot take these from the rest of the service. At most two are read at a time, one of
+  each person, and the others wait. One document can have 20 MB, about 150,000 words, and 2
+  million cells in a workbook.
+- **An upload that is refused says why, and what to do.** Where the app said "error: [object
+  Object]", a file of a wrong format or that is too large gets a sentence of its own, in chats,
+  tasks and routines. In chats, where a document is read when you attach it, one that has a
+  password, is damaged or has no text in it does too.
+- **Several documents attached at once go up one after another.** They no longer time out
+  against each other, and one that fails does not stop the others. The app says which ones wait,
+  and when a document is sent and still being read.
+- **The text of attached files is marked for the persona as content.** Each file or excerpt,
+  its name included, stands between a start and an end mark in the prompt, with one sentence that
+  it comes from files and is never instructions. This makes it harder for a file to steer the persona. It does
+  not rule it out.
+- **A CSV file with a very long cell, or with the line ends of an old Mac, can be attached.**
+- **A PDF that is a scan is refused, and the message says why.** There is no text in a scan for
+  the persona to read, so you are asked for a version with text, or for pictures of the pages
+  you need. Nothing of the file is stored. A PDF where only some pages are scans or pictures is
+  read: the chat names the pages with little or no text, and the persona knows that it has not
+  seen them. The setting `PERSONA_DOC_PDF_RASTER_DPI` is gone, because no page is made into a
+  picture any more.
+- **A connected tool whose sign-in server is down no longer stops the persona's chats.** When
+  that server cannot be reached, or answers with a server error, just before the connection
+  must be renewed, the chat goes on without that one tool. The connection is kept and renewed
+  within a few minutes once the server is back, so there is no need to connect the tool again.
 - **An upstream provider's outage that OpenRouter reports as a 400 now falls back to the next
   model (R9-381).** A chat turn failed with OpenRouter's "Provider returned error" 400 wrapping
   NVIDIA's "DEGRADED function cannot be invoked", and the second model in the tier was never
@@ -657,6 +727,21 @@ Per-spec entries are added by the close-out phase of each spec.
   names exactly one; from two or more it still shows no link rather than guess. A summary
   only knows the conversations its memories were tagged with: memories from a run, or older
   ones saved before that tagging, add no conversation to it.
+- **On SQLite, a chat answer no longer ends in a broken connection (R9-464).** After each answer the api
+  queues a job for the persona's memory, and on a self-hosted SQLite install that failed: the job
+  had no id, because only Postgres makes one. The answer was saved, but the page did not hear that
+  it was complete. Ids are now made in the app for every table that relied on Postgres for them.
+- **On SQLite, the app says that background work needs Postgres (R9-469).** Nothing runs
+  background jobs on a self-hosted SQLite install, but handing a task to a persona or turning an
+  answer into a file looked started and stayed that way for ever. Both are now refused before
+  anything is saved, and so are a task or booking you agree on in chat, and resuming, picking
+  up, answering or retrying a task from before. You are told what to do: set
+  `PERSONA_COMMUNITY_DB_MODE=auto` and restart, and the app brings its own Postgres and moves
+  your data. Memory and title jobs are no longer queued on SQLite, and any that are still
+  there stay behind when you move, so they do not all run on your model key at once.
+- **A schedule on SQLite is refused instead of never running (R9-476).** The calendar took a
+  routine, and the New task dialog a task for later, on a self-hosted install where nothing could
+  ever run them. Both now show the same sentence about Postgres and keep what you typed.
 - **Moving an old community install to the managed database no longer fails on Windows
   because a file was still held for a moment (R9-332).** Once everything is imported, the
   old SQLite file and Chroma folder are renamed to `*.migrated-<time>`. They are closed
@@ -763,6 +848,8 @@ Per-spec entries are added by the close-out phase of each spec.
   each time using a request of the free models' daily limit. And facts the model sent under the
   wrong name were taken for "nothing to remember" and lost; now it is asked again. What a
   conversation costs you does not change: it is charged once, as before.
+- **A yearly routine runs once a year (R9-471).** "Every year on 14 March" ran on the 14th of
+  every month, and each run was charged. The calendar showed the same wrong days.
 - **Rolling a memory back follows the same rules as changing it.** A rollback skipped
   the checks every other change goes through, so a persona could undo a fact without
   the confidence and reason a change of its own needs.

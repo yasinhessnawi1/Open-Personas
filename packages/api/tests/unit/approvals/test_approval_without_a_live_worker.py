@@ -14,6 +14,7 @@ community engine; A0's enqueue is recorded rather than inserted (it is Postgres-
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -307,6 +308,8 @@ class _BrokenConn:
 
 class _BrokenEngine:
     """The presence table's engine, failing on the read (the real check fails open)."""
+
+    dialect = SimpleNamespace(name="postgresql")
 
     def begin(self) -> _BrokenConn:
         return _BrokenConn()

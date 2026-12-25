@@ -33,6 +33,7 @@ from persona.schedules import (
     RecurrenceRule,
     Schedule,
     next_fire_after,
+    occurrences_between,
 )
 
 NY = "America/New_York"
@@ -381,3 +382,36 @@ def test_after_accepts_non_utc_aware_instant() -> None:
     fire = next_fire_after(sched, oslo_after)
     assert fire is not None
     assert fire.tzinfo == UTC
+
+
+@pytest.mark.parametrize("count", [None, 3])
+def test_a_yearly_rule_fires_once_a_year(count: int | None) -> None:
+    # R9-471: without the month it fired on the 14th of every month.
+    rule = RecurrenceRule(
+        freq=RecurrenceFreq.YEARLY,
+        bymonth=(3,),
+        bymonthday=(14,),
+        byhour=(9,),
+        byminute=(0,),
+        count=count,
+    )
+    sched = _recurring(tz=OSLO, rule=rule, created_at=_utc(2026, 12, 25, 8))
+    first = next_fire_after(sched, _utc(2026, 12, 25, 8))
+    assert first == _utc(2027, 3, 14, 8)
+    assert next_fire_after(sched, first) == _utc(2028, 3, 14, 8)
+    assert occurrences_between(sched, _utc(2027, 1, 1, 0), _utc(2027, 12, 31, 0), cap=50) == [first]
+
+
+def test_every_field_of_the_rule_reaches_the_clock() -> None:
+    rule = RecurrenceRule(
+        freq=RecurrenceFreq.YEARLY,
+        interval=2,
+        byday=("MO",),
+        bymonth=(5, 9),
+        byhour=(6,),
+        byminute=(30,),
+    )
+    sched = _recurring(tz="UTC", rule=rule, created_at=_utc(2026, 1, 1, 0))
+    fires = occurrences_between(sched, _utc(2026, 1, 1, 0), _utc(2028, 12, 31, 0), cap=200)
+    assert {(f.year, f.month) for f in fires} == {(2026, 5), (2026, 9), (2028, 5), (2028, 9)}
+    assert {(f.weekday(), f.hour, f.minute) for f in fires} == {(0, 6, 30)}

@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from persona.errors import ChainConflictError
+from persona.jobs import SYNTHESIS_JOB_TYPE, TITLE_REFRESH_JOB_TYPE
 from persona.logging import get_logger
 from persona.released_rename import rename_when_released
 from persona.stores.versioning import settled_chains
@@ -45,6 +46,7 @@ from sqlalchemy import inspect as sa_inspect
 from persona_api.db.community import build_community_metadata, make_community_engine
 from persona_api.db.models import metadata as _canonical_metadata
 from persona_api.errors import CommunityDbError
+from persona_api.jobs.handlers.episodic_consolidation import EPISODIC_CONSOLIDATION_JOB_TYPE
 
 if TYPE_CHECKING:
     from persona.stores.embedder import Embedder
@@ -58,6 +60,13 @@ _JOURNAL_TABLE = "k10_import_journal"
 
 #: Where a person reports what the import could not settle (``packages/core/pyproject.toml``).
 _ISSUES_URL = "https://github.com/yasinhessnawi1/Open-Personas-ai/issues"
+
+#: Jobs the app queued by itself after a chat answer or a run. No worker ever took them on
+#: SQLite; copied, they would all run at the first start on Postgres, on the person's own model
+#: key (R9-469). Left behind: the next answer in a conversation queues its memory job anew.
+_UPKEEP_JOB_TYPES = frozenset(
+    {SYNTHESIS_JOB_TYPE, EPISODIC_CONSOLIDATION_JOB_TYPE, TITLE_REFRESH_JOB_TYPE}
+)
 
 #: Vector store kinds keyed by ``persona_id`` (the 4 typed stores + the K8 gist tier).
 _PERSONA_VECTOR_KINDS = ("identity", "worldview", "self_facts", "episodic", "episodic_gist")
@@ -154,6 +163,8 @@ class CommunityImporter:
                 report.units_skipped += 1
                 continue
             rows = self._read_table(source, community_table)
+            if community_table.name == "jobs":
+                rows = [row for row in rows if row["type"] not in _UPKEEP_JOB_TYPES]
             self._write_table_unit(community_table.name, rows, unit_id)
             report.table_rows[community_table.name] = len(rows)
             report.units_imported += 1

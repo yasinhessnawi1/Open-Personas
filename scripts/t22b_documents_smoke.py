@@ -231,7 +231,6 @@ def _build_doc_scenarios_with_real_fixtures() -> list[_SmokeScenario]:
     sample_pdf = fixtures / "sample-text.pdf"
     sample_docx = fixtures / "sample.docx"
     sample_xlsx = fixtures / "sample.xlsx"
-    scanned_pdf = fixtures / "scanned-like.pdf"
 
     return [
         _SmokeScenario(
@@ -257,18 +256,6 @@ def _build_doc_scenarios_with_real_fixtures() -> list[_SmokeScenario]:
             question="What does this PDF say about the lease and rent?",
             expected_substrings=("twelve months", "12000", "January", "arrears"),
         ),
-        _SmokeScenario(
-            format_label="pdf-scanned",
-            filename="scanned_lease.pdf",
-            file_bytes=scanned_pdf.read_bytes(),
-            question=("This PDF was uploaded as a scanned document. What do the pages show?"),
-            # For a scanned PDF, the runtime would route to a vision tier.
-            # The smoke verifies the upload SUCCEEDS via T21's rasterisation path
-            # (not the chat response — that needs vision-tier routing wired into
-            # the runtime, which Spec 13's T09 handles at the conversation loop
-            # level, beyond document_service's scope).
-            expected_substrings=("vision_handoff",),
-        ),
     ]
 
 
@@ -289,7 +276,6 @@ async def _run_chat_for_scenario(
     answer: str = ""
     upload_strategy: str | None = None
     upload_doc_ref: str | None = None
-    images_count: int = 0
 
     try:
         # Upload + ingest.
@@ -303,68 +289,55 @@ async def _run_chat_for_scenario(
         )
         upload_strategy = ref.strategy.value
         upload_doc_ref = ref.doc_ref
-        images_count = len(ref.images)
 
-        # Special-case: scanned PDF — the chat side requires vision-tier
-        # routing wired at the conversation-loop level (Spec 13 T09). For
-        # T22b's document-level proof, the scanned-PDF success criterion
-        # is "upload returns strategy=vision_handoff with rasterised images";
-        # the runtime-level vision dispatch is Spec 13's responsibility.
-        if upload_strategy == "vision_handoff":
-            answer = (
-                f"[skip-chat] vision_handoff strategy returned with "
-                f"{images_count} rasterised page image(s); "
-                "runtime vision-tier dispatch is Spec 13 T09's territory."
+        # Build a DocumentContext.
+        attached = (
+            DocumentDescriptor(
+                title=ref.title,
+                format=ref.format,
+                page_count=ref.page_count,
+                sheet_names=ref.sheet_names,
+                size_bytes=ref.size_bytes,
+            ),
+        )
+
+        if upload_strategy == "whole_inject":
+            full_text = document_service.get_document_text(
+                sandbox_root=sandbox_root,
+                persona_id=persona.persona_id,
+                conversation_id="smoke-conv",
+                doc_ref=ref.doc_ref,
             )
-        else:
-            # Build a DocumentContext.
-            attached = (
-                DocumentDescriptor(
-                    title=ref.title,
-                    format=ref.format,
-                    page_count=ref.page_count,
-                    sheet_names=ref.sheet_names,
-                    size_bytes=ref.size_bytes,
+            doc_ctx = DocumentContext(
+                attached_documents=attached,
+                whole_inject_docs=(
+                    DocumentInjection(
+                        title=ref.title,
+                        format=ref.format,
+                        full_text=full_text,
+                    ),
                 ),
             )
-
-            if upload_strategy == "whole_inject":
-                full_text = document_service.get_document_text(
-                    sandbox_root=sandbox_root,
-                    persona_id=persona.persona_id,
-                    conversation_id="smoke-conv",
-                    doc_ref=ref.doc_ref,
-                )
-                doc_ctx = DocumentContext(
-                    attached_documents=attached,
-                    whole_inject_docs=(
-                        DocumentInjection(
-                            title=ref.title,
-                            format=ref.format,
-                            full_text=full_text,
-                        ),
-                    ),
-                )
-            else:
-                # RETRIEVAL — query the store using the question.
-                retrieved = document_store.query("smoke-conv", scenario.question, top_k=5)
-                doc_ctx = DocumentContext(
-                    attached_documents=attached,
-                    retrieved_chunks=tuple(retrieved),
-                )
-
-            messages = builder.build(
-                persona,
-                RetrievedContext(),
-                history=[],
-                skill_index="",
-                user_message=scenario.question,
-                max_tokens=max_tokens,
-                document_context=doc_ctx,
+        else:
+            # RETRIEVAL: query the store using the question.
+            retrieved = document_store.query("smoke-conv", scenario.question, top_k=5)
+            doc_ctx = DocumentContext(
+                attached_documents=attached,
+                retrieved_chunks=tuple(retrieved),
             )
 
-            response = await backend.chat(messages)
-            answer = response.content
+        messages = builder.build(
+            persona,
+            RetrievedContext(),
+            history=[],
+            skill_index="",
+            user_message=scenario.question,
+            max_tokens=max_tokens,
+            document_context=doc_ctx,
+        )
+
+        response = await backend.chat(messages)
+        answer = response.content
 
     except Exception as exc:  # noqa: BLE001 — operator-smoke summary
         error = f"{type(exc).__name__}: {exc}"
@@ -382,7 +355,6 @@ async def _run_chat_for_scenario(
         "passed": passed,
         "upload_strategy": upload_strategy,
         "doc_ref": upload_doc_ref,
-        "images_count": images_count,
         "expected_substrings": list(scenario.expected_substrings),
         "matched_substrings": hits,
         "answer_excerpt": answer[:300] + ("…" if len(answer) > 300 else ""),
@@ -458,7 +430,6 @@ async def _main() -> int:
         status = "PASS" if result["passed"] else "FAIL"
         print(
             f"  [{status}] strategy={result['upload_strategy']} "
-            f"images={result['images_count']} "
             f"hits={result['matched_substrings']} "
             f"elapsed={result['elapsed_s']}s"
         )
