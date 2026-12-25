@@ -1,9 +1,13 @@
 """Where each thing a person can do in our app has its place in MCP.
 
-Every operation of this API is here once, and every tool built into a persona. Not here: the voice
-service, which has an API of its own, and the webhooks of the chat platforms, which are mounted when
-the app starts and are only called by machines. Tools from MCP servers, the ones we run included,
-come with the connected servers and are not named one by one. Each entry has one place:
+Every operation of this API is here once, and every tool built into a persona. Not here:
+
+* the voice service, which has an API of its own;
+* the chat platforms' own routes (webhooks, sign-in callbacks, linking), which are mounted when the
+  app starts; people link a chat app through ``/v1/me/connectors``;
+* tools from MCP servers, the ones we run included: they come with the connected servers.
+
+Each entry has one place:
 
 * :class:`LiveTool`: an MCP tool does it today.
 * :class:`Planned`: it will come, with the named part of the work (``CL2`` to ``CL7`` below).
@@ -17,11 +21,12 @@ Nothing reads the list at run time.
 A place is a decision about who may do what, so choose it with care. The model that calls our
 tools must never say yes for the person: whatever gives a persona a permission, a tool or more
 freedom to act by itself, or raises a spending limit, belongs to ``CL3``, where only the person can
-answer. Three operations do more than one thing, and part of what they do needs the same yes:
+answer. Four operations do more than one thing, and part of what they do needs the same yes:
 
 * A chat message (``CL2``) can decide a waiting approval or raise a persona's initiative in the app,
   because there the person typed it. A message that comes through MCP must never do either.
-* Changing a persona (``CL6``): its definition names its tools, so a new tool in it needs the yes.
+* Making or changing a persona (``CL6``): its definition names its tools, so a new tool in
+  it needs the yes.
 * Changing a connected server (``CL6``): a new address, or switching it on, acts at once on every
   persona that has it, so both need the yes.
 """
@@ -272,7 +277,7 @@ OPERATIONS: tuple[Operation, ...] = (
     Operation("POST", "/v1/tasks/{task_id}/pause", _CL4),
     Operation("POST", "/v1/tasks/{task_id}/resume", _CL3),
     Operation("POST", "/v1/tasks/{task_id}/cancel", _CL4),
-    Operation("POST", "/v1/tasks/{task_id}/pickup", _CL4),
+    Operation("POST", "/v1/tasks/{task_id}/pickup", _CL3),
     Operation("POST", "/v1/tasks/{task_id}/reply", _CL3),
     Operation("POST", "/v1/tasks/{task_id}/retry", _CL4),
     Operation("POST", "/v1/tasks/{task_id}/budget/extend", _CL3),
