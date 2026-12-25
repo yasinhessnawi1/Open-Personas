@@ -19,6 +19,7 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
+from weakref import WeakValueDictionary
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -1321,6 +1322,7 @@ def create_app(config: APIConfig | None = None) -> FastAPI:
     # The lifespan re-affirms it from ``app.state.workspace_root`` (same value).
     app.state.file_storage = build_file_storage(config, Path(config.workspace_root))
     app.state.document_slots = asyncio.Semaphore(uploads.MAX_DOCUMENTS_AT_A_TIME)
+    app.state.document_locks = WeakValueDictionary[str, asyncio.Lock]()
 
     # Spec R7 (R7-D-4/6): the per-user concurrency caps ride the same edition seam —
     # ``cloud`` enforces the configured caps, ``community`` no-ops (0 = unlimited; the

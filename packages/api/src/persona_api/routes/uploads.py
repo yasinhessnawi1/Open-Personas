@@ -38,6 +38,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import quote
+from weakref import WeakValueDictionary
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
 from fastapi.responses import Response
@@ -73,7 +74,7 @@ _CONTENT_ADDRESSED_STEM = re.compile(r"^[0-9a-f]{32}$")
 #: take a gigabyte in the process that reads it, and a processor for minutes to embed.
 MAX_DOCUMENTS_AT_A_TIME: int = 2
 
-#: How long an upload waits for the documents before it.
+#: How long an upload waits for the documents before it, those of the same person included.
 DOCUMENT_WAIT_SECONDS: float = 60.0
 
 #: One year, the longest value HTTP caches honour, plus ``immutable`` so a
@@ -392,13 +393,23 @@ def _handle_image_upload(
 
 
 @asynccontextmanager
-async def _document_slot(request: Request) -> AsyncIterator[None]:
-    """Hold one of the :data:`MAX_DOCUMENTS_AT_A_TIME` places, or answer 503 when none is free."""
+async def _document_slot(request: Request, user_id: str) -> AsyncIterator[None]:
+    """Hold one of the :data:`MAX_DOCUMENTS_AT_A_TIME` places, or answer 503 when none is free.
+
+    One person has one place at a time, and waits for one: their other files wait for their
+    own lock first, so that they do not keep the places from everybody else.
+    """
     slots: asyncio.Semaphore = request.app.state.document_slots
+    # The dictionary drops a lock when the last upload that waits for it or holds it ends.
+    locks: WeakValueDictionary[str, asyncio.Lock] = request.app.state.document_locks
+    own = locks.setdefault(user_id, asyncio.Lock())
     try:
-        async with asyncio.timeout(DOCUMENT_WAIT_SECONDS):
-            await slots.acquire()
+        async with asyncio.timeout(DOCUMENT_WAIT_SECONDS) as wait, own, slots:
+            wait.reschedule(None)  # only the wait is limited, not what is done in the place
+            yield
     except TimeoutError as exc:
+        if not wait.expired():
+            raise
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail={
@@ -407,10 +418,6 @@ async def _document_slot(request: Request) -> AsyncIterator[None]:
             },
             headers={"Retry-After": "60"},
         ) from exc
-    try:
-        yield
-    finally:
-        slots.release()
 
 
 async def _handle_document_upload(
@@ -456,7 +463,7 @@ async def _handle_document_upload(
         )
 
     try:
-        async with _document_slot(request):
+        async with _document_slot(request, user.id):
             ref = await asyncio.to_thread(
                 document_service.upload,
                 file_storage=request.app.state.file_storage,
