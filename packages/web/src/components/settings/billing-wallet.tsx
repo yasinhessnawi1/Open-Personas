@@ -27,8 +27,9 @@ type Wallet = components["schemas"]["WalletResponse"];
  * the payment (R9-436: often it already is on the first read), then shows the real number.
  * It never renders a fabricated or optimistic balance: before the grant lands the page
  * says the payment is confirmed and the balance is on its way, which is true, rather than
- * asserting credits that are not there yet (the R9-050 honest-loading rule). A reload has
- * no balance from before, so it shows what there is and waits for nothing.
+ * asserting credits that are not there yet (the R9-050 honest-loading rule). When no
+ * balance was kept there is nothing to compare with, so the same bounded re-poll keeps the
+ * number fresh and says nothing. A reload finds a clean address and is a normal visit.
  *
  * The poll is bounded on both axes — a fixed interval and a hard attempt ceiling — so a
  * webhook that never lands degrades to "it is taking longer than usual" instead of
@@ -86,9 +87,12 @@ export function BillingWallet({
     balanceBefore !== null &&
     (wallet === null || wallet.total_balance <= balanceBefore);
   const pending = missing && !pollExhausted;
+  // Back from Stripe without a kept balance: the credits may still be on their way.
+  const polling =
+    pending || (awaitingGrant && balanceBefore === null && !pollExhausted);
 
   useEffect(() => {
-    if (!pending) return;
+    if (!polling) return;
     let attempts = 0;
     const id = setInterval(() => {
       attempts += 1;
@@ -99,7 +103,7 @@ export function BillingWallet({
       });
     }, pollIntervalMs);
     return () => clearInterval(id);
-  }, [pending, load, pollIntervalMs]);
+  }, [polling, load, pollIntervalMs]);
 
   // Once nothing is awaited any more the address forgets the payment, so a reload is a
   // normal visit.

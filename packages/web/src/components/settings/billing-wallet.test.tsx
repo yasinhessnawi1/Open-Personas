@@ -65,7 +65,7 @@ function renderWallet(props: Record<string, unknown> = {}) {
 
 const slot = (name: string) => document.querySelector(`[data-slot="${name}"]`);
 
-/** Back from Stripe, having left with `before` credits (null: this is a reload). */
+/** Back from Stripe, having left with `before` credits (null: none was kept). */
 function returnFromStripe(before: number | null, props = {}) {
   window.history.replaceState(null, "", "/settings/billing?checkout=success");
   if (before !== null) keepBalanceBeforePayment("user_1", before);
@@ -238,17 +238,28 @@ describe("billing wallet", () => {
     await waitFor(() => expect(window.location.search).toBe(""));
   });
 
-  it("waits for nothing after a reload (R9-436)", async () => {
-    walletGet.mockResolvedValue(wallet({ total_balance: 500 }));
-    returnFromStripe(500).unmount();
-    walletGet.mockClear();
+  it("keeps the number fresh, and says nothing, when no balance was kept (R9-436)", async () => {
+    walletGet.mockResolvedValue(wallet());
+    returnFromStripe(500).unmount(); // this visit took the kept balance
+    walletGet.mockReset();
+    walletGet
+      .mockResolvedValueOnce(wallet({ total_balance: 500 }))
+      .mockResolvedValueOnce(wallet({ total_balance: 500 }))
+      .mockResolvedValue(wallet({ total_balance: 1500 }));
     returnFromStripe(null);
-    await waitFor(() => expect(slot("billing-wallet")).not.toBeNull());
-    await new Promise((r) => setTimeout(r, 60));
+    await waitFor(() =>
+      expect(slot("billing-wallet-balance")?.textContent).toBe("$5"),
+    );
     expect(slot("billing-wallet-pending")).toBeNull();
+    expect(window.location.search).toBe(""); // so a reload is a normal visit
+    await waitFor(() =>
+      expect(slot("billing-wallet-balance")?.textContent).toBe("$15"),
+    );
+    // It stops after the first read and the 15 that follow, and calls nothing slow.
+    await waitFor(() => expect(walletGet).toHaveBeenCalledTimes(16));
+    await new Promise((r) => setTimeout(r, 60));
+    expect(walletGet).toHaveBeenCalledTimes(16);
     expect(slot("billing-wallet-slow")).toBeNull();
-    expect(walletGet).toHaveBeenCalledTimes(1);
-    expect(window.location.search).toBe("");
   });
 
   it("does not poll at all on a normal visit", async () => {
