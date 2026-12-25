@@ -645,6 +645,8 @@ export interface paths {
      *     Flips the turn's task cancel (``ChatTurnRegistry.request_stop``): the worker
      *     finalizes the partial as ``cancelled`` and charges the part already used, once.
      *     A turn stopped before it used anything is not charged.
+     *     With ``message_id`` (the ``X-Turn-Message-Id`` of the turn's stream) only the turn
+     *     writing that message is stopped, so a late stop cannot end the next answer.
      *     RLS-scoped → 404 if the conversation isn't the caller's; 404 if no live turn.
      */
     post: operations["cancel_active_turn_v1_conversations__conversation_id__active_turn_cancel_post"];
@@ -7457,7 +7459,9 @@ export interface operations {
   };
   cancel_active_turn_v1_conversations__conversation_id__active_turn_cancel_post: {
     parameters: {
-      query?: never;
+      query?: {
+        message_id?: string | null;
+      };
       header?: never;
       path: {
         conversation_id: string;

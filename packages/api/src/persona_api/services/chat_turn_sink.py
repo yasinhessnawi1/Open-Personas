@@ -286,7 +286,9 @@ class MessagesTurnSink:
         conversation compaction state (the loop mutated ``conversation`` in
         place). The non-complete states keep the partial ``content`` + mark the
         row terminal but do NOT touch conversation state (the turn did not finish
-        cleanly). No billing here — the deduct rides this path in T2b
+        cleanly). One exception (TC0): a ``cancelled`` turn saves its compaction state. That
+        only moves once a summary is finished, and a stopped turn is charged for it, so the
+        next turn must not make it again. No billing here: the deduct rides this path in T2b
         (D-P1-billing-contract).
 
         A ``complete`` finalize also persists the final assistant message's runtime
@@ -320,5 +322,14 @@ class MessagesTurnSink:
                         compacted_summary=conversation.compacted_summary,
                         compacted_up_to=conversation.compacted_up_to,
                         updated_at=datetime.now(UTC),
+                    )
+                )
+            elif status == "cancelled":
+                conn.execute(
+                    update(conversations_t)
+                    .where(conversations_t.c.id == conversation_id)
+                    .values(
+                        compacted_summary=conversation.compacted_summary,
+                        compacted_up_to=conversation.compacted_up_to,
                     )
                 )

@@ -1351,6 +1351,7 @@ def create_app(config: APIConfig | None = None) -> FastAPI:
                 "X-RateLimit-Remaining",
                 "X-RateLimit-Reset",
                 "Retry-After",
+                conversations.TURN_MESSAGE_ID_HEADER,
             ],
         )
 

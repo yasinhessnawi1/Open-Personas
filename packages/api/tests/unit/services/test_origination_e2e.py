@@ -11,7 +11,9 @@ production entry point; the only test double is the *model* judge (scripted, as 
 
 from __future__ import annotations
 
+import asyncio
 import sys
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -437,6 +439,32 @@ async def test_a_pause_on_a_paused_task_says_it_already_is() -> None:
 async def test_a_pause_that_took_gets_the_normal_acknowledgement() -> None:
     reply, _ = await _steer_in_chat(_Port(SteeringOutcome(changed=True)), "pause the fare check")
 
+    assert reply == "Paused. Just say the word when you want it going again."
+
+
+@pytest.mark.asyncio
+async def test_a_stop_while_the_task_is_paused_still_gets_the_reply_that_says_so() -> None:
+    """TC0. The task is paused either way, so the turn must not end without saying it."""
+
+    class _SlowPort(_Port):
+        begun = threading.Event()
+        go = threading.Event()
+
+        def steer(self, verb: SteeringVerb, task_id: str) -> SteeringOutcome:
+            self.begun.set()
+            assert self.go.wait(10)
+            return super().steer(verb, task_id)
+
+    port = _SlowPort(SteeringOutcome(changed=True))
+    turn = asyncio.create_task(_steer_in_chat(port, "pause the fare check"))
+    assert await asyncio.to_thread(port.begun.wait, 10)
+    for _ in range(2):  # pressed twice
+        turn.cancel()
+        await asyncio.sleep(0.01)
+    port.go.set()
+
+    reply, _ = await turn
+    assert port.calls == [("pause", "task-fare")]
     assert reply == "Paused. Just say the word when you want it going again."
 
 

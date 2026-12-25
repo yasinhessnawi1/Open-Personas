@@ -12,8 +12,10 @@ ledger in ``tests/integration/test_r9_316_deleted_conversation_billing.py``.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -22,8 +24,10 @@ from persona.backends.types import StreamChunk, TokenUsage
 from persona.history import ConversationHistoryManager
 from persona.schema.conversation import Conversation
 from persona.schema.persona import Persona, PersonaIdentity
+from persona.schema.tools import ToolCall, ToolResult
 from persona.skills import SkillInjector, SkillScanner, count_tokens
 from persona.tools import Toolbox
+from persona_api.background import chat_turn_worker
 from persona_api.background.chat_turn_worker import ChatTurnHandle, ChatTurnRegistry
 from persona_api.db.community import (
     create_community_schema,
@@ -33,9 +37,12 @@ from persona_api.db.community import (
 from persona_api.db.models import conversations as conversations_t
 from persona_api.db.models import messages as messages_t
 from persona_api.db.models import personas as personas_t
+from persona_api.errors import TurnNotActiveError
 from persona_api.middleware.rls_context import current_user_id
+from persona_api.routes import conversations as routes
 from persona_api.services.chat_service import _load_conversation
 from persona_api.services.chat_turn_sink import MessagesTurnSink
+from persona_runtime.agentic.events import RunEvent
 from persona_runtime.logging import MemoryTurnLogWriter
 from persona_runtime.loop import ConversationLoop
 from persona_runtime.prompt import PromptBuilder
@@ -48,7 +55,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "runtime" / "tests"
 from _fakes import FakeStore  # type: ignore[import-not-found]  # noqa: E402
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator
+    from collections.abc import AsyncIterator, Iterator, Sequence
 
     from persona.schema.conversation import ConversationMessage
     from sqlalchemy import Engine
@@ -91,7 +98,9 @@ def _prompt(engine: Engine) -> list[tuple[str, object]]:
 # ----------------------------------------------------------------- the next prompt
 
 
-def _saved_turn(engine: Engine, user: str, reply: str, status: str) -> None:
+def _saved_turn(
+    engine: Engine, user: str, reply: str, status: str, events: Sequence[RunEvent] = ()
+) -> None:
     sink = MessagesTurnSink(engine)
     assistant_id = sink.open_turn(
         conversation_id=_CONV, user_message=user, channel=None, images=None
@@ -102,7 +111,7 @@ def _saved_turn(engine: Engine, user: str, reply: str, status: str) -> None:
         conversation=Conversation(conversation_id=_CONV, persona_id=_PERSONA, messages=[]),
         status=status,
         content=reply,
-        events=[],
+        events=[event.model_dump(mode="json") for event in events],
     )
 
 
@@ -134,6 +143,37 @@ def test_every_other_row_reaches_the_prompt_exactly_as_saved(engine: Engine) -> 
         ).all()
     assert len(saved) == 8
     assert _prompt(engine) == [(role, content) for role, content in saved]
+
+
+def _calls(*names: str) -> RunEvent:
+    return RunEvent.tool_calling(-1, [ToolCall(name=n, args={}, call_id=n) for n in names])
+
+
+def _result(name: str, *, is_error: bool = False) -> RunEvent:
+    return RunEvent.tool_result(
+        -1, name, ToolResult(tool_name=name, content="x", is_error=is_error)
+    )
+
+
+def test_the_next_prompt_says_what_the_tools_of_a_stopped_reply_did(engine: Engine) -> None:
+    """Otherwise the persona sends the same mail again."""
+    events = [
+        _calls("send_email"),
+        _result("send_email"),
+        _calls("web_search", "send_email", "create_task"),
+        _result("web_search", is_error=True),
+    ]
+    _saved_turn(engine, "one", "I am on it.", "cancelled", events)
+    _saved_turn(engine, "two", "", "cancelled", events[:2])
+    _saved_turn(engine, "three", "Sent.", "complete", events[:2])
+    replies = [content for role, content in _prompt(engine) if role == "assistant"]
+    assert replies == [
+        "I am on it.\n\n(This reply was stopped. Tools that finished: send_email. "
+        "Tools that failed: web_search. Tools whose result is unknown, they may have acted: "
+        "send_email, create_task.)",
+        "(This reply was stopped before any text was written. Tools that finished: send_email.)",
+        "Sent.",
+    ]
 
 
 # ----------------------------------------------------------------- the charge
@@ -413,3 +453,179 @@ async def test_a_charge_that_fails_still_ends_the_stream_and_frees_the_conversat
     assert kinds[-1] is None
     assert _row(engine, handle.assistant_message_id) == ("cancelled", _HALF)
     assert registry.get(_CONV) is None
+
+
+# ----------------------------------------------------------------- OpenRouter's own figure
+
+
+class _Routed(_Model):
+    """An OpenRouter model: it can be asked what a stopped call cost, once ``ready``."""
+
+    provider_name = "openrouter"
+    model_name = "vendor/unlisted"
+
+    def __init__(self, answers: list[float | None]) -> None:
+        super().__init__(hold=2)
+        self._answers = answers
+        self.asked: list[str] = []
+        self.ready = asyncio.Event()
+
+    async def chat_stream(
+        self, messages: list[ConversationMessage], **kwargs: object
+    ) -> AsyncIterator[StreamChunk]:
+        async for chunk in super().chat_stream(messages, **kwargs):
+            yield chunk.model_copy(update={"generation_id": "gen-1"})
+
+    async def stopped_call_cost_usd(self, generation_id: str) -> float | None:
+        await self.ready.wait()
+        self.asked.append(generation_id)
+        return self._answers.pop(0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("answers", "credits"),
+    [([None, 0.065], 7), ([None, None], 1)],  # no catalog here: the estimate is the minimum
+    ids=["the-real-cost", "never-known"],
+)
+async def test_the_real_cost_is_charged_once_and_nobody_waits_for_it(
+    engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    answers: list[float | None],
+    credits: int,  # noqa: A002
+) -> None:
+    monkeypatch.setattr(chat_turn_worker, "_STOPPED_COST_WAITS_S", (0.0, 0.0))
+    ledger = _Ledger()
+    registry = _registry(engine, ledger)
+    model = _Routed(answers)
+    handle = _start(registry, engine, _loop(model))
+    await model.held.wait()
+    assert registry.request_stop(_CONV) is True
+    kinds = await _ended(handle)
+
+    # The stream has ended and the conversation is free before the cost is known.
+    assert kinds[-1] is None
+    assert registry.get(_CONV) is None
+    assert ledger.keyed == {}
+
+    model.ready.set()
+    await asyncio.wait_for(asyncio.gather(*registry._unsettled), timeout=5)  # noqa: SLF001
+    assert model.asked == ["gen-1", "gen-1"]
+    assert ledger.keyed == {f"chat_turn:{handle.assistant_message_id}": credits}
+    assert ledger.unkeyed == []
+
+
+@pytest.mark.asyncio
+async def test_a_shutdown_charges_the_estimate_instead_of_nothing(engine: Engine) -> None:
+    ledger = _Ledger()
+    registry = _registry(engine, ledger)
+    model = _Routed([])
+    handle = _start(registry, engine, _loop(model))
+    await model.held.wait()
+    assert registry.request_stop(_CONV) is True
+    await _ended(handle)
+    assert ledger.keyed == {}
+
+    await registry.aclose()
+    assert ledger.keyed == {f"chat_turn:{handle.assistant_message_id}": 1}
+
+
+# ----------------------------------------------------------------- which turn is stopped
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["request_stop", "request_cancel"])
+async def test_a_stop_before_the_turns_first_step_ends_it(engine: Engine, how: str) -> None:
+    """A task cancelled before it ran never cleans up: every later message was refused."""
+    ledger = _Ledger()
+    registry = _registry(engine, ledger)
+    handle = _start(registry, engine, _loop(_Model()))
+    assert getattr(registry, how)(_CONV) is True  # nothing awaited since the start
+    assert await _ended(handle) == [None]
+
+    assert _row(engine, handle.assistant_message_id) == ("cancelled", "")
+    assert registry.get(_CONV) is None
+    assert (ledger.keyed, ledger.unkeyed) == ({}, [])
+    assert "done" in await _ended(_start(registry, engine, _loop(_Model()), "again"))
+
+
+@pytest.mark.asyncio
+async def test_a_late_stop_does_not_end_the_next_answer(engine: Engine) -> None:
+    registry = _registry(engine, _Ledger())
+    model = _Model(hold=2)
+    handle = _start(registry, engine, _loop(model))
+    await model.held.wait()
+    state = SimpleNamespace(rls_engine=engine, chat_turn_registry=registry)
+    request: Any = SimpleNamespace(app=SimpleNamespace(state=state), state=SimpleNamespace())
+    user: Any = SimpleNamespace(id=_OWNER)
+
+    with pytest.raises(TurnNotActiveError):
+        await routes.cancel_active_turn(_CONV, request, message_id="msg_before", user=user)
+    assert handle.cancel_requested is False
+
+    # The id the turn's own stream gives the browser.
+    message_id = routes._turn_response_headers(request, handle)["X-Turn-Message-Id"]  # noqa: SLF001
+    await routes.cancel_active_turn(_CONV, request, message_id=message_id, user=user)
+    await _ended(handle)
+    assert _row(engine, handle.assistant_message_id) == ("cancelled", _HALF)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("how", "status", "charges"),
+    [("request_stop", "complete", 1), ("request_cancel", "cancelled", 0)],
+)
+async def test_a_turn_that_finishes_a_task_change_first(
+    engine: Engine, how: str, status: str, charges: int
+) -> None:
+    """The loop holds a cancel back while it pauses a task, then says that it is paused."""
+    held = asyncio.Event()
+
+    class _Pausing:
+        last_turn_served = True
+        last_turn_cost_cents = 0.5
+        last_turn_cost_basis = "estimate_static"
+
+        async def turn(self, *_args: object, **_kwargs: object) -> AsyncIterator[StreamChunk]:
+            held.set()
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.Event().wait()
+            yield StreamChunk(delta="Paused.")
+
+    ledger = _Ledger()
+    registry = _registry(engine, ledger)
+    handle = _start(registry, engine, _Pausing())
+    await held.wait()
+    assert getattr(registry, how)(_CONV) is True
+    await _ended(handle)
+    assert _row(engine, handle.assistant_message_id) == (status, "Paused.")
+    assert (len(ledger.unkeyed), ledger.keyed) == (charges, {})
+
+
+@pytest.mark.asyncio
+async def test_a_summary_finished_before_the_stop_is_kept(engine: Engine) -> None:
+    """The stopped turn paid for it, so the next turn must not make it again."""
+    held = asyncio.Event()
+
+    class _Summarised:
+        last_turn_cost_cents = 0.5
+        last_turn_cost_basis = "estimate_static"
+
+        async def turn(
+            self, conversation: Conversation, *_args: object, **_kwargs: object
+        ) -> AsyncIterator[StreamChunk]:
+            conversation.compacted_summary = "They planned the trip."
+            conversation.compacted_up_to = 4
+            held.set()
+            await asyncio.Event().wait()
+            yield StreamChunk(delta="never")
+
+        def price_turn_so_far(self) -> None: ...
+
+    registry = _registry(engine, _Ledger())
+    handle = _start(registry, engine, _Summarised())
+    await held.wait()
+    assert registry.request_stop(_CONV) is True
+    await _ended(handle)
+    saved = _conversation(engine)
+    assert (saved.compacted_summary, saved.compacted_up_to) == ("They planned the trip.", 4)

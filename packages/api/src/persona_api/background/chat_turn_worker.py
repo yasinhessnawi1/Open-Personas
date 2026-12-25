@@ -91,6 +91,10 @@ __all__ = ["ChatTurnHandle", "ChatTurnRegistry", "ChatTurnSink", "served_turn_bi
 _CHECKPOINT_CHAR_THRESHOLD = 256
 _CHECKPOINT_INTERVAL_S = 1.0
 
+#: How long to wait before each question to OpenRouter for the real cost of a stopped call
+#: (TC0). Its record is not there at once; after the last try the estimate is charged.
+_STOPPED_COST_WAITS_S = (1.0, 4.0)
+
 # The bare ledger reason of a chat turn (the shared charger's flat-floor reason).
 _FLAT_CHARGE_REASON = CHAT_TURN_REASON
 
@@ -183,6 +187,9 @@ class ChatTurnHandle:
         #: Set by :meth:`ChatTurnRegistry.request_cancel` to distinguish an
         #: explicit user cancel (→ finalize ``cancelled``) from a shutdown cancel.
         self.cancel_requested = False
+        #: The turn's task has taken its first step (:meth:`ChatTurnRegistry._run_turn`).
+        #: A task cancelled before that never runs at all, so nothing would be cleaned up.
+        self.began = False
         #: A person stopped this turn (:meth:`ChatTurnRegistry.request_stop`), so the part it
         #: used is charged. A turn cancelled for a delete is not.
         self.stopped = False
@@ -283,6 +290,8 @@ class ChatTurnRegistry:
         # confirm/decline). None → the events are ignored (the pre-activation posture).
         self._initiative_verb_service = initiative_verb_service
         self._handles: dict[str, ChatTurnHandle] = {}
+        # TC0: stopped turns whose charge waits for OpenRouter's real cost.
+        self._unsettled: dict[asyncio.Task[None], tuple[ChatTurnHandle, ConversationLoop]] = {}
 
     @property
     def delivers_images(self) -> bool:
@@ -338,25 +347,32 @@ class ChatTurnRegistry:
 
         Returns ``True`` if a live turn was cancelled. The flag tells ``_run_turn``
         to finalize ``cancelled`` (vs a shutdown cancel, which does not finalize).
+        A turn that has not begun is only flagged: it ends itself at its start.
         """
         handle = self._handles.get(conversation_id)
         if handle is None or handle.task is None or handle.task.done():
             return False
         handle.cancel_requested = True
-        handle.task.cancel()
+        if handle.began:
+            handle.task.cancel()
         return True
 
-    def request_stop(self, conversation_id: str) -> bool:
+    def request_stop(self, conversation_id: str, *, message_id: str | None = None) -> bool:
         """A person's stop: :meth:`request_cancel`, but never of a turn that has completed (TC0).
 
         A stop that lands while a completed turn runs its follow-up steps would drop the
         task its saved and charged answer says was created. Such a turn counts as ended.
         A stopped turn is charged for the part it used (:meth:`_bill_stopped_turn`).
         Deleting the conversation or persona still uses ``request_cancel``, which stops both
-        and charges nothing.
+        and charges nothing. With ``message_id`` only the turn writing that message is
+        stopped, so a stop that arrives late cannot end the next answer.
         """
         handle = self._handles.get(conversation_id)
-        if handle is None or handle.completed or not self.request_cancel(conversation_id):
+        if handle is None or handle.completed:
+            return False
+        if message_id is not None and message_id != handle.assistant_message_id:
+            return False
+        if not self.request_cancel(conversation_id):
             return False
         handle.stopped = True
         return True
@@ -377,6 +393,7 @@ class ChatTurnRegistry:
         and a per-conversation sandbox context for the file/code tools — the
         ``run_worker._run`` discipline verbatim. Both are reset in ``finally``.
         """
+        handle.began = True
         token = current_user_id.set(handle.owner_id)
         sandbox_token = set_sandbox_request_context(
             SandboxRequestContext(
@@ -462,6 +479,8 @@ class ChatTurnRegistry:
             # inside the try, so a raise cannot skip the cleanup in its finally.
             interaction_token = bind_interaction("conversation", handle.conversation_id)
             try:
+                if handle.cancel_requested:  # stopped before the turn began
+                    raise asyncio.CancelledError
                 # ``turn_kwargs`` (turn_has_image / images / documents /
                 # document_context) is built + validated by ``start_chat_turn`` and
                 # forwarded opaquely; the worker stays loop-signature-agnostic.
@@ -473,6 +492,10 @@ class ChatTurnRegistry:
                         handle._chars_since_flush += len(chunk.delta)
                     await handle.events.put(("chunk", chunk))
                     self._checkpoint(handle, force=False)  # throttled
+                if handle.cancel_requested and not handle.stopped:
+                    # The loop finished a task change before it let the cancel through
+                    # (TC0). A person's stop then came too late, but a delete still counts.
+                    status = "cancelled"
             except asyncio.CancelledError:
                 # Explicit user cancel → finalize the partial as ``cancelled`` (billed
                 # below only for a person's stop). A shutdown cancel (aclose) is NOT a
@@ -562,7 +585,7 @@ class ChatTurnRegistry:
                     ("done", self._done_payload(loop, last_chunk, tier, routing))
                 )
             elif status == "cancelled" and handle.stopped:
-                self._bill_stopped_turn(handle, loop)
+                self._settle_stopped_turn(handle, loop)
             elif status == "error":
                 if served_before_failure:
                     self._bill_served_failure(handle, loop)
@@ -806,6 +829,36 @@ class ChatTurnRegistry:
                 mid=handle.assistant_message_id,
             )
 
+    def _settle_stopped_turn(self, handle: ChatTurnHandle, loop: ConversationLoop) -> None:
+        """Charge a stopped turn now, or as soon as OpenRouter has said what it cost (TC0).
+
+        The question is asked beside the turn, so the person never waits for it: the stream
+        ends and the conversation is free at once.
+        """
+        if not getattr(loop, "stopped_call_cost_unknown", False):
+            self._bill_stopped_turn(handle, loop)
+            return
+        task = asyncio.create_task(self._bill_when_cost_is_known(handle, loop))
+        self._unsettled[task] = (handle, loop)
+        task.add_done_callback(lambda done: self._unsettled.pop(done, None))
+
+    async def _bill_when_cost_is_known(
+        self, handle: ChatTurnHandle, loop: ConversationLoop
+    ) -> None:
+        try:
+            for wait_s in _STOPPED_COST_WAITS_S:
+                await asyncio.sleep(wait_s)
+                await loop.ask_stopped_call_cost()
+                if not loop.stopped_call_cost_unknown:
+                    break
+        except Exception as exc:  # noqa: BLE001 - the estimate is charged instead
+            _log.warning(
+                "asking for a stopped call's cost failed: {err_type}; message={mid}",
+                err_type=type(exc).__name__,
+                mid=handle.assistant_message_id,
+            )
+        self._bill_stopped_turn(handle, loop)
+
     def _bill_stopped_turn(self, handle: ChatTurnHandle, loop: ConversationLoop) -> None:
         """Charge the part of a stopped turn that was used, once (TC0, D-OWNER-12-25-d).
 
@@ -813,8 +866,9 @@ class ChatTurnRegistry:
         (:meth:`ConversationLoop.price_turn_so_far`); a turn stopped before it used anything
         is free. Keyed on the assistant message id (:func:`served_turn_billing_key`), so the
         credit entry names the saved message. That message is saved by now, so a failure here
-        is logged, never raised.
+        is logged, never raised. Binds the owner itself: it also runs outside the turn.
         """
+        token = current_user_id.set(handle.owner_id)
         try:
             loop.price_turn_so_far()
             if loop.last_turn_cost_cents is not None:
@@ -832,6 +886,8 @@ class ChatTurnRegistry:
                 conv=handle.conversation_id,
                 mid=handle.assistant_message_id,
             )
+        finally:
+            current_user_id.reset(token)
 
     def _schedule_auto_topup(self, *, user_id: str, old_balance: int, new_balance: int) -> None:
         """Fire the Pro auto-top-up trigger OFF the hot path (Spec M4, T7b).
@@ -1034,3 +1090,8 @@ class ChatTurnRegistry:
             if handle.task is not None and not handle.task.done()
         }
         await cancel_and_wait(live, timeout=self._shutdown_timeout_s, what="chat turn")
+        # TC0: a stopped turn still waiting for its real cost is charged its estimate now.
+        for task, (handle, loop) in list(self._unsettled.items()):
+            if not task.done():
+                task.cancel()
+                self._bill_stopped_turn(handle, loop)
