@@ -83,6 +83,9 @@ mirrors only the `persona-web`-touching surface.
   with your edits." as soon as the server answers that it ran the edited version. After a
   lost answer to a change the inbox shows the stored version, and locks the card while the
   record cannot be read. Edits that did not go through stay open.
+- **Mermaid labels are SVG text (R9-438)**: the renderer starts Mermaid with
+  `htmlLabels: false`, because `sanitizeSvg` removes a `foreignObject` with the words in it.
+  The cleaning is unchanged.
 
 ---
 

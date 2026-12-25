@@ -535,6 +535,9 @@ Per-spec entries are added by the close-out phase of each spec.
   screen, and a tap still pressed them, so a stray tap under the last answer could replace it.
   They are now always shown there and big enough for a finger. With a mouse they still appear
   when you point at them.
+- **Flowcharts show their words (R9-438).** A flowchart that a persona drew was a set of empty
+  boxes: the words were removed together with HTML that is not safe to show. They are now
+  drawn as plain text in the picture.
 - **An approval says what happens when you change it first (R9-431).** The button was called
   "Save & re-confirm", but an email or post with only new wording went out at once. It is now
   called "Approve with my changes", with a line that says which changes you confirm once more,

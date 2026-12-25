@@ -22,7 +22,8 @@ import DOMPurify from "dompurify";
  * graphviz emit) while stripping scripts, event-handler attributes, and other
  * active content. `<foreignObject>` is forbidden: mermaid uses it for HTML
  * labels, but it re-opens the full HTML XSS surface inside SVG, so we drop it
- * (labels degrade to SVG `<text>`).
+ * with the words it holds. A renderer therefore draws its labels as SVG `<text>`
+ * (mermaid: `htmlLabels: false`).
  */
 export function sanitizeSvg(svg: string): string {
   return DOMPurify.sanitize(svg, {
