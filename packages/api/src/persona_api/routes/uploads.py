@@ -31,6 +31,7 @@ of scope here.
 
 from __future__ import annotations
 
+import asyncio
 import re
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -47,6 +48,7 @@ from persona.documents.parsers import SUPPORTED_EXTENSIONS
 from persona.errors import PersonaError, PersonaNotFoundError
 
 from persona_api.auth import AuthenticatedUser, get_current_user
+from persona_api.errors import ConversationNotFoundError, DocumentTooLongError
 from persona_api.middleware.rate_limit import rate_limit
 from persona_api.routes._params import PersonaIdPath
 from persona_api.services import (
@@ -252,7 +254,7 @@ async def create_upload(
                     ),
                 },
             )
-        return _handle_document_upload(
+        return await _handle_document_upload(
             request=request,
             user=user,
             persona_id=persona_id,
@@ -382,7 +384,7 @@ def _handle_image_upload(
     }
 
 
-def _handle_document_upload(
+async def _handle_document_upload(
     *,
     request: Request,
     user: AuthenticatedUser,
@@ -395,8 +397,8 @@ def _handle_document_upload(
 
     Conversation ownership is verified via
     :func:`chat_service.get_conversation` (404 if not the caller's). Then
-    the document service runs the parse → ingest pipeline and returns a
-    :class:`DocumentRef`.
+    the document service runs the parse and ingest pipeline and returns a
+    :class:`DocumentRef`. That runs in a thread: other requests go on while a file is read.
 
     A scanned PDF is not rejected here. T21 wired the real vision handoff, so
     the document service rasterises the pages and the returned
@@ -419,7 +421,8 @@ def _handle_document_upload(
         raise RuntimeError(msg)
 
     try:
-        ref = document_service.upload(
+        ref = await asyncio.to_thread(
+            document_service.upload,
             file_storage=request.app.state.file_storage,
             owner_id=user.id,
             persona_id=persona_id,
@@ -455,11 +458,38 @@ def _handle_document_upload(
                 "context": dict(exc.context),
             },
         ) from exc
+    except DocumentTooLongError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={
+                "error": "document_too_long",
+                "detail": exc.message,
+                "context": dict(exc.context),
+            },
+        ) from exc
     # T21 — VisionHandoffRequiredError is GONE; scanned PDFs succeed via
     # rasterisation + ImageContent (Spec 13 D-13-X-pdf-contract). The
     # TODO(T21) catch-block + the interim exception class have been removed
     # per the close-out discipline. The returned DocumentRef carries the
     # rasterised page images for the runtime's vision-tier routing.
+
+    # The conversation can be deleted while its file is being read, and the delete could not
+    # see files that were not written yet: remove them here, so nothing is left behind.
+    try:
+        chat_service.get_conversation(
+            rls_engine=request.app.state.rls_engine,
+            conversation_id=conversation_id,
+        )
+    except ConversationNotFoundError:
+        document_service.remove_all_for_conversation(
+            file_storage=request.app.state.file_storage,
+            owner_id=user.id,
+            persona_id=persona_id,
+            conversation_id=conversation_id,
+            document_store=builder(),
+            workspace_root=getattr(request.app.state, "workspace_root", None),
+        )
+        raise
 
     audit_service.record(
         engine=request.app.state.rls_engine,

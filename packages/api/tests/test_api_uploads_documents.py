@@ -12,9 +12,12 @@ in-memory ``DocumentStore`` and a ``tmp_path``-backed workspace root.
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from persona.stores.document_store import DocumentStore
@@ -22,7 +25,13 @@ from persona_api.app import create_app
 from persona_api.auth import AuthenticatedUser
 from persona_api.config import APIConfig
 from persona_api.errors import ConversationNotFoundError, PersonaNotFoundError
-from persona_api.services import audit_service, chat_service, persona_service
+from persona_api.services import (
+    audit_service,
+    chat_service,
+    document_service,
+    persona_service,
+)
+from persona_api.storage import LocalFileStorage
 
 #: The persona the stubbed lookup shows the caller (minted id format).
 _PID = "persona_a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
@@ -113,6 +122,7 @@ def client(
     app.state.verify_token = _verify
     app.state.rls_engine = None
     app.state.workspace_root = workspace_root
+    app.state.file_storage = LocalFileStorage(workspace_root)  # R5-D-4: routes read this
     app.state.build_document_store = lambda: document_store
     # Rate limiter (in-memory; never hits the limit in these tests).
     app.state.rate_limiter = RateLimiter(
@@ -324,6 +334,82 @@ class TestVisionHandoffPath:
             assert image["type"] == "image"
             assert image["media_type"] == "image/png"
             assert image["workspace_path"].endswith(".png")
+
+    def test_a_scan_over_the_page_limit_is_refused_in_plain_words(
+        self, client: TestClient, workspace_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(document_service, "MAX_SCANNED_PAGES", 2)
+        fixtures = Path(__file__).resolve().parents[2] / "core" / "tests" / "fixtures"
+        scan = (fixtures / "documents" / "scanned-like.pdf").read_bytes()
+
+        resp = client.post(
+            f"/v1/personas/{_PID}/uploads",
+            headers=_auth(),
+            files={"file": ("scan.pdf", scan, "application/pdf")},
+            data={"conversation_id": "conv_u1"},
+        )
+
+        assert resp.status_code == 422
+        detail = resp.json()["detail"]
+        assert detail["error"] == "document_too_long"
+        assert detail["detail"] == (
+            "This scanned PDF has 3 pages. A scanned PDF can have at most 2. "
+            "Split it into smaller files and upload each one."
+        )
+        assert [p for p in workspace_root.rglob("*") if p.is_file()] == []
+
+
+class TestReadingRunsOffTheEventLoop:
+    @pytest.mark.asyncio
+    async def test_other_requests_are_answered_while_a_document_is_read(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        other_answered = threading.Event()
+        real_upload = document_service.upload
+
+        def _slow_upload(**kwargs: Any) -> document_service.DocumentRef:  # noqa: ANN401
+            assert other_answered.wait(10), "no other request was answered meanwhile"
+            return real_upload(**kwargs)
+
+        monkeypatch.setattr(document_service, "upload", _slow_upload)
+        transport = httpx.ASGITransport(app=client.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+            upload = asyncio.create_task(
+                http.post(
+                    f"/v1/personas/{_PID}/uploads",
+                    headers=_auth(),
+                    files={"file": ("memo.txt", b"The lease runs for a year.", "text/plain")},
+                    data={"conversation_id": "conv_u1"},
+                )
+            )
+            await asyncio.sleep(0.1)  # the upload is being read now
+            assert (await http.get("/livez")).status_code == 200
+            other_answered.set()
+            assert (await upload).status_code == 201
+
+    def test_a_conversation_deleted_meanwhile_leaves_nothing_behind(
+        self, client: TestClient, workspace_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        real_upload = document_service.upload
+
+        def _gone(**_kw: Any) -> dict[str, Any]:  # noqa: ANN401
+            raise ConversationNotFoundError("conversation not found", context={})
+
+        def _upload_then_delete(**kwargs: Any) -> document_service.DocumentRef:  # noqa: ANN401
+            ref = real_upload(**kwargs)
+            monkeypatch.setattr(chat_service, "get_conversation", _gone)
+            return ref
+
+        monkeypatch.setattr(document_service, "upload", _upload_then_delete)
+        resp = client.post(
+            f"/v1/personas/{_PID}/uploads",
+            headers=_auth(),
+            files={"file": ("memo.txt", b"The lease runs for a year.", "text/plain")},
+            data={"conversation_id": "conv_u1"},
+        )
+
+        assert resp.status_code == 404
+        assert [p for p in workspace_root.rglob("*") if p.is_file()] == []
 
 
 class TestAuthRequired:

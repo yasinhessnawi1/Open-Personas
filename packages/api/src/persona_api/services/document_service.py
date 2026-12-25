@@ -59,9 +59,11 @@ tier. The interim exception this path used to raise no longer exists.
 from __future__ import annotations
 
 import io
+import math
 import os
 import re
 import tempfile
+import threading
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -80,7 +82,7 @@ from persona.tools._sandbox import (
 )
 from pydantic import BaseModel, ConfigDict, Field
 
-from persona_api.errors import DocumentReadError
+from persona_api.errors import DocumentReadError, DocumentTooLongError
 from persona_api.services.artifact_metadata import (
     SIDECAR_SUFFIX,
     WorkspaceArtifactMetadata,
@@ -223,6 +225,8 @@ def upload(
         CorruptDocumentError: Parser couldn't read the file.
         MissingDependencyError: A parser library isn't installed
             (for the ``[documents]`` extra interim state).
+        DocumentTooLongError: A scanned PDF with more than
+            :data:`MAX_SCANNED_PAGES` pages. Nothing of it is stored.
     """
     # The name is a name, never a path: only its last part is kept (``upload_name``).
     name = upload_name(filename)
@@ -762,6 +766,19 @@ DEFAULT_RASTER_DPI: int = 150
 #: rasterisation stage, NOT after Spec 13's downscale — see D-14-2 sub).
 RASTER_DPI_ENV_VAR: str = "PERSONA_DOC_PDF_RASTER_DPI"
 
+#: The most pages of a scanned PDF that are rendered; a longer one is refused before its
+#: first page. An ordinary scan (a contract, a report, a slide deck) is well under it.
+MAX_SCANNED_PAGES: int = 100
+
+#: The most pixels one rendered page may have, and the most along one side. The file states
+#: its own page size, so the size is not trusted: A4 at 300 DPI, the highest setting, is 8.7
+#: million pixels and is rendered in full, and a larger page is rendered at a lower scale.
+MAX_PAGE_PIXELS: int = 10_000_000
+MAX_PAGE_SIDE_PX: int = 10_000
+
+#: PDFium is not thread safe, and uploads run in worker threads: one document at a time.
+_PDFIUM_LOCK = threading.Lock()
+
 
 def _resolve_raster_dpi() -> int:
     """Resolve the rasterisation DPI from env override (range 100–300)."""
@@ -775,6 +792,19 @@ def _resolve_raster_dpi() -> int:
     if parsed < 100 or parsed > 300:
         return DEFAULT_RASTER_DPI
     return parsed
+
+
+def _page_scale(width: float, height: float, dpi: int) -> float:
+    """The scale a page of ``width`` by ``height`` points is rendered at.
+
+    ``dpi`` unless that would pass :data:`MAX_PAGE_PIXELS` or :data:`MAX_PAGE_SIDE_PX`.
+    """
+    width, height = max(width, 1.0), max(height, 1.0)
+    return min(
+        dpi / 72.0,
+        math.sqrt(MAX_PAGE_PIXELS / (width * height)),
+        MAX_PAGE_SIDE_PX / max(width, height),
+    )
 
 
 def _rasterise_and_persist_pages(
@@ -798,40 +828,51 @@ def _rasterise_and_persist_pages(
     The conversation message that references this document carries these
     ``ImageContent`` instances so the Spec 13 T09 router pre-filter
     routes the turn to a vision-capable tier (D-13-X-pdf-contract).
+
+    Raises:
+        DocumentTooLongError: More than :data:`MAX_SCANNED_PAGES` pages, before any is
+            rendered or stored.
     """
     import pypdfium2  # noqa: PLC0415 — lazy import (optional pypdfium2 dep)
 
     dpi = _resolve_raster_dpi()
-    scale = dpi / 72.0
 
     base_relative = conversation_documents_prefix(owner_id, persona_id, conversation_id)
 
     images: list[ImageContent] = []
-    pdf = pypdfium2.PdfDocument(str(pdf_path))
-    try:
-        for page_index in range(len(pdf)):
-            page = pdf[page_index]
-            try:
-                pil_image = page.render(scale=scale).to_pil()
-                buf = io.BytesIO()
-                pil_image.save(buf, format="PNG")
-                png_bytes = buf.getvalue()
-            finally:
-                page.close()
-
-            page_key = f"{base_relative}/{doc_ref}.page-{page_index + 1:04d}.png"
-            # R5-D-4: persist the page PNG through the backend (local byte-identical
-            # / S3 object) instead of an inline O_NOFOLLOW write.
-            file_storage.put(page_key, png_bytes, content_type="image/png")
-
-            images.append(
-                ImageContent(
-                    workspace_path=page_key,
-                    media_type="image/png",
+    with _PDFIUM_LOCK:
+        pdf = pypdfium2.PdfDocument(str(pdf_path))
+        try:
+            page_count = len(pdf)
+            if page_count > MAX_SCANNED_PAGES:
+                raise DocumentTooLongError(
+                    f"This scanned PDF has {page_count} pages. A scanned PDF can have at most "
+                    f"{MAX_SCANNED_PAGES}. Split it into smaller files and upload each one.",
+                    context={"pages": str(page_count), "max_pages": str(MAX_SCANNED_PAGES)},
                 )
-            )
-    finally:
-        pdf.close()
+            for page_index in range(page_count):
+                page = pdf[page_index]
+                try:
+                    pil_image = page.render(scale=_page_scale(*page.get_size(), dpi)).to_pil()
+                    buf = io.BytesIO()
+                    pil_image.save(buf, format="PNG")
+                    png_bytes = buf.getvalue()
+                finally:
+                    page.close()
+
+                page_key = f"{base_relative}/{doc_ref}.page-{page_index + 1:04d}.png"
+                # R5-D-4: persist the page PNG through the backend (local byte-identical
+                # / S3 object) instead of an inline O_NOFOLLOW write.
+                file_storage.put(page_key, png_bytes, content_type="image/png")
+
+                images.append(
+                    ImageContent(
+                        workspace_path=page_key,
+                        media_type="image/png",
+                    )
+                )
+        finally:
+            pdf.close()
 
     return tuple(images)
 

@@ -373,6 +373,11 @@ Per-spec entries are added by the close-out phase of each spec.
 - **"Permanently delete" in Files deletes all of an attached document.** Its text is no longer
   quoted in the chat it was attached to, and its page images and stored details go with it, as
   when you remove it in the chat itself.
+- **Scanned PDFs are rendered within limits, off the event loop.** A page whose stated size
+  would make it larger than 10 million pixels is rendered at a lower scale, a scan of more
+  than 100 pages is refused with a message that says so, and other requests go on while a
+  document is read. This applies where the PDF libraries are installed; the hosted service
+  did not have them yet.
 - **An upstream provider's outage that OpenRouter reports as a 400 now falls back to the next
   model (R9-381).** A chat turn failed with OpenRouter's "Provider returned error" 400 wrapping
   NVIDIA's "DEGRADED function cannot be invoked", and the second model in the tier was never
