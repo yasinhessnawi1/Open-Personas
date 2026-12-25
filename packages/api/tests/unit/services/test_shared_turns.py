@@ -116,6 +116,27 @@ def test_an_edit_by_the_owner_arrives_with_the_next_turn(
     assert "maps" not in stored
 
 
+def test_an_edit_during_a_take_over_reaches_the_same_turn(
+    engine: Engine,
+    turns: SharedTurns,
+    factory: _Factory,
+    copy_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The owner's text is read again afterwards, so an older one cannot be what is left."""
+    edits = [document(self_facts=[{"fact": "I like maps."}])]
+
+    def take(persona: Persona) -> None:
+        factory.taken.append(persona)
+        while edits:
+            run(engine, "UPDATE personas SET yaml = :y WHERE id = :p", y=edits.pop(), p=PERSONA)
+
+    monkeypatch.setattr(factory, "replace_shared_definition", take)
+    with turns.source_for(MEMBER, copy_id):
+        assert [len(t.self_facts) for t in factory.taken] == [0, 1]
+    assert "maps" in str(scalar(engine, "SELECT yaml FROM personas WHERE id = :p", p=copy_id))
+
+
 def test_a_take_over_that_dies_is_done_again(
     engine: Engine, turns: SharedTurns, factory: _Factory, copy_id: str
 ) -> None:

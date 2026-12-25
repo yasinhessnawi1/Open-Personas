@@ -960,9 +960,11 @@ class RuntimeFactory:
     def replace_shared_definition(self, persona: Persona) -> None:
         """Make a copy's identity, facts and views exactly those of ``persona``.
 
-        Replaced as a whole rather than matched entry by entry: on a copy nothing else writes
-        these three kinds, and what the owner took out must not stay behind as history. Safe to
-        run again after a crash; the caller lets no turn of this copy run meanwhile.
+        Emptied before ``load_persona``, which would only retire what is gone and keep its history,
+        and never writes an identity twice: what the owner took out must not stay behind with
+        somebody else, and on a copy nothing else writes these three kinds. Safe to run again
+        after a crash. The caller lets no turn of this copy run meanwhile, and afterwards reads the
+        owner's text again (:meth:`persona_api.services.shared_turns.SharedTurns.source_for`).
         """
         assert persona.persona_id is not None  # the copy's id, set by the caller
         backend = self._memory_backend_for()
