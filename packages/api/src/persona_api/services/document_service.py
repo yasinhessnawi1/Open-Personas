@@ -820,7 +820,8 @@ def _older_copy(root: Path, filename: str, original: bytes | None) -> Path | Non
         sidecar = resolve_sandbox_path(root, f"uploads/{name}{SIDECAR_SUFFIX}")
     except SandboxViolationError:
         return None
-    if sidecar.exists() or not is_regular_file_nofollow(target, root=root):
+    # Anything there, a link too, means the file is somebody's own.
+    if os.path.lexists(sidecar) or not is_regular_file_nofollow(target, root=root):
         return None
     return target if read_nofollow_bytes(target, root=root) == original else None
 
