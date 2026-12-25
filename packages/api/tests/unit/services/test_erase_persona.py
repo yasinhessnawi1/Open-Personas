@@ -12,6 +12,8 @@ from __future__ import annotations
 import json
 import threading
 from collections.abc import Iterator  # noqa: TC003 - a fixture annotation
+from dataclasses import replace
+from datetime import timedelta
 from typing import TYPE_CHECKING
 
 import pytest
@@ -34,7 +36,8 @@ from _erase_seed import (
 )
 from persona_api.db.models import audit_log, store_audit_events
 from persona_api.errors import ErasureRecordError
-from persona_api.services import erasure_service
+from persona_api.services import account_erasure, erasure_service
+from persona_api.services.account_erasure import AccountEraseDeps
 from persona_api.services.erasure_ledger import ErasureLedger, ErasureState, SubjectKind
 from persona_api.services.erasure_service import (
     PersonaEraseDeps,
@@ -149,6 +152,36 @@ def test_what_the_ruling_keeps_is_kept(seeded: Seeded) -> None:
             select(audit_log.c.metadata).where(audit_log.c.id == "audit_aaaaaa")
         ).scalar_one()
     assert kept == {"persona_id": PERSONA, "outcome": "done"}
+
+
+def _refused_image_rows(seeded: Seeded) -> dict[str, tuple[str, object]]:
+    with seeded.engine.connect() as conn:
+        rows = conn.execute(
+            select(audit_log.c.id, audit_log.c.user_id, audit_log.c.metadata).where(
+                audit_log.c.action == "imagegen.refused"
+            )
+        ).all()
+    return {r.id: (r.user_id, r.metadata) for r in rows}
+
+
+def test_what_a_refused_image_says_about_the_words_goes_with_the_persona(seeded: Seeded) -> None:
+    """R9-396: the row stays, without the category and the hash of what was asked."""
+    erase_persona(_deps(seeded), _claim(seeded))
+
+    rows = _refused_image_rows(seeded)
+    assert rows["refused_aaaaaa"] == (OWNER, {})
+    assert SECRET in json.dumps(rows["refused_bbbbbb"]), "the sibling's row is untouched"
+
+
+def test_what_a_refused_image_says_about_the_words_goes_with_the_account(seeded: Seeded) -> None:
+    deps = AccountEraseDeps(
+        persona=_deps(seeded), stripe=None, clerk=None, retention=timedelta(days=1)
+    )
+
+    account_erasure._step_audit(deps, replace(_claim(seeded), id="erasure_x"))  # noqa: SLF001
+
+    rows = _refused_image_rows(seeded)
+    assert rows["refused_aaaaaa"] == rows["refused_bbbbbb"] == ("erasure_x", {})
 
 
 def test_file_names_leave_the_audit_log_and_its_rows_stay(seeded: Seeded) -> None:

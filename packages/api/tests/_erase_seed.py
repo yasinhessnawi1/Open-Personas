@@ -277,6 +277,16 @@ def _persona_rows(conn: Connection, owner: str, pid: str) -> None:
         target=f"{conv}/doc_{SECRET}",
         metadata={"workspace_path": f"conversations/{conv}/{SECRET}.pdf", "format": "pdf"},
     )
+    # A refused image request (R9-396): what it says about the person's words goes.
+    row(
+        conn,
+        "audit_log",
+        id=f"refused_{pid[-6:]}",
+        user_id=owner,
+        action="imagegen.refused",
+        target=pid,
+        metadata={"category": f"about {SECRET}", "prompt_sha256": f"hash of {SECRET}"},
+    )
     # D-ORCH-11-18-u: the "fine to bring this up" control's audit, on a live conversation and
     # on one already gone. Only a disclosing conversation ever gets one, so the erasures strip
     # it to its action and its time (the PR #44 review MEDIUM-2 amendment).

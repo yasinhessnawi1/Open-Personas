@@ -411,10 +411,27 @@ class TestErrorMapping:
             await backend.generate("a cat")
         assert info.value.context["reason"] == "timeout"
 
+    @pytest.mark.parametrize(
+        ("status", "reason"),
+        [(408, "timeout"), (504, "timeout"), (524, "timeout"), (502, "transient")],
+    )
     @pytest.mark.asyncio
-    async def test_connection_error_to_provider_error_timeout_reason(self) -> None:
-        # APIConnectionError shares the timeout branch (both surface as
-        # connection-class failures the caller may retry).
+    async def test_a_gateway_that_stopped_waiting_is_a_timeout(
+        self, status: int, reason: str
+    ) -> None:
+        backend = OpenAIImageBackend(_config())
+        exc = openai.APIStatusError("gone", response=_fake_http_response(status=status), body=None)
+        with (
+            patch.object(backend._client.images, "generate", new=AsyncMock(side_effect=exc)),
+            pytest.raises(ImageProviderError) as info,
+        ):
+            await backend.generate("a cat")
+        assert info.value.context["reason"] == reason
+
+    @pytest.mark.asyncio
+    async def test_connection_error_to_provider_error_transient_reason(self) -> None:
+        # Not a timeout: a refused connection comes back at once, so the chain may
+        # try it again, which it does not do after a timeout (R9-388).
         backend = OpenAIImageBackend(_config())
         request = MagicMock()
         exc = openai.APIConnectionError(request=request)
@@ -423,7 +440,7 @@ class TestErrorMapping:
             pytest.raises(ImageProviderError) as info,
         ):
             await backend.generate("a cat")
-        assert info.value.context["reason"] == "timeout"
+        assert info.value.context["reason"] == "transient"
 
     @pytest.mark.asyncio
     async def test_moderation_blocked_input_to_content_rejected(self) -> None:

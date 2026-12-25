@@ -17,9 +17,10 @@ or RESUME (op 6) when a session exists; a heartbeat (op 1) at the interval with 
 (op 11) watchdog** (a heartbeat falling due with the previous one un-ACKed ⇒ the
 connection is dead ⇒ reconnect + resume, so no events are missed or double-processed);
 READY captures ``session_id`` + ``resume_gateway_url``; a **MESSAGE_CREATE** dispatch's
-payload is handed to the injected ``on_event`` (which DM-filters via ``classify_message``
-— only DMs drive a turn); op 7 Reconnect / op 9 Invalid Session(resumable) → RESUME, op 9
-(non-resumable) → a fresh IDENTIFY.
+payload goes into the queue of its chat (R9-412; the flow behind it DM-filters via
+``classify_message``, so only DMs drive a turn); op 7 Reconnect / op 9 Invalid
+Session(resumable) → RESUME, op 9 (non-resumable) → a fresh IDENTIFY. The recv loop never
+waits for a turn: it is the one that reads the heartbeat ACKs.
 
 The **pure protocol layer** (the payload builders, :func:`interpret_frame`, the
 :class:`GatewaySession`) and the lifecycle *decisions* (:meth:`DiscordGateway._apply` /
@@ -44,6 +45,8 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from pydantic import SecretStr
+
+    from persona_connectors.domain.chat_queue import ChatQueue
 
 _log = get_logger("connectors.discord_gateway")
 
@@ -269,7 +272,7 @@ class DiscordGateway:
     """Maintains the persistent Discord gateway connection (the inbound DM transport).
 
     Dependencies are injected (DI; no globals): the bot token (``SecretStr``), the
-    ``on_event`` handler (the flow — DM-filters via ``classify_message``), a ``connect``
+    ``queue`` of the chats (in front of the flow, R9-412), a ``connect``
     factory (wraps ``websockets.connect``), and ``sleep`` (injected for deterministic
     tests). The lifecycle *decisions* live in :meth:`_apply` / :meth:`_heartbeat_due`
     (unit-tested); :meth:`run` is the live recv + heartbeat I/O loop (the deploy seam).
@@ -279,14 +282,14 @@ class DiscordGateway:
         self,
         *,
         token: SecretStr,
-        on_event: Callable[[dict[str, object]], Awaitable[None]],
+        queue: ChatQueue[dict[str, object]],
         connect: Callable[[str], Awaitable[GatewayConnection]],
         gateway_url: str,
         intents: int = INTENTS_DIRECT_MESSAGES,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._token = token
-        self._on_event = on_event
+        self._queue = queue
         self._connect = connect
         self._gateway_url = gateway_url
         self._intents = intents
@@ -347,8 +350,10 @@ class DiscordGateway:
             if directive.event_type == "READY":
                 self._session.on_ready(directive.data)
             elif directive.event_type == "MESSAGE_CREATE":
-                # The trusted DM event → the flow (which DM-filters via classify_message).
-                await self._on_event(directive.data)
+                # The trusted DM event → the queue of its chat → the flow. Nothing is awaited
+                # here: the turn may take minutes, and heartbeat ACKs arrive on this same
+                # connection (R9-412). A fault while it is handled stays with it (R9-409).
+                self._queue.put(directive.data, ref=directive.data.get("id"))
             return _Control.CONTINUE
         if isinstance(directive, Reconnect):
             return _Control.RESUME_RECONNECT
@@ -372,7 +377,11 @@ class DiscordGateway:
         return not sent
 
     async def run(self, *, should_continue: Callable[[], bool] = lambda: True) -> None:
-        """Maintain the gateway: connect → identify/resume → recv + heartbeat → reconnect.
+        """Maintain the gateway; at a stop, finish first the messages it took (R9-412)."""
+        await self._queue.serve(lambda: self._maintain(should_continue))
+
+    async def _maintain(self, should_continue: Callable[[], bool]) -> None:
+        """Connect → identify/resume → recv + heartbeat → reconnect.
 
         The live I/O loop (the deploy seam): reconnects to the resume URL (keeping the
         session) on a drop / op 7 / resumable op 9, and to the base gateway with a fresh

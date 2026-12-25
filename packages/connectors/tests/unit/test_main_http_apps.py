@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
+import json
 import urllib.parse
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
@@ -32,12 +34,14 @@ from unittest.mock import MagicMock
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from loguru import logger as _loguru
 from persona_connectors.config import ConnectorConfig
+from persona_connectors.domain.chat_queue import ChatQueue
 from persona_connectors.service import _setup_discord, _setup_slack, _setup_telegram, _supervised
 from pydantic import SecretStr
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Awaitable, Callable, Coroutine, Iterator
 
 _TOKEN = SecretStr("test-bot-token")  # noqa: S105 — test literal
 _NOW = datetime(2026, 7, 29, 12, 0, 0, tzinfo=UTC)
@@ -140,7 +144,7 @@ async def test_telegram_longpoll_serves_the_link_route_not_404() -> None:
 
 
 @pytest.mark.asyncio
-async def test_telegram_webhook_has_no_separate_runner_but_serves_the_link_route() -> None:
+async def test_telegram_webhook_serves_the_link_route_and_does_not_poll() -> None:
     http = _mock_client(_telegram_handler)
     config = _config(telegram_transport="webhook", telegram_webhook_url="https://example.test/hook")
     connector, app, runner = await _setup_telegram(
@@ -150,9 +154,9 @@ async def test_telegram_webhook_has_no_separate_runner_but_serves_the_link_route
         **_common_kwargs(),  # type: ignore[arg-type]
     )
     assert connector is not None
-    # webhook mode: inbound delivery IS the HTTP app being served via http_apps — no
-    # second, independently-served runner.
-    assert runner is None
+    # webhook mode: inbound delivery IS the HTTP app being served via http_apps; the runner is
+    # the queue behind it, never the long poll.
+    assert getattr(runner, "__func__", None) is ChatQueue.run
     client = TestClient(app)
     resp = client.post("/v1/connectors/telegram/link")
     assert resp.status_code == 401
@@ -303,7 +307,7 @@ async def test_slack_with_bot_token_but_empty_scope_fails_fast() -> None:
 
 
 @pytest.mark.asyncio
-async def test_slack_http_transport_mounts_events_on_the_same_app_no_extra_runner() -> None:
+async def test_slack_http_transport_mounts_events_on_the_same_app_and_opens_no_socket() -> None:
     http = _mock_client(_slack_handler)
     config = _config(slack_transport="http", slack_signing_secret="signing-secret")  # noqa: S106
     connector, app, runner = await _setup_slack(
@@ -313,9 +317,9 @@ async def test_slack_http_transport_mounts_events_on_the_same_app_no_extra_runne
         **_common_kwargs(),  # type: ignore[arg-type]
     )
     assert connector is not None
-    # http mode: inbound events delivery IS the HTTP app being served via http_apps —
-    # no second, independently-served runner.
-    assert runner is None
+    # http mode: inbound events delivery IS the HTTP app being served via http_apps; the runner
+    # is the queue behind it, never the socket.
+    assert getattr(runner, "__func__", None) is ChatQueue.run
     client = TestClient(app)
     link_resp = client.post("/v1/connectors/slack/link")
     assert link_resp.status_code == 401
@@ -332,6 +336,62 @@ async def test_slack_http_transport_mounts_events_on_the_same_app_no_extra_runne
 async def _no_sleep(_seconds: float) -> None:
     """An injected ``sleep`` that returns instantly — the backoff delay itself is not
     what these tests are proving; the RESTART + ceiling behaviour is."""
+
+
+async def _supervise_until(
+    serving: asyncio.Event, supervised: Coroutine[object, object, None]
+) -> None:
+    """Supervise a runner until it serves, then end as a shutdown does: with a cancel."""
+    task = asyncio.create_task(supervised)
+    waiting = asyncio.create_task(serving.wait())
+    await asyncio.wait({task, waiting}, timeout=10, return_when=asyncio.FIRST_COMPLETED)
+    waiting.cancel()
+    assert serving.is_set(), "the runner never came back to serve"
+    assert not task.done()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+async def _serve_for_ever(serving: asyncio.Event) -> None:
+    """What every real runner does once it is up."""
+    serving.set()
+    await asyncio.Event().wait()
+
+
+async def _crash() -> None:
+    raise RuntimeError("discord gateway blew up")
+
+
+async def _return() -> None:
+    """A runner whose loop simply came to its end."""
+
+
+async def _be_cancelled() -> None:
+    """A runner that something other than a shutdown cancels."""
+    task = asyncio.current_task()
+    assert task is not None
+    task.cancel()
+    await asyncio.sleep(0)
+
+
+#: Every way a runner can end, and what the log says about it.
+_ENDS = [
+    pytest.param(_crash, "RuntimeError: discord gateway blew up", id="it-crashes"),
+    pytest.param(_return, "it returned", id="it-returns"),
+    pytest.param(_be_cancelled, "it was cancelled", id="it-is-cancelled"),
+]
+
+
+@pytest.fixture
+def error_lines() -> Iterator[list[str]]:
+    """Every ERROR line, which is what the operator's alert goes by."""
+    captured: list[str] = []
+    sink_id = _loguru.add(
+        lambda line: captured.append(str(line)), level="ERROR", format="{level}|{message}"
+    )
+    yield captured
+    _loguru.remove(sink_id)
 
 
 @pytest.mark.asyncio
@@ -353,20 +413,159 @@ async def test_supervised_contains_a_crashed_runner_instead_of_propagating() -> 
 @pytest.mark.asyncio
 async def test_supervised_restarts_a_crashed_runner_then_it_recovers() -> None:
     """The FIRST crash is a RESTART, not a permanent death (R9-073c) — ``make_runner`` is
-    called again; once it stops raising, ``_supervised`` returns cleanly (no ceiling hit).
+    called again; once it stops raising, it serves until the shutdown (no ceiling hit).
     """
     calls = 0
+    serving = asyncio.Event()
 
     async def flaky_runner() -> None:
         nonlocal calls
         calls += 1
         if calls == 1:
             raise RuntimeError("Model @cf/zai-org/glm-5.2 is not available")
-        # the second attempt "recovers" (a real runner would now serve forever; a test
-        # double just returns, which `_supervised` treats as a clean completion).
+        await _serve_for_ever(serving)
 
-    await _supervised("telegram", flaky_runner, sleep=_no_sleep)
-    assert calls == 2  # crashed once, restarted once, then stopped (no more restarts)
+    await _supervise_until(serving, _supervised("telegram", flaky_runner, sleep=_no_sleep))
+    assert calls == 2  # crashed once, restarted once, then served (no more restarts)
+
+
+@pytest.mark.parametrize(("end", "reason"), _ENDS)
+@pytest.mark.asyncio
+async def test_supervised_starts_a_runner_again_however_it_ended(
+    end: Callable[[], Awaitable[None]], reason: str, error_lines: list[str]
+) -> None:
+    """R9-408: outside a shutdown a runner has no good reason to end, so a platform whose
+    runner returned or was cancelled is as silent for its users as one that crashed. Each is
+    written to the log as an ERROR, with the reason, and started again.
+    """
+    calls = 0
+    serving = asyncio.Event()
+
+    async def runner() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await end()
+            return
+        await _serve_for_ever(serving)
+
+    await _supervise_until(serving, _supervised("telegram", runner, sleep=_no_sleep))
+
+    assert calls == 2
+    assert len(error_lines) == 1, error_lines  # the end, and nothing about the shutdown
+    assert "'telegram' exited unexpectedly" in error_lines[0]
+    assert reason in error_lines[0]
+
+
+@pytest.mark.parametrize(("end", "slow"), [("crash", 1), ("cancel", 3)])
+@pytest.mark.asyncio
+async def test_no_telegram_message_is_answered_twice_when_the_runner_is_started_again(
+    end: str, slow: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R9-408: Telegram sends an update again until a poll asks for what comes after it. A runner
+    that ended in the middle of a batch must go on where it was: a message that comes twice is
+    a second answer, a second charge, and its tools act a second time.
+
+    The runner crashes after it took update 1, whose answer goes on meanwhile. Or it is
+    cancelled during update 3: that one is given back, so the next run has to take it again.
+    """
+    waiting = [
+        {
+            "update_id": n,
+            "message": {
+                "message_id": n,
+                "from": {"id": n},
+                "chat": {"id": n, "type": "private"},
+                "text": "hello",
+            },
+        }
+        for n in (1, 2, 3)
+    ]
+    polls = 0
+    slow_may_end = asyncio.Event()
+    all_done = asyncio.Event()
+    answered: list[object] = []
+
+    async def telegram(request: httpx.Request) -> httpx.Response:
+        """``getUpdates`` as Telegram documents it."""
+        nonlocal polls
+        if not request.url.path.endswith("/getUpdates"):
+            return _telegram_handler(request)
+        polls += 1
+        if polls == 2 and end == "cancel":
+            await _be_cancelled()
+        if polls > 1:
+            slow_may_end.set()
+        offset = json.loads(request.content).get("offset", 0)
+        waiting[:] = [update for update in waiting if update["update_id"] >= offset]  # type: ignore[operator]
+        if not waiting:
+            all_done.set()
+            await asyncio.Event().wait()
+        return httpx.Response(200, json={"ok": True, "result": waiting})
+
+    async def handle(_flow: object, update: dict[str, object]) -> None:
+        if update["update_id"] == slow:
+            await slow_may_end.wait()
+        answered.append(update["update_id"])
+
+    class _Queue(ChatQueue[dict[str, object]]):
+        crashed = False
+
+        def put(
+            self, message: dict[str, object], *, ref: object = None
+        ) -> asyncio.Task[None] | None:
+            if end == "crash" and message["update_id"] == 2 and not self.crashed:
+                self.crashed = True
+                raise RuntimeError("the loop blew up")
+            return super().put(message, ref=ref)
+
+    monkeypatch.setattr(
+        "persona_connectors.service.ChatQueue", functools.partial(_Queue, grace_seconds=0)
+    )
+    monkeypatch.setattr("persona_connectors.service.TelegramInboundFlow.handle", handle)
+    http = _mock_client(telegram)
+    _, _, runner = await _setup_telegram(
+        config=_config(telegram_transport="longpoll"),
+        token=_TOKEN,
+        http=http,
+        **_common_kwargs(),  # type: ignore[arg-type]
+    )
+    starts = 0
+
+    async def counted() -> None:
+        nonlocal starts
+        starts += 1
+        await runner()
+
+    await _supervise_until(all_done, _supervised("telegram", counted, sleep=_no_sleep))
+    await http.aclose()
+
+    assert starts == 2
+    assert sorted(answered) == [1, 2, 3]  # type: ignore[type-var]
+
+
+@pytest.mark.parametrize(("end", "reason"), _ENDS)
+@pytest.mark.asyncio
+async def test_supervised_writes_an_error_when_it_gives_a_platform_up(
+    end: Callable[[], Awaitable[None]], reason: str, error_lines: list[str]
+) -> None:
+    """After the last try the platform stays down until the next deploy. That must not pass
+    in silence: the last line is an ERROR that says so, whatever way the runner ended.
+    """
+    calls = 0
+
+    async def runner() -> None:
+        nonlocal calls
+        calls += 1
+        await end()
+
+    await _supervised("telegram", runner, sleep=_no_sleep)
+
+    assert calls == 11  # the first start and ten restarts
+    assert len(error_lines) == 11
+    assert "giving up" in error_lines[-1]
+    assert "'telegram' ended 11 times in a row" in error_lines[-1]
+    assert reason in error_lines[-1]
 
 
 @pytest.mark.asyncio
@@ -412,6 +611,7 @@ async def test_supervised_resets_the_ceiling_after_a_healthy_stint(
     monkeypatch.setattr(service_module, "_RESTART_MAX_CONSECUTIVE_FAILURES", 1)
 
     calls = 0
+    serving = asyncio.Event()
     clock = iter([0.0, 1.0, 10.0, 160.0, 999.0])
 
     def fake_monotonic() -> float:
@@ -422,45 +622,82 @@ async def test_supervised_resets_the_ceiling_after_a_healthy_stint(
         calls += 1
         if calls <= 2:
             raise RuntimeError(f"crash #{calls}")
-        # the third attempt "recovers" — a clean return, no more restarts.
+        await _serve_for_ever(serving)
 
-    await _supervised("discord", flaky_runner, sleep=_no_sleep, monotonic=fake_monotonic)
+    await _supervise_until(
+        serving, _supervised("discord", flaky_runner, sleep=_no_sleep, monotonic=fake_monotonic)
+    )
     assert calls == 3  # the healthy-uptime reset let it try a third time, past ceiling=1
 
 
 @pytest.mark.asyncio
 async def test_gather_over_supervised_runners_lets_the_others_keep_serving() -> None:
     """One platform's runner crashing (and eventually being given up on) must not stop
-    the others from running to completion under the SAME ``asyncio.gather`` call
-    ``_amain`` uses.
+    the others from serving under the SAME ``asyncio.gather`` call ``_amain`` uses.
     """
-    other_ran = False
+    given_up = asyncio.Event()
+    served_after_that = asyncio.Event()
 
-    async def crashing_runner() -> None:
-        raise RuntimeError("discord gateway blew up")
+    async def supervised_discord() -> None:
+        await _supervised("discord", _crash, sleep=_no_sleep)
+        given_up.set()
 
     async def healthy_runner() -> None:
-        nonlocal other_ran
-        await asyncio.sleep(0)  # yield once, so both are genuinely concurrent
-        other_ran = True
+        await given_up.wait()
+        await _serve_for_ever(served_after_that)
 
-    # Must not raise — a crashed platform runner is contained, not propagated.
-    await asyncio.gather(
-        _supervised("discord", crashing_runner, sleep=_no_sleep),
-        _supervised("telegram", healthy_runner),
-    )
-    assert other_ran is True
+    async def everything() -> None:
+        # Must not raise: a crashed platform runner is contained, not propagated.
+        await asyncio.gather(supervised_discord(), _supervised("telegram", healthy_runner))
+
+    await _supervise_until(served_after_that, everything())
 
 
 @pytest.mark.asyncio
-async def test_supervised_reraises_cancelled_error_for_clean_shutdown() -> None:
-    """Normal shutdown (``asyncio.CancelledError``) must propagate untouched — the
-    containment/restart layer only ever swallows genuine crashes, never a deliberate
-    cancellation, and it must not be retried like an ordinary crash.
+async def test_supervised_reraises_cancelled_error_for_clean_shutdown(
+    error_lines: list[str],
+) -> None:
+    """Normal shutdown (a cancel of the supervising task) must propagate untouched, and
+    must not be retried like an ordinary crash. The runner is ended with it, and what it
+    does on its way out is waited for: the engines are disposed right after.
     """
+    calls = 0
+    serving = asyncio.Event()
+    closed = False
 
-    async def cancelled_runner() -> None:
-        raise asyncio.CancelledError
+    async def runner() -> None:
+        nonlocal calls, closed
+        calls += 1
+        try:
+            await _serve_for_ever(serving)
+        finally:
+            await asyncio.sleep(0.01)  # closing a socket takes a moment
+            closed = True
 
-    with pytest.raises(asyncio.CancelledError):
-        await _supervised("discord", cancelled_runner)
+    await _supervise_until(serving, _supervised("discord", runner, sleep=_no_sleep))
+
+    assert closed
+    assert calls == 1
+    assert error_lines == []
+
+
+@pytest.mark.asyncio
+async def test_a_shutdown_during_the_pause_before_a_restart_starts_nothing(
+    error_lines: list[str],
+) -> None:
+    """A deploy may come while a platform is waiting to be started again."""
+    calls = 0
+    pausing = asyncio.Event()
+
+    async def runner() -> None:
+        nonlocal calls
+        calls += 1
+        raise RuntimeError("discord gateway blew up")
+
+    async def pause(_seconds: float) -> None:
+        await _serve_for_ever(pausing)
+
+    await _supervise_until(pausing, _supervised("discord", runner, sleep=pause))
+
+    assert calls == 1
+    assert len(error_lines) == 1, error_lines

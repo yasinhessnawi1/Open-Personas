@@ -151,7 +151,7 @@ async def test_catalog_adopt_then_connect_yields_a_live_decrypted_token(
                 },
             )
 
-        monkeypatch.setattr(oauth_service.httpx, "AsyncClient", _mock_token_client(handler))
+        monkeypatch.setattr(httpx, "AsyncClient", _mock_token_client(handler))
         result = await oauth_service.handle_callback(
             rls_engine=engine,
             config=config,

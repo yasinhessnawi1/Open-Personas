@@ -136,7 +136,7 @@ async def test_callback_happy_path_persists_encrypted_tokens(
             },
         )
 
-    monkeypatch.setattr(oauth_service.httpx, "AsyncClient", _mock_token_client(handler))
+    monkeypatch.setattr(httpx, "AsyncClient", _mock_token_client(handler))
 
     tok = current_user_id.set("u_cb")
     try:
@@ -191,7 +191,7 @@ async def test_callback_unknown_state_writes_nothing(
         called["exchanged"] = True
         return httpx.Response(200, json={"access_token": "x", "token_type": "bearer"})
 
-    monkeypatch.setattr(oauth_service.httpx, "AsyncClient", _mock_token_client(handler))
+    monkeypatch.setattr(httpx, "AsyncClient", _mock_token_client(handler))
     tok = current_user_id.set("u_unk")
     try:
         with pytest.raises(MCPOAuthStateError):
@@ -217,7 +217,7 @@ async def test_callback_state_is_one_time(
             200, json={"access_token": "a", "refresh_token": "r", "token_type": "bearer"}
         )
 
-    monkeypatch.setattr(oauth_service.httpx, "AsyncClient", _mock_token_client(handler))
+    monkeypatch.setattr(httpx, "AsyncClient", _mock_token_client(handler))
     tok = current_user_id.set("u_1t")
     try:
         url = await oauth_service.initiate_authorize(
@@ -244,7 +244,7 @@ async def test_callback_expired_state_writes_nothing(
     def handler(_r: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"access_token": "a", "token_type": "bearer"})
 
-    monkeypatch.setattr(oauth_service.httpx, "AsyncClient", _mock_token_client(handler))
+    monkeypatch.setattr(httpx, "AsyncClient", _mock_token_client(handler))
     tok = current_user_id.set("u_exp")
     try:
         url = await oauth_service.initiate_authorize(
@@ -277,7 +277,7 @@ async def test_callback_cross_tenant_state_writes_nothing(
     def handler(_r: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"access_token": "a", "token_type": "bearer"})
 
-    monkeypatch.setattr(oauth_service.httpx, "AsyncClient", _mock_token_client(handler))
+    monkeypatch.setattr(httpx, "AsyncClient", _mock_token_client(handler))
 
     tok_v = current_user_id.set("u_victim")
     try:
@@ -320,7 +320,7 @@ async def test_callback_token_endpoint_error_leaves_not_connected(
     def handler(_r: httpx.Request) -> httpx.Response:
         return httpx.Response(400, json={"error": "bad_verification_code"})
 
-    monkeypatch.setattr(oauth_service.httpx, "AsyncClient", _mock_token_client(handler))
+    monkeypatch.setattr(httpx, "AsyncClient", _mock_token_client(handler))
     tok = current_user_id.set("u_err")
     try:
         url = await oauth_service.initiate_authorize(
@@ -379,7 +379,7 @@ async def test_refresh_before_inject_rotates_and_persists(
             },
         )
 
-    monkeypatch.setattr(oauth_service.httpx, "AsyncClient", _mock_token_client(handler))
+    monkeypatch.setattr(httpx, "AsyncClient", _mock_token_client(handler))
     tok = current_user_id.set("u_rot")
     try:
         await oauth_service.refresh_persona_oauth_servers(
@@ -437,7 +437,7 @@ async def test_refresh_hard_failure_drops_to_not_connected(
     def handler(_r: httpx.Request) -> httpx.Response:
         return httpx.Response(400, json={"error": "invalid_grant"})  # rotated token spent
 
-    monkeypatch.setattr(oauth_service.httpx, "AsyncClient", _mock_token_client(handler))
+    monkeypatch.setattr(httpx, "AsyncClient", _mock_token_client(handler))
     tok = current_user_id.set("u_rf")
     try:
         await oauth_service.refresh_persona_oauth_servers(

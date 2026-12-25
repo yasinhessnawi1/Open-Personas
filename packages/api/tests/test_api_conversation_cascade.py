@@ -5,7 +5,8 @@ DELETE handler (D-14-X-cascade-coordination): deleting a conversation
 removes its workspace document files + DocumentStore chunks, and
 **criterion #6 still holds** — the persona's four typed stores are NOT
 touched by the cascade (the no-leak guard re-asserted at the cascade
-boundary).
+boundary). Images and other files the persona made are not part of it:
+they stay in Files (R9-399).
 
 No DB — mocks ``chat_service.get_conversation`` + ``chat_service.delete_conversation``
 + ``persona_service.get_persona`` so the route's cascade path runs
@@ -14,19 +15,37 @@ end-to-end without Postgres.
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
+from persona.sandbox.result import ExecutionResult, SandboxFile
 from persona.stores.document_store import DocumentStore
 from persona_api.app import create_app
 from persona_api.auth import AuthenticatedUser
 from persona_api.config import APIConfig
 from persona_api.errors import ConversationNotFoundError
+from persona_api.jobs.handlers.file_extract import ExtractedContent, SandboxFileRenderer
 from persona_api.middleware.rate_limit import InMemoryRateLimitStore, RateLimiter
-from persona_api.services import audit_service, chat_service, document_service
+from persona_api.sandbox import (
+    SandboxRequestContext,
+    reset_sandbox_request_context,
+    set_sandbox_request_context,
+)
+from persona_api.sandbox.pool import SandboxPool
+from persona_api.services import (
+    audit_service,
+    chat_service,
+    document_service,
+    image_service,
+    persona_service,
+)
+from persona_api.services.workspace_persister import WorkspaceDirPersister
 from persona_api.storage import LocalFileStorage
+from persona_api.workspace_paths import new_persona_id
 
 if TYPE_CHECKING:
     from persona.schema.chunks import PersonaChunk
@@ -297,6 +316,109 @@ class TestDocumentCascadeOnConversationDelete:
             conversation_id="conv_OTHER",
         )
         assert len(other_remaining) == 1
+
+
+class TestWhatStaysInFiles:
+    """R9-399: what the delete dialog says goes, goes, and what it says stays in Files, stays."""
+
+    # A 1x1 PNG. A byte after its end makes another image of it: files are named by content.
+    _PNG = bytes.fromhex(
+        "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de"
+        "0000000c49444154789c63f8cfc0000003010100c9fe92ef0000000049454e44ae"
+        "426082"
+    )
+
+    async def _make(
+        self, storage: LocalFileStorage, persona_id: str, data: bytes, mime_type: str
+    ) -> str:
+        """A file the persona made in the conversation, saved as a chat turn saves it."""
+        token = set_sandbox_request_context(
+            SandboxRequestContext(owner_id="u1", conversation_id="conv_u1")
+        )
+        try:
+            made = await WorkspaceDirPersister(file_storage=storage, persona_id=persona_id).persist(
+                data, mime_type=mime_type, suggested_filename="made"
+            )
+        finally:
+            reset_sandbox_request_context(token)
+        return made.workspace_path
+
+    async def _turn_into_file(self, workspace_root: Path, persona_id: str) -> None:
+        """A file the user made from a message; only the sandbox that writes it is fake."""
+
+        def _copy(_session: str, _ref: str, target: Path, **_: object) -> None:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"plan")
+
+        sandbox = AsyncMock()
+        sandbox.copy_produced_file_to.side_effect = _copy
+        sandbox.execute.return_value = ExecutionResult(
+            stdout="",
+            stderr="",
+            exit_status=0,
+            outcome="ok",
+            produced_files=(SandboxFile(path="plan.pdf", size_bytes=4),),
+        )
+        renderer = SandboxFileRenderer(
+            pool=SandboxPool(sandbox=sandbox), workspace_root=workspace_root
+        )
+        await renderer.render(
+            ExtractedContent(title="Plan", kind="prose", body_markdown="Weekly."),
+            format="pdf",
+            owner_id="u1",
+            persona_id=persona_id,
+            conversation_id="conv_u1",
+            message_id="msg_1",
+        )
+
+    def test_a_delete_takes_the_documents_and_leaves_the_images(
+        self,
+        client: TestClient,
+        workspace_root: Path,
+        document_store: DocumentStore,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        persona_id = new_persona_id()
+        row = {"id": persona_id, "persona_id": persona_id}
+        monkeypatch.setattr(chat_service, "get_conversation", lambda **_: row)
+        monkeypatch.setattr(persona_service, "get_persona", lambda **_: row)
+        storage = LocalFileStorage(workspace_root)
+        uploaded = image_service.upload(
+            file_storage=storage,
+            owner_id="u1",
+            persona_id=persona_id,
+            file_bytes=self._PNG,
+            declared_media_type="image/png",
+            conversation_id="conv_u1",
+            original_name="uploaded.png",
+        ).workspace_path
+        made = asyncio.run(self._make(storage, persona_id, self._PNG + b"1", "image/png"))
+        note = asyncio.run(self._make(storage, persona_id, b"# Plan", "text/markdown"))
+        asyncio.run(self._turn_into_file(workspace_root, persona_id))
+        document_service.upload(
+            file_storage=storage,
+            owner_id="u1",
+            persona_id=persona_id,
+            conversation_id="conv_u1",
+            file_bytes=b"Lease memo content here.",
+            filename="memo.txt",
+            document_store=document_store,
+        )
+        files = f"/v1/personas/{persona_id}/artifacts"
+
+        def listed() -> set[str]:
+            return {item["ref"] for item in client.get(files, headers=_auth()).json()["items"]}
+
+        kept = {uploaded, made, note}
+        assert len(kept) == 3
+        assert len(listed()) == 5, "the kept ones, the attached document and the turned message"
+
+        assert client.delete("/v1/conversations/conv_u1", headers=_auth()).status_code == 204
+        assert listed() == kept
+
+        for ref in kept:
+            assert client.delete(f"{files}/{ref}", headers=_auth()).status_code == 204
+        assert listed() == set()
 
 
 class TestCriterion6HoldsAtCascadeBoundary:

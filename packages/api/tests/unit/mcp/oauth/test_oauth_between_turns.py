@@ -89,7 +89,7 @@ def _answer_with(
     monkeypatch: pytest.MonkeyPatch, handler: Callable[[httpx.Request], httpx.Response]
 ) -> None:
     monkeypatch.setattr(
-        service.httpx,
+        httpx,
         "AsyncClient",
         lambda **_kw: _REAL_CLIENT(transport=httpx.MockTransport(handler)),
     )

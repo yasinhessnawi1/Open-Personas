@@ -30,6 +30,7 @@ from persona_api.config import APIConfig, Edition
 from persona_api.middleware.rate_limit import InMemoryRateLimitStore, RateLimiter
 from persona_api.middleware.request_telemetry import RequestTelemetryMiddleware
 from persona_api.routes import personas as personas_routes
+from persona_api.services.hologram_design_service import InlineDesigns
 
 _OWNER = "u_gone"
 _PID = "persona_gone_client"
@@ -91,6 +92,7 @@ def _app(monkeypatch: pytest.MonkeyPatch, after: list[str]) -> Any:  # noqa: ANN
     app.state.embedder = object()
     app.state.audit_root = "/tmp/audit"
     app.state.job_queue = None
+    app.state.inline_avatars = InlineDesigns()
     app.state.rate_limiter = RateLimiter(
         InMemoryRateLimitStore(), default_limit=1000, per_endpoint={}
     )

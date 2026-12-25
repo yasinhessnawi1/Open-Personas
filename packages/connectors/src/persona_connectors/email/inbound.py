@@ -8,13 +8,10 @@ plus the email-specific routing signals the webhook (Group E) needs downstream:
   Postmark's own tracking ``MessageID`` and NOT the subject.
 - **envelope_persona_tag** — Postmark's ``MailboxHash`` (``inbound+astrid@`` → ``astrid``),
   the deterministic persona selector fed to the flow's ``envelope_persona_tag`` (A2 / D-C5-3).
-- **authentication_results** / **spam_tests** / **received_spf** — the raw headers the B2
+- **spam_tests**: what Postmark's own scan says about the mail, the one thing the B2
   sender-authenticity gate (:mod:`persona_connectors._postmark.authentication`) decides over
-  (trusted only post-B1). Postmark's real inbound payload never carries
-  ``Authentication-Results`` — ``spam_tests`` (``X-Spam-Tests``, SpamAssassin's
-  ``DKIM_VALID_AU`` token) is the aligned signal B2 actually keys on; ``received_spf`` is
-  carried through for diagnostics only, never for authorisation (SPF alone doesn't protect
-  ``From:``).
+  (trusted only post-B1). **received_spf** is carried through for diagnostics only, never for
+  authorisation (SPF alone doesn't protect ``From:``).
 - **subject** / **references** — for the reply's ``Re:`` + threading (Group E).
 - **has_attachments** — attachments are acknowledged, not processed (v1, criterion 9).
 
@@ -27,6 +24,7 @@ from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, ConfigDict
 
+from persona_connectors._postmark.authentication import SpamTests, read_spam_tests
 from persona_connectors.domain.normalise import NormalisedInbound
 from persona_connectors.email.connector import PLATFORM
 from persona_connectors.email.parsing import extract_new_content
@@ -48,8 +46,7 @@ class ParsedEmail(BaseModel):
     envelope_persona_tag: str | None
     subject: str
     references: str | None
-    authentication_results: str | None
-    spam_tests: str | None
+    spam_tests: SpamTests
     received_spf: str | None
     has_attachments: bool
 
@@ -58,16 +55,25 @@ def _str(value: object) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
-def _headers_map(payload: Mapping[str, object]) -> dict[str, str]:
-    """Case-insensitive ``header-name → value`` map from Postmark's ``Headers`` array."""
+def _header_lines(payload: Mapping[str, object]) -> list[tuple[str, str]]:
+    """Postmark's ``Headers`` array as ``(name in lower case, value)``, in its own order."""
     raw = payload.get("Headers")
-    headers: dict[str, str] = {}
+    lines: list[tuple[str, str]] = []
     if isinstance(raw, list):
         for entry in raw:
             if isinstance(entry, dict):
                 name = _str(entry.get("Name")).lower()
                 if name:
-                    headers[name] = str(entry.get("Value", ""))
+                    lines.append((name, str(entry.get("Value", ""))))
+    return lines
+
+
+def _headers_map(payload: Mapping[str, object]) -> dict[str, str]:
+    """Case-insensitive ``header-name → value`` map; of a repeated header the first line,
+    which is the newest (Postmark writes its own lines at the top)."""
+    headers: dict[str, str] = {}
+    for name, value in _header_lines(payload):
+        headers.setdefault(name, value)
     return headers
 
 
@@ -162,8 +168,7 @@ def parse_inbound_email(payload: Mapping[str, object], *, now: datetime) -> Pars
         envelope_persona_tag=mailbox_hash,
         subject=subject,
         references=references,
-        authentication_results=headers.get("authentication-results"),
-        spam_tests=headers.get("x-spam-tests"),
+        spam_tests=read_spam_tests(_header_lines(payload)),
         received_spf=headers.get("received-spf"),
         has_attachments=bool(isinstance(attachments, list) and attachments),
     )

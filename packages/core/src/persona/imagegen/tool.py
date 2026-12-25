@@ -4,15 +4,16 @@ Composes a single :class:`AsyncTool` that wraps any
 :class:`persona.imagegen.protocol.ImageBackend` with the four structural
 defences locked by Spec 15 Phase 4 decisions:
 
-1. **Hard-line categorical filter** (:mod:`persona.imagegen.safety`) —
-   pre-dispatch, BEFORE any provider call. Trigger emits a content-
-   hash-only :class:`ToolAuditEvent` (the triggering prompt itself is
-   NEVER persisted; only ``hashlib.sha256(prompt)`` via
-   :func:`persona.imagegen.safety.hash_prompt_for_audit`).
-2. **Visual-style merge** (:mod:`persona.imagegen._merge`) — additive
+1. **Visual-style merge** (:mod:`persona.imagegen._merge`): additive
    suffix-conditioning of the persona's ``identity.visual_style`` per
    D-15-4; user-specified-style heuristics yield identity so user
    wins.
+2. **Hard-line categorical filter** (:mod:`persona.imagegen.safety`) on
+   the merged text, BEFORE any provider call. Both run in
+   :func:`persona.imagegen.final_prompt`, which every image request
+   passes (R9-396). Trigger emits a content-hash-only
+   :class:`ToolAuditEvent` (the triggering text itself is NEVER
+   persisted, only its sha256).
 3. **Neutral options validation** — :class:`ImageGenOptions` Pydantic
    model enforces the D-15-3 ``count <= 4`` cap and the closed size /
    quality preset surface; invalid kwargs from the model surface as a
@@ -65,17 +66,13 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
-from persona.imagegen._merge import merge_visual_style
 from persona.imagegen.charge import ImageChargeLedgerError, ImageChargeRefusedError
 from persona.imagegen.errors import (
     ContentRejectedError,
     ImageGenError,
 )
-from persona.imagegen.result import MAX_IMAGES_PER_CALL, ImageGenOptions
-from persona.imagegen.safety import (
-    hash_prompt_for_audit,
-    is_hard_line_violation,
-)
+from persona.imagegen.prompt import final_prompt
+from persona.imagegen.result import MAX_IMAGES_PER_CALL, MAX_PROMPT_CHARS, ImageGenOptions
 from persona.logging import get_logger
 from persona.schema.tools import PersistedArtifact, ToolResult
 from persona.tools.audit import ToolAuditEvent
@@ -84,7 +81,7 @@ from persona.tools.protocol import AsyncTool, tool
 if TYPE_CHECKING:
     from persona.imagegen.charge import ImageCharge, ImageChargeHook
     from persona.imagegen.protocol import ImageBackend
-    from persona.imagegen.result import GenerationResult
+    from persona.imagegen.result import GeneratedImage, GenerationResult
     from persona.tools.audit import ToolAuditLogger
     from persona.tools.workspace_persister import WorkspacePersister
 
@@ -159,9 +156,9 @@ def make_generate_image_tool(
             closes the Spec 25 §2.9 KNOWN-LIMITATION). When ``None`` the
             result is byte-identical to the pre-Spec-28 shape (empty
             ``artifacts``); the operator ``/v1/imagegen`` path is unaffected
-            (it persists via the service directly). A persist failure is
-            surfaced as a structured ``ToolResult(is_error=True)`` so the
-            model can recover.
+            (it persists via the service directly). An image that cannot be
+            persisted is left out of the result; when none can be, that is a
+            structured ``ToolResult(is_error=True)`` so the model can recover.
         description: Tool description fed to the model. The default
             covers the spec §5 wording; override to surface persona-
             specific guidance.
@@ -170,8 +167,8 @@ def make_generate_image_tool(
             validate and BEFORE the provider is called; a refusal returns a
             structured error (``insufficient_credits`` / ``daily_spend_cap``)
             and the provider is never called. The charge it returns is
-            settled with the provider's result after a success and released
-            after a failure.
+            settled for the images that were saved after a success (R9-310)
+            and released after a failure.
             ``None`` (the CLI, core tests) bills nothing, as before. Core
             only defines the seam; the api implements it over its ledger.
 
@@ -210,12 +207,15 @@ def make_generate_image_tool(
         count: int = 1,
         quality: str = "standard",
     ) -> ToolResult:
-        # 1. Hard-line categorical filter — runs BEFORE the backend call.
-        # On trigger: emit a content-hash-only audit (NEVER the prompt
-        # itself) and return a structured failure ToolResult.
-        triggered, category = is_hard_line_violation(prompt)
-        if triggered:
-            prompt_sha256 = hash_prompt_for_audit(prompt)
+        # 1 + 2. The text the provider will get: the persona's style merged in
+        # (user wins per D-15-4) and content-checked, BEFORE anything is charged.
+        # On a refusal: emit a content-hash-only audit (NEVER the text itself)
+        # and return a structured failure ToolResult.
+        try:
+            merged_prompt = final_prompt(prompt, persona_visual_style)
+        except ContentRejectedError as exc:
+            category = exc.context["category"]
+            prompt_sha256 = exc.context["prompt_sha256"]
             _emit_hard_line_audit(
                 audit_logger=audit_logger,
                 persona_id=persona_id,
@@ -227,7 +227,7 @@ def make_generate_image_tool(
             _LOG.warning(
                 "generate_image hard-line trigger; provider not called",
                 persona_id=persona_id or "<unknown>",
-                category=category or "",
+                category=category,
                 prompt_sha256=prompt_sha256,
             )
             return ToolResult(
@@ -236,15 +236,10 @@ def make_generate_image_tool(
                 is_error=True,
                 metadata={
                     "outcome": "content_rejected_hard_line",
-                    "category": category or "",
+                    "category": category,
                     "prompt_sha256": prompt_sha256,
                 },
             )
-
-        # 2. Merge visual_style — identity branch when style is None /
-        #    empty / whitespace-only OR the user prompt already
-        #    specifies a style (user wins per D-15-4).
-        merged_prompt = merge_visual_style(prompt, persona_visual_style)
 
         # 3. Validate ImageGenOptions — closes the closed-preset surface
         #    + the D-15-3 count<=2 cap (MAX_IMAGES_PER_CALL, R9-308). Bad
@@ -254,7 +249,7 @@ def make_generate_image_tool(
         #    e.g. unknown ``size`` strings that pass the str type check
         #    but fail the Literal validation).
         try:
-            options = _validated_options(size=size, count=count, quality=quality)
+            options = _validated_options(prompt, size=size, count=count, quality=quality)
         except Exception as exc:  # noqa: BLE001 — ValidationError + value coercion + Literal misses
             _emit_options_error_audit(
                 audit_logger=audit_logger,
@@ -292,12 +287,16 @@ def make_generate_image_tool(
                     model=backend.model_name,
                 )
 
-        # 4. Backend dispatch — adapter-level error funnel surfaces SDK
-        #    exceptions as ContentRejectedError (moderation) or
-        #    ImageGenError-family (auth / rate / transient / etc.).
+        # 4. Backend dispatch, then saving: the adapter-level error funnel
+        #    surfaces SDK exceptions as ContentRejectedError (moderation) or
+        #    ImageGenError-family (auth / rate / transient / etc.), and images
+        #    none of which could be saved as ImageGenError (persist_failed).
         try:
             result = await _generate(
                 backend, merged_prompt, options=options, charge=charge, persona_id=persona_id
+            )
+            images, artifacts = await _save_and_settle(
+                result, persister=persister, charge=charge, persona_id=persona_id
             )
         except ContentRejectedError as exc:
             stage = exc.context.get("stage", "")
@@ -360,16 +359,12 @@ def make_generate_image_tool(
                 },
             )
 
-        # 5. Success — emit one audit event with outcome=ok and return a
-        #    structured ToolResult. ``data`` carries per-image metadata
-        #    (workspace_path is None at this layer — T15 service rewrites
-        #    after disk persistence); ``content`` is a short human-
-        #    readable summary the model can echo.
-        # R9-308: the provider returned images, so they are charged now, before
-        # persistence, the same point the request path trues up at.
-        if charge is not None:
-            await _settle(charge, result, persona_id=persona_id)
-        image_count = len(result.images)
+        # 5. Success: emit one audit event with outcome=ok and return a
+        #    structured ToolResult about the images the person can open.
+        #    ``data`` carries per-image metadata (workspace_path is None when
+        #    there was no persister to save them); ``content`` is a short
+        #    human-readable summary the model can echo.
+        image_count = len(images)
         _emit_success_audit(
             audit_logger=audit_logger,
             persona_id=persona_id,
@@ -379,60 +374,20 @@ def make_generate_image_tool(
             latency_ms=result.latency_ms,
             size=options.size,
         )
-        media_types = sorted({img.media_type for img in result.images})
+        media_types = sorted({img.media_type for img in images})
         # The first image's dimensions are representative (the provider
         # returns one consistent size per request); we surface them for
         # the model to echo without verbatim-rendering each image's
         # dimensions in ``content``.
-        first = result.images[0]
+        first = images[0]
         content_summary = (
             f"generated {image_count} image"
             f"{'s' if image_count != 1 else ''} "
             f"({first.width}x{first.height}, {', '.join(media_types)})"
         )
-
-        # 6. Spec 28 — persist bytes to the workspace when a persister is
-        #    injected (chat-path persistence; closes Spec 25 §2.9). Each
-        #    persisted image yields a PersistedArtifact for the inline file
-        #    card; we also reconcile data["images"][].workspace_path so the
-        #    structured data carries the resolved reference. None ⇒ unchanged
-        #    pre-Spec-28 shape (empty artifacts, workspace_path stays as the
-        #    backend left it). A persist failure surfaces structured so the
-        #    model can recover (D-28-X-persisted-artifact-shape).
-        artifacts: tuple[PersistedArtifact, ...] = ()
-        resolved_paths: list[str | None] = [img.workspace_path for img in result.images]
-        if persister is not None:
-            try:
-                persisted: list[PersistedArtifact] = []
-                for idx, img in enumerate(result.images):
-                    ext = img.media_type.split("/")[-1]
-                    artifact = await persister.persist(
-                        img.image_bytes,
-                        mime_type=img.media_type,
-                        suggested_filename=f"generated_image_{idx}.{ext}",
-                    )
-                    # Images render inline as a thumbnail above the card (the
-                    # web layer applies the D-28-7 size threshold).
-                    persisted.append(artifact.model_copy(update={"rendered_inline": True}))
-                    resolved_paths[idx] = artifact.workspace_path
-                artifacts = tuple(persisted)
-            except Exception as exc:  # noqa: BLE001 — any persist failure → structured result
-                _LOG.warning(
-                    "generate_image persist failed",
-                    persona_id=persona_id or "<unknown>",
-                    error=str(exc),
-                )
-                return ToolResult(
-                    tool_name="generate_image",
-                    content=f"persist_failed: {exc}",
-                    is_error=True,
-                    metadata={
-                        "outcome": "error",
-                        "reason": "persist_failed",
-                        "provider": result.provider,
-                        "model": result.model,
-                    },
-                )
+        lost = len(result.images) - image_count
+        if lost:
+            content_summary += f"; {lost} more could not be saved"
 
         return ToolResult(
             tool_name="generate_image",
@@ -452,13 +407,13 @@ def make_generate_image_tool(
                 "latency_ms": result.latency_ms,
                 "images": [
                     {
-                        "workspace_path": resolved_paths[idx],
+                        "workspace_path": img.workspace_path,
                         "media_type": img.media_type,
                         "width": img.width,
                         "height": img.height,
                         "revised_prompt": img.revised_prompt,
                     }
-                    for idx, img in enumerate(result.images)
+                    for img in images
                 ],
             },
             artifacts=artifacts,
@@ -467,12 +422,16 @@ def make_generate_image_tool(
     return generate_image
 
 
-def _validated_options(*, size: str, count: int, quality: str) -> ImageGenOptions:
-    """The model's arguments as options, with the count capped at the route's cap.
+def _validated_options(prompt: str, *, size: str, count: int, quality: str) -> ImageGenOptions:
+    """The model's arguments as options, with the prompt and the count within the route's caps.
 
     :class:`ImageGenOptions` admits up to four (the backends' contract); a chat call may
     ask for no more than :data:`MAX_IMAGES_PER_CALL`, the same as the HTTP route (R9-308).
+    The message says how long a refused prompt is and never quotes it: it is audited.
     """
+    if len(prompt) > MAX_PROMPT_CHARS:
+        msg = f"prompt must be at most {MAX_PROMPT_CHARS} characters (got {len(prompt)})"
+        raise ValueError(msg)
     if count > MAX_IMAGES_PER_CALL:
         msg = f"count must be at most {MAX_IMAGES_PER_CALL} (got {count})"
         raise ValueError(msg)
@@ -504,6 +463,62 @@ async def _generate(
         raise
 
 
+async def _save_and_settle(
+    result: GenerationResult,
+    *,
+    persister: WorkspacePersister | None,
+    charge: ImageCharge | None,
+    persona_id: str | None,
+) -> tuple[list[GeneratedImage], tuple[PersistedArtifact, ...]]:
+    """Save the images, then settle the charge for the ones that were saved (R9-310).
+
+    Each image is saved on its own, so one that cannot be does not take the others away. The
+    charge is settled on every way out, a stop included, for what was saved by then.
+
+    Returns:
+        The images to hand over with their workspace path, and the artifact of each for the
+        chat's inline file card (D-28-X-persisted-artifact-shape). Without a persister that
+        is every image as the backend left it, and no artifacts.
+
+    Raises:
+        ImageGenError: None could be saved (``reason="persist_failed"``).
+    """
+    images: list[GeneratedImage] = []
+    artifacts: list[PersistedArtifact] = []
+    failure: Exception | None = None
+    try:
+        for idx, img in enumerate(result.images):
+            if persister is None:
+                images.append(img)
+                continue
+            ext = img.media_type.split("/")[-1]
+            try:
+                artifact = await persister.persist(
+                    img.image_bytes,
+                    mime_type=img.media_type,
+                    suggested_filename=f"generated_image_{idx}.{ext}",
+                )
+            except Exception as exc:  # noqa: BLE001 (any storage fault leaves this image out)
+                failure = exc
+                _LOG.warning(
+                    "generate_image persist failed",
+                    persona_id=persona_id or "<unknown>",
+                    error=str(exc),
+                )
+                continue
+            images.append(img.model_copy(update={"workspace_path": artifact.workspace_path}))
+            # Images render inline as a thumbnail above the card (the web layer applies the
+            # D-28-7 size threshold).
+            artifacts.append(artifact.model_copy(update={"rendered_inline": True}))
+    finally:
+        if charge is not None:
+            await _settle(charge, result, saved=len(images), persona_id=persona_id)
+    if not images:
+        msg = f"no image could be saved: {failure}"
+        raise ImageGenError(msg, context={"reason": "persist_failed"}) from failure
+    return images, tuple(artifacts)
+
+
 async def _release(charge: ImageCharge, *, persona_id: str | None) -> None:
     """Release a charge after a failed generation; nothing it raises replaces that failure.
 
@@ -527,8 +542,10 @@ async def _release(charge: ImageCharge, *, persona_id: str | None) -> None:
         )
 
 
-async def _settle(charge: ImageCharge, result: GenerationResult, *, persona_id: str | None) -> None:
-    """Settle the charge for ``result``; nothing it raises takes the image away.
+async def _settle(
+    charge: ImageCharge, result: GenerationResult, *, saved: int, persona_id: str | None
+) -> None:
+    """Settle the charge for the saved images; nothing it raises takes them away.
 
     By now the provider has made the images and billed us for them, and the person has
     paid the hold. Failing the tool here would charge them for an image they never get.
@@ -537,7 +554,7 @@ async def _settle(charge: ImageCharge, result: GenerationResult, *, persona_id: 
     visible, and the image is still returned.
     """
     try:
-        await charge.settle(result)
+        await charge.settle(result, saved=saved)
     except ImageChargeLedgerError as exc:
         _LOG.warning(
             "generate_image charge failed to settle (fail-soft)",
@@ -773,25 +790,32 @@ def _emit_success_audit(
 
     The success audit complements the failure audits so an operator can
     answer "how many image-gen calls happened on this persona, and how
-    many succeeded?" by counting ``outcome=ok`` events directly.
+    many succeeded?" by counting ``outcome=ok`` events directly. A write that
+    fails is logged: the images are saved and paid for by now.
     """
     if audit_logger is None:
         return
-    audit_logger.emit(
-        ToolAuditEvent(
-            timestamp=datetime.now(UTC),
-            persona_id=persona_id,
-            tool_name="generate_image",
-            action="execute",
-            resource=provider,
-            is_error=False,
-            metadata={
-                "outcome": "ok",
-                "provider": provider,
-                "model": model,
-                "image_count": str(image_count),
-                "latency_ms": f"{latency_ms:.1f}",
-                "size": size,
-            },
-        )
+    event = ToolAuditEvent(
+        timestamp=datetime.now(UTC),
+        persona_id=persona_id,
+        tool_name="generate_image",
+        action="execute",
+        resource=provider,
+        is_error=False,
+        metadata={
+            "outcome": "ok",
+            "provider": provider,
+            "model": model,
+            "image_count": str(image_count),
+            "latency_ms": f"{latency_ms:.1f}",
+            "size": size,
+        },
     )
+    try:
+        audit_logger.emit(event)
+    except Exception as exc:  # noqa: BLE001 (see the docstring)
+        _LOG.warning(
+            "generate_image audit write failed; the images are kept",
+            persona_id=persona_id or "<unknown>",
+            error_type=type(exc).__name__,
+        )

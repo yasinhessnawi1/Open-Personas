@@ -87,3 +87,16 @@ def test_stale_timestamp_rejected() -> None:
     resp = _post(client, body, ts=old_ts)
     assert resp.status_code == 403
     assert received == []
+
+
+def test_an_event_that_could_not_be_handled_is_answered_200() -> None:
+    """R9-409: Slack sends an event again until it is answered 200, and switches an endpoint
+    off that keeps failing. A fault while one event is handled is ours, not the endpoint's."""
+
+    async def on_event(_event: dict[str, object]) -> None:
+        raise RuntimeError("could not handle this one")
+
+    app = build_events_app(signing_secret=SecretStr(_SECRET), on_event=on_event, now=lambda: _NOW)
+    client = TestClient(app, raise_server_exceptions=False)
+    body = b'{"type":"event_callback","event_id":"Ev1","event":{"type":"message","text":"hi"}}'
+    assert _post(client, body).status_code == 200  # type: ignore[attr-defined]

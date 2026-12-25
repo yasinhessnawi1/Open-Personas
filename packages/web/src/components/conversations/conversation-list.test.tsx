@@ -105,6 +105,22 @@ beforeEach(() => {
   );
 });
 
+describe("ConversationList: what the delete dialog promises (R9-399)", () => {
+  it("says what is removed and that images stay in Files", async () => {
+    renderList();
+    await openDeleteDialog();
+    // That the API does exactly this is tested there
+    // (test_api_conversation_cascade.py, TestWhatStaysInFiles).
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toHaveTextContent(
+      "removes the conversation, its messages, the documents attached to it and the files you made from its messages",
+    );
+    expect(dialog).toHaveTextContent(
+      /images.* stay in your persona's Files until you delete them there/,
+    );
+  });
+});
+
 it("shows a row's menu where there is no mouse, big enough to tap (R9-433)", () => {
   renderList();
   expect(screen.getByLabelText("Actions for Battery chemistry")).toHaveClass(

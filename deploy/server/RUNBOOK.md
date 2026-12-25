@@ -839,6 +839,11 @@ bin/compose.sh run --rm -w /app/packages/api migrate alembic downgrade 074_appro
 Then start the old api and the old voice in the same sitting: a newer one reads columns that are
 gone. Who shared with whom is lost by that; what members told their copies stays.
 
+**With held credits for persona pictures:** migration 077 only adds a table, so an older api runs
+on this database as it is. An api from before 077 cannot read a waiting request to make a persona's
+picture again, and does not give back the credits held for pictures that were being made. Go back
+when none is being made, or return to the newer api, which gives those credits back by itself.
+
 **Losing the host:** a new instance, the block volume reattached (or a new one), steps 2 to
 6 with the newest off-site nightly backup as `--backup-dir`. A nightly backup carries
 `facts.txt`, so `restore.sh` checks the schema shape against that night's own facts.

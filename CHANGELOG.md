@@ -290,6 +290,10 @@ Per-spec entries are added by the close-out phase of each spec.
   a task back to you costs about 2 cents more. The model's own answers cost what they
   did before and are never counted twice. Free plans are not affected: these lines add
   nothing to what a free plan pays.
+- **Deleting a conversation now says what stays.** The dialog names what is removed: the
+  conversation, its messages, the documents attached to it and the files you made from its
+  messages. It also says that images, and other files your persona made there, stay in the
+  persona's Files until you delete them there. What a delete removes has not changed.
 - **Long agentic runs keep more of their own work in view, and cost more (R9-335).** A run
   used to summarise its earlier steps once its context passed about 3,300 tokens, which on
   a real task meant almost every step, and it lost the details it needed: in a paid eval
@@ -301,6 +305,9 @@ Per-spec entries are added by the close-out phase of each spec.
   can pin the old behaviour with `PERSONA_API_AGENTIC_COMPACTION_BUDGET_TOKENS=4096` and
   `PERSONA_API_AGENTIC_CONTEXT_COST_CEILING_TOKENS=12000`; an env file that already sets
   either keeps its value.
+- **Pictures: the content check now runs in one place, on the final text.** Every picture
+  request passes it before anything is charged: in chat, through the image API, and for a
+  persona's own picture.
 - **You are now charged for a failed model attempt that still cost tokens.** When a
   model returns an empty or garbled reply, the provider still bills us for the tokens
   it read and wrote, and your persona then asks another model for the answer. Until
@@ -408,6 +415,11 @@ Per-spec entries are added by the close-out phase of each spec.
   for new uploads and for documents uploaded before, and a name that is no name
   (empty, `.` or `..`) is refused. A name longer than 120 characters is shortened
   before its extension, so it is still recognised as the format it is.
+- **A very long web page no longer holds up everybody else while `web_fetch` reads it.** The
+  tool reads at most 1 MB of a web page and 5 MB of any other text. A longer one is cut there,
+  and the result says so. A site that has not sent the page after a minute is given up, and so
+  is a page whose text cannot be taken out of it within 25 seconds; the persona is told to use
+  another source. A proxy set in the environment is no longer used for this tool.
 - **The local code sandbox writes input files only inside the run's own folder.** A
   file handed to a run with a path that would leave that folder now stops the run
   with a clear error instead of being written elsewhere on the machine.
@@ -444,6 +456,24 @@ Per-spec entries are added by the close-out phase of each spec.
   of writing the call as text.
 - **A picture request gives its credits back when every image model fails.** With more than
   one model in `PERSONA_IMAGEGEN_MODELS`, `POST` image requests kept the reserved credits.
+- **You pay only for pictures that were saved.** When a picture is made but cannot be saved, its
+  credits now come back, in chat and through the image API. Of two pictures you pay for the one
+  that was saved: its own price, or half of the bill when the provider sends one for both.
+- **A cancelled picture request gives its credits back, and a slow model is not asked twice.**
+  Cancelling a `POST` image request kept the reserved credits. A picture model that does not
+  answer in time is no longer tried again, because its provider may have made and billed the
+  picture already: the next model in `PERSONA_IMAGEGEN_MODELS` gets its turn, and a persona
+  picture that timed out is not started again by itself. A provider's own "timed out" answers
+  (408, 504, 524) count too. An error that comes back at once is still tried again. A picture
+  prompt may now be at most 4000 characters long, in chat and through the image API.
+- **A persona picture is made only when you can pay for it, and one at a time.** Asking for a
+  new picture now checks your credits first and answers with the usual "out of credits" error
+  (402). The credits are reserved before the picture is made, also against your daily limit,
+  and come back when your persona does not get the picture, even when the server stopped
+  halfway. Before, the picture was made and the failed charge was only logged. A second
+  request while a picture is being made starts nothing. A new persona whose owner cannot pay
+  for a picture is created without one. The community edition has no credits, so there only
+  the second request changes.
 - **A refusal from an OpenRouter image model is always reported as a refusal.** It is now read
   from OpenRouter's own error type, so the prompt is not passed on to the next model.
 - **Server kit: a failed backup or disk check now reaches the owner and says what is wrong
@@ -547,6 +577,8 @@ Per-spec entries are added by the close-out phase of each spec.
   that server cannot be reached, or answers with a server error, just before the connection
   must be renewed, the chat goes on without that one tool. The connection is kept and renewed
   within a few minutes once the server is back, so there is no need to connect the tool again.
+  Connecting a tool whose sign-in server answers very slowly now ends with an error after a
+  minute or two.
 - **An upstream provider's outage that OpenRouter reports as a 400 now falls back to the next
   model (R9-381).** A chat turn failed with OpenRouter's "Provider returned error" 400 wrapping
   NVIDIA's "DEGRADED function cannot be invoked", and the second model in the tier was never
@@ -665,6 +697,9 @@ Per-spec entries are added by the close-out phase of each spec.
   your calendar it could add "I haven't actually created a schedule just now" to the same
   message. That correction now appears only when nothing was booked. In Norwegian it also no
   longer follows ordinary replies about documents and lists.
+- **Messages in connected chat apps go through the same checks as the web chat (R9-410).** The
+  balance and the message limit are checked before a reply starts, and the persona's chat tells
+  you when one of them stops a message. A clear crisis message always gets the help text.
 - **An approval you give while background work is not running now says the task will carry
   on later (R9-358).** A yes to a pending approval, in the web chat or on the approvals
   page, carries out the action and queues the task's next step. With no background worker
@@ -760,6 +795,56 @@ Per-spec entries are added by the close-out phase of each spec.
   sets it up. If the check itself fails, the work goes ahead as before. The check runs only
   when a turn is about to hand work over, never on an ordinary message, and nothing you pay
   changes.
+- **One message that goes wrong no longer stops a chat app (R9-409).** When a message could
+  not be handled, on Telegram, Discord, Slack, WhatsApp or SMS, the fault now stays with that
+  message: it is logged with the message's id and the kind of error, never its text, the
+  person is asked to try again, and the next message is answered as usual. A short reply that
+  a platform refuses, such as a help text, no longer stops anything either.
+- **Who sent an email is read from one line only, the one Postmark writes (R9-411).** An email
+  is answered when Postmark's own scan confirms that the sender's domain signed it. If that
+  line is missing or not clearly Postmark's, the email is not answered and the log says why.
+  An email from the service's own address is dropped. For self-hosters who use email: a mail
+  without a valid signature of the sender's own domain is not answered, even when an earlier
+  mail server vouched for it.
+- **An answer in a chat app arrives, or you are told where to find it (R9-413).** When a
+  platform asks for a slower pace, the answer now waits as long as it was asked to, up to two
+  minutes in all, and goes on with the same part, in order and never twice. If it cannot be
+  sent, one short line says that the full answer is in your Open Personas web app, and the log
+  has one warning. On Telegram, a refused "typing" signal no longer costs you the answer.
+- **A long answer in one chat no longer holds up the others (R9-412).** On Telegram, Discord
+  and Slack each chat now has its own queue: your messages are answered in the order you sent
+  them, and different chats are answered side by side, up to ten at once on each platform. A
+  chat with twenty messages waiting is told so. When the service restarts, answers that are
+  nearly done are finished; for the others Telegram delivers your message again where it can,
+  and otherwise you are asked to send it again. An answer cut off this way is not charged.
+  An answer that is finished but not sent yet is not made a second time: you are told that it
+  is in the web app.
+- **A chat app goes on after you delete its conversation in the web app (R9-414).** The next
+  message, or `/new`, starts a new conversation with the same persona. Before, that chat got
+  only an error from then on.
+- **One email gets one answer and is charged once (R9-415).** An email to a persona is now
+  written down and confirmed at once, and answered afterwards, so a copy that arrives while a
+  long answer is still being written is left alone. If the service restarts before an email is
+  answered, you are asked to send it again. For self-hosters: this adds one small table,
+  `connector_received_emails`, by migration.
+- **After you disconnect a chat app, nothing more is sent there (R9-416).** Updates and
+  reminders from a conversation that began in that app now go to the web app. They go to the
+  chat again once you connect it again.
+- **A chat app's message is confirmed at once and answered once (R9-413).** WhatsApp, SMS, and
+  Telegram and Slack when they deliver over a webhook, now confirm your message straight away
+  and answer it afterwards, in the order of your chat. A copy that the platform sends again
+  gets no second answer and no second charge. When the service restarts first, you are asked
+  to send the message again.
+- **A connected tool that stops working affects only the answer that uses it (R9-408).** Each
+  connection to a tool server now runs by itself. When the server fails, the persona gets a
+  normal error and can tell you about it, and your other chats and chat apps go on. A
+  connection is closed when the chat turn, run, task step or voice call that opened it ends.
+  **New limits:** connecting and listing tools may each take 30 seconds (a server could take
+  up to 5 minutes before), and one tool call 10 minutes. A server that starts only when it is
+  asked and needs longer is left out of that answer, and tried again with your next message.
+- **A chat app that stops for any reason is started again (R9-408).** The server also writes an
+  error in its log each time, and once more if it has to give up on that app. On Telegram, a
+  message it had already taken is not answered a second time.
 - **A task you agree to without naming a time now runs (R9-425).** The persona offered to run
   it once, you said yes, it said the task was set up, and nothing ever ran: the moment it
   had written down was the minute of the question, already past. The same happened when the

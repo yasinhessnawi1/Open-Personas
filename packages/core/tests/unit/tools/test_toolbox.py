@@ -214,3 +214,34 @@ class TestMCPNamespacedNames:
         assert tb.is_allowed("mcp:srv:*") is True  # the literal wildcard string
         # And nothing usable is exposed via get_specs.
         assert tb.get_specs() == []
+
+
+# ---------------------------------------------------------------------------
+# Section: closing down
+# ---------------------------------------------------------------------------
+
+
+class TestClose:
+    """What the tools keep open belongs to the work the toolbox was built for (R9-408)."""
+
+    @pytest.mark.asyncio
+    async def test_closes_everything_the_tools_keep_open_once(self) -> None:
+        closed: list[str] = []
+        tb = Toolbox([_make_echo_tool("echo")], allow_list=["echo"])
+
+        async def close_a() -> None:
+            closed.append("a")
+
+        async def close_b() -> None:
+            closed.append("b")
+
+        tb.on_close(close_a)
+        tb.on_close(close_b)
+        await tb.aclose()
+        await tb.aclose()
+
+        assert sorted(closed) == ["a", "b"]
+
+    @pytest.mark.asyncio
+    async def test_nothing_to_close(self) -> None:
+        await Toolbox([_make_echo_tool("echo")], allow_list=["echo"]).aclose()

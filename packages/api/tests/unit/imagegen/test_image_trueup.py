@@ -60,6 +60,7 @@ def _trueup(policy: _RecordingPolicy, result: GenerationResult, *, ceiling: int)
         _ENGINE,
         "u1",
         result=result,
+        saved=len(result.images),
         ceiling=ceiling,
         floor=1,
         cost_source=None,
@@ -361,6 +362,7 @@ def test_a_token_priced_estimate_for_a_two_image_call_is_not_doubled() -> None:
         _ENGINE,
         "u1",
         result=two,
+        saved=2,
         ceiling=100,
         floor=1,
         cost_source=_TokenPricedSource(),  # type: ignore[arg-type]

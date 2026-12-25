@@ -24,6 +24,7 @@ FROM python:3.12-slim@sha256:4840d514c583a4d3d8cad3940e68dee6f0f6f3635c12fcd0a3d
 ENV DEBIAN_FRONTEND=noninteractive \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     UV_LINK_MODE=copy \
+    UV_COMPILE_BYTECODE=1 \
     UV_PROJECT_ENVIRONMENT=/opt/venv
 # uv's download ceiling. The 30s default is fine on a fast native builder and not
 # fine on an emulated cross-build or a slow link: torch and pydantic-core are big
@@ -81,6 +82,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=builder /opt/venv /opt/venv
 COPY --from=builder /app /app
+# The app cannot write bytecode (its uid owns neither folder), so it is written here for the
+# standard library and our own code, as uv does for the packages. web_fetch starts a process
+# for every page, and without this that process compiles for longer than it reads.
+RUN python -m compileall -q /usr/local/lib/python3.12 /app/packages/*/src
 
 WORKDIR /app
 USER persona

@@ -1769,6 +1769,23 @@ connector_conversations = Table(
     Index("idx_connector_conversations_idle", "status", "last_activity_at"),
 )
 
+# One row per email that was taken for an answer (R9-415), written before Postmark is told that
+# it arrived. A second copy of a mail finds its row. ``message_key`` is the sha256 hex of the
+# mail's Message-ID (a sender writes that line, so its length has no limit). While there is no
+# answer the row holds where to write back; both columns are NULL once the mail is finished, so
+# a row that is still open after a restart names a mail that was not answered. No server-side
+# default: the connectors set every value.
+connector_received_emails = Table(
+    "connector_received_emails",
+    metadata,
+    Column("owner_id", Text, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True),
+    Column("message_key", Text, primary_key=True),
+    Column("received_at", DateTime(timezone=True), nullable=False),
+    Column("reply_to", Text),
+    Column("subject", Text),
+    Index("idx_connector_received_emails_received_at", "received_at"),
+)
+
 
 # Spec K2 (T8) — the per-interaction synthesis idempotency marker (D-K2-X-migration-
 # placeholder). Channel-agnostic (web chat / agentic run / voice) so all three

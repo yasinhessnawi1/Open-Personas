@@ -26,6 +26,8 @@ from persona_connectors.email.render import reply_subject
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
+    from persona.delivery import DeliveryResult
+
     from persona_connectors.domain.normalise import NormalisedOutbound
     from persona_connectors.email.connector import EmailConnector
 
@@ -70,8 +72,8 @@ class EmailFlowTransport:
             references=self._references,
         )
 
-    async def send_persona(self, outbound: NormalisedOutbound) -> None:
-        await self._connector.send_reply(
+    async def send_persona(self, outbound: NormalisedOutbound) -> DeliveryResult:
+        return await self._connector.send_reply(
             to=self._to,
             original_subject=self._subject,
             in_reply_to=self._in_reply_to,

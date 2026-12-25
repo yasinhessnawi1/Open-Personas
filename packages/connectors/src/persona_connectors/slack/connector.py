@@ -27,18 +27,21 @@ injected; the inbound event transport is the transport's concern (a later ⛔ ta
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING
 
 from persona.delivery import DeliveryOutcome, DeliveryResult
 
+from persona_connectors.domain.isolation import error_label
 from persona_connectors.domain.normalise import Capabilities, NormalisedOutbound
+from persona_connectors.domain.patience import Patience
 from persona_connectors.errors import SlackApiError, SlackRateLimitError
 from persona_connectors.slack.client import SLACK_MAX_MESSAGE_CHARS
 from persona_connectors.slack.inbound import PLATFORM
 from persona_connectors.slack.render import render_outbound
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
     from contextlib import AbstractContextManager
 
     from persona.schema.origination import OriginatedMessage
@@ -80,34 +83,44 @@ class SlackConnector:
         conversation_store: ConversationStateStore,
         owner_scope: Callable[[str], AbstractContextManager[None]],
         capabilities: Capabilities = SLACK_CAPABILITIES,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self.platform = PLATFORM
         self.capabilities = capabilities
         self._client = client
         self._store = conversation_store
         self._owner_scope = owner_scope
+        self._sleep = sleep
 
     async def send(self, outbound: NormalisedOutbound) -> DeliveryResult:
         """Deliver a reply / originated message to Slack, reporting the outcome.
 
         Lowers the semantic name tag to mrkdwn bold + splits (render), then posts the
-        part(s) to the ``im`` channel (``outbound.conversation_key``). Maps a rate-limit →
-        ``pending`` (retryable), any other rejection → ``failed`` — **never a silent drop**
-        (D-C1-X-platform-rejection); the bot token never reaches the ``detail``.
+        part(s) to the ``im`` channel (``outbound.conversation_key``). When Slack asks to slow
+        down, the part waits and is sent again (:class:`Patience`). A slow-down that lasts
+        maps to ``pending`` and any other rejection to ``failed``: **never a silent drop**
+        (D-C1-X-platform-rejection). The bot token never reaches the ``detail``.
         """
         parts = render_outbound(outbound.persona, outbound.text)
+        patience = Patience(sleep=self._sleep)
         try:
             for part in parts:
-                await self._client.chat_post_message(channel=outbound.conversation_key, text=part)
+                await patience.call(
+                    self._client.chat_post_message,
+                    channel=outbound.conversation_key,
+                    text=part,
+                )
         except SlackRateLimitError:
             return DeliveryResult(
                 outcome=DeliveryOutcome.PENDING,
                 channel=PLATFORM,
                 detail="slack rate-limited; retry later",
             )
-        except SlackApiError:
+        except SlackApiError as exc:
             return DeliveryResult(
-                outcome=DeliveryOutcome.FAILED, channel=PLATFORM, detail="slack send rejected"
+                outcome=DeliveryOutcome.FAILED,
+                channel=PLATFORM,
+                detail=f"slack send rejected ({error_label(exc)})",
             )
         return DeliveryResult(outcome=DeliveryOutcome.DELIVERED, channel=PLATFORM)
 

@@ -23,7 +23,8 @@ keyed so a retry or a redelivery cannot move it twice:
   ``credits_max_per_day``, is refused and the provider is never called. Because the hold
   is taken rather than merely checked, two concurrent turns cannot both spend one balance.
 * **True-up, after a success.** The images RETURNED are priced through
-  ``generation_cost_cents``, the one place an image call is priced (R9-198). Anything above
+  ``generation_cost_cents``, the one place an image call is priced (R9-198), and the person
+  pays for the ones that were SAVED (R9-310), which is nothing when none was. Anything above
   the hold is captured (``capture_up_to_idempotent``, floored at the balance, since the
   image exists); anything below it is given back (``grant_idempotent``, which credits the
   allowance bucket exactly as ``refund`` does, but keyed). The true-up row carries the
@@ -52,20 +53,23 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Any, Final
 
-from persona.billing import BillingConfig, credits_charged
-from persona.billing.image_pricing import image_cents
+from persona.billing import BillingConfig
 from persona.errors import CreditsExhaustedError, DailySpendCapExceededError
 from persona.imagegen.charge import ImageChargeLedgerError, ImageChargeRefusedError
 from persona.logging import get_logger
 
 from persona_api.sandbox.context import get_sandbox_request_context
 from persona_api.services import audit_service
-from persona_api.services.image_cost import generation_cost_cents
+from persona_api.services.image_cost import (
+    estimated_images_charge,
+    generation_cost_cents,
+    saved_images_charge,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Coroutine
 
     from persona.imagegen import GenerationResult, ImageGenOptions
     from persona_runtime.cost import CostSource
@@ -121,7 +125,14 @@ class ChatImageChargeHook:
                 provider=provider,
             )
             return None
-        estimate = self._estimate(options.count, provider=provider, model=model)
+        # A model with no price row is held at the floor; the true-up captures the rest.
+        estimate = estimated_images_charge(
+            options.count,
+            provider=provider,
+            model=model,
+            markup=self._markup,
+            floor=self._floor,
+        )
         charge = ChatImageCharge(
             credits_policy=self._policy,
             rls_engine=self._engine,
@@ -134,22 +145,6 @@ class ChatImageChargeHook:
         )
         await charge.hold()
         return charge
-
-    def _estimate(self, count: int, *, provider: str, model: str) -> int:
-        """What ``count`` images should cost, in credits, before any exist.
-
-        The registry's per-image price times the count asked for, floored. A backend with
-        no row (OpenRouter reports its actual only afterwards) is held at the floor, which
-        is all that can be said before the call without guessing a price; the true-up
-        captures the rest.
-        """
-        per_image_cents, _ = image_cents(provider, model=model)
-        return credits_charged(
-            provider_cents=per_image_cents * count,
-            infra_flat_cents=0.0,
-            markup=self._markup,
-            floor=self._floor,
-        )
 
 
 class ChatImageCharge:
@@ -264,14 +259,18 @@ class ChatImageCharge:
             cause=f"error:{type(exc).__name__}",
         )
 
-    async def settle(self, result: GenerationResult) -> None:
-        """True the hold up to what ``result`` cost; a repeat moves nothing.
+    async def settle(self, result: GenerationResult, *, saved: int) -> None:
+        """True the hold up to what the ``saved`` images cost; a repeat moves nothing."""
+        await _to_its_end(self._settle_or_record(result, saved=saved))
+
+    async def _settle_or_record(self, result: GenerationResult, *, saved: int) -> None:
+        """The true-up; a bug in it leaves a record.
 
         A bug here (anything but a ledger failure) is logged at error level and recorded as
         ``image_chat_unbilled`` before it goes on to the tool, which keeps the image.
         """
         try:
-            await self._settle(result)
+            await self._settle(result, saved=saved)
         except ImageChargeLedgerError:
             raise
         except Exception as exc:
@@ -289,7 +288,7 @@ class ChatImageCharge:
             )
             raise
 
-    async def _settle(self, result: GenerationResult) -> None:
+    async def _settle(self, result: GenerationResult, *, saved: int) -> None:
         cost_cents, basis = generation_cost_cents(result, cost_source=self._cost_source)
         if basis == "unpriced":
             _LOG.warning(
@@ -298,11 +297,8 @@ class ChatImageCharge:
                 provider=result.provider,
                 model=result.model,
             )
-        real = credits_charged(
-            provider_cents=cost_cents,
-            infra_flat_cents=0.0,  # infra via the credit floor (D-M3-4 amendment)
-            markup=self._markup,
-            floor=self._floor,
+        real = saved_images_charge(
+            result, cost_cents=cost_cents, saved=saved, markup=self._markup, floor=self._floor
         )
         delta = real - self.held
         key = f"{self.billing_key}:settle"
@@ -350,6 +346,9 @@ class ChatImageCharge:
 
     async def release(self) -> None:
         """Give the whole hold back after a failed generation; a repeat moves nothing."""
+        await _to_its_end(self._release())
+
+    async def _release(self) -> None:
         try:
             await self._write(
                 self._policy.grant_idempotent,
@@ -430,6 +429,20 @@ class ChatImageCharge:
                 "cause": cause,
             },
         )
+
+
+async def _to_its_end(work: Coroutine[Any, Any, None]) -> None:
+    """Run ``work`` to its end: a stop pressed meanwhile waits for it, and then goes on.
+
+    A stop cannot reach the thread a ledger write runs in, but it used to end the coroutine
+    around it, and with it the retry and the audit row of a write that failed.
+    """
+    task = asyncio.ensure_future(work)
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await _wait_unforwarded(task)
+        raise
 
 
 async def _wait_unforwarded(task: asyncio.Future[None]) -> None:

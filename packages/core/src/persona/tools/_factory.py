@@ -33,7 +33,7 @@ from persona.tools.builtin.text_diff import make_text_diff_tool
 from persona.tools.builtin.web_fetch import make_web_fetch_tool
 from persona.tools.builtin.web_search import make_web_search_tool
 from persona.tools.catalog import warn_unknown_declared_tools
-from persona.tools.mcp.client import MCPClient, load_mcp_clients
+from persona.tools.mcp.client import MCPClient, disconnect_all, load_mcp_clients
 from persona.tools.mcp.naming import referenced_server_name, server_grant_name
 from persona.tools.toolbox import Toolbox, ToolboxFactory
 
@@ -216,11 +216,12 @@ async def build_default_toolbox(
             the YAML ``tools`` allow-list (which never names them).
 
     Returns:
-        A tuple ``(toolbox, mcp_clients)``. The caller is responsible for
-        eventually calling ``await client.disconnect()`` on each MCP client
-        (typically during shutdown). The clients are returned even when
+        A tuple ``(toolbox, mcp_clients)``. The caller calls
+        ``await client.disconnect()`` on each MCP client when the work this
+        toolbox was built for ends. The clients are returned even when
         their connect failed (graceful degradation) so the caller can
-        still disconnect any that succeeded.
+        still disconnect any that succeeded. When this raises or is cancelled
+        instead, the connections opened so far are closed.
     """
     # Built-in tools (always present; the persona's allow-list decides
     # whether they're exposed via get_specs / dispatch).
@@ -268,107 +269,112 @@ async def build_default_toolbox(
     # servers (Spec 27) arrive via ``extra_mcp_servers`` and override same-named
     # env-configured entries.
     mcp_clients: list[MCPClient] = []
-    mcp_tools: list[AsyncTool] = []
-    parsed_servers = {**config.mcp_servers_parsed, **(extra_mcp_servers or {})}
-    if parsed_servers:
-        mcp_clients = await load_mcp_clients(
-            parsed_servers,
-            audit_logger=tool_audit_logger,
-            persona_id=persona.persona_id,
-            strict=False,
+    try:
+        mcp_tools: list[AsyncTool] = []
+        parsed_servers = {**config.mcp_servers_parsed, **(extra_mcp_servers or {})}
+        if parsed_servers:
+            mcp_clients = await load_mcp_clients(
+                parsed_servers,
+                audit_logger=tool_audit_logger,
+                persona_id=persona.persona_id,
+                strict=False,
+            )
+            for c in mcp_clients:
+                mcp_tools.extend(c.get_tools())
+
+        # Spec N1 (D-N1-1/6): the Docker MCP Gateway as a 4th MCP source. Connect-only,
+        # streamable-HTTP, operator-trust (enforce_ssrf=False, D-N1-2). Its aggregated tools
+        # are prefixed ``mcp:docker:`` and ride the GATED ``mcp_tools`` path: the persona's
+        # ``tools`` allow-list is the gate, so it is "enable once in Docker, then opt each
+        # persona in," never auto-grant (D-N1-6). Graceful: an unreachable gateway (strict=
+        # False) simply contributes no tools, exactly like any other MCP source.
+        gateway_client = _build_gateway_client(config, persona, tool_audit_logger)
+        if gateway_client is not None:
+            mcp_clients.append(gateway_client)
+            await gateway_client.connect(strict=False)
+            mcp_tools.extend(gateway_client.get_tools())
+
+        # Spec N7 (D-N7-1): server-level grant expansion. The apps UX toggle writes the
+        # bare server-grant form ``mcp:<name>`` (N3); expand each grant into that server's
+        # REAL discovered ``mcp:<name>:<tool>`` names so the literal allow-list admits
+        # them: the ``byo_allow`` mechanism below, generalized to all three shared-list
+        # MCP sources (built-in launcher via ``extra_mcp_servers``, env-configured
+        # ``PERSONA_MCP_SERVERS``, and the gateway). Fail-closed by construction: only
+        # tools whose server actually connected THIS build are in ``mcp_tools``, so a
+        # dead / unknown / unavailable server grants nothing, and ``is_allowed`` stays
+        # literal exact-match (no prefix magic in the hot path). Per-tool deny within an
+        # enabled server is v2 (D-N7-1).
+        server_grants = {g for t in persona.tools if (g := server_grant_name(t)) is not None}
+        grant_allow = [
+            t.name
+            for t in mcp_tools
+            if (ref := referenced_server_name(t.name)) is not None and ref in server_grants
+        ]
+
+        # Spec 30 (D-30-4/6): bring-your-own MCP clients (SSRF-pinned, pre-built by
+        # the API factory). Connect gracefully; their tool names are auto-allowed
+        # because the assignment is the authorization (the YAML allow-list never
+        # names them). A server that fails to connect simply contributes no tools.
+        byo_tools: list[AsyncTool] = []
+        byo_allow: list[str] = []
+        for c in extra_mcp_clients or []:
+            mcp_clients.append(c)
+            await c.connect(strict=False)
+            client_tools = c.get_tools()
+            byo_tools.extend(client_tools)
+            byo_allow.extend(t.name for t in client_tools)
+
+        all_tools: list[AsyncTool] = [*builtins, *mcp_tools, *byo_tools, *(extra_tools or [])]
+
+        # part1 F7: the catalog's one check finally has a caller.
+        #
+        # ``warn_unknown_declared_tools`` was written for D-26-X-known-tool-catalog, exported
+        # twice, unit-tested, and called from nowhere in production for as long as it existed.
+        # A persona whose YAML says ``web_serch`` therefore declared a tool that does not exist
+        # and was told nothing: the name sits in the allow-list, nothing registers under it, and
+        # the persona simply cannot do the thing its author believed it could. Silent, which is
+        # the shape this whole sweep is about.
+        #
+        # Declared names that DID register are filtered out first, so the warning cannot fire for
+        # a tool that demonstrably exists. That makes this soft check about typos and nothing
+        # else, and keeps the deliberate no-hard-validation ruling intact: an unknown name is
+        # logged and the persona still loads, exactly as D-26-X says.
+        registered = {t.name for t in all_tools}
+        warn_unknown_declared_tools([t for t in persona.tools if t not in registered])
+
+        _logger.info(
+            "build_default_toolbox composed",
+            persona_id=persona.persona_id or "<unknown>",
+            builtin_count=len(builtins),
+            mcp_tool_count=len(mcp_tools),
+            byo_mcp_tool_count=len(byo_tools),
+            extra_tool_count=len(extra_tools or []),
+            allow_list_size=len(persona.tools),
         )
-        for c in mcp_clients:
-            mcp_tools.extend(c.get_tools())
 
-    # Spec N1 (D-N1-1/6) — the Docker MCP Gateway as a 4th MCP source. Connect-only,
-    # streamable-HTTP, operator-trust (enforce_ssrf=False, D-N1-2). Its aggregated tools
-    # are prefixed ``mcp:docker:`` and ride the GATED ``mcp_tools`` path — the persona's
-    # ``tools`` allow-list is the gate, so it is "enable once in Docker, then opt each
-    # persona in," never auto-grant (D-N1-6). Graceful: an unreachable gateway (strict=
-    # False) simply contributes no tools, exactly like any other MCP source.
-    gateway_client = _build_gateway_client(config, persona, tool_audit_logger)
-    if gateway_client is not None:
-        await gateway_client.connect(strict=False)
-        mcp_tools.extend(gateway_client.get_tools())
-        mcp_clients.append(gateway_client)
+        # Composition-injected tools whose PRESENCE is the authorization: see
+        # ``SELF_KNOWLEDGE_TOOLS`` above. Auto-allowed whenever injected, matching the BYO
+        # precedent below.
+        injected_allow = [t.name for t in (extra_tools or []) if t.name in SELF_KNOWLEDGE_TOOLS]
 
-    # Spec N7 (D-N7-1) — server-level grant expansion. The apps UX toggle writes the
-    # bare server-grant form ``mcp:<name>`` (N3); expand each grant into that server's
-    # REAL discovered ``mcp:<name>:<tool>`` names so the literal allow-list admits
-    # them — the ``byo_allow`` mechanism below, generalized to all three shared-list
-    # MCP sources (built-in launcher via ``extra_mcp_servers``, env-configured
-    # ``PERSONA_MCP_SERVERS``, and the gateway). Fail-closed by construction: only
-    # tools whose server actually connected THIS build are in ``mcp_tools``, so a
-    # dead / unknown / unavailable server grants nothing — and ``is_allowed`` stays
-    # literal exact-match (no prefix magic in the hot path). Per-tool deny within an
-    # enabled server is v2 (D-N7-1).
-    server_grants = {g for t in persona.tools if (g := server_grant_name(t)) is not None}
-    grant_allow = [
-        t.name
-        for t in mcp_tools
-        if (ref := referenced_server_name(t.name)) is not None and ref in server_grants
-    ]
-
-    # Spec 30 (D-30-4/6) — bring-your-own MCP clients (SSRF-pinned, pre-built by
-    # the API factory). Connect gracefully; their tool names are auto-allowed
-    # because the assignment is the authorization (the YAML allow-list never
-    # names them). A server that fails to connect simply contributes no tools.
-    byo_tools: list[AsyncTool] = []
-    byo_allow: list[str] = []
-    for c in extra_mcp_clients or []:
-        await c.connect(strict=False)
-        client_tools = c.get_tools()
-        byo_tools.extend(client_tools)
-        byo_allow.extend(t.name for t in client_tools)
-        mcp_clients.append(c)
-
-    all_tools: list[AsyncTool] = [*builtins, *mcp_tools, *byo_tools, *(extra_tools or [])]
-
-    # part1 F7: the catalog's one check finally has a caller.
-    #
-    # ``warn_unknown_declared_tools`` was written for D-26-X-known-tool-catalog, exported
-    # twice, unit-tested, and called from nowhere in production for as long as it existed.
-    # A persona whose YAML says ``web_serch`` therefore declared a tool that does not exist
-    # and was told nothing: the name sits in the allow-list, nothing registers under it, and
-    # the persona simply cannot do the thing its author believed it could. Silent, which is
-    # the shape this whole sweep is about.
-    #
-    # Declared names that DID register are filtered out first, so the warning cannot fire for
-    # a tool that demonstrably exists. That makes this soft check about typos and nothing
-    # else, and keeps the deliberate no-hard-validation ruling intact: an unknown name is
-    # logged and the persona still loads, exactly as D-26-X says.
-    registered = {t.name for t in all_tools}
-    warn_unknown_declared_tools([t for t in persona.tools if t not in registered])
-
-    _logger.info(
-        "build_default_toolbox composed",
-        persona_id=persona.persona_id or "<unknown>",
-        builtin_count=len(builtins),
-        mcp_tool_count=len(mcp_tools),
-        byo_mcp_tool_count=len(byo_tools),
-        extra_tool_count=len(extra_tools or []),
-        allow_list_size=len(persona.tools),
-    )
-
-    # Composition-injected tools whose PRESENCE is the authorization — see
-    # ``SELF_KNOWLEDGE_TOOLS`` above. Auto-allowed whenever injected, matching the BYO
-    # precedent below.
-    injected_allow = [t.name for t in (extra_tools or []) if t.name in SELF_KNOWLEDGE_TOOLS]
-
-    # The allow-list: the persona's declared tools PLUS the server-grant expansion
-    # (D-N7-1) PLUS the assigned BYO tool names PLUS the auto-allowed injected tools.
-    # The bare ``mcp:<name>`` grant entries stay in the list — they are
-    # the documented grant form; no tool registers under a bare name, so they are
-    # never advertised. When the persona declares nothing (dev-permissive None
-    # path) every tool is allowed anyway (all-allowed), preserving prior behaviour.
-    allow_list = (
-        [*persona.tools, *grant_allow, *byo_allow, *injected_allow] if persona.tools else None
-    )
-    # Spec W1 (D-W1-1): the composition root may substitute the toolbox CLASS (the
-    # task-leg runner passes the policy-gated one); the tools and the allow-list are
-    # assembled identically either way.
-    make_toolbox: ToolboxFactory | type[Toolbox] = (
-        toolbox_factory if toolbox_factory is not None else Toolbox
-    )
-    toolbox = make_toolbox(all_tools, allow_list=allow_list)
+        # The allow-list: the persona's declared tools PLUS the server-grant expansion
+        # (D-N7-1) PLUS the assigned BYO tool names PLUS the auto-allowed injected tools.
+        # The bare ``mcp:<name>`` grant entries stay in the list: they are
+        # the documented grant form; no tool registers under a bare name, so they are
+        # never advertised. When the persona declares nothing (dev-permissive None
+        # path) every tool is allowed anyway (all-allowed), preserving prior behaviour.
+        allow_list = (
+            [*persona.tools, *grant_allow, *byo_allow, *injected_allow] if persona.tools else None
+        )
+        # Spec W1 (D-W1-1): the composition root may substitute the toolbox CLASS (the
+        # task-leg runner passes the policy-gated one); the tools and the allow-list are
+        # assembled identically either way.
+        make_toolbox: ToolboxFactory | type[Toolbox] = (
+            toolbox_factory if toolbox_factory is not None else Toolbox
+        )
+        toolbox = make_toolbox(all_tools, allow_list=allow_list)
+    except BaseException:
+        # Nobody else knows these connections yet, so they are closed here.
+        await disconnect_all(mcp_clients)
+        raise
     return toolbox, mcp_clients

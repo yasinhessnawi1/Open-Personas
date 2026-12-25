@@ -24,7 +24,14 @@ import contextlib
 from typing import TYPE_CHECKING
 
 from persona_connectors.domain.flow import SharedInboundFlow
-from persona_connectors.slack.inbound import InboundIgnore, InboundNonText, classify_event
+from persona_connectors.domain.isolation import send_notice
+from persona_connectors.slack.inbound import (
+    PLATFORM,
+    InboundIgnore,
+    InboundNonText,
+    InboundText,
+    classify_event,
+)
 from persona_connectors.slack.non_text import decline_message
 
 if TYPE_CHECKING:
@@ -86,7 +93,6 @@ class InboundFlow:
         now: Callable[[], datetime],
         bot_user_id: str,
     ) -> None:
-        self._client = client
         self._now = now
         self._bot_user_id = bot_user_id
         self._transport = _SlackFlowTransport(client=client, connector=connector)
@@ -97,14 +103,31 @@ class InboundFlow:
             run_turn=run_turn,
         )
 
+    def chat_of(self, event: dict[str, object]) -> str | None:
+        """The DM channel an event is answered in, ``None`` when nobody answers it (R9-412)."""
+        outcome = classify_event(event, bot_user_id=self._bot_user_id, now=self._now())
+        if isinstance(outcome, InboundIgnore):
+            return None
+        message = outcome.inbound if isinstance(outcome, InboundText) else outcome
+        return message.conversation_key
+
+    async def tell(self, event: dict[str, object], text: str) -> None:
+        """Send one short line to the channel of this event in the bot's own voice."""
+        chat = self.chat_of(event)
+        if chat is not None:
+            await send_notice(self._transport, platform=PLATFORM, conversation_key=chat, text=text)
+
     async def handle(self, event: dict[str, object]) -> None:
-        """Handle one Slack ``message`` event (the transport's ``on_event``)."""
+        """Handle one Slack ``message`` event."""
         outcome = classify_event(event, bot_user_id=self._bot_user_id, now=self._now())
         if isinstance(outcome, InboundIgnore):
             return
         if isinstance(outcome, InboundNonText):
-            await self._client.chat_post_message(
-                channel=outcome.conversation_key, text=decline_message(outcome.kind)
+            await send_notice(
+                self._transport,
+                platform=PLATFORM,
+                conversation_key=outcome.conversation_key,
+                text=decline_message(outcome.kind),
             )
             return
         await self._shared.handle_text(outcome.inbound, transport=self._transport)

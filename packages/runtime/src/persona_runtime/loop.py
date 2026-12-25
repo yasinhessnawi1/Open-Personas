@@ -869,6 +869,14 @@ class ConversationLoop:
         # code_execution factory. Cleared at every turn() entry.
         self.deferred_input_files: list[SandboxFile] = []
 
+    async def aclose(self) -> None:
+        """Close what this loop's tools keep open (their connections to MCP servers).
+
+        Whoever built the loop awaits it when the turn is over, however it ended. Safe to
+        call more than once.
+        """
+        await self._toolbox.aclose()
+
     async def turn(
         self,
         conversation: Conversation,

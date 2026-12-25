@@ -5,11 +5,12 @@ Per spec §7.2 and D-03-19, each MCP-discovered tool becomes an
 Toolbox's literal allow-list (Phase 1 refinement #4) handles it
 unambiguously.
 
-The adapter calls ``ClientSession.call_tool(name, arguments=kwargs)``
-on the underlying MCP session and maps the result to
-:class:`ToolResult`. If the connection dies mid-call, the adapter
-returns ``ToolResult(is_error=True, content="MCP server disconnected")``
-per spec §7.3 — no exception escapes.
+The adapter calls ``call_tool(name, arguments=kwargs)`` on the session it
+was given (in production the :class:`~persona.tools.mcp.client.MCPClient`,
+which hands the call to the connection's own task) and maps the result to
+:class:`ToolResult`. If the server refuses the call, drops the line or does
+not answer in time, the adapter returns ``ToolResult(is_error=True, ...)``
+with a sentence the persona can use (spec §7.3): no exception escapes.
 
 Per-call dispatch audits are skipped per D-03-21. The lifecycle
 events (connect / disconnect / server_unavailable) are emitted by
@@ -24,17 +25,22 @@ what makes it the writer for that column; outside a leg the report is dropped.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
+import httpx
+from pydantic import ValidationError
+
+from persona.errors import MCPConnectionError
 from persona.logging import get_logger
 from persona.schema.tools import ToolResult
 from persona.tasks.ledger import SpendKind
 from persona.tasks.leg_spend import SUBSUMED_EXTERNAL_CALL_CENTS, report_leg_spend
+from persona.tools.mcp.connection import DISCONNECTED
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
-    from mcp import ClientSession
+    from mcp.types import CallToolResult
     from mcp.types import Tool as MCPToolDef
 
 __all__ = ["MCPToolAdapter"]
@@ -65,6 +71,35 @@ def _is_auth_error(exc: BaseException) -> bool:
     return False
 
 
+def _plain_text(exc: BaseException) -> str:
+    """What the persona is told about a call that failed.
+
+    An ``httpx`` error is never passed on as it is worded: it holds the full address of the
+    server, and people's servers often carry their key in the address.
+    """
+    if isinstance(exc, MCPConnectionError):
+        return str(exc)
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = f"{exc.response.status_code} {exc.response.reason_phrase}".strip()
+        return f"MCP server answered {status}"
+    if isinstance(exc, httpx.TimeoutException | TimeoutError):
+        return "MCP server did not answer in time"
+    if isinstance(exc, ValidationError):
+        return "MCP server sent an answer that could not be read"
+    err_type = type(exc).__name__
+    # Disconnection-like errors get the canonical message.
+    disconnect_markers = ("ClosedResource", "BrokenResource", "EndOfStream", "Disconnect")
+    if isinstance(exc, httpx.HTTPError) or any(marker in err_type for marker in disconnect_markers):
+        return DISCONNECTED
+    return f"{err_type}: {exc}"
+
+
+class ToolCaller(Protocol):
+    """What the adapter needs of a session: one call, answered or raised."""
+
+    async def call_tool(self, name: str, *, arguments: dict[str, Any]) -> CallToolResult: ...
+
+
 class MCPToolAdapter:
     """Wraps a single MCP server tool as an :class:`AsyncTool`.
 
@@ -74,9 +109,9 @@ class MCPToolAdapter:
     Args:
         server_name: The MCP server identifier (config key); the
             ``mcp:<server>:`` prefix in the resulting tool name.
-        session: The active :class:`mcp.ClientSession`. Lifecycle is
+        session: What carries the calls to the server. Lifecycle is
             managed by :class:`MCPClient`; the adapter only holds a
-            reference and never opens/closes the session.
+            reference and never opens/closes anything.
         tool_def: The :class:`mcp.types.Tool` returned by ``list_tools``.
     """
 
@@ -84,9 +119,9 @@ class MCPToolAdapter:
         self,
         *,
         server_name: str,
-        session: ClientSession,
+        session: ToolCaller,
         tool_def: MCPToolDef,
-        on_auth_error: Callable[[], Awaitable[ClientSession | None]] | None = None,
+        on_auth_error: Callable[[], Awaitable[ToolCaller | None]] | None = None,
     ) -> None:
         self._server_name = server_name
         self._session = session
@@ -116,15 +151,12 @@ class MCPToolAdapter:
             if self._on_auth_error is not None and _is_auth_error(e):
                 new_session = await self._on_auth_error()
                 if new_session is not None:
-                    self._session = new_session
                     try:
                         result = await new_session.call_tool(self._mcp_tool_name, arguments=kwargs)
                     except Exception as retry_exc:  # noqa: BLE001 — one retry, then fail closed
                         return self._error_result(retry_exc)
                     return self._settle(result)
-            # Includes connection-died errors from the SDK (anyio.EndOfStream,
-            # ClosedResourceError, httpx.HTTPError) — all become a graceful
-            # ToolResult per spec §7.3.
+            # Whatever it was, it becomes a graceful ToolResult per spec §7.3.
             return self._error_result(e)
         return self._settle(result)
 
@@ -149,21 +181,7 @@ class MCPToolAdapter:
             tool=self._mcp_tool_name,
             error=type(e).__name__,
         )
-        err_type = type(e).__name__
-        msg = str(e) or ""
-        # Disconnection-like errors get the canonical message.
-        disconnect_markers = ("ClosedResource", "EndOfStream", "Disconnect")
-        if any(marker in err_type for marker in disconnect_markers):
-            return ToolResult(
-                tool_name=self.name,
-                content="MCP server disconnected",
-                is_error=True,
-            )
-        return ToolResult(
-            tool_name=self.name,
-            content=f"{err_type}: {msg}",
-            is_error=True,
-        )
+        return ToolResult(tool_name=self.name, content=_plain_text(e), is_error=True)
 
     def _to_result(self, result: Any) -> ToolResult:  # noqa: ANN401
         """Aggregate an MCP ``CallToolResult`` into a :class:`ToolResult`.

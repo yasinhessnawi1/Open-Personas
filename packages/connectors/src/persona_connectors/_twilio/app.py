@@ -30,6 +30,7 @@ from fastapi.responses import JSONResponse
 from persona.errors import AuthenticationError
 
 from persona_connectors._twilio.webhook import TWILIO_SIGNATURE_HEADER, verify_twilio_signature
+from persona_connectors.domain.isolation import handle_one
 from persona_connectors.errors import AccountErasedTokenError
 
 if TYPE_CHECKING:
@@ -83,7 +84,9 @@ def build_twilio_app(
         platform: The channel key (``"whatsapp"`` / ``"sms"``) — paths are per-platform.
         auth_token: The Twilio auth token the webhooks are signed with (``None`` ⇒ every
             request is rejected — fail-closed).
-        on_inbound: The inbound-message handler (classify → OTP redeem / shared flow).
+        on_inbound: Takes an inbound message and returns without waiting for a turn, because
+            Twilio waits only 15 seconds
+            (:meth:`~persona_connectors.domain.chat_queue.ChatQueue.receive`).
         on_status: The status-callback handler (per-segment cost + outcome mapping).
         issue_code: ``owner_id`` → the OTP code to show the user (owner-bound).
         verify_jwt: The Clerk JWT verifier — bearer → :class:`AuthenticatedUser`.
@@ -109,9 +112,10 @@ def build_twilio_app(
         params = await _verified_params(request, auth_token)
         if params is None:
             return JSONResponse({"detail": "forbidden"}, status_code=403)
-        await on_inbound(params)
-        # An empty TwiML 200 — Twilio needs a 2xx (a non-2xx triggers retry/back-off);
-        # the reply is sent out-of-band via the REST client, not in this response.
+        # A fault while this message is handled is logged and stays with it (R9-409).
+        await handle_one(on_inbound, params, platform=platform, ref=params.get("MessageSid"))
+        # An empty TwiML 200: the reply is sent out-of-band via the REST client, not in
+        # this response.
         return Response(content=_EMPTY_TWIML, media_type="application/xml")
 
     @app.post(status_path)

@@ -74,6 +74,7 @@ import yaml
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from persona.imagegen import (
     MAX_IMAGES_PER_CALL,
+    MAX_PROMPT_CHARS,
     AllModelsFailedError,
     ContentRejectedError,
     ImageGenOptions,
@@ -109,7 +110,8 @@ class ImageGenRequest(BaseModel):
     layer work happens; ``count`` is bounded by D-15-3 (``le=2``).
 
     Attributes:
-        prompt: The user-supplied text prompt. Required, min length 1.
+        prompt: The user-supplied text prompt. Required, at most
+            :data:`~persona.imagegen.MAX_PROMPT_CHARS` characters.
             The visual_style merge runs at the service layer
             (:func:`persona_api.imagegen.service.generate`) so the prompt
             here is the raw user input — NOT yet merged.
@@ -125,7 +127,8 @@ class ImageGenRequest(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    prompt: str = Field(min_length=1)
+    # The chat ``generate_image`` tool takes no longer one either (R9-388): one constant.
+    prompt: str = Field(min_length=1, max_length=MAX_PROMPT_CHARS)
     size: ImageSize = "1024x1024"
     # The same cap the chat ``generate_image`` tool enforces (R9-308), from one constant.
     count: int = Field(default=1, ge=1, le=MAX_IMAGES_PER_CALL)
@@ -318,6 +321,17 @@ async def post_imagegen(
             concurrency_slots=getattr(request.app.state, "max_concurrent_bounded_ops", 1),
         )
     except ContentRejectedError as exc:
+        context = dict(exc.context)
+        if context.get("reason") == "hard_line":
+            # Our own check refused the text. It is recorded as the chat tool and a persona's
+            # picture record it: by its hash, never the text. The answer needs neither field.
+            audit_service.record(
+                engine=request.app.state.rls_engine,
+                user_id=user.id,
+                action="imagegen.refused",
+                target=persona_id,
+                metadata={key: context.pop(key) for key in ("category", "prompt_sha256")},
+            )
         # 422 with structured body so the client can present a
         # human-friendly refusal. The model-facing shape (when this fires
         # inside the tool factory) is a ToolResult(is_error=True); the
@@ -327,8 +341,8 @@ async def post_imagegen(
             "error": "content_rejected",
             "detail": exc.message or "content rejected",
         }
-        if exc.context:
-            payload["context"] = dict(exc.context)
+        if context:
+            payload["context"] = context
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=payload,

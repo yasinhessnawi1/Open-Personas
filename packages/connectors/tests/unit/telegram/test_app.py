@@ -166,3 +166,38 @@ def test_issue_carries_server_authoritative_expiry() -> None:
         "deep_link": "https://t.me/bot?start=token_for_real_owner",
         "expires_at": "2026-07-03T12:15:00+00:00",
     }
+
+
+# --- R9-409: an accepted update is answered 200, whatever happens while it is handled ---
+
+
+def test_webhook_answers_200_when_handling_the_update_fails() -> None:
+    """Telegram sends an update again until it is answered 200, so a fault while one message
+    is handled must not decide whether the next one is delivered."""
+    handled: list[object] = []
+
+    async def on_update(update: dict[str, object]) -> None:
+        if update["update_id"] == 1:
+            raise RuntimeError("could not handle this one")
+        handled.append(update["update_id"])
+
+    async def unused(_value: str) -> object:
+        raise AssertionError("not part of this test")
+
+    client = TestClient(
+        build_telegram_app(
+            webhook_secret=_SECRET_OBJ,
+            on_update=on_update,
+            issue_deep_link=unused,  # type: ignore[arg-type]
+            verify_jwt=unused,  # type: ignore[arg-type]
+        ),
+        raise_server_exceptions=False,
+    )
+    statuses = [
+        client.post(
+            _WEBHOOK, json={"update_id": update_id}, headers={TELEGRAM_SECRET_HEADER: _SECRET}
+        ).status_code
+        for update_id in (1, 2)
+    ]
+    assert statuses == [200, 200]
+    assert handled == [2]

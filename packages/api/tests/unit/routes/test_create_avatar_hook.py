@@ -140,8 +140,9 @@ def captured_set(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, str]]:
     """Capture set_avatar_url calls instead of writing to Postgres."""
     calls: list[dict[str, str]] = []
 
-    def _capture(*, rls_engine: object, persona_id: str, avatar_url: str) -> None:  # noqa: ARG001 — signature must mirror set_avatar_url
+    def _capture(*, rls_engine: object, persona_id: str, avatar_url: str) -> bool:  # noqa: ARG001 - signature must mirror set_avatar_url
         calls.append({"persona_id": persona_id, "avatar_url": avatar_url})
+        return True
 
     monkeypatch.setattr(personas_routes.persona_service, "set_avatar_url", _capture)
     return calls

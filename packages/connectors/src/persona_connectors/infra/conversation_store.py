@@ -40,7 +40,7 @@ if TYPE_CHECKING:
     from collections.abc import Collection, Iterator
     from datetime import datetime, timedelta
 
-    from sqlalchemy.engine import Engine
+    from sqlalchemy.engine import Connection, Engine
 
 __all__ = ["PostgresConversationStateStore"]
 
@@ -97,6 +97,10 @@ class PostgresConversationStateStore:
                     connector_conversations.c.persona_id == persona_id,
                 )
             ).first()
+            if slot is None and active == persona_id:
+                # Deleting a conversation in the web app takes its slot with it and leaves the
+                # pointer (R9-414). There is nothing to continue, so the persona starts anew.
+                active = None
             named_has_resumable = slot is not None and slot.status in _RESUMABLE
 
             plan = decide_foreground(
@@ -106,7 +110,7 @@ class PostgresConversationStateStore:
             )
             if isinstance(plan, NoOp):
                 # Re-naming / continuing the active persona: its slot IS the active one.
-                assert slot is not None  # invariant: active persona always has an active slot
+                assert slot is not None  # an active persona without a slot starts anew (above)
                 # Bump last_activity_at — EVERY foreground call is an inbound message =
                 # activity, so a continuous single-persona chat keeps refreshing the idle
                 # timer and is never swept mid-conversation (the continuation-idle fix;
@@ -154,41 +158,13 @@ class PostgresConversationStateStore:
                 resumed = True
             else:
                 # Start fresh: a new conversation + an active slot for the named persona.
-                conversation_id = f"conv_{uuid.uuid4().hex}"
-                conn.execute(
-                    pg_insert(conversations_t).values(
-                        id=conversation_id, owner_id=owner_id, persona_id=persona_id
-                    )
+                conversation_id = self._start_conversation(
+                    conn,
+                    owner_id=owner_id,
+                    platform=platform,
+                    channel_key=channel_key,
+                    persona_id=persona_id,
                 )
-                if slot is not None:
-                    # An ENDED slot exists (prior /new or idle-timeout) — reuse it
-                    # (the per-persona-per-channel UNIQUE forbids a second row).
-                    conn.execute(
-                        update(connector_conversations)
-                        .where(
-                            connector_conversations.c.owner_id == owner_id,
-                            connector_conversations.c.platform == platform,
-                            connector_conversations.c.channel_key == channel_key,
-                            connector_conversations.c.persona_id == persona_id,
-                        )
-                        .values(
-                            conversation_id=conversation_id,
-                            status="active",
-                            last_activity_at=func.now(),
-                            updated_at=func.now(),
-                        )
-                    )
-                else:
-                    conn.execute(
-                        pg_insert(connector_conversations).values(
-                            owner_id=owner_id,
-                            platform=platform,
-                            channel_key=channel_key,
-                            persona_id=persona_id,
-                            conversation_id=conversation_id,
-                            status="active",
-                        )
-                    )
                 resumed = False
 
             # Point the channel at the named persona (the flip).
@@ -203,6 +179,44 @@ class PostgresConversationStateStore:
             )
             return ForegroundResult(conversation_id=conversation_id, resumed=resumed)
 
+    @staticmethod
+    def _start_conversation(
+        conn: Connection, *, owner_id: str, platform: str, channel_key: str, persona_id: str
+    ) -> str:
+        """Create a conversation and put it into the persona's slot on this channel.
+
+        There is one slot per persona and channel. It is reused when it is there (after
+        ``/new`` or an idle end) and made when it is not: at the first message, and when its
+        conversation was deleted in the web app (R9-414).
+        """
+        conversation_id = f"conv_{uuid.uuid4().hex}"
+        conn.execute(
+            pg_insert(conversations_t).values(
+                id=conversation_id, owner_id=owner_id, persona_id=persona_id
+            )
+        )
+        conn.execute(
+            pg_insert(connector_conversations)
+            .values(
+                owner_id=owner_id,
+                platform=platform,
+                channel_key=channel_key,
+                persona_id=persona_id,
+                conversation_id=conversation_id,
+                status="active",
+            )
+            .on_conflict_do_update(
+                index_elements=["owner_id", "platform", "channel_key", "persona_id"],
+                set_={
+                    "conversation_id": conversation_id,
+                    "status": "active",
+                    "last_activity_at": func.now(),
+                    "updated_at": func.now(),
+                },
+            )
+        )
+        return conversation_id
+
     def current_foreground(
         self, *, owner_id: str, platform: str, channel_key: str
     ) -> ForegroundRef | None:
@@ -210,9 +224,10 @@ class PostgresConversationStateStore:
 
         Owner-scoped (RLS engine): reads the channel pointer's ``active_persona_id``,
         then that persona's ``active`` conversation slot. ``None`` when no persona is
-        foregrounded (pointer unset) or — defensively — its slot isn't live (the idle
-        sweep clears the pointer when it ends a slot, so an active pointer normally
-        implies an active slot). A read (CQS), no ``FOR UPDATE``.
+        foregrounded (pointer unset). The idle sweep clears the pointer when it ends a
+        slot, so an active persona without one means that its conversation was deleted in
+        the web app: it stays the active one, and the next message starts a new
+        conversation (R9-414). A read (CQS), no ``FOR UPDATE``.
         """
         with self._owner_scope(owner_id), self._rls.begin() as conn:
             active = conn.execute(
@@ -233,8 +248,6 @@ class PostgresConversationStateStore:
                     connector_conversations.c.status == "active",
                 )
             ).scalar()
-        if conversation_id is None:
-            return None
         return ForegroundRef(persona_id=active, conversation_id=conversation_id)
 
     def resolve_channel(self, *, conversation_id: str) -> ChannelRef | None:
@@ -281,28 +294,13 @@ class PostgresConversationStateStore:
             ).scalar()
             if active is None:
                 return None
-            conversation_id = f"conv_{uuid.uuid4().hex}"
-            conn.execute(
-                pg_insert(conversations_t).values(
-                    id=conversation_id, owner_id=owner_id, persona_id=active
-                )
+            return self._start_conversation(
+                conn,
+                owner_id=owner_id,
+                platform=platform,
+                channel_key=channel_key,
+                persona_id=active,
             )
-            conn.execute(
-                update(connector_conversations)
-                .where(
-                    connector_conversations.c.owner_id == owner_id,
-                    connector_conversations.c.platform == platform,
-                    connector_conversations.c.channel_key == channel_key,
-                    connector_conversations.c.persona_id == active,
-                )
-                .values(
-                    conversation_id=conversation_id,
-                    status="active",
-                    last_activity_at=func.now(),
-                    updated_at=func.now(),
-                )
-            )
-            return conversation_id
 
     def sweep_idle_conversations(
         self,

@@ -20,15 +20,24 @@ mirror discipline) and the D-15-X-* leans for the rationale.
 
 from __future__ import annotations
 
+from typing import Final
+
 from persona.errors import PersonaError
 
 __all__ = [
+    "TIMEOUT_STATUSES",
     "ContentRejectedError",
     "ImageGenError",
     "ImageGenUnavailableError",
     "ImageProviderError",
     "SyntheticPersonaHasNoPortraitError",
 ]
+
+
+#: HTTP statuses with which a provider, or the gateway in front of it, says it stopped waiting
+#: for the image. The image may be made and billed all the same, so they get the reason
+#: ``timeout`` like our own time limit, and no second try (R9-388).
+TIMEOUT_STATUSES: Final[frozenset[int]] = frozenset({408, 504, 524})
 
 
 class ImageGenError(PersonaError):
@@ -82,10 +91,11 @@ class ContentRejectedError(ImageGenError):
 
     Three call sites populate this:
 
-    * **Categorical hard-line filter** (:mod:`persona.imagegen.safety`):
-      pre-dispatch, before any backend call. ``context["reason"] =
-      "hard_line_categorical"`` and ``context["category"]`` carries the
-      catalogue label (``"c1"`` … ``"c6"`` per ``research.md`` §5.2).
+    * **Categorical hard-line filter** (:mod:`persona.imagegen.safety`, run on
+      the final text by :func:`persona.imagegen.final_prompt`): before any
+      backend call. ``context["reason"] = "hard_line"`` and
+      ``context["category"]`` carries the catalogue label (``"c1"`` … ``"c6"``
+      per ``research.md`` §5.2).
       The triggering prompt is **never** persisted — only its sha256
       hash via ``context["prompt_sha256"]``.
     * **Provider input moderation**: the provider rejected the prompt

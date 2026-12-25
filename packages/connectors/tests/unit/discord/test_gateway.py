@@ -7,13 +7,15 @@ to prove connect → IDENTIFY → dispatch and resume-on-reconnect end to end.
 
 Trust boundary (D-C3-3): the IDENTIFY carries the bot token + ``intents=4096`` — the
 connection's authentication; events on it are trusted (no per-message signature). DM-only
-dispatch: only ``MESSAGE_CREATE`` reaches ``on_event`` (which then classify-DM-filters).
+dispatch: only ``MESSAGE_CREATE`` reaches the flow (which then classify-DM-filters), through
+the queue of its chat.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+from typing import TYPE_CHECKING
 
 import pytest
 from persona_connectors.discord.gateway import (
@@ -32,8 +34,12 @@ from persona_connectors.discord.gateway import (
     build_resume,
     interpret_frame,
 )
+from persona_connectors.domain.chat_queue import ChatQueue
 from pydantic import SecretStr
 from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
 
 _TOKEN = "gw-bot-token.secret"  # noqa: S105 — test literal
 
@@ -109,9 +115,25 @@ async def _block(_seconds: float) -> None:
     await asyncio.Event().wait()
 
 
+class _Flow:
+    """The inbound flow as a queue sees it: every message is answered in one chat."""
+
+    def __init__(self, handle: Callable[[dict[str, object]], Awaitable[None]]) -> None:
+        self._handle = handle
+
+    def chat_of(self, _message: dict[str, object]) -> str:
+        return "one chat"
+
+    async def handle(self, message: dict[str, object]) -> None:
+        await self._handle(message)
+
+    async def tell(self, message: dict[str, object], text: str) -> None:
+        raise AssertionError(f"nothing to say about {message}: {text}")
+
+
 def _gateway(
     *,
-    on_event: object = None,
+    on_event: Callable[[dict[str, object]], Awaitable[None]] | None = None,
     connect: object = None,
     sleep: object = _block,
 ) -> DiscordGateway:
@@ -123,7 +145,7 @@ def _gateway(
 
     return DiscordGateway(
         token=SecretStr(_TOKEN),
-        on_event=on_event or _noop_event,  # type: ignore[arg-type]
+        queue=ChatQueue(_Flow(on_event or _noop_event), platform="discord", grace_seconds=0),
         connect=connect or _noop_connect,  # type: ignore[arg-type]
         gateway_url="wss://gw.test",
         sleep=sleep,  # type: ignore[arg-type]
@@ -223,7 +245,7 @@ async def test_hello_with_session_sends_resume() -> None:
 
 
 @pytest.mark.asyncio
-async def test_message_create_reaches_on_event_and_advances_seq() -> None:
+async def test_message_create_reaches_the_flow_and_advances_seq() -> None:
     events: list[dict[str, object]] = []
 
     async def on_event(data: dict[str, object]) -> None:
@@ -233,6 +255,7 @@ async def test_message_create_reaches_on_event_and_advances_seq() -> None:
     await gateway._apply(
         _FakeConn(), Dispatch(event_type="MESSAGE_CREATE", data={"id": "m9"}, seq=2)
     )
+    await gateway._queue.join()
     assert events == [{"id": "m9"}]
     assert gateway._session.last_seq == 2
 
@@ -253,6 +276,7 @@ async def test_ready_updates_session_without_dispatching() -> None:
             seq=1,
         ),
     )
+    await gateway._queue.join()
     assert events == []  # READY is internal, not a turn
     assert gateway._session.session_id == "s1"
 
@@ -266,6 +290,7 @@ async def test_non_message_dispatch_is_not_forwarded() -> None:
 
     gateway = _gateway(on_event=on_event)
     await gateway._apply(_FakeConn(), Dispatch(event_type="TYPING_START", data={}, seq=4))
+    await gateway._queue.join()
     assert events == []  # only MESSAGE_CREATE drives the flow
 
 
@@ -465,3 +490,108 @@ async def test_cancelled_error_from_the_gateway_still_propagates() -> None:
     gateway = _gateway(connect=connect)
     with pytest.raises(asyncio.CancelledError):
         await gateway.run()
+
+
+# --- R9-409: a fault while one message is handled stays with that message ---
+
+
+@pytest.mark.asyncio
+async def test_an_error_in_one_message_keeps_the_connection_and_the_next_message() -> None:
+    """The next message arrives on the SAME connection: a fault in our own handling is not a
+    fault of the connection, so there is no reconnect in between."""
+    handled: list[object] = []
+
+    async def on_event(data: dict[str, object]) -> None:
+        if data["id"] == "m1":
+            raise RuntimeError("could not handle this one")
+        handled.append(data["id"])
+
+    conn = _FakeConn(
+        [
+            json.dumps({"op": 10, "d": {"heartbeat_interval": 600000}}),
+            _dispatch("MESSAGE_CREATE", {"id": "m1", "content": "a"}, 1),
+            _dispatch("MESSAGE_CREATE", {"id": "m2", "content": "b"}, 2),
+        ]
+    )
+    connects: list[str] = []
+
+    async def connect(url: str) -> _FakeConn:
+        connects.append(url)
+        return conn
+
+    gateway = _gateway(on_event=on_event, connect=connect, sleep=_block)
+    await asyncio.wait_for(gateway.run(should_continue=lambda: not conn.closed), timeout=5)
+
+    assert handled == ["m2"]
+    assert connects == ["wss://gw.test"]
+    assert gateway._session.last_seq == 2
+
+
+# --- R9-412: the connection stays alive while an answer is made ---
+
+
+class _AckingConn(_FakeConn):
+    """A connection that acknowledges every heartbeat, as Discord does, and stays open."""
+
+    def __init__(self, incoming: list[str]) -> None:
+        super().__init__(incoming)
+        self._more = asyncio.Event()
+
+    async def send(self, message: str) -> None:
+        await super().send(message)
+        if json.loads(message)["op"] == 1:
+            self._incoming.append(json.dumps({"op": 11}))
+            self._more.set()
+
+    async def recv(self) -> str:
+        while not self._incoming:
+            self._more.clear()
+            await self._more.wait()
+        return self._incoming.pop(0)
+
+    def heartbeats(self) -> int:
+        return [json.loads(sent)["op"] for sent in self.sent].count(1)
+
+
+@pytest.mark.asyncio
+async def test_heartbeats_go_on_while_an_answer_is_made() -> None:
+    """Discord's acknowledgements come in on the same connection as the messages. They are
+    read during a long answer, so the connection is never taken for dead."""
+    answer = asyncio.Event()
+    answered: list[object] = []
+
+    async def on_event(data: dict[str, object]) -> None:
+        await answer.wait()
+        answered.append(data["id"])
+
+    conn = _AckingConn(
+        [
+            json.dumps({"op": 10, "d": {"heartbeat_interval": 45000}}),
+            _dispatch("MESSAGE_CREATE", {"id": "m1", "content": "a long question"}, 1),
+        ]
+    )
+    connects: list[str] = []
+
+    async def connect(url: str) -> _FakeConn:
+        connects.append(url)
+        return conn
+
+    async def next_beat(_seconds: float) -> None:
+        for _ in range(5):  # the time an acknowledgement needs to come back
+            await asyncio.sleep(0)
+
+    gateway = _gateway(on_event=on_event, connect=connect, sleep=next_beat)
+    running = asyncio.create_task(gateway.run())
+    for _ in range(500):
+        await asyncio.sleep(0)
+
+    assert conn.heartbeats() > 10
+    assert connects == ["wss://gw.test"]
+    assert not conn.closed
+
+    answer.set()
+    await gateway._queue.join()
+    assert answered == ["m1"]
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
