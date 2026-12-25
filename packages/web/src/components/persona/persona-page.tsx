@@ -25,6 +25,10 @@ import {
 } from "@/components/personas/persona-form";
 import { useConfirm } from "@/components/providers/confirm-provider";
 import { useNotify } from "@/components/providers/notification-provider";
+import {
+  type PersonaShare,
+  ShareSection,
+} from "@/components/sharing/share-section";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { useApi } from "@/lib/api/use-api";
@@ -81,6 +85,7 @@ export function PersonaPage({
   newTaskAction,
   initialVersion = null,
   hologramPending = false,
+  share,
 }: {
   personaId: string;
   initialDoc: PersonaDoc;
@@ -105,6 +110,8 @@ export function PersonaPage({
   initialVersion?: SaveBase | null;
   /** HG0: a hologram is being made for this persona right now. */
   hologramPending?: boolean;
+  /** Who this persona is shared with; `null` is nobody, `undefined` no sharing here. */
+  share?: PersonaShare | null;
 }) {
   const t = useTranslations("personaPage");
   // next-intl's formatter is pinned to the active locale on both server + client,
@@ -450,6 +457,14 @@ export function PersonaPage({
               </Button>
             </div>
           </section>
+
+          {share === undefined ? null : (
+            <ShareSection
+              personaId={personaId}
+              personaName={identity.name}
+              initialShare={share}
+            />
+          )}
 
           <section className="rounded-xl border border-destructive/30 bg-destructive/5 p-4">
             <h3 className="type-caption mb-2 text-destructive">

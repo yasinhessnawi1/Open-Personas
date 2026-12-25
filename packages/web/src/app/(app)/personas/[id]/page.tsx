@@ -37,7 +37,7 @@ export default async function PersonaDetailPage({
   if (personaRes.response.status === 404) notFound();
   const detail = await unwrap(personaRes);
 
-  const [tools, skills, mcpCatalog, mcpConnections, artifactsRes] =
+  const [tools, skills, mcpCatalog, mcpConnections, artifactsRes, shareRes] =
     await Promise.all([
       api.GET("/v1/tools").then(unwrap),
       api.GET("/v1/skills").then(unwrap),
@@ -49,6 +49,10 @@ export default async function PersonaDetailPage({
       // Files ride the page as an overlay (R11-B6 rider) — first page here,
       // fail-soft to empty (the artifact route is a later-phase addition).
       api.GET("/v1/personas/{persona_id}/artifacts", {
+        params: { path: { persona_id: id } },
+      }),
+      // A 404 is an api without sharing: the page then has no share section.
+      api.GET("/v1/personas/{persona_id}/share", {
         params: { path: { persona_id: id } },
       }),
     ]);
@@ -75,6 +79,7 @@ export default async function PersonaDetailPage({
       createdAt={detail.created_at ?? null}
       initialArtifacts={initialArtifacts}
       newTaskAction={startTask}
+      share={shareRes.data?.share}
       hologramPending={detail.hologram_status === "pending"}
       // R9-359: the version the editor edits; each save sends its stamp back.
       initialVersion={{ yaml: detail.yaml, updatedAt: detail.updated_at }}

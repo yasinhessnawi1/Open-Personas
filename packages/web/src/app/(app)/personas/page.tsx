@@ -4,6 +4,7 @@ import { getTranslations } from "next-intl/server";
 import { PageBody, PageHeader } from "@/components/layout";
 import { EmptyState } from "@/components/patterns/empty-state";
 import { PersonaLibrary } from "@/components/persona/persona-library";
+import { SharedWithYou } from "@/components/sharing/shared-with-you";
 import { buttonVariants } from "@/components/ui/button";
 import { unwrap } from "@/lib/api";
 import { serverApi } from "@/lib/api/server";
@@ -37,7 +38,11 @@ import { cn } from "@/lib/utils";
 export default async function PersonasPage() {
   const t = await getTranslations("personas");
   const api = await serverApi();
-  const personas = await unwrap(await api.GET("/v1/personas"));
+  const [personas, shared] = await Promise.all([
+    api.GET("/v1/personas").then(unwrap),
+    // A 404 is an api without sharing; the page then says nothing about it.
+    api.GET("/v1/shared-personas"),
+  ]);
 
   return (
     <PageBody width="wide">
@@ -71,6 +76,7 @@ export default async function PersonasPage() {
         // R11-B6: search + count + create-tile grid (kit personas.html).
         <PersonaLibrary personas={personas} />
       )}
+      {shared.data ? <SharedWithYou personas={shared.data} /> : null}
     </PageBody>
   );
 }
