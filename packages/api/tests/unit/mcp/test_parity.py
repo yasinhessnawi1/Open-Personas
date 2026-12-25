@@ -47,8 +47,7 @@ def operations(app: FastAPI) -> set[str]:
 @pytest.fixture(scope="module")
 def mcp_tools() -> list[Tool]:
     """The tools of the MCP server the app runs."""
-    config = APIConfig(edition=Edition.community, mcp_server_url="https://api.example.test/mcp")
-    server = _build_server(config, engine=MagicMock(), factory=MagicMock(), limiter=MagicMock())
+    server = _build_server(engine=MagicMock(), factory=MagicMock(), limiter=MagicMock())
     return asyncio.run(server.list_tools())
 
 
@@ -174,8 +173,8 @@ def test_every_mcp_tool_has_a_title_and_says_whether_it_changes_anything(
         assert tool.title, f"{tool.name} has no title"
         marks = tool.annotations
         assert marks is not None, f"{tool.name} has no annotations"
-        assert marks.readOnlyHint is not None, f"{tool.name} does not say whether it only reads"
-        assert marks.readOnlyHint or marks.destructiveHint is not None, (
+        assert marks.read_only_hint is not None, f"{tool.name} does not say whether it only reads"
+        assert marks.read_only_hint or marks.destructive_hint is not None, (
             f"{tool.name} writes and does not say whether it destroys"
         )
 

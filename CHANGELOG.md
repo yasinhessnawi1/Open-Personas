@@ -141,6 +141,11 @@ Per-spec entries are added by the close-out phase of each spec.
   never printed: the line says `withheld` or `malformed` instead.
 
 ### Changed
+- **The MCP server speaks the 2026-07-28 protocol, and the earlier ones, at the same address.**
+  `persona-core` and `persona-api` use version 2 of the `mcp` library, so `persona-core` now
+  needs `mcp>=2.4` and `httpx2`. Personas reach tool servers as before, except that a redirect
+  to another host is no longer followed. In `persona.tools.mcp.builtin`, a server's `build()`
+  takes no host and port any more; `run_streamable_http` takes them.
 - **The product is called Open Personas everywhere you read it.** The web app (page titles,
   sign-in, the install name, the lockups and their alt text), the emails and chat replies
   your personas send (mail now reads "Astrid via Open Personas"), the name shown on an app

@@ -13,7 +13,7 @@
 # A built-in server is the (owner=local, source=builtin) degenerate case.
 #
 # `kind`:
-#   "builtin"  — Persona AUTHORS this server (thin FastMCP streamable-http, D-27-2);
+#   "builtin" : Persona AUTHORS this server (thin MCPServer streamable-http, D-27-2);
 #                the built-in launcher can spawn it. Wraps stdlib / in-tree logic.
 #   "external" — bring-your-own: the operator runs a third-party server and points
 #                PERSONA_MCP_SERVERS at it. Persona ships NO code for these; the

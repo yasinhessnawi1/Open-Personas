@@ -21,7 +21,7 @@ def _mcp_tool_def(
     return SimpleNamespace(
         name=name,
         description=description,
-        inputSchema=input_schema or {"type": "object", "properties": {"q": {"type": "string"}}},
+        input_schema=input_schema or {"type": "object", "properties": {"q": {"type": "string"}}},
     )
 
 
@@ -36,8 +36,8 @@ def _mcp_call_result(
         content_blocks.append(SimpleNamespace(text=text, type="text"))
     return SimpleNamespace(
         content=content_blocks,
-        isError=is_error,
-        structuredContent=structured,
+        is_error=is_error,
+        structured_content=structured,
     )
 
 
@@ -83,7 +83,7 @@ class TestAdapterSurface:
             tool_def=SimpleNamespace(
                 name="x",
                 description=None,
-                inputSchema={"type": "object"},
+                input_schema={"type": "object"},
             ),
         )
         assert adapter.description == ""
@@ -120,8 +120,8 @@ class TestAdapterExecuteHappy:
                         SimpleNamespace(text="line 1", type="text"),
                         SimpleNamespace(text="line 2", type="text"),
                     ],
-                    isError=False,
-                    structuredContent=None,
+                    is_error=False,
+                    structured_content=None,
                 )
             )
         )
@@ -158,8 +158,8 @@ class TestAdapterExecuteHappy:
             call_tool=AsyncMock(
                 return_value=SimpleNamespace(
                     content=[],
-                    isError=False,
-                    structuredContent=None,
+                    is_error=False,
+                    structured_content=None,
                 )
             )
         )
@@ -179,7 +179,7 @@ class TestAdapterExecuteHappy:
 class TestAdapterExecuteErrors:
     @pytest.mark.asyncio
     async def test_is_error_flag_propagates(self) -> None:
-        # MCP server returned a result block marked isError=True (e.g., the
+        # MCP server returned a result block marked is_error=True (e.g., the
         # tool itself reported a failure but the protocol round-trip worked).
         session = SimpleNamespace(
             call_tool=AsyncMock(

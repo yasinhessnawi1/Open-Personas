@@ -17,7 +17,7 @@ run`); the mechanism under test is Persona's CONNECT-ONLY client composition
 (``_build_gateway_client`` / T1b's ``references_gateway`` bare-form fix), not the
 gateway binary itself. So the wire transport is patched exactly like N1's own
 adversarial isolation proof (``test_gateway_credential_isolation.py``): a fake
-``streamablehttp_client`` + a fake ``mcp.ClientSession`` exposing one tool and
+``streamable_http_client`` + a fake ``mcp.ClientSession`` exposing one tool and
 answering one call — real MCP SDK objects and real ``Toolbox``/``MCPClient`` code on
 both sides of that seam, only the wire itself is scripted.
 
@@ -89,11 +89,11 @@ _transport_opened: list[bool] = []
 @asynccontextmanager
 async def _scripted_transport(_url: str, **_kwargs: Any) -> Any:
     _transport_opened.append(True)
-    yield (object(), object(), object())
+    yield (object(), object())
 
 
 @asynccontextmanager
-async def _scripted_session(_r: Any, _w: Any) -> Any:
+async def _scripted_session(_r: Any, _w: Any, **_kwargs: Any) -> Any:
     yield SimpleNamespace(
         initialize=AsyncMock(),
         list_tools=AsyncMock(
@@ -102,7 +102,7 @@ async def _scripted_session(_r: Any, _w: Any) -> Any:
                     SimpleNamespace(
                         name="search",
                         description="Search via the gateway.",
-                        inputSchema={"type": "object"},
+                        input_schema={"type": "object"},
                     )
                 ]
             )
@@ -110,8 +110,8 @@ async def _scripted_session(_r: Any, _w: Any) -> Any:
         call_tool=AsyncMock(
             return_value=SimpleNamespace(
                 content=[SimpleNamespace(text="gateway result: 1 hit")],
-                structuredContent=None,
-                isError=False,
+                structured_content=None,
+                is_error=False,
             )
         ),
     )
@@ -124,7 +124,7 @@ def scripted_gateway_transport(monkeypatch: pytest.MonkeyPatch) -> None:
     import mcp.client.streamable_http as shttp
 
     _transport_opened.clear()
-    monkeypatch.setattr(shttp, "streamablehttp_client", _scripted_transport)
+    monkeypatch.setattr(shttp, "streamable_http_client", _scripted_transport)
     monkeypatch.setattr(mcp, "ClientSession", _scripted_session)
 
 

@@ -19,12 +19,12 @@ from persona.tools.mcp.client import MCPClient
 
 
 def _tool_def(name: str = "do_thing") -> SimpleNamespace:
-    return SimpleNamespace(name=name, description="d", inputSchema={"type": "object"})
+    return SimpleNamespace(name=name, description="d", input_schema={"type": "object"})
 
 
 def _result(text: str) -> SimpleNamespace:
     return SimpleNamespace(
-        content=[SimpleNamespace(text=text, type="text")], isError=False, structuredContent=None
+        content=[SimpleNamespace(text=text, type="text")], is_error=False, structured_content=None
     )
 
 
@@ -45,9 +45,9 @@ class TestIsAuthError:
         exc.status_code = 401  # type: ignore[attr-defined]
         assert _is_auth_error(exc) is True
 
-    def test_detects_via_message(self) -> None:
-        assert _is_auth_error(Exception("got 401 back")) is True
-        assert _is_auth_error(Exception("Unauthorized")) is True
+    def test_the_text_of_an_error_does_not_count(self) -> None:
+        assert _is_auth_error(Exception("got 401 back")) is False
+        assert _is_auth_error(Exception("Unauthorized")) is False
 
     def test_detects_in_cause_chain(self) -> None:
         chained: Exception

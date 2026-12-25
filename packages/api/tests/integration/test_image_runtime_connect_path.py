@@ -6,7 +6,7 @@ and its tool reaches the persona's model-callable toolbox AND dispatches — the
 "turned it on but the model can't see it".
 
 The runtime substrate is faked (returns a real loopback ``/mcp`` URL), but everything above it
-is real: a real FastMCP server over Streamable HTTP, the real N4 :class:`MCPClient`, the real
+is real: a real MCPServer server over Streamable HTTP, the real N4 :class:`MCPClient`, the real
 ``build_default_toolbox``, and a real ``Toolbox.dispatch``. Needs Postgres + ``persona_app``.
 """
 
@@ -102,7 +102,7 @@ def _wait_for_port(port: int, *, timeout_s: float = 20.0) -> None:
 
 @pytest.fixture
 def flights_server_url(tmp_path: Path) -> Iterator[str]:
-    """A real FastMCP Streamable-HTTP server standing in for the image's in-Machine bridge."""
+    """A real MCPServer Streamable-HTTP server standing in for the image's in-Machine bridge."""
     port = _free_port()
     # Pin the venv explicitly (VIRTUAL_ENV + venv/bin on PATH) so the spawned server binds
     # regardless of how the suite was launched — inheriting os.environ alone is flaky.

@@ -31,17 +31,17 @@ if TYPE_CHECKING:
 _SECRET = "gw-super-secret-bearer-do-not-leak"  # noqa: S105 — test sentinel, not a real credential
 
 #: Headers the (faked) transport actually received — proving the bearer reaches the wire.
-_captured_headers: list[dict[str, str] | None] = []
+_captured_headers: list[dict[str, str]] = []
 
 
 @asynccontextmanager
 async def _capturing_transport(_url: str, **kwargs: Any) -> Any:
-    _captured_headers.append(kwargs.get("headers"))
-    yield (object(), object(), object())
+    _captured_headers.append(dict(kwargs["http_client"].headers))
+    yield (object(), object())
 
 
 @asynccontextmanager
-async def _fake_session(_r: Any, _w: Any) -> Any:
+async def _fake_session(_r: Any, _w: Any, **_kwargs: Any) -> Any:
     yield SimpleNamespace(
         initialize=AsyncMock(),
         list_tools=AsyncMock(
@@ -50,7 +50,7 @@ async def _fake_session(_r: Any, _w: Any) -> Any:
                     SimpleNamespace(
                         name="search",
                         description="Search the web",
-                        inputSchema={"type": "object"},
+                        input_schema={"type": "object"},
                     )
                 ]
             )
@@ -58,8 +58,8 @@ async def _fake_session(_r: Any, _w: Any) -> Any:
         call_tool=AsyncMock(
             return_value=SimpleNamespace(
                 content=[SimpleNamespace(text="result: found 3 items")],
-                structuredContent=None,
-                isError=False,
+                structured_content=None,
+                is_error=False,
             )
         ),
     )
@@ -81,7 +81,7 @@ def patch_mcp(monkeypatch: pytest.MonkeyPatch) -> None:
     import mcp.client.streamable_http as shttp
 
     _captured_headers.clear()
-    monkeypatch.setattr(shttp, "streamablehttp_client", _capturing_transport)
+    monkeypatch.setattr(shttp, "streamable_http_client", _capturing_transport)
     monkeypatch.setattr(mcp, "ClientSession", _fake_session)
 
 
@@ -98,9 +98,7 @@ async def test_bearer_reaches_transport_but_no_model_facing_surface(tmp_path: Pa
 
     # (1) the bearer DID reach the transport — so its absence elsewhere is meaningful.
     assert _captured_headers, "the gateway transport was never opened"
-    assert any(
-        h is not None and h.get("Authorization") == f"Bearer {_SECRET}" for h in _captured_headers
-    )
+    assert any(h.get("authorization") == f"Bearer {_SECRET}" for h in _captured_headers)
 
     # (2) assemble EVERY model-facing surface the gateway tool contributes.
     surfaces: list[str] = []
@@ -142,7 +140,7 @@ async def test_catalog_secrets_are_display_only_no_token_no_injected_header(
     )
     _toolbox, clients = await build_default_toolbox(config, _persona())
     assert _captured_headers, "the gateway transport was never opened"
-    assert all(h is None for h in _captured_headers)  # no auth header injected
+    assert all("authorization" not in h for h in _captured_headers)  # no auth header injected
 
     for c in clients:
         await c.disconnect()
