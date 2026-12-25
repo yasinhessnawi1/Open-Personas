@@ -50,6 +50,12 @@ mirrors only the `persona-web`-touching surface.
 
 ### Fixed
 
+- **The bell says when background work is paused for credits (R9-420)**: the new row
+  `notifications.credits.paused` opens the billing page, and so do the auto top-up rows.
+- **An approval whose answer got lost is looked up (R9-417)**: when the request to decide
+  fails, `ApprovalsInbox` reads the approval again. It shows what the record says, says
+  "That didn't go through" only while the approval still waits, and says that it cannot
+  tell when the record cannot be read either.
 - **A task or file that cannot start says why (R9-469).** On a self-hosted SQLite install no
   worker runs background jobs. The New task dialog and Turn into file now show the API's own
   sentence, and the dialog keeps what you typed. So do the New routine dialog and a task for

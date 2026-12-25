@@ -2216,7 +2216,9 @@ notifications = Table(
         # 'schedule_deleted_task_paused' = the R9-037 task-bridge bell (migration 049) —
         # a schedule-backed task's schedule was user-deleted; the task was paused.
         # 'auto_topup' = the Spec M5 B2 bell (migration 053): an auto-top-up that needs
-        # the cardholder (3DS, or no saved card) and cannot complete without them.
+        # the cardholder (3DS, or no saved card) and cannot complete without them. Also
+        # "reminders and tasks are paused, you are out of credits" (R9-420): both are about
+        # credits and open the billing page; ``message_key`` says which one it is.
         "kind IN ('run_terminal', 'persona_ready', 'schedule_executor_missing', "
         "'schedule_fired', 'event_trigger_dropped', 'schedule_deleted_task_paused', "
         "'auto_topup')",

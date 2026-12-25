@@ -11,6 +11,7 @@ import { SkeletonBlock } from "@/components/patterns/loading";
 import { useToast } from "@/components/patterns/toast";
 import {
   type ApprovalDecisionRequest,
+  type ApprovalDecisionResult,
   type ApprovalOut,
   decideApproval,
   fetchApprovals,
@@ -61,13 +62,34 @@ export function ApprovalsInbox({
   // W8: a task parking on the user (an approval) refetches the durable pending list (A6-R-4).
   useTaskSignal(() => void load());
 
+  // R9-417: a failed request says nothing about the action, because the connection can
+  // drop after it ran. The record knows, so it is asked before the person is told anything.
+  const settleLostAnswer = useCallback(
+    async (proposalId: string) => {
+      try {
+        const recorded = await getApproval(await getToken(), proposalId);
+        setApprovals((list) =>
+          (list ?? []).map((a) =>
+            a.proposal_id === proposalId ? recorded : a,
+          ),
+        );
+        if (recorded.status === "pending") toast.error(t("decideFailed"));
+      } catch {
+        toast.error(t("decideUnknown"));
+      }
+    },
+    [getToken, toast, t],
+  );
+
   const onDecide = useCallback(
     async (proposalId: string, req: ApprovalDecisionRequest) => {
       setBusy((b) => ({ ...b, [proposalId]: true }));
+      let result: ApprovalDecisionResult | null = null;
       try {
-        const result = await decideApproval(await getToken(), proposalId, req);
+        result = await decideApproval(await getToken(), proposalId, req);
+        const { outcome, status, note } = result;
         // A material modify stays pending + revises the payload — refetch to show the new args.
-        if (result.outcome === "modify" && result.note === "reconfirm") {
+        if (outcome === "modify" && note === "reconfirm") {
           const revised = await getApproval(await getToken(), proposalId);
           setApprovals((list) =>
             (list ?? []).map((a) =>
@@ -76,33 +98,26 @@ export function ApprovalsInbox({
           );
           setResolutions((r) => ({
             ...r,
-            [proposalId]: {
-              outcome: "modify",
-              status: result.status,
-              note: result.note,
-            },
+            [proposalId]: { outcome, status, note },
           }));
         } else {
           // approve / deny / already-handled — reflect the DURABLE outcome (A6-D-3), never error.
           setResolutions((r) => ({
             ...r,
-            [proposalId]: {
-              outcome: result.outcome,
-              status: result.status,
-              note: result.note,
-            },
+            [proposalId]: { outcome, status, note },
           }));
           // Re-read the handled half so the same sentence survives the next page load. This
           // is the durable record catching up with the card that is already showing it.
           setHandled(await fetchHandledApprovals(await getToken()));
         }
       } catch {
-        toast.error(t("decideFailed"));
+        // An answer that arrived stands. Only what the page reads after it failed then.
+        await (result === null ? settleLostAnswer(proposalId) : load());
       } finally {
         setBusy((b) => ({ ...b, [proposalId]: false }));
       }
     },
-    [getToken, toast, t],
+    [getToken, load, settleLostAnswer],
   );
 
   if (approvals === null) {

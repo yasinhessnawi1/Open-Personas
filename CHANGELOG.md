@@ -535,6 +535,56 @@ Per-spec entries are added by the close-out phase of each spec.
   queued, so a worker that comes back picks it up. Afterwards the same record the other
   checks read (`worker_job_types`) is asked, and when no worker that runs task steps was seen
   in the last five minutes you are also told the action is done and the task will carry on
+  once background work is running again. If the check fails, nothing extra is said. A
+  declined approval and an ordinary message ask nothing, and nothing you pay changes.
+- **A reminder or task that comes due without credits waits, and runs once there are some
+  (R9-420).** It used to be skipped: an hourly routine could stay silent for up to a day
+  after a top-up, a one-time task never ran, and the bell said that the reminder ran. Now
+  the bell says once that reminders and tasks are paused, and they carry on by themselves
+  within about five minutes of new credits. "Ran your reminder" is only said after it ran,
+  so a paused or failed one no longer claims it either. What you pay does not change, and
+  a self-hosted install has no credits to run out of.
+- **A routine that reaches its spending limit says so and stops coming due (R9-423).** A
+  routine made in the calendar has no conversation, so nobody was told that it had stopped,
+  and its schedule went on firing for nothing. Now your persona writes to you, in a new
+  conversation if there is none, and the schedule is paused with the task. Raise cap starts
+  both again. A task paused because an approval expired pauses its schedule too, and the
+  message says that it is paused. The limit and what counts toward it are the same.
+- **A reminder that ends with a question is done, and a real question reaches you
+  (R9-421).** A short final answer such as "Time for your pills. Did you sleep well?" was
+  taken for a question, so the task stopped and waited, and its message was never sent. It
+  now finishes. When a task does stop on a question, your persona writes to you with the
+  question and says where to answer it. Before, you had to find it on the Activity page.
+- **An event watch goes on after a turn with more than one step (R9-439).** For installs
+  that switched event triggers on: when such a turn needed a second step, an answer or an
+  approval, the task was finished for good and the next event did nothing. It now waits for
+  the next event.
+- **The bell says why a watched event was dropped.** When your daily credit limit stopped
+  a persona from reacting to an event, the bell only said that your persona had an update.
+  It now says what happened and when it can act again.
+- **A task you picked up again is not stopped by its old failure (R9-294).** For a day
+  after a failure, a check that runs every two minutes could stop the task again while its
+  new attempt was running, and the finished work then ran a second time. A failure that a
+  newer attempt came after no longer counts.
+- **The Activity page shows the question a task waits on, not an older failure.** After a
+  failed attempt, a task that then asked you something was shown as stuck for a day, with
+  the old error and no Reply button. It now shows the question. A failure is shown only
+  while it is the reason that the task stands still.
+- **An answered approval keeps what the task had learned and decided.** Its lessons, its
+  decisions and its plan were dropped from its notes with every approval you answered, so
+  it could try again what had already failed.
+- **A pause no longer loses your answer (R9-420).** Your answer to a task's question was
+  thrown away if you paused the task, everything or the persona before the task had read
+  it. It now waits and is read when you resume.
+- **An approved action runs once, however long its result is (R9-417).** What a tool
+  answered went whole into the task's notes, which hold a limited amount. An answer of a
+  few thousand words did not fit, so nothing recorded that the action had run: the
+  approval looked as if it had failed, the task stood still, and later it could ask for
+  the same action again. Now the answer is cut to what fits, or a short sentence says that
+  the action ran, and the approval is used up and the next step queued in every case. If
+  the server stops while an approved action runs, the task carries on by itself, and its
+  next step is first told that the action may have been done. The approvals page asks
+  what was recorded before it says that an answer didn't go through.
   once background work is running again. If the check fails, nothing extra is said. An
   ordinary message asks nothing, and nothing you pay changes.
 - **The task page says so when background work is not running (R9-363).** Starting a task,

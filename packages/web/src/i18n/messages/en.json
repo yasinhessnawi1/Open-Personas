@@ -563,6 +563,7 @@
     "handledBody": "What you decided, and what the record says happened.",
     "loadFailed": "Couldn't load your approvals. Try again in a moment.",
     "decideFailed": "That didn't go through. Try again in a moment.",
+    "decideUnknown": "Couldn't tell whether that went through. Reload the page to check.",
     "reflection": {
       "approved": "Approved.",
       "approvedWithEdits": "Approved with your edits.",
@@ -1379,6 +1380,12 @@
       "firedNoSubject": "{persona} ran your reminder.",
       "executor_missing": "A reminder was paused because its persona is no longer available",
       "taskPaused": "A reminder was paused because its schedule was removed"
+    },
+    "event_trigger": {
+      "dropped": "Something your persona watches for happened, but it couldn't act: your daily credit limit was reached. It can act again the next day."
+    },
+    "credits": {
+      "paused": "Reminders and tasks are paused: you're out of credits. Add credits and they carry on by themselves."
     },
     "autoTopup": {
       "requiresAction": "Your bank needs to approve the top-up. Add credits once and your card is confirmed.",

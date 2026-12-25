@@ -91,6 +91,7 @@ def _sweeper(migrated_engine: Engine, app_engine: Engine) -> ApprovalSweeper:
         dispatch_engine=migrated_engine,
         approvals=ApprovalStore(app_engine),
         tasks=TaskStore(app_engine),
+        rls_engine=app_engine,
     )
 
 
