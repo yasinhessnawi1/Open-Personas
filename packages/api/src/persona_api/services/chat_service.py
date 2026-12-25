@@ -34,7 +34,7 @@ from persona.errors import PersonaError, PersonaNotFoundError
 from persona.graph.errors import GraphNodeBusyError
 from persona.logging import get_logger
 from persona.schema.conversation import Conversation, ConversationMessage
-from persona.stores.document_store import DOCUMENT_STORE_KIND
+from persona.schema.documents import DOCUMENT_STORE_KIND
 from sqlalchemy import delete, func, insert, over, select
 from sqlalchemy.exc import IntegrityError, OperationalError
 
