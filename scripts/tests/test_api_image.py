@@ -10,8 +10,8 @@ core[documents,postgres].
 
 Pinned here: the sync line, that its dependency closure in the lock holds no voice
 package and has an aarch64 wheel (or is pure Python) for every native package, the uv
-cache mount that keeps the cache out of the image layer, and that no ``.env`` file
-anywhere in the build context reaches an image.
+cache mount that keeps the cache out of the image layer, that no ``.env`` file anywhere
+in the build context reaches an image, and that every file of the built-in skills does.
 """
 
 from __future__ import annotations
@@ -137,6 +137,40 @@ def test_no_env_file_anywhere_reaches_a_build() -> None:
         if line.strip() and not line.startswith("#")
     }
     assert {"**/.env", "**/.env.*"} <= patterns
+
+
+def _reaches_a_build(path: str, rules: list[str]) -> bool:
+    """Whether Docker sends ``path`` with the build: the last rule that matches it, or a
+    folder it is in, decides. ``*`` and ``?`` stay inside one folder; ``**`` does not."""
+    parts = path.split("/")
+    parents = ["/".join(parts[:n]) for n in range(1, len(parts) + 1)]
+    sent = True
+    for rule in rules:
+        pattern = re.escape(rule.removeprefix("!").strip("/"))
+        pattern = pattern.replace(r"\*\*/", "(?:.*/)?").replace(r"\*\*", ".*")
+        pattern = pattern.replace(r"\*", "[^/]*").replace(r"\?", "[^/]")
+        if any(re.fullmatch(pattern, parent) for parent in parents):
+            sent = rule.startswith("!")
+    return sent
+
+
+def test_every_file_of_every_builtin_skill_reaches_the_image() -> None:
+    """R9-152: ``**/*.md`` is ignored, so a new folder of a skill was left out in silence."""
+    lines = (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+    rules = [line.strip() for line in lines if line.strip() and not line.startswith("#")]
+    assert not _reaches_a_build("docs/any.md", rules)
+    assert not _reaches_a_build("packages/core/any/notes.md", rules)
+    assert not _reaches_a_build("packages/core/tests/unit/test_any.py", rules)
+
+    builtin = ROOT / "packages" / "core" / "src" / "persona" / "skills" / "builtin"
+    files = [
+        path.relative_to(ROOT).as_posix()
+        for path in builtin.rglob("*")
+        if path.is_file() and "__pycache__" not in path.parts
+    ]
+    assert any(name.endswith("/SKILL.md") for name in files)
+    assert any("/sections/" in name for name in files)
+    assert [name for name in sorted(files) if not _reaches_a_build(name, rules)] == []
 
 
 #: Review of T1 to T6 (LOW): the Python base is pinned by its multi-arch index digest in

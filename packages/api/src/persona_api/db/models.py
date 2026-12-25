@@ -1316,12 +1316,13 @@ mcp_runtime_instances = Table(
 # Spec S3 — per-persona speciality (skill) consent (S1-D-6 / S3-D-1).
 #
 # Append-only consent EVENTS: one row per grant/revoke, NEVER updated — the
-# consent history survives (granted at hash H, revoked, re-granted at H' after a
-# body change). Current consent = the latest row for
+# consent history survives (granted at hash H, revoked, re-granted at H' after the
+# skill changed). Current consent = the latest row for
 # (persona_id, skill_name, content_hash) with ``granted = true``; **absence →
-# denied** (default-deny, S1-D-4). Consent binds to the SKILL.md body hash
-# (``content_hash``, S1-D-5), so a synced body change → new hash → no matching
-# row → the runtime re-gates. Owner-scoped via the persona FK-chain.
+# denied** (default-deny, S1-D-4). Consent binds to ``content_hash`` (S1-D-5),
+# which covers the SKILL.md body and every section, so a synced change to either
+# → new hash → no matching row → the runtime re-gates. Owner-scoped via the
+# persona FK-chain.
 #
 # Its RLS lives ENTIRELY in migration ``026_skill_consents`` (mirroring 009/011 —
 # so ``001``'s downgrade never ALTERs a later table) and is therefore NOT in

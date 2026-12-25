@@ -93,6 +93,20 @@ Per-spec entries are added by the close-out phase of each spec.
   only, with every channel still working exactly as before. Previously the only
   way to stop it would have been to turn the whole connector off, replies
   included.
+- **A persona can read a skill's detail in full instead of a shortened version (R9-152).** A skill
+  may now keep detail in `sections/<name>.md` beside its `SKILL.md`. The front page is always
+  given to the model and lists each section with when to read it; the model reads one by calling
+  `use_skill` with `section`, and gets its exact text. The research skill is the first to use
+  this: its procedure, its rules and its rubric for judging sources used to be cut to fit, and
+  now all of it reaches the model. Reading a section takes one more model call in that turn. In
+  chat, up to four calls that only load skill text do not count toward the five tool rounds of
+  a turn, so a report asked for as a file is still written. A
+  skill's approval covers its sections: if one changes, you are asked again, and a file that is
+  not the approved one is never read. Skills without sections are unchanged and need no new
+  approval. Front pages and sections together may use 6,000 tokens in a turn; past that the
+  model is told what was not loaded. In chat the sections come on top of the usual size of a
+  prompt, so a turn that reads them costs more, and no earlier message or memory is left out
+  to make room for them.
 - **`persona.logging.looks_like_secret()` is new public API in persona-core
   (MIT).** It answers whether a string contains a recognisable credential, from
   the same list `redact_secrets` masks with. Use it to decide not to print
@@ -285,6 +299,8 @@ Per-spec entries are added by the close-out phase of each spec.
   edition, where the main chains serve every user and may hold free models;
   `PERSONA_OPENROUTER_PAID_DENY_DATA_COLLECTION` set to true or false overrides either
   way. See `.env.example`.
+- **A fetched skill cannot be written outside the skill mirror.** A skill whose front matter gives
+  a path as its name (`../../x`) is now skipped with a warning when skills are synced.
 - **`persona.logging.redact_secrets` recognises more credential shapes.** On top
   of Bearer tokens, `sk-` keys (OpenAI, OpenRouter, Anthropic), labelled values
   such as `api_key=` and long opaque runs, it now masks Stripe secret and
@@ -1154,6 +1170,13 @@ Per-spec entries are added by the close-out phase of each spec.
   the newest turn and then grow out from under you as avatars and images loaded. It
   now opens at the bottom before anything paints, stays anchored while late content
   arrives, and never moves you once you have scrolled up to read.
+- **A chat reply no longer fails when a persona asks for a skill it already has.** When a
+  model asked for several things at once and one of them was a skill that was already loaded
+  or did not fit, the note about it was sent between the tool results, and some providers
+  refused the whole request. The note now comes after all of them.
+- **In a long task, a persona can load a skill again after its text was summarised away.** It
+  was told to continue with instructions it no longer had. Skill text that a summary removes
+  now gives its share of the skill budget back.
 - **A long skill is summarised once instead of cut on every turn.** The built in
   web research skill had been losing a third of itself on every use, and the part
   it lost was its whole rubric for judging sources; an imported skill on a real

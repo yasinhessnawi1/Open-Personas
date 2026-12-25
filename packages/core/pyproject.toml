@@ -195,6 +195,7 @@ include = [
     "src/persona/py.typed",
     "src/persona/skills/catalog.toml",
     "src/persona/skills/builtin/**/SKILL.md",
+    "src/persona/skills/builtin/**/sections/*.md",
     "src/persona/skills/builtin/**/supplements/*.md",
     "src/persona/skills/builtin/**/templates/*.md",
     # Spec 27 (D-27-1) — declarative built-in MCP server catalog.
