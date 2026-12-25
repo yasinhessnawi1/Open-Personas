@@ -1,3 +1,6 @@
 ignoredBuiltDependencies:
   - sharp
   - unrs-resolver
+# `pnpm add` and `pnpm update` skip a release younger than a week (in minutes): a hijacked
+# package is usually found and pulled within days.
+minimumReleaseAge: 10080

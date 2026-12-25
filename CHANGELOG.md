@@ -329,6 +329,10 @@ Per-spec entries are added by the close-out phase of each spec.
 ### Fixed
 - **Five more models on OpenRouter use tools directly** instead of writing the call as text:
   GLM 5.3 and its Flash version, both DeepSeek V4 models, and Qwen3 30B (R9-389).
+- **The web app's packages are up to date with their published security fixes.** Next.js moves to
+  16.4.6, and DOMPurify, Mermaid, Papa Parse, sharp and the packages they need to a fixed
+  version. `pnpm add` and `pnpm update` now skip a release younger than a week. **Upgrading:**
+  run `pnpm install` and build again.
 - **A long persona name stays inside its Message button** on the persona page; it ends in dots
   instead of running over the edge.
 - **One slow free model no longer holds up a chat reply.** On the free plan, a model that has
