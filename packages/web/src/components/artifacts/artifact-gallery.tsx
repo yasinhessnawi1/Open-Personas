@@ -636,13 +636,13 @@ function ArtifactTile({
         </div>
       </button>
 
-      {/* hover-revealed actions (always visible to keyboard/touch via focus-within) */}
-      <div className="absolute top-2 right-2 flex gap-1 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100">
+      {/* hover-revealed actions, always there without a mouse */}
+      <div className="reveal-on-hover absolute top-2 right-2 flex gap-1">
         <button
           type="button"
           onClick={onDownload}
           aria-label={t("download")}
-          className="grid size-7 place-items-center rounded-md border border-border bg-background/90 text-muted-foreground backdrop-blur hover:text-foreground"
+          className="grid size-7 place-items-center rounded-md border border-border bg-background/90 text-muted-foreground backdrop-blur hover:text-foreground pointer-coarse:size-11"
         >
           <Download className="size-3.5" aria-hidden="true" />
         </button>
@@ -651,7 +651,7 @@ function ArtifactTile({
           onClick={onDelete}
           disabled={disabled}
           aria-label={t("deleteLabel", { ref: name })}
-          className="grid size-7 place-items-center rounded-md border border-border bg-background/90 text-destructive backdrop-blur hover:bg-destructive/10 disabled:opacity-50"
+          className="grid size-7 place-items-center rounded-md border border-border bg-background/90 text-destructive backdrop-blur hover:bg-destructive/10 disabled:opacity-50 pointer-coarse:size-11"
         >
           <Trash2 className="size-3.5" aria-hidden="true" />
         </button>

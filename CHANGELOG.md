@@ -526,6 +526,12 @@ Per-spec entries are added by the close-out phase of each spec.
   removed once, because nobody can tell whose they are. This is about the web app's own
   notices; the ones about finished tasks and new personas come from the server and were
   never shared.
+- **On a phone you can now reach the buttons that waited for a mouse (R9-433).** The buttons
+  under a chat message, the menu of a conversation (the only way to delete one), the button
+  that removes a line from a persona and the actions on a file were invisible on a touch
+  screen, and a tap still pressed them, so a stray tap under the last answer could replace it.
+  They are now always shown there and big enough for a finger. With a mouse they still appear
+  when you point at them.
 - **Smaller gaps in the web app are closed.** A tool or skill you add on a persona's page is
   kept together with one added somewhere else, instead of asking you to choose (R9-366). A
   screen reader hears whether the page is saving, saved or not saved, and when a hologram could

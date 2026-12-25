@@ -11,6 +11,23 @@
 @custom-variant dark (&:is(.dark *));
 
 /*
+ * A control that waits for the mouse (R9-433). It is hidden until the mouse is on its
+ * row (marked `group`) or something in that row has the focus, and only where there is
+ * a mouse: on a phone it is always there. While hidden it takes no clicks: some phones
+ * claim to have a mouse, and there a first tap on the row only shows the control, so
+ * nobody presses what they cannot see.
+ */
+@utility reveal-on-hover {
+  transition: opacity var(--motion-duration-fast);
+  @media (hover: hover) and (pointer: fine) {
+    &:not(:focus-within, .group:hover *, .group:focus-within *) {
+      opacity: 0;
+      pointer-events: none;
+    }
+  }
+}
+
+/*
  * "Editorial instrument" theme (D-09-7). Warm paper/ink neutrals (hue ~60-70)
  * with a sharp vermilion accent (hue ~30) for active/live signals. Tier colors
  * escalate cool→hot (small=slate · mid=amber · frontier=vermilion) so the

@@ -53,6 +53,19 @@ it("writes the created date the way the app's language does (R9-375)", async () 
   expect(await screen.findByText(german)).toBeInTheDocument();
 });
 
+it("shows a file's actions where there is no mouse, big enough to tap (R9-433)", () => {
+  render(
+    <NextIntlClientProvider locale="en" messages={messages}>
+      <ArtifactGallery personaId="p1" initial={files} />
+    </NextIntlClientProvider>,
+  );
+  for (const name of ["Download", "Delete report.zip"]) {
+    const button = screen.getByRole("button", { name });
+    expect(button).toHaveClass("pointer-coarse:size-11");
+    expect(button.parentElement).toHaveClass("reveal-on-hover");
+  }
+});
+
 describe("deleting a file (R9-434)", () => {
   const tile = () => screen.queryByRole("button", { name: /preview/i });
 
