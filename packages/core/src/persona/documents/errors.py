@@ -61,7 +61,7 @@ class CorruptDocumentError(DocumentError):
       ``"code"``).
     - ``"reason"``: a short discriminator
       (``"encrypted"`` / ``"scan"`` / ``"truncated"`` / ``"not_a_zip"`` /
-      ``"central_directory_missing"`` / ``"unknown"``).
+      ``"central_directory_missing"`` / ``"cell_too_long"`` / ``"unknown"``).
     - ``"filename"``: the uploaded filename (control-char-stripped).
 
     Surfaces from :mod:`persona.documents.parsers.pdf` /

@@ -53,6 +53,11 @@ describe("uploadErrorMessage", () => {
     ],
     [
       422,
+      refusal("corrupt_document", { reason: "cell_too_long" }),
+      "lease.pdf has a cell that is too long to read",
+    ],
+    [
+      422,
       refusal("document_too_long", { reason: "cells" }),
       "Split it into smaller files",
     ],

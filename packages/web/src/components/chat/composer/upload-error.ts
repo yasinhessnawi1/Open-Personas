@@ -31,6 +31,7 @@ const SENTENCE: Record<string, string> = {
   scan: "scan",
   encrypted: "password",
   password_or_old_format: "password_or_old_format",
+  cell_too_long: "cell_too_long",
   corrupt_document: "damaged",
   // A document that holds more than is read of one.
   document_too_long: "too_long",

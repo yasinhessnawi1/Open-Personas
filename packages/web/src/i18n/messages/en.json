@@ -1038,6 +1038,7 @@
         "damaged": "{filename} can't be read. It may be damaged. Open it on your device, save a new copy, and attach that.",
         "password": "{filename} has a password. Save a copy without one, and attach that.",
         "password_or_old_format": "{filename} has a password or an old Office format. Save it as docx or xlsx without a password, and attach that.",
+        "cell_too_long": "{filename} has a cell that is too long to read. A quotation mark that is never closed can cause that. Correct the table, and attach the new copy.",
         "too_long": "{filename} is more than we can read in one document. Split it into smaller files, and attach each one.",
         "picture_unreadable": "{filename} can't be read as a picture. Save it again as PNG or JPEG, and attach that.",
         "picture_too_large": "{filename} has too many pixels. Save a smaller copy, and attach that.",

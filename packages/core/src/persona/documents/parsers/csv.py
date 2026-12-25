@@ -24,6 +24,7 @@ from persona.documents.errors import CorruptDocumentError
 from persona.documents.parsers import (
     FLAG_CORRUPT,
     FLAG_ROW_CAP_TRUNCATED,
+    MAX_DOCUMENT_CHARS,
     ParseResult,
 )
 from persona.schema.documents import DocumentSection
@@ -89,7 +90,10 @@ def parse_csv(path: Path) -> ParseResult:
 
     Raises:
         CorruptDocumentError: The file is empty, all-whitespace, or yields
-            no rows after CSV parsing (criterion #8).
+            no rows after CSV parsing (criterion #8), or one cell of it is
+            longer than :data:`~persona.documents.parsers.MAX_DOCUMENT_CHARS`
+            (``reason="cell_too_long"``): often a quotation mark that is never
+            closed, which makes the rest of the file one cell.
     """
     size_bytes = path.stat().st_size
     filename = path.name
@@ -127,7 +131,13 @@ def parse_csv(path: Path) -> ParseResult:
     if text_strict_failed:
         flags.append(FLAG_CORRUPT)
 
-    rows = _read_rows(text)
+    try:
+        rows = _read_rows(text)
+    except csv.Error as exc:
+        raise CorruptDocumentError(
+            "a cell of the CSV is too long to read",
+            context={"format": "csv", "reason": "cell_too_long", "filename": filename},
+        ) from exc
     if not rows:
         raise CorruptDocumentError(
             "CSV produced zero rows after parsing",
@@ -151,13 +161,19 @@ def parse_csv(path: Path) -> ParseResult:
 
 
 def _read_rows(text: str) -> list[list[str]]:
-    """Read CSV rows from text. Sniffer-friendly default fallback."""
+    """Read CSV rows from text. Sniffer-friendly default fallback.
+
+    Raises:
+        csv.Error: A cell is longer than :data:`~persona.documents.parsers.MAX_DOCUMENT_CHARS`.
+    """
     sample = text[:2048]
     try:
         dialect: type[csv.Dialect] | csv.Dialect = csv.Sniffer().sniff(sample, delimiters=",;\t|")
     except csv.Error:
         dialect = csv.excel
-    reader = csv.reader(io.StringIO(text), dialect=dialect)
+    csv.field_size_limit(MAX_DOCUMENT_CHARS)  # the module's own is 131,072 characters
+    # ``newline=""``: a line can also end in CR alone, as an old Mac writes it.
+    reader = csv.reader(io.StringIO(text, newline=""), dialect=dialect)
     return [[(cell or "").strip() for cell in row] for row in reader if any(row)]
 
 
