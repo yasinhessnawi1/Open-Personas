@@ -50,6 +50,8 @@ mirrors only the `persona-web`-touching surface.
 
 ### Fixed
 
+- **The bell says when background work is paused for credits (R9-420)**: the new row
+  `notifications.credits.paused` opens the billing page, and so do the auto top-up rows.
 - **An approval whose answer got lost is looked up (R9-417)**: when the request to decide
   fails, `ApprovalsInbox` reads the approval again. It shows what the record says, says
   "That didn't go through" only while the approval still waits, and says that it cannot

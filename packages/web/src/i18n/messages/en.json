@@ -1366,6 +1366,9 @@
       "executor_missing": "A reminder was paused because its persona is no longer available",
       "taskPaused": "A reminder was paused because its schedule was removed"
     },
+    "credits": {
+      "paused": "Reminders and tasks are paused: you're out of credits. Add credits and they carry on by themselves."
+    },
     "autoTopup": {
       "requiresAction": "Your bank needs to approve the top-up. Add credits once and your card is confirmed.",
       "noCustomer": "Auto top-up is on, but there is no card saved yet. Add credits once to set one up."

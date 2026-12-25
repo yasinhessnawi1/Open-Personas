@@ -49,7 +49,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Final, Protocol
 
 from persona.billing import BillingConfig, credits_charged
-from persona.errors import CheckpointTooLargeError, CreditsExhaustedError
+from persona.errors import CheckpointTooLargeError, JobPostponedError
 from persona.jobs import LONG_LEASE, JobPayload, JobTypeSpec, RetryPolicy
 from persona.logging import get_logger
 from persona.tasks import (
@@ -61,6 +61,7 @@ from persona.tasks import (
     ScheduledFire,
     SpendKind,
     TaskState,
+    UserReply,
     WaitKind,
     bind_leg_spend_reporter,
     bound_reached,
@@ -89,6 +90,7 @@ from persona_api.services.user_facing_errors import owner_on_free_plan, user_fac
 from persona_api.tasks.drain import LegDrainSignal
 from persona_api.tasks.leg_profile import leg_profile
 from persona_api.tasks.leg_retrieval import LegRetrieval  # noqa: TC001 (a constructor arg)
+from persona_api.tasks.start import StepStart
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
@@ -110,6 +112,7 @@ if TYPE_CHECKING:
 
     from persona_api.editions.credits_policy import CreditsPolicy
     from persona_api.jobs.queue import JobQueue
+    from persona_api.realtime.channel import UserEventChannel
     from persona_api.services.llm_usage_collector import LLMUsageSink
     from persona_api.tasks.continuation import TaskContinuation
     from persona_api.tasks.store import CheckpointStore, TaskStore
@@ -706,6 +709,7 @@ class TaskLegHandler:
         milestones: MilestoneRecorder | None = None,
         drain: LegDrainSignal | None = None,
         tell_unrecorded_approvals: Callable[[str, str, datetime], bool] | None = None,
+        event_channel: UserEventChannel | None = None,
     ) -> None:
         self._tasks = task_store
         self._checkpoints = checkpoint_store
@@ -795,6 +799,14 @@ class TaskLegHandler:
         self._cost_source = cost_source
         self._billing_config = billing_config or BillingConfig()
         self._agentic_floor = agentic_floor
+        # R9-420: whether a due step may start now, and telling the owner when it has to wait.
+        self._start = (
+            StepStart(
+                credits_policy=credits_policy, rls_engine=rls_engine, event_channel=event_channel
+            )
+            if credits_policy is not None and rls_engine is not None
+            else None
+        )
 
     def _billing_enabled(self) -> bool:
         return self._credits_policy is not None and self._rls_engine is not None
@@ -907,24 +919,6 @@ class TaskLegHandler:
         if is_terminal(task.state) or task.paused:
             _log.info("task leg skipped (terminal/paused)", task_id=task.id, state=task.state.value)
             return
-        # R9-108: no credits, no leg. The leg path had only a post-hoc CAPTURE
-        # (``capture_up_to_idempotent``), never a pre-flight gate, so an owner at zero
-        # kept running work that billed nothing: production showed 61 legs in 24h
-        # against ``balance=0``, each capturing 0 and consuming provider quota anyway.
-        # The chat path has gated on ``require_credits`` all along; this brings the
-        # background path to the same rule.
-        #
-        # SKIP, do not fail: an empty balance is transient (a top-up, or the monthly
-        # allowance reset), so the task stays exactly as it is and its next fire runs
-        # normally once there is credit. Marking it failed would turn a billing state
-        # into a lost task. Community is unaffected — ``UnlimitedCreditsPolicy``
-        # returns a constant and never raises.
-        if self._credits_policy is not None and self._rls_engine is not None:
-            try:
-                self._credits_policy.require_credits(rls_engine=self._rls_engine, user_id=owner)
-            except CreditsExhaustedError:
-                _log.info("task leg skipped (no credits)", task_id=task.id, state=task.state.value)
-                return
         # R9-239 (part 2): a Revived leg is only ever queued for a task that is not waiting
         # (Resume on a paused live task, Raise cap, the stranded sweep). Finding the task
         # waiting on the user means it parked on a question after the enqueue: a pause
@@ -938,6 +932,19 @@ class TaskLegHandler:
         ):
             _log.info("task leg skipped (stale resume; waiting on the user)", task_id=task.id)
             return
+        # The person's answer is taken in before anything can make its step wait: the question
+        # does not stay open, and a second answer is not dropped as a copy of the first.
+        if isinstance(payload.trigger, UserReply) and task.state == TaskState.WAITING:
+            task = self._tasks.resume(owner, payload.task_id, now=now)
+        # R9-420: whether a due step may start now is decided in ``StepStart``, nowhere else.
+        # One that may not is neither skipped nor failed (R9-108 skipped it, which spent its
+        # key): the task stays as it is and this same job comes back later, so a one-time task
+        # is not lost and no step runs twice.
+        if self._start is not None:
+            wait = self._start.wait(owner, now=now)
+            if wait is not None:
+                self._start.tell(owner, wait)
+                raise JobPostponedError(wait.reason, until=wait.until, context={"task_id": task.id})
         # The job firing IS the trigger arriving: resume a waiting task (one resume point).
         if task.state == TaskState.WAITING:
             task = self._tasks.resume(owner, payload.task_id, now=now)
@@ -1176,6 +1183,8 @@ class TaskLegHandler:
         # so A0 re-delivers (transient). Skipped when no continuation is wired (idempotency-only).
         # A ScheduledFire's fire_time is the recurrence anchor — "is there a fire after THIS one?" —
         # so a one-time task completes and a recurring one survives regardless of leg-run latency.
+        # A step that waited started later than that, and the fires that came due meanwhile were
+        # folded into it (R9-420): only one after its start is still to come.
         if self._continuation is not None:
             # A3 budget gate (T10): a CONTINUE outcome is about to enqueue the NEXT leg — first
             # consult the per-task cap. Over cap ⇒ the gate pauses the task + voices "extend?" and
@@ -1195,7 +1204,7 @@ class TaskLegHandler:
             ):
                 return
             trigger = payload.trigger
-            fired_at = trigger.fire_time if isinstance(trigger, ScheduledFire) else None
+            fired_at = max(trigger.fire_time, now) if isinstance(trigger, ScheduledFire) else None
             # A7 standing watch: an EventFire-fired leg that completes returns to WAITING(on_event).
             self._continuation.apply(
                 owner,
@@ -1539,6 +1548,7 @@ def register_task_leg_handler(
     milestones: MilestoneRecorder | None = None,
     drain: LegDrainSignal | None = None,
     tell_unrecorded_approvals: Callable[[str, str, datetime], bool] | None = None,
+    event_channel: UserEventChannel | None = None,
 ) -> None:
     """Register the ``task_leg`` handler (A0's task tenant) with its declared idempotency."""
     registry.register(
@@ -1570,6 +1580,7 @@ def register_task_leg_handler(
                 milestones=milestones,
                 drain=drain,
                 tell_unrecorded_approvals=tell_unrecorded_approvals,
+                event_channel=event_channel,
             ),
             idempotency_key=task_leg_idempotency_key,
             retry=TASK_LEG_RETRY_POLICY,

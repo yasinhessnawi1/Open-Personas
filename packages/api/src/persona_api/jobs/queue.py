@@ -444,6 +444,32 @@ class JobQueue:
         with self._engine.begin() as conn:
             return conn.execute(stmt).rowcount == 1
 
+    def postpone(self, *, job_id: str, worker_id: str, reason: str, until: datetime) -> bool:
+        """Return a job whose work could not start to ``queued``, due at ``until`` (R9-420).
+
+        Unlike :meth:`retry` nothing was tried, so the attempt this claim counted is given
+        back: however often a job waits, its retries and the crash-loop cap stay whole.
+        ``reason`` lands in ``last_error``. Owner-checked.
+        """
+        stmt = (
+            update(jobs)
+            .where(
+                jobs.c.id == job_id,
+                jobs.c.locked_by == worker_id,
+                jobs.c.state == JobState.RUNNING.value,
+            )
+            .values(
+                state=JobState.QUEUED.value,
+                attempt=jobs.c.attempt - 1,
+                last_error=reason,
+                scheduled_at=until,
+                lease_expires_at=None,
+                locked_by=None,
+            )
+        )
+        with self._engine.begin() as conn:
+            return conn.execute(stmt).rowcount == 1
+
     def mark_dead(self, *, job_id: str, worker_id: str, error: str) -> bool:
         """Dead-letter a job (retries exhausted) — terminal ``dead`` with cause."""
         return self._terminate(
@@ -496,9 +522,9 @@ class JobQueue:
             return int(conn.execute(hot).scalar_one()) + int(conn.execute(cold).scalar_one())
 
     def retire_queued(
-        self, *, owner_id: str, job_type: str, task_id: str, trigger_kind: str, reason: str
+        self, *, owner_id: str, job_type: str, task_id: str, keep_trigger_kind: str, reason: str
     ) -> int:
-        """Retire this task's still-QUEUED jobs of one trigger kind; return how many (R9-239).
+        """Retire this task's still-QUEUED jobs, except one trigger kind's; return how many.
 
         A retired job is ``succeeded`` without running, the state a job the claim consumes
         ends in, so :meth:`count_spent_attempts` counts it and a later enqueue at its key is
@@ -512,15 +538,17 @@ class JobQueue:
                 jobs.c.type == job_type,
                 jobs.c.state == JobState.QUEUED.value,
                 jobs.c.payload["task_id"].as_string() == task_id,
-                jobs.c.payload[("trigger", "kind")].as_string() == trigger_kind,
+                jobs.c.payload[("trigger", "kind")].as_string() != keep_trigger_kind,
             )
             .values(state=JobState.SUCCEEDED.value, last_error=reason)
         )
         with rls_connection(self._engine, owner_id) as conn:
             return int(conn.execute(stmt).rowcount or 0)
 
-    def count_live_attempts(self, *, owner_id: str, idempotency_key: str, trigger_kind: str) -> int:
-        """Claimed or running jobs of one trigger kind at ``idempotency_key`` or its successors.
+    def count_live_attempts(
+        self, *, owner_id: str, idempotency_key: str, except_trigger_kind: str
+    ) -> int:
+        """Claimed or running jobs at ``idempotency_key`` or its successors, except one kind's.
 
         The companion of :meth:`retire_queued` for the job a worker claimed a moment ago: it
         cannot be retired, and an enqueue at its key would be absorbed by it.
@@ -533,7 +561,7 @@ class JobQueue:
                 jobs.c.state.in_((JobState.CLAIMED.value, JobState.RUNNING.value)),
                 (jobs.c.idempotency_key == idempotency_key)
                 | jobs.c.idempotency_key.like(f"{idempotency_key}:retry:%"),
-                jobs.c.payload[("trigger", "kind")].as_string() == trigger_kind,
+                jobs.c.payload[("trigger", "kind")].as_string() != except_trigger_kind,
             )
         )
         with rls_connection(self._engine, owner_id) as conn:

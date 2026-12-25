@@ -1,7 +1,9 @@
-"""Whether a task has a leg still to run: one base question, two askers (R9-158).
+"""Whether a task has a leg still to run: one base question, three askers (R9-158).
 
-Both filter a task's own leg jobs, and differ only in which of them count:
+All filter a task's own leg jobs, and differ only in which of them count:
 
+- a schedule's fire asks whether a leg is still waiting in the queue: it then adds none
+  (:func:`has_queued_leg`, R9-420);
 - the revival sweep (R9-148) asks whether ANY leg is still going to run, running included,
   so it never revives a task something is already working on (:func:`live_task_leg_ids`);
 - the task detail asks whether the NEXT leg is about to start, so the page can say
@@ -42,6 +44,7 @@ if TYPE_CHECKING:
 __all__ = [
     "LIVE_JOB_STATES",
     "STARTING_JOB_STATES",
+    "has_queued_leg",
     "has_starting_leg",
     "live_task_leg_ids",
     "starting_task_leg_ids",
@@ -130,6 +133,19 @@ def starting_task_leg_ids(task_id: str, *, now: datetime) -> Select[tuple[str]]:
             and_(jobs_t.c.state == _literal("running"), ~run_opened),
         ),
     )
+
+
+def has_queued_leg(engine: Engine, owner_id: str, task_id: str) -> bool:
+    """Whether a leg of this task still waits in the queue, due or not, in the owner's scope.
+
+    Normally the leg's key answers this by itself. It stops being enough once a leg can wait
+    for days (R9-420): a leg a person's answer replaced is archived and its key comes free.
+    """
+    legs = _task_legs(task_id).where(
+        jobs_t.c.owner_id == owner_id, jobs_t.c.state == _literal("queued")
+    )
+    with rls_connection(engine, owner_id) as conn:
+        return bool(conn.execute(select(exists(legs))).scalar_one())
 
 
 def has_starting_leg(engine: Engine, owner_id: str, task_id: str, *, now: datetime) -> bool:

@@ -451,6 +451,13 @@ Per-spec entries are added by the close-out phase of each spec.
   in the last five minutes you are also told the action is done and the task will carry on
   once background work is running again. If the check fails, nothing extra is said. A
   declined approval and an ordinary message ask nothing, and nothing you pay changes.
+- **A reminder or task that comes due without credits waits, and runs once there are some
+  (R9-420).** It used to be skipped: an hourly routine could stay silent for up to a day
+  after a top-up, a one-time task never ran, and the bell said that the reminder ran. Now
+  the bell says once that reminders and tasks are paused, and they carry on by themselves
+  within about five minutes of new credits. "Ran your reminder" is only said after it ran,
+  so a paused or failed one no longer claims it either. What you pay does not change, and
+  a self-hosted install has no credits to run out of.
 - **An approved action runs once, however long its result is (R9-417).** What a tool
   answered went whole into the task's notes, which hold a limited amount. An answer of a
   few thousand words did not fit, so nothing recorded that the action had run: the

@@ -76,9 +76,9 @@ __all__ = ["TaskContinuation", "TaskStateSignal"]
 _log = get_logger("api.tasks.continuation")
 
 
-#: The trigger a Resume, a Raise cap and the stranded sweep queue (``persona.tasks.Revived``),
-#: as A0 stores it in a job's payload. A reply retires a still-queued one (R9-239).
-_REVIVED_KIND = "revived"
+#: A person's answer (``persona.tasks.UserReply``), as A0 stores it in a job's payload. It
+#: takes the place of any other step still queued for the task (R9-239, R9-420).
+_REPLY_KIND = "user_reply"
 
 
 class TaskContinuation:
@@ -314,14 +314,17 @@ class TaskContinuation:
             # lost while the user is told it went through. Retire the queued one (it is spent
             # from then on, so the suffix below moves past it) and count one a worker already
             # claimed, so the reply always gets a key of its own.
+            #
+            # R9-420: the same goes for a schedule's step, or any other the person did not
+            # write, now that one can wait in the queue for days. The answer's step does its work.
             self._queue.retire_queued(
                 owner_id=owner_id,
                 job_type=TASK_LEG_JOB_TYPE,
                 task_id=task_id,
-                trigger_kind=_REVIVED_KIND,
-                reason="retired: the user answered before this resume ran",
+                keep_trigger_kind=_REPLY_KIND,
+                reason="retired: the user answered before this step ran",
             )
-        # Live BEFORE spent (the review's N1): a claimed Revived that its guard consumes
+        # Live BEFORE spent (the review's N1): a claimed step that its guard consumes
         # between the two counts is then seen by one or both, never by neither. Counted
         # twice, the suffix skips a number, which is harmless; counted by neither, the reply
         # would take its key.
@@ -329,7 +332,7 @@ class TaskContinuation:
             self._queue.count_live_attempts(
                 owner_id=owner_id,
                 idempotency_key=base,
-                trigger_kind=_REVIVED_KIND,
+                except_trigger_kind=_REPLY_KIND,
             )
             if isinstance(trigger, UserReply)
             else 0

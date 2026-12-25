@@ -23,7 +23,9 @@ Failure policy (T6): a :class:`~persona.errors.PermanentJobError` from the handl
 terminates the job as ``failed`` (non-retryable). Any other exception is transient
 — the job retries with capped-exponential backoff (jittered) until the type's
 ``max_attempts`` is reached, then dead-letters as ``dead`` with the recorded
-cause. A worker that *crashes* mid-job (no exception fires) is the lease-expiry
+cause. A :class:`~persona.errors.JobPostponedError` is neither: the work cannot start
+yet, so the same job waits in the queue until the time it names, its attempt given
+back (R9-420). A worker that *crashes* mid-job (no exception fires) is the lease-expiry
 reclaim path; the crash-loop cap dead-letters a job re-claimed past its attempts
 so neither failure mode storms (criterion 5). A drain cancellation re-raises and
 leaves the job for reclaim (T5). A **pre-dispatch poison** — a job type this
@@ -41,7 +43,7 @@ import secrets
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from persona.errors import PermanentJobError, UnknownJobTypeError
+from persona.errors import JobPostponedError, PermanentJobError, UnknownJobTypeError
 from persona.jobs import JobState
 from persona.logging import get_logger
 
@@ -159,6 +161,19 @@ class JobExecutor:
             # so the task is truly cancelled — never fall through to complete().
             _log.info("job cancelled mid-flight (drain)", job_id=record.id, type=record.type)
             raise
+        except JobPostponedError as exc:
+            # The work cannot start yet: the same job waits its turn, no retry spent.
+            self._queue.postpone(
+                job_id=record.id, worker_id=self._worker_id, reason=str(exc), until=exc.until
+            )
+            _log.info(
+                "job postponed",
+                job_id=record.id,
+                type=record.type,
+                reason=exc.message,
+                until=exc.until.isoformat(),
+            )
+            return JobState.QUEUED
         except PermanentJobError as exc:
             # The handler declared this failure permanent (non-retryable) → terminal.
             self._queue.mark_failed(job_id=record.id, worker_id=self._worker_id, error=str(exc))

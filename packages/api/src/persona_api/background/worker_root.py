@@ -157,7 +157,10 @@ from persona_api.tasks.handler import (
 )
 from persona_api.tasks.leg_retrieval import LegRetrieval
 from persona_api.tasks.leg_runner import RuntimeFactoryLegRunnerBuilder
-from persona_api.tasks.scheduled_fire import register_scheduled_task_fire_handler
+from persona_api.tasks.scheduled_fire import (
+    ReminderRanNotice,
+    register_scheduled_task_fire_handler,
+)
 from persona_api.tasks.store import CheckpointStore, TaskStore
 
 if TYPE_CHECKING:
@@ -1103,6 +1106,19 @@ def _register_task_leg_tenant(
         live_sessions=live_sessions,
         channels=channels,
     )
+    ran_notice = ReminderRanNotice(
+        schedule_store=ScheduleStore(rls_engine), rls_engine=rls_engine, event_channel=event_channel
+    )
+
+    async def _leg_settled(outcome: LegOutcome, trigger: ResumeTrigger, now: datetime) -> None:
+        # R9-420: "your reminder ran" is said here, by a step that ran, not by the fire that
+        # queued it. ``finally``: neither may keep the other from happening.
+        try:
+            if on_leg_settled is not None:
+                await on_leg_settled(outcome, trigger, now)
+        finally:
+            await ran_notice.on_leg_settled(outcome, trigger, now)
+
     register_task_leg_handler(
         registry,
         # R9-129: the deploy drain reaches a leg that is already running, so a redeploy
@@ -1146,7 +1162,7 @@ def _register_task_leg_tenant(
         # digest the user reads; this is what the persona itself remembers afterwards. Two
         # different audiences, so two hooks, off one gate.
         milestones=milestones,
-        on_leg_settled=on_leg_settled,
+        on_leg_settled=_leg_settled,
         runnable_guard=runnable_guard,
         budget_gate=budget_gate,
         leg_budget_micros=leg_budget_micros,
@@ -1167,6 +1183,7 @@ def _register_task_leg_tenant(
         cost_source=runtime_factory.metadata_resolver,
         billing_config=BillingConfig(),
         agentic_floor=agentic_floor,
+        event_channel=event_channel,
     )
     # The A1→A2 bridge: a schedule fire → a task leg at the head-of-fire seq (Spec A4). Without it
     # an origination-created schedule fires a payload the leg handler can't parse (the inert trap).
