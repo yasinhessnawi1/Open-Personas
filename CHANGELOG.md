@@ -342,8 +342,14 @@ Per-spec entries are added by the close-out phase of each spec.
 ### Fixed
 - **Five more models on OpenRouter use tools directly** instead of writing the call as text:
   GLM 5.3 and its Flash version, both DeepSeek V4 models, and Qwen3 30B (R9-389).
+- **Switching on the skill sync cannot remove other data.** The server setup pointed the skill
+  mirror at the data folder itself, and the sync's clean-up would have removed every folder in it.
+  The mirror has a folder of its own now, and the sync removes only skills it brought itself. It
+  is off by default, so nothing was lost.
 - **A long persona name stays inside its Message button** on the persona page; it ends in dots
   instead of running over the edge.
+- **A message with a very long run of spaces is read in one pass.** Three patterns (a clear yes, a
+  clear no, and "stop suggesting things") tried every way to split the spaces.
 - **One slow free model no longer holds up a chat reply.** On the free plan, a model that has
   not started its reply after 20 seconds is passed over for the next one; the last one may take
   its time. Paid plans, and work that does not stream such as agent runs, are unchanged. Four free models on OpenRouter now use tools directly instead
@@ -368,6 +374,10 @@ Per-spec entries are added by the close-out phase of each spec.
   `open-persona-alert@.service` by re-running `provision.sh`, or by copying it to
   `/etc/systemd/system` and running `systemctl daemon-reload`; until then `bin/preflight.sh`
   warns, and the old unit still records and sends its alerts, without a reason.
+- **The server's packages are up to date with their published security fixes.** Starlette,
+  python-multipart, Pillow, pypdf, cryptography, certifi, aiohttp, urllib3, the MCP SDK and
+  others move to a fixed version, and an uploaded picture is only offered to the decoder for its
+  own type. **Upgrading:** rebuild your images, or run `uv sync`.
 - **An erased persona's tool audit no longer comes back when one of its avatar jobs ends late
   (R9-383).** A persona erased while its avatar was being generated got one tool audit line
   back after the erasure, recreating `{persona}.tools.jsonl` in the audit root for good (or a
