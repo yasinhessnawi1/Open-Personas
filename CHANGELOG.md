@@ -370,7 +370,8 @@ Per-spec entries are added by the close-out phase of each spec.
   copy now lives in a folder of its own chat, so two chats with a file of the same name no
   longer share one, and the persona is told that folder. Files that you or the persona put in
   the workspace stay. A copy that an earlier version made goes with its document when it is
-  still exactly the same file.
+  still exactly the same file. A code session that is running can keep the file for a few
+  minutes.
 - **A delete no longer reports success while the file tools' copy is still there.** On Windows a
   copy that another program has open cannot be removed. The delete now fails before anything
   else is gone, so close the file and delete again.
