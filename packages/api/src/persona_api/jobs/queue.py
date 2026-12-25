@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     from sqlalchemy import Connection, Engine, RowMapping
 
 __all__ = [
+    "ASKED_PRIORITY",
     "HELD_PRIORITY",
     "JobQueue",
     "JobRecord",
@@ -55,6 +56,10 @@ __all__ = [
 #: this one's share is used up (R9-094). It is behind everything a person asked for. It is also
 #: the mark such a job keeps through every retry: a job that has it never waits a second time.
 HELD_PRIORITY: Final = -1
+
+#: The place of a queued step whose task a person set going again. The background limit does not
+#: stop it (R9-094).
+ASKED_PRIORITY: Final = 1
 
 #: How far apart the held jobs of one person start when they are released early.
 _RELEASED_APART: Final = timedelta(seconds=20)
@@ -573,7 +578,7 @@ class JobQueue:
                         jobs.c.state == JobState.QUEUED.value,
                         jobs.c.scheduled_at > due,
                     )
-                    .values(scheduled_at=due)
+                    .values(scheduled_at=due, last_error=None)
                 )
                 released += conn.execute(stmt).rowcount
         return released
@@ -711,6 +716,27 @@ class JobQueue:
         with rls_connection(self._engine, owner_id) as conn:
             return int(conn.execute(stmt).rowcount or 0)
 
+    def mark_asked_for(self, *, owner_id: str, job_type: str, task_id: str) -> int:
+        """Give this task's queued jobs the place of work a person asked for (R9-094).
+
+        For a Resume that finds a step in the queue: the step is as good as the one the Resume
+        would add, and it knows what set it going. Its time does not change. One that waited for
+        the month keeps its own mark.
+        """
+        stmt = (
+            update(jobs)
+            .where(
+                jobs.c.owner_id == owner_id,
+                jobs.c.type == job_type,
+                jobs.c.state == JobState.QUEUED.value,
+                jobs.c.priority == 0,
+                jobs.c.payload["task_id"].as_string() == task_id,
+            )
+            .values(priority=ASKED_PRIORITY)
+        )
+        with rls_connection(self._engine, owner_id) as conn:
+            return int(conn.execute(stmt).rowcount or 0)
+
     def bring_forward(
         self,
         *,
@@ -775,7 +801,12 @@ class JobQueue:
             return int(conn.execute(stmt).scalar_one())
 
     def latest(
-        self, *, owner_id: str, job_type: str, idempotency_key_prefix: str
+        self,
+        *,
+        owner_id: str,
+        job_type: str,
+        idempotency_key_prefix: str,
+        or_archived: bool = False,
     ) -> JobRecord | None:
         """The newest hot job of ``job_type`` for ``owner_id`` under a key prefix, or ``None``.
 
@@ -783,22 +814,26 @@ class JobQueue:
         and regenerate jobs share the ``avatar:{persona_id}:`` prefix, so the
         newest row is the one the web is waiting on. Hot table only: the archive
         sweep ages terminal rows out after a day, and a failure that old is not
-        worth telling anyone about. Owner-scoped (RLS + the explicit predicate).
-        Read-only (CQS).
+        worth telling anyone about. ``or_archived`` looks there too when the hot table
+        has none: work that still has to be done does not age out (R9-094).
+        Owner-scoped (RLS + the explicit predicate). Read-only (CQS).
         """
-        stmt = (
-            jobs.select()
-            .where(
-                jobs.c.owner_id == owner_id,
-                jobs.c.type == job_type,
-                jobs.c.idempotency_key.like(f"{idempotency_key_prefix}%"),
-            )
-            .order_by(jobs.c.created_at.desc())
-            .limit(1)
-        )
         with rls_connection(self._engine, owner_id) as conn:
-            row = conn.execute(stmt).mappings().first()
-        return _record(row) if row is not None else None
+            for table in (jobs, jobs_archive) if or_archived else (jobs,):
+                stmt = (
+                    table.select()
+                    .where(
+                        table.c.owner_id == owner_id,
+                        table.c.type == job_type,
+                        table.c.idempotency_key.like(f"{idempotency_key_prefix}%"),
+                    )
+                    .order_by(table.c.created_at.desc())
+                    .limit(1)
+                )
+                row = conn.execute(stmt).mappings().first()
+                if row is not None:
+                    return _record(row)
+        return None
 
     def dead_letters(self, *, limit: int = 50, offset: int = 0) -> list[JobRecord]:
         """List dead-lettered jobs (newest first) — the A3/A6 observability seam.

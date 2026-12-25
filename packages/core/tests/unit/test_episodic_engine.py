@@ -21,9 +21,12 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping, Sequence  # noqa: TC003 - fake signature
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 
+import pytest
 from persona.audit import MemoryAuditLogger
+from persona.backends.errors import ProviderError
 from persona.errors import SummarizerError
 from persona.graph.models import NodeKind
 from persona.graph.protocol import UpdateIntent
@@ -37,7 +40,7 @@ from persona.stores.engine import EpisodicConsolidationEngine, _episode_label
 from persona.stores.guarded import guarded_batch
 from persona.stores.lifecycle import EpisodicSettings
 from persona.stores.pyramid import EpisodicPyramid
-from persona.stores.summarizer import StubSummarizer, assemble_summarizer_input
+from persona.stores.summarizer import StubSummarizer, TierSummarizer, assemble_summarizer_input
 
 _NOW = datetime(2026, 7, 4, 12, 0, tzinfo=UTC)
 _SETTINGS = EpisodicSettings(
@@ -325,6 +328,27 @@ def test_a_failing_window_is_skipped_with_reason_and_the_run_continues() -> None
     assert "summarize" in report.skipped[0].reason  # honest, never silent
     raw_rows = backend.rows[("p1", "episodic")]
     assert len(raw_rows) == 5  # noqa: PLR2004 — raw chunks untouched (the §0 floor)
+
+
+@pytest.mark.parametrize("the_provider", ["is down", "answers with nothing"])
+def test_the_report_tells_a_failed_call_from_a_useless_answer(the_provider: str) -> None:
+    """R9-094: only the first is worth waiting for. Uses the real summarizer."""
+
+    class _Provider:
+        provider_name = "p"
+
+        async def chat(self, **_: object) -> object:
+            if the_provider == "is down":
+                raise ProviderError("down")
+            return SimpleNamespace(content="")
+
+    backend = _SpyBackend()
+    _seed_two_sessions(backend)
+    engine, _, _ = _engine(backend, summarizer=TierSummarizer(backend=_Provider()))  # type: ignore[arg-type]
+
+    report = asyncio.run(engine.run("u1", "p1", now=_NOW))
+
+    assert [s.provider_failed for s in report.skipped] == [the_provider == "is down"] * 2
 
 
 def test_a_merge_failure_keeps_the_gist_and_reports_the_candidate_skip() -> None:

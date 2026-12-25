@@ -95,6 +95,8 @@ class SkippedWindow(BaseModel):
     window_start: datetime
     member_count: int
     reason: str
+    #: The model call itself failed, so a later pass can still summarise this window.
+    provider_failed: bool = False
 
 
 class EpisodicConsolidationReport(BaseModel):
@@ -221,6 +223,8 @@ class EpisodicConsolidationEngine:
                         window_start=window[0].created_at,
                         member_count=len(window),
                         reason=f"summarize: {exc}",
+                        # Any other failure is an answer that was no summary.
+                        provider_failed=exc.__cause__ is not None,
                     )
                 )
                 continue  # per-window isolation — the run continues

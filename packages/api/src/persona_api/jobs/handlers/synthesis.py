@@ -38,7 +38,8 @@ job then queues ONE held job for the conversation and ends; while that one waits
 later turns end at once, because it reads whatever is there when it runs. A held job never asks
 the limit again. It reads at most :data:`HELD_PIECE` messages, so that a month of chat does not
 go through one call that keeps eight facts, and queues the next piece itself. Every piece has a
-key of its own, and so a charge of its own.
+key of its own, and so a charge of its own. When the provider fails, a held job waits and does not
+use up its tries (``jobs/held.py``). If one dies all the same, the next turn queues another.
 """
 
 from __future__ import annotations
@@ -66,6 +67,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from persona_api.db.models import conversations, messages, synthesis_markers
+from persona_api.jobs.held import PROVIDER_ERRORS, after_the_outage
 from persona_api.jobs.queue import HELD_PRIORITY
 from persona_api.services.background_billing import (
     bill_background_llm,
@@ -264,6 +266,12 @@ class SynthesisHandler:
                     retry_later = self._retry_later(
                         exc, context=context, window=window, read_from=data.synthesised_up_to
                     )
+                except PROVIDER_ERRORS as exc:
+                    if not held:
+                        raise
+                    raise after_the_outage(
+                        SYNTHESIS_JOB_TYPE, context, error=type(exc).__name__
+                    ) from exc
             billable = usage.totals()
 
             # Spec-08 cost visibility. amount_micros is attribution-not-deduct here
@@ -365,6 +373,7 @@ class SynthesisHandler:
             owner_id=context.owner_id,
             job_type=SYNTHESIS_JOB_TYPE,
             idempotency_key_prefix=_held_key(payload.interaction_id),
+            or_archived=True,
         )
         if waiting is not None and waiting.state is JobState.QUEUED:
             return True
@@ -376,7 +385,10 @@ class SynthesisHandler:
             )
         until = self._held_until(context.owner_id, payload.interaction_id)
         if until is None:
-            return False
+            if waiting is None or waiting.state is not JobState.DEAD:
+                return False
+            # What a held job died over is still unread, and too much for this turn's one call.
+            until = datetime.now(UTC)
         with context.connection() as conn:
             data = self._repo.read(conn, owner_id=context.owner_id, payload=payload)
         if data is not None and data.synthesised_up_to < len(data.messages):

@@ -25,6 +25,7 @@ from persona.logging import get_logger
 from sqlalchemy import select
 
 from persona_api.db.models import personas
+from persona_api.jobs.held import PROVIDER_ERRORS, after_the_outage
 from persona_api.jobs.queue import HELD_PRIORITY
 from persona_api.services.background_billing import bill_background_llm
 from persona_api.services.llm_usage_collector import collect_llm_usage
@@ -161,6 +162,29 @@ class EpisodicConsolidationHandler:
         )
         return True
 
+    async def _run(
+        self, payload: EpisodicConsolidationJobPayload, context: JobContext
+    ) -> EpisodicConsolidationReport:
+        """The pass itself. A held one that got nothing done in an outage waits (R9-094).
+
+        The engine reports a failed model call as a skipped window and goes on. One that wrote
+        some summaries has done its work: the rest is left to the next pass, as always.
+        """
+        held = context.priority == HELD_PRIORITY
+        try:
+            report = await self._engine.run(context.owner_id, payload.persona_id)
+        except PROVIDER_ERRORS as exc:
+            if not held:
+                raise
+            raise after_the_outage(
+                EPISODIC_CONSOLIDATION_JOB_TYPE, context, error=type(exc).__name__
+            ) from exc
+        if held and not report.gists_written and any(s.provider_failed for s in report.skipped):
+            raise after_the_outage(
+                EPISODIC_CONSOLIDATION_JOB_TYPE, context, error="every summary failed"
+            )
+        return report
+
     async def handle(self, payload: EpisodicConsolidationJobPayload, context: JobContext) -> None:
         # This job is queued with an idle delay, so a persona deleted soon after a turn always
         # leaves one to run. Stop before any model call or graph merge (R9-284): the database
@@ -178,7 +202,7 @@ class EpisodicConsolidationHandler:
         # merge is to_thread'd inside) — the RLS contextvar the executor bound
         # propagates through both, so every write stays owner-scoped.
         with collect_llm_usage() as usage:
-            report = await self._engine.run(context.owner_id, payload.persona_id)
+            report = await self._run(payload, context)
             if self._core_refresher is not None:
                 try:
                     # Asked again: the pass above takes minutes and this is another model call.
