@@ -5,11 +5,11 @@ persona's own text, and those that came later (a learned autonomy level, the rec
 user allowed). Only the first kind follows the text, so a save has to tell them apart before it
 retires anything (R9-390). Pure functions; :class:`persona.registry.PersonaRegistry` applies them.
 
-**How an authored entry is told apart.** The FIRST version of its chain was written with source
-``user`` and :data:`AUTHORED_REASON`, which every release of the registry has written and no other
-writer does, and its newest version is the owner's too. Neither the source alone nor the newest
-version alone is enough: a rollback of a learned chain is written with source ``user``. Anything
-that does not match is left as it is.
+**How an authored entry is told apart.** The OLDEST stored version of its chain was written with
+source ``user`` and :data:`AUTHORED_REASON`, which every release of the registry has written and no
+other writer does, and its newest version is the owner's too. Neither the source alone nor the
+newest version alone is enough: a rollback of a learned chain is written with source ``user``.
+Anything that does not match is left as it is.
 """
 
 from __future__ import annotations
@@ -76,9 +76,11 @@ def plan_authored(
         head = current_version(chain, logical_id)
         if head is None:
             resting[logical_id] = chain[-1]
-        elif head.content_hash in pending:
+        elif head.content_hash in pending and head.content_hash not in kept:
             kept.add(head.content_hash)
         else:
+            # Not in the text, or a second copy of a line another chain already holds: older
+            # releases matched lines by position, so removing the first left the last one twice.
             gone[logical_id] = head
     todo = [c for content_hash, c in pending.items() if content_hash not in kept]
 
@@ -130,12 +132,15 @@ def _authored_chains(rows: Iterable[PersonaChunk]) -> dict[str, list[PersonaChun
 
 
 def _is_authored(chain: Sequence[PersonaChunk]) -> bool:
-    """Whether the registry started this chain and the owner still holds its newest version."""
+    """Whether the registry started this chain and the owner still holds its newest version.
+
+    The oldest row need not be version 1: until September 2026 an edit overwrote the row it
+    replaced, so such a chain has lost its beginning.
+    """
     first, newest = chain[0].provenance, chain[-1].provenance
     return (
         first is not None
         and newest is not None
-        and first.version == 1
         and first.source is WriteSource.USER
         and first.reason == AUTHORED_REASON
         and newest.source is WriteSource.USER
