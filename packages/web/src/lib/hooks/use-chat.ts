@@ -15,6 +15,7 @@ import {
 } from "@/lib/chat/turn-error";
 import {
   asUnsentEdit,
+  isOwnId,
   lastShownId,
   ownId,
   stillUnsent,
@@ -54,6 +55,20 @@ export type AttachedDoc = {
 };
 
 type Patch = (fn: (a: ChatMessageView) => ChatMessageView) => void;
+
+/** How long the saved conversation may take, before it counts as not read (R9-429). */
+const READ_MS = 20_000;
+
+/** What `work` gives, unless it takes longer than `ms`. */
+function within<T>(ms: number, work: Promise<T>): Promise<T> {
+  const limit = AbortSignal.timeout(ms);
+  return Promise.race([
+    work,
+    new Promise<never>((_, reject) => {
+      limit.addEventListener("abort", () => reject(limit.reason));
+    }),
+  ]);
+}
 
 type SavedMessage = components["schemas"]["MessageView"];
 
@@ -268,13 +283,16 @@ export function useChat(
   const reload = useCallback(
     async (opts?: ReloadOptions) => {
       const turn = turnsRef.current;
-      const jwt = await token();
-      const client = createApiClient(() => Promise.resolve(jwt));
-      const conv = await unwrap(
-        await client.GET("/v1/conversations/{conversation_id}", {
-          params: { path: { conversation_id: conversationId } },
-        }),
-      );
+      const read = async () => {
+        const jwt = await token();
+        const client = createApiClient(() => Promise.resolve(jwt));
+        return unwrap(
+          await client.GET("/v1/conversations/{conversation_id}", {
+            params: { path: { conversation_id: conversationId } },
+          }),
+        );
+      };
+      const conv = await within(READ_MS, read());
       // A malformed / empty GET that lacks `messages` rejects here, for the caller's
       // `.catch`, and leaves what is on screen alone.
       const incoming = conv.messages;
@@ -540,6 +558,15 @@ export function useChat(
     [conversationId, token, begin, end, setMessages, showSaved, reload],
   );
 
+  /** The read before an unsent message is sent is over. */
+  const stopLooking = useCallback(
+    (id: string) =>
+      setMessages((m) =>
+        m.map((msg) => (msg.id === id ? { ...msg, looking: undefined } : msg)),
+      ),
+    [setMessages],
+  );
+
   /**
    * R9-025 leg C — edit-and-rerun: save an edit to the LAST user message and
    * immediately re-run (`PATCH …/messages/{id}/edit`). The API supersedes the
@@ -552,6 +579,7 @@ export function useChat(
    * is the id of one that is there already) until the update that writes it into the
    * edited row. When the edit is not taken, or its turn ends without a word, the old
    * pair goes back in place and the wording under it (`stillUnsent`).
+   * False when the conversation could not be read, so nothing was sent.
    */
   const editAndRerun = useCallback(
     async (userMessageId: string, newContent: string, again?: string) => {
@@ -565,7 +593,9 @@ export function useChat(
       setMessages((m) =>
         again
           ? m.map((msg) =>
-              msg.id === pair ? { ...msg, content: trimmed } : msg,
+              msg.id === pair
+                ? { ...msg, content: trimmed, looking: true }
+                : msg,
             )
           : [
               ...m,
@@ -573,7 +603,13 @@ export function useChat(
                 id: pair,
                 role: "user",
                 content: trimmed,
-                unsent: { edits: userMessageId },
+                looking: true,
+                unsent: {
+                  edits: userMessageId,
+                  editsWords: isOwnId(userMessageId)
+                    ? shown.find((msg) => msg.id === userMessageId)?.content
+                    : undefined,
+                },
               }),
             ],
       );
@@ -587,9 +623,10 @@ export function useChat(
         savedTailTarget(fresh, shown, unsent.edits, "user");
       if (!unsent || !target) {
         end(ctrl);
+        stopLooking(pair);
         if (!fresh) {
           setFailure({});
-          return;
+          return false;
         }
         // Another tab went on: there is nothing left to replace (see regenerate).
         const alone: Unsent = {};
@@ -671,7 +708,16 @@ export function useChat(
         if (abortRef.current === ctrl) abortRef.current = null;
       }
     },
-    [conversationId, token, begin, end, setMessages, showSaved, reload],
+    [
+      conversationId,
+      token,
+      begin,
+      end,
+      setMessages,
+      showSaved,
+      stopLooking,
+      reload,
+    ],
   );
 
   // Spec P1 — reattach to a live turn on mount/return. Detect via
@@ -869,22 +915,23 @@ export function useChat(
   const sendAgain = useCallback(
     async (question: ChatMessageView, words: string) => {
       if (streamingRef.current) return;
-      if (question.unsent?.edits) {
-        await editAndRerun(question.unsent.edits, words, question.id);
-        return;
-      }
+      if (question.unsent?.edits)
+        return editAndRerun(question.unsent.edits, words, question.id);
       setFailure(null);
       if (question.unsent?.maybeSaved !== undefined) {
         const ctrl = begin();
         if (!ctrl) return;
         setMessages((m) =>
           m.map((msg) =>
-            msg.id === question.id ? { ...msg, content: words } : msg,
+            msg.id === question.id
+              ? { ...msg, content: words, looking: true }
+              : msg,
           ),
         );
         const fresh = await reload().catch(() => null);
         if (ctrl.signal.aborted) return;
         end(ctrl);
+        stopLooking(question.id);
         if (!fresh) {
           setFailure({});
           return;
@@ -899,10 +946,7 @@ export function useChat(
         return;
       }
       // Its words were changed, and it had arrived as it was.
-      if (unsent.edits) {
-        await editAndRerun(unsent.edits, words, question.id);
-        return;
-      }
+      if (unsent.edits) return editAndRerun(unsent.edits, words, question.id);
       setMessages((m) => m.filter((msg) => msg.unsent !== unsent));
       await send(
         words,
@@ -911,7 +955,7 @@ export function useChat(
         unsent,
       );
     },
-    [begin, end, setMessages, reload, send, editAndRerun],
+    [begin, end, setMessages, stopLooking, reload, send, editAndRerun],
   );
 
   /**
@@ -927,6 +971,8 @@ export function useChat(
       const edit = shown[asked]?.sending && asUnsentEdit(shown[asked]);
       if (!edit || streamingRef.current)
         return unsentQuestion(shown, messageId);
+      const already = shown.find((m) => m.id === edit.id);
+      if (already) return already;
       setMessages((m) => [
         ...m.slice(0, asked),
         ...unsentPair(edit),
@@ -937,24 +983,37 @@ export function useChat(
     [setMessages],
   );
 
-  // What Retry and Edit do: send an unsent message, or run a saved turn again.
-  const retry = useCallback(
-    async (messageId: string) => {
+  // What Retry and Edit (with `words`) do: send an unsent message, or run a saved
+  // turn again.
+  const press = useCallback(
+    async (messageId: string, words?: string) => {
+      const before = messagesRef.current;
       const question = unsentFor(messageId);
-      if (question) await sendAgain(question, question.content);
-      else await regenerate(messageId);
+      if (!question) {
+        if (words === undefined) await regenerate(messageId);
+        else await editAndRerun(messageId, words);
+        return;
+      }
+      const read = await sendAgain(question, words ?? question.content);
+      if (read !== false || before.some((m) => m.id === question.id)) return;
+      // The server could not be asked about this edit: its answer, or what there is of
+      // it, goes back on screen. New words stay under it.
+      setMessages((now) => {
+        const kept = now.find((m) => m.id === question.id)?.unsent;
+        return words === undefined
+          ? before
+          : [...before, ...now.filter((m) => kept && m.unsent === kept)];
+      });
     },
-    [unsentFor, sendAgain, regenerate],
+    [unsentFor, sendAgain, regenerate, editAndRerun, setMessages],
   );
+  const retry = useCallback((messageId: string) => press(messageId), [press]);
   const edit = useCallback(
     async (messageId: string, newContent: string) => {
       const words = newContent.trim();
-      if (!words) return;
-      const question = unsentFor(messageId);
-      if (question) await sendAgain(question, words);
-      else await editAndRerun(messageId, words);
+      if (words) await press(messageId, words);
     },
-    [unsentFor, sendAgain, editAndRerun],
+    [press],
   );
 
   // Spec 30 (D-30-2): grant a capability the runtime offered (the rail's accept

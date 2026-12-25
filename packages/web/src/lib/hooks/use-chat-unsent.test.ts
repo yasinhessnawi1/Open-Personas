@@ -37,6 +37,7 @@ type Fate =
   | "broken off"
   | "broken off, still running"
   | "broken off, no network"
+  | "answered, then no network"
   | "no word"
   | "stopped"
   | "ended by a restart"
@@ -139,6 +140,10 @@ function ask(what: string, run: () => string): Response | Promise<Response> {
     });
   }
   const answer = run();
+  if (fate === "answered, then no network") {
+    offline = true;
+    return stream(answer);
+  }
   if (fate === "answer lost") throw new TypeError("Failed to fetch");
   if (fate === "on its way") return new Promise<Response>(() => {});
   if (fate === "begun") {
@@ -683,6 +688,29 @@ describe("useChat: a page that loads anew while a message is on its way (R9-432)
     },
   );
 
+  it("sends an Edit of a just sent question on the first Retry of a new page", async () => {
+    const { chat, last, send, leave } = await openChat();
+    await send("typed");
+    const { id } = last().question;
+    expect(isOwnId(id)).toBe(true);
+    asked = [];
+    heldRead = new Promise(() => {});
+    await act(async () => {
+      void chat.current.editAndRerun(id, "typed better");
+    });
+    leave();
+
+    heldRead = null;
+    const page = await openChat();
+    await page.retry();
+    expect(asked).toEqual(["edit u2 typed better"]);
+    expect(page.words()).toEqual([
+      ...FIRST,
+      "typed better",
+      "answer to typed better",
+    ]);
+  });
+
   it("counts any first frame of the answer as accepted", async () => {
     const { chat } = await openChat();
     fates = ["begun"];
@@ -867,6 +895,15 @@ describe("useChat: Retry and Edit on a turn that was saved", () => {
         expect(words()).toEqual([now, `answer to ${now}`]);
       });
 
+      it("has the words it was given since, once", async () => {
+        const { words, edit, reload } = await editAndLoseTheServer();
+        offline = true;
+        await edit("third thoughts");
+        offline = false;
+        await reload();
+        expect(words()).toEqual([...FIRST, "third thoughts", ""]);
+      });
+
       it("keeps its words when Retry finds no server either", async () => {
         const { chat, words, retry } = await editAndLoseTheServer();
         offline = true;
@@ -882,6 +919,75 @@ describe("useChat: Retry and Edit on a turn that was saved", () => {
       });
     },
   );
+
+  it.each(["an Edit", "a Retry"])(
+    "says that %s is being sent while the conversation is read, for a while",
+    async (what) => {
+      const { chat, last, send } = await openChat();
+      if (what === "a Retry") {
+        fates = ["unreachable"];
+        await send("typed");
+      }
+      const limit = new AbortController();
+      const timeout = vi
+        .spyOn(AbortSignal, "timeout")
+        .mockReturnValue(limit.signal);
+      heldRead = new Promise(() => {});
+      await act(async () => {
+        if (what === "a Retry") void chat.current.regenerate(last().reply.id);
+        else void chat.current.editAndRerun("u1", "typed");
+      });
+      expect(last().question).toMatchObject({
+        content: "typed",
+        looking: true,
+      });
+      expect(chat.current.streaming).toBe(true);
+
+      await act(async () => limit.abort(new Error("too late")));
+      timeout.mockRestore();
+      expect(last().question.content).toBe("typed");
+      expect(last().question.unsent).toBeTruthy();
+      expect(last().question.looking).toBeUndefined();
+      expect(chat.current.streaming).toBe(false);
+      expect(chat.current.error).toBe(true);
+    },
+  );
+
+  it.each<Fate>(["answered, then no network", "broken off, no network"])(
+    "leaves the answer to an Edit on screen when Retry finds no server (%s)",
+    async (fate) => {
+      const { words, edit, retry } = await openChat();
+      fates = [fate];
+      await edit("better");
+      const seen = words();
+      expect(seen[1]).not.toBe("");
+      await retry();
+      expect(words()).toEqual(seen);
+      await edit("best");
+      expect(words()).toEqual([...seen, "best", ""]);
+      expect(keptWaiting("conv_1").map((m) => m.content)).toEqual(["best"]);
+
+      offline = false;
+      await retry();
+      expect(asked).toEqual(["edit u1 better", "edit u2 best"]);
+      expect(words()).toEqual(["best", "answer to best"]);
+    },
+  );
+
+  it("keeps the words of an undone Edit when another tab edited the message", async () => {
+    const { words, edit, reload } = await openChat();
+    fates = ["ended by a restart"];
+    await edit("second thoughts");
+    offline = false;
+    saved = [];
+    save("other words", { edited_from: "u1" });
+    await reload();
+    const now = ["other words", "answer to other words", "second thoughts", ""];
+    expect(words()).toEqual(now);
+    await reload();
+    expect(words()).toEqual(now);
+    expect(keptWaiting("conv_1")).toHaveLength(1);
+  });
 
   it.each([
     ["Retry", "can not be read"],

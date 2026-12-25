@@ -114,6 +114,28 @@ describe("stillUnsent", () => {
     }
   });
 
+  it("adds nothing for an edit that stands, or that was edited itself", () => {
+    const edited = [question("s3", "better", "s1"), reply("s4")];
+    const both = [question("s1", "ok"), reply("s2"), ...edited];
+    expect(stillUnsent(both, both)).toEqual([]);
+    const again = [question("s5", "best", "s3"), reply("s6")];
+    expect(stillUnsent(edited, again)).toEqual([]);
+    // The same, when this page has not read its own edit yet.
+    const answered = [
+      { ...question("s1", "better"), sending: {} },
+      reply("s2"),
+    ];
+    expect(stillUnsent(answered, again)).toEqual([]);
+  });
+
+  it("keeps an edit that was undone when the old message was edited since", () => {
+    const edited = [question("s3", "better", "s1"), reply("s4", "running")];
+    const other = [question("s5", "best", "s1"), reply("s6")];
+    const still = stillUnsent(edited, other);
+    expect(words(still)).toEqual(["better"]);
+    expect(still[0].unsent).toEqual({});
+  });
+
   it("lets an edit follow the message it replaces to the server's id", () => {
     const shown = [
       ...pair("sent", "Oslo"),

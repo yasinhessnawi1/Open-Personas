@@ -189,6 +189,17 @@ describe("ChatWindow: a message that could not be sent (R9-429)", () => {
     expect(regenerate.mock.calls).toEqual([["m1"], ["own-q"]]);
   });
 
+  it("is not called failed while it is being sent", () => {
+    const [question, reply] = failed.unsent ?? [];
+    renderWindow({
+      ...failed,
+      unsent: [{ ...question, looking: true }, reply],
+    });
+    expect(screen.queryByText(messages.chat.unsent)).toBeNull();
+    const label = screen.getByText(messages.chat.sending);
+    expect(label.className).not.toContain("destructive");
+  });
+
   it("brings no Retry back on an answer that was delivered", () => {
     renderWindow({ ...failed, outcome: "turn_unsaved" });
     fireEvent.click(retryButton() as HTMLElement);

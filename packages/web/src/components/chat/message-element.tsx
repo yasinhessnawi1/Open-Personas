@@ -167,6 +167,11 @@ export interface MessageElementView {
   streamingStatus?: string;
   /** R9-429: set on both rows of a message that could not be sent, until it is. */
   unsent?: Unsent;
+  /**
+   * R9-429: set on an unsent message while the conversation is read, before it is
+   * sent. Not kept for a page that loads anew: nothing is on its way there.
+   */
+  looking?: boolean;
   /** R9-429: the stream of this answer broke off; the server may have all of it. */
   brokeOff?: boolean;
   /**
@@ -492,9 +497,14 @@ function UserMessage({
             {message.unsent ? (
               <p
                 data-slot="message-unsent"
-                className="text-sm text-destructive"
+                className={cn(
+                  "text-sm",
+                  message.looking
+                    ? "text-muted-foreground"
+                    : "text-destructive",
+                )}
               >
-                {t("unsent")}
+                {t(message.looking ? "sending" : "unsent")}
               </p>
             ) : null}
             <MessageActionBar

@@ -75,7 +75,8 @@ mirrors only the `persona-web`-touching surface.
   question that was pressed (`savedTailTarget`), and send nothing when that is no longer the
   last one; they used to fall back to whatever was. New wording is an unsent message until
   it is written into the edited row, and again once the API shows the old message in its
-  place, because the turn ended without a word (`stillUnsent`, `editedFrom`). A reply whose stream broke off (`brokeOff`) is read again on Retry and on `online`
+  place, because the turn ended without a word (`stillUnsent`, `editedFrom`). While the
+  conversation is read first (20 seconds at most) it says "Sending" (`looking`). A reply whose stream broke off (`brokeOff`) is read again on Retry and on `online`
   before a new one is asked for.
 - **The chat says why a message was refused (R9-430)**: `useChat` hands over what the request
   threw (`cause`) and whether the conversation was reloaded; `TurnErrorNotice` shows the API's

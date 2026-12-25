@@ -15,6 +15,11 @@ export interface Unsent {
   /** The saved message these words were to replace (an edit). */
   edits?: string;
   /**
+   * The words of that message, when `edits` is an id only this page knows. Another
+   * page finds the message by them.
+   */
+  editsWords?: string;
+  /**
    * Set once the page has loaded anew (R9-432), when what is on screen no longer
    * tells what was there before the request. The last saved message it followed,
    * and how many messages with the same words this page had sent after that one.
@@ -107,7 +112,8 @@ export function asUnsentEdit(m: ChatMessageView): ChatMessageView | undefined {
  * becomes an edit of the message that arrived.
  *
  * The turn of an edit that ends without a word is undone by the server: the message it
- * replaced is there again. The new words then go under it as an unsent message.
+ * replaced is there again, or one that another tab replaced it with since. The new words
+ * then go under it as an unsent message.
  */
 export function stillUnsent(
   shown: readonly ChatMessageView[],
@@ -147,10 +153,42 @@ export function stillUnsent(
     }
   }
 
+  /** The saved id of the message that an edit is about. */
+  const editedId = ({ edits, editsWords }: Unsent) => {
+    if (!edits || !isOwnId(edits)) return edits;
+    const last = saved.filter((m) => m.role === "user").at(-1);
+    return (
+      savedAs.get(edits) ??
+      (last && last.content === editsWords ? last.id : edits)
+    );
+  };
+
+  /** An edit whose turn the server has undone, as the unsent message it is now. */
+  const undone = (
+    m: ChatMessageView,
+    reply?: ChatMessageView,
+  ): ChatMessageView | undefined => {
+    const edit = asUnsentEdit(m);
+    const old = edit?.unsent?.edits;
+    // Its words may be on screen as an unsent message already.
+    if (!edit || !old || onScreen.has(edit.id)) return undefined;
+    const back = saved.find((s) => s.id === old);
+    if (back) {
+      const stands = !m.sending && saved.some((s) => s.id === m.id);
+      return stands || back.content === m.content ? undefined : edit;
+    }
+    // Once it was read as saved, only an edit of the old message tells that it was
+    // undone. Otherwise it was edited itself, like one whose answer had begun.
+    const gone = m.sending
+      ? !reply?.content && !takeSaved(m.content, old)
+      : saved.some((s) => s.id !== m.id && s.editedFrom === old);
+    return gone ? { ...edit, unsent: {} } : undefined;
+  };
+
   const still = new Map<Unsent, Unsent>();
   for (const { role, content, unsent } of shown) {
     if (role !== "user" || !unsent) continue;
-    const edits = unsent.edits && (savedAs.get(unsent.edits) ?? unsent.edits);
+    const edits = editedId(unsent);
     const arrived =
       unsent.maybeSaved === undefined
         ? undefined
@@ -159,10 +197,9 @@ export function stillUnsent(
     else if (content !== unsent.maybeSaved)
       still.set(unsent, { edits: arrived });
   }
-  return shown.flatMap((m) => {
-    const edit = asUnsentEdit(m);
-    const back = edit && saved.find((s) => s.id === edit.unsent?.edits);
-    if (edit && back && back.content !== edit.content) return unsentPair(edit);
+  return shown.flatMap((m, i) => {
+    const edit = undone(m, shown[i + 1]);
+    if (edit) return unsentPair(edit);
     const unsent = m.unsent && still.get(m.unsent);
     return unsent ? [{ ...m, unsent }] : [];
   });
@@ -218,7 +255,11 @@ export function waitingMessages(
             },
     });
   }
-  return waiting;
+  // An edit whose end was not read can be there twice: as it was sent, and with the
+  // words it was given since.
+  return waiting.filter(
+    (m, i) => !waiting.slice(i + 1).some((n) => n.id === m.id),
+  );
 }
 
 /** Put kept messages back under the conversation, except those that arrived. */
