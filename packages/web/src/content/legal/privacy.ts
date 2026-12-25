@@ -192,7 +192,11 @@ You can ask us for a copy of the safeguards that apply.`,
 
 **Forget what was saved from Claude.** These turns are in Memory, under Episodic, marked "Saved from Claude". You can forget a whole turn, which removes its facts too, or a single fact. Memory lists the newest 1,000 turns for each persona. To remove older ones, delete the persona or write to us.
 
-**Delete a conversation.** Deleting a conversation removes its messages. You can also tick the option to forget the conversation's memory. That also removes the facts a persona learned only from that conversation, and removes the conversation as a source of facts that something else in Memory also supports; the dialog shows how many facts go before you confirm. A fact that stays because something else also supports it can still contain wording from the deleted conversation. Correct or forget it in Memory to remove that too.
+**Delete a conversation.** Deleting a conversation removes its messages and the documents attached to it. Two things stay in the persona's Files until you delete them there: a copy of each document you attached, and the pictures and files from that conversation. What the persona remembers from the conversation stays too, unless you tick the option to forget the conversation's memory. That also removes the facts a persona learned only from that conversation, and removes the conversation as a source of facts that something else in Memory also supports; the dialog shows how many facts go before you confirm. A fact that stays because something else also supports it can still contain wording from the deleted conversation. Correct or forget it in Memory to remove that too.
+
+**Delete a file.** Deleting a file in Files removes it. If you attached it to a conversation as a document, the persona can still use its text there until you delete that conversation too.
+
+**Change a persona.** If you remove a fact or an opinion that you wrote into a persona, the persona can still recall it until you delete the persona.
 
 **Disconnect a chat app.** Your personas can no longer be reached there. We still keep the id, phone number or email address you used there until you delete your account.
 
