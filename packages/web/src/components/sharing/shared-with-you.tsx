@@ -1,16 +1,16 @@
 "use client";
 
-import { useRouter } from "next/navigation";
 import { useTranslations } from "next-intl";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { EpisodicManagerModal } from "@/components/memory/episodic-manager-modal";
 import { useConfirm } from "@/components/providers/confirm-provider";
+import { useNotify } from "@/components/providers/notification-provider";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { unwrap } from "@/lib/api/client";
 import type { components } from "@/lib/api/schema";
 import { useApi } from "@/lib/api/use-api";
-import { inviteWaiting, JOIN_PATH } from "@/lib/persona-invite";
+import { sharingAnswer } from "@/lib/sharing";
 
 export type SharedPersona = components["schemas"]["SharedPersonaOut"];
 
@@ -22,20 +22,28 @@ export type SharedPersona = components["schemas"]["SharedPersonaOut"];
 export function SharedWithYou({
   personas: initial,
 }: {
-  readonly personas: readonly SharedPersona[];
+  /** `null`: the list could not be loaded, which is not the same as an empty one. */
+  readonly personas: readonly SharedPersona[] | null;
 }) {
   const t = useTranslations("sharing");
   const api = useApi();
-  const router = useRouter();
   const confirm = useConfirm();
+  const { notify } = useNotify();
   const [personas, setPersonas] = useState(initial);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState(false);
 
-  // Signing in from an invite link lands on the personas page; go on to the question.
-  useEffect(() => {
-    if (inviteWaiting()) router.replace(JOIN_PATH);
-  }, [router]);
+  async function reload() {
+    setBusy(true);
+    try {
+      const now = await sharingAnswer(api.GET("/v1/shared-personas"));
+      if (now !== null) setPersonas(now ?? []);
+    } catch {
+      // Still not loaded: the section goes on saying so.
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function end(persona: SharedPersona, how: "leave" | "delete") {
     const { name } = persona;
@@ -57,14 +65,18 @@ export function SharedWithYou({
           }),
         );
         setPersonas((all) =>
-          all.map((p) =>
+          (all ?? []).map((p) =>
             p.id === persona.id ? { ...p, active: false, shared_by: null } : p,
           ),
         );
       } else {
         await unwrap(await api.DELETE("/v1/personas/{persona_id}", { params }));
-        setPersonas((all) => all.filter((p) => p.id !== persona.id));
+        setPersonas((all) => (all ?? []).filter((p) => p.id !== persona.id));
       }
+      notify({
+        level: "success",
+        title: t(how === "leave" ? "left" : "deleted", { name }),
+      });
     } catch {
       setProblem(true);
     } finally {
@@ -72,68 +84,86 @@ export function SharedWithYou({
     }
   }
 
-  if (personas.length === 0) return null;
+  function standing(persona: SharedPersona): string {
+    if (!persona.active) return t("ended");
+    const owner = persona.shared_by ?? "";
+    return t(persona.paused ? "sharedByPaused" : "sharedBy", { owner });
+  }
+
+  if (personas?.length === 0) return null;
 
   return (
     <section className="mt-10" data-slot="shared-with-you">
       <h2 className="type-heading">{t("withYou")}</h2>
-      <p className="type-ui mt-1 mb-4 text-muted-foreground">
-        {t("explainWhere")}
-      </p>
-      {problem ? (
-        <p role="alert" className="mb-3 type-ui text-destructive">
-          {t("tryAgain")}
+      {personas?.some((p) => p.active && !p.paused) ? (
+        <p className="type-ui mt-1 text-muted-foreground">
+          {t("explainWhere")}
         </p>
       ) : null}
-      <ul className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-        {personas.map((persona) => (
-          <li key={persona.id}>
-            <Card className="flex h-full flex-col gap-3 p-4">
-              <div className="min-w-0">
-                <h3 className="truncate font-heading font-semibold text-lg">
-                  {persona.name}
-                </h3>
-                <p className="truncate text-muted-foreground text-sm">
-                  {persona.role}
-                </p>
-              </div>
-              <p className="flex-1 text-sm">
-                {persona.active
-                  ? t("sharedBy", { owner: persona.shared_by ?? "" })
-                  : t("ended")}
-              </p>
-              <div className="flex flex-wrap gap-2">
-                <EpisodicManagerModal
-                  personas={[{ id: persona.id, name: persona.name }]}
-                  trigger={
-                    <Button variant="outline" size="sm">
-                      {t("memories")}
+      {/* Always here, so a screen reader hears what is put in it. */}
+      <p role="alert" className="type-ui text-destructive [&:not(:empty)]:mt-3">
+        {personas === null && !busy
+          ? t("listNotLoaded")
+          : problem
+            ? t("tryAgain")
+            : null}
+      </p>
+      {personas === null ? (
+        <Button
+          className="mt-3"
+          variant="outline"
+          disabled={busy}
+          onClick={() => void reload()}
+        >
+          {t("again")}
+        </Button>
+      ) : (
+        <ul className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          {personas.map((persona) => (
+            <li key={persona.id}>
+              <Card className="flex h-full flex-col gap-3 p-4">
+                <div className="min-w-0">
+                  <h3 className="truncate font-heading font-semibold text-lg">
+                    {persona.name}
+                  </h3>
+                  <p className="truncate text-muted-foreground text-sm">
+                    {persona.role}
+                  </p>
+                </div>
+                <p className="flex-1 text-sm">{standing(persona)}</p>
+                <div className="flex flex-wrap gap-2">
+                  <EpisodicManagerModal
+                    personas={[{ id: persona.id, name: persona.name }]}
+                    trigger={
+                      <Button variant="outline" size="sm">
+                        {t("memories")}
+                      </Button>
+                    }
+                  />
+                  {persona.active ? (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={busy}
+                      onClick={() => void end(persona, "leave")}
+                    >
+                      {t("leave")}
                     </Button>
-                  }
-                />
-                {persona.active ? (
+                  ) : null}
                   <Button
-                    variant="outline"
+                    variant="destructive"
                     size="sm"
                     disabled={busy}
-                    onClick={() => void end(persona, "leave")}
+                    onClick={() => void end(persona, "delete")}
                   >
-                    {t("leave")}
+                    {t("delete")}
                   </Button>
-                ) : null}
-                <Button
-                  variant="destructive"
-                  size="sm"
-                  disabled={busy}
-                  onClick={() => void end(persona, "delete")}
-                >
-                  {t("delete")}
-                </Button>
-              </div>
-            </Card>
-          </li>
-        ))}
-      </ul>
+                </div>
+              </Card>
+            </li>
+          ))}
+        </ul>
+      )}
     </section>
   );
 }

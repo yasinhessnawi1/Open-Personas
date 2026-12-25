@@ -8,6 +8,7 @@ import { SharedWithYou } from "@/components/sharing/shared-with-you";
 import { buttonVariants } from "@/components/ui/button";
 import { unwrap } from "@/lib/api";
 import { serverApi } from "@/lib/api/server";
+import { sharingAnswer } from "@/lib/sharing";
 import { cn } from "@/lib/utils";
 
 /**
@@ -41,7 +42,7 @@ export default async function PersonasPage() {
   const [personas, shared] = await Promise.all([
     api.GET("/v1/personas").then(unwrap),
     // A 404 is an api without sharing; the page then says nothing about it.
-    api.GET("/v1/shared-personas"),
+    sharingAnswer(api.GET("/v1/shared-personas")),
   ]);
 
   return (
@@ -76,7 +77,7 @@ export default async function PersonasPage() {
         // R11-B6: search + count + create-tile grid (kit personas.html).
         <PersonaLibrary personas={personas} />
       )}
-      {shared.data ? <SharedWithYou personas={shared.data} /> : null}
+      {shared === undefined ? null : <SharedWithYou personas={shared} />}
     </PageBody>
   );
 }

@@ -2,67 +2,99 @@
 
 import { Trash2, UserPlus, X } from "lucide-react";
 import { useFormatter, useTranslations } from "next-intl";
-import { useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { CopyButton } from "@/components/connectors/steps/copy-button";
 import { useConfirm } from "@/components/providers/confirm-provider";
+import { useNotify } from "@/components/providers/notification-provider";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ApiError, unwrap } from "@/lib/api/client";
 import type { components } from "@/lib/api/schema";
 import { useApi } from "@/lib/api/use-api";
 import { inviteLink } from "@/lib/persona-invite";
+import { sharingAnswer } from "@/lib/sharing";
 import { useProfileName } from "./use-profile-name";
 
-export type PersonaShare = components["schemas"]["PersonaShare"];
+export type PersonaShareState = components["schemas"]["PersonaShareState"];
 
 /**
  * Sharing on the owner's persona page: start, one link per person, who joined and when, and
  * the ways to end it. A member's chats, memories and use are not here because the api never
- * says them.
+ * says them. While sharing is switched off, only what exists is shown, with the ways to end it.
  */
 export function ShareSection({
   personaId,
   personaName,
-  initialShare,
+  initial,
 }: {
   readonly personaId: string;
   readonly personaName: string;
-  readonly initialShare: PersonaShare | null;
+  /** `null`: it could not be loaded, which is not the same as not shared. */
+  readonly initial: PersonaShareState | null;
 }) {
   const t = useTranslations("sharing");
   const format = useFormatter();
   const api = useApi();
   const confirm = useConfirm();
+  const { notify } = useNotify();
   const nameId = useId();
   const [name, setName] = useProfileName();
-  const [share, setShare] = useState(initialShare);
+  /** `undefined`: nothing to show any more. */
+  const [state, setState] = useState<PersonaShareState | null | undefined>(
+    initial,
+  );
   const [link, setLink] = useState<{ id: string; url: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
+  const linkField = useRef<HTMLInputElement>(null);
+  const linkId = link?.id;
   const path = { persona_id: personaId };
   const day = (at: string) =>
     format.dateTime(new Date(at), { dateStyle: "medium" });
+  const moment = (at: string) =>
+    format.dateTime(new Date(at), { dateStyle: "medium", timeStyle: "short" });
 
-  /** Run one change, then show what the api says is true now. */
-  async function change(work: () => Promise<void>) {
+  // A new link is shown once, so it is where the person goes next.
+  useEffect(() => {
+    if (linkId) linkField.current?.focus();
+  }, [linkId]);
+
+  /** Show what the api says is true now. Whether that worked. */
+  async function refresh(): Promise<boolean> {
+    try {
+      const now = await sharingAnswer(
+        api.GET("/v1/personas/{persona_id}/share", { params: { path } }),
+      );
+      if (now === null) return false;
+      setState(now);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function reload() {
+    setBusy(true);
+    const loaded = await refresh();
+    setProblem(loaded ? null : t("shareNotLoaded"));
+    setBusy(false);
+  }
+
+  /** Run one change, then refresh. The two can fail apart, and are told apart. */
+  async function change(work: () => Promise<void>, done?: string) {
     setBusy(true);
     setProblem(null);
+    let failed: string | null = null;
     try {
       await work();
+      if (done) notify({ level: "success", title: done });
     } catch (error) {
       const full = error instanceof ApiError && error.code === "share_limit";
-      setProblem(t(full ? "limitReached" : "tryAgain"));
+      failed = t(full ? "limitReached" : "tryAgain");
     }
-    try {
-      const now = await unwrap(
-        await api.GET("/v1/personas/{persona_id}/share", { params: { path } }),
-      );
-      setShare(now.share);
-    } catch {
-      setProblem(t("tryAgain"));
-    } finally {
-      setBusy(false);
-    }
+    const refreshed = await refresh();
+    setProblem(failed ?? (refreshed ? null : t("notRefreshed")));
+    setBusy(false);
   }
 
   const start = () =>
@@ -99,7 +131,7 @@ export function ShareSection({
         ),
       );
       setLink((shown) => (shown?.id === id ? null : shown));
-    });
+    }, t("inviteCanceled"));
 
   async function remove(id: string, member: string) {
     const ok = await confirm({
@@ -109,14 +141,17 @@ export function ShareSection({
       tone: "danger",
     });
     if (!ok) return;
-    await change(async () => {
-      await unwrap(
-        await api.DELETE(
-          "/v1/personas/{persona_id}/share/members/{membership_id}",
-          { params: { path: { ...path, membership_id: id } } },
-        ),
-      );
-    });
+    await change(
+      async () => {
+        await unwrap(
+          await api.DELETE(
+            "/v1/personas/{persona_id}/share/members/{membership_id}",
+            { params: { path: { ...path, membership_id: id } } },
+          ),
+        );
+      },
+      t("removed", { member, name: personaName }),
+    );
   }
 
   async function stop() {
@@ -127,15 +162,23 @@ export function ShareSection({
       tone: "danger",
     });
     if (!ok) return;
-    await change(async () => {
-      await unwrap(
-        await api.DELETE("/v1/personas/{persona_id}/share", {
-          params: { path },
-        }),
-      );
-      setLink(null);
-    });
+    await change(
+      async () => {
+        await unwrap(
+          await api.DELETE("/v1/personas/{persona_id}/share", {
+            params: { path },
+          }),
+        );
+        setLink(null);
+      },
+      t("stopped", { name: personaName }),
+    );
   }
+
+  if (state === undefined) return null;
+  const share = state?.share ?? null;
+  const url = state?.connector_url;
+  const steps = url ? t("steps", { name: personaName, url }) : null;
 
   return (
     <section
@@ -145,12 +188,15 @@ export function ShareSection({
       <h3 className="type-caption mb-3 text-muted-foreground">
         {t("heading")}
       </h3>
-      {problem ? (
-        <p role="alert" className="mb-3 text-destructive text-sm">
-          {problem}
-        </p>
-      ) : null}
-      {share === null ? (
+      {/* Always here, so a screen reader hears what is put in it. */}
+      <p role="alert" className="text-destructive text-sm [&:not(:empty)]:mb-3">
+        {problem ?? (state === null && !busy ? t("shareNotLoaded") : null)}
+      </p>
+      {state === null ? (
+        <Button variant="outline" disabled={busy} onClick={() => void reload()}>
+          {t("again")}
+        </Button>
+      ) : share === null ? (
         <form
           className="flex flex-col gap-3"
           onSubmit={(event) => {
@@ -177,12 +223,16 @@ export function ShareSection({
         </form>
       ) : (
         <div className="flex flex-col gap-4">
+          {state.paused ? (
+            <p className="text-sm">{t("paused", { name: personaName })}</p>
+          ) : null}
           <p className="text-muted-foreground text-sm">
             {t("sharedAs", { owner: share.owner_name, name: personaName })}
           </p>
-          {share.members.length === 0 ? (
-            <p className="text-sm">{t("nobodyYet")}</p>
-          ) : (
+          <p className="text-muted-foreground text-sm">
+            {t("ownerPages", { name: personaName })}
+          </p>
+          {share.members.length > 0 ? (
             <ul className="flex flex-col gap-2" aria-label={t("members")}>
               {share.members.map((member) => (
                 <li key={member.id} className="flex items-center gap-2 text-sm">
@@ -204,10 +254,15 @@ export function ShareSection({
                 </li>
               ))}
             </ul>
+          ) : (
+            <p className="text-sm">
+              {t(state.paused ? "nobodyJoined" : "nobodyYet")}
+            </p>
           )}
           {link ? (
             <div className="flex flex-col gap-2">
               <Input
+                ref={linkField}
                 readOnly
                 value={link.url}
                 aria-label={t("inviteLink")}
@@ -222,12 +277,25 @@ export function ShareSection({
               {share.invites.map((open) => (
                 <li key={open.id} className="flex items-center gap-2 text-sm">
                   <span className="min-w-0 flex-1 text-muted-foreground">
-                    {t("inviteUntil", { date: day(open.expires_at) })}
+                    <span className="block">
+                      {t("inviteMade", { made: moment(open.created_at) })}
+                    </span>
+                    <span className="block">
+                      {t("inviteUntil", { date: day(open.expires_at) })}
+                    </span>
+                    {open.id === linkId ? (
+                      <span className="block text-foreground">
+                        {t("inviteOnScreen")}
+                      </span>
+                    ) : null}
                   </span>
                   <Button
                     variant="ghost"
                     size="sm"
                     disabled={busy}
+                    aria-label={t("cancelInviteMade", {
+                      made: moment(open.created_at),
+                    })}
                     onClick={() => void cancel(open.id)}
                   >
                     {t("cancelInvite")}
@@ -236,14 +304,29 @@ export function ShareSection({
               ))}
             </ul>
           ) : null}
-          <Button
-            className="gap-1.5"
-            disabled={busy}
-            onClick={() => void invite()}
-          >
-            <UserPlus className="size-4" aria-hidden="true" />
-            {t("createInvite")}
-          </Button>
+          {state.paused ? null : (
+            <>
+              <Button
+                className="gap-1.5"
+                disabled={busy}
+                onClick={() => void invite()}
+              >
+                <UserPlus className="size-4" aria-hidden="true" />
+                {t("createInvite")}
+              </Button>
+              {steps ? (
+                <div className="flex flex-col gap-2 text-sm">
+                  <p>{t("sendSteps", { name: personaName })}</p>
+                  <p className="break-words rounded-md bg-muted p-3">{steps}</p>
+                  <CopyButton value={steps} label={t("copySteps")} />
+                </div>
+              ) : (
+                <p className="text-sm">
+                  {t("connectorOff", { name: personaName })}
+                </p>
+              )}
+            </>
+          )}
           <Button
             variant="outline"
             className="gap-1.5"

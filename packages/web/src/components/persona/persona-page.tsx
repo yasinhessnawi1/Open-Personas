@@ -26,9 +26,10 @@ import {
 import { useConfirm } from "@/components/providers/confirm-provider";
 import { useNotify } from "@/components/providers/notification-provider";
 import {
-  type PersonaShare,
+  type PersonaShareState,
   ShareSection,
 } from "@/components/sharing/share-section";
+import { useSharedDeleteWarning } from "@/components/sharing/use-shared-delete-warning";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { useApi } from "@/lib/api/use-api";
@@ -110,8 +111,8 @@ export function PersonaPage({
   initialVersion?: SaveBase | null;
   /** HG0: a hologram is being made for this persona right now. */
   hologramPending?: boolean;
-  /** Who this persona is shared with; `null` is nobody, `undefined` no sharing here. */
-  share?: PersonaShare | null;
+  /** Its sharing; `null` could not be loaded, `undefined` there is no sharing here. */
+  share?: PersonaShareState | null;
 }) {
   const t = useTranslations("personaPage");
   // next-intl's formatter is pinned to the active locale on both server + client,
@@ -122,6 +123,7 @@ export function PersonaPage({
   const api = useApi();
   const confirm = useConfirm();
   const { notify } = useNotify();
+  const sharedDeleteWarning = useSharedDeleteWarning();
 
   const [identity, setIdentity] = useState(() => readIdentity(initialDoc));
   const [status, setStatus] = useState<SaveStatus>("saved");
@@ -214,14 +216,19 @@ export function PersonaPage({
   }
 
   async function destroy() {
+    setBusy(true);
+    const warning = await sharedDeleteWarning(personaId);
     const ok = await confirm({
       title: t("deleteTitle", { name: identity.name }),
-      description: t("deleteBody", { name: identity.name }),
+      description:
+        `${t("deleteBody", { name: identity.name })} ${warning}`.trim(),
       confirmLabel: t("delete"),
       tone: "danger",
     });
-    if (!ok) return;
-    setBusy(true);
+    if (!ok) {
+      setBusy(false);
+      return;
+    }
     try {
       await api.DELETE("/v1/personas/{persona_id}", {
         params: { path: { persona_id: personaId } },
@@ -462,7 +469,7 @@ export function PersonaPage({
             <ShareSection
               personaId={personaId}
               personaName={identity.name}
-              initialShare={share}
+              initial={share}
             />
           )}
 

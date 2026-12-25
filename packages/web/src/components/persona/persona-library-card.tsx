@@ -17,6 +17,7 @@ import { PersonaAvatar } from "@/components/persona/persona-avatar";
 import type { PersonaCardPersona } from "@/components/persona/persona-card";
 import { useConfirm } from "@/components/providers/confirm-provider";
 import { useNotify } from "@/components/providers/notification-provider";
+import { useSharedDeleteWarning } from "@/components/sharing/use-shared-delete-warning";
 import { buttonVariants } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -72,6 +73,7 @@ export function PersonaLibraryCard({ persona }: PersonaLibraryCardProps) {
   const tc = useTranslations("confirm");
   const tn = useTranslations("notifications");
   const confirm = useConfirm();
+  const sharedDeleteWarning = useSharedDeleteWarning();
   const { notify } = useNotify();
   const router = useRouter();
   const refreshSidebar = useSidebarRefresh();
@@ -153,9 +155,11 @@ export function PersonaLibraryCard({ persona }: PersonaLibraryCardProps) {
 
   async function handleDelete() {
     if (busy) return;
+    const warning = await sharedDeleteWarning(persona.id);
     const ok = await confirm({
       title: tc("deleteTitle", { name: persona.name }),
-      description: t("library.deleteConfirm", { name: persona.name }),
+      description:
+        `${t("library.deleteConfirm", { name: persona.name })} ${warning}`.trim(),
       confirmLabel: tc("delete"),
       tone: "danger",
     });

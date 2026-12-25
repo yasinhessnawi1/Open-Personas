@@ -11,6 +11,7 @@
 import { isValidElement, type ReactElement, type ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { SensitiveDataConsentGate } from "@/components/profile/sensitive-data-consent-gate";
+import { InviteForwarder } from "@/components/sharing/invite-forwarder";
 
 const build = vi.hoisted(() => ({ edition: "cloud" as "cloud" | "community" }));
 
@@ -42,6 +43,11 @@ async function shell(): Promise<ReactElement[]> {
 function gates(tree: ReactElement[]): ReactElement[] {
   return tree.filter((el) => el.type === SensitiveDataConsentGate);
 }
+
+it("goes on to a waiting invite from whichever page the sign-in ended on", async () => {
+  const mounted = (await shell()).filter((el) => el.type === InviteForwarder);
+  expect(mounted).toHaveLength(1);
+});
 
 describe("app shell: the sensitive-data gate", () => {
   it.each([

@@ -2,7 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { useTranslations } from "next-intl";
-import { useEffect, useId, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Spinner } from "@/components/patterns/loading";
 import { useSensitiveDataReady } from "@/components/profile/sensitive-data-consent-gate";
 import { Button } from "@/components/ui/button";
@@ -20,8 +20,12 @@ type State =
   | { step: "loading" }
   | { step: "asking"; token: string; preview: Preview }
   | { step: "joined"; preview: Preview }
+  | { step: "already"; preview: Preview }
   | { step: "declined" }
   | { step: "failed"; message: string };
+
+/** Failures that can pass by themselves, so the same invite is worth another look. */
+const CAN_PASS = new Set(["tryAgain", "tooManyTries"]);
 
 const FAILURES: Record<string, string> = {
   own_invite: "ownInvite",
@@ -36,6 +40,17 @@ function failure(error: unknown): string {
   return (
     FAILURES[error.code] ??
     (error.status === 404 ? "inviteInvalid" : "tryAgain")
+  );
+}
+
+/** What became of the invite. The button that led here is gone, so it takes the focus. */
+function Outcome({ text }: { readonly text: string }) {
+  const line = useRef<HTMLParagraphElement>(null);
+  useEffect(() => line.current?.focus(), []);
+  return (
+    <p ref={line} tabIndex={-1} className="type-body outline-none">
+      {text}
+    </p>
   );
 }
 
@@ -54,29 +69,36 @@ export function JoinPersona() {
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
 
+  const look = useCallback(async (): Promise<State> => {
+    const token = keptInvite();
+    if (!token) return { step: "failed", message: "noInvite" };
+    try {
+      const preview = await unwrap(
+        await api.POST("/v1/persona-invites/look", { body: { token } }),
+      );
+      if (!preview.already_joined) return { step: "asking", token, preview };
+      forgetInvite();
+      return { step: "already", preview };
+    } catch (error) {
+      return { step: "failed", message: failure(error) };
+    }
+  }, [api]);
+
   useEffect(() => {
     let active = true;
-    const token = keptInvite();
     inviteShown();
-    void (async () => {
-      try {
-        if (!token) {
-          setState({ step: "failed", message: "noInvite" });
-          return;
-        }
-        const preview = await unwrap(
-          await api.POST("/v1/persona-invites/look", { body: { token } }),
-        );
-        if (active) setState({ step: "asking", token, preview });
-      } catch (error) {
-        const message = failure(error);
-        if (active) setState({ step: "failed", message });
-      }
-    })();
+    void look().then((found) => {
+      if (active) setState(found);
+    });
     return () => {
       active = false;
     };
-  }, [api]);
+  }, [look]);
+
+  function lookAgain() {
+    setState({ step: "loading" });
+    void look().then(setState);
+  }
 
   async function accept(token: string, preview: Preview) {
     setBusy(true);
@@ -101,21 +123,32 @@ export function JoinPersona() {
     setState({ step: "declined" });
   }
 
+  function outcome(done: Exclude<State, { step: "loading" | "asking" }>) {
+    if (done.step === "failed") return t(done.message);
+    if (done.step === "declined") return t("declined");
+    const { persona_name: persona, shared_by: owner } = done.preview;
+    return done.step === "already"
+      ? t("alreadyJoined", { name: persona })
+      : t("joined", { name: persona, owner });
+  }
+
   if (state.step === "loading") return <Spinner label={t("opening")} />;
 
   if (state.step !== "asking") {
-    const text =
-      state.step === "failed"
-        ? t(state.message)
-        : state.step === "declined"
-          ? t("declined")
-          : t("joined", { name: state.preview.persona_name });
     return (
       <Card className="flex flex-col items-start gap-4 p-5">
-        <output className="type-body">{text}</output>
-        <Button onClick={() => router.push("/personas")}>
-          {t("toPersonas")}
-        </Button>
+        <Outcome text={outcome(state)} />
+        <div className="flex flex-wrap gap-2">
+          {state.step === "failed" && CAN_PASS.has(state.message) ? (
+            <Button onClick={lookAgain}>{t("again")}</Button>
+          ) : null}
+          <Button
+            variant={state.step === "failed" ? "outline" : "default"}
+            onClick={() => router.push("/personas")}
+          >
+            {t("toPersonas")}
+          </Button>
+        </div>
       </Card>
     );
   }
@@ -132,6 +165,7 @@ export function JoinPersona() {
       <ul className="flex list-disc flex-col gap-2 pl-5 type-body">
         <li>{t("explainStored", who)}</li>
         <li>{t("explainOwner", who)}</li>
+        <li>{t("explainPages", who)}</li>
         <li>{t("explainFollows", who)}</li>
         <li>{t("explainEnd", who)}</li>
         <li>{t("explainWhere")}</li>
@@ -155,11 +189,10 @@ export function JoinPersona() {
             onChange={(event) => setName(event.target.value)}
           />
         </div>
-        {problem ? (
-          <p role="alert" className="type-ui text-destructive">
-            {problem}
-          </p>
-        ) : null}
+        {/* Always here, so a screen reader hears what is put in it. */}
+        <p role="alert" className="type-ui text-destructive">
+          {problem}
+        </p>
         <div className="flex flex-wrap justify-end gap-2">
           <Button
             type="button"
