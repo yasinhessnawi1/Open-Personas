@@ -1623,6 +1623,10 @@ class ConversationLoop:
                         )
                     )
                 # Dispatch each call; feed results back; intercept use_skill.
+                # What ``use_skill`` has to tell the model waits until every result of
+                # the round is in: a native provider rejects the request (400) when a
+                # system message stands between two tool results (as in the agentic loop).
+                skill_messages: list[ConversationMessage] = []
                 for call in round_calls:
                     # R9-317: a tool that calls a model (``text_summarize``) is priced
                     # with the turn, through the side-call scope around its dispatch.
@@ -1675,7 +1679,7 @@ class ConversationLoop:
                                 params if isinstance(params, dict) else None,
                             )
                             if composed.message is not None:
-                                tool_messages.append(self._system_message(composed.message))
+                                skill_messages.append(self._system_message(composed.message))
                             if composed.content is not None:
                                 matched_skill_content = composed.content
                                 skill_used = skill_used or name
@@ -1686,11 +1690,12 @@ class ConversationLoop:
                                 spec, str(section), composition, matched_skill_content
                             )
                             if composed.message is not None:
-                                tool_messages.append(self._system_message(composed.message))
+                                skill_messages.append(self._system_message(composed.message))
                             if composed.content is not None:
                                 matched_skill_content = composed.content
                             if composed.record is not None:
                                 skills_invoked.append(composed.record)
+                tool_messages.extend(skill_messages)
                 # One round = one re-prompt-after-dispatch (D-05-11), regardless
                 # of how many tool calls this round contained. The counter bounds
                 # re-generations, not individual dispatches.

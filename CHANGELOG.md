@@ -924,6 +924,10 @@ Per-spec entries are added by the close-out phase of each spec.
   the newest turn and then grow out from under you as avatars and images loaded. It
   now opens at the bottom before anything paints, stays anchored while late content
   arrives, and never moves you once you have scrolled up to read.
+- **A chat reply no longer fails when a persona asks for a skill it already has.** When a
+  model asked for several things at once and one of them was a skill that was already loaded
+  or did not fit, the note about it was sent between the tool results, and some providers
+  refused the whole request. The note now comes after all of them.
 - **A long skill is summarised once instead of cut on every turn.** The built in
   web research skill had been losing a third of itself on every use, and the part
   it lost was its whole rubric for judging sources; an imported skill on a real

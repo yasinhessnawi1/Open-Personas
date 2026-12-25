@@ -40,6 +40,8 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from pathlib import Path
 
+    from persona.schema.conversation import ConversationMessage
+
     _Runner = Callable[..., Awaitable["_Run"]]
 
 _CFG = BackendConfig(provider="anthropic", model="m", api_key=None)  # type: ignore[arg-type]
@@ -60,8 +62,14 @@ class _Consent:
 class _Run:
     """What the model was sent in its last call, and what was recorded."""
 
-    def __init__(self, prompt: str, audit: MemoryAuditLogger, writer: MemoryTurnLogWriter) -> None:
-        self.prompt = prompt
+    def __init__(
+        self,
+        messages: list[ConversationMessage],
+        audit: MemoryAuditLogger,
+        writer: MemoryTurnLogWriter,
+    ) -> None:
+        self.messages = messages
+        self.prompt = "\n".join(str(m.content) for m in messages)
         self.events = [e for e in audit.events if e.store == "skill"]
         self.writer = writer
 
@@ -95,12 +103,16 @@ def _common(
     }
 
 
-async def _chat(skills: list[SkillSpec], calls: list[_Args], consent: object = None) -> _Run:
+async def _turn(
+    skills: list[SkillSpec],
+    rounds: list[ScriptedRound],
+    consent: object = None,
+    *,
+    native_tools: bool = False,
+) -> _Run:
+    """One chat turn whose model plays ``rounds`` and then answers."""
     backend = ScriptedBackend(
-        [
-            *(ScriptedRound(tool_name="use_skill", tool_args=dict(a)) for a in calls),
-            ScriptedRound(text="done"),
-        ]
+        [*rounds, ScriptedRound(text="done")], supports_native_tools=native_tools
     )
     audit, writer = MemoryAuditLogger(), MemoryTurnLogWriter()
     loop = ConversationLoop(
@@ -108,14 +120,18 @@ async def _chat(skills: list[SkillSpec], calls: list[_Args], consent: object = N
         skill_scanner=SkillScanner([]),
         history_manager=ConversationHistoryManager(compact_every=10, keep_recent=5),
         turn_log_writer=writer,
-        max_tool_rounds=len(calls) + 1,
     )
     conversation = Conversation(conversation_id="c1", persona_id="astrid")
     async for _ in loop.turn(conversation, "research X"):
         pass
     messages = backend.last_stream_messages
     assert messages is not None
-    return _Run("\n".join(str(m.content) for m in messages), audit, writer)
+    return _Run(messages, audit, writer)
+
+
+async def _chat(skills: list[SkillSpec], calls: list[_Args], consent: object = None) -> _Run:
+    rounds = [ScriptedRound(tool_name="use_skill", tool_args=dict(a)) for a in calls]
+    return await _turn(skills, rounds, consent)
 
 
 async def _agentic(skills: list[SkillSpec], calls: list[_Args], consent: object = None) -> _Run:
@@ -144,8 +160,7 @@ async def _agentic(skills: list[SkillSpec], calls: list[_Args], consent: object 
     audit = MemoryAuditLogger()
     loop = AgenticLoop(**_common(backend, skills, consent, audit))  # type: ignore[arg-type]
     await loop.run("research X")
-    prompt = "\n".join(str(m.content) for m in backend.chat_contexts[-1])
-    return _Run(prompt, audit, MemoryTurnLogWriter())
+    return _Run(backend.chat_contexts[-1], audit, MemoryTurnLogWriter())
 
 
 _LOOPS = pytest.mark.parametrize("run", [_chat, _agentic])
@@ -333,6 +348,35 @@ async def test_a_section_already_in_the_prompt_is_not_sent_twice(
     out = await run([spec], calls, _Consent(_hash(spec)))
     assert out.prompt.count("THE RUBRIC") == 1
     assert "already loaded above" in out.prompt
+
+
+# --- several calls in one round ----------------------------------------------
+
+
+@pytest.mark.parametrize("told", ["section again", "front page again", "does not fit"])
+@pytest.mark.asyncio
+async def test_what_the_model_is_told_comes_after_every_tool_result_of_the_round(
+    told: str, tmp_path: Path
+) -> None:
+    """A native provider wants the results of one round together, right after its calls."""
+    spec = _skill(tmp_path, {f"s{i}": f"BODY{i} " + "word " * 1900 for i in range(5)})
+    page = {"skill_name": "sk"}
+    s0, s1, s2, s3 = ({**page, "section": f"s{i}"} for i in range(4))
+    asked, message = {
+        "section again": ([page, s0, s0, s1], "Section 's0' of skill 'sk' is already loaded"),
+        "front page again": ([page, page, s0], "Skill 'sk' was not activated"),
+        "does not fit": ([page, s0, s1, s2, s3, s0], "Section 's3' of skill 'sk' was not loaded"),
+    }[told]
+    round_ = ScriptedRound(calls=[("use_skill", dict(args)) for args in asked])
+    out = await _turn([spec], [round_], _Consent(_hash(spec)), native_tools=True)
+
+    [start] = [i for i, m in enumerate(out.messages) if m.tool_calls]
+    issued = [c.call_id for c in out.messages[start].tool_calls or []]
+    after = out.messages[start + 1 :]
+    assert len(issued) == len(asked)
+    assert [m.metadata.get("tool_call_id") for m in after[: len(asked)]] == issued
+    assert {m.role for m in after[len(asked) :]} == {"system"}
+    assert message in str(after[len(asked)].content)
 
 
 @pytest.mark.asyncio
