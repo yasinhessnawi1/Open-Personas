@@ -33,7 +33,7 @@ For any question about your data, or to use any of your rights, write to [[OWNER
 - your personas: their names, descriptions, instructions and settings, and the design of their hologram (the 3D figure that shows them);
 - your conversations: the messages you write and the replies you get;
 - your personas' memory: facts, events and summaries they keep from your conversations, the links between them, and earlier versions of a memory you corrected. The facts and links are shared between your own personas, never with other users;
-- files you upload and files your personas create. We remove the location and camera data (EXIF) from images you upload;
+- files you upload and files your personas create. When you upload a large picture (longer side over 1,568 pixels), we make it smaller, and that removes its location and camera data (EXIF). A smaller picture is kept as you sent it, with any such data in it;
 - tasks, schedules and reminders, with the time zone they run in, the results of runs, and the approvals you give or refuse;
 - the services you connect, the id, phone number or email address you use on a chat app you connect, and the messages a persona reads or sends through them;
 - if you use a persona in Claude, the turns and facts that Claude sends back to be saved (see "Using a persona in Claude").
