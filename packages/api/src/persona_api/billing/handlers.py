@@ -173,11 +173,79 @@ def _apply_scoped(context: WebhookContext, container: Any, write_fn: Callable[[s
             meta_user=meta_uid,
         )
         return  # refuse, zero write
+    _write_as(user_id, write_fn)
+
+
+def _write_as(user_id: str, write_fn: Callable[[str], None]) -> None:
+    """Run ``write_fn`` with the RLS scope set to ``user_id``."""
     token = current_user_id.set(user_id)
     try:
         write_fn(user_id)
     finally:
         current_user_id.reset(token)
+
+
+def _grant_paid(context: WebhookContext, container: Any, write_fn: Callable[[str], None]) -> None:  # noqa: ANN401
+    """Like :func:`_apply_scoped`, for credits that were paid for: no refusal is silent.
+
+    A customer deleted at Stripe is replaced on the user's row (R9-453), and a payment made
+    before that can still arrive naming the old one. It goes to its buyer when Stripe holds
+    our own record of the replacement; otherwise nothing is granted and an ERROR says so.
+
+    The customer is resolved once: asked again, after a replacement in between, the same
+    question would find nobody.
+    """
+    customer_id = str(_field(container, "customer") or "")
+    user_id = (
+        subscription_service.resolve_user_by_customer(
+            context.admin_engine, stripe_customer_id=customer_id
+        )
+        if customer_id
+        else None
+    )
+    if user_id is None:
+        user_id = _buyer_of_a_replaced_customer(context, container, customer_id=customer_id)
+    if user_id is None:
+        _log.error(
+            "stripe webhook: paid credits were not granted, no user matches the payment",
+            event_id=context.event_id,
+        )
+        return
+    if _metadata_user_id(container) not in (None, user_id):
+        _log.error(
+            "stripe webhook: paid credits were not granted, the payment names another user",
+            event_id=context.event_id,
+        )
+        return
+    _write_as(user_id, write_fn)
+
+
+def _buyer_of_a_replaced_customer(
+    context: WebhookContext,
+    container: Any,  # noqa: ANN401
+    *,
+    customer_id: str,
+) -> str | None:
+    """The user whose customer ``customer_id`` was replaced by us, or ``None`` if unproven.
+
+    The payment's stamp alone is not enough. The stamped user's customer of today must carry
+    what we wrote when we made it: this user, in place of this very customer. Only our secret
+    key can write either. A failed read raises, so Stripe delivers the event again.
+    """
+    user_id = _metadata_user_id(container)
+    if not customer_id or user_id is None or context.stripe_client is None:
+        return None
+    # A read, like the resolve above: no write goes through the admin engine.
+    row = subscription_service.get_subscription(context.admin_engine, user_id=user_id)
+    current = str(row.get("stripe_customer_id") or "") if row is not None else ""
+    if not current:
+        return None
+    customer = context.stripe_client.customers.retrieve(current)
+    ours = (
+        _field(customer, "metadata", "user_id") == user_id
+        and _field(customer, "metadata", subscription_service.REPLACES_KEY) == customer_id
+    )
+    return user_id if ours else None
 
 
 # --- the per-event handlers ---------------------------------------------------
@@ -547,7 +615,7 @@ def _grant_topup_invoice(context: WebhookContext, invoice: Any, *, invoice_id: s
             cost_basis="topup_payg",
         )
 
-    _apply_scoped(context, invoice, _write)
+    _grant_paid(context, invoice, _write)
 
 
 def handle_invoice_payment_failed(event: stripe.Event, context: WebhookContext) -> None:
@@ -602,7 +670,7 @@ def handle_payment_intent_succeeded(event: stripe.Event, context: WebhookContext
             cost_basis="topup_payg",
         )
 
-    _apply_scoped(context, pi, _write)
+    _grant_paid(context, pi, _write)
 
 
 def lifecycle_handlers() -> dict[str, Callable[[stripe.Event, WebhookContext], None]]:

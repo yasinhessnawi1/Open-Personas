@@ -22,6 +22,7 @@ import time
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
+from unittest.mock import MagicMock
 
 import pytest
 import stripe
@@ -563,11 +564,36 @@ def test_payment_intent_unknown_customer_is_a_noop(
 ) -> None:
     client, engine, _ = webhook
     _seed(engine, "user_a", _CUS_A, balance=300)
+    _stripe_holds(client, {"user_id": "user_a"})  # user_a's own customer replaced nobody
 
     resp = _post(client, _event("payment_intent.succeeded", _payment_intent(customer="cus_X")))
 
     assert resp.status_code == 200  # type: ignore[attr-defined]
     assert _payg(engine, "user_a") == (0, 0)  # no lot granted
+
+
+def _stripe_holds(client: TestClient, metadata: dict[str, str]) -> None:
+    """A fake Stripe whose every customer carries ``metadata`` (never the network)."""
+    stripe_client = MagicMock()
+    stripe_client.customers.retrieve.return_value = {"metadata": metadata}
+    client.app.state.stripe_gateway._client = stripe_client  # type: ignore[attr-defined]  # noqa: SLF001
+
+
+def test_a_payment_naming_the_replaced_customer_grants_one_lot_to_its_buyer(
+    webhook: tuple[TestClient, Engine, list[str]],
+) -> None:
+    """R9-453: paid before the customer was replaced, delivered after, and delivered again."""
+    client, engine, admin_sql = webhook
+    _seed(engine, "user_a", "cus_new", balance=300)
+    _stripe_holds(client, {"user_id": "user_a", "replaces": "cus_old"})
+    payload = _event("payment_intent.succeeded", _payment_intent(customer="cus_old"))
+
+    for _ in range(3):
+        assert _post(client, payload).status_code == 200  # type: ignore[attr-defined]
+
+    assert _payg(engine, "user_a") == (1, 500)
+    writes = [s for s in admin_sql if s.strip().upper().startswith(("INSERT", "UPDATE", "DELETE"))]
+    assert writes == []
 
 
 def test_payment_intent_without_payg_metadata_is_a_noop(

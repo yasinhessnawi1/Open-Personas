@@ -10,7 +10,7 @@ community / flag-off → 404; the customer is stored on the CALLER's row only.
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -234,6 +234,90 @@ def test_checkout_404_when_billing_disabled(migrated_engine: Engine) -> None:
         "/v1/billing/checkout", headers=_auth("u1"), json={"plan_code": "plus", **_YES}
     )
     assert resp.status_code == 404
+
+
+class _GoneCustomerError(Exception):
+    """What Stripe answers for a customer that was deleted."""
+
+
+class _ForgettingGateway(_FakeGateway):
+    """A fake Stripe where ``deleted`` customers were deleted by hand (R9-453)."""
+
+    def __init__(self, *, deleted: set[str]) -> None:
+        super().__init__()
+        self.deleted = deleted
+        self.replaced: list[str | None] = []
+
+    def create_customer(
+        self, *, user_id: str, email: str | None, replaces: str | None = None
+    ) -> str:
+        self.replaced.append(replaces)
+        first = super().create_customer(user_id=user_id, email=email)
+        return first if replaces is None else f"{first}_after_{replaces}"
+
+    def customer_was_deleted(self, *, customer_id: str, error: Exception) -> bool:
+        return isinstance(error, _GoneCustomerError) and customer_id in self.deleted
+
+    def create_subscription_checkout(self, **kwargs: Any) -> str:  # noqa: ANN401
+        if kwargs["customer_id"] in self.deleted:
+            raise _GoneCustomerError
+        return super().create_subscription_checkout(**kwargs)
+
+
+def test_a_customer_deleted_at_stripe_is_replaced_at_the_next_checkout(
+    migrated_engine: Engine,
+) -> None:
+    """R9-453: the row forgets the deleted customer and the plan that ended with it."""
+    gateway = _ForgettingGateway(deleted={"cus_old"})
+    client = _make_client(migrated_engine, gateway=gateway)
+    for uid in ("u1", "u2"):
+        _seed_user(migrated_engine, uid)
+        with migrated_engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO subscription (user_id, plan_code, status, stripe_customer_id, "
+                    "stripe_subscription_id, current_period_start, current_period_end) "
+                    "VALUES (:u, 'plus', 'active', :c, :s, now(), now())"
+                ),
+                {"u": uid, "c": "cus_old" if uid == "u1" else "cus_u2", "s": f"sub_{uid}"},
+            )
+
+    answers = [
+        client.post("/v1/billing/checkout", headers=_auth("u1"), json={"plan_code": "plus", **_YES})
+        for _ in range(2)
+    ]
+
+    assert [a.status_code for a in answers] == [200, 200]
+    assert gateway.replaced == ["cus_old"]  # one new customer, reused by the second checkout
+    assert [c["customer_id"] for c in gateway.checkout_calls] == ["cus_u1_after_cus_old"] * 2
+    with migrated_engine.begin() as conn:
+        rows = conn.execute(
+            text(
+                "SELECT stripe_customer_id, plan_code, status, stripe_subscription_id, "
+                "current_period_end IS NULL FROM subscription ORDER BY user_id"
+            )
+        ).all()
+    assert [tuple(r) for r in rows] == [
+        ("cus_u1_after_cus_old", "free", "canceled", None, True),
+        ("cus_u2", "plus", "active", "sub_u2", False),
+    ]
+
+
+def test_a_customer_already_replaced_by_another_request_is_kept(migrated_engine: Engine) -> None:
+    gateway = _ForgettingGateway(deleted={"cus_old"})
+    _seed_user(migrated_engine, "u1")
+    subscription_service.ensure_subscription(migrated_engine, user_id="u1")
+    subscription_service.set_stripe_customer(migrated_engine, user_id="u1", customer_id="cus_newer")
+
+    kept = subscription_service.set_replacement_customer(
+        migrated_engine,
+        user_id="u1",
+        email=None,
+        deleted_customer_id="cus_old",
+        gateway=gateway,  # type: ignore[arg-type]
+    )
+
+    assert kept == "cus_newer"
 
 
 def test_checkout_is_scoped_to_the_caller(migrated_engine: Engine) -> None:

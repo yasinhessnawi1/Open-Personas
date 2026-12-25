@@ -1,7 +1,7 @@
 """An editor save serialises on the persona row with every other writer, on Postgres (R9-359).
 
 ``update_persona`` reads the stored YAML (for the voice memory merge) and writes the editor's
-document in one transaction holding ``SELECT ... FOR UPDATE`` on the row
+document in one transaction holding ``SELECT ... FOR NO KEY UPDATE`` on the row
 (``persona_service.lock_persona_yaml``). These hold that row lock in a second connection,
 commit a voice write meanwhile, and run the save in a thread on the non-superuser RLS engine.
 The assertions are on the durable YAML: a slow thread makes a test pass trivially, never fail.
@@ -22,6 +22,7 @@ from persona_api.middleware.rls_context import current_user_id, make_rls_engine
 from persona_api.services import persona_service
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import OperationalError
 
 pytestmark = pytest.mark.integration
 
@@ -156,6 +157,44 @@ def test_a_voice_set_while_the_editor_saves_stays_remembered(
         "elevenlabs": "e-fresh",
         "openai": "o-picked",
     }
+
+
+def test_a_new_conversation_does_not_wait_for_a_save(
+    migrated_engine: Engine, app_engine: Engine
+) -> None:
+    """R9-364: the save's lock lets the persona's children in; ``FOR UPDATE`` held them up."""
+    token = current_user_id.set(_OWNER)
+    try:
+        with app_engine.begin() as saving, migrated_engine.begin() as other:
+            assert persona_service.lock_persona_row(saving, _PERSONA) is not None
+            other.execute(text("SET LOCAL lock_timeout = '2s'"))
+            other.execute(
+                text(
+                    "INSERT INTO conversations (id, owner_id, persona_id) "
+                    "VALUES ('conv_during_save', :u, :p)"
+                ),
+                {"u": _OWNER, "p": _PERSONA},
+            )
+    finally:
+        current_user_id.reset(token)
+
+
+@pytest.mark.parametrize("wanted", ["FOR NO KEY UPDATE", "FOR UPDATE"])
+def test_another_writer_and_a_delete_still_wait_for_a_save(
+    migrated_engine: Engine, app_engine: Engine, wanted: str
+) -> None:
+    """The first is what every YAML writer takes, the second what a delete or an erasure does."""
+    token = current_user_id.set(_OWNER)
+    try:
+        with app_engine.begin() as saving, migrated_engine.connect() as other:
+            assert persona_service.lock_persona_row(saving, _PERSONA) is not None
+            with pytest.raises(OperationalError, match="could not obtain lock"):
+                other.execute(
+                    text(f"SELECT id FROM personas WHERE id = :p {wanted} NOWAIT"),  # noqa: S608
+                    {"p": _PERSONA},
+                )
+    finally:
+        current_user_id.reset(token)
 
 
 def test_another_owner_cannot_save_the_persona(migrated_engine: Engine, app_engine: Engine) -> None:

@@ -201,26 +201,51 @@ class StripeGateway:
 
     # --- T2b: checkout (subscribe) + customer portal + Stripe Tax --------------
 
-    def create_customer(self, *, user_id: str, email: str | None) -> str:
+    def create_customer(
+        self, *, user_id: str, email: str | None, replaces: str | None = None
+    ) -> str:
         """Create a Stripe customer for ``user_id`` and return its id (Spec M4, T2b).
 
         Idempotent on ``customer:{user_id}`` (Stripe request idempotency) so two
         concurrent first-checkouts never mint duplicate customers — both get the SAME
         customer id. The caller persists it on ``subscription.stripe_customer_id`` and
         reuses it thereafter (create-or-fetch).
+
+        ``replaces`` is the deleted customer this one stands in for (R9-453). It is part of
+        the idempotency key: under the plain key Stripe would answer with the deleted
+        customer again for as long as it remembers the first request. It is also kept in the
+        new customer's metadata: a payment that still names the deleted one is matched to its
+        buyer by it (``handlers._buyer_of_a_replaced_customer``).
         """
         # ``email`` is omitted (not passed as None) when absent — Stripe wants it absent,
         # not null. The annotation is a string under ``from __future__ import annotations``
         # (no runtime ``stripe`` import — the SDK stays lazy); mypy reads it via the
         # TYPE_CHECKING import.
         params: stripe.params.CustomerCreateParams = {"metadata": {"user_id": user_id}}
+        if replaces is not None:
+            from persona_api.services.subscription_service import REPLACES_KEY  # noqa: PLC0415
+
+            params["metadata"] = {"user_id": user_id, REPLACES_KEY: replaces}
         if email is not None:
             params["email"] = email
         customer = self._client.customers.create(
             params=params,
-            options={"idempotency_key": f"customer:{user_id}"},
+            options={
+                "idempotency_key": f"customer:{user_id}"
+                if replaces is None
+                else f"customer:{user_id}:replaces:{replaces}"
+            },
         )
         return customer.id
+
+    def customer_was_deleted(self, *, customer_id: str, error: Exception) -> bool:
+        """Whether ``error`` came from a customer that was deleted at Stripe (R9-453).
+
+        The error alone does not say it: a missing Price, or a key for the wrong mode, gets
+        the same code. So Stripe is asked for the customer, and only its "deleted" counts.
+        Any other error is ``False`` without a call; an SDK error while asking propagates.
+        """
+        return _is_resource_missing(error) and _is_deleted_customer(self._client, customer_id)
 
     def create_subscription_checkout(
         self,

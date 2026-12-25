@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from sqlalchemy import select, text, update
+from sqlalchemy import case, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from persona_api.db.models import subscription as _sub_t
@@ -31,6 +31,7 @@ __all__ = [
     "resolve_stripe_customer",
     "resolve_user_by_customer",
     "set_auto_topup",
+    "set_replacement_customer",
     "set_stripe_customer",
     "store_subscription_state",
 ]
@@ -120,6 +121,60 @@ def resolve_stripe_customer(
         return str(existing)
     customer_id = gateway.create_customer(user_id=user_id, email=email)
     return set_stripe_customer(rls_engine, user_id=user_id, customer_id=customer_id)
+
+
+#: The Stripe customer metadata key naming the deleted customer a new one stands in for.
+REPLACES_KEY = "replaces"
+
+
+def set_replacement_customer(
+    rls_engine: Engine,
+    *,
+    user_id: str,
+    email: str | None,
+    deleted_customer_id: str,
+    gateway: StripeGateway,
+) -> str:
+    """Give the caller a new Stripe customer for one deleted at Stripe; return its id (R9-453).
+
+    Call it only once Stripe itself has said that ``deleted_customer_id`` is deleted.
+
+    Stripe ends a customer's subscriptions with the customer, so the row goes to free in the
+    same write. It cannot wait for the webhook that says so: that one names the old customer,
+    which no row holds any more, and the paid plan would stay for good.
+
+    The write lands only while the row still names the deleted customer, and two calls at once
+    get the same new customer from Stripe, so both return the one id that is stored.
+    """
+    customer_id = gateway.create_customer(
+        user_id=user_id, email=email, replaces=deleted_customer_id
+    )
+    with rls_engine.begin() as conn:
+        conn.execute(
+            update(_sub_t)
+            .where(
+                _sub_t.c.user_id == user_id,
+                _sub_t.c.stripe_customer_id == deleted_customer_id,
+            )
+            .values(
+                stripe_customer_id=customer_id,
+                plan_code="free",
+                # A row that never had a subscription keeps its default status.
+                status=case(
+                    (_sub_t.c.stripe_subscription_id.is_not(None), "canceled"),
+                    else_=_sub_t.c.status,
+                ),
+                stripe_subscription_id=None,
+                current_period_start=None,
+                current_period_end=None,
+                cancel_at_period_end=False,
+                updated_at=text("now()"),
+            )
+        )
+        stored = conn.execute(
+            select(_sub_t.c.stripe_customer_id).where(_sub_t.c.user_id == user_id)
+        ).scalar_one()
+    return str(stored)
 
 
 # --- T3b: webhook resolution (READ-ONLY, admin engine) + lifecycle writes (RLS engine) -----
