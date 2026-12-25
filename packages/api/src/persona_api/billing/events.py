@@ -11,7 +11,7 @@ a 4xx makes Stripe retry forever.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from persona.logging import get_logger
@@ -45,9 +45,12 @@ class WebhookContext:
     admin_engine: Engine
     credits_policy: CreditsPolicy
     config: APIConfig
-    # R9-284 T9 (review M4): the Stripe client, to cancel a subscription made for an erased
-    # account's Customer. ``None`` where a caller has none (it then only skips that guard).
+    # The Stripe client: a subscription event stores what Stripe says now (R9-395), and a
+    # subscription made for an erased account's Customer is cancelled (R9-284 T9, review M4).
+    # ``None`` where a caller has none: that guard is skipped, a subscription event raises.
     stripe_client: Any = None
+    # The event being applied, for a log line that must be found again. The dispatcher sets it.
+    event_id: str = ""
 
 
 # A handler applies one verified event: ``(event, context) -> None``. It reads
@@ -82,7 +85,7 @@ class EventDispatcher:
             )
             return False
         _log.info("dispatching stripe event", event_type=event.type, event_id=event.id)
-        handler(event, context)
+        handler(event, replace(context, event_id=event.id))
         return True
 
 

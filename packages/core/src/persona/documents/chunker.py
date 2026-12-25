@@ -43,9 +43,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from pydantic import BaseModel, ConfigDict, Field
-
-from persona.schema.documents import DocumentChunk, make_document_chunk_id
+from persona.schema.documents import DocumentChunk, DocumentSection, make_document_chunk_id
 from persona.skills import count_tokens
 
 __all__ = [
@@ -61,31 +59,8 @@ DEFAULT_CHUNK_SIZE_TOKENS: int = 512
 #: Default overlap between adjacent chunks within a section.
 DEFAULT_OVERLAP_TOKENS: int = 64
 
-
-class DocumentSection(BaseModel):
-    """A parser-emitted natural-boundary unit of document text.
-
-    Parsers (T06–T10) emit a list of these representing the document's
-    structural shape: one section per paragraph for prose, per sheet for
-    spreadsheets, per page for PDFs (or a finer granularity where the
-    parser can infer it). The chunker uses the metadata to stamp each
-    resulting :class:`DocumentChunk` so retrieved chunks can cite their
-    source location.
-
-    Attributes:
-        text: The section's textual content.
-        page: 1-indexed page number, when applicable (PDF, docx).
-        section: Heading path or section identifier ("3.2 Methodology"),
-            when applicable (prose).
-        sheet: Sheet name, when applicable (XLSX).
-    """
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    text: str
-    page: int | None = Field(default=None, ge=1)
-    section: str | None = None
-    sheet: str | None = None
+#: How far ahead the character split looks for one token. Ordinary text has about four.
+_MAX_CHARS_PER_TOKEN: int = 16
 
 
 def chunk_document(
@@ -291,9 +266,12 @@ def _split_chars_with_overlap(
 
 
 def _binary_find_char_end(text: str, start: int, *, chunk_size_tokens: int) -> int:
-    """Find largest ``end`` such that ``count_tokens(text[start:end])`` ≤ cap."""
-    n = len(text)
-    lo, hi = start + 1, n
+    """Find largest ``end`` such that ``count_tokens(text[start:end])`` ≤ cap.
+
+    Looks at most :data:`_MAX_CHARS_PER_TOKEN` characters per token ahead, so the time for
+    a long text without a space grows with its length and not with the square of it.
+    """
+    lo, hi = start + 1, min(len(text), start + chunk_size_tokens * _MAX_CHARS_PER_TOKEN)
     while lo < hi:
         mid = (lo + hi + 1) // 2
         if count_tokens(text[start:mid]) <= chunk_size_tokens:

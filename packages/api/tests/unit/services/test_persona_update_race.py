@@ -5,8 +5,8 @@
 with no lock between them. A ``set_voice`` or another save that committed in between was
 then overwritten from the older read: the voice memory it recorded was lost, and of two
 saves at once the one that committed first could win. The read now goes through
-``persona_service.lock_persona_yaml`` (``BEGIN IMMEDIATE`` on SQLite, ``FOR UPDATE`` on
-Postgres) in the same transaction as the write.
+``persona_service.lock_persona_yaml`` (``BEGIN IMMEDIATE`` on SQLite, ``FOR NO KEY
+UPDATE`` on Postgres) in the same transaction as the write.
 
 The voice memory is not the editor's to write: the editor has no control for it and sends
 back whatever map it loaded, so the stored entries win over the editor's for every provider

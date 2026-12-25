@@ -7,6 +7,7 @@ import { useFormatter, useTranslations } from "next-intl";
 import { useCallback, useState } from "react";
 import { startChat, startVoice } from "@/app/actions";
 import {
+  type NewTaskAction,
   NewTaskDialog,
   type NewTaskPersona,
 } from "@/components/activity/new-task-dialog";
@@ -98,7 +99,7 @@ export function PersonaPage({
   memoryCount: number;
   createdAt: string | null;
   initialArtifacts: ArtifactListResponse;
-  newTaskAction: (formData: FormData) => void | Promise<void>;
+  newTaskAction: NewTaskAction;
   /** R9-359: the YAML and `updated_at` this page loaded. Each save sends the
    * stamp of the version it edits, so a save over a change made elsewhere
    * (a tool allowed in chat, a new voice) is refused, not applied. */

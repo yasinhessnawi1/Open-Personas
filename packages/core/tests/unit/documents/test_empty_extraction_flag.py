@@ -6,12 +6,7 @@ and per-format empty-extraction discipline:
 - **Non-PDF formats** (txt/md/code/csv/docx/xlsx): an empty-from-non-empty
   file raises :class:`~persona.documents.errors.CorruptDocumentError` with
   ``reason="empty_after_decode"`` — the criterion #8 binary.
-- **PDF**: the empty-extraction sets the
-  :data:`~persona.documents.parsers.FLAG_NO_TEXT_LAYER` flag AND sets
-  :attr:`~persona.documents.parsers.ParseResult.needs_vision_handoff` to
-  ``True``. The vision-handoff TRIGGER is T21's substance (sequenced LAST,
-  gated on Spec 13). T11 asserts the **flag is SET**, NOT the handoff is
-  invoked.
+- **PDF**: a scan raises the same error with ``reason="scan"``.
 
 Also tests the dispatcher's own surface:
 - :class:`~persona.documents.errors.UnsupportedFormatError` for unknown
@@ -33,11 +28,7 @@ from persona.documents.errors import (
     CorruptDocumentError,
     UnsupportedFormatError,
 )
-from persona.documents.parsers import (
-    FLAG_NO_TEXT_LAYER,
-    SUPPORTED_EXTENSIONS,
-    parse_document,
-)
+from persona.documents.parsers import SUPPORTED_EXTENSIONS, parse_document
 
 
 class TestDispatchTable:
@@ -96,9 +87,9 @@ class TestLazyImportDiscipline:
 
         importlib.reload(persona.documents.parsers)
         source = Path(persona.documents.parsers.__file__).read_text()
-        # The __init__ never imports pypdf/openpyxl/docx/pypdfium2 at module
-        # level — guards the import graph.
-        for forbidden in ("import pypdf", "import openpyxl", "import docx", "import pypdfium2"):
+        # The __init__ never imports pypdf/openpyxl/docx at module level: this
+        # guards the import graph.
+        for forbidden in ("import pypdf", "import openpyxl", "import docx"):
             assert forbidden not in source, (
                 f"parsers.__init__ has a top-level {forbidden!r} — breaks "
                 "D-14-X-documents-extra lazy-import discipline"
@@ -143,11 +134,8 @@ class TestLazyImportDiscipline:
 class TestEmptyExtractionPerFormat:
     """Criterion #8 binary: empty extraction from non-empty file is flagged.
 
-    For non-PDF formats, "flagged" means ``CorruptDocumentError`` with
-    ``reason="empty_after_decode"`` at the parser boundary. For PDFs, the
-    rule is different per the user's T11 framing note: PDF empty-extraction
-    asserts the FLAG IS SET (FLAG_NO_TEXT_LAYER + needs_vision_handoff=True),
-    NOT the vision handoff trigger. The handoff is T21's substance.
+    "Flagged" means ``CorruptDocumentError`` at the parser boundary, with
+    ``reason="empty_after_decode"``, and for a PDF ``reason="scan"``.
     """
 
     @pytest.mark.parametrize("extension", [".txt", ".md", ".py"])
@@ -186,18 +174,12 @@ class TestEmptyExtractionPerFormat:
             parse_document(path)
         assert excinfo.value.context["reason"] == "empty_after_decode"
 
-    def test_pdf_empty_extraction_sets_flag_not_handoff_trigger(self) -> None:
-        # Per the user's T11 framing note: PDF empty-extraction asserts the
-        # FLAG IS SET, NOT the vision handoff trigger. The trigger is T21.
-        # The scanned-like fixture has <50 chars/page → triggers the flag.
-        result = parse_document(
-            Path(__file__).resolve().parents[2] / "fixtures" / "documents" / "scanned-like.pdf"
-        )
-        # FLAG IS SET.
-        assert FLAG_NO_TEXT_LAYER in result.flags
-        # needs_vision_handoff is the structural plumbing T21 consumes —
-        # set, but the actual vision dispatch is T21's substance.
-        assert result.needs_vision_handoff is True
+    def test_a_pdf_that_is_a_scan_raises_scan(self) -> None:
+        # Each page is a picture, with the number of the page as its only text.
+        fixtures = Path(__file__).resolve().parents[2] / "fixtures" / "documents"
+        with pytest.raises(CorruptDocumentError) as excinfo:
+            parse_document(fixtures / "scanned-like.pdf")
+        assert excinfo.value.context["reason"] == "scan"
 
 
 class TestDispatchToCorrectParser:

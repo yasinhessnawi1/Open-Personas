@@ -22,7 +22,7 @@ __all__ = ["ExtractionFailure", "ExtractionOutputError"]
 class ExtractionFailure(StrEnum):
     """Why the extractor's output could not be used."""
 
-    #: The reply was empty or was not JSON.
+    #: The reply was empty, was not JSON, or was JSON with its content outside a candidates list.
     UNPARSEABLE = "unparseable"
     #: The reply was not JSON and the call spent its whole output cap: it was cut off.
     CUT_OFF = "cut_off"

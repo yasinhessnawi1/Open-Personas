@@ -218,6 +218,20 @@ describe("ApprovalCard", () => {
     ).toBeTruthy();
   });
 
+  it("does not call a declined action done when no worker runs (R9-363)", () => {
+    const { getByText } = renderCard({
+      outcome: "deny",
+      status: "denied",
+      note: "declined_no_worker",
+    });
+    expect(getByText("Denied.")).toBeTruthy();
+    expect(
+      getByText(
+        "Your answer is saved, and the task will carry on once background work is running again.",
+      ),
+    ).toBeTruthy();
+  });
+
   it("adds nothing for an approval whose task carried straight on", () => {
     const { container } = renderCard({
       outcome: "approve",

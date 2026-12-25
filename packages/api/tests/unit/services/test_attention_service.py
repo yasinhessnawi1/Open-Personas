@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from persona.approvals import ActionProposal
-from persona.tasks import Contract, Task, TaskState, WaitKind
+from persona.tasks import Contract, Task, TaskCheckpoint, TaskState, WaitKind
 from persona.tools import ActionCategory
 from persona_api.approvals.store import ApprovalStore
 from persona_api.db.community import (
@@ -40,7 +40,7 @@ from persona_api.services.attention_service import (
 )
 from persona_api.tasks.continuation import TaskContinuation
 from persona_api.tasks.store import CheckpointStore, TaskStore
-from sqlalchemy import insert
+from sqlalchemy import insert, update
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -193,6 +193,87 @@ def test_a_dead_lettered_task_is_an_offer_with_the_dead_jobs_real_cause(seeded: 
     assert dead.detail == _DEAD_CAUSE
     assert dead.actions == ("pickup", "cancel")
     assert TaskStore(seeded).get(_OWNER, "t_dead").state is TaskState.WAITING
+
+
+def _leg_after(engine: Engine, key: str, state: str, error: str | None = None) -> None:
+    """The leg that came after ``t1``'s first one."""
+    with engine.begin() as conn:
+        conn.execute(update(jobs_t).values(created_at=_NOW - timedelta(hours=1)))
+        conn.execute(
+            insert(jobs_t).values(
+                id="job-later",
+                type="task_leg",
+                owner_id=_OWNER,
+                payload={"task_id": "t1", "predecessor_seq": None},
+                idempotency_key=key,
+                state=state,
+                attempt=1,
+                max_attempts=5,
+                last_error=error,
+                created_at=_NOW,
+            )
+        )
+
+
+def _asks(engine: Engine, question: str) -> None:
+    """The picked-up leg of ``t1`` ends on a question and parks the task on it."""
+    store = TaskStore(engine)
+    CheckpointStore(engine).append(
+        store.resume(_OWNER, "t1", now=_NOW),
+        TaskCheckpoint(
+            task_id="t1",
+            leg_id="t1:leg:0",
+            checkpoint_seq=0,
+            open_questions=(question,),
+            updated_at=_NOW,
+        ),
+        spend={},
+        now=_NOW,
+    )
+    store.begin_wait(_OWNER, "t1", WaitKind.ON_USER, now=_NOW)
+
+
+@pytest.fixture
+def stuck(engine: Engine) -> Engine:
+    """``t1``: its first leg died and the task was parked for it."""
+    _task(TaskStore(engine), "t1", "book the dentist")
+    _dead_job(engine, "t1")
+    _continuation(engine).react_to_dead_leg(_OWNER, "t1", _DEAD_CAUSE, now=_NOW, job_id="job-t1")
+    return engine
+
+
+def _shown(engine: Engine) -> tuple[AttentionReason, str, tuple[str, ...]]:
+    (item,) = list_attention(engine, owner_id=_OWNER, now=_NOW)
+    return item.reason, item.detail, item.actions
+
+
+def test_a_question_is_not_hidden_by_an_older_failure(stuck: Engine) -> None:
+    """The old dead job stayed the reason for a day, and with it the Reply button was gone."""
+    _leg_after(stuck, "task:t1:after:init:retry:1", "succeeded")
+    _asks(stuck, "Which dentist?")
+
+    assert _shown(stuck) == (AttentionReason.QUESTION, "Which dentist?", ("reply", "cancel"))
+
+
+def test_a_question_whose_own_leg_died_after_saving_it_is_still_asked(stuck: Engine) -> None:
+    _leg_after(stuck, "task:t1:after:init:retry:1", "dead", "the queue was away")
+    _asks(stuck, "Which dentist?")
+
+    assert _shown(stuck) == (AttentionReason.QUESTION, "Which dentist?", ("reply", "cancel"))
+
+
+def test_a_failure_after_the_answer_is_shown_instead_of_the_question(stuck: Engine) -> None:
+    """The answer is in and the leg it started died: asking again would be wrong."""
+    _asks(stuck, "Which dentist?")
+    _leg_after(stuck, "task:t1:after:0", "dead", "the model was away")
+
+    assert _shown(stuck) == (AttentionReason.STUCK, "the model was away", ("pickup", "cancel"))
+
+
+def test_an_older_failure_is_not_the_reason_of_a_later_wait(stuck: Engine) -> None:
+    _leg_after(stuck, "task:t1:after:init:retry:1", "succeeded")
+
+    assert _shown(stuck) == (AttentionReason.WAITING, "", ("reply", "pickup", "cancel"))
 
 
 def test_a_plain_waiting_task_offers_reply_pickup_and_cancel(seeded: Engine) -> None:

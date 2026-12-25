@@ -16,10 +16,13 @@ import json
 import time
 from unittest.mock import MagicMock
 
+import pytest
+import stripe
 from fastapi.testclient import TestClient
 from persona_api.app import create_app
 from persona_api.billing import EventDispatcher
 from persona_api.config import APIConfig, Edition
+from persona_api.errors import SubscriptionSyncError
 
 _DB = "postgresql+psycopg://super@localhost/persona_shell"
 _APP_DB = "postgresql+psycopg://persona_app@localhost/persona_shell"
@@ -136,6 +139,23 @@ def test_unknown_event_type_is_200_noop() -> None:
 
     assert resp.status_code == 200  # never 4xx an unhandled type (Stripe would retry forever)
     handler.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [stripe.APIConnectionError("stripe is down"), SubscriptionSyncError("the row kept changing")],
+    ids=["stripe-error", "domain-error"],
+)
+def test_a_failing_handler_answers_500_so_stripe_sends_the_event_again(
+    failure: Exception,
+) -> None:
+    """R9-395: a subscription event reads Stripe; a read that fails must not lose the event."""
+    app = _make_client(handler=MagicMock(side_effect=failure)).app
+    payload = _event("evt_failed")
+
+    resp = _post(TestClient(app, raise_server_exceptions=False), payload, sig=_sign(payload))
+
+    assert resp.status_code == 500
 
 
 def test_replay_passes_the_same_event_id_through() -> None:

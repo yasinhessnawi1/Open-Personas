@@ -14,6 +14,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NewTaskDialog } from "@/components/activity/new-task-dialog";
 import { CreateReminderDialog } from "@/components/schedule/create-reminder-dialog";
 import messages from "@/i18n/messages/en.json";
+import { ApiError } from "@/lib/api/client";
 
 const push = vi.hoisted(() => vi.fn());
 const createSchedule = vi.hoisted(() =>
@@ -207,6 +208,73 @@ describe("the task hand-off dialog", () => {
     // Ten is what the create schemas take; the eleventh and twelfth never leave the browser.
     await waitFor(() => expect(uploadTaskAttachment).toHaveBeenCalledTimes(10));
     await waitFor(() => expect(attachButton()).toBeDisabled());
+  });
+
+  it("says why a file did not upload, and what to do", async () => {
+    uploadTaskAttachment.mockRejectedValue(
+      new ApiError(
+        422,
+        {
+          detail: {
+            error: "attachment_validation_error",
+            context: { reason: "oversize" },
+          },
+        },
+        { limit: null, remaining: null, reset: null, retryAfter: null },
+      ),
+    );
+    open();
+    await pickPersona();
+    fireEvent.change(attachButton(), { target: { files: [aFile()] } });
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(
+      "brief.md is over the 20.0 MB upload limit. Attach a smaller copy",
+    );
+    expect(alert).toHaveClass("wrap-anywhere"); // the name can be one long word
+  });
+
+  it("uploads documents one after another, and goes on after one that fails", async () => {
+    const settle: Record<string, (failed?: Error) => void> = {};
+    uploadTaskAttachment.mockImplementation(
+      (_persona: string, file: File) =>
+        new Promise<typeof REF>((resolve, reject) => {
+          settle[file.name] = (failed) =>
+            failed
+              ? reject(failed)
+              : resolve({ ...REF, ref: `uploads/${file.name}` });
+        }),
+    );
+    const sent = () =>
+      uploadTaskAttachment.mock.calls.map(([, file]) => (file as File).name);
+    open();
+    await pickPersona();
+    fireEvent.change(attachButton(), {
+      target: {
+        files: [aFile("a.md"), aFile("b.md"), aFile("c.md"), aFile("d.md")],
+      },
+    });
+
+    await waitFor(() => expect(sent()).toEqual(["a.md"]));
+    // One that is taken off the list while it waits is not sent.
+    fireEvent.click(screen.getByRole("button", { name: "Remove c.md" }));
+    settle["a.md"](new Error("upload network failure"));
+    await waitFor(() => expect(sent()).toEqual(["a.md", "b.md"]));
+    settle["b.md"]();
+    await waitFor(() => expect(sent()).toEqual(["a.md", "b.md", "d.md"]));
+    settle["d.md"]();
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "The connection was lost before a.md was uploaded",
+    );
+    const hidden = document.querySelector<HTMLInputElement>(
+      'input[name="attachments"]',
+    );
+    await waitFor(() =>
+      expect(
+        JSON.parse(hidden?.value ?? "[]").map((a: typeof REF) => a.ref),
+      ).toEqual(["uploads/b.md", "uploads/d.md"]),
+    );
   });
 
   it("holds the hand-off while a file is still going up", async () => {

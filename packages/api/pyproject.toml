@@ -10,7 +10,7 @@ requires-python = ">=3.11"
 license = "PolyForm-Noncommercial-1.0.0"
 license-files = ["LICENSE"]
 dependencies = [
-    "persona-core[postgres]",
+    "persona-core[documents,postgres]",
     "persona-runtime",
     "fastapi>=0.111,<1",
     "uvicorn[standard]>=0.30,<1",
@@ -19,7 +19,7 @@ dependencies = [
     # Spec 13 T10b — Pillow for image downscale + EXIF strip.
     # ``persona-api``-only per D-13-X-pillow (HPND license; ``persona-core``
     # stays Apache-2.0 clean). Used by services/image_service::_maybe_downscale.
-    "pillow>=11,<12",
+    "pillow>=13.0,<14",
     # Spec 12 T08/T09 — HostedSandbox (E2B Code Interpreter SDK, D-12-12
     # substrate) backs the production `code_execution` tool. DIRECT dep, not an
     # optional extra: persona-api is the hosted service, the only thing that
@@ -35,7 +35,7 @@ dependencies = [
     # credential encryption-at-rest. Promoted from a transitive of
     # python-jose[cryptography] to a DIRECT dep (we use it directly now);
     # already resolved in uv.lock, so this pulls nothing new.
-    "cryptography>=43,<49",
+    "cryptography>=50.0.2,<51",
     # Spec K10 (T1, D-K10-1) — the community edition's INVISIBLE managed-Postgres
     # substrate: a pip-bundled Postgres 16 + pgvector with no root/Docker/system
     # install, run rootless over a unix socket (no TCP listener → no port
