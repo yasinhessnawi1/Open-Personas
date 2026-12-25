@@ -14,6 +14,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NewTaskDialog } from "@/components/activity/new-task-dialog";
 import { CreateReminderDialog } from "@/components/schedule/create-reminder-dialog";
 import messages from "@/i18n/messages/en.json";
+import { ApiError } from "@/lib/api/client";
 
 const push = vi.hoisted(() => vi.fn());
 const createSchedule = vi.hoisted(() =>
@@ -198,6 +199,28 @@ describe("the task hand-off dialog", () => {
     // Ten is what the create schemas take; the eleventh and twelfth never leave the browser.
     await waitFor(() => expect(uploadTaskAttachment).toHaveBeenCalledTimes(10));
     await waitFor(() => expect(attachButton()).toBeDisabled());
+  });
+
+  it("says why a file did not upload, and what to do", async () => {
+    uploadTaskAttachment.mockRejectedValue(
+      new ApiError(
+        422,
+        {
+          detail: {
+            error: "attachment_validation_error",
+            context: { reason: "oversize" },
+          },
+        },
+        { limit: null, remaining: null, reset: null, retryAfter: null },
+      ),
+    );
+    open();
+    await pickPersona();
+    fireEvent.change(attachButton(), { target: { files: [aFile()] } });
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "brief.md is over the 20.0 MB upload limit. Attach a smaller copy",
+    );
   });
 
   it("holds the hand-off while a file is still going up", async () => {

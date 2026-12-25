@@ -4,10 +4,11 @@ import { useTranslations } from "next-intl";
 import { useCallback, useEffect, useState } from "react";
 import { useAuth } from "@/auth";
 import { useNotify } from "@/components/providers/notification-provider";
-import { ApiError, type TokenGetter } from "@/lib/api/client";
+import type { TokenGetter } from "@/lib/api/client";
 import { notifyConversationFilesChanged } from "@/lib/hooks/use-conversation-artifacts";
 import { type DocumentRef, uploadDocument, uploadImage } from "@/lib/upload";
 import type { ImageAttachment } from "./attach-state";
+import { uploadErrorMessage } from "./upload-error";
 
 const TEMPLATE = process.env.NEXT_PUBLIC_CLERK_JWT_TEMPLATE;
 
@@ -53,7 +54,7 @@ export interface ComposerAttachmentsOptions {
   personaId: string;
   /** Conversation panel append (from `useConversationDocuments.addOptimistic`). */
   onDocumentAttached: (ref: DocumentRef) => void;
-  /** Error surface for documents (toast / inline). Receives the structured ApiError detail. */
+  /** Error surface for documents. Receives the sentence that the toast shows. */
   onDocumentError: (detail: string) => void;
 }
 
@@ -130,26 +131,17 @@ export function useComposerAttachments(
         // the header Files viewer's list + badge in sync (mirrors documents).
         notifyConversationFilesChanged();
       } catch (e) {
-        // ApiError carries the structured server detail; surface its
-        // `context.reason` (Spec 13 returns oversize / magic_bytes_mismatch /
-        // etc.) so F2's error voice maps it via the i18n table.
-        const detail =
-          e instanceof ApiError
-            ? `${e.code}${e.detail ? `: ${String(e.detail)}` : ""}`
-            : e instanceof Error
-              ? e.message
-              : String(e);
         patch(id, () => ({
           kind: "image",
           id,
           file,
           state: "error",
           reason: "server_rejected",
-          detail,
+          detail: uploadErrorMessage(e, file, t),
         }));
       }
     },
-    [personaId, token, patch, conversationId],
+    [personaId, token, patch, conversationId, t],
   );
 
   const attachImage = useCallback(
@@ -207,12 +199,7 @@ export function useComposerAttachments(
         });
         onDocumentAttached(ref);
       } catch (e) {
-        const detail =
-          e instanceof ApiError
-            ? `${e.code}${e.detail ? `: ${String(e.detail)}` : ""}`
-            : e instanceof Error
-              ? e.message
-              : String(e);
+        const detail = uploadErrorMessage(e, file, t);
         notify({ level: "error", title: detail, id: toastId });
         onDocumentError(detail);
       }

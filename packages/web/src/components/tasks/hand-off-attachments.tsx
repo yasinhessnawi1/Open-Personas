@@ -19,8 +19,9 @@ import { Loader2, Paperclip, X } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useAuth } from "@/auth";
+import { uploadErrorMessage } from "@/components/chat/composer/upload-error";
 import { buttonVariants } from "@/components/ui/button";
-import { ApiError, type TokenGetter } from "@/lib/api/client";
+import type { TokenGetter } from "@/lib/api/client";
 import { DOCUMENT_EXTENSIONS, IMAGE_MEDIA_TYPES } from "@/lib/api/limits";
 import { type TaskAttachmentRef, uploadTaskAttachment } from "@/lib/upload";
 import { cn } from "@/lib/utils";
@@ -37,7 +38,7 @@ export interface HandOffAttachment {
   state: "uploading" | "ready" | "error";
   /** Present once the upload landed - this is what the create payload carries. */
   ref?: TaskAttachmentRef;
-  /** Present on failure, as the detail the chip's tooltip shows. */
+  /** Present on failure: the sentence that says why, and what to do. */
   detail?: string;
 }
 
@@ -63,6 +64,7 @@ export function useHandOffAttachments(
   personaId: string,
 ): HandOffAttachmentsState {
   const { getToken } = useAuth();
+  const t = useTranslations("chat.composer");
   const [attachments, setAttachments] = useState<HandOffAttachment[]>([]);
   // Files picked before a persona was chosen. The upload is persona-scoped, so they wait
   // here rather than failing on a path with an empty id.
@@ -87,16 +89,10 @@ export function useHandOffAttachments(
         });
         patch(id, { state: "ready", ref });
       } catch (e) {
-        const detail =
-          e instanceof ApiError
-            ? `${e.code}${e.detail ? `: ${String(e.detail)}` : ""}`
-            : e instanceof Error
-              ? e.message
-              : String(e);
-        patch(id, { state: "error", detail });
+        patch(id, { state: "error", detail: uploadErrorMessage(e, file, t) });
       }
     },
-    [token, patch],
+    [token, patch, t],
   );
 
   // Take everything off the queue BEFORE sending any of it. An upload is async and a
@@ -210,7 +206,7 @@ export function HandOffAttachButton({
   );
 }
 
-/** The chip list under the field: what is attached, what is still going up, what failed. */
+/** The chip list under the field: what is attached, what is still going up, what failed and why. */
 export function HandOffAttachmentChips({
   attachments,
   onRemove,
@@ -230,7 +226,7 @@ export function HandOffAttachmentChips({
           key={a.id}
           data-slot="hand-off-attachment-chip"
           data-state={a.state}
-          title={a.state === "error" ? a.detail : a.filename}
+          title={a.filename}
           className={cn(
             "flex items-center gap-1.5 rounded-full border border-border bg-muted/50 py-1 pl-2.5 pr-1 text-xs",
             a.state === "error" && "border-destructive/50 text-destructive",
@@ -251,6 +247,15 @@ export function HandOffAttachmentChips({
           </button>
         </li>
       ))}
+      {attachments.map((a) =>
+        a.state === "error" ? (
+          <li key={`${a.id}-reason`} className="w-full">
+            <span role="alert" className="text-xs text-destructive">
+              {a.detail}
+            </span>
+          </li>
+        ) : null,
+      )}
     </ul>
   );
 }

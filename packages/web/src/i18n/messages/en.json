@@ -1029,10 +1029,22 @@
         "folderRejected": "Folder drops aren't supported. Drop the files themselves."
       },
       "validation": {
-        "empty_file": "{filename} is empty.",
-        "oversize": "{filename} is over the {limit} upload limit.",
+        "empty_file": "{filename} is empty. Check that it was saved, then attach it again.",
+        "oversize": "{filename} is over the {limit} upload limit. Attach a smaller copy, or split it into several files.",
         "per_message_image_cap": "You can attach at most {cap} images per message.",
-        "unsupported_format": "{filename} isn't a format we can read. Attach an image, or a PDF, docx, xlsx, csv, txt, md, or code file."
+        "unsupported_format": "{filename} isn't a format we can read. Attach an image, or a PDF, docx, xlsx, csv, txt, md, or code file.",
+        "no_text": "There is no text in {filename}. Attach a file with text in it.",
+        "damaged": "{filename} can't be read. It may be damaged. Open it on your device, save a new copy, and attach that.",
+        "password": "{filename} has a password. Save a copy without one, and attach that.",
+        "password_or_old_format": "{filename} has a password or an old Office format. Save it as docx or xlsx without a password, and attach that.",
+        "too_long": "{filename} is more than we can read in one document. Split it into smaller files, and attach each one.",
+        "too_many_scanned_pages": "{filename} is a scan of {pages} pages. We can read at most {max_pages} scanned pages in one file. Split it into smaller files, and attach each one.",
+        "picture_unreadable": "{filename} can't be read as a picture. Save it again as PNG or JPEG, and attach that.",
+        "picture_too_large": "{filename} has too many pixels. Save a smaller copy, and attach that.",
+        "not_installed": "This server can't read {filename}, because the software for that format isn't installed on it. Save the text as txt, md or csv, and attach that.",
+        "busy": "Other documents are being read right now. Try again in a minute.",
+        "connection_lost": "The connection was lost before {filename} was uploaded. Check your connection, then try again.",
+        "failed": "{filename} couldn't be uploaded. Try again in a minute."
       },
       "upload": {
         "uploading": "Uploading {filename}…",

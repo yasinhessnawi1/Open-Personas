@@ -72,6 +72,41 @@ describe("unwrap", () => {
     expect(err.isRateLimited).toBe(false);
   });
 
+  it("reads the structured body that a route wraps in `detail`", async () => {
+    const result = {
+      error: {
+        detail: {
+          error: "corrupt_document",
+          detail: "not a PDF",
+          context: { reason: "not_a_pdf" },
+        },
+      },
+      response: new Response(null, { status: 422 }),
+    };
+    const err = await unwrap<never>(result).catch(
+      (e: unknown) => e as ApiError,
+    );
+    expect(err.code).toBe("corrupt_document");
+    expect(err.detail).toBe("not a PDF");
+    expect(err.context).toEqual({ reason: "not_a_pdf" });
+  });
+
+  it.each([
+    { detail: "task not found" },
+    { detail: [{ msg: "field required" }] },
+    { detail: null },
+  ])("keeps a plain `detail` as it is: $detail", async ({ detail }) => {
+    const result = {
+      error: { detail },
+      response: new Response(null, { status: 422 }),
+    };
+    const err = await unwrap<never>(result).catch(
+      (e: unknown) => e as ApiError,
+    );
+    expect(err.code).toBe("error");
+    expect(err.detail).toEqual(detail);
+  });
+
   it("flags 429 as rate-limited", async () => {
     const result = {
       error: { error: "rate_limit_exceeded" },

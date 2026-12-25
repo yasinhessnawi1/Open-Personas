@@ -20,20 +20,8 @@ const toastFns = vi.hoisted(() => ({
 vi.mock("@/components/patterns/toast", () => ({ toast: toastFns }));
 
 import { NotificationProvider } from "@/components/providers/notification-provider";
+import messages from "@/i18n/messages/en.json";
 import { useComposerAttachments } from "./use-composer-attachments";
-
-const messages = {
-  chat: {
-    composer: {
-      attach: {
-        feedback: {
-          documentUploading: "Uploading {filename}…",
-          documentAttached: "{filename} added to this conversation",
-        },
-      },
-    },
-  },
-};
 
 function wrapper({ children }: { children: ReactNode }) {
   return (
@@ -156,8 +144,11 @@ describe("useComposerAttachments", () => {
       xhr.send = vi.fn(() => {
         xhr.status = 422;
         xhr.responseText = JSON.stringify({
-          error: "image_validation_error",
-          detail: "magic bytes mismatch",
+          detail: {
+            error: "image_validation_error",
+            detail: "magic bytes mismatch",
+            context: { reason: "magic_bytes_mismatch" },
+          },
         });
         queueMicrotask(() => xhr.onload?.());
       });
@@ -176,7 +167,7 @@ describe("useComposerAttachments", () => {
     const att = result.current.attachedImages[0];
     if (att.state !== "error") throw new Error("expected error state");
     expect(att.reason).toBe("server_rejected");
-    expect(att.detail).toContain("image_validation_error");
+    expect(att.detail).toContain("bad.png can't be read as a picture.");
   });
 
   it("removeImage drops the attachment from state", async () => {
@@ -321,8 +312,11 @@ describe("useComposerAttachments", () => {
       xhr.send = () => {
         xhr.status = 422;
         xhr.responseText = JSON.stringify({
-          error: "corrupt_document",
-          detail: "couldn't parse",
+          detail: {
+            error: "corrupt_document",
+            detail: "couldn't parse",
+            context: { reason: "not_a_pdf" },
+          },
         });
         queueMicrotask(() => xhr.onload?.());
       };
@@ -337,17 +331,19 @@ describe("useComposerAttachments", () => {
     });
     expect(onDocumentAttached).not.toHaveBeenCalled();
     expect(onDocumentError).toHaveBeenCalledTimes(1);
-    expect(onDocumentError.mock.calls[0][0]).toContain("corrupt_document");
+    const sentence = onDocumentError.mock.calls[0][0];
+    expect(sentence).toContain("r.pdf can't be read. It may be damaged.");
 
     // R9-051 — failure resolves the SAME toast id to an honest error, never
     // leaves the loading toast hanging and never stacks a second toast.
     expect(toastFns.loading).toHaveBeenCalledTimes(1);
     expect(toastFns.success).not.toHaveBeenCalled();
     expect(toastFns.error).toHaveBeenCalledTimes(1);
-    const [, errorOpts] = toastFns.error.mock.calls[0] as [
+    const [title, errorOpts] = toastFns.error.mock.calls[0] as [
       string,
       { id?: string } | undefined,
     ];
+    expect(title).toBe(sentence);
     expect(errorOpts?.id).toBe("toast-id-1");
   });
 

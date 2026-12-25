@@ -373,11 +373,21 @@ Per-spec entries are added by the close-out phase of each spec.
 - **"Permanently delete" in Files deletes all of an attached document.** Its text is no longer
   quoted in the chat it was attached to, and its page images and stored details go with it, as
   when you remove it in the chat itself.
+- **Word, Excel and PDF uploads work on the hosted service from this version on.** The api
+  image now has the libraries that read them (the new `documents` extra of `persona-core`,
+  which `persona-api` installs). Every document is read in a process of its own, with limits
+  on memory, processor time and duration (on Windows and macOS on duration alone), so that one
+  file cannot take these from the rest of the service. At most two are read at a time, and a
+  third waits. One document can have 20 MB, about 150,000 words, and 2 million cells in a
+  workbook.
+- **An upload that is refused says why, and what to do.** A file that is too large, has a
+  password, is damaged or has no text in it gets a sentence of its own, in chats, tasks and
+  routines, where the app said "error: [object Object]".
 - **Scanned PDFs are rendered within limits, off the event loop.** A page whose stated size
   would make it larger than 10 million pixels is rendered at a lower scale, a scan of more
   than 100 pages is refused with a message that says so, and other requests go on while a
-  document is read. This applies where the PDF libraries are installed; the hosted service
-  did not have them yet.
+  document is read. This applies where the PDF libraries are installed, which on the hosted
+  service is from this version on.
 - **A connected tool whose sign-in server is down no longer stops the persona's chats.** When
   that server cannot be reached, or answers with a server error, just before the connection
   must be renewed, the chat goes on without that one tool. The connection is kept and renewed
