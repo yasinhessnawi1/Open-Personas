@@ -82,6 +82,7 @@ Models are also called for other work the service does for you, and each call ge
 - We do not send your email address or your account id with these requests. The persona's instructions can include the name you gave us, so it can address you by it.
 - **Paid plans.** While you are on a paid plan and its payment is up to date, we ask OpenRouter to send your requests only to companies that, under their own published policies, do not store your prompts or use them for training.
 - **Free plan.** The free plan uses free models offered through OpenRouter. This also applies if you buy a credit pack without a paid plan, and while a paid plan is on hold after a failed payment. The companies that offer free models may keep your prompts and use them to train or improve their models, under their own terms. If that matters to you, do not share anything on the free plan that you would not want them to see, or use a paid plan.
+- **Pictures.** Pictures come from a paid model on every plan, the free plan too. For them we ask OpenRouter for the same thing as on a paid plan.
 - Each provider handles the data under its own terms. We do not use your content to train models ourselves, and we do not give it to anyone for that purpose.
 
 Memory search runs on our own servers. The models that find relevant memories, and the one that spots signs of a crisis, run on our own servers too, and your text does not leave them for those steps.`,
@@ -120,8 +121,8 @@ Memory search runs on our own servers. The models that find relevant memories, a
 | Clerk | Sign-in and account security | Your email and password at sign-up, sign-in sessions and devices, a name only if you enter one in Clerk's profile screen, and the access you give Claude if you connect it | United States |
 | Stripe | Payments, invoices and tax | Name, email, billing address, card details, payments | EU (Stripe Payments Europe, Ireland), with transfers to the United States and other countries where Stripe operates |
 | OpenRouter | Routes requests to AI models | The content of each model request (see above) | United States |
-| AI model companies, through OpenRouter | Write the replies | The content of each model request | Mostly United States, some elsewhere |
-| Cloudflare (Workers AI) | Makes images: a persona's avatar picture when you create it, and images a persona makes for you | The image prompt, which is built from the persona's description or from your request | The United States and other countries where Cloudflare operates |
+| AI model companies, through OpenRouter | Write the replies and do the other work listed above. OpenAI also makes the pictures a persona makes for you | The content of each model request | Mostly United States, some elsewhere |
+| Cloudflare (Workers AI) | Makes a picture when OpenAI's picture model is not available | What the picture should show, and the persona's visual style | The United States and other countries where Cloudflare operates |
 | Tavily | Web search, when a persona searches the web | The search words the persona chose | United States |
 | E2B | Runs code in an isolated sandbox, when a persona runs code | The code and the files it needs | United States |
 | Postmark | Carries email, if you connect the email channel | Sender, recipient, subject and text of each email | United States |
@@ -136,7 +137,7 @@ Memory search runs on our own servers. The models that find relevant memories, a
 - **Web search**: when a persona searches the web, the search words it chose go to Tavily.
 - **Web pages**: when a persona reads a web page, our server fetches that page from its website.
 - **Running code**: when a persona runs code, the code and the files it needs go to E2B.
-- **Images**: when you create a persona, its avatar picture is made from a prompt built from its description; when a persona makes an image for you, your image prompt goes to the image model. Both go to Cloudflare Workers AI.
+- **Pictures**: when a persona makes a picture for you, what the picture should show and the persona's visual style go through OpenRouter to a picture model from OpenAI. If that model is not available, they go to Cloudflare Workers AI instead.
 - **Tools you add**: if you connect a tool or server, it gets what the persona sends it. For example, if you connect GitHub (you sign in to GitHub to allow it), GitHub gets the requests the persona makes there.
 - **Claude**: if you use a persona in Claude, Anthropic gets the persona and what it remembers, under your own Claude account (see "Using a persona in Claude").
 
