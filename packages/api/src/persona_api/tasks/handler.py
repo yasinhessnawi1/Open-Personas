@@ -90,7 +90,7 @@ from persona_api.services.user_facing_errors import owner_on_free_plan, user_fac
 from persona_api.tasks.drain import LegDrainSignal
 from persona_api.tasks.leg_profile import leg_profile
 from persona_api.tasks.leg_retrieval import LegRetrieval  # noqa: TC001 (a constructor arg)
-from persona_api.tasks.start import StepStart
+from persona_api.tasks.start import PAUSE_RECHECK, StepStart
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
@@ -910,14 +910,23 @@ class TaskLegHandler:
         now = datetime.now(UTC)
         task = self._tasks.get(owner, payload.task_id)
 
-        # A stale job for a non-runnable task → no leg. Terminal = done; budget-paused = no new
-        # legs (criterion 7); the A3 kill-switch guard adds persona-suspend / global-pause. The
-        # standing guarantee that a stop halts work — the next leg is prevented here.
-        if self._runnable_guard is not None and not self._runnable_guard.is_runnable(owner, task):
-            _log.info("task leg skipped (kill switch)", task_id=task.id)
+        if is_terminal(task.state):
+            _log.info("task leg skipped (finished)", task_id=task.id, state=task.state.value)
             return
-        if is_terminal(task.state) or task.paused:
-            _log.info("task leg skipped (terminal/paused)", task_id=task.id, state=task.state.value)
+        # The person's answer is taken in before anything can make its step wait: the question
+        # does not stay open, and a second answer is not dropped as a copy of the first.
+        if isinstance(payload.trigger, UserReply) and task.state == TaskState.WAITING:
+            task = self._tasks.resume(owner, payload.task_id, now=now)
+        # A stop halts work: no leg under a pause of the task (its own or the budget's,
+        # criterion 7), of everything, or of the persona (the A3 kill-switch guard).
+        if task.paused or (
+            self._runnable_guard is not None and not self._runnable_guard.is_runnable(owner, task)
+        ):
+            if self._lost_without_this_step(owner, task, payload.trigger, now=now):
+                raise JobPostponedError(
+                    "paused", until=now + PAUSE_RECHECK, context={"task_id": task.id}
+                )
+            _log.info("task leg skipped (paused)", task_id=task.id)
             return
         # R9-239 (part 2): a Revived leg is only ever queued for a task that is not waiting
         # (Resume on a paused live task, Raise cap, the stranded sweep). Finding the task
@@ -932,10 +941,6 @@ class TaskLegHandler:
         ):
             _log.info("task leg skipped (stale resume; waiting on the user)", task_id=task.id)
             return
-        # The person's answer is taken in before anything can make its step wait: the question
-        # does not stay open, and a second answer is not dropped as a copy of the first.
-        if isinstance(payload.trigger, UserReply) and task.state == TaskState.WAITING:
-            task = self._tasks.resume(owner, payload.task_id, now=now)
         # R9-420: whether a due step may start now is decided in ``StepStart``, nowhere else.
         # One that may not is neither skipped nor failed (R9-108 skipped it, which spent its
         # key): the task stays as it is and this same job comes back later, so a one-time task
@@ -1248,6 +1253,25 @@ class TaskLegHandler:
                 _log.warning(
                     "task lifecycle emit failed task_id={tid}: {err}", tid=task.id, err=str(exc)
                 )
+
+    def _lost_without_this_step(
+        self, owner: str, task: Task, trigger: ResumeTrigger, *, now: datetime
+    ) -> bool:
+        """Whether spending this step under a pause would lose something for good (R9-420).
+
+        A paused step is normally spent: Resume, or the sweep for stranded tasks, queues a new
+        one for a task that was being worked. Two steps have nothing that replaces them. A
+        person's answer is written nowhere but in its own step. And a task that waits for its
+        time, with no later time to come, has only this step to run it.
+        """
+        if isinstance(trigger, UserReply):
+            return True
+        if task.state is not TaskState.WAITING or task.wait_kind is not WaitKind.UNTIL_TIME:
+            return False
+        after = max(trigger.fire_time, now) if isinstance(trigger, ScheduledFire) else now
+        return self._continuation is not None and not self._continuation.comes_due_again(
+            owner, task, after=after
+        )
 
     def _record_milestone(
         self,

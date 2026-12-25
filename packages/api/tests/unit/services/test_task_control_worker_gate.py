@@ -69,6 +69,9 @@ class _RecordingQueue:
     def count_live_attempts(self, **_: object) -> int:
         return 0
 
+    def bring_forward(self, **_: object) -> bool:
+        return False
+
     def retire_queued(self, **_: object) -> int:
         return 0
 

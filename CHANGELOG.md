@@ -484,6 +484,9 @@ Per-spec entries are added by the close-out phase of each spec.
   failed attempt, a task that then asked you something was shown as stuck for a day, with
   the old error and no Reply button. It now shows the question. A failure is shown only
   while it is the reason that the task stands still.
+- **A pause no longer loses your answer (R9-420).** Your answer to a task's question was
+  thrown away if you paused the task, everything or the persona before the task had read
+  it. It now waits and is read when you resume.
 - **An approved action runs once, however long its result is (R9-417).** What a tool
   answered went whole into the task's notes, which hold a limited amount. An answer of a
   few thousand words did not fit, so nothing recorded that the action had run: the

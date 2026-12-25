@@ -32,6 +32,7 @@ from persona.logging import get_logger
 from persona.schedules import next_fire_after
 from persona.tasks import (
     CheckpointKind,
+    Revived,
     ScheduledFire,
     TaskCheckpoint,
     TaskState,
@@ -141,7 +142,7 @@ class TaskContinuation:
         ``event`` (Spec A7, A7-D-X-event-standing) is the :class:`~persona.tasks.EventFire` that
         fired this leg, if one did: a COMPLETED such leg returns to WAITING(on_event)
         — a standing "whenever X" watch keeps reacting (the echo said "whenever"; a one-fire death
-        would break echo-honesty). It carries no schedule, so ``_recurs`` is moot. A next step of
+        would break echo-honesty). It carries no schedule, so its next time is moot. A next step of
         the same turn carries it on, and so its causal chain (R9-439).
 
         Raises:
@@ -149,7 +150,7 @@ class TaskContinuation:
         """
         task = outcome.task
         if outcome.disposition == LegDisposition.COMPLETED:
-            if event is None and self._recurs(
+            if event is None and self.comes_due_again(
                 owner_id, task, after=fired_at if fired_at is not None else now
             ):
                 # One occurrence done, but the schedule has a future fire — return to
@@ -210,7 +211,7 @@ class TaskContinuation:
         else:
             self._enqueue_next(owner_id, task.id, predecessor, now, event)  # immediate
 
-    def _recurs(self, owner_id: str, task: Task, *, after: datetime) -> bool:
+    def comes_due_again(self, owner_id: str, task: Task, *, after: datetime) -> bool:
         """True iff the task's schedule has a fire strictly AFTER the one that just fired.
 
         Recomputes ``next_fire_after`` from the schedule's rule + anchor (race-free — independent of
@@ -293,14 +294,16 @@ class TaskContinuation:
         task_id: str,
         trigger: ResumeTrigger,
         *,
-        now: datetime,  # noqa: ARG002 — kept for call-site symmetry; transition is at pickup
+        now: datetime,
     ) -> None:
         """The resume seam (TaskResumer) — a reply/fire/event arrived; enqueue the next leg.
 
+        A resume that finds the person's answer still waiting for its turn queues nothing: that
+        step carries the task on, and it alone holds the answer. It is made due at once.
+
         Enqueues a leg carrying ``trigger`` into its reconstruction (the reply lands in the
         next leg's trigger context). The handler performs the ``waiting → active`` transition
-        when it picks the job up (one resume point). ``now`` is accepted for symmetry; the
-        durable transition happens at pickup.
+        when it picks the job up (one resume point).
         """
         task = self._tasks.get(owner_id, task_id)
         # Spec W1 (D-W1-20 / D-W1-29): a resume at a head whose job died, failed, or was
@@ -312,6 +315,16 @@ class TaskContinuation:
                 task_id=task_id, predecessor_seq=task.head_checkpoint_seq, trigger=trigger
             )
         )
+        if isinstance(trigger, Revived) and self._queue.bring_forward(
+            owner_id=owner_id,
+            job_type=TASK_LEG_JOB_TYPE,
+            task_id=task_id,
+            trigger_kind=_REPLY_KIND,
+            idempotency_key=base,
+            due=now,
+        ):
+            _log.info("task resumed; the step with the user's answer goes on", task_id=task_id)
+            return
         if isinstance(trigger, UserReply):
             # R9-239 (round 2): a Resume queued while a tripped leg was still settling left a
             # Revived job at this head; the leg then parked on its question. That job will be

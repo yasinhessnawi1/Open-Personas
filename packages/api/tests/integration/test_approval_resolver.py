@@ -115,6 +115,9 @@ class _FakeQueue:
     def count_live_attempts(self, **_: object) -> int:
         return 0
 
+    def bring_forward(self, **_: object) -> bool:
+        return False
+
     def enqueue(self, **kwargs: object) -> None:
         self.enqueued.append(kwargs)
 

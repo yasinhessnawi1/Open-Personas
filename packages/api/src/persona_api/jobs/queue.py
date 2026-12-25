@@ -545,6 +545,47 @@ class JobQueue:
         with rls_connection(self._engine, owner_id) as conn:
             return int(conn.execute(stmt).rowcount or 0)
 
+    def bring_forward(
+        self,
+        *,
+        owner_id: str,
+        job_type: str,
+        task_id: str,
+        trigger_kind: str,
+        idempotency_key: str,
+        due: datetime,
+    ) -> bool:
+        """Make this task's queued job of one trigger kind due at ``due``; is there one? (R9-420)
+
+        One that a worker holds at ``idempotency_key`` or its successors counts too: it has not
+        ended, so it still does its work or goes back to waiting.
+        """
+        of_kind = (
+            jobs.c.owner_id == owner_id,
+            jobs.c.type == job_type,
+            jobs.c.payload["task_id"].as_string() == task_id,
+            jobs.c.payload[("trigger", "kind")].as_string() == trigger_kind,
+        )
+        moved = (
+            update(jobs)
+            .where(*of_kind, jobs.c.state == JobState.QUEUED.value)
+            .values(scheduled_at=due)
+        )
+        held = (
+            select(jobs.c.id)
+            .where(
+                *of_kind,
+                jobs.c.state.in_((JobState.CLAIMED.value, JobState.RUNNING.value)),
+                (jobs.c.idempotency_key == idempotency_key)
+                | jobs.c.idempotency_key.like(f"{idempotency_key}:retry:%"),
+            )
+            .limit(1)
+        )
+        with rls_connection(self._engine, owner_id) as conn:
+            if conn.execute(moved).rowcount:
+                return True
+            return conn.execute(held).first() is not None
+
     def count_live_attempts(
         self, *, owner_id: str, idempotency_key: str, except_trigger_kind: str
     ) -> int:
