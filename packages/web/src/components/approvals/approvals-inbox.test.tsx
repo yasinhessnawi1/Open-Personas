@@ -391,4 +391,19 @@ describe("ApprovalsInbox", () => {
       edited_arguments: { to: "bjorn@example.com", body: "Hi" },
     });
   });
+
+  it("never says that nothing is waiting when it could not look (R9-431)", async () => {
+    api.fetchApprovals.mockRejectedValueOnce(new Error("down"));
+    api.fetchHandledApprovals.mockResolvedValue([]);
+    renderInbox();
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Couldn't load your approvals",
+    );
+    expect(screen.queryByText("Nothing waiting on you")).toBeNull();
+
+    api.fetchApprovals.mockResolvedValue([approval()]);
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Review the request")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
 });

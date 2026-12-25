@@ -7,8 +7,10 @@ import { useCallback, useEffect, useState } from "react";
 import { useAuth } from "@/auth";
 import { Stack } from "@/components/layout";
 import { EmptyState } from "@/components/patterns/empty-state";
+import { ErrorState } from "@/components/patterns/error-state";
 import { SkeletonBlock } from "@/components/patterns/loading";
 import { useToast } from "@/components/patterns/toast";
+import { Button } from "@/components/ui/button";
 import {
   type ApprovalDecisionRequest,
   type ApprovalDecisionResult,
@@ -69,6 +71,8 @@ export function ApprovalsInbox({
   const [busy, setBusy] = useState<Record<string, boolean>>({});
   // The approvals whose answer got lost and whose record could not be read since.
   const [unread, setUnread] = useState<Record<string, boolean>>({});
+  // Nothing could be read yet: that is not the same as nothing waiting.
+  const [failed, setFailed] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -81,8 +85,8 @@ export function ApprovalsInbox({
       setHandled(recent);
       setUnread({});
     } catch {
-      // What is on screen stays. Only a first load that failed has nothing to show.
-      setApprovals((list) => list ?? []);
+      // What is on screen stays. A first load that failed has a state of its own.
+      setFailed(true);
       toast.error(t("loadFailed"));
     }
   }, [getToken, toast, t]);
@@ -177,6 +181,30 @@ export function ApprovalsInbox({
     },
     [getToken, load, settleLostAnswer],
   );
+
+  if (approvals === null && failed) {
+    return (
+      <div role="alert">
+        <ErrorState
+          status="default"
+          copy={{
+            title: t("loadFailedTitle"),
+            description: t("loadFailedBody"),
+            action: (
+              <Button
+                onClick={() => {
+                  setFailed(false);
+                  void load();
+                }}
+              >
+                {t("retry")}
+              </Button>
+            ),
+          }}
+        />
+      </div>
+    );
+  }
 
   if (approvals === null) {
     return (
