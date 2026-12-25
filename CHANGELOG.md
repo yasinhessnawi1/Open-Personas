@@ -60,6 +60,17 @@ Per-spec entries are added by the close-out phase of each spec.
   with its facts or one fact; a deleted turn does not come back. The newest 1,000 turns are
   listed. Off by default, hosted edition only
   (`PERSONA_API_MCP_SERVER_ENABLED`).
+- **You can share a persona with people you invite.** On its page you create a link for one
+  person; it works once, for 7 days. Whoever opens it sees what they would join and says yes or
+  no. Each person gets their own copy that follows yours and recalls only what that person told
+  it. They talk to it in Claude, through the connector. You see their name and the day they
+  joined, never their chats or memories. Remove someone, stop sharing or delete the persona and
+  it ends with their next message; what they told it stays theirs to read and delete under
+  Personas, Shared with you. In the connector, `list_personas` now also gives a `share_id`, the
+  same for everyone who shares that persona. Off by default, hosted edition only
+  (`PERSONA_API_SHARED_PERSONAS_ENABLED`). **With it on,** everyone who uses the connector must
+  have answered the web app's question about sensitive information, also for their own personas.
+  Run migration 074 before the voice service restarts.
 - **Before your first conversation, the web app asks once about sensitive information.** It
   says in plain words what counts as sensitive (your health, beliefs, political opinions,
   sex life or orientation, ethnic origin, union membership, genetic or biometric data),
