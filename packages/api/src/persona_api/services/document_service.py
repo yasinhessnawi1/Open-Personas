@@ -653,6 +653,8 @@ def remove_document(
         conversation_id=conversation_id,
         doc_ref=doc_ref,
     )
+    # The chunks go before the files: if this fails, the file is still there to delete again.
+    document_store.delete_document(conversation_id, doc_ref)
     prefix = conversation_documents_prefix(owner_id, persona_id, conversation_id)
     for obj in file_storage.list(prefix):
         name = obj.key.rsplit("/", 1)[-1]
@@ -661,7 +663,6 @@ def remove_document(
         # rasterised pages — all start with ``{doc_ref}.``.
         if name.startswith(f"{doc_ref}."):
             file_storage.delete(obj.key)
-    document_store.delete_document(conversation_id, doc_ref)
 
 
 def remove_all_for_conversation(

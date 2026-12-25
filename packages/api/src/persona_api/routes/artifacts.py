@@ -17,7 +17,7 @@ alongside the UI delete flow.
 
 from __future__ import annotations
 
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -32,9 +32,10 @@ from persona_api.schemas import (
     ArtifactListResponse,
     ArtifactMetadataView,
 )
-from persona_api.services import persona_service
+from persona_api.services import document_service, persona_service
 from persona_api.services.artifact_metadata import (
     SIDECAR_SUFFIX,
+    SPEC_14_SIDECAR_SUFFIX,
     WorkspaceArtifactMetadata,
     is_any_sidecar,
 )
@@ -245,6 +246,19 @@ async def list_artifacts(
     )
 
 
+def _attached_document(ref: str) -> tuple[str, str] | None:
+    """``(conversation_id, doc_ref)`` if ``ref`` is where an attached document's file is kept.
+
+    ``conversations/<id>/documents/<doc_ref><ext>``, the layout ``document_service`` writes.
+    """
+    parts = ref.split("/")
+    if len(parts) != 4 or parts[0] != "conversations":
+        return None
+    if parts[2] != document_service.DOCUMENT_DIR_NAME:
+        return None
+    return parts[1], PurePosixPath(parts[3]).stem
+
+
 @router.delete(
     "/{persona_id}/artifacts/{ref:path}",
     status_code=status.HTTP_204_NO_CONTENT,
@@ -286,6 +300,23 @@ async def delete_artifact(
             "artifact not found",
             context={"reason": "not_found", "ref": ref[:120]},
         )
+
+    # An attached document is more than its bytes (text chunks, page images, the file tools'
+    # copy), so it goes through the document removal. Its own sidecar tells it from any
+    # other file in that folder (a page image).
+    document = _attached_document(ref)
+    if document is not None and file_storage.exists(key + SPEC_14_SIDECAR_SUFFIX):
+        conversation_id, doc_ref = document
+        document_service.remove_document(
+            file_storage=file_storage,
+            owner_id=user.id,
+            persona_id=persona_id,
+            conversation_id=conversation_id,
+            doc_ref=doc_ref,
+            document_store=request.app.state.build_document_store(),
+            workspace_root=getattr(request.app.state, "workspace_root", None),
+        )
+        return
 
     # Bytes-first per the atomicity invariant (D-F5-X-artifact-delete-shape).
     try:

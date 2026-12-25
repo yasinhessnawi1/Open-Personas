@@ -651,6 +651,29 @@ class TestRemoveDocument:
         )
         assert document_store.get_all("conv1") == []
 
+    def test_a_failure_in_the_store_leaves_the_document_for_another_try(
+        self, sandbox_root: Path, document_store: DocumentStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        scope = {
+            "file_storage": LocalFileStorage(sandbox_root),
+            "owner_id": "owner",
+            "persona_id": "astrid",
+            "conversation_id": "conv1",
+        }
+        ref = upload(**scope, file_bytes=b"text", filename="a.txt", document_store=document_store)
+
+        def _down(*_a: Any) -> None:  # noqa: ANN401
+            raise ConnectionError("the store is down")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(document_store, "delete_document", _down)
+            with pytest.raises(ConnectionError):
+                remove_document(**scope, doc_ref=ref.doc_ref, document_store=document_store)
+        assert [r.doc_ref for r in list_for_conversation(**scope)] == [ref.doc_ref]
+
+        remove_document(**scope, doc_ref=ref.doc_ref, document_store=document_store)
+        assert list_for_conversation(**scope) == []
+
     def test_idempotent_on_unknown_ref(
         self, sandbox_root: Path, document_store: DocumentStore
     ) -> None:

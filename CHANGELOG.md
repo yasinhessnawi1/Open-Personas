@@ -370,6 +370,9 @@ Per-spec entries are added by the close-out phase of each spec.
   copy now lives in a folder of its own chat, so two chats with a file of the same name no
   longer share one, and the persona is told that folder. Files that you or the persona put in
   the workspace stay. Copies made before this version are not removed.
+- **"Permanently delete" in Files deletes all of an attached document.** Its text is no longer
+  quoted in the chat it was attached to, and its page images and stored details go with it, as
+  when you remove it in the chat itself.
 - **An upstream provider's outage that OpenRouter reports as a 400 now falls back to the next
   model (R9-381).** A chat turn failed with OpenRouter's "Provider returned error" 400 wrapping
   NVIDIA's "DEGRADED function cannot be invoked", and the second model in the tier was never
