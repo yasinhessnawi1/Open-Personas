@@ -5,6 +5,7 @@
  */
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { NextIntlClientProvider } from "next-intl";
+import { Component, type ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import messages from "@/i18n/messages/en.json";
@@ -19,7 +20,10 @@ const createSchedule = vi.hoisted(() =>
 vi.mock("@/auth", () => ({
   useAuth: () => ({ getToken: () => Promise.resolve("test-token") }),
 }));
-vi.mock("next/navigation", () => ({ useRouter: () => ({ push }) }));
+vi.mock("next/navigation", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("next/navigation")>()),
+  useRouter: () => ({ push }),
+}));
 vi.mock("@/lib/api/schedule-client", () => ({ createSchedule }));
 // The saved zone is not the one any test machine runs in.
 vi.mock("@/lib/api/use-api", () => {
@@ -160,17 +164,96 @@ describe("NewTaskDialog (R11-B2)", () => {
     );
   });
 
-  it("shows why a task could not start and keeps the goal (R9-363)", async () => {
-    renderDialog(vi.fn().mockResolvedValue("Background work can't run now."));
+  async function startNowWith(action: ReturnType<typeof renderDialog>) {
+    renderDialog(action);
     fireEvent.click(screen.getByRole("button", { name: /new task/i }));
     await fillGoalAndPersona("Kai");
     fireEvent.click(screen.getByRole("button", { name: /start now/i }));
-    expect(
-      await screen.findByText("Background work can't run now."),
-    ).toBeInTheDocument();
+  }
+
+  it("shows why a task could not start and keeps the goal (R9-363)", async () => {
+    await startNowWith(
+      vi.fn().mockResolvedValue({ message: "Background work can't run now." }),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /^Background work can't run now\.$/,
+    );
     expect(screen.getByLabelText("What should get done?")).toHaveValue(
       "Summarise the papers",
     );
+  });
+
+  it("says when the credits have run out, with the way to billing beside the kept goal (R9-430)", async () => {
+    await startNowWith(
+      vi.fn().mockResolvedValue({
+        message: "You're out of credits.",
+        see: "billing",
+      }),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "You're out of credits.",
+    );
+    const billing = screen.getByRole("link", { name: /open billing/i });
+    expect(billing).toHaveAttribute("href", "/settings/billing");
+    // In a new tab: following it in this one would throw the goal away.
+    expect(billing).toHaveAttribute("target", "_blank");
+    expect(screen.getByLabelText("What should get done?")).toHaveValue(
+      "Summarise the papers",
+    );
+  });
+
+  it("keeps the goal when the call itself breaks (R9-430)", async () => {
+    await startNowWith(
+      vi.fn().mockRejectedValue(new TypeError("Failed to fetch")),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      messages.tasks.dispatchUnknown,
+    );
+    // Looking whether the task is there must not cost the goal either.
+    const tasks = screen.getByRole("link", { name: messages.refusal.tasks });
+    expect(tasks).toHaveAttribute("href", "/activity/tasks");
+    expect(tasks).toHaveAttribute("target", "_blank");
+    expect(screen.getByLabelText("What should get done?")).toHaveValue(
+      "Summarise the papers",
+    );
+  });
+
+  it("does not report a started task as a failure: its redirect goes on to Next", async () => {
+    let passedOn: unknown = null;
+    class NextBoundary extends Component<{ children: ReactNode }> {
+      state = { gone: false };
+      static getDerivedStateFromError() {
+        return { gone: true };
+      }
+      componentDidCatch(error: unknown) {
+        passedOn = error;
+      }
+      render() {
+        return this.state.gone ? null : this.props.children;
+      }
+    }
+    const { redirect } =
+      await vi.importActual<typeof import("next/navigation")>(
+        "next/navigation",
+      );
+    const printed = vi.spyOn(console, "error").mockImplementation(() => {});
+    render(
+      <NextIntlClientProvider locale="en" messages={messages}>
+        <NextBoundary>
+          <NewTaskDialog
+            personas={PERSONAS}
+            action={async () => redirect("/activity/tasks/t_new")}
+          />
+        </NextBoundary>
+      </NextIntlClientProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /new task/i }));
+    await fillGoalAndPersona("Kai");
+    fireEvent.click(screen.getByRole("button", { name: /start now/i }));
+    await waitFor(() =>
+      expect(passedOn).toMatchObject({ message: "NEXT_REDIRECT" }),
+    );
+    printed.mockRestore();
   });
 
   it("refuses a past instant honestly — no silent no-op", async () => {

@@ -347,6 +347,9 @@ class _NoQueueResume:
         self.resumed: list[str] = []
         self.triggers: list[object] = []
 
+    def bring_forward(self, **_: object) -> bool:
+        return False  # no step with an answer waits
+
     def count_spent_attempts(self, **_: object) -> int:
         return 0
 

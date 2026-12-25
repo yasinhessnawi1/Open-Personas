@@ -2,13 +2,14 @@
 
 import { Dialog } from "@base-ui/react/dialog";
 import { CalendarClock, Play, Plus, Sparkles } from "lucide-react";
-import { useRouter } from "next/navigation";
+import { unstable_rethrow, useRouter } from "next/navigation";
 import { useLocale, useTranslations } from "next-intl";
 import { useRef, useState } from "react";
 import { useFormStatus } from "react-dom";
 
 import { useAuth } from "@/auth";
 import { MicDictation } from "@/components/chat/mic-dictation";
+import { type Notice, RefusalText } from "@/components/patterns/refusal-text";
 import { ExecutorPicker } from "@/components/persona/executor-picker";
 import {
   HandOffAttachButton,
@@ -52,7 +53,7 @@ export interface NewTaskPersona {
 /** The dispatch server action (the /runs `startTask` door), passed down from a
  * server page — same pattern as `NewTaskForm` — so this client component never
  * imports server-only modules. */
-export type NewTaskAction = (formData: FormData) => Promise<string | undefined>;
+export type NewTaskAction = (formData: FormData) => Promise<Notice | undefined>;
 
 function SubmitButton({ disabled }: { disabled: boolean }) {
   const { pending } = useFormStatus();
@@ -88,7 +89,7 @@ function DialogBody({
   const files = useHandOffAttachments(personaId);
   const [when, setWhen] = useState("");
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<Notice | null>(null);
   const [idempotencyKey] = useState(() => crypto.randomUUID());
 
   const ready = goal.trim().length > 0 && personaId.length > 0 && !files.busy;
@@ -121,15 +122,21 @@ function DialogBody({
       });
       router.push(`/activity/tasks/${encodeURIComponent(result.task_id)}`);
     } catch (e) {
-      setError(backgroundWorkRefusal(e) ?? t("scheduleError"));
+      setError({ message: backgroundWorkRefusal(e) ?? t("scheduleError") });
       setBusy(false);
     }
   }
 
-  // R9-363: a refusal comes back as a sentence; the dialog stays open with the goal in it.
+  // R9-363, R9-430: a refusal comes back in words, and a call that broke is caught here.
+  // Either way the dialog stays open with the goal in it.
   async function startNow(formData: FormData) {
     setError(null);
-    setError((await action(formData)) ?? null);
+    try {
+      setError((await action(formData)) ?? null);
+    } catch (e) {
+      unstable_rethrow(e); // the task has started, and this is the way to its page
+      setError({ message: t("dispatchUnknown"), see: "tasks" });
+    }
   }
 
   return (
@@ -236,7 +243,11 @@ function DialogBody({
           </p>
         </div>
       ) : null}
-      {error ? <p className="text-sm text-destructive">{error}</p> : null}
+      {error ? (
+        <p className="text-sm text-destructive" role="alert">
+          <RefusalText refusal={error} />
+        </p>
+      ) : null}
       <div className="-mx-6 mt-2 flex items-center gap-2 border-t border-border bg-muted/40 px-6 py-4">
         <Dialog.Close
           render={

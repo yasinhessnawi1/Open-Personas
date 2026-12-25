@@ -47,7 +47,9 @@ async function openEditor(page: Page, id: string) {
 
 const saveStatus = (page: Page) => page.locator('[data-slot="save-status"]');
 const nameField = (page: Page) =>
-  page.getByRole("textbox", { name: "Name", exact: true });
+  page
+    .getByRole("region", { name: "Identity" })
+    .getByRole("textbox", { name: "Name", exact: true });
 const toolCard = (page: Page, index: number) =>
   page.locator('[data-slot="tool-card"]').nth(index);
 

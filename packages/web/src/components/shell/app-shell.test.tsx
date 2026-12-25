@@ -14,6 +14,7 @@ import { isValidElement, type ReactElement, type ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { SensitiveDataConsentGate } from "@/components/profile/sensitive-data-consent-gate";
 import { TimezoneSaver } from "@/components/profile/timezone-saver";
+import { NotificationProvider } from "@/components/providers/notification-provider";
 
 const build = vi.hoisted(() => ({ edition: "cloud" as "cloud" | "community" }));
 
@@ -21,6 +22,7 @@ vi.mock("@/auth/server", () => ({
   get EDITION() {
     return build.edition;
   },
+  auth: () => Promise.resolve({ userId: "user_a" }),
 }));
 
 vi.mock("./sidebar-fetch", () => ({
@@ -45,6 +47,14 @@ async function shell(): Promise<ReactElement[]> {
 function gates(tree: ReactElement[]): ReactElement[] {
   return tree.filter((el) => el.type === SensitiveDataConsentGate);
 }
+
+it("tells the bell whose it is, so another account does not get its notices (R9-435)", async () => {
+  const bells = (await shell()).filter(
+    (el) => el.type === NotificationProvider,
+  );
+  expect(bells).toHaveLength(1);
+  expect(bells[0].props).toMatchObject({ accountId: "user_a" });
+});
 
 describe("app shell: the sensitive-data gate", () => {
   it.each([

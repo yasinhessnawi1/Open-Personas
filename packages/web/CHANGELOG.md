@@ -63,6 +63,43 @@ mirrors only the `persona-web`-touching surface.
 
 ### Fixed
 
+- **Out of credits is said as such (R9-430)**: the persona wizard, "Suggest capabilities" and
+  the new-task dialog show the API's own sentence with a link to billing (`readRefusal`,
+  `RefusalText`), and name too many requests; `startTask` hands its refusal back instead of
+  throwing, and `createPersona` answers in words instead of codes. `(app)/error.tsx` keeps
+  the shell when a page fails. It and `global-error.tsx` retry with `unstable_retry`, which
+  asks the server again.
+- **The bell's own notices are kept per account (R9-435)**: `NotificationProvider` takes the
+  signed-in `accountId` from `AppShell` and keeps them under that account's key
+  (`lib/account-storage.ts`); signing out clears everything kept that way. The key all
+  accounts shared is removed on the next visit.
+- **A refused persona keeps its edits (R9-432)**: `AuthorWizard` hides the full editor while
+  it creates instead of removing it, and a call that breaks ends in the editor with an error,
+  which gets the focus. The description survives a reload through `useSessionText`, per
+  account and per tab.
+- **A refused delete is not reported as done (R9-434)**: the library card, the persona page,
+  the file gallery and the episodic view read the API's answer before they say "deleted",
+  "duplicated" or "forgotten". A copy whose answer got lost may be there, and is said so. A
+  404 means already gone and only brings the view up to date. The memory panel unlocks Delete
+  and Save after each delete.
+- **Controls that wait for the mouse are there without one (R9-433)**: the message bar, the
+  conversation menu, the lines of the persona form and the file tiles share one class,
+  `reveal-on-hover` (`globals.css`). It hides a control only where there is a mouse, and lets
+  no tap through while it is hidden. On a coarse pointer each target is 44 px.
+- **Billing knows the balance from before a payment (R9-436)**: the purchase buttons keep it
+  in `sessionStorage` when the buyer leaves for Stripe, the wallet takes it once on the way
+  back and then removes `?checkout=success` from the address. Without a kept balance it
+  reads for the same time and says nothing. The auto top-up switch reads the stored value
+  again after a failed change.
+- **Approving with changes says what happens (R9-431)**: the button is "Approve with my
+  changes" with a hint about the changes that are asked again, and the card says "Approved
+  with your edits." as soon as the server answers that it ran the edited version. After a
+  lost answer to a change the inbox shows the stored version, and locks the card while the
+  record cannot be read. Edits that did not go through stay open. A first load that failed
+  has its own state with "Try again", and a list read from before a decision is read again.
+- **Mermaid labels are SVG text (R9-438)**: the renderer starts Mermaid with
+  `htmlLabels: false`, because `sanitizeSvg` removes a `foreignObject` with the words in it.
+  The cleaning is unchanged.
 - **The bell says when background work is paused for credits (R9-420)**: the new row
   `notifications.credits.paused` opens the billing page, and so do the auto top-up rows.
 - **An approval whose answer got lost is looked up (R9-417)**: when the request to decide

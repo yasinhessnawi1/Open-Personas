@@ -19,7 +19,7 @@ import { EpisodicGraph } from "./episodic-graph";
 
 const h = vi.hoisted(() => ({
   get: vi.fn(),
-  del: vi.fn(async () => ({}) as { data?: undefined; error?: undefined }),
+  del: vi.fn(),
   confirm: vi.fn(async () => true),
   notify: vi.fn(),
 }));
@@ -143,11 +143,17 @@ function renderGraph(personas: readonly AvatarPersona[] = PERSONAS) {
   );
 }
 
+/** A refusal, as the API client gives it. */
+const refused = (status: number) => ({
+  error: { error: "refused" },
+  response: new Response(null, { status }),
+});
+
 describe("EpisodicGraph", () => {
   beforeEach(() => {
     h.get.mockReset();
     h.del.mockReset();
-    h.del.mockResolvedValue({});
+    h.del.mockResolvedValue({ response: new Response(null, { status: 204 }) });
     h.confirm.mockReset();
     h.confirm.mockResolvedValue(true);
     h.notify.mockReset();
@@ -245,6 +251,46 @@ describe("EpisodicGraph", () => {
     // The cascade (D-K11-6) means the client re-fetches rather than
     // reconciling locally — the initial load + the post-forget refetch.
     await waitFor(() => expect(h.get).toHaveBeenCalledTimes(2));
+    expect(h.notify.mock.calls).toEqual([
+      [{ level: "success", title: "Forgotten" }],
+    ]);
+  });
+
+  it.each([
+    ["refused", () => Promise.resolve(refused(429))],
+    ["not answered", () => Promise.reject(new TypeError("fetch failed"))],
+  ])(
+    "a forget that was %s says so and leaves the memory (R9-434)",
+    async (_, del) => {
+      h.del.mockImplementation(del);
+      renderGraph();
+      fireEvent.click(await screen.findByText(GIST.text));
+      fireEvent.click(screen.getByRole("button", { name: /Forget/ }));
+
+      await waitFor(() => expect(h.notify).toHaveBeenCalled());
+      expect(h.notify.mock.calls).toEqual([
+        [
+          {
+            level: "error",
+            title: "Couldn't forget this memory. Please try again.",
+          },
+        ],
+      ]);
+      expect(h.get).toHaveBeenCalledTimes(1);
+      expect(
+        screen.getByRole("button", { name: GIST.text }),
+      ).toBeInTheDocument();
+    },
+  );
+
+  it("only reads the window again when it was forgotten in another tab (R9-434)", async () => {
+    h.del.mockResolvedValue(refused(404));
+    renderGraph();
+    fireEvent.click(await screen.findByText(GIST.text));
+    fireEvent.click(screen.getByRole("button", { name: /Forget/ }));
+
+    await waitFor(() => expect(h.get).toHaveBeenCalledTimes(2));
+    expect(h.notify).not.toHaveBeenCalled();
   });
 
   describe("a turn saved from Claude", () => {

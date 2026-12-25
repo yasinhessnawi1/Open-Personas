@@ -1,6 +1,11 @@
 "use server";
 
-import { redirect } from "next/navigation";
+import { redirect, unstable_rethrow } from "next/navigation";
+import { getTranslations } from "next-intl/server";
+import type { Notice } from "@/components/patterns/refusal-text";
+import { ApiError, unwrap } from "@/lib/api/client";
+import { isAnswerLost } from "@/lib/api/lost-answer";
+import { readRefusal } from "@/lib/api/refusal";
 import { serverApi } from "@/lib/api/server";
 import { docToYaml, readPreferredModel, yamlToDoc } from "@/lib/persona-draft";
 import { type RebaseResult, rebasePersona } from "@/lib/persona-rebase";
@@ -247,19 +252,20 @@ export async function setConsent(
 /**
  * Create a persona from a reviewed authoring draft (spec 10, D-10-2). Authoring
  * now returns a draft (no row); the user saves the reviewed YAML here, which
- * creates the persona and redirects to its detail page. Validation errors are
- * returned structured (redirect only on success).
+ * creates the persona and redirects to its detail page. When it was not created, or
+ * nobody can tell, that is returned in words (redirect only on success).
  */
-export async function createPersona(
-  yaml: string,
-): Promise<{ error: string } | undefined> {
+export async function createPersona(yaml: string): Promise<Notice | undefined> {
   const api = await serverApi();
-  const res = await api.POST("/v1/personas", { body: { yaml } });
-  if (res.error !== undefined) {
-    const body = res.error as { error?: string; detail?: unknown };
-    return {
-      error: formatDetail(body.detail, body.error ?? "save_failed"),
-    };
+  let personaId: string;
+  try {
+    const created = await unwrap(
+      await api.POST("/v1/personas", { body: { yaml } }),
+    );
+    personaId = created.id;
+  } catch (e) {
+    unstable_rethrow(e); // an erased account is on its way to the goodbye page
+    return whyNotCreated(e);
   }
   // Spec M1 (M1-T7): a model the user actively picked for THIS persona becomes
   // their sticky per-user default for next time (T6's `preferred_model`).
@@ -268,7 +274,31 @@ export async function createPersona(
   // promise) because `redirect()` below throws and unwinds the call stack —
   // any code placed after it would never run, so this has to happen first.
   await stickPreferredModel(api, yaml);
-  redirect(`/personas/${res.data.id}`);
+  redirect(`/personas/${personaId}`);
+}
+
+/** R9-430: words for the person, never a code or a technical phrase. */
+async function whyNotCreated(e: unknown): Promise<Notice> {
+  const t = await getTranslations("author");
+  const refusal = readRefusal(e, t("createTooMany"));
+  if (refusal) return refusal;
+  if (isAnswerLost(e)) return { message: t("createUnknown"), see: "personas" };
+  const fields =
+    e instanceof ApiError && e.status === 422 ? fieldsToFix(e.detail) : "";
+  if (fields) return { message: t("createValidationFailed", { fields }) };
+  console.error("Could not create a persona:", e);
+  return { message: t("createFailed") };
+}
+
+/** Where a 422 found something wrong, such as "identity.name, constraints.0". */
+function fieldsToFix(detail: unknown): string {
+  if (!Array.isArray(detail)) return "";
+  return detail
+    .map((entry: { loc?: unknown }) =>
+      Array.isArray(entry?.loc) ? entry.loc.join(".") : "",
+    )
+    .filter(Boolean)
+    .join(", ");
 }
 
 /**

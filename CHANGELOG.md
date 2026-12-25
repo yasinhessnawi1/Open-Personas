@@ -623,6 +623,14 @@ Per-spec entries are added by the close-out phase of each spec.
   its box, and an answer you are typing on the Activity page never moves to another task when
   the list changes. An approval you decline is kept, and you are told the task carries on once
   background work is running again.
+- **The app says when your credits have run out (R9-430).** Without credits, drafting or
+  refining a persona asked you to try other words, asking for suggested tools only said that
+  it had failed, and starting a task replaced the whole app with an error page. Now you read
+  the reason, with a link to billing that opens in a new tab, and what you typed stays. Too
+  many requests in a short time are named as such as well, and a persona that could not be
+  drafted or created says so in plain words instead of "save_failed". A page that cannot be loaded keeps
+  the menu and offers to try again, and "Try again" asks the server again instead of drawing
+  the same error once more.
 - **In the web chat and on Telegram and the other connected channels, the persona tells you
   right away when background work cannot run (R9-353).** It used to confirm a task, book a
   one-off on your calendar, accept one of its own proposals, or pick up or resume a task
@@ -677,6 +685,50 @@ Per-spec entries are added by the close-out phase of each spec.
   was dropped: the persona said it was on it, and nothing ran and nothing was charged. The
   worker now sets it up whenever it can run chat turns, whatever the initiative setting.
   Nothing changes when initiative is on.
+- **Creating a persona no longer throws your edits away (R9-432).** When the server refused a
+  persona you had changed in the full editor, the editor came back as it was before your
+  changes, and when the connection broke, "Creating your persona" stayed for ever. Now the
+  editor comes back exactly as you left it, and the page goes to the reason. If no answer
+  came, it says that the persona may have been created, with a link to look. The description
+  you write in the first step is still there after a reload, until the persona is created or
+  you sign out.
+- **A delete that was refused is never reported as done (R9-434).** When the server would not
+  delete a persona, a file or a remembered moment, or would not duplicate a persona, the app
+  said that it had, and the file even left the screen. Now you read that it did not work, and
+  nothing disappears. When no answer came to a duplicate, you read that the copy may be
+  there. On the memory page, Delete and Save work again after each delete; they used to stay
+  locked until you left the page.
+- **The bell never shows another account's notices (R9-435).** Notices such as "Deleted My
+  diary" were kept in the browser for whoever used it, so the next person to sign in on a
+  shared computer could read up to 30 of them, also after the account was deleted. They are
+  now kept per account and removed when you sign out. The ones already in your browser are
+  removed once, because nobody can tell whose they are. This is about the web app's own
+  notices; the ones about finished tasks and new personas come from the server and were
+  never shared.
+- **On a phone you can now reach the buttons that waited for a mouse (R9-433).** The buttons
+  under a chat message, the menu of a conversation (the only way to delete one), the button
+  that removes a line from a persona and the actions on a file were invisible on a touch
+  screen, and a tap still pressed them, so a stray tap under the last answer could replace it.
+  They are now always shown there and big enough for a finger. With a mouse they still appear
+  when you point at them.
+- **Flowcharts show their words (R9-438).** A flowchart that a persona drew was a set of empty
+  boxes: the words were removed together with HTML that is not safe to show. They are now
+  drawn as plain text in the picture.
+- **An approval says what happens when you change it first (R9-431).** The button was called
+  "Save & re-confirm", but an email or post with only new wording went out at once. It is now
+  called "Approve with my changes", with a line that says which changes you confirm once
+  more, and the card says "Approved with your edits." when your version went out, and
+  "Approved." when you changed nothing after all. When the answer to a change got lost, the
+  card kept the old recipient beside an Approve that ran the new one. It now shows the
+  version that is stored, and takes no answer while it cannot read it. A slow reload from
+  before your answer no longer brings the old version back. Changes that did not go through
+  stay in their boxes, and a list that could not be read again stays on the screen. When the
+  approvals could not be read at all, the page says so and offers to try again, instead of
+  "Nothing waiting on you".
+- **After a payment the billing page no longer says that credits are on the way when they are
+  already there (R9-436).** It compares your balance with the one from before the payment, and
+  a reload starts clean instead of waiting again. The switch for automatic top-ups always
+  shows what is stored: after a failed change it could show off while top-ups were still on.
 - **Smaller gaps in the web app are closed.** A tool or skill you add on a persona's page is
   kept together with one added somewhere else, instead of asking you to choose (R9-366). A
   screen reader hears whether the page is saving, saved or not saved, and when a hologram could

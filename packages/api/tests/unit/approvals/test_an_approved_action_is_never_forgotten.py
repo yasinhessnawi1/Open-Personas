@@ -315,7 +315,9 @@ async def test_an_answer_keeps_what_the_task_learned_and_planned(
     engine: Engine, answer: str
 ) -> None:
     kept: dict[str, Any] = {
-        "decisions": (Decision(decision="write by email", rationale="they never call back"),),
+        "decisions": (
+            Decision(decision="write by email", rationale="they never call back", leg_id="leg-1"),
+        ),
         "lessons": ("the first address was wrong",),
         "current_plan": ("send the receipt", "ask for a date"),
         "event_log_cursor": "run-7",

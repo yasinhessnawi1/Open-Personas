@@ -564,7 +564,7 @@ def test_payment_intent_unknown_customer_is_a_noop(
 ) -> None:
     client, engine, _ = webhook
     _seed(engine, "user_a", _CUS_A, balance=300)
-    _stripe_holds(client, {"user_id": "user_a"})  # user_a's own customer replaced nobody
+    _stripe_customers_carry(client, {"user_id": "user_a"})  # user_a's own customer replaced nobody
 
     resp = _post(client, _event("payment_intent.succeeded", _payment_intent(customer="cus_X")))
 
@@ -572,7 +572,7 @@ def test_payment_intent_unknown_customer_is_a_noop(
     assert _payg(engine, "user_a") == (0, 0)  # no lot granted
 
 
-def _stripe_holds(client: TestClient, metadata: dict[str, str]) -> None:
+def _stripe_customers_carry(client: TestClient, metadata: dict[str, str]) -> None:
     """A fake Stripe whose every customer carries ``metadata`` (never the network)."""
     stripe_client = MagicMock()
     stripe_client.customers.retrieve.return_value = {"metadata": metadata}
@@ -585,7 +585,7 @@ def test_a_payment_naming_the_replaced_customer_grants_one_lot_to_its_buyer(
     """R9-453: paid before the customer was replaced, delivered after, and delivered again."""
     client, engine, admin_sql = webhook
     _seed(engine, "user_a", "cus_new", balance=300)
-    _stripe_holds(client, {"user_id": "user_a", "replaces": "cus_old"})
+    _stripe_customers_carry(client, {"user_id": "user_a", "replaces": "cus_old"})
     payload = _event("payment_intent.succeeded", _payment_intent(customer="cus_old"))
 
     for _ in range(3):
