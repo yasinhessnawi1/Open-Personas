@@ -157,6 +157,7 @@ describe("answering an invite", () => {
 
   it.each([
     [404, "invite_invalid", /used, cancelled or expired/],
+    [404, "sharing_off", /Your link keeps working/],
     [409, "own_invite", /your own persona/],
     [429, "rate_limited", /too many tries/],
     [409, "share_limit", /No more people can join/],
@@ -204,6 +205,7 @@ describe("answering an invite", () => {
   it.each([
     [500, "error"],
     [429, "rate_limited"],
+    [404, "sharing_off"],
   ])("looks again after a %i, which can pass", async (status, code) => {
     keepInvite("tok");
     h.api.POST.mockResolvedValueOnce(refused(status, code));

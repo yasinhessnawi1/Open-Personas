@@ -23,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_vali
 
 from persona_api.auth import AuthenticatedUser, get_current_user
 from persona_api.config import Edition
-from persona_api.errors import CloudConfigRefusedError
+from persona_api.errors import CloudConfigRefusedError, SharingOffError
 from persona_api.middleware.rate_limit import rate_limit
 from persona_api.routes._params import PersonaIdPath  # noqa: TC001 - read by FastAPI
 from persona_api.services import shared_persona_service as service
@@ -49,6 +49,8 @@ __all__ = [
 #: Looking at and accepting invites, per person and minute.
 INVITE_RATE_LIMIT_KEY = "persona_invite"
 INVITE_RATE_LIMIT = 10
+
+_NOT_ENABLED = "shared personas are not enabled"
 
 _log = get_logger("api.shared_personas")
 
@@ -83,7 +85,7 @@ def _platform(request: Request) -> Engine:
 def _switched_on(request: Request) -> None:
     """A 404 while sharing is switched off."""
     if _paused(request):
-        raise _not_enabled()
+        raise SharingOffError(_NOT_ENABLED)
 
 
 def _paused(request: Request) -> bool:
@@ -97,7 +99,7 @@ def _state(request: Request, share: PersonaShare | None) -> PersonaShareState:
 
 
 def _not_enabled() -> HTTPException:
-    return HTTPException(status.HTTP_404_NOT_FOUND, detail="shared personas are not enabled")
+    return HTTPException(status.HTTP_404_NOT_FOUND, detail=_NOT_ENABLED)
 
 
 router = APIRouter(prefix="/v1", tags=["shared-personas"])

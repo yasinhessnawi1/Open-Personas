@@ -25,12 +25,13 @@ type State =
   | { step: "failed"; message: string };
 
 /** Failures that can pass by themselves, so the same invite is worth another look. */
-const CAN_PASS = new Set(["tryAgain", "tooManyTries"]);
+const CAN_PASS = new Set(["tryAgain", "tooManyTries", "sharingOff"]);
 
 const FAILURES: Record<string, string> = {
   own_invite: "ownInvite",
   share_limit: "shareFull",
   sensitive_data_answer_required: "answerFirst",
+  sharing_off: "sharingOff",
 };
 
 /** The message for a refused invite; an unknown, used and expired one read the same. */

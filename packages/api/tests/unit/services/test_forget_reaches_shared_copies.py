@@ -95,6 +95,11 @@ def test_a_turn_with_a_copy_is_offered_and_deleted(
     offered = memory_service.forget_preview(**where, floor=0.5)
     assert {(c.persona_id, c.chunk_id) for c in offered} == set(turns.items())
     assert {c.persona_name for c in offered} == {"Astrid"}
+    renamed = memory_service.forget_preview(**where, floor=0.5, shared_names={copy_id: "Nora"})
+    assert {(c.persona_id, c.persona_name) for c in renamed} == {
+        (copy_id, "Nora"),
+        (MEMBERS_OWN, "Astrid"),
+    }
 
     memory_service.forget(**where, episodic=[(c.persona_id, c.chunk_id) for c in offered])
     assert _Episodic.held == {p: {f"{p}::other": "something else"} for p in turns}

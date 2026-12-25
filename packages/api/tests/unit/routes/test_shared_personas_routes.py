@@ -86,7 +86,8 @@ def test_off_there_is_no_way_in(method: str, path: str) -> None:
     client = _client()
     answer = _ask(client, method, path)
     assert answer.status_code == 404  # noqa: PLR2004
-    assert answer.json()["detail"] == "shared personas are not enabled"
+    body = answer.json()
+    assert (body["error"], body["detail"]) == ("sharing_off", "shared personas are not enabled")
     client.app.state.rate_limiter.check.assert_not_called()  # type: ignore[attr-defined]
 
 

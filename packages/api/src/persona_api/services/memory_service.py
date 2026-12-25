@@ -634,6 +634,7 @@ def forget_preview(
     owner_id: str,
     node_id: str,
     floor: float,
+    shared_names: Mapping[str, str] | None = None,
 ) -> list[ForgetCandidate]:
     """Cross-persona episodic evidence for a concept node, ready for owner confirmation.
 
@@ -652,7 +653,11 @@ def forget_preview(
     uses apply — construction, not a fresh env-config each call (D-K11-8 makes
     latency a non-constraint for the request itself, not for reloading an ML model
     from disk on every preview click).
+
+    ``shared_names`` holds the name by id for personas others share with this person. Their own
+    copy of the text can be older than a renaming, so it is not used for those.
     """
+    current = shared_names or {}
     node = graph_store.get_node(owner_id, node_id)
     if node is None:
         return []
@@ -664,7 +669,11 @@ def forget_preview(
     candidates: list[ForgetCandidate] = []
     for row in personas:
         persona_id = str(row["id"])
-        persona_name = persona_name_from_yaml(str(row.get("yaml") or "")) or persona_id
+        persona_name = (
+            current.get(persona_id)
+            or persona_name_from_yaml(str(row.get("yaml") or ""))
+            or persona_id
+        )
         for chunk, similarity in _match_episodic_chunks(
             episodic, persona_id, texts, floor, top_k=_FORGET_QUERY_TOP_K
         ):

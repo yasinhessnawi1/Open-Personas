@@ -24,6 +24,7 @@ from persona.graph.errors import (
 )
 
 from persona_api.auth import AuthenticatedUser, get_current_user
+from persona_api.config import Edition
 from persona_api.errors import MemoryNodeChangedError, MemoryNodeNotFoundError
 from persona_api.schemas.requests import ForgetRequest, MemoryCorrectionRequest
 from persona_api.schemas.responses import (
@@ -34,7 +35,7 @@ from persona_api.schemas.responses import (
     MemorySearchResponse,
     MemoryWindowResponse,
 )
-from persona_api.services import memory_service, persona_service
+from persona_api.services import memory_service, persona_service, shared_persona_service
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -249,6 +250,12 @@ async def forget_preview_node(
     A pure preview (CQS) — nothing is deleted. 404 when the node is not the caller's.
     """
     store, backend, audit_logger, rls_engine = _forget_composition(request, user, node_id)
+    platform: Engine | None = getattr(request.app.state, "platform_engine", None)
+    shared = (
+        shared_persona_service.list_shared_with(platform, user_id=user.id)
+        if platform is not None and request.app.state.config.edition is Edition.cloud
+        else []
+    )
     candidates = memory_service.forget_preview(
         graph_store=store,
         memory_backend=backend,
@@ -257,6 +264,7 @@ async def forget_preview_node(
         owner_id=user.id,
         node_id=node_id,
         floor=memory_service.ForgetSettings().similarity_floor,
+        shared_names={persona.id: persona.name for persona in shared if persona.name},
     )
     return ForgetPreviewResponse(candidates=candidates)
 

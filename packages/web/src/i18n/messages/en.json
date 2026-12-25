@@ -752,6 +752,7 @@
     "alreadyJoined": "You already joined {name}. It is on your Personas page, where you can see what it remembers or leave.",
     "toPersonas": "Go to your personas",
     "inviteInvalid": "This invite does not work. It may have been used, cancelled or expired. Ask for a new link.",
+    "sharingOff": "Sharing is switched off at the moment. Your link keeps working until it expires, so try again later.",
     "ownInvite": "This is an invite to your own persona. Send the link to the person you want to invite.",
     "shareFull": "No more people can join this persona. Ask the person who invited you.",
     "tooManyTries": "That was too many tries. Wait a minute, then try again.",

@@ -72,6 +72,7 @@ __all__ = [
     "SensitiveDataAnswerRequiredError",
     "ShareLimitError",
     "SharedPersonaNotFoundError",
+    "SharingOffError",
     "SharingEndedError",
     "PersonaChangedElsewhereError",
     "MCPServerValidationError",
@@ -353,6 +354,10 @@ class SensitiveDataAnswerRequiredError(PersonaError):
 
 class ShareLimitError(PersonaError):
     """A shared persona has as many members or open invites as it can (→ 409)."""
+
+
+class SharingOffError(PersonaError):
+    """The operator has switched sharing off, which ends nothing: invites keep working (→ 404)."""
 
 
 class SharedPersonaNotFoundError(PersonaError):
@@ -773,6 +778,12 @@ def register_exception_handlers(app: FastAPI) -> None:
         return JSONResponse(
             status_code=status.HTTP_404_NOT_FOUND,
             content=_body("invite_invalid", exc.message, {}),
+        )
+
+    @app.exception_handler(SharingOffError)
+    async def _sharing_off_404(_: Request, exc: SharingOffError) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_404_NOT_FOUND, content=_body("sharing_off", exc.message, {})
         )
 
     @app.exception_handler(SharedPersonaNotFoundError)
