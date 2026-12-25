@@ -545,7 +545,7 @@
     "deny": "Deny",
     "modify": "Change",
     "submitChange": "Approve with my changes",
-    "changeHint": "If only the wording changes, the action runs right away. If you change anything else, such as a recipient, an amount or a date, you confirm it once more.",
+    "changeHint": "Changes to the text, such as the subject or the message, go out right away, including amounts and dates in it. A change to any other field is confirmed once more.",
     "cancel": "Cancel",
     "expired": "expired",
     "expiresInHours": "expires in {hours}h",
