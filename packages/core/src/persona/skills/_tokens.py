@@ -34,11 +34,13 @@ def count_tokens(text: str) -> int:
     Pure function: same input always returns the same output; no side
     effects; thread-safe (the encoder is stateless).
 
+    Everything is counted as ordinary text. ``encode`` refuses the marks a model uses itself
+    (``<|endoftext|>``), and text from a person or a web page can hold one (R9-475).
+
     Args:
-        text: The string to tokenise. Empty string returns ``0``. The name of a special
-            token in it, such as ``<|endoftext|>``, is counted as the text it is.
+        text: The string to tokenise. Empty string returns ``0``.
 
     Returns:
         The number of tokens.
     """
-    return len(_ENCODER.encode(text, disallowed_special=()))
+    return len(_ENCODER.encode_ordinary(text))
