@@ -10,6 +10,7 @@ import { render, screen } from "@testing-library/react";
 import { NextIntlClientProvider } from "next-intl";
 import { describe, expect, it } from "vitest";
 import messages from "@/i18n/messages/en.json";
+import { ApiError, readRateLimit } from "@/lib/api/client";
 import type { TurnError } from "@/lib/chat/turn-error";
 import { TurnErrorNotice } from "./turn-error-notice";
 
@@ -51,6 +52,57 @@ describe("TurnErrorNotice", () => {
   it("keeps the generic error line for a transport failure with no frame", () => {
     renderNotice(null);
     expect(screen.getByText(messages.chat.error)).toBeTruthy();
+  });
+});
+
+describe("TurnErrorNotice: why a message was refused (R9-430)", () => {
+  const chat = messages.chat;
+  const refused = (status: number, error: string, detail: string) =>
+    new ApiError(status, { error, detail }, readRateLimit(new Headers()));
+
+  function renderCause(cause: unknown, reloaded = false) {
+    return render(
+      <NextIntlClientProvider locale="en" messages={messages}>
+        <TurnErrorNotice turnError={null} cause={cause} reloaded={reloaded} />
+      </NextIntlClientProvider>,
+    );
+  }
+
+  it("shows the server's sentence and the way to billing without credits", () => {
+    const { container } = renderCause(
+      refused(402, "credits_exhausted", "You're out of credits."),
+    );
+    expect(container.textContent).toContain("You're out of credits.");
+    const link = screen.getByRole("link", { name: chat.openBilling });
+    expect(link.getAttribute("href")).toBe("/settings/billing");
+  });
+
+  it.each([
+    [409, "turn_already_active"],
+    [429, "concurrency_capped"],
+  ])("shows the server's sentence for %i, without a link", (status, code) => {
+    renderCause(refused(status, code, "The reason."));
+    expect(screen.getByText("The reason.")).toBeTruthy();
+    expect(screen.queryByRole("link")).toBeNull();
+  });
+
+  it("does not show the technical words of the message limit", () => {
+    renderCause(refused(429, "rate_limit_exceeded", "rate limit exceeded"));
+    expect(screen.getByText(chat.tooMany)).toBeTruthy();
+  });
+
+  it("shows a failed turn's sentence when the server meant it for people", () => {
+    renderNotice({ code: "turn_failed", message: "Busy.", userFacing: true });
+    expect(screen.getByText("Busy.")).toBeTruthy();
+  });
+
+  it("says that the conversation was reloaded only when it was", () => {
+    const { unmount } = renderCause(new TypeError("Failed to fetch"));
+    expect(screen.getByText(chat.error)).toBeTruthy();
+    expect(chat.error).not.toContain("reloaded");
+    unmount();
+    renderCause(new TypeError("network error"), true);
+    expect(screen.getByText(chat.errorReloaded)).toBeTruthy();
   });
 });
 

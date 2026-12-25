@@ -18,14 +18,14 @@ interface Row {
   role: "user" | "assistant";
   content: string;
   channel?: { edited_from: string };
-  streaming_status?: "running" | "complete";
+  streaming_status?: "running" | "complete" | "interrupted";
 }
 
 /**
  * What becomes of a request: answered, never there, there but its answer lost,
- * or refused with a status.
+ * its answer broken off halfway for good, or refused with a status.
  */
-type Fate = "answered" | "unreachable" | "answer lost" | number;
+type Fate = "answered" | "unreachable" | "answer lost" | "broken off" | number;
 
 /** The saved conversation, and how many turns were ever saved. */
 let saved: Row[];
@@ -40,6 +40,8 @@ let running: Row | null;
 let offline: boolean;
 /** Holds back what the next read of the conversation returns. */
 let heldRead: Promise<void> | null;
+/** Holds back the end of the answer that runs in another tab. */
+let heldTail: Promise<void> | null;
 /** Holds back the first look for a running answer. */
 let heldLook: Promise<void> | null;
 
@@ -85,6 +87,26 @@ function ask(what: string, run: () => string): Response {
   if (fate === "unreachable") throw new TypeError("Failed to fetch");
   const answer = run();
   if (fate === "answer lost") throw new TypeError("Failed to fetch");
+  if (fate === "broken off") {
+    saved = saved.map((m, i) =>
+      i === saved.length - 1 ? { ...m, streaming_status: "interrupted" } : m,
+    );
+    let sent = false;
+    return new Response(
+      new ReadableStream({
+        pull(c) {
+          if (sent) return c.error(new TypeError("network error"));
+          sent = true;
+          c.enqueue(
+            new TextEncoder().encode(
+              `event: chunk\ndata: ${JSON.stringify({ delta: "half", is_final: false })}\n\n`,
+            ),
+          );
+        },
+      }),
+      { headers: { "Content-Type": "text/event-stream" } },
+    );
+  }
   return stream(answer);
 }
 
@@ -99,11 +121,13 @@ beforeEach(() => {
   offline = false;
   heldRead = null;
   heldLook = null;
+  heldTail = null;
   globalThis.fetch = vi.fn(
     async (input: string | URL | Request, init?: RequestInit) => {
       if (offline) throw new TypeError("Failed to fetch");
       const url = input instanceof Request ? input.url : input.toString();
       if (url.endsWith("/active-turn/events")) {
+        await heldTail;
         const answer = running;
         running = null;
         saved = saved.map((m) =>
@@ -486,5 +510,56 @@ describe("useChat: Retry and Edit on a turn that was saved", () => {
       "typed better",
       "answer to typed better",
     ]);
+  });
+});
+
+describe("useChat: why it failed (R9-430)", () => {
+  it("hands over the refusal, and says nothing of a reload", async () => {
+    const { chat, send } = await openChat();
+    fates = [402];
+    await send("typed");
+    expect(chat.current.error).toBe(true);
+    expect(chat.current.cause).toMatchObject({ status: 402 });
+    expect(chat.current.reloaded).toBe(false);
+  });
+
+  it("says that another answer is running only while it runs", async () => {
+    const { chat, words, last } = await openChat();
+    running = save("from another tab")[1];
+    let finish = () => {};
+    heldTail = new Promise((resolve) => {
+      finish = resolve;
+    });
+    fates = [409];
+    let sending: Promise<void> | undefined;
+    await act(async () => {
+      sending = chat.current.send("typed");
+    });
+    expect(chat.current.streaming).toBe(true);
+    expect(chat.current.cause).toMatchObject({ status: 409 });
+
+    await act(async () => {
+      finish();
+      await sending;
+    });
+    expect(chat.current.error).toBe(false);
+    expect(words().at(-2)).toBe("typed");
+    expect(last().question.unsent).toBeTruthy();
+  });
+
+  it("says that the conversation was reloaded when it was", async () => {
+    const { chat, send } = await openChat();
+    fates = ["broken off"];
+    await send("typed");
+    expect(chat.current.error).toBe(true);
+    expect(chat.current.reloaded).toBe(true);
+  });
+
+  it("does not say so for a message that was not sent", async () => {
+    const { chat, send } = await openChat();
+    fates = ["unreachable"];
+    await send("typed");
+    expect(chat.current.error).toBe(true);
+    expect(chat.current.reloaded).toBe(false);
   });
 });

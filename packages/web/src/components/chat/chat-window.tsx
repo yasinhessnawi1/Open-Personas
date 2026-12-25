@@ -123,6 +123,8 @@ export function ChatWindow({
     streaming,
     error,
     turnError,
+    cause,
+    reloaded,
     send,
     respondToProactive,
     reload,
@@ -442,7 +444,13 @@ export function ChatWindow({
                   />
                 );
               })}
-              {error ? <TurnErrorNotice turnError={turnError} /> : null}
+              {error ? (
+                <TurnErrorNotice
+                  turnError={turnError}
+                  cause={cause}
+                  reloaded={reloaded}
+                />
+              ) : null}
             </div>
           </div>
 

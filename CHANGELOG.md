@@ -523,6 +523,11 @@ Per-spec entries are added by the close-out phase of each spec.
   again with its pictures and documents. It stays under the saved messages when the chat is
   brought up to date. After a connection that broke off, the chat first looks whether the
   message arrived, so it is not sent twice.
+- **The chat says why a message was refused (R9-430).** Without credits, while another answer
+  was running, or after too many messages, the chat only said that something had gone wrong
+  and that the conversation was reloaded, which it was not. Now you read the reason, and
+  without credits there is a link to billing that opens in a new tab. When the models are too
+  busy to answer, the chat says that too. It speaks of a reload only when there was one.
 - **A voice graph query that fails after its turn dropped it still says why (R9-324).** On a
   voice call the graph query runs beside the turn's store read and is dropped if it is not
   ready in time. A query already running when it was dropped, and that then failed, was

@@ -743,7 +743,9 @@ async def start_chat_turn(
         from persona_api.errors import ConcurrencyCappedError  # noqa: PLC0415
 
         raise ConcurrencyCappedError(
-            "too many concurrent chat turns in flight for this user",
+            # Shown to the person as it is (R9-430).
+            "Several of your chats are being answered right now. Wait until one is done, then "
+            "try again.",
             context={"user_id": owner_id, "retry_after_s": "5"},
         )
     try:

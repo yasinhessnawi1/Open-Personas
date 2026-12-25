@@ -53,6 +53,21 @@ type Patch = (fn: (a: ChatMessageView) => ChatMessageView) => void;
 
 type SavedMessage = components["schemas"]["MessageView"];
 
+/** Why the last turn, or the attempt at one, ended badly (R9-430). */
+interface Failure {
+  /** The turn's own `error` frame, when one arrived (R9-316 / ASK-50). */
+  turnError?: TurnError;
+  /** What the request threw, when it was refused or broke off. */
+  cause?: unknown;
+  /** The saved conversation was loaded because of it. */
+  reloaded?: boolean;
+}
+
+/** A 409: another answer was still running. */
+function isBusy(cause: unknown): boolean {
+  return cause instanceof ApiError && cause.status === 409;
+}
+
 /** How a reattach behaves when it finds no live turn. */
 interface ReattachOptions {
   /**
@@ -146,10 +161,8 @@ export function useChat(
     [],
   );
   const [streaming, setStreaming] = useState(false);
-  const [error, setError] = useState(false);
-  // R9-316 / ASK-50: the failed turn's `error` frame, when one arrived (null for
-  // a transport failure). Cleared with `error` when the next turn starts.
-  const [turnError, setTurnError] = useState<TurnError | null>(null);
+  // Cleared when the next turn starts.
+  const [failure, setFailure] = useState<Failure | null>(null);
   // Spec 30 (D-30-2): the last user message, so an in-chat consent accept can
   // re-send it (surface-and-retry) once the capability is granted.
   const lastUserMessage = useRef<string>("");
@@ -287,8 +300,7 @@ export function useChat(
       if (!content.trim()) return;
       const ctrl = begin();
       if (!ctrl) return;
-      setError(false);
-      setTurnError(null);
+      setFailure(null);
       lastUserMessage.current = content;
       const userId = ownId();
       const asstId = ownId();
@@ -342,10 +354,9 @@ export function useChat(
           },
         )) {
           opened = true;
-          const failure = applyTurnFrame(raw, patch);
-          if (failure) {
-            setTurnError(failure);
-            setError(true);
+          const frame = applyTurnFrame(raw, patch);
+          if (frame) {
+            setFailure({ turnError: frame });
             break;
           }
         }
@@ -370,8 +381,8 @@ export function useChat(
           );
         }
         // A 409 means a turn is already active for this conversation (one-active-
-        // turn): reattach to it rather than showing an error.
-        if (!(e instanceof ApiError && e.status === 409)) setError(true);
+        // turn): the reattach below shows it, and the notice says to wait for it.
+        setFailure({ cause: e });
         // Spec P3 (P3-D-5b): unless the server said no, the detached turn may
         // STILL be running (P1). Route through reattach: resubscribe to the live
         // tail if it's live; if it already finished, the active-turn 404 falls
@@ -417,8 +428,7 @@ export function useChat(
       const shown = messagesRef.current;
       const ctrl = begin();
       if (!ctrl) return;
-      setError(false);
-      setTurnError(null);
+      setFailure(null);
       const fresh = await reload({ clearTailOutcome: true }).catch(() => null);
       if (ctrl.signal.aborted) return;
       const target =
@@ -428,7 +438,7 @@ export function useChat(
         // Renewed already, or another tab went on: the reload shows that, and an
         // answer that still runs is followed.
         if (fresh) await reattachRef.current().catch(() => {});
-        else setError(true);
+        else setFailure({});
         return;
       }
       const targetId = target.id;
@@ -468,10 +478,9 @@ export function useChat(
           },
         )) {
           opened = true;
-          const failure = applyTurnFrame(raw, patch);
-          if (failure) {
-            setTurnError(failure);
-            setError(true);
+          const frame = applyTurnFrame(raw, patch);
+          if (frame) {
+            setFailure({ turnError: frame });
             break;
           }
         }
@@ -487,7 +496,7 @@ export function useChat(
         patch((a) => ({ ...a, streaming: false, working: false }));
         // R9-429: no new answer came, so the old one goes back in its place.
         if (!opened) showSaved(fresh);
-        if (!(e instanceof ApiError && e.status === 409)) setError(true);
+        setFailure({ cause: e });
         if (!wasRefused(e))
           await reattachRef
             .current({
@@ -520,8 +529,7 @@ export function useChat(
       const shown = messagesRef.current;
       const ctrl = begin();
       if (!ctrl) return;
-      setError(false);
-      setTurnError(null);
+      setFailure(null);
       const keepWording = (unsent: Unsent) =>
         setMessages((m) => [
           ...m,
@@ -537,7 +545,7 @@ export function useChat(
         // Another tab went on: there is nothing left to replace (see regenerate).
         keepWording(fresh ? {} : { edits: userMessageId });
         if (fresh) await reattachRef.current().catch(() => {});
-        else setError(true);
+        else setFailure({});
         return;
       }
       const targetId = target.id;
@@ -597,10 +605,9 @@ export function useChat(
           },
         )) {
           opened = true;
-          const failure = applyTurnFrame(raw, patch);
-          if (failure) {
-            setTurnError(failure);
-            setError(true);
+          const frame = applyTurnFrame(raw, patch);
+          if (frame) {
+            setFailure({ turnError: frame });
             break;
           }
         }
@@ -618,7 +625,7 @@ export function useChat(
             maybeSaved: wasRefused(e) ? undefined : trimmed,
           });
         }
-        if (!(e instanceof ApiError && e.status === 409)) setError(true);
+        setFailure({ cause: e });
         if (!wasRefused(e))
           await reattachRef
             .current({
@@ -644,14 +651,15 @@ export function useChat(
   const reconcile = useCallback(
     async (about?: string) => {
       const fresh = await reload().catch(() => null);
-      if (messagesRef.current.some((m) => m.id === about)) return;
-      if (
-        fresh &&
-        savedTurnEndedCleanly(fresh.map((m) => persistedToView(m)))
-      ) {
-        setError(false);
-        setTurnError(null);
-      }
+      if (!fresh) return;
+      const notSent = messagesRef.current.some((m) => m.id === about);
+      const clean = savedTurnEndedCleanly(fresh.map((m) => persistedToView(m)));
+      setFailure((now) => {
+        // The answer that was in the way has ended, and the reason with it.
+        if (!now || isBusy(now.cause)) return null;
+        if (notSent) return now;
+        return clean ? null : { ...now, reloaded: true };
+      });
     },
     [reload],
   );
@@ -730,10 +738,9 @@ export function useChat(
           `${API}/v1/conversations/${conversationId}/active-turn/events`,
           { headers: { Authorization: `Bearer ${jwt}` }, signal: ctrl.signal },
         )) {
-          const failure = applyTurnFrame(raw, patch);
-          if (failure) {
-            setTurnError(failure);
-            setError(true);
+          const frame = applyTurnFrame(raw, patch);
+          if (frame) {
+            setFailure({ turnError: frame });
             break;
           }
         }
@@ -774,8 +781,7 @@ export function useChat(
   useEffect(() => {
     // R9-316 / ASK-50: a failed turn's notice belongs to its own conversation;
     // the next one opens without it (and with its Retry back).
-    setError(false);
-    setTurnError(null);
+    setFailure(null);
     void reattachRef.current();
     return () => {
       abortRef.current?.abort();
@@ -793,8 +799,7 @@ export function useChat(
   const sendAgain = useCallback(
     async (question: ChatMessageView, words: string) => {
       if (streamingRef.current) return;
-      setError(false);
-      setTurnError(null);
+      setFailure(null);
       if (question.unsent?.maybeSaved !== undefined) {
         const ctrl = begin();
         if (!ctrl) return;
@@ -807,7 +812,7 @@ export function useChat(
         if (ctrl.signal.aborted) return;
         end(ctrl);
         if (!fresh) {
-          setError(true);
+          setFailure({});
           return;
         }
       }
@@ -899,8 +904,12 @@ export function useChat(
   return {
     messages,
     streaming,
-    error: error || savedFailure !== null,
-    turnError: turnError ?? savedFailure,
+    error: failure !== null || savedFailure !== null,
+    turnError: failure?.turnError ?? savedFailure,
+    /** What a refused or broken request threw; `readRefusal` says why. */
+    cause: failure?.cause,
+    /** Whether the saved conversation was loaded because of the failure. */
+    reloaded: failure?.reloaded === true,
     send,
     reload,
     reattach,

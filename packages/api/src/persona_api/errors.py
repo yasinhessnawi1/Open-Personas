@@ -754,11 +754,14 @@ def register_exception_handlers(app: FastAPI) -> None:
     async def _turn_conflict_409(_: Request, exc: TurnAlreadyActiveError) -> JSONResponse:
         # Spec P1 D-P1-one-active-turn: a turn is already running for this
         # conversation — block (don't queue) so the client disables the composer
-        # while the persona answers.
+        # while the persona answers. The chat shows this sentence as it is (R9-430).
         return JSONResponse(
             status_code=status.HTTP_409_CONFLICT,
             content=_body(
-                "turn_already_active", exc.message or "a turn is already running", exc.context
+                "turn_already_active",
+                "This conversation is still getting an answer. Wait until it is done, then try "
+                "again.",
+                exc.context,
             ),
         )
 
