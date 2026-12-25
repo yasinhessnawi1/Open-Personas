@@ -40,8 +40,9 @@ You can reach us at [[OWNER: contact email]].`,
 - **runs tasks.** You can ask it to do work, on demand or on a schedule. Some actions wait for your approval before they happen.
 - **can take some initiative.** A persona can bring something up on its own, for example a follow-up on a task. It does not do this in a conversation where you shared something about your wellbeing (see the Privacy Policy).
 - **can reach other services you connect.** If you connect a messaging app, an email address or another tool, the persona can read and send messages there within what you allowed.
+- **can be used in Claude.** If you connect Open Personas in Claude, the AI app made by Anthropic, you can talk with your personas there. Claude then writes the replies, under your own Claude account.
 
-The replies come from large language models run by other companies (listed in the Privacy Policy). We choose and route the models; we do not write the replies.`,
+The replies come from large language models run by other companies (listed in the Privacy Policy). We choose the model for each reply, unless you pick one for a persona on a paid plan. We do not write the replies.`,
     },
     {
       id: "ai-limits",
@@ -58,7 +59,7 @@ The replies come from large language models run by other companies (listed in th
       body: `"Your content" means what you put into Open Personas (messages, files, persona descriptions, instructions) and what your personas produce for you (replies, memories, files).
 
 - **It stays yours.** We claim no ownership of it.
-- **What you let us do with it.** You give us permission to store, process and transmit your content only as needed to run the service for you: to show it to you, to send it to the models that write the replies, to build and use your persona's memory, to run your tasks, and to deliver messages through services you connected. This permission ends when you delete the content or your account, except for the backup window described in the Privacy Policy.
+- **What you let us do with it.** You give us permission to store, process and transmit your content only as needed to run the service for you: to show it to you, to send it to the models that write the replies, to build and use your persona's memory, to run your tasks, and to pass messages and content to the services you connected. This permission ends when you delete the content or your account, except for the backup window described in the Privacy Policy.
 - **We do not train models on it.** We do not use your content to train AI models. The model providers' own handling is explained in the Privacy Policy.
 - **You are responsible for what you put in.** Only upload content you have the right to use, and do not put other people's personal data into Open Personas unless you are allowed to.`,
     },
@@ -112,7 +113,7 @@ You must also follow the rules of every service you connect (for example the ter
     {
       id: "connected-services",
       heading: "Services you connect",
-      body: `Open Personas can connect to services run by others: messaging apps, email, tools you add, and the model providers that write the replies. We do not control those services. Their own terms and privacy policies apply to what happens there, and we are not responsible for them being available or for what they do with data you send them.`,
+      body: `Open Personas can connect to services run by others: messaging apps, email, Claude, tools you add, and the model providers that write the replies. We do not control those services. Their own terms and privacy policies apply to what happens there, and we are not responsible for them being available or for what they do with data you send them.`,
     },
     {
       id: "availability",
