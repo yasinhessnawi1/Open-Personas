@@ -113,6 +113,19 @@ describe("NewTaskDialog (R11-B2)", () => {
     );
   });
 
+  it("shows why a task could not start and keeps the goal (R9-363)", async () => {
+    renderDialog(vi.fn().mockResolvedValue("Background work can't run now."));
+    fireEvent.click(screen.getByRole("button", { name: /new task/i }));
+    await fillGoalAndPersona("Kai");
+    fireEvent.click(screen.getByRole("button", { name: /start now/i }));
+    expect(
+      await screen.findByText("Background work can't run now."),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText("What should get done?")).toHaveValue(
+      "Summarise the papers",
+    );
+  });
+
   it("refuses a past instant honestly — no silent no-op", async () => {
     renderDialog();
     fireEvent.click(screen.getByRole("button", { name: /new task/i }));
