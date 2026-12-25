@@ -60,6 +60,22 @@ Per-spec entries are added by the close-out phase of each spec.
   with its facts or one fact; a deleted turn does not come back. The newest 1,000 turns are
   listed. Off by default, hosted edition only
   (`PERSONA_API_MCP_SERVER_ENABLED`).
+- **You can share a persona with people you invite.** On its page you create a link for one
+  person; it works once, for 7 days. Whoever opens it sees what they would join and says yes or
+  no. Each person gets their own copy that follows yours and recalls only what that person told
+  it. A change you make arrives with their next message, and what you take out leaves the copy
+  of someone who does not write within a day. They talk to it in Claude, through the connector.
+  You see their name and the day they joined; Open Personas never shows you their chats or
+  memories. A page someone made in Claude is run by whoever made it, and both sides read that.
+  Remove someone, stop sharing or delete the persona and it ends with their next message; what
+  they told it stays theirs to read and delete under Personas, Shared with you, also while sharing
+  is switched off, and forgetting something everywhere on the Memory page covers it. In the connector,
+  `list_personas` gives a shared persona a `share_id` too, the same for everyone who shares it.
+  Off by default, hosted edition only (`PERSONA_API_SHARED_PERSONAS_ENABLED`). **With it on,**
+  everyone who uses the connector must have answered the web app's question about sensitive
+  information, also for their own personas. Run migration 075 before the voice service restarts.
+  Asking for the apps of a persona that is not yours now answers 404, as every other route does;
+  it was an empty list.
 - **Before your first conversation, the web app asks once about sensitive information.** It
   says in plain words what counts as sensitive (your health, beliefs, political opinions,
   sex life or orientation, ethnic origin, union membership, genetic or biometric data),
@@ -71,6 +87,11 @@ Per-spec entries are added by the close-out phase of each spec.
   your account deletes all of them. Settings shows the same explanation and your answer,
   and changes it in one click either way. Telegram and the other connected channels never
   wait on it. Hosted service only; the community edition does not ask.
+- **You can stop an answer while it is being written. Off by default.** Send becomes Stop while an
+  answer streams. The text so far is kept and marked "Stopped", also after a refresh. Stopping does
+  not undo what a tool already did, and the answer says so; the persona is told which tools
+  finished, so it does not do the same thing again. To turn it on, build the web app with
+  `NEXT_PUBLIC_CHAT_STOP_ENABLED=true`.
 - **Voice runs on Linux arm64 and builds as a linux/arm64 image.** A community edition on a
   Raspberry Pi 5, an Ampere or a Graviton host can now install voice with `uv sync` or
   `pip install persona-voice`. The voice activity detector is the same Silero v5.1 model,
@@ -176,7 +197,7 @@ Per-spec entries are added by the close-out phase of each spec.
   background work used half of a plan's monthly credits, and start again with the next month.
   A skipped routine keeps its next time, and the calendar says "Skipped, background work was
   paused". What you ask for yourself goes on. Leave it off for now: there is no switch for it
-  in Settings yet. Migration 074 adds what it needs to the database.
+  in Settings yet. Migration 076 adds what it needs to the database.
 - **At that limit, memory and the next steps of routines wait and are not lost (R9-094). Also
   off, with the same setting.** A step that is due waits for the next month and then runs once;
   the task page says until when. New chat is read into memory then too, in parts of 20 messages,
@@ -282,6 +303,15 @@ Per-spec entries are added by the close-out phase of each spec.
   before it used any tokens, such as a refused or timed-out request, still costs
   nothing. This applies to chat, voice, agentic runs, task steps, persona drafting
   and background work.
+- **An answer you stop is charged for the part that was used.** Until now
+  `POST /v1/conversations/{conversation_id}/active-turn/cancel` charged nothing. It now makes one
+  charge at the normal price: what the finished model calls reported, plus the call that was cut
+  off. A provider sends its numbers only at the end, so OpenRouter is asked for that call's real
+  cost a moment later; if it does not say, and for every other provider, the charge is an
+  estimate, kept low. The request also takes an optional `message_id`, the new
+  `X-Turn-Message-Id` header of the chat stream, and then stops only that answer. An answer
+  stopped before anything was written and before any model call finished is free, and so is one
+  that ends because its conversation is deleted.
 - **A clone on Linux now installs the CPU build of PyTorch.** `uv sync` used to pull
   PyTorch's CUDA build on Linux, about 2.3 GB of NVIDIA libraries on x86 and ARM
   alike, though production never had a GPU and the api image now has to build on a
@@ -388,6 +418,11 @@ Per-spec entries are added by the close-out phase of each spec.
   is off by default, so nothing was lost.
 - **A long persona name stays inside its Message button** on the persona page; it ends in dots
   instead of running over the edge.
+- **An uploaded photo no longer keeps where it was taken (R9-455).** Location, camera data, notes
+  and comments were only removed from pictures that had to be made smaller; now they are left out
+  of every picture you upload, moving ones too, and so is anything hidden behind the picture's
+  end. A photo taken with the phone upright also no longer lies on its side. Pictures uploaded
+  before this are not changed.
 - **Self-hosted: a search no longer leaves out a stored memory now and then.** The local vector
   index is approximate and skipped a row in about one of 300 searches, even with only five
   stored. What a short answer left out is now read directly. A search also works when the
@@ -580,6 +615,49 @@ Per-spec entries are added by the close-out phase of each spec.
   stored persona cannot be read while combining, the page tries again by itself instead of
   showing the conflict message, and an edit undone before it was saved shows as saved. No
   migration, and nothing you pay changes.
+- **A person in a crisis always gets the help text (R9-403).** A clear crisis message is now
+  answered before anything else can turn it down: an empty balance, the message limit, a
+  waiting approval, a reply that is still being written, or a server without a model. The same
+  holds for Retry and Edit. The answer is saved in the chat and never costs anything. The text
+  itself is unchanged.
+- **Words like "delete everything" or "send money" no longer stop an ordinary question
+  (R9-404).** "How do I send money to Pakistan?" now gets an answer from the persona instead of
+  a set question about how to proceed. Only an order to the persona is still checked first, and
+  a person who sounds in distress gets the persona's own careful answer. A "kms" that
+  clearly means kilometres or AWS KMS no longer brings up the crisis help text.
+- **Only a clear answer to the question decides an approval in chat (R9-405).** When a persona
+  asks for a yes, only a plain yes that stands alone runs the action, such as "yes", "go ahead",
+  "ja" or "ja, gjør det". "ok", "yes, tomorrow" or a yes with a signature under it is asked once
+  more. Before, "ok thanks" about something else could carry out the action, and two ordinary
+  questions could refuse it; ordinary messages now leave the approval open. The question must be
+  the last thing you were shown in that chat. When more than one approval is open, in any chat,
+  a yes or no in a chat does nothing: the persona names them, and you answer on the Approvals
+  page. A yes counts on the web, Telegram, Discord and Slack; in a chat app the question must also
+  have been delivered before your yes, with no other reply sent after it. By email, SMS and
+  WhatsApp nothing is approved: the question starts with a link to the Approvals page, and a yes
+  to anything else there is an ordinary message. The persona's "Just to be sure" now shows at once
+  instead of after a reload, and on SQLite the answer to it no longer fails. A client of the API
+  sends `last_message_id` with a message, the last message of the persona it shows; without it a
+  yes is asked again.
+- **A yes runs the action you saw, not one that was edited meanwhile (R9-405).** With the
+  Approvals page open in two tabs, a yes in one could run what the other had just changed. Now
+  nothing runs, and you see the new version and decide again. In the API an approval has a
+  `version`; send it back with the decision once the action has been edited.
+- **The reminder for a waiting approval reaches your chat app (R9-406).** After a day it was
+  saved in the chat on the web, but never sent to Telegram or another connected app. A chat
+  with a question that still waits is no longer closed after 30 quiet minutes, so a later yes
+  is about that question.
+- **You can answer an approval in the chat it was asked in (R9-406).** A task from the calendar
+  or the New task dialog asks in a new chat, and a yes there did nothing. It now counts, also
+  after a reminder. A yes or no works in Telegram, Discord and Slack too, and
+  every question names the Approvals page as the other place to answer. When the action fails,
+  the reply in a chat app says so. Migration `074_approval_asked_in` adds four columns. A
+  self-hosted SQLite database adds them by itself. The link uses the web address in
+  `PERSONA_MCP_OAUTH_REDIRECT_BASE_URL`; without it the message names the page.
+- **A persona no longer denies a booking it just made (R9-407).** After putting something on
+  your calendar it could add "I haven't actually created a schedule just now" to the same
+  message. That correction now appears only when nothing was booked. In Norwegian it also no
+  longer follows ordinary replies about documents and lists.
 - **An approval you give while background work is not running now says the task will carry
   on later (R9-358).** A yes to a pending approval, in the web chat or on the approvals
   page, carries out the action and queues the task's next step. With no background worker
@@ -818,6 +896,55 @@ Per-spec entries are added by the close-out phase of each spec.
   rides the existing `stream_events` column (served as `events`). When the conversation
   itself was deleted mid-stream there is no reply left to read, so that case still cannot
   show the notice. Nothing about what a turn is charged changes.
+- **An answer cancelled before its first word no longer puts an empty message in the next prompt.**
+  The model reads a short note that the reply was stopped instead, because a provider may refuse
+  an empty assistant message. Every other conversation builds the same prompt as before.
+- **Cancelling a chat turn that has just completed no longer drops the task it agreed to create.**
+  `POST /v1/conversations/{conversation_id}/active-turn/cancel` answers 404 once the answer is
+  saved and charged, and the turn's last steps run to the end.
+- **Cancelling a chat turn in its first moment no longer locks the conversation.** The turn ended
+  before it could clean up, so every later message was refused until the server restarted. A
+  cancel while a task is being paused or resumed now lets the reply say what happened, and two
+  tabs open on the same answer both see it end.
+- **A Retry or an Edit that is refused leaves the old answer in place (R9-429).** The API hid
+  the old answer before it checked whether a new one could start. With too many answers
+  running at once, the refusal left an empty place for good. The old answer is now hidden in
+  the same step that saves the new turn. A Retry or an Edit that starts and then fails before
+  its first word, or that a server restart cuts off there, brings the old answer back. One
+  that had already used a tool stays, so that the next Retry does not make a second picture
+  or send a second mail.
+- **A message that could not be sent stays yours, and Retry on it leaves older answers alone
+  (R9-429).** When a chat message did not go through (no connection, no credits left, too many
+  requests at once), Retry or Edit under it threw it away and replaced the answer before it,
+  which was charged again. Now the message says "Sending failed", and Retry or Edit sends it
+  again with its pictures and documents. It stays under the saved messages when the chat is
+  brought up to date. After a connection that broke off, the chat first looks whether the
+  message arrived, so it is not sent twice. It looks again once you are online. The new words
+  of an Edit are kept in the same way, also when a server restart cuts off its answer before
+  the first word. When an answer broke off on your screen and the server has all of it, Retry
+  shows that answer instead of charging for a new one.
+- **The chat says why a message was refused (R9-430).** Without credits, while another answer
+  was running, or after too many messages, the chat only said that something had gone wrong
+  and that the conversation was reloaded, which it was not. Now you read the reason, and
+  without credits there is a link to billing that opens in a new tab. When the models are too
+  busy to answer, the chat says that too. It speaks of a reload only when there was one.
+- **The Back button shows the whole conversation (R9-437).** Going back to a chat from another
+  page could show it without its latest messages, as if they were lost, and Retry on the old
+  last answer was refused. A chat now reads the saved messages once when it opens.
+- **What you type in a chat survives a page that loads anew (R9-432).** Coming back to the
+  window before the network was up made the browser load the page again, and a half-written
+  message was gone. The app now waits until you are online. The text in the message box is
+  kept for each conversation in this browser tab until the message is sent, you sign out (in
+  any tab) or you delete the conversation. Pictures and documents still have to be attached again. A
+  message that was on its way comes back in the chat, not in the message box, and only if it
+  did not arrive.
+- **A question you answered in a chat stays answered (R9-441).** After a refresh the buttons
+  under it were back, and "Enable it and retry" then switched the tool on without asking your
+  question again. The buttons are now gone once you have written on. A question that still
+  waits keeps them, and that button sends the message it belongs to.
+- **An answer stands in the chat once when the connection drops (R9-442).** While the answer
+  went on, a second copy of it appeared below the first until it was done. It now goes on in
+  its own place, from where it stopped.
 - **A voice graph query that fails after its turn dropped it still says why (R9-324).** On a
   voice call the graph query runs beside the turn's store read and is dropped if it is not
   ready in time. A query already running when it was dropped, and that then failed, was

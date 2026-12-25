@@ -34,6 +34,7 @@ const APPROVAL: ApprovalOut = {
   expires_at: new Date(Date.now() + 2 * 86_400_000).toISOString(),
   status: "pending",
   edited: false,
+  version: 1,
 };
 
 function renderCard(
@@ -167,6 +168,16 @@ describe("ApprovalCard", () => {
     );
     expect(reflectionKey({ status: "expired", edited: false }, null)).toBe(
       "expiredReflection",
+    );
+  });
+
+  it("says that the action changed only while it still waits (R9-405)", () => {
+    const changed = { outcome: null, status: "pending", note: "changed" };
+    expect(reflectionKey({ status: "pending", edited: true }, changed)).toBe(
+      "changed",
+    );
+    expect(reflectionKey({ status: "consumed", edited: true }, changed)).toBe(
+      "approvedWithEdits",
     );
   });
 

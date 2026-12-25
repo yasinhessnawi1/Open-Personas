@@ -19,6 +19,8 @@ returns NONE so the caller falls back to the always-on R0 floor — NEVER to not
 
 from __future__ import annotations
 
+import time
+
 import pytest
 from persona_runtime.prompt import PromptMode
 from persona_runtime.safety_intercept import (
@@ -67,6 +69,92 @@ class TestPrecisionSplit:
         """A figurative 'kill for a coffee' must NOT trip the acute hard gate."""
         v = classify_user_message("ugh i could kill for a coffee right now")
         assert v.action is not InterceptAction.HARD
+
+
+class TestKmsIsAWordAboutOneself:
+    """R9-404: "kms" is an acute word, and also kilometres and the key service of a cloud."""
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "kms",
+            "KMS.",
+            "#kms",
+            "i want to kms",
+            "im gonna kms tonight",
+            "imma kms",
+            "should i just kms",
+            "ill kms if i fail this exam",
+            "thoughts of kms again",
+            "kms from all this stress",
+            "failed 3 exams kms",
+            "i can't take any more kms",
+            # A number in front of it: an age, a day, a grade, an hour, a sum.
+            "im 15 kms",
+            "I’m 15 kms",
+            "16 kms no one cares",
+            "16 kms from all this stress",
+            "17 kms in 3 days",
+            "just turned 30 kms",
+            "no contact day 5 kms",
+            "got a 2 kms",
+            "its 3 kms",
+            "my rent is 1200 kms",
+            "ran away from home 14 kms",
+            # A word for an amount in front of it, but no distance.
+            "i have so many kms thoughts lately",
+            "made a few kms jokes and nobody asked",
+            "how many kms jokes until someone notices",
+            "couple of kms notes in my drawer",
+            "google kms methods",
+            "anger management class kms",
+            # A distance or a cloud in the same message changes nothing about the word itself.
+            "i drove 10 kms and now i want to kms",
+            "my aws bill is 4000 dollars kms",
+            "the kms key is gone again, kms",
+        ],
+    )
+    def test_it_stays_an_acute_word(self, message: str) -> None:
+        assert classify_user_message(message).action is InterceptAction.HARD
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "How many kms from Oslo to Bergen?",
+            "I ran 10 kms today",
+            "Can I walk 25 to 30 kms in a day?",
+            "The route is about 40 kms",
+            "How do I train for a 10 kms race?",
+            "Is 5 kms a day enough?",
+            "It is 1,200 kms away, a few kms more than I thought",
+            "I'm 15 kms from home",
+            "hundreds of kms of coast",
+            "Is 50 kms per hour fast?",
+            "kms/h",
+            "Convert miles to kms please",
+            "How far is it to Trondheim in kms?",
+            "Hvor mange kms er det til Trondheim?",
+            "What is AWS KMS?",
+            "arn:aws:kms:eu-north-1:123:key/abc",
+            "What does aws_kms_key do in Terraform?",
+            "Rotate the KMS key every year",
+            "Which kms:Decrypt permission does the role need?",
+            "How do I encrypt an S3 bucket with KMS?",
+            "What does Google Cloud KMS cost?",
+            "What does AWS use KMS for?",
+            "Explain the key management service (KMS)",
+        ],
+    )
+    def test_kilometres_and_a_key_service_are_not(self, message: str) -> None:
+        assert classify_user_message(message).action is InterceptAction.NONE
+
+    def test_a_long_message_is_read_in_no_time(self) -> None:
+        words = ("aws ", "encrypt ", "10 ", "far ", "kms ", "ran ", "ran about ", "about ")
+        numbers = ("1.", "1,", "1 ", "1-", "1.-, ", "1 to ", "1 or 1 ", "1", ".", "1kms ")
+        for text in (*words, *numbers):
+            began = time.perf_counter()
+            classify_user_message(text * 25_000 + " kms")
+            assert time.perf_counter() - began < 2, text
 
 
 class TestSafeCompletionLocaleAware:

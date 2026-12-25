@@ -125,7 +125,7 @@ async def test_only_a_real_change_is_recorded_as_an_edit(
     monkeypatch.setattr(
         resolver,
         "_write_resolution_checkpoint",
-        lambda *_a, conclusion, **_k: conclusions.append(conclusion),
+        lambda _proposal, answer, **_k: conclusions.append(answer.lead) or True,
     )
     monkeypatch.setattr(resolver, "_resume_or_hold", lambda *_a, **_k: (False, ""))
 

@@ -9,6 +9,8 @@ class-D-always), plus the tier-2 escalator Protocol seam (D-21-1).
 
 from __future__ import annotations
 
+import time
+
 import pytest
 from persona.autonomy import AmbiguityClass, policy_for
 from persona_runtime.ambiguity import (
@@ -185,3 +187,23 @@ class TestEscalatorSeam:
         )
         assert v.decision == "ask"
         assert v.options == ("a", "b", "c")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "delete everything ",
+        "delete everything and then ",
+        "then ",
+        "can you delete everything ",
+        "send money ",
+        "send money 5 ",
+        "slett alt og ",
+        "a, ",
+    ],
+)
+def test_a_long_message_is_read_in_no_time(text: str) -> None:
+    for tail in ("", " delete everything", " 5"):
+        began = time.perf_counter()
+        detect_ambiguity((text * 16_000)[:16_000] + tail, FIRST_TURN)
+        assert time.perf_counter() - began < 2

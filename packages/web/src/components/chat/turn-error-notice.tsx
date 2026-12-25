@@ -1,6 +1,8 @@
 "use client";
 
+import Link from "next/link";
 import { useTranslations } from "next-intl";
+import { readRefusal } from "@/lib/api/refusal";
 import { isAnswerDelivered, type TurnError } from "@/lib/chat/turn-error";
 
 /**
@@ -9,13 +11,21 @@ import { isAnswerDelivered, type TurnError } from "@/lib/chat/turn-error";
  * R9-316 / ASK-50: a delivered-but-unsaved turn (`turn_unsaved`) shows the
  * server's own sentence (the answer above was delivered, so there is no need
  * to send it again) in a calm tone, right under the kept
- * streamed text. Any other failure, or a transport failure with no frame, keeps
- * the generic error line.
+ * streamed text.
+ *
+ * R9-430: a refused message, and a failed turn whose sentence the server marked
+ * as meant for people, say why. Any other failure keeps the generic line, which
+ * says that the conversation was reloaded only when it was.
  */
 export function TurnErrorNotice({
   turnError,
+  cause,
+  reloaded = false,
 }: {
   turnError: TurnError | null;
+  /** What the request threw, when it was refused or broke off. */
+  cause?: unknown;
+  reloaded?: boolean;
 }) {
   const t = useTranslations("chat");
   if (turnError && isAnswerDelivered(turnError)) {
@@ -32,5 +42,25 @@ export function TurnErrorNotice({
       </p>
     );
   }
-  return <p className="text-sm text-destructive">{t("error")}</p>;
+  const refusal =
+    turnError?.userFacing && turnError.message
+      ? { message: turnError.message }
+      : readRefusal(cause, t("tooMany"));
+  return (
+    <p className="text-sm text-destructive">
+      {refusal?.message ?? t(reloaded ? "errorReloaded" : "error")}
+      {refusal?.see ? (
+        <>
+          {" "}
+          <Link
+            href="/settings/billing"
+            target="_blank"
+            className="font-medium underline underline-offset-4"
+          >
+            {t("openBilling")}
+          </Link>
+        </>
+      ) : null}
+    </p>
+  );
 }

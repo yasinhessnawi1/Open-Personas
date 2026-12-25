@@ -318,6 +318,9 @@ class StreamChunk(BaseModel):
             ``None`` when the provider emitted no reasoning on this chunk.
         served: The backend serving this stream, set by a multi-model chain on
             every chunk it yields (R9-223); ``None`` from a bare backend.
+        generation_id: OpenRouter's id of this call, on the first chunk of its stream
+            (TC0): the only way to learn what a call cost when it was stopped before its
+            usage arrived. ``None`` on every other chunk and from every other provider.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -328,6 +331,7 @@ class StreamChunk(BaseModel):
     usage: TokenUsage | None = None
     reasoning: str | list[ReasoningBlock] | None = None
     served: ServedCall | None = None
+    generation_id: str | None = None
 
 
 def reasoning_as_text(r: str | list[ReasoningBlock] | None) -> str | None:

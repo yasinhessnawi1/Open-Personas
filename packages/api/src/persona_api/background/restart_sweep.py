@@ -10,7 +10,8 @@ forever.
 
 On API startup, BEFORE serving any request, :func:`reconcile_in_flight_on_startup`
 marks every such orphaned row terminal — ``interrupted`` for chat turns (the
-checkpointed partial is preserved; it renders as a stopped, not errored, message)
+checkpointed partial is preserved; it renders as a stopped, not errored, message; a Retry
+or an Edit that had no text yet gives back the messages it replaced, R9-429)
 and ``error`` for runs (S08-2: viewable, not resumable). It runs on the
 RLS-bypassing engine (the admin engine on cloud / the community engine on
 sqlite) so it reconciles every tenant's rows, and it is **idempotent**: once the
@@ -51,6 +52,7 @@ from sqlalchemy import update
 from persona_api.db.connection_bounds import lift_statement_timeout
 from persona_api.db.models import messages as messages_t
 from persona_api.db.models import runs as runs_t
+from persona_api.services.chat_turn_sink import settle_replacement
 
 if TYPE_CHECKING:
     from sqlalchemy import Engine
@@ -98,11 +100,14 @@ def reconcile_in_flight_on_startup(
         # R9-313: either UPDATE can scan its whole table. This runs in the lifespan, so a
         # statement timeout here would fail every boot and crash-loop the api.
         lift_statement_timeout(conn)
-        msg_result = conn.execute(
+        interrupted = conn.execute(
             update(messages_t)
             .where(messages_t.c.streaming_status == "running")
             .values(streaming_status="interrupted")
-        )
+            .returning(messages_t.c.id)
+        ).all()
+        for message in interrupted:
+            settle_replacement(conn, message_id=message.id)
         run_result = conn.execute(
             update(runs_t)
             .where(
@@ -119,7 +124,7 @@ def reconcile_in_flight_on_startup(
         long_ops = release_previous_boot_long_ops(
             conn=conn, instance_id=long_op_instance, boot_id=boot_id
         )
-    counts = {"messages": msg_result.rowcount, "runs": run_result.rowcount, "long_ops": long_ops}
+    counts = {"messages": len(interrupted), "runs": run_result.rowcount, "long_ops": long_ops}
     if any(counts.values()):
         # R9-022: WARNING, not INFO — never silent (this repo's standing rule). A
         # nonzero count means the PRIOR process died mid-turn/mid-run; the rows are

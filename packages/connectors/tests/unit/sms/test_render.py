@@ -16,7 +16,13 @@ load-bearing facts (C4-R-4):
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
+import pytest
+from persona.approvals import ActionProposal
 from persona.schema.origination import PersonaIdentityTag
+from persona.tools import ActionCategory
+from persona_api.services.origination_adapters import render_approval_message, render_which_one
 from persona_connectors.sms.render import gsm7_encodable, render_outbound, segment_count
 
 
@@ -106,3 +112,28 @@ def test_render_truncation_marker_stays_gsm7_for_a_gsm7_body() -> None:
     out = render_outbound(_tag("Dot"), "x" * 5000, max_segments=1)
     assert out.endswith("...")
     assert segment_count(out) == 1  # capped to a single segment
+
+
+@pytest.mark.parametrize("word", ["reportabc", "\u0142" * 9])
+def test_the_link_to_the_approvals_page_survives_the_cut(word: str) -> None:
+    """R9-405. By SMS only the page approves, so a question without its link is a dead end. The
+    second word needs UCS-2, which leaves 201 characters in all."""
+    page = "https://app.example.com/activity/approvals"
+    proposal = ActionProposal(
+        proposal_id="p1",
+        owner_id="u",
+        task_id="t",
+        persona_id="p",
+        categories=frozenset({ActionCategory.COMMUNICATE_AS_USER}),
+        tool_name="send_email",
+        arguments={},
+        description="Send " + f"{word} " * 100,
+        created_at=datetime(2026, 12, 25, tzinfo=UTC),
+    )
+    for text in (
+        render_approval_message("remind", proposal, page_only=True, approvals_url=page),
+        render_which_one([(proposal, "Kai")], page_only=True, approvals_url=page),
+    ):
+        sent = render_outbound(_tag("Astrid"), text)
+        assert f"{page} (I can't take a yes or no here)" in sent
+        assert (f"send {word}" in sent) is gsm7_encodable(word)

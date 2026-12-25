@@ -8,6 +8,8 @@ offers, and questions never do. EN + NO + AR both directions.
 
 from __future__ import annotations
 
+import time
+
 import pytest
 from persona_runtime.schedule_claim import (
     SCHEDULE_CLAIM_LEXICON_VERSION,
@@ -46,6 +48,8 @@ _POSITIVES = [
     "Jeg har lagt det inn i kalenderen din.",
     "Jeg har satt opp en daglig påminnelse.",
     "Jeg har planlagt den daglige oppdateringen.",
+    "Jeg har planlagt det til kl. 15.",
+    "Jeg har opprettet en påminnelse til deg.",
     "Jeg skal minne deg på det hver morgen.",
     # Arabic
     "لقد جدولت التذكير اليومي لك.",
@@ -74,6 +78,11 @@ _NEGATIVES = [
     "I can set that up — should I make it daily or weekly?",
     "Once you confirm, I'll add it to your calendar.",
     "Vil du at jeg skal sette opp en påminnelse?",
+    # Everyday words about files and lists (R9-407).
+    "Jeg har opprettet dokumentet du ba om.",
+    "Jeg har satt opp en liste over ingrediensene.",
+    "Jeg har lagt inn endringene i teksten.",
+    "Jeg har planlagt en meny for hele uka.",
     "Hvis du bekrefter, skal jeg minne deg på det hver morgen.",
     "هل تريد أن أجدول تذكيرا يوميا؟",
     # Ordinary chat — nothing schedule-shaped.
@@ -105,5 +114,14 @@ def test_correction_is_versioned_honest_and_actionable() -> None:
     assert "haven't actually created a schedule" in correction
     assert "New reminder" in correction  # door 1: the calendar's direct create surface
     assert "once you confirm" in correction  # door 2: the explicit confirm flow
-    assert SCHEDULE_CLAIM_LEXICON_VERSION == "1.1"
+    assert SCHEDULE_CLAIM_LEXICON_VERSION == "1.2"
     assert SCHEDULE_CORRECTION_VERSION == "1.0"
+
+
+@pytest.mark.parametrize(
+    "text", ["jeg har opprettet ", "jeg har planlagt ", "jeg har lagt det ", "I've scheduled "]
+)
+def test_a_long_reply_is_read_in_no_time(text: str) -> None:
+    began = time.perf_counter()
+    detect_schedule_claim(text * 2_000)
+    assert time.perf_counter() - began < 2

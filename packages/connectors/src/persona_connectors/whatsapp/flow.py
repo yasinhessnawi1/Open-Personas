@@ -96,8 +96,8 @@ class WhatsAppFlowTransport:
             to=self._to_address(conversation_key), from_=self._from, body=text
         )
 
-    async def send_persona(self, outbound: NormalisedOutbound) -> None:
-        await self._connector.send(outbound)
+    async def send_persona(self, outbound: NormalisedOutbound) -> DeliveryResult:
+        return await self._connector.send(outbound)
 
     def typing(self, conversation_key: str) -> contextlib.AbstractAsyncContextManager[None]:
         return _no_typing(conversation_key)

@@ -37,7 +37,12 @@ from persona_api.jobs.handlers.persona_erase import PersonaEraseSweep
 from persona_api.middleware.rate_limit import InMemoryRateLimitStore, RateLimiter
 from persona_api.services import audit_service, erasure_start
 from persona_api.services.erasure_ledger import ErasureLedger, ErasureState, SubjectKind
-from persona_api.services.erasure_service import PERSONA_ERASE_JOB_TYPE, capture_persona
+from persona_api.services.erasure_service import (
+    PERSONA_ERASE_JOB_TYPE,
+    ErasureRaceError,
+    capture_persona,
+)
+from sqlalchemy.exc import IntegrityError
 
 
 @pytest.fixture
@@ -321,14 +326,24 @@ def test_a_process_with_no_worker_keeps_sweeping(seeded: Seeded) -> None:
     assert _state(seeded) is ErasureState.COMPLETE
 
 
+@pytest.mark.parametrize(
+    "race",
+    [
+        ErasureRaceError("conversations kept appearing"),
+        IntegrityError("DELETE FROM personas", {}, Exception("it was shared again just now")),
+    ],
+    ids=lambda race: type(race).__name__,
+)
 def test_a_row_delete_that_keeps_racing_is_accepted_and_left_to_the_job(
-    seeded: Seeded, monkeypatch: pytest.MonkeyPatch
+    seeded: Seeded, monkeypatch: pytest.MonkeyPatch, race: Exception
 ) -> None:
-    """Review LOW: conversations appearing under the row lock are a retry, not a 500."""
-    from persona_api.services.erasure_service import ErasureRaceError  # noqa: PLC0415
+    """Review LOW: conversations appearing under the row lock are a retry, not a 500.
+
+    So is a share that came back between the end of the sharing and the row delete.
+    """
 
     def _racing(*_args: Any, **_kwargs: Any) -> int:  # noqa: ANN401
-        raise ErasureRaceError("conversations kept appearing")
+        raise race
 
     monkeypatch.setattr(erasure_start, "delete_row_capturing", _racing)
 

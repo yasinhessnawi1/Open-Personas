@@ -1,6 +1,6 @@
-"""Migration 074 adds what the limit for background work reads and writes (R9-094).
+"""Migration 076 adds what the limit for background work reads and writes (R9-094).
 
-The rows themselves are in ``tests/integration/test_migration_074_background_limit.py``, which
+The rows themselves are in ``tests/integration/test_migration_076_background_limit.py``, which
 runs the migration on Postgres.
 """
 
@@ -16,12 +16,12 @@ from persona_api.db.models import credit_transactions, notifications, subscripti
 from sqlalchemy import CheckConstraint, DateTime
 
 _MIGRATION = (
-    Path(__file__).resolve().parents[3] / "alembic" / "versions" / "074_background_limit.py"
+    Path(__file__).resolve().parents[3] / "alembic" / "versions" / "076_background_limit.py"
 )
 
 
 def _migration() -> ModuleType:
-    spec = importlib.util.spec_from_file_location("background_limit_074", _MIGRATION)
+    spec = importlib.util.spec_from_file_location("background_limit_076", _MIGRATION)
     assert spec is not None
     assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -29,10 +29,10 @@ def _migration() -> ModuleType:
     return module
 
 
-def test_074_follows_073() -> None:
+def test_076_follows_075() -> None:
     module = _migration()
-    assert module.revision == "074_background_limit"
-    assert module.down_revision == "073_worker_job_types"
+    assert module.revision == "076_background_limit"
+    assert module.down_revision == "075_shared_personas"
 
 
 def test_the_model_and_the_migration_name_the_same_columns_index_and_kinds() -> None:
@@ -53,13 +53,13 @@ def test_the_model_and_the_migration_name_the_same_columns_index_and_kinds() -> 
     assert str(check.sqltext) == f"kind IN {module._NEW_KINDS}"
 
 
-def test_074_only_adds_a_kind() -> None:
+def test_076_only_adds_a_kind() -> None:
     module = _migration()
     widened = module._OLD_KINDS.replace(")", ", 'background_limit')")
     assert widened == module._NEW_KINDS
 
 
-def test_074_fails_fast_on_a_busy_table() -> None:
+def test_076_fails_fast_on_a_busy_table() -> None:
     module = _migration()
     for step in (module.upgrade, module.downgrade):
         body = inspect.getsource(step)
@@ -67,7 +67,7 @@ def test_074_fails_fast_on_a_busy_table() -> None:
         assert body.rstrip().endswith('op.execute("RESET lock_timeout")')
 
 
-def test_074_refuses_a_role_that_cannot_see_through_rls(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_076_refuses_a_role_that_cannot_see_through_rls(monkeypatch: pytest.MonkeyPatch) -> None:
     """Such a role would see no task and correct none, and nobody would know."""
     module = _migration()
     asked: list[str] = []

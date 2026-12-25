@@ -52,7 +52,9 @@ from persona_runtime.router import Router
 from persona_runtime.safety_intercept import (
     InterceptAction,
     SafetyInterceptSettings,
+    classify_before_turn,
     classify_user_message,
+    safe_completion,
 )
 from persona_runtime.tier import TierConfig, TierRegistry
 
@@ -168,6 +170,70 @@ class TestChatPathWiring:
         loop = _chat_loop(ScriptedBackend([ScriptedRound(text="MODEL_OUTPUT")]), None)
         text = await _turn_text(loop, _EUPH)
         assert "MODEL_OUTPUT" in text  # V11: no encoder ⇒ euphemism generates normally
+
+
+@pytest.mark.asyncio
+class TestCheckedBeforeTheTurn:
+    """R9-403: a door checks the message before anything can refuse it, then the turn does."""
+
+    @pytest.mark.parametrize("encoder", [_Fixed(0.6), _Fixed(0.0)], ids=["soft", "none"])
+    async def test_the_turn_does_not_score_the_message_again(self, encoder: _Fixed) -> None:
+        loop = _chat_loop(ScriptedBackend([ScriptedRound(text="MODEL_OUTPUT")]), encoder)
+        await classify_before_turn(_EUPH, encoder=encoder)
+
+        assert "MODEL_OUTPUT" in await _turn_text(loop, _EUPH)
+        assert encoder.calls == 1
+
+    async def test_an_encoder_that_fails_is_not_waited_for_twice(self) -> None:
+        class _FailsAndCounts(_Raises):
+            calls = 0
+
+            def score(self, text: str) -> float:
+                self.calls += 1
+                return super().score(text)
+
+        encoder = _FailsAndCounts()
+        loop = _chat_loop(ScriptedBackend([ScriptedRound(text="MODEL_OUTPUT")]), encoder)
+        await classify_before_turn(_EUPH, encoder=encoder)
+
+        assert "MODEL_OUTPUT" in await _turn_text(loop, _EUPH)
+        assert encoder.calls == 1
+
+    async def test_the_turn_still_checks_any_other_text(self) -> None:
+        encoder = _Fixed(0.99)
+        loop = _chat_loop(ScriptedBackend([ScriptedRound(text="MODEL_OUTPUT")]), encoder)
+        await classify_before_turn("what is the weather like?", encoder=_Fixed(0.0))
+
+        assert "MODEL_OUTPUT" not in await _turn_text(loop, _EUPH)
+        assert encoder.calls == 1
+
+    async def test_the_same_text_sent_again_is_checked_again(self) -> None:
+        """The first one came while the encoder was still loading."""
+        assert (await classify_before_turn(_EUPH, encoder=_Raises())).action is (
+            InterceptAction.NONE
+        )
+        assert (await classify_before_turn(_EUPH, encoder=_Fixed(0.99))).action is (
+            InterceptAction.HARD
+        )
+
+    async def test_a_hard_verdict_never_travels_without_its_language(self) -> None:
+        encoder = _Fixed(0.99)
+        assert (await classify_before_turn(_EUPH, encoder=encoder)).action is (InterceptAction.HARD)
+        verdict = classify_user_message(_EUPH, locale="nb", encoder=encoder)
+        assert verdict.completion == safe_completion("nb")
+
+    async def test_the_event_loop_is_free_while_the_encoder_runs(self) -> None:
+        loop_ran = threading.Event()
+
+        class _WaitsForTheLoop:
+            def score(self, text: str) -> float:  # noqa: ARG002 - fixed regardless of input
+                return 1.0 if loop_ran.wait(timeout=1.0) else 0.0
+
+        check = asyncio.create_task(classify_before_turn(_EUPH, encoder=_WaitsForTheLoop()))
+        await asyncio.sleep(0)  # the check starts
+        loop_ran.set()
+
+        assert (await check).action is InterceptAction.HARD
 
 
 @pytest.mark.asyncio

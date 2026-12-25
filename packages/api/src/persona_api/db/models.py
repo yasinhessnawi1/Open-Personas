@@ -49,6 +49,7 @@ from sqlalchemy import (
     Table,
     Text,
     UniqueConstraint,
+    and_,
     func,
     text,
     true,
@@ -92,6 +93,9 @@ __all__ = [
     "metadata",
     "payg_grants",
     "persona_mcp_assignments",
+    "persona_share_invites",
+    "persona_share_members",
+    "persona_shares",
     "personas",
     "rate_limit_buckets",
     "subscription",
@@ -338,16 +342,42 @@ personas = Table(
     # ``schema_version``). ``initiative_dial_updated_at`` NULL = never changed.
     Column("initiative_dial", Text, nullable=False, server_default=text("'propose_only'")),
     Column("initiative_dial_updated_at", DateTime(timezone=True)),
+    # Shared personas (migration 075). Set on a member's copy only: the ``persona_shares.id``
+    # it came from. Never changed afterwards and set by the platform role alone (a trigger).
+    # No foreign key: a copy outlives the share, so its owner keeps what they told it.
+    Column("shared_from", Text),
+    # The fingerprint of the definition a copy holds; empty until it is first indexed. NULL on
+    # a copy means the share has ended: the row then holds the persona's name and nothing else.
+    Column("shared_revision", Text),
+    CheckConstraint(
+        "shared_revision IS NULL OR shared_from IS NOT NULL",
+        name="ck_personas_shared_revision",
+    ),
     # Lets conversations/runs reference (persona_id, owner_id) as a composite FK
     # so a row can never attach to another tenant's persona (defence-in-depth
     # beyond RLS — see spec-07 closeout / security review finding 1).
     UniqueConstraint("id", "owner_id", name="uq_personas_id_owner"),
     Index("idx_personas_owner", "owner_id"),
+    # One copy of a shared persona for each person, whoever races.
+    Index(
+        "uq_personas_shared_copy",
+        "shared_from",
+        "owner_id",
+        unique=True,
+        postgresql_where=text("shared_from IS NOT NULL"),
+        sqlite_where=text("shared_from IS NOT NULL"),
+    ),
 )
 
-#: R9-293: every owner-facing read of personas keeps this; a create that has not finished
-#: (or never will: the process died before its undo) is not the owner's persona yet.
-persona_complete = personas.c.create_complete == true()
+#: Every owner-facing read of personas keeps this. It leaves out two kinds of row. R9-293: a
+#: create that has not finished (or never will: the process died before its undo) is not the
+#: owner's persona yet. And a member's copy of a shared persona, which only the Claude
+#: connector can use: chat, voice, tasks, tools, files, schedules and editing all read through
+#: this, so for them a copy does not exist unless its own code asks for it (``shared_copy``).
+persona_complete = and_(personas.c.create_complete == true(), personas.c.shared_from.is_(None))
+
+#: A member's copy of a shared persona. The opposite of what ``persona_complete`` lets through.
+shared_copy = and_(personas.c.create_complete == true(), personas.c.shared_from.is_not(None))
 
 conversations = Table(
     "conversations",
@@ -442,8 +472,8 @@ messages = Table(
     # regenerated assistant reply, or an edited user message) and must be
     # excluded from (a) every future model prompt
     # (``chat_service._load_conversation``) and (b) the web message listing
-    # (``chat_service.get_conversation``) — see ``MessagesTurnSink.
-    # supersede_message``. The row itself is NEVER deleted or content-mutated
+    # (``chat_service.get_conversation``). It is set by ``MessagesTurnSink.
+    # open_turn``. The row itself is NEVER deleted or content-mutated
     # (the additive invariant): a future tree/branch-history feature can still
     # read it. V1 scope is conversation-TAIL-only (see ``chat_service``'s
     # ``regenerate_turn`` / ``edit_and_rerun_turn`` module-level notes) — no
@@ -963,7 +993,7 @@ subscription = Table(
     # each top-up invoice carries both, and the engine refuses an armed row without them.
     Column("auto_topup_consent_at", DateTime(timezone=True)),
     Column("auto_topup_consent_version", Text),
-    # R9-094 (migration 074), the limit for background work: when the person switched it off
+    # R9-094 (migration 076), the limit for background work: when the person switched it off
     # (NULL: it is on), and the start of the month they let the work go on in. The next month
     # has another start, so that answer ends by itself.
     Column("background_limit_off_at", DateTime(timezone=True)),
@@ -999,7 +1029,7 @@ credit_transactions = Table(
     Column("cost_basis", Text),
     Column("billing_key", Text),
     Index("idx_credit_tx_user", "user_id"),
-    # One person's month (R9-094, migration 074), added up before background work starts.
+    # One person's month (R9-094, migration 076), added up before background work starts.
     Index("idx_credit_tx_user_created", "user_id", "created_at"),
     Index(
         "uq_credit_tx_billing_key",
@@ -1851,6 +1881,75 @@ forgotten_conversations = Table(
 )
 
 
+# Shared personas (migration 075). The owner of a persona lets named people use it through the
+# Claude connector. Each member gets a copy, a ``personas`` row they own, so everything a person
+# says stays under their own ``owner_id`` and every existing policy holds unchanged. The three
+# tables say only who may use what: no memory, no count and no last use is kept, because the
+# owner may see who joined and when, and nothing else. The app role can read its own rows and
+# write none (the policies in 075); the platform role writes, after the checks in
+# ``services.shared_persona_service``. Hosted only.
+persona_shares = Table(
+    "persona_shares",
+    metadata,
+    # The share id a page sees: the same for the owner and every member.
+    Column("id", Text, primary_key=True),
+    Column("persona_id", Text, nullable=False),
+    Column("owner_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
+    # How the people they invite see the owner.
+    Column("owner_name", Text, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    UniqueConstraint("persona_id", name="uq_persona_shares_persona"),
+    # No cascade on purpose: a shared persona cannot go before its copies are closed.
+    ForeignKeyConstraint(
+        ["persona_id", "owner_id"],
+        ["personas.id", "personas.owner_id"],
+        name="fk_persona_shares_persona_owner",
+    ),
+    Index("idx_persona_shares_owner", "owner_id"),
+)
+
+persona_share_members = Table(
+    "persona_share_members",
+    metadata,
+    # What the owner names a member by; never the member's user id or copy id.
+    Column("id", Text, primary_key=True),
+    # No cascade here either: a share cannot go while a member still holds the definition.
+    Column("share_id", Text, ForeignKey("persona_shares.id"), nullable=False),
+    Column("member_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
+    Column("copy_id", Text, nullable=False),
+    # The name the member chose to show the owner when they joined.
+    Column("member_name", Text, nullable=False),
+    Column("joined_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    # The invite they used, so accepting it again after a lost answer is not refused.
+    Column("invite_hash", Text, nullable=False),
+    ForeignKeyConstraint(
+        ["copy_id", "member_id"],
+        ["personas.id", "personas.owner_id"],
+        name="fk_persona_share_members_copy_owner",
+        ondelete="CASCADE",
+    ),
+    UniqueConstraint("share_id", "member_id", name="uq_persona_share_members_member"),
+    UniqueConstraint("copy_id", name="uq_persona_share_members_copy"),
+    Index("idx_persona_share_members_member", "member_id"),
+    Index("idx_persona_share_members_invite", "invite_hash"),
+)
+
+persona_share_invites = Table(
+    "persona_share_invites",
+    metadata,
+    Column("id", Text, primary_key=True),
+    Column("share_id", Text, ForeignKey("persona_shares.id", ondelete="CASCADE"), nullable=False),
+    Column("owner_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
+    # SHA-256 of the token. The token itself is shown once and never stored.
+    Column("token_hash", Text, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    Column("expires_at", DateTime(timezone=True), nullable=False),
+    UniqueConstraint("token_hash", name="uq_persona_share_invites_token"),
+    Index("idx_persona_share_invites_share", "share_id"),
+    Index("idx_persona_share_invites_owner", "owner_id"),
+)
+
+
 # Spec V9 (V9-D-5) — the durable call-record envelope (migration 021). A voice
 # call's lifecycle metadata — persisted NOWHERE server-side before V9 (it lived
 # only in the in-memory ``SessionStateMachine`` + client storage). The voice
@@ -2021,6 +2120,22 @@ approval_proposals = Table(
     # The remind-once marker (A3-D-2, T9): the sweep CASes it NULL→now so a 24h reminder fires
     # exactly once; status stays 'pending' (the one-pending index is undisturbed).
     Column("reminded_at", DateTime(timezone=True), nullable=True),
+    # Where the question was last asked (R9-406). A task without a conversation has its question
+    # in a new one, and the answer is given there. NULL: not asked yet, or that chat is deleted.
+    Column(
+        "asked_in_conversation_id",
+        Text,
+        ForeignKey("conversations.id", ondelete="SET NULL"),
+        nullable=True,
+    ),
+    # The message that asked it last. A yes counts for the question it stands under, and two
+    # questions can read the same, so that is told by this id and never by the text. No foreign
+    # key: the id of a deleted message is nobody's newest message.
+    Column("asked_in_message_id", Text, nullable=True),
+    # When a chat app had taken that message, by our clock. NULL: not sent there, or not known.
+    Column("asked_in_delivered_at", DateTime(timezone=True), nullable=True),
+    # Counts the edits of the payload. A yes to one version never runs another.
+    Column("payload_version", Integer, nullable=False, server_default=text("1")),
     CheckConstraint(
         "status IN ('pending','approved','denied','modified','expired','consumed')",
         name="approval_proposals_status_valid",
@@ -2227,7 +2342,7 @@ notifications = Table(
         # the cardholder (3DS, or no saved card) and cannot complete without them. Also
         # "reminders and tasks are paused, you are out of credits" (R9-420): both are about
         # credits and open the billing page; ``message_key`` says which one it is.
-        # 'background_limit' = the month's limit for background work (migration 074, R9-094):
+        # 'background_limit' = the month's limit for background work (migration 076, R9-094):
         # the warning before it and the note when the work pauses.
         "kind IN ('run_terminal', 'persona_ready', 'schedule_executor_missing', "
         "'schedule_fired', 'event_trigger_dropped', 'schedule_deleted_task_paused', "

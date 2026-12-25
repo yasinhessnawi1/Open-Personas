@@ -154,6 +154,7 @@ from persona_api.services.forget_graph import ForgetReleaser
 from persona_api.services.hologram_design_service import hologram_backend
 from persona_api.services.model_tiers import plan_scoped_background_backend
 from persona_api.services.notifications_service import publish_task_updated
+from persona_api.services.shared_copy_sweep import SharedCopySweep
 from persona_api.tasks.continuation import TaskContinuation
 from persona_api.tasks.drain import LegDrainSignal
 from persona_api.tasks.handler import (
@@ -1060,6 +1061,8 @@ def _register_task_leg_tenant(
     token budget. .env.example documented all four as "injected by the worker composition" since
     Spec A2 and this is the composition that finally does it, so an operator can bound a leg.
     """
+    from persona_api.services.origination_adapters import approvals_page_url
+
     task_store = TaskStore(rls_engine)
     # Findings F+K: every checkpoint store on the leg path enforces the CONFIGURED core budget.
     # The continuation's is the one that actually writes (``CheckpointStore.append`` runs the
@@ -1121,6 +1124,7 @@ def _register_task_leg_tenant(
         audit_root=audit_root,
         audit_logger=audit_logger,
         channels=channels,
+        approvals_url=approvals_page_url(config),
     )
     on_task_stuck = _build_task_stuck_hook(
         rls_engine=rls_engine,
@@ -1321,6 +1325,7 @@ def _build_approval_announce_hook(
     audit_root: Path,
     audit_logger: AuditLogger | None,
     channels: ChannelDeliverers | None,
+    approvals_url: str = "",
 ) -> Callable[[str, str], Awaitable[None]] | None:
     """The A3 notify-on-park hook — proactively voice a freshly-parked approval's "may I do X?".
 
@@ -1348,6 +1353,7 @@ def _build_approval_announce_hook(
         edition=edition,  # type: ignore[arg-type]  # Edition; typed object (import cycle)
         tasks=TaskStore(rls_engine),
         channels=channels,
+        approvals_url=approvals_url,
     )
     approvals = ApprovalStore(rls_engine)
 
@@ -1484,6 +1490,15 @@ def _register_delegated_turn_tenant(
         ),
         topup_trigger=queue_topup_trigger(JobQueue(rls_engine)) if auto_topup_enabled else None,
     )
+
+
+def _shared_copy_hooks(
+    config: APIConfig, platform_engine: Engine | None
+) -> tuple[SharedCopySweep, ...]:
+    """What an owner takes out of a shared persona leaves the copies. Nothing with sharing off."""
+    if platform_engine is None or not config.shared_personas_enabled:
+        return ()
+    return (SharedCopySweep(platform_engine),)
 
 
 def _build_milestone_hook(
@@ -1860,7 +1875,10 @@ def start_in_process_worker(
             ApprovalSweepRunner,
         )
         from persona_api.schedules.leadership import SchedulerLeader
-        from persona_api.services.origination_adapters import OriginatorApprovalNotifier
+        from persona_api.services.origination_adapters import (
+            OriginatorApprovalNotifier,
+            approvals_page_url,
+        )
 
         sweeper = ApprovalSweeper(
             dispatch_engine=dispatch_engine,
@@ -1880,6 +1898,8 @@ def start_in_process_worker(
                 ),
                 edition=config.edition,
                 tasks=TaskStore(worker_rls_engine),
+                channels=channels,
+                approvals_url=approvals_page_url(config),
             )
         return ApprovalSweepRunner(
             sweeper=sweeper,
@@ -2038,7 +2058,10 @@ def start_in_process_worker(
         # R9-284 (review M2): erasures whose job died, or whose request failed between the
         # row delete and the enqueue, are resumed on the maintenance cadence; the erasure
         # lock makes a resume beside a live run a no-op.
-        maintenance_hooks=(erase_sweep,) if erase_sweep is not None else (),
+        maintenance_hooks=(
+            *((erase_sweep,) if erase_sweep is not None else ()),
+            *_shared_copy_hooks(config, platform_engine),
+        ),
     )
     handle = InProcessWorker(worker, job_types=frozenset(registry.types()))
     handle.start()

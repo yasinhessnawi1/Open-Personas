@@ -688,7 +688,7 @@ check each of these in the rendered files.
 | Telegram webhook | `https://connectors.openpersonas.si/telegram/webhook` |
 | Twilio SMS and WhatsApp webhooks and status callbacks | `https://connectors.openpersonas.si/{sms,whatsapp}/{webhook,status}` |
 | Postmark inbound webhook | `https://connectors.openpersonas.si/email/webhook` |
-| GitHub OAuth app for MCP (`PERSONA_MCP_OAUTH_REDIRECT_BASE_URL`) | on `https://api.openpersonas.si` |
+| GitHub OAuth app for MCP (`PERSONA_MCP_OAUTH_REDIRECT_BASE_URL`, the WEB origin: sign-in to a tool server returns to a page of the web app, and messages by email, SMS and WhatsApp link to its Approvals page) | on `https://app.openpersonas.si` |
 | Clerk production instance | its domain `openpersonas.si` (Frontend API `clerk.openpersonas.si`), the `persona-api` JWT template. Change the domain of the EXISTING production Clerk instance in the Clerk dashboard; never create a new instance, or the restored users' ids stop matching. |
 | Vercel (the web's env) | the api base URL `https://api.openpersonas.si`; the voice base URL `https://voice.openpersonas.si` ("Phase B") |
 
@@ -825,6 +825,20 @@ by code from before them. Never roll the api or voice back past that version onc
 `PERSONA_API_HOLOGRAM_GENERATION_ENABLED` has been on ('Turning on made holograms', below).
 Turning the setting off stops new ones; it does not remove those already stored.
 
+**With shared personas:** once `PERSONA_API_SHARED_PERSONAS_ENABLED` has been on, do not start an
+api or voice from before migration 075 on this database. That code takes a member's copy for an
+ordinary persona of theirs: it offers chat and calls with it, with everything the person told
+their other personas. Stop the api and voice, and close every copy first, while `:current` is
+still an image that has 075:
+
+```bash
+# on the host, as deploy, in /opt/open-persona/repo/deploy/server
+bin/compose.sh run --rm -w /app/packages/api migrate alembic downgrade 073_worker_job_types
+```
+
+Then start the old api and the old voice in the same sitting: a newer one reads columns that are
+gone. Who shared with whom is lost by that; what members told their copies stays.
+
 **Losing the host:** a new instance, the block volume reattached (or a new one), steps 2 to
 6 with the newest off-site nightly backup as `--backup-dir`. A nightly backup carries
 `facts.txt`, so `restore.sh` checks the schema shape against that night's own facts.
@@ -909,6 +923,43 @@ In Claude, add a custom connector with the address `https://api.openpersonas.si/
 To turn it off, set the flag to false and restart. An access token works until it expires (up to
 a day), also after the person takes the access back in Clerk, so the flag is the fast way to stop
 everyone.
+
+## Shared personas
+
+An owner shares a persona with named people through a one-time link. Each of them uses it from
+Claude with their own account and has a copy with memories of their own. Off until
+`PERSONA_API_SHARED_PERSONAS_ENABLED=true` in `api.env`; while it is off, nobody can share, join
+or talk to a shared persona, and somebody who never shared sees nothing of it.
+
+1. Turn on the Claude connector first (above): it is the only place a member can use the persona.
+2. Migrate to 075 or later, and deploy the api, the voice service and the web app of the same
+   release. The voice service reads a column that 075 adds, so migrate before it restarts.
+3. Set the flag and restart the api. The web app shows sharing as soon as the api answers.
+
+With it on, everyone who uses the connector, also with their own personas, must once have answered
+the web app's question about sensitive information. Someone who never did reads that in Claude.
+
+What an owner changes or takes out reaches a member's copy with that member's next turn. For someone
+who does not write, the worker looks at every copy about once an hour and empties one that is behind;
+their next turn fills it again. Until then the older text stays in the copy's `personas.yaml` and in
+its `identity`, `self_facts` and `worldview` rows in `memory_chunks`. No route and no tool returns it;
+someone with access to the database can read it, and a backup keeps it as long as the backup lasts.
+A line `shared copy not checked` in the log names a membership the worker could not check. With
+sharing switched off, or no worker running, copies are not looked at.
+
+What the owner cannot see, they cannot see in Open Personas: no route returns a member's chats,
+memories, counts or last use to them. We cannot promise it for a page someone made in Claude. A
+page that calls the connector gets what its visitor types and what the persona answers, and
+whoever made the page decides what it does with that. The web app says so to both sides.
+
+To turn it off, set the flag to false and restart: members can no longer use shared personas, and
+nothing is deleted. Members still find theirs on the Personas page, to read and delete what they
+told it and to leave; an owner still sees who joined and can remove people and stop sharing.
+Memberships work again when it is turned back on. To end one for good, the owner removes the
+person or stops sharing.
+
+Going back below 075 closes every copy: members keep what they told it, and who shared with whom
+is lost. A copy then shows in its member's list, with its name and the role "No longer shared".
 
 ## Sizing and the host profile
 

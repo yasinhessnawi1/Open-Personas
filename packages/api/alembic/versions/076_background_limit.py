@@ -31,10 +31,10 @@ built the index and both columns from the canonical model.
 
 Downgrade drops the index and both columns and narrows the CHECK, which fails (correctly) while
 ``background_limit`` rows exist. It leaves ``tasks.kind`` as corrected: nothing records which
-rows were changed, and the code before 074 knows both kinds.
+rows were changed, and the code before 076 knows both kinds.
 
-Revision ID: 074_background_limit
-Revises: 073_worker_job_types
+Revision ID: 076_background_limit
+Revises: 075_shared_personas
 Create Date: 2026-12-25
 """
 
@@ -44,8 +44,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy import inspect, text
 
-revision = "074_background_limit"
-down_revision = "073_worker_job_types"
+revision = "076_background_limit"
+down_revision = "075_shared_personas"
 branch_labels = None
 depends_on = None
 
@@ -95,7 +95,7 @@ def upgrade() -> None:
     # Checked first, before anything is changed.
     if bind.dialect.name == "postgresql" and not bind.execute(text(ROLE_SEES_ALL)).scalar():
         msg = (
-            "refusing to upgrade 074: the role does not bypass row level security, so it would "
+            "refusing to upgrade 076: the role does not bypass row level security, so it would "
             "not see the tasks it must correct; run it as the migration superuser"
         )
         raise RuntimeError(msg)

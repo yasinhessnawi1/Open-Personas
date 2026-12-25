@@ -523,6 +523,10 @@ class APIConfig(BaseSettings):
     mcp_server_url: str = ""
     mcp_server_issuer: str = ""
     mcp_server_jwks_url: str = ""
+    # Shared personas: an owner lets named people use a persona through the Claude connector,
+    # each with a copy and memories of their own. Hosted only. Off, there is no way in: the ways
+    # out stay for whoever shared or joined before (persona_api.routes.shared_personas).
+    shared_personas_enabled: bool = False
     # R9-081 / R9-120: may a persona SPEAK FIRST on a connector, or only reply there?
     # ON by default, because the capability is the point and a flag that ships off is how
     # sixteen capabilities once ran dark here. It exists because the only other off switch
@@ -621,7 +625,8 @@ class APIConfig(BaseSettings):
     # The fixed, pre-registered HTTPS callback base — the OAuth redirect_uri is
     # ``{base}/v1/mcp/oauth/callback`` and is validated EXACTLY (never taken from the
     # form/user). MUST be the https origin registered at each provider (R8-D-6). Empty
-    # → OAuth initiate fails closed (no redirect can be built).
+    # → OAuth initiate fails closed (no redirect can be built). It is the web app's address,
+    # so the link to the Approvals page in a mail starts with it too.
     mcp_oauth_redirect_base_url: str = Field(
         default="", validation_alias="PERSONA_MCP_OAUTH_REDIRECT_BASE_URL"
     )

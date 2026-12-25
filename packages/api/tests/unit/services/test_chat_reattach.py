@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING
 import pytest
 from persona.backends.types import StreamChunk
 from persona.schema.conversation import Conversation
-from persona_api.background.chat_turn_worker import ChatTurnRegistry
+from persona_api.background.chat_turn_worker import ChatTurnHandle, ChatTurnRegistry
 from persona_api.db.community import create_community_schema, ensure_owner, make_community_engine
 from persona_api.db.models import conversations as conversations_t
 from persona_api.db.models import personas as personas_t
@@ -168,3 +168,17 @@ def test_request_cancel_returns_false_when_no_active_turn(engine: Engine) -> Non
     registry = ChatTurnRegistry(sink=MessagesTurnSink(engine), rls_engine=engine)
     # No turn started → nothing to cancel → the route maps this to 404.
     assert registry.request_cancel(_CONV) is False
+
+
+@pytest.mark.asyncio
+async def test_two_tabs_on_one_turn_both_see_its_end() -> None:
+    """They drain one queue, so the first to finish must leave the end marker (TC0)."""
+    handle = ChatTurnHandle(_CONV, _OWNER, "msg_1")
+
+    async def _drain() -> list[bytes]:
+        return [frame async for frame in chat_service.stream_turn(handle)]
+
+    tabs = asyncio.gather(_drain(), _drain())
+    await asyncio.sleep(0)
+    handle.events.put_nowait(None)
+    assert await asyncio.wait_for(tabs, timeout=5) == [[], []]

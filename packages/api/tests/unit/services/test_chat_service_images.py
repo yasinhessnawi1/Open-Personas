@@ -173,7 +173,9 @@ async def test_start_chat_turn_forwards_resolved_images_to_loop(
     monkeypatch.setattr(
         chat_service,
         "_load_conversation",
-        lambda _conn, _cid: Conversation(conversation_id="c1", persona_id="astrid", messages=[]),
+        lambda _conn, _cid, **_: Conversation(
+            conversation_id="c1", persona_id="astrid", messages=[]
+        ),
     )
 
     async def _build_loop(_pid: str) -> _CapturingLoop:

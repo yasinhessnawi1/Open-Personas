@@ -449,7 +449,7 @@ export interface paths {
      *
      *     A turn still streaming in this conversation is cancelled first (R9-316), the way
      *     persona erasure cancels its live work: it ends ``cancelled``, stops calling the
-     *     model, and is not charged, like any user cancel. Without this it ran on, failed
+     *     model, and is not charged. Without this it ran on, failed
      *     at its write-back once the row was gone, and ended as an error.
      *
      *     404 if not the caller's conversation (RLS-scoped).
@@ -642,8 +642,11 @@ export interface paths {
      * Cancel Active Turn
      * @description Explicitly cancel a live chat turn (mirrors ``/runs/{id}/cancel``; P1, T4).
      *
-     *     Flips the turn's task cancel (``ChatTurnRegistry.request_cancel``): the worker
-     *     finalizes the partial as ``cancelled`` and does NOT bill (D-P1-billing-contract).
+     *     Flips the turn's task cancel (``ChatTurnRegistry.request_stop``): the worker
+     *     finalizes the partial as ``cancelled`` and charges the part already used, once.
+     *     A turn stopped before it used anything is not charged.
+     *     With ``message_id`` (the ``X-Turn-Message-Id`` of the turn's stream) only the turn
+     *     writing that message is stopped, so a late stop cannot end the next answer.
      *     RLS-scoped → 404 if the conversation isn't the caller's; 404 if no live turn.
      */
     post: operations["cancel_active_turn_v1_conversations__conversation_id__active_turn_cancel_post"];
@@ -678,7 +681,8 @@ export interface paths {
      *     REPLY as a file," not the user's own words. 503 if the feature isn't
      *     configured (no model backend / no sandbox pool composed) — the
      *     ``file_extract_queue_ready`` gate mirrors ``avatar_queue_ready``'s R9-013
-     *     lesson: never enqueue into a handler-less worker.
+     *     lesson: never enqueue into a handler-less worker. 503 ``background_work_unavailable`` on
+     *     SQLite, where no worker can run (R9-469).
      */
     post: operations["turn_message_into_file_v1_conversations__conversation_id__messages__message_id__turn_into_file_post"];
     delete?: never;
@@ -1192,7 +1196,8 @@ export interface paths {
      *     CAS door + the A2 task path underneath (one mechanism, A10-D-9). The named persona is
      *     the executor; the user is the originator. Idempotent on the client-minted
      *     ``idempotency_key`` (a double-click converges; two deliberate submits stay distinct).
-     *     422 on a never-firing cadence; 404 on an executor persona that isn't the caller's.
+     *     422 on a never-firing cadence; 404 on an executor persona that isn't the caller's; 503
+     *     ``background_work_unavailable`` on SQLite, where no worker can run (R9-476).
      */
     post: operations["create_schedule_v1_me_schedule_post"];
     delete?: never;
@@ -2846,6 +2851,179 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v1/personas/{persona_id}/share": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * Get Share
+     * @description Whether this persona is shared, who joined and which invites are open.
+     *
+     *     While sharing is switched off, a persona that is not shared is a 404: there is nothing to offer.
+     */
+    get: operations["get_share_v1_personas__persona_id__share_get"];
+    /**
+     * Start Sharing
+     * @description Share this persona, or change the name its owner is shown by.
+     */
+    put: operations["start_sharing_v1_personas__persona_id__share_put"];
+    post?: never;
+    /**
+     * Stop Sharing
+     * @description End the sharing for everyone. Members keep what they told it and lose the persona.
+     */
+    delete: operations["stop_sharing_v1_personas__persona_id__share_delete"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/personas/{persona_id}/share/invites": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Create Invite
+     * @description A new invite for one person. The answer holds its token, which is not shown again.
+     */
+    post: operations["create_invite_v1_personas__persona_id__share_invites_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/personas/{persona_id}/share/invites/{invite_id}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /**
+     * Cancel Invite
+     * @description Take an open invite back.
+     */
+    delete: operations["cancel_invite_v1_personas__persona_id__share_invites__invite_id__delete"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/personas/{persona_id}/share/members/{membership_id}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /**
+     * Remove Member
+     * @description Take the persona away from one member, at once.
+     */
+    delete: operations["remove_member_v1_personas__persona_id__share_members__membership_id__delete"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/persona-invites/look": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Look At Invite
+     * @description What an invite is for, before saying yes. Changes nothing and tells the owner nothing.
+     */
+    post: operations["look_at_invite_v1_persona_invites_look_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/persona-invites/accept": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Accept Invite
+     * @description Join. Safe to send again: the same person gets the same copy.
+     */
+    post: operations["accept_invite_v1_persona_invites_accept_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/shared-personas": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * List Shared Personas
+     * @description The personas others shared with this person, also those whose sharing has ended.
+     */
+    get: operations["list_shared_personas_v1_shared_personas_get"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/shared-personas/{persona_id}/membership": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /**
+     * Leave
+     * @description Leave a shared persona. What this person told it stays theirs until they delete it.
+     *
+     *     Deleting the copy with everything in it is ``DELETE /v1/personas/{persona_id}``, as for any
+     *     persona.
+     */
+    delete: operations["leave_v1_shared_personas__persona_id__membership_delete"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v1/billing/config": {
     parameters: {
       query?: never;
@@ -2994,6 +3172,16 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
   schemas: {
+    /**
+     * AcceptInviteRequest
+     * @description ``name`` is the only thing about this person the owner will see, with the day.
+     */
+    AcceptInviteRequest: {
+      /** Name */
+      name: string;
+      /** Token */
+      token: string;
+    };
     /** AcceptanceCriterionOut */
     AcceptanceCriterionOut: {
       /** Id */
@@ -3002,6 +3190,14 @@ export interface components {
       statement: string;
       /** Status */
       status: string;
+    };
+    /**
+     * AcceptedInvite
+     * @description The member's own copy.
+     */
+    AcceptedInvite: {
+      /** Persona Id */
+      persona_id: string;
     };
     /**
      * AccountEraseConfirmation
@@ -3071,6 +3267,9 @@ export interface components {
      *     material change presented as instantly-applied would be a lie, so the client reflects the
      *     resolver's outcome, never assumes. ``note`` is optional free text, recorded as the decision's
      *     durable verbatim reply.
+     *
+     *     ``version`` is the ``version`` of the approval the person was looking at. An approve or a modify
+     *     of an older one does nothing and answers ``note="changed"``.
      */
     ApprovalDecisionRequest: {
       /**
@@ -3087,6 +3286,11 @@ export interface components {
        * @default
        */
       note: string;
+      /**
+       * Version
+       * @default 1
+       */
+      version: number;
     };
     /**
      * ApprovalDecisionResult
@@ -3153,6 +3357,11 @@ export interface components {
        * @default false
        */
       edited: boolean;
+      /**
+       * Version
+       * @default 1
+       */
+      version: number;
     };
     /**
      * ArtifactItem
@@ -4345,6 +4554,14 @@ export interface components {
       /** Version */
       version: string;
     };
+    /**
+     * InviteTokenRequest
+     * @description The secret part of an invite link.
+     */
+    InviteTokenRequest: {
+      /** Token */
+      token: string;
+    };
     JsonValue: unknown;
     /**
      * LedgerEntry
@@ -5078,6 +5295,21 @@ export interface components {
       schedules: number;
     };
     /**
+     * NewPersonaShareInvite
+     * @description A new invite with its token, the only time anyone can read it.
+     */
+    NewPersonaShareInvite: {
+      /** Id */
+      id: string;
+      /** Token */
+      token: string;
+      /**
+       * Expires At
+       * Format: date-time
+       */
+      expires_at: string;
+    };
+    /**
      * NotificationMarkReadResult
      * @description How many feed rows a mark-read touched (0 = nothing unread / not owned).
      */
@@ -5349,6 +5581,20 @@ export interface components {
       design?: components["schemas"]["HologramDesign"] | null;
     };
     /**
+     * PersonaInvitePreview
+     * @description What someone would join.
+     */
+    PersonaInvitePreview: {
+      /** Persona Name */
+      persona_name: string;
+      /** Persona Role */
+      persona_role: string;
+      /** Shared By */
+      shared_by: string;
+      /** Already Joined */
+      already_joined: boolean;
+    };
+    /**
      * PersonaMemoriesResponse
      * @description R11-B6 — a persona's graph memories, newest first (capped; honest total).
      */
@@ -5444,6 +5690,70 @@ export interface components {
       presents: "feminine" | "masculine" | "neutral" | "unspecified";
       /** Appearance */
       appearance?: string | null;
+    };
+    /**
+     * PersonaShare
+     * @description A shared persona, as its owner sees it.
+     */
+    PersonaShare: {
+      /** Share Id */
+      share_id: string;
+      /** Owner Name */
+      owner_name: string;
+      /** Members */
+      members: components["schemas"]["PersonaShareMember"][];
+      /** Invites */
+      invites: components["schemas"]["PersonaShareInvite"][];
+    };
+    /**
+     * PersonaShareInvite
+     * @description An invite nobody has used yet. Its token is not here: it is shown once.
+     */
+    PersonaShareInvite: {
+      /** Id */
+      id: string;
+      /**
+       * Created At
+       * Format: date-time
+       */
+      created_at: string;
+      /**
+       * Expires At
+       * Format: date-time
+       */
+      expires_at: string;
+    };
+    /**
+     * PersonaShareMember
+     * @description One person who joined, as the owner sees them. ``id`` names the membership only.
+     */
+    PersonaShareMember: {
+      /** Id */
+      id: string;
+      /** Name */
+      name: string;
+      /**
+       * Joined At
+       * Format: date-time
+       */
+      joined_at: string;
+    };
+    /**
+     * PersonaShareState
+     * @description Whether a persona is shared, and with whom.
+     *
+     *     ``paused``: sharing is switched off here. Nobody can join or talk to it, and ending it works.
+     *     ``connector_url`` is what the people who join add in Claude; ``None`` while it is switched off.
+     */
+    PersonaShareState: {
+      share: components["schemas"]["PersonaShare"] | null;
+      /**
+       * Paused
+       * @default false
+       */
+      paused: boolean;
+      /** Connector Url */
+      connector_url?: string | null;
     };
     /**
      * PersonaSpecialitySummary
@@ -5617,6 +5927,10 @@ export interface components {
      *     the API's ``_request_422`` handler in :mod:`persona_api.errors` (a custom
      *     ``field_validator`` would attach a raw :class:`ValueError` to ``ctx`` and
      *     break the response body's ``json.dumps``).
+     *
+     *     ``last_message_id`` is the last message of the persona on the page. A yes or no
+     *     decides an approval only when that is the question (R9-405). Without it the
+     *     persona asks again.
      */
     PostMessageRequest: {
       /** Content */
@@ -5624,6 +5938,8 @@ export interface components {
       channel?: components["schemas"]["ChannelContext"] | null;
       /** Images */
       images?: components["schemas"]["ImageRef"][] | null;
+      /** Last Message Id */
+      last_message_id?: string | null;
     };
     /**
      * RecurrenceKind
@@ -5967,6 +6283,31 @@ export interface components {
       granted: boolean;
     };
     /**
+     * SharedPersonaOut
+     * @description A persona somebody shared with this person. An ended one still holds their memories.
+     *
+     *     ``paused``: sharing is switched off here, so an active one cannot be talked to for now.
+     */
+    SharedPersonaOut: {
+      /** Id */
+      id: string;
+      /** Name */
+      name: string;
+      /** Role */
+      role: string;
+      /** Active */
+      active: boolean;
+      /** Shared By */
+      shared_by: string | null;
+      /** Joined At */
+      joined_at: string | null;
+      /**
+       * Paused
+       * @default false
+       */
+      paused: boolean;
+    };
+    /**
      * SpecialitySummary
      * @description A speciality (skill) catalog entry with its trust tier + version handle (Spec S3).
      *
@@ -6006,6 +6347,14 @@ export interface components {
       task: string;
       /** Attachments */
       attachments?: components["schemas"]["TaskAttachmentIn"][];
+    };
+    /**
+     * StartSharingRequest
+     * @description ``name`` is what the people the owner invites see.
+     */
+    StartSharingRequest: {
+      /** Name */
+      name: string;
     };
     /**
      * TaskAttachmentIn
@@ -7465,7 +7814,9 @@ export interface operations {
   };
   cancel_active_turn_v1_conversations__conversation_id__active_turn_cancel_post: {
     parameters: {
-      query?: never;
+      query?: {
+        message_id?: string | null;
+      };
       header?: never;
       path: {
         conversation_id: string;
@@ -10415,6 +10766,314 @@ export interface operations {
         content: {
           "application/json": components["schemas"]["STTProxyResponse"];
         };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  get_share_v1_personas__persona_id__share_get: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
+        persona_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PersonaShareState"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  start_sharing_v1_personas__persona_id__share_put: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
+        persona_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["StartSharingRequest"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PersonaShareState"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  stop_sharing_v1_personas__persona_id__share_delete: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
+        persona_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  create_invite_v1_personas__persona_id__share_invites_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
+        persona_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["NewPersonaShareInvite"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  cancel_invite_v1_personas__persona_id__share_invites__invite_id__delete: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
+        persona_id: string;
+        invite_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  remove_member_v1_personas__persona_id__share_members__membership_id__delete: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
+        persona_id: string;
+        membership_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  look_at_invite_v1_persona_invites_look_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["InviteTokenRequest"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PersonaInvitePreview"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  accept_invite_v1_persona_invites_accept_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AcceptInviteRequest"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AcceptedInvite"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  list_shared_personas_v1_shared_personas_get: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["SharedPersonaOut"][];
+        };
+      };
+    };
+  };
+  leave_v1_shared_personas__persona_id__membership_delete: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
+        persona_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
       };
       /** @description Validation Error */
       422: {

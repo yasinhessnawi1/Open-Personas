@@ -1,4 +1,4 @@
-"""Migration ``074_background_limit``: a booking for one time is work the person asked for.
+"""Migration ``076_background_limit``: a booking for one time is work the person asked for.
 
 Runs as the migration superuser, which sees through the forced row level security of ``tasks``
 and ``schedules`` (a role that does not is refused; the unit contract covers that).
@@ -28,8 +28,8 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.integration
 
 _API_DIR = Path(__file__).resolve().parents[2]
-_PRED = "073_worker_job_types"
-_HEAD = "074_background_limit"
+_PRED = "075_shared_personas"
+_HEAD = "076_background_limit"
 _FAST = {"connect_timeout": 5, "options": "-c lock_timeout=5000 -c statement_timeout=30000"}
 _AT = datetime(2026, 12, 20, 9, 0, tzinfo=UTC)
 _BELL = (

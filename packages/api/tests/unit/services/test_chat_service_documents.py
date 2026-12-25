@@ -359,7 +359,9 @@ async def _take_a_turn(
     monkeypatch.setattr(
         chat_service,
         "_load_conversation",
-        lambda _conn, _cid: Conversation(conversation_id=_CONV, persona_id=_PERSONA, messages=[]),
+        lambda _conn, _cid, **_: Conversation(
+            conversation_id=_CONV, persona_id=_PERSONA, messages=[]
+        ),
     )
 
     async def _build_loop(_pid: str) -> _CapturingLoop:

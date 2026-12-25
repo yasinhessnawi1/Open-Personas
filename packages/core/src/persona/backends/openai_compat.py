@@ -27,6 +27,7 @@ import time
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 import anthropic
+import httpx
 import openai
 
 from persona.backends._text_tool_calls import (
@@ -75,6 +76,9 @@ __all__ = ["OpenAICompatibleBackend"]
 
 
 _LOG = get_logger("backends.openai_compat")
+
+#: How long one question for a stopped call's cost may take (TC0).
+_GENERATION_TIMEOUT_S: Final[float] = 5.0
 
 
 # Per-provider native-tools allow-list (D-02-7). Models not listed silently
@@ -616,12 +620,40 @@ class OpenAICompatibleBackend:
                 ):
                     yield chunk
             else:
+                generation_id: list[str] = []
                 async for chunk in self._stream_openai(
-                    messages, tools, temperature, max_tokens, stop, top_p
+                    messages, tools, temperature, max_tokens, stop, top_p, generation_id
                 ):
-                    yield chunk
+                    if generation_id:  # TC0: once, on the first chunk after it arrived
+                        yield chunk.model_copy(update={"generation_id": generation_id.pop()})
+                    else:
+                        yield chunk
         except Exception as exc:
             self._reraise(exc)
+
+    async def stopped_call_cost_usd(self, generation_id: str) -> float | None:
+        """What OpenRouter took for a call that was stopped, or ``None`` if it does not say.
+
+        A stopped stream never brings its usage, so the cost is asked for afterwards
+        (``GET /api/v1/generation``, ``total_cost`` in USD). Only a call OpenRouter itself
+        records as cancelled counts: one that ran on to its end also cost what came after
+        the stop. The record can take a moment to appear (404 until then). Never raises.
+        """
+        if self._provider != "openrouter" or self._openai is None:
+            return None
+        try:
+            reply = await self._openai.get(
+                "/generation",
+                cast_to=httpx.Response,
+                options={"params": {"id": generation_id}, "timeout": _GENERATION_TIMEOUT_S},
+            )
+            record = reply.json()["data"]
+            if record.get("cancelled") is not True:
+                return None
+            return _cost_usd(record.get("total_cost"))
+        except Exception as exc:  # noqa: BLE001 - the caller has an estimate to fall back on
+            _LOG.info("no cost for a stopped call yet", error=type(exc).__name__)
+            return None
 
     # ------------------------------------------------------------------
     # Anthropic dispatch
@@ -827,7 +859,7 @@ class OpenAICompatibleBackend:
         accounting (``usage: {"include": true}``) so the response's final
         usage carries ``cost`` — the per-route ACTUAL we paid, captured by
         :func:`_usage_cost_usd`. No generation-id follow-up call; the actual
-        rides the same response.
+        rides the same response (a stopped call has none: :meth:`stopped_call_cost_usd`).
 
         Precedence (D-20-3): the operator-configured ``extra_body`` is an
         opaque pass-through and WINS on any key collision — including
@@ -914,8 +946,10 @@ class OpenAICompatibleBackend:
         max_tokens: int,
         stop: list[str] | None,
         top_p: float | None = None,
+        generation_id: list[str] | None = None,
     ) -> AsyncIterator[StreamChunk]:
         # ``top_k`` is NOT accepted here (no OpenAI parameter); see _chat_openai.
+        # ``generation_id`` receives OpenRouter's id of the call, from its first chunk (TC0).
         assert self._openai is not None
         use_native = self._supports_native_tools and bool(tools)
         msgs = [
@@ -974,7 +1008,12 @@ class OpenAICompatibleBackend:
         # Resolve the stable id by index so every emitted delta carries it (spec
         # 11 soak finding — otherwise continuations collapse to call_id="").
         id_by_index: dict[int, str] = {}
+        wants_id = generation_id is not None and self._provider == "openrouter"
         async for chunk in stream:
+            call_id = getattr(chunk, "id", None)
+            if wants_id and generation_id is not None and isinstance(call_id, str) and call_id:
+                generation_id.append(call_id)
+                wants_id = False
             chunk_usage = getattr(chunk, "usage", None)
             if chunk_usage is not None:
                 usage = TokenUsage(
@@ -1746,7 +1785,11 @@ def _usage_cost_usd(usage_obj: Any) -> float | None:  # noqa: ANN401 — SDK ext
     negative, NaN/inf, malformed string, wrong type) is ``None`` — the caller
     records the turn estimate-based instead. Never raises.
     """
-    raw = getattr(usage_obj, "cost", None)
+    return _cost_usd(getattr(usage_obj, "cost", None))
+
+
+def _cost_usd(raw: Any) -> float | None:  # noqa: ANN401 - untyped provider value
+    """A provider's USD figure as a float; ``None`` unless it is finite and >= 0."""
     if raw is None or isinstance(raw, bool):
         return None
     try:
