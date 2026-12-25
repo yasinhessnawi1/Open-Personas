@@ -1825,6 +1825,8 @@ class ConversationLoop:
                         matched_skill_content=matched_skill_content,
                         document_context=document_context,
                         graph_surfacing_guidance=self._graph_surfacing_guidance,
+                        safety_directive=safety_directive,
+                        user_name=user_name,
                     ),
                     *tool_messages,
                 ]
@@ -1894,6 +1896,8 @@ class ConversationLoop:
                         matched_skill_content=matched_skill_content,
                         document_context=document_context,
                         graph_surfacing_guidance=self._graph_surfacing_guidance,
+                        safety_directive=safety_directive,
+                        user_name=user_name,
                     ),
                     *tool_messages,
                 ]
