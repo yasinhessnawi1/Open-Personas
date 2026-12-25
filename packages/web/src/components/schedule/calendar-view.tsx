@@ -24,7 +24,6 @@ import { useAuth } from "@/auth";
 import { useConfirm } from "@/components/providers/confirm-provider";
 import { useNotify } from "@/components/providers/notification-provider";
 import { Button } from "@/components/ui/button";
-import { unwrap } from "@/lib/api/client";
 import {
   applyReschedule,
   deleteSchedule,
@@ -34,7 +33,7 @@ import {
   ScheduleApiError,
   type ScheduleCadence,
 } from "@/lib/api/schedule-client";
-import { useApi } from "@/lib/api/use-api";
+import { useSavedTimezone } from "@/lib/hooks/use-saved-timezone";
 import { useSidebarRefresh } from "@/lib/hooks/use-sidebar-refresh";
 import { personaIdentityStyle } from "@/lib/persona-identity";
 import {
@@ -51,7 +50,6 @@ import {
   truncationNotice,
   weekDays,
 } from "@/lib/schedule/agenda";
-import { timezoneToShow } from "@/lib/timezone";
 import {
   CreateReminderDialog,
   type ReminderPersona,
@@ -121,7 +119,7 @@ export function CalendarView({
   const [editing, setEditing] = useState<Occurrence | null>(null);
   const [creating, setCreating] = useState(false);
   const [view, setView] = useState<View>("agenda");
-  const tz = useCalendarTimezone(defaultTimezone);
+  const tz = useSavedTimezone(defaultTimezone);
 
   const [from, to] = useMemo(() => {
     const now = new Date();
@@ -326,35 +324,6 @@ export function CalendarView({
       )}
     </section>
   );
-}
-
-/**
- * The one zone the calendar shows times in and books new routines in: the saved one, so "9:00"
- * is the same moment here, in the form and in chat (R9-422). Null until the profile is read,
- * because times shown in one zone and then in another would be read wrong.
- */
-function useCalendarTimezone(given: string | null | undefined): string | null {
-  const api = useApi();
-  const [read, setRead] = useState<string | null | undefined>(undefined);
-  useEffect(() => {
-    if (given !== undefined) return;
-    let active = true;
-    void (async () => {
-      let saved: string | null = null;
-      try {
-        const profile = await unwrap(await api.GET("/v1/me/profile"));
-        saved = profile.timezone ?? null;
-      } catch {
-        // Fail soft to the browser's zone, which the form then names.
-      }
-      if (active) setRead(saved);
-    })();
-    return () => {
-      active = false;
-    };
-  }, [api, given]);
-  const zone = given === undefined ? read : given;
-  return zone === undefined ? null : timezoneToShow(zone);
 }
 
 /** A small honest fire-status marker for a day (ran / ran-late / missed), or nothing. */

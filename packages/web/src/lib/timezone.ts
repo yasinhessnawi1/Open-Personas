@@ -54,13 +54,23 @@ export function toWallClock(iso: string, zone: string): string {
   return `${year}-${part("month")}-${part("day")}T${part("hour")}:${part("minute")}`;
 }
 
-/** The instant a clock in `zone` shows `local` (a `datetime-local` value), as an ISO string. */
+/**
+ * The instant a clock in `zone` shows `local` (a `datetime-local` value), as an ISO string.
+ *
+ * On a day the clocks change it answers as the server does (`localize_to_utc`): a time that
+ * comes twice is the first one, and a time that is skipped moves on by the skipped hour, so
+ * 02:30 becomes 03:30. Both are what the offset from before the change gives.
+ */
 export function fromWallClock(local: string, zone: string): string {
   const asUtc = Date.parse(`${local}Z`);
-  const aheadAt = (instant: number) =>
-    Date.parse(`${toWallClock(new Date(instant).toISOString(), zone)}Z`) -
-    instant;
-  // The offset is asked twice: the first guess can lie on the other side of a clock change.
-  const guess = asUtc - aheadAt(asUtc);
-  return new Date(asUtc - aheadAt(guess)).toISOString();
+  const withOffsetOf = (instant: number) => {
+    const shown = toWallClock(new Date(instant).toISOString(), zone);
+    const minute = Math.floor(instant / 60_000) * 60_000;
+    return new Date(asUtc - (Date.parse(`${shown}Z`) - minute)).toISOString();
+  };
+  // No zone is a day away from UTC, so these lie safely before and after any change that day.
+  const before = withOffsetOf(asUtc - 86_400_000);
+  if (toWallClock(before, zone) === local) return before;
+  const after = withOffsetOf(asUtc + 86_400_000);
+  return toWallClock(after, zone) === local ? after : before;
 }

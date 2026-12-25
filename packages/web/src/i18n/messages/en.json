@@ -611,7 +611,7 @@
     "dialogCancel": "Cancel",
     "startNow": "Start now",
     "whenLabel": "When (optional)",
-    "whenHint": "Leave empty to start right away.",
+    "whenHint": "Leave empty to start right away. Times are in {timezone}.",
     "scheduleForLater": "Schedule for later",
     "scheduling": "Scheduling…",
     "schedulePreview": "<b>{name}</b> will take this on <b>{when}</b>. It'll sit under Tasks as Scheduled until then.",

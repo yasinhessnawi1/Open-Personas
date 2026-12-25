@@ -527,7 +527,8 @@ Per-spec entries are added by the close-out phase of each spec.
   browser stayed for good, also after you moved. Settings now shows it under Preferences.
   When your browser is in another zone it says so and offers to switch with one press; it
   never switches by itself. The calendar shows its times in your saved zone, and a routine
-  you make there is booked in that same zone, also one that runs once.
+  you make there or a task you schedule for later is booked in that same zone, also one that
+  runs once.
 - **Moving a task to one moment works in chat (R9-422).** "Move it to tomorrow at 9" was
   turned down, or read as 9 in UTC, because the persona was given neither your time zone nor
   the date. It now counts from your own local time. A moment that has already passed is

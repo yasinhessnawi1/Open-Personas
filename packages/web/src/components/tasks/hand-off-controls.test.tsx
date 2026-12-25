@@ -28,6 +28,15 @@ vi.mock("@/auth", () => ({
 }));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push }) }));
 vi.mock("@/lib/api/schedule-client", () => ({ createSchedule, previewCreate }));
+vi.mock("@/lib/api/use-api", () => {
+  const api = {
+    GET: async () => ({
+      data: { id: "u1", timezone: "Europe/Oslo" },
+      response: new Response(null, { status: 200 }),
+    }),
+  };
+  return { useApi: () => api };
+});
 vi.mock("@/lib/upload", () => ({ uploadTaskAttachment }));
 vi.mock("@/lib/voice/stt", () => ({
   transcribeAudio: (...args: unknown[]) => transcribeAudio(...args),

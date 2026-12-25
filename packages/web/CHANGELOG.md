@@ -38,7 +38,8 @@ mirrors only the `persona-web`-touching surface.
   Preferences card shows the saved zone, saves another one, and offers the browser's zone with
   one press when the two differ. The calendar (also in the chat panel) shows and books in the
   saved zone, and a one-time moment is read in the zone the form names, no longer in the
-  browser's (`lib/timezone.ts`).
+  browser's (`lib/timezone.ts`, `useSavedTimezone`). The new-task dialog does the same and
+  names the zone. A time the clock change skips or repeats is booked as the server books it.
 
 ### Notification Coverage Completion (Spec P6)
 
