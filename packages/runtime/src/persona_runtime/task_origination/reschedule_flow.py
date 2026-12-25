@@ -13,12 +13,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
-from persona.schedules import (
-    RecurrenceRule,
-    Schedule,
-    next_fire_after,
-    quiet_hours_edge,
-)
+from persona.schedules import Schedule, next_fire_after, quiet_hours_edge
 
 from persona_runtime.task_origination.reschedule import (
     RescheduleIntent,
@@ -30,6 +25,8 @@ if TYPE_CHECKING:
     from datetime import datetime
 
     from persona.schedules import QuietHours
+
+    from persona_runtime.task_origination.draft import ParsedSchedule
 
 __all__ = ["RescheduleEcho", "assemble_reschedule_echo"]
 
@@ -59,26 +56,20 @@ def assemble_reschedule_echo(
     """
     if intent.skip_next:
         echo = f'Skip the next run of "{task_goal}"? The one after is unaffected.'
-        return RescheduleEcho(echo, _event(intent, timezone, skip_next=True))
+        return RescheduleEcho(echo, _event(intent, timezone, change=None))
 
     if intent.recurrence_rrule is not None:
         parsed = parse_recurrence(intent.recurrence_rrule, timezone, phrase=intent.recurrence_rrule)
-        recurrence: RecurrenceRule | None = RecurrenceRule.from_rrule_string(
-            intent.recurrence_rrule
-        )
-        one_time = None
     else:
         assert intent.one_time_at is not None  # RESOLVED guarantees one change kind
         parsed = parse_one_time(intent.one_time_at, timezone, phrase=str(intent.one_time_at))
-        recurrence = None
-        one_time = intent.one_time_at
 
     preview = Schedule(
         id="preview",
         owner_id="preview",
         timezone=timezone,
-        recurrence=recurrence,
-        one_time_at=one_time,
+        recurrence=parsed.recurrence,
+        one_time_at=parsed.one_time_at,
         target_job_type="preview",
         created_at=now,
         updated_at=now,
@@ -93,7 +84,7 @@ def assemble_reschedule_echo(
         next_fire_phrase=next_phrase,
         quiet_hours_offer=offer,
     )
-    return RescheduleEcho(echo, _event(intent, timezone))
+    return RescheduleEcho(echo, _event(intent, timezone, change=parsed))
 
 
 def _day_phrase(when: datetime, timezone: str) -> str:
@@ -118,12 +109,20 @@ def _quiet_offer(
 
 
 def _event(
-    intent: RescheduleIntent, timezone: str, *, skip_next: bool = False
+    intent: RescheduleIntent, timezone: str, *, change: ParsedSchedule | None
 ) -> dict[str, object]:
+    """The payload a yes emits: ``change``, or a skip of the next run when there is none.
+
+    It carries the rule as it was parsed and never the model's own text. The parser rewrites a
+    cadence below a day ("every 2 hours") into a daily rule, and the api, which reads this rule
+    once more to store it, cannot read the original (R9-424).
+    """
+    rule = change.recurrence if change is not None else None
+    at = change.one_time_at if change is not None else None
     return {
         "task_id": intent.task_id,
         "timezone": timezone,
-        "recurrence_rrule": intent.recurrence_rrule,
-        "one_time_at": intent.one_time_at.isoformat() if intent.one_time_at else None,
-        "skip_next": skip_next,
+        "recurrence_rrule": rule.to_rrule_string() if rule is not None else None,
+        "one_time_at": at.isoformat() if at is not None else None,
+        "skip_next": change is None,
     }

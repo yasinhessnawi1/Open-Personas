@@ -87,16 +87,14 @@ class _RecordingConversationLoop:
         self.deferred_input_files: list[object] = []
 
 
-class _ToNine:
-    """Reads every message as "run the brief every day at 9"."""
+class _Reads:
+    """Reads every message as this one change to the brief."""
+
+    def __init__(self, rrule: str) -> None:
+        self._intent = RescheduleIntent(task_id=_TASK, recurrence_rrule=rrule)
 
     async def interpret(self, message: str, active_tasks: object) -> RescheduleResolution:  # noqa: ARG002
-        return RescheduleResolution(
-            kind=RescheduleResolutionKind.RESOLVED,
-            intent=RescheduleIntent(
-                task_id=_TASK, recurrence_rrule="FREQ=DAILY;BYHOUR=9;BYMINUTE=0"
-            ),
-        )
+        return RescheduleResolution(kind=RescheduleResolutionKind.RESOLVED, intent=self._intent)
 
 
 def _persona() -> Persona:
@@ -164,7 +162,7 @@ async def _zone_provider(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> Cal
     return loop.kwargs["schedule_timezone_provider"]  # type: ignore[attr-defined, no-any-return]
 
 
-def _loop(engine: Engine, zone_provider: Callable[[str], str]) -> ConversationLoop:
+def _loop(engine: Engine, zone_provider: Callable[[str], str], rrule: str) -> ConversationLoop:
     from persona_api.tasks.reader import APITaskStateReader
     from persona_api.tasks.store import CheckpointStore
 
@@ -185,7 +183,7 @@ def _loop(engine: Engine, zone_provider: Callable[[str], str]) -> ConversationLo
         router=Router(),
         tier_registry=registry,
         turn_log_writer=MemoryTurnLogWriter(),
-        reschedule_interpreter=_ToNine(),  # type: ignore[arg-type]
+        reschedule_interpreter=_Reads(rrule),  # type: ignore[arg-type]
         task_reader_provider=lambda: APITaskStateReader(
             TaskStore(engine), CheckpointStore(engine), _OWNER
         ),
@@ -194,15 +192,21 @@ def _loop(engine: Engine, zone_provider: Callable[[str], str]) -> ConversationLo
 
 
 async def _move_to_nine(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> tuple[str, Schedule]:
-    """Say "move it to 9", then yes; the question asked and the schedule as stored after."""
-    loop = _loop(engine, await _zone_provider(engine, monkeypatch))
+    return await _change(engine, monkeypatch, "move it to 9", "FREQ=DAILY;BYHOUR=9;BYMINUTE=0")
+
+
+async def _change(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch, said: str, rrule: str
+) -> tuple[str, Schedule]:
+    """Say it, then yes; the question asked and the schedule as stored after."""
+    loop = _loop(engine, await _zone_provider(engine, monkeypatch), rrule)
     conversation = Conversation(conversation_id="c1", persona_id=_PERSONA, messages=[])
     events: list[Any] = []
 
     async def on_event(event: Any) -> None:  # noqa: ANN401
         events.append(event)
 
-    asked = [c.delta or "" async for c in loop.turn(conversation, "move it to 9", on_event)]
+    asked = [c.delta or "" async for c in loop.turn(conversation, said, on_event)]
     _ = [c async for c in loop.turn(conversation, "yes", on_event)]
     [change] = [e for e in events if e.type == "task_rescheduled"]
     schedules = ScheduleStore(engine)
@@ -243,6 +247,22 @@ async def test_with_a_saved_zone_a_change_is_read_in_the_users_own_time(
     assert "every day at 09:00 your time · Asia/Tokyo" in question
     assert changed.timezone == "Asia/Tokyo"
     assert _next_run(changed, "Asia/Tokyo") == (9, 0)
+
+
+@pytest.mark.asyncio
+async def test_make_it_every_2_hours_is_asked_back_and_stored(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R9-424: the first of these two turns ended in an error, so nobody could say it."""
+    question, changed = await _change(
+        engine, monkeypatch, "make it every 2 hours", "FREQ=HOURLY;INTERVAL=2"
+    )
+
+    assert "every 2 hours, around the clock" in question
+    assert changed.recurrence is not None
+    assert changed.recurrence.byhour == tuple(range(0, 24, 2))
+    hour, minute = _next_run(changed, _NEW_YORK)
+    assert (hour % 2, minute) == (0, 0)
 
 
 @pytest.mark.asyncio

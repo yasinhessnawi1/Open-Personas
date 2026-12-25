@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from _fakes import ScriptedBackend, ScriptedRound  # type: ignore[import-not-found]
+from persona.schedules import RecurrenceRule
 from persona.schema.conversation import Conversation
 from persona.tasks import Contract, Task, TaskState
 from persona_runtime.task_origination import (
@@ -119,3 +120,20 @@ async def test_a_change_is_read_in_the_zone_of_that_task_and_the_question_names_
     assert change.data["task_id"] == _TASK_ID
     assert change.data["timezone"] == "America/New_York"
     assert zones.asked == [_TASK_ID]
+
+
+async def test_make_it_every_2_hours_is_asked_back_and_a_yes_carries_it() -> None:
+    """R9-424: this turn broke off with an error, because the rule was read again uncorrected."""
+    loop = _change_loop("FREQ=HOURLY;INTERVAL=2", _Zones("Europe/Oslo"))
+    conversation = _conversation()
+
+    question, _ = await _turn(loop, conversation, "make it every 2 hours")
+
+    assert 'For "the morning brief". When: every 2 hours, around the clock' in question
+    assert question.endswith("Apply that?")
+
+    _, confirmed = await _turn(loop, conversation, "yes")
+
+    [change] = [e for e in confirmed if e.type == "task_rescheduled"]
+    stored = RecurrenceRule.from_rrule_string(change.data["recurrence_rrule"])
+    assert stored.byhour == tuple(range(0, 24, 2))

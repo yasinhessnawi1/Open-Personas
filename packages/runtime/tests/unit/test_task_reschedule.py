@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 from persona.backends.types import ChatResponse, TokenUsage
-from persona.schedules import QuietHours
+from persona.schedules import QuietHours, RecurrenceRule
 from persona.tasks import IntrospectionStatus, TaskSummary
 from persona_runtime.task_origination import (
     ModelRescheduleInterpreter,
@@ -130,6 +130,53 @@ def test_reecho_restates_full_clause_in_user_tz() -> None:
     assert "next run" in echo.echo_text
     assert echo.echo_text.rstrip().endswith("Apply that?")
     assert "FREQ=" not in echo.echo_text  # no raw RRULE, ever
+
+
+@pytest.mark.parametrize(
+    ("said", "words", "hours", "minutes"),
+    [
+        ("FREQ=HOURLY;INTERVAL=2", "every 2 hours", tuple(range(0, 24, 2)), (0,)),
+        ("FREQ=MINUTELY;INTERVAL=30", "every 30 minutes", tuple(range(24)), (0, 30)),
+    ],
+)
+def test_a_cadence_below_a_day_is_asked_back_and_can_be_stored(
+    said: str, words: str, hours: tuple[int, ...], minutes: tuple[int, ...]
+) -> None:
+    # R9-424: the corrected rule was used for the words only. The question, and the event a yes
+    # emits, read the original again, and that one has no stored form.
+    echo = assemble_reschedule_echo(
+        RescheduleIntent(task_id="task-brief", recurrence_rrule=said),
+        task_goal="morning brief",
+        timezone="Europe/Oslo",
+        quiet_hours=None,
+        now=_NOW,
+    )
+    assert f"When: {words}, around the clock" in echo.echo_text
+    assert "next run Mon 6 Jul." in echo.echo_text
+    # What the api does with the event: read the rule to store it.
+    stored = RecurrenceRule.from_rrule_string(str(echo.event_data["recurrence_rrule"]))
+    assert (stored.byhour, stored.byminute) == (hours, minutes)
+
+
+def test_a_one_off_and_a_skip_still_carry_only_their_own_change() -> None:
+    at = datetime(2026, 7, 7, 7, 0, tzinfo=UTC)
+    moved = assemble_reschedule_echo(
+        RescheduleIntent(task_id="task-brief", one_time_at=at),
+        task_goal="morning brief",
+        timezone="Europe/Oslo",
+        quiet_hours=None,
+        now=_NOW,
+    )
+    skipped = assemble_reschedule_echo(
+        RescheduleIntent(task_id="task-brief", skip_next=True),
+        task_goal="morning brief",
+        timezone="Europe/Oslo",
+        quiet_hours=None,
+        now=_NOW,
+    )
+    common = {"task_id": "task-brief", "timezone": "Europe/Oslo", "recurrence_rrule": None}
+    assert moved.event_data == {**common, "one_time_at": at.isoformat(), "skip_next": False}
+    assert skipped.event_data == {**common, "one_time_at": None, "skip_next": True}
 
 
 def test_reecho_warns_and_offers_edge_when_inside_quiet_hours() -> None:
