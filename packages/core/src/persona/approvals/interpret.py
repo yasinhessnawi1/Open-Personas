@@ -25,6 +25,7 @@ Core, pure, model-free here; the model call + the api wiring are T7/T8.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping  # noqa: TC003 — Pydantic needs runtime access
 from enum import StrEnum
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
@@ -66,7 +67,11 @@ class InterpretedIntent(StrEnum):
 
 
 class RawInterpretation(BaseModel):
-    """An interpreter's reading of a reply — intent + confidence (never acted on directly)."""
+    """An interpreter's reading of a reply: intent + confidence (never acted on directly).
+
+    ``opens_with_yes`` marks an unclear reply that begins with a plain yes. It never approves, and
+    it is never turned into a refusal either (R9-405).
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -74,6 +79,7 @@ class RawInterpretation(BaseModel):
     confidence: float = Field(ge=0.0, le=1.0)
     edited_arguments: Mapping[str, JsonValue] | None = None
     rationale: str = ""
+    opens_with_yes: bool = False
 
 
 class ResolvedReply(BaseModel):
@@ -121,7 +127,8 @@ def resolve_reply(
       :func:`classify_modification` materiality (material re-confirms, immaterial executes);
       a low-confidence or edit-less modify → clarify-once-then-deny;
     - **ambiguous** (and every other uncertain case) → ``CLARIFY`` the first time, then
-      ``DENY`` (no zombie pending; can't be talked into approval over turns).
+      ``DENY`` (no zombie pending; can't be talked into approval over turns). One that opens
+      with a yes is asked again instead: it is no refusal, and still no approval.
 
     Args:
         raw: The interpreter's reading (never trusted directly).
@@ -152,8 +159,8 @@ def resolve_reply(
         )
 
     # Everything else — ambiguous, a low-confidence approve/modify, a modify without edits:
-    # clarify once, then deny. Never approve on uncertainty.
-    if clarifications_used == 0:
+    # clarify once, then deny. Never approve on uncertainty, and never refuse on a "yes, ...".
+    if clarifications_used == 0 or raw.opens_with_yes:
         return ResolvedReply(outcome=DecisionType.CLARIFY)
     return ResolvedReply(outcome=DecisionType.DENY)
 
@@ -288,17 +295,12 @@ _ALSO_REQUESTS: frozenset[str] = frozenset(
         "ikke",
     }
 )
-#: Small words that leave a decision a decision: "yes, of course", "no, not now". Used only by
-#: :func:`is_decision_cue`; the floor still finds a reply with one of them unclear.
-_COMPANY: frozenset[str] = frozenset(
+#: Small words that leave a plain yes or no what it is: "yes, of course", "ja, gjør det". One list
+#: for :func:`is_decision_cue` and the interpreter, so they cannot disagree about such a reply
+#: (R9-405). Never a word that turns or delays the answer ("not", "yet", "now", "ikke").
+_HARMLESS: frozenset[str] = frozenset(
     {
-        "for",
-        "the",
-        "i",
         "is",
-        "not",
-        "now",
-        "yet",
         "of",
         "course",
         "fine",
@@ -315,17 +317,28 @@ _COMPANY: frozenset[str] = frozenset(
         "gjør",
         "bra",
         "fint",
-        "jeg",
-        "nå",
         "da",
         "bare",
         "gjerne",
         "klart",
     }
 )
+#: Small words of a decision that is not plain: "no, not now", "ok, da gjør jeg det". It is an
+#: answer to the question, and the interpreter finds it unclear, so the question is asked again.
+_COMPANY: frozenset[str] = frozenset({"for", "the", "i", "not", "now", "yet", "jeg", "nå"})
 #: A reply that opens with yes or no and has at most this many words is about the question
 #: ("yes, tomorrow"). A longer one has moved on to something else.
 _SHORT_ANSWER_WORDS = 5
+
+#: A plain yes or no, which no ordinary request starts with.
+_PLAIN: frozenset[str] = (_AFFIRM | _DENY) - _ALSO_REQUESTS
+
+#: The line of a mail under which only the sender's name and address follow.
+_SIGN_OFF = re.compile(
+    r"\s*(?:--|(?:(?:med|beste|vennlig) )*hilsen\b.*|(?:mvh|vh)\b.*"
+    r"|(?:(?:kind|best|warm) )?regards\b.*|sincerely\b.*|cheers|sent from my .*|sendt fra .*)\W*",
+    re.IGNORECASE,
+)
 
 _AFFIRM_CONFIDENCE = 0.95
 _AMBIGUOUS_CONFIDENCE = 0.2
@@ -337,7 +350,50 @@ def _tokenise(reply: str) -> list[str]:
     return cleaned.split()
 
 
-def is_decision_cue(reply: str, *, question: str = "") -> bool:
+def _without_signature(reply: str) -> str:
+    """A mail without its signature: "Ja", then "Mvh Kari Nordmann". What says more stays."""
+    lines = reply.splitlines()
+    for at, line in enumerate(lines):
+        if not _SIGN_OFF.fullmatch(line) or not any(before.strip() for before in lines[:at]):
+            continue
+        signature = set(_tokenise(" ".join(lines[at:])))
+        if signature & (_HEDGE | _MODIFY_MARKERS | _ALSO_REQUESTS | {"not", "ps"}):
+            return reply
+        return "\n".join(lines[:at])
+    return reply
+
+
+def _without_name(reply: str, name: str) -> str:
+    """A reply without the persona's name at its start or end: "Astrid, yes", "ja, Astrid".
+
+    Without a comma the name goes only beside a plain yes or no: "Will send it" is no answer to a
+    persona called Will.
+    """
+    for called in dict.fromkeys((name.strip(), *name.split()[:1])):
+        if not called or set(_tokenise(called)) & (_AFFIRM | _DENY | _HEDGE | _MODIFY_MARKERS):
+            continue
+        spoken = re.escape(called)
+        first = re.match(
+            rf"\s*(?:(?:hi|hey|hello|hei) )?{spoken}(?!\w)\s*([,:;.!-]?)\s*", reply, re.IGNORECASE
+        )
+        if first is not None:
+            rest = reply[first.end() :]
+            if first[1] or _PLAIN.issuperset(_tokenise(rest)[:1]):
+                return rest
+        last = re.search(rf"([,:]?)\s{{0,9}}(?<!\w){spoken}\W{{0,9}}$", reply, re.IGNORECASE)
+        if last is not None:
+            rest = reply[: last.start()]
+            if last[1] or (_PLAIN | _FILLER).issuperset(_tokenise(rest)):
+                return rest
+    return reply
+
+
+def _asks(reply: str) -> bool:
+    """A question, also without its mark: "is that ok", "er det greit"."""
+    return "?" in reply or _tokenise(reply)[:1] in (["is"], ["er"])
+
+
+def is_decision_cue(reply: str, *, question: str = "", name: str = "") -> bool:
     """True if the whole reply is a DECISION on a pending approval: affirm, deny, or modify.
 
     The A6 chat-twin's cue-gate: deterministic (no model), reusing the SAME NO/EN lexicon the floor
@@ -356,14 +412,16 @@ def is_decision_cue(reply: str, *, question: str = "") -> bool:
     Args:
         reply: The user's message.
         question: What was asked, in words. A reply may repeat it ("yes, send the email to Kari").
+        name: The persona's name. In a chat app a reply may start with it ("Astrid, yes").
     """
-    if "?" in reply:
+    reply = _without_name(_without_signature(reply), name)
+    if _asks(reply):
         return False
     content = [token for token in _tokenise(reply) if token not in _FILLER]
     decisions = _AFFIRM | _DENY | _MODIFY_MARKERS
     if not any(token in decisions for token in content):
         return False
-    if decisions | _HEDGE | _COMPANY | set(_tokenise(question)) >= set(content):
+    if decisions | _HEDGE | _HARMLESS | _COMPANY | set(_tokenise(question)) >= set(content):
         return True
     return content[0] in decisions - _ALSO_REQUESTS and (
         len(content) <= _SHORT_ANSWER_WORDS or any(token in _MODIFY_MARKERS for token in content)
@@ -374,24 +432,34 @@ class LexiconReplyInterpreter:
     """A conservative deterministic NO/EN interpreter — bare tokens only, else ambiguous.
 
     The safety contract: it decides ``approve``/``deny`` **only** for replies that reduce to
-    bare affirmation/negation tokens (plus politeness fillers) with **no hedge marker**.
+    bare affirmation/negation tokens (plus politeness fillers and the few harmless words of
+    ``_HARMLESS``) with **no hedge marker**. The persona's ``name`` and a mail signature are
+    left out first.
     Anything hedged, mixed, empty, or unrecognised is ``ambiguous`` — so a mis-parse can never
     upgrade to an approval (the floor then clarifies-once-then-denies). Implements the
     :class:`ReplyInterpreter` Protocol (``proposal`` is unused — bare-token decisions need no
     context); the api composes the model interpreter for the genuinely natural-language cases.
     """
 
+    def __init__(self, *, name: str = "") -> None:
+        self._name = name
+
     async def interpret(
         self,
         reply: str,
         proposal: ActionProposal | None = None,  # noqa: ARG002 — Protocol parity; lexicon is context-free
     ) -> RawInterpretation:
+        reply = _without_name(_without_signature(reply), self._name)
         tokens = _tokenise(reply)
-        if any(token in _HEDGE for token in tokens):
-            return RawInterpretation(
-                intent=InterpretedIntent.AMBIGUOUS, confidence=_AMBIGUOUS_CONFIDENCE
-            )
-        content = [token for token in tokens if token not in _FILLER]
+        opening = next((token for token in tokens if token not in _FILLER), "")
+        unclear = RawInterpretation(
+            intent=InterpretedIntent.AMBIGUOUS,
+            confidence=_AMBIGUOUS_CONFIDENCE,
+            opens_with_yes=opening in _AFFIRM - _ALSO_REQUESTS,
+        )
+        if _asks(reply) or any(token in _HEDGE for token in tokens):
+            return unclear
+        content = [token for token in tokens if token not in _FILLER | _HARMLESS]
         has_affirm = any(token in _AFFIRM for token in content)
         has_deny = any(token in _DENY for token in content)
         if content and not has_deny and all(token in _AFFIRM for token in content):
@@ -400,6 +468,4 @@ class LexiconReplyInterpreter:
             )
         if content and not has_affirm and all(token in _DENY for token in content):
             return RawInterpretation(intent=InterpretedIntent.DENY, confidence=_AFFIRM_CONFIDENCE)
-        return RawInterpretation(
-            intent=InterpretedIntent.AMBIGUOUS, confidence=_AMBIGUOUS_CONFIDENCE
-        )
+        return unclear
