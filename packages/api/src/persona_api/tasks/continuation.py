@@ -56,6 +56,7 @@ if TYPE_CHECKING:
 
     from persona.tasks import (
         CancellationSummary,
+        EventFire,
         ResumeTrigger,
         StuckReport,
         Task,
@@ -129,7 +130,7 @@ class TaskContinuation:
         *,
         now: datetime,
         fired_at: datetime | None = None,
-        event_fired: bool = False,
+        event: EventFire | None = None,
     ) -> None:
         """Drive the task's next move from a leg outcome.
 
@@ -137,27 +138,32 @@ class TaskContinuation:
         ``fired_at`` is the scheduled instant that triggered this leg (a :class:`ScheduledFire`'s
         ``fire_time``), used to decide recurrence — "is there a fire strictly AFTER this one?" —
         independent of when the leg executes; defaults to ``now`` for non-scheduled continuations.
-        ``event_fired`` (Spec A7, A7-D-X-event-standing) marks a leg the A7 dispatcher fired via an
-        :class:`~persona.tasks.EventFire`: a COMPLETED such leg returns to WAITING(on_event)
+        ``event`` (Spec A7, A7-D-X-event-standing) is the :class:`~persona.tasks.EventFire` that
+        fired this leg, if one did: a COMPLETED such leg returns to WAITING(on_event)
         — a standing "whenever X" watch keeps reacting (the echo said "whenever"; a one-fire death
-        would break echo-honesty). It carries no schedule, so ``_recurs`` is moot.
+        would break echo-honesty). It carries no schedule, so ``_recurs`` is moot. A next step of
+        the same turn carries it on, and so its causal chain (R9-439).
 
         Raises:
             TaskLegFailedError: On a FAILED leg (so A0 re-delivers — transient).
         """
         task = outcome.task
         if outcome.disposition == LegDisposition.COMPLETED:
-            if event_fired:
-                # A7 standing watch: the event-fired occurrence is done → back to WAITING(on_event),
-                # ready for the next matching event (the dispatcher's door-a fires the next leg).
-                self._tasks.begin_wait(owner_id, task.id, WaitKind.ON_EVENT, now=now)
-                _log.info("event occurrence complete → waiting(on_event)", task_id=task.id)
-            elif self._recurs(owner_id, task, after=fired_at if fired_at is not None else now):
+            if event is None and self._recurs(
+                owner_id, task, after=fired_at if fired_at is not None else now
+            ):
                 # One occurrence done, but the schedule has a future fire — return to
                 # WAITING(until_time); the next scheduled fire resumes it (no enqueue here, the
                 # schedule drives the next leg). This is what makes a recurring task RECUR.
                 self._tasks.begin_wait(owner_id, task.id, WaitKind.UNTIL_TIME, now=now)
                 _log.info("recurring occurrence complete → waiting(until_time)", task_id=task.id)
+            elif event is not None or self._tasks.watches_events(owner_id, task.id):
+                # A7 standing watch: the event-fired occurrence is done → back to WAITING(on_event),
+                # ready for the next matching event (the dispatcher's door-a fires the next leg).
+                # The watch is asked for too (R9-439), because the person's answer, an approval or
+                # Resume may have started the last step of the turn instead of the event.
+                self._tasks.begin_wait(owner_id, task.id, WaitKind.ON_EVENT, now=now)
+                _log.info("event occurrence complete → waiting(on_event)", task_id=task.id)
             else:
                 self._tasks.complete(owner_id, task.id, now=now)
                 _log.info("task completed", task_id=task.id)
@@ -199,10 +205,10 @@ class TaskContinuation:
         predecessor = task.head_checkpoint_seq
         if outcome.resume_at is not None:
             self._tasks.begin_wait(owner_id, task.id, WaitKind.UNTIL_TIME, now=now)
-            self._enqueue_next(owner_id, task.id, predecessor, outcome.resume_at)
+            self._enqueue_next(owner_id, task.id, predecessor, outcome.resume_at, event)
             _log.info("task waiting(until_time)", task_id=task.id)
         else:
-            self._enqueue_next(owner_id, task.id, predecessor, now)  # immediate continuation
+            self._enqueue_next(owner_id, task.id, predecessor, now, event)  # immediate
 
     def _recurs(self, owner_id: str, task: Task, *, after: datetime) -> bool:
         """True iff the task's schedule has a fire strictly AFTER the one that just fired.
@@ -516,10 +522,15 @@ class TaskContinuation:
         )
 
     def _enqueue_next(
-        self, owner_id: str, task_id: str, predecessor: int | None, fire_time: datetime
+        self,
+        owner_id: str,
+        task_id: str,
+        predecessor: int | None,
+        fire_time: datetime,
+        event: EventFire | None,
     ) -> None:
         """Enqueue the next leg (immediate if ``fire_time`` is now; scheduled if future)."""
-        trigger = ScheduledFire(schedule_id=f"self:{task_id}", fire_time=fire_time)
+        trigger = event or ScheduledFire(schedule_id=f"self:{task_id}", fire_time=fire_time)
         enqueue_task_leg(
             self._queue,
             owner_id=owner_id,

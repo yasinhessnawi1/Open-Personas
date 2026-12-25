@@ -469,6 +469,10 @@ Per-spec entries are added by the close-out phase of each spec.
   taken for a question, so the task stopped and waited, and its message was never sent. It
   now finishes. When a task does stop on a question, your persona writes to you with the
   question and says where to answer it. Before, you had to find it on the Activity page.
+- **An event watch goes on after a turn with more than one step (R9-439).** For installs
+  that switched event triggers on: when such a turn needed a second step, an answer or an
+  approval, the task was finished for good and the next event did nothing. It now waits for
+  the next event.
 - **An approved action runs once, however long its result is (R9-417).** What a tool
   answered went whole into the task's notes, which hold a limited amount. An answer of a
   few thousand words did not fit, so nothing recorded that the action had run: the

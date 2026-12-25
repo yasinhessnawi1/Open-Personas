@@ -1211,7 +1211,7 @@ class TaskLegHandler:
                 outcome,
                 now=now,
                 fired_at=fired_at,
-                event_fired=isinstance(trigger, EventFire),
+                event=trigger if isinstance(trigger, EventFire) else None,
             )
             # A3 notify-on-park: the leg gated an action and the task just parked waiting(on_user).
             # Proactively voice the persona's "may I do X?" ask so the user isn't left to discover

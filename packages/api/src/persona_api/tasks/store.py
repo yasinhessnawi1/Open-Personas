@@ -50,6 +50,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from persona_api.db.engine import rls_connection
 from persona_api.db.models import audit_log as audit_log_t
+from persona_api.db.models import event_triggers as event_triggers_t
 from persona_api.db.models import task_checkpoints as checkpoints_t
 from persona_api.db.models import tasks as tasks_t
 from persona_api.services import audit_service
@@ -119,6 +120,14 @@ class TaskStore:
         if row is None:
             raise TaskNotFoundError("task not found", context={"task_id": task_id})
         return row_to_task(row)
+
+    def watches_events(self, owner_id: str, task_id: str) -> bool:
+        """Whether an event trigger, paused or not, belongs to the task (a standing watch)."""
+        with rls_connection(self._engine, owner_id) as conn:
+            found = conn.execute(
+                select(event_triggers_t.c.id).where(event_triggers_t.c.task_id == task_id).limit(1)
+            ).first()
+        return found is not None
 
     def list_for_owner(self, owner_id: str) -> list[Task]:
         """All of the owner's tasks, newest first.
