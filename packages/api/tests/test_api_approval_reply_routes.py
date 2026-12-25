@@ -40,10 +40,11 @@ from persona_api.services.approval_resolution_service import ApprovalResolutionS
 from sqlalchemy import insert, select, update
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping
+    from collections.abc import AsyncIterator, Iterator, Mapping
     from pathlib import Path
 
     from fastapi.testclient import TestClient
+    from persona.backends.types import StreamChunk
 
 _QUESTION = (
     "I'd like to send the email to Kari. Yes to go ahead, no to skip it, or tell me what to change."
@@ -594,10 +595,10 @@ def test_an_edit_while_a_yes_is_being_read_runs_neither_version(
     assert action.done == [("send_email", _TO_EVE)]
 
 
-# -- by email ----------------------------------------------------------------------------
+# -- a channel where only the Approvals page approves -------------------------------------
 
 
-def _held_by_mail(chat: Chat, persona_id: str) -> None:
+def _held_on(platform: str, chat: Chat, persona_id: str) -> None:
     with chat.state.rls_engine.begin() as conn:
         owner_id = conn.execute(
             select(personas_t.c.owner_id).where(personas_t.c.id == persona_id)
@@ -606,7 +607,7 @@ def _held_by_mail(chat: Chat, persona_id: str) -> None:
             insert(connector_conversations_t).values(
                 id=f"cc-{chat.conversation_id}",
                 owner_id=owner_id,
-                platform="email",
+                platform=platform,
                 channel_key=f"thread-{chat.conversation_id}",
                 persona_id=persona_id,
                 conversation_id=chat.conversation_id,
@@ -614,30 +615,79 @@ def _held_by_mail(chat: Chat, persona_id: str) -> None:
         )
 
 
+_PAGE_ONLY = ["email", "whatsapp", "sms", "a_new_channel"]
+
+
+@pytest.mark.parametrize("platform", _PAGE_ONLY)
 @pytest.mark.parametrize("reply", ["yes", "no", "yes, tomorrow", "Yes\n\nBest regards,\nKari"])
-@pytest.mark.parametrize("asked_here", [True, False])
-def test_by_email_nothing_is_approved_or_refused(
-    chat: Chat, persona_id: str, action: _Action, reply: str, asked_here: bool
+def test_where_only_the_page_approves_a_yes_does_nothing(
+    chat: Chat, persona_id: str, action: _Action, reply: str, platform: str
 ) -> None:
-    """A yes to an older mail of the thread looks the same as one to the question, and a yes to
-    the question itself opens a new conversation, where nothing was asked."""
-    _held_by_mail(chat, persona_id)
-    proposal_id = ask_approval(chat, persona_id, linked=asked_here)
-    if asked_here:
-        assert "I can't take a yes or no by email" in str(chat.shown()[-1][1])
+    _held_on(platform, chat, persona_id)
+    proposal_id = ask_approval(chat, persona_id)
+    assert "I can't take a yes or no here" in str(chat.shown()[-1][1])
 
     answer = said(chat.answer(reply))
 
-    assert "I can't take a yes or no by email" in answer
+    assert "I can't take a yes or no here" in answer
     assert "send the email to Kari" in answer
     assert "Approvals page" in answer
     assert action.done == []
     assert _record(chat, proposal_id) == (ProposalStatus.PENDING, [])
 
 
-@pytest.mark.usefixtures("action")
-def test_an_ordinary_email_is_an_ordinary_turn(chat: Chat, persona_id: str) -> None:
-    _held_by_mail(chat, persona_id)
+@pytest.mark.parametrize("platform", _PAGE_ONLY)
+@pytest.mark.parametrize("asked_here", [True, False])
+def test_there_a_yes_to_something_else_goes_to_the_persona(
+    chat: Chat, persona_id: str, action: _Action, platform: str, asked_here: bool
+) -> None:
+    """Only the question itself gets the pointer to the page. ``False``: it was asked elsewhere."""
+    _held_on(platform, chat, persona_id)
+    proposal_id = ask_approval(chat, persona_id, linked=asked_here)
+    assert said(chat.answer("What does it say?")) == SOUP
+
+    assert said(chat.answer("yes")) == SOUP
+
+    assert chat.loop.asked == ["What does it say?", "yes"]
+    assert action.done == []
+    assert _record(chat, proposal_id) == (ProposalStatus.PENDING, [])
+
+
+@pytest.mark.parametrize("platform", ["telegram", "discord", "slack"])
+def test_the_chat_apps_that_approve_invite_a_yes(
+    chat: Chat, persona_id: str, action: _Action, platform: str
+) -> None:
+    _held_on(platform, chat, persona_id)
     ask_approval(chat, persona_id)
 
-    assert said(chat.answer("What does the email say?")) == SOUP
+    assert chat.shown() == [("assistant", _QUESTION)]
+    chat.answer("yes")
+    assert len(action.done) == 1
+
+
+# -- a question that arrives while a reply is being written --------------------------------
+
+
+def test_a_reply_that_ends_under_the_question_makes_a_yes_ask_again(
+    chat: Chat, persona_id: str, action: _Action, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reply was started before the question came, so its row is the older one. The page shows
+    the reply last, and says so."""
+    real = chat.loop.turn
+    proposals: list[str] = []
+
+    async def _asked_meanwhile(*args: object, **more: object) -> AsyncIterator[StreamChunk]:
+        proposals.append(await asyncio.to_thread(ask_approval, chat, persona_id))
+        async for chunk in real(*args, **more):  # type: ignore[arg-type]
+            yield chunk
+
+    monkeypatch.setattr(chat.loop, "turn", _asked_meanwhile)
+    assert said(chat.answer("Shall we eat?")) == SOUP
+    [reply_id] = [m["id"] for m in chat.messages() if m["content"] == SOUP]
+    assert chat.shown()[-1] == ("assistant", _QUESTION)
+
+    asked_again = chat.send("yes", last_message_id=reply_id)
+
+    assert said(asked_again) == _ASKED_AGAIN
+    assert action.done == []
+    assert _record(chat, proposals[0]) == (ProposalStatus.PENDING, [])

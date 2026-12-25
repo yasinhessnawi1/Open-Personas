@@ -73,7 +73,7 @@ if TYPE_CHECKING:
 __all__ = [
     "FlowCommands",
     "FlowTransport",
-    "QuestionReply",
+    "NotedReply",
     "SharedInboundFlow",
     "TurnRequest",
 ]
@@ -94,13 +94,17 @@ class TurnRequest(BaseModel):
     received_at: datetime | None = None
 
 
-class QuestionReply(str):
-    """A reply that asks for a yes. ``sent`` is called once the platform has taken it."""
+class NotedReply(str):
+    """A reply whose sender wants to know when it is out.
+
+    ``sent`` is called once after the send: ``True`` when the platform has taken the reply,
+    ``False`` when it has not or that is not known.
+    """
 
     __slots__ = ("sent",)
-    sent: Callable[[], None]
+    sent: Callable[[bool], None]
 
-    def __new__(cls, text: str, sent: Callable[[], None]) -> QuestionReply:
+    def __new__(cls, text: str, sent: Callable[[bool], None]) -> NotedReply:
         reply = super().__new__(cls, text)
         reply.sent = sent
         return reply
@@ -328,11 +332,14 @@ class SharedInboundFlow:
                         received_at=received_at,
                     )
                 )
-            delivery = await transport.send_persona(
-                NormalisedOutbound(persona=tag, text=reply, conversation_key=chat)
-            )
-            if isinstance(reply, QuestionReply):
-                _note_sent(reply, delivery)
+            delivery: DeliveryResult | None = None
+            try:
+                delivery = await transport.send_persona(
+                    NormalisedOutbound(persona=tag, text=reply, conversation_key=chat)
+                )
+            finally:
+                if isinstance(reply, NotedReply):
+                    _note_sent(reply, delivery)
         except Exception as exc:  # noqa: BLE001 — a turn fault must never kill the platform loop
             _log.error(
                 "turn failed (platform={platform} persona={persona_id} "
@@ -370,18 +377,16 @@ class SharedInboundFlow:
                 _log.warning("connector.message_received emit failed", platform=platform)
 
 
-def _note_sent(reply: QuestionReply, delivery: DeliveryResult | None) -> None:
-    """Report a question as delivered, only when the platform has taken it.
+def _note_sent(reply: NotedReply, delivery: DeliveryResult | None) -> None:
+    """Tell the sender of the reply what became of it.
 
-    The reply is out by now, so a failure here is logged and nothing more: without the note the
-    next yes is asked once more.
+    The reply is out by now, so a failure here is logged and nothing more.
     """
-    if delivery is None or delivery.outcome is not DeliveryOutcome.DELIVERED:
-        return
+    taken = delivery is not None and delivery.outcome is DeliveryOutcome.DELIVERED
     try:
-        reply.sent()
+        reply.sent(taken)
     except Exception as exc:  # noqa: BLE001 - the reply went out; never an apology after it
-        _log.warning("noting a delivered question failed: {error}", error=type(exc).__name__)
+        _log.warning("noting a sent reply failed: {error}", error=type(exc).__name__)
 
 
 def _failure_text(exc: Exception) -> str:

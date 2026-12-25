@@ -316,6 +316,12 @@ def test_a_proposal_belongs_to_the_conversation_it_was_asked_in(
     assert store.question("user_a", "p1") == AskedQuestion("msg_1", None, 1)
     store.mark_delivered("user_a", "msg_1", now=now)
     assert store.question("user_a", "p1") == AskedQuestion("msg_1", now, 1)
+    store.forget_questions("user_b", "c_new", keep=None)  # another tenant
+    store.forget_questions("user_a", "c_new", keep="msg_1")
+    assert store.question("user_a", "p1") == AskedQuestion("msg_1", now, 1)
+    store.forget_questions("user_a", "c_new", keep=None)
+    store.mark_delivered("user_a", "msg_1", now=now)  # it was on its way
+    assert store.question("user_a", "p1") == AskedQuestion(None, None, 1)
     assert store.asked_by("user_a", "msg_0") is None
     assert store.asked_by("user_b", "msg_1") is None
 

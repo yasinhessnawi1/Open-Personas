@@ -42,6 +42,7 @@ from persona.errors import PersonaError
 from persona.logging import get_logger
 from sqlalchemy import select
 
+from persona_api.db.engine import rls_connection
 from persona_api.db.models import connector_conversations
 from persona_api.services.delivery_router import HOME_CHANNEL, DeliveryRouter
 from persona_api.services.web_deliverer import WebAppDeliverer
@@ -56,13 +57,13 @@ if TYPE_CHECKING:
     from persona_api.services.web_deliverer import LiveSessionRegistry, LiveSessionSink
 
 __all__ = [
-    "MAIL_CHANNEL",
+    "APPROVING_CHANNELS",
     "ChannelDeliverers",
     "DeliveryChannelsAlreadyBoundError",
     "NoLiveSessions",
     "build_origination_router",
-    "is_mail_conversation",
     "make_origination_channel_resolver",
+    "takes_approvals",
 ]
 
 _logger = get_logger("api.origination_delivery")
@@ -199,13 +200,26 @@ def _connector_platform_of(rls_engine: Engine, conversation_id: str) -> str | No
     return platform if isinstance(platform, str) else None
 
 
-#: The channel key of email, as the connector registers it.
-MAIL_CHANNEL = "email"
+#: Where a typed yes can approve (R9-405). Everywhere else, and on any new channel, the question
+#: points to the Approvals page. A channel belongs here only when its "sent" means that the message
+#: is in the chat: Twilio (WhatsApp, SMS) reports one it has only queued, and SMS also cuts the
+#: text. By email a yes to an older mail of the thread looks the same as one to the question.
+APPROVING_CHANNELS = frozenset({HOME_CHANNEL, "telegram", "discord", "slack"})
 
 
-def is_mail_conversation(rls_engine: Engine, conversation_id: str) -> bool:
-    """Whether this conversation is held by email, where nothing is approved (R9-405)."""
-    return _connector_platform_of(rls_engine, conversation_id) == MAIL_CHANNEL
+def takes_approvals(rls_engine: Engine, owner_id: str, conversation_id: str) -> bool:
+    """Whether a typed yes can approve in this conversation.
+
+    Not the lookup above, which reads a failure or a missing owner scope as "the web": here that
+    would allow what the channel does not. This one binds the owner itself, and a failure raises.
+    """
+    with rls_connection(rls_engine, owner_id) as conn:
+        platform = conn.execute(
+            select(connector_conversations.c.platform).where(
+                connector_conversations.c.conversation_id == conversation_id
+            )
+        ).scalar()
+    return platform is None or platform in APPROVING_CHANNELS
 
 
 def make_origination_channel_resolver(

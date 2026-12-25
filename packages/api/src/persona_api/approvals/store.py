@@ -308,6 +308,24 @@ class ApprovalStore:
                 .values(asked_in_delivered_at=now)
             )
 
+    def forget_questions(self, owner_id: str, conversation_id: str, *, keep: str | None) -> None:
+        """Another message goes out in this chat, so a yes there is no longer about a question.
+
+        The message id goes too, and not only the time: a question on its way is then not marked
+        as delivered afterwards. ``keep`` is the id of the message that goes out.
+        """
+        others = [] if keep is None else [proposals_t.c.asked_in_message_id != keep]
+        with rls_connection(self._engine, owner_id) as conn:
+            conn.execute(
+                update(proposals_t)
+                .where(
+                    proposals_t.c.owner_id == owner_id,
+                    on_the_same_screen(proposals_t.c.asked_in_conversation_id, conversation_id),
+                    *others,
+                )
+                .values(asked_in_message_id=None, asked_in_delivered_at=None)
+            )
+
     def list_decisions(self, owner_id: str, proposal_id: str) -> list[ApprovalDecision]:
         """The append-only decisions for a proposal, oldest first (the audit trail)."""
         with rls_connection(self._engine, owner_id) as conn:

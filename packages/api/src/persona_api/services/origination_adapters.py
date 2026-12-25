@@ -30,6 +30,7 @@ which is the condition attached to the 2026-09-21 ruling.
 from __future__ import annotations
 
 import contextlib
+import textwrap
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
@@ -49,9 +50,9 @@ from persona_api.db.models import personas as personas_t
 from persona_api.services.delivery_router import HOME_CHANNEL
 from persona_api.services.origination import OriginationRecorder
 from persona_api.services.origination_delivery import (
-    MAIL_CHANNEL,
+    APPROVING_CHANNELS,
     build_origination_router,
-    is_mail_conversation,
+    takes_approvals,
 )
 
 if TYPE_CHECKING:
@@ -316,6 +317,9 @@ _APPROVAL_QUESTIONS = {
 #: Once the chat has moved on, a yes there is about something else: this is the place that stays.
 _ELSEWHERE = "You can also answer on the Approvals page."
 
+#: Where only the page approves (``APPROVING_CHANNELS``).
+_NOT_HERE = "I can't take a yes or no here"
+
 
 def approvals_page_url(config: APIConfig) -> str:
     """The address of the Approvals page, or "" where the web address is not configured."""
@@ -323,9 +327,20 @@ def approvals_page_url(config: APIConfig) -> str:
     return f"{web}/activity/approvals" if web else ""
 
 
-def _on_the_page(approvals_url: str) -> str:
-    """The end of a sentence that sends the person to the Approvals page."""
-    return f"on the Approvals page: {approvals_url}" if approvals_url else "on the Approvals page."
+#: Between the link and the question where only the page approves.
+_THEN = "\n\n"
+
+
+def _to_the_page(approvals_url: str) -> str:
+    """How a message begins where no yes is taken. SMS cuts long messages at the end, so the link
+    stands first, with words after it that keep the dots of the cut off the link."""
+    page = f"Approvals page: {approvals_url}" if approvals_url else "Approvals page"
+    return f"Please answer on the {page} ({_NOT_HERE}){_THEN}"
+
+
+def _in_brief(what_to_do: str) -> str:
+    """Short enough that an SMS holds the link and the question. The page has the whole text."""
+    return textwrap.shorten(what_to_do, width=160, placeholder="...")
 
 
 def _what_to_do(proposal: ActionProposal) -> str:
@@ -341,33 +356,41 @@ def reads_like_question(text: str, proposal: ActionProposal) -> bool:
     words. Which one was asked is told by the message id (``ApprovalStore.asked_by``).
     """
     do = _what_to_do(proposal)
+    head, _, rest = text.partition(_THEN)
+    if head.endswith(f"({_NOT_HERE})"):
+        text, do = rest, _in_brief(do)
     return text.startswith(tuple(q.format(do=do) for q in _APPROVAL_QUESTIONS.values()))
 
 
 def render_which_one(
-    waiting: Sequence[tuple[ActionProposal, str]], *, by_mail: bool = False, approvals_url: str = ""
+    waiting: Sequence[tuple[ActionProposal, str]],
+    *,
+    page_only: bool = False,
+    approvals_url: str = "",
 ) -> str:
     """What the persona says to a yes or no that it does not act on, naming all that wait for one.
 
     Each proposal comes with the name of the persona that asked, or "" when that is this one.
     """
+
+    def do(proposal: ActionProposal) -> str:
+        what = _what_to_do(proposal)
+        return _in_brief(what) if page_only else what
+
     todo = "; ".join(
-        f"{_what_to_do(proposal)} ({name} asked)" if name else _what_to_do(proposal)
-        for proposal, name in waiting
+        do(proposal) + (f" ({name} asked)" if name else "") for proposal, name in waiting
     )
-    why = (
-        "I can't take a yes or no by email, so I haven't done anything yet."
-        if by_mail
-        else "I can't tell what your answer is about, so I haven't done anything yet."
-    )
+    waits = f"This is waiting for a yes or no: {todo}."
+    if page_only:
+        return f"{_to_the_page(approvals_url)}I haven't done anything yet. {waits}"
     return (
-        f"{why} This is waiting for a yes or no: {todo}. "
-        f"Please answer {_on_the_page(approvals_url)}"
+        "I can't tell what your answer is about, so I haven't done anything yet. "
+        f"{waits} Please answer on the Approvals page."
     )
 
 
 def render_approval_message(
-    kind: str, proposal: ActionProposal, *, by_mail: bool = False, approvals_url: str = ""
+    kind: str, proposal: ActionProposal, *, page_only: bool = False, approvals_url: str = ""
 ) -> str:
     """Render an approval-loop C0 line deterministically (no model) from the proposal (A6 T-seam).
 
@@ -382,8 +405,8 @@ def render_approval_message(
     stopped being a dead end: it reported the closed door and offered nothing, which is the
     one shape the failure-account rule already forbids everywhere else.
 
-    By email nothing is approved (R9-405): an answer to an older mail of the thread looks the same
-    as one to the question. So there the question sends the person to the Approvals page.
+    ``page_only`` is for a channel where no yes is taken (``APPROVING_CHANNELS``): there the message
+    sends the person to the Approvals page.
     """
     do = _what_to_do(proposal)
     if kind == "expired":
@@ -395,10 +418,10 @@ def render_approval_message(
         "remind": f". Yes or no whenever you can. {_ELSEWHERE}",
     }
     kind = kind if kind in how_to_answer else "ask"
-    if by_mail:
+    if page_only:
         end = "?" if kind == "clarify" else "."
-        answer = f"{end} I can't take a yes or no by email. Please answer "
-        return _APPROVAL_QUESTIONS[kind].format(do=do) + answer + _on_the_page(approvals_url)
+        question = _APPROVAL_QUESTIONS[kind].format(do=_in_brief(do))
+        return f"{_to_the_page(approvals_url)}{question}{end}"
     return _APPROVAL_QUESTIONS[kind].format(do=do) + how_to_answer[kind]
 
 
@@ -458,8 +481,8 @@ class OriginatorApprovalNotifier:
             with contextlib.suppress(TaskNotFoundError):
                 task = self._tasks.get(proposal.owner_id, proposal.task_id)
                 conversation_id = task.conversation_id
-        by_mail = conversation_id is not None and is_mail_conversation(
-            self._engine, conversation_id
+        page_only = conversation_id is not None and not takes_approvals(
+            self._engine, proposal.owner_id, conversation_id
         )
         question_id = ""
 
@@ -475,19 +498,17 @@ class OriginatorApprovalNotifier:
             persona=tag,
             owner_id=proposal.owner_id,
             content=render_approval_message(
-                kind, proposal, by_mail=by_mail, approvals_url=self._approvals_url
+                kind, proposal, page_only=page_only, approvals_url=self._approvals_url
             ),
             conversation_id=conversation_id or "",
             now=datetime.now(UTC),
             channels=self._channels,
             on_saved=_remember,
         )
-        # Only a chat app that has taken the message. The web tells by itself what it shows, and
-        # by mail nothing is approved.
-        if sent.outcome is DeliveryOutcome.DELIVERED and sent.channel not in (
-            HOME_CHANNEL,
-            MAIL_CHANNEL,
-        ):
+        # Only a chat app that has taken the message. The web tells by itself what it shows.
+        if sent.outcome is DeliveryOutcome.DELIVERED and sent.channel in APPROVING_CHANNELS - {
+            HOME_CHANNEL
+        }:
             approvals.mark_delivered(proposal.owner_id, question_id, now=datetime.now(UTC))
 
 

@@ -13,7 +13,8 @@ and the person had it before they answered. The web tells that with the id of th
 the page, since a question can arrive there unseen. For a chat app it is the time at which the app
 had taken the question, which must be before the reply came. The question is known by the id of the
 message that asked it, never by its text. In every other case nothing is done and the persona asks.
-By email nothing is ever approved: the persona points to the Approvals page.
+On a channel outside ``APPROVING_CHANNELS`` (email, SMS, WhatsApp) nothing is ever approved: the
+persona points to the Approvals page.
 
 Anything else is an ordinary message. The question stays open, on the Approvals page too, and an
 ordinary message never counts toward a refusal.
@@ -43,7 +44,7 @@ from persona_api.services.origination_adapters import (
     render_which_one,
     resolve_persona_tag,
 )
-from persona_api.services.origination_delivery import is_mail_conversation
+from persona_api.services.origination_delivery import takes_approvals
 from persona_api.services.worker_gate import APPROVAL_DONE_NO_LIVE_WORKER
 from persona_api.tasks.hold import (
     APPROVAL_HELD_AT_THE_CAP,
@@ -125,10 +126,6 @@ async def answer_approval(
         for p in waiting
     ):
         return None
-    if is_mail_conversation(engine, conversation_id):
-        named = _with_names(engine, owner_id, conversation_id, waiting)
-        text = render_which_one(named, by_mail=True, approvals_url=approvals_url)
-        return _ask_back(sink, text, conversation_id, reply)
     newest = _said_last(engine, owner_id, conversation_id)
     if newest is None:
         return None
@@ -139,6 +136,10 @@ async def answer_approval(
         newest.originated and any(reads_like_question(newest.content, p) for p in waiting)
     ):
         return None
+    if not takes_approvals(engine, owner_id, conversation_id):
+        named = _with_names(engine, owner_id, conversation_id, waiting)
+        text = render_which_one(named, page_only=True, approvals_url=approvals_url)
+        return _ask_back(sink, text, conversation_id, reply)
     here = store.list_pending_for_conversation(owner_id, conversation_id)
     if len(waiting) > 1 or len(here) != 1:
         named = _with_names(engine, owner_id, conversation_id, waiting)

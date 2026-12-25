@@ -43,9 +43,10 @@ from persona_api.services.origination_adapters import OriginatorApprovalNotifier
 from persona_api.services.origination_delivery import ChannelDeliverers
 from persona_api.tasks.store import CheckpointStore, TaskStore
 from persona_connectors.composition import build_reply_runner
-from persona_connectors.domain.flow import QuestionReply, TurnRequest
+from persona_connectors.domain.flow import NotedReply, TurnRequest
+from persona_connectors.errors import TurnFailedError
 from persona_runtime.safety_intercept import safe_completion
-from sqlalchemy import insert, select
+from sqlalchemy import insert, select, update
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
@@ -79,6 +80,7 @@ class _Runtime:
         self.sent: list[dict[str, object]] = []
         self.broken = False
         self.writes_until: asyncio.Event | None = None
+        self.meanwhile: Any = None
 
     async def build_conversation_loop(self, _persona_id: str) -> _Runtime:
         return self
@@ -89,6 +91,8 @@ class _Runtime:
         self.asked.append(user_message)
         if self.writes_until is not None:
             await self.writes_until.wait()
+        if self.meanwhile is not None:
+            await self.meanwhile()
         yield StreamChunk(delta="Tomato soup.", is_final=True)
 
     def build_action_executor(self, _persona_id: str) -> _Runtime:
@@ -126,11 +130,12 @@ def _on_telegram(engine: Engine, persona_id: str, conversation_id: str) -> None:
 
 
 class _Telegram:
-    def __init__(self, outcome: DeliveryOutcome) -> None:
+    def __init__(self, outcome: DeliveryOutcome, channel: str = "telegram") -> None:
         self._outcome = outcome
+        self._channel = channel
 
     async def deliver(self, _message: object) -> DeliveryResult:
-        return DeliveryResult(outcome=self._outcome, channel="telegram")
+        return DeliveryResult(outcome=self._outcome, channel=self._channel)
 
 
 def _notifier(
@@ -243,8 +248,8 @@ def say(run_turn: Any) -> Any:  # noqa: ANN401
 
     def _say(text: str) -> str:
         answer = asyncio.run(run_turn(_message(text)))
-        if isinstance(answer, QuestionReply):
-            answer.sent()
+        if isinstance(answer, NotedReply):
+            answer.sent(True)
         return str(answer)
 
     return _say
@@ -426,6 +431,107 @@ def test_a_yes_to_a_delivered_reminder_runs_the_action(
 
     assert say("yes") == "OK, I went ahead."
     assert len(runtime.sent) == 1
+
+
+# -- a reply that lands under the question ----------------------------------------------
+
+
+def _remind(engine: Engine) -> Any:  # noqa: ANN401
+    return _notifier(engine).remind(ApprovalStore(engine).get_proposal(_OWNER, "p1"))
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_question_delivered_during_a_turn_is_not_what_a_yes_is_about(
+    engine: Engine,
+    runtime: _Runtime,
+    say: Any,  # noqa: ANN401
+    run_turn: Any,  # noqa: ANN401
+    fails: bool,
+) -> None:
+    """The reply's row is older than the question, yet on the phone it stands below it. The same
+    for the apology after a turn that failed."""
+
+    async def _meanwhile() -> None:
+        await _remind(engine)
+        if fails:
+            raise RuntimeError("the model is away")
+
+    runtime.meanwhile = _meanwhile
+    if fails:
+        with pytest.raises(TurnFailedError):
+            asyncio.run(run_turn(_message("Shall we eat?")))
+    else:
+        # The reply is made but not sent: a crash here must not leave the question open to a yes.
+        assert asyncio.run(run_turn(_message("Shall we eat?"))) == "Tomato soup."
+    assert ApprovalStore(engine).question(_OWNER, "p1").delivered_at is None
+
+    assert say("yes") == _ASKED_AGAIN
+    assert runtime.sent == []
+    assert _status(engine) is ProposalStatus.PENDING
+
+    assert say("yes") == "OK, I went ahead."
+
+
+@pytest.mark.parametrize("taken", [True, False])
+def test_a_question_that_arrives_while_the_reply_is_being_sent_counts_no_more(
+    engine: Engine,
+    runtime: _Runtime,
+    say: Any,  # noqa: ANN401
+    run_turn: Any,  # noqa: ANN401
+    taken: bool,
+) -> None:
+    reply = asyncio.run(run_turn(_message("Shall we eat?")))
+    asyncio.run(_remind(engine))
+    assert ApprovalStore(engine).question(_OWNER, "p1").delivered_at is not None
+    reply.sent(taken)
+
+    assert say("yes") == _ASKED_AGAIN
+    assert runtime.sent == []
+
+
+def test_a_reply_of_another_persona_in_the_same_chat_counts_too(
+    engine: Engine,
+    runtime: _Runtime,
+    say: Any,  # noqa: ANN401
+    run_turn: Any,  # noqa: ANN401
+) -> None:
+    _add_kai(engine)
+    runtime.meanwhile = lambda: _remind(engine)
+    to_kai = _message("Shall we eat?").model_copy(
+        update={"conversation_id": "c_kai", "persona_id": "p_kai"}
+    )
+    asyncio.run(run_turn(to_kai)).sent(True)
+
+    assert say("Astrid, yes") == _ASKED_AGAIN
+    assert runtime.sent == []
+
+
+@pytest.mark.parametrize("platform", ["whatsapp", "sms", "email"])
+def test_a_queued_question_never_makes_a_yes_count(
+    engine: Engine,
+    runtime: _Runtime,
+    say: Any,  # noqa: ANN401
+    platform: str,
+) -> None:
+    """Twilio reports a message as sent that it has only queued."""
+    with engine.begin() as conn:
+        conn.execute(update(connector_conversations_t).values(platform=platform))
+    channels = ChannelDeliverers()
+    channels.bind({platform: _Telegram(DeliveryOutcome.DELIVERED, platform)})
+    notifier = OriginatorApprovalNotifier(
+        rls_engine=engine,
+        episodic=_NoMemory(),  # type: ignore[arg-type]
+        edition=Edition.community,
+        tasks=TaskStore(engine),
+        channels=channels,
+    )
+    asyncio.run(notifier.remind(ApprovalStore(engine).get_proposal(_OWNER, "p1")))
+    assert ApprovalStore(engine).question(_OWNER, "p1").delivered_at is None
+
+    assert "I can't take a yes or no here" in say("yes")
+    assert say("yes") == "Tomato soup."  # about what the persona said last, not the question
+    assert runtime.sent == []
+    assert _status(engine) is ProposalStatus.PENDING
 
 
 def test_a_message_without_a_time_is_asked_once_more(
