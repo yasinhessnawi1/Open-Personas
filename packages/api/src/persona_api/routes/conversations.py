@@ -496,7 +496,10 @@ async def post_message(
             conversation_id=conversation_id,
         )
         persona_id_for_docs = str(conversation_row["persona_id"])
-        document_context = document_service.build_document_context(
+        # In a thread, so other requests go on: it embeds the message for the documents that
+        # are searched, and parses one that was stored before its text was.
+        document_context = await asyncio.to_thread(
+            document_service.build_document_context,
             file_storage=request.app.state.file_storage,
             owner_id=user.id,
             persona_id=persona_id_for_docs,

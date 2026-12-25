@@ -33,6 +33,8 @@ from __future__ import annotations
 
 import asyncio
 import re
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import quote
@@ -46,7 +48,7 @@ from persona.documents.errors import (
     UnsupportedFormatError,
 )
 from persona.documents.parsers import SUPPORTED_EXTENSIONS
-from persona.errors import PersonaError, PersonaNotFoundError
+from persona.errors import MemoryOwnerMissingError, PersonaError, PersonaNotFoundError
 
 from persona_api.auth import AuthenticatedUser, get_current_user
 from persona_api.errors import ConversationNotFoundError
@@ -66,6 +68,13 @@ router = APIRouter(prefix="/v1/personas", tags=["uploads"])
 #: rendered as 32 hex characters (services/image_service.py, imagegen/service.py,
 #: services/workspace_persister.py all mint refs this way).
 _CONTENT_ADDRESSED_STEM = re.compile(r"^[0-9a-f]{32}$")
+
+#: How many documents are read and stored at a time (``app.state.document_slots``). Each may
+#: take a gigabyte in the process that reads it, and a processor for minutes to embed.
+MAX_DOCUMENTS_AT_A_TIME: int = 2
+
+#: How long an upload waits for the documents before it.
+DOCUMENT_WAIT_SECONDS: float = 60.0
 
 #: One year, the longest value HTTP caches honour, plus ``immutable`` so a
 #: reload does not even send a revalidation request.
@@ -213,7 +222,6 @@ async def create_upload(
     """
     _ensure_persona_visible(request, persona_id)
 
-    file_bytes = await file.read()
     declared_media_type = file.content_type or ""
     filename = file.filename or ""
 
@@ -224,7 +232,7 @@ async def create_upload(
             request=request,
             user=user,
             persona_id=persona_id,
-            file_bytes=file_bytes,
+            file_bytes=await file.read(),
             declared_media_type=declared_media_type,
             conversation_id=conversation_id,
             filename=filename or None,
@@ -240,7 +248,7 @@ async def create_upload(
                 request=request,
                 user=user,
                 persona_id=persona_id,
-                file_bytes=file_bytes,
+                file_bytes=await file.read(),
                 filename=filename,
                 declared_media_type=declared_media_type,
             )
@@ -260,8 +268,7 @@ async def create_upload(
             user=user,
             persona_id=persona_id,
             conversation_id=conversation_id,
-            file_bytes=file_bytes,
-            filename=filename,
+            file=file,
         )
 
     raise HTTPException(
@@ -385,14 +392,35 @@ def _handle_image_upload(
     }
 
 
+@asynccontextmanager
+async def _document_slot(request: Request) -> AsyncIterator[None]:
+    """Hold one of the :data:`MAX_DOCUMENTS_AT_A_TIME` places, or answer 503 when none is free."""
+    slots: asyncio.Semaphore = request.app.state.document_slots
+    try:
+        async with asyncio.timeout(DOCUMENT_WAIT_SECONDS):
+            await slots.acquire()
+    except TimeoutError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "error": "documents_busy",
+                "detail": "Other documents are being read right now. Try again in a minute.",
+            },
+            headers={"Retry-After": "60"},
+        ) from exc
+    try:
+        yield
+    finally:
+        slots.release()
+
+
 async def _handle_document_upload(
     *,
     request: Request,
     user: AuthenticatedUser,
     persona_id: str,
     conversation_id: str,
-    file_bytes: bytes,
-    filename: str,
+    file: UploadFile,
 ) -> dict[str, Any]:
     """The Spec 14 document path. Calls :func:`document_service.upload`.
 
@@ -421,17 +449,34 @@ async def _handle_document_upload(
         )
         raise RuntimeError(msg)
 
-    try:
-        ref = await asyncio.to_thread(
-            document_service.upload,
-            file_storage=request.app.state.file_storage,
-            owner_id=user.id,
-            persona_id=persona_id,
-            conversation_id=conversation_id,
-            file_bytes=file_bytes,
-            filename=filename,
-            document_store=builder(),
+    if (file.size or 0) > image_service.MAX_UPLOAD_BYTES:
+        megabytes = image_service.MAX_UPLOAD_BYTES // (1024 * 1024)
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail={
+                "error": "document_too_large",
+                "detail": f"This file is larger than {megabytes} MB. Split it into smaller "
+                "files and upload each one.",
+            },
         )
+
+    try:
+        async with _document_slot(request):
+            ref = await asyncio.to_thread(
+                document_service.upload,
+                file_storage=request.app.state.file_storage,
+                owner_id=user.id,
+                persona_id=persona_id,
+                conversation_id=conversation_id,
+                file_bytes=await file.read(),
+                filename=file.filename or "",
+                document_store=builder(),
+            )
+    except MemoryOwnerMissingError as exc:
+        # The conversation was deleted while its file was being read. Nothing was stored.
+        raise ConversationNotFoundError(
+            "conversation not found", context={"id": conversation_id}
+        ) from exc
     except UnsupportedFormatError as exc:
         raise HTTPException(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,

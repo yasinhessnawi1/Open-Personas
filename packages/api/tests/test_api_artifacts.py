@@ -478,6 +478,27 @@ class _Chunks:
         self.rows[persona_id] = [c for c in self.rows.get(persona_id, []) if c.id not in ids]
 
 
+def test_a_document_attached_in_a_chat_is_listed_once(
+    client: TestClient, workspace_root: Path
+) -> None:
+    """Its text and its details are stored beside it, and are no files of the person."""
+    ref = document_service.upload(
+        file_storage=LocalFileStorage(workspace_root),
+        owner_id="u1",
+        persona_id=_PID,
+        conversation_id="c1",
+        file_bytes=b"The lease runs for a year.",
+        filename="lease.txt",
+        document_store=DocumentStore(backend=_Chunks()),  # type: ignore[arg-type]
+    )
+    assert len(list((workspace_root / ref.workspace_path).parent.iterdir())) == 4
+
+    resp = client.get(f"/v1/personas/{_PID}/artifacts", headers=_auth())
+
+    names = [item["metadata"]["original_name"] for item in resp.json()["items"]]
+    assert names == ["lease.txt"]
+
+
 def test_deleting_an_attached_document_removes_everything_made_from_it(
     client: TestClient,
     workspace_root: Path,

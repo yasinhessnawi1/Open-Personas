@@ -20,15 +20,19 @@ from typing import TYPE_CHECKING, Any
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from persona.errors import MemoryOwnerMissingError
 from persona.stores.document_store import DocumentStore
+from persona_api import document_reader, document_reader_child
 from persona_api.app import create_app
 from persona_api.auth import AuthenticatedUser
 from persona_api.config import APIConfig
 from persona_api.errors import ConversationNotFoundError, PersonaNotFoundError
+from persona_api.routes import uploads
 from persona_api.services import (
     audit_service,
     chat_service,
     document_service,
+    image_service,
     persona_service,
 )
 from persona_api.storage import LocalFileStorage
@@ -338,7 +342,8 @@ class TestVisionHandoffPath:
     def test_a_scan_over_the_page_limit_is_refused_in_plain_words(
         self, client: TestClient, workspace_root: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(document_service, "MAX_SCANNED_PAGES", 2)
+        monkeypatch.setattr(document_reader, "_run_child", document_reader_child.read_into)
+        monkeypatch.setattr(document_reader_child, "MAX_SCANNED_PAGES", 2)
         fixtures = Path(__file__).resolve().parents[2] / "core" / "tests" / "fixtures"
         scan = (fixtures / "documents" / "scanned-like.pdf").read_bytes()
 
@@ -357,6 +362,52 @@ class TestVisionHandoffPath:
             "Split it into smaller files and upload each one."
         )
         assert [p for p in workspace_root.rglob("*") if p.is_file()] == []
+
+
+class TestTheWorkIsBounded:
+    def test_a_file_over_the_size_limit_is_refused(
+        self, client: TestClient, workspace_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(image_service, "MAX_UPLOAD_BYTES", 10)
+
+        resp = client.post(
+            f"/v1/personas/{_PID}/uploads",
+            headers=_auth(),
+            files={"file": ("memo.txt", b"The lease runs for a year.", "text/plain")},
+            data={"conversation_id": "conv_u1"},
+        )
+
+        assert resp.status_code == 413
+        assert resp.json()["detail"]["error"] == "document_too_large"
+        assert [p for p in workspace_root.rglob("*") if p.is_file()] == []
+
+    @pytest.mark.asyncio
+    async def test_an_upload_waits_for_a_place_and_is_told_when_there_is_none(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(uploads, "DOCUMENT_WAIT_SECONDS", 0.05)
+        slots = client.app.state.document_slots  # type: ignore[attr-defined]
+        for _ in range(uploads.MAX_DOCUMENTS_AT_A_TIME):
+            await slots.acquire()
+
+        async def _upload() -> httpx.Response:
+            transport = httpx.ASGITransport(app=client.app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+                return await http.post(
+                    f"/v1/personas/{_PID}/uploads",
+                    headers=_auth(),
+                    files={"file": ("memo.txt", b"The lease runs for a year.", "text/plain")},
+                    data={"conversation_id": "conv_u1"},
+                )
+
+        refused = await _upload()
+
+        assert refused.status_code == 503
+        assert refused.headers["Retry-After"] == "60"
+        assert refused.json()["detail"]["error"] == "documents_busy"
+
+        slots.release()
+        assert [(await _upload()).status_code for _ in range(2)] == [201, 201]
 
 
 class TestReadingRunsOffTheEventLoop:
@@ -410,6 +461,22 @@ class TestReadingRunsOffTheEventLoop:
 
         assert resp.status_code == 404
         assert [p for p in workspace_root.rglob("*") if p.is_file()] == []
+
+    def test_a_conversation_deleted_before_the_text_was_stored_is_not_found(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def _refused(**_kw: Any) -> None:  # noqa: ANN401
+            raise MemoryOwnerMissingError("gone", context={})
+
+        monkeypatch.setattr(document_service, "upload", _refused)
+        resp = client.post(
+            f"/v1/personas/{_PID}/uploads",
+            headers=_auth(),
+            files={"file": ("memo.txt", b"The lease runs for a year.", "text/plain")},
+            data={"conversation_id": "conv_u1"},
+        )
+
+        assert resp.status_code == 404
 
 
 class TestAuthRequired:

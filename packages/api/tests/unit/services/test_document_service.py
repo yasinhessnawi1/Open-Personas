@@ -13,21 +13,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from persona.documents.errors import (
-    CorruptDocumentError,
-    DocumentTooLongError,
-    UnsupportedFormatError,
-)
+from persona.documents.errors import CorruptDocumentError, UnsupportedFormatError
 from persona.documents.ingest import IngestStrategy
 from persona.stores.document_store import DocumentStore
 from persona_api.errors import DocumentReadError
 from persona_api.services import document_service
 from persona_api.services.document_service import (
     DOCUMENT_DIR_NAME,
-    MAX_PAGE_PIXELS,
-    MAX_PAGE_SIDE_PX,
     DocumentRef,
-    _page_scale,
     build_document_context,
     get_document_text,
     list_for_conversation,
@@ -285,14 +278,8 @@ class TestUploadCorruptFile:
                 filename="memo.txt",
                 document_store=document_store,
             )
-        # The orphan workspace file from the failed parse was cleaned up.
-        refs = list_for_conversation(
-            file_storage=LocalFileStorage(sandbox_root),
-            owner_id="owner",
-            persona_id="astrid",
-            conversation_id="conv1",
-        )
-        assert refs == []
+        # Nothing of a document that cannot be read is stored.
+        assert [p for p in sandbox_root.rglob("*") if p.is_file()] == []
 
 
 class TestVisionHandoffPath:
@@ -385,63 +372,6 @@ class TestVisionHandoffPath:
         assert refs[0].strategy == IngestStrategy.VISION_HANDOFF
 
 
-class TestScannedPdfLimits:
-    """The file states its own page size and page count, so neither is trusted.
-
-    The sizes are computed, never rendered: a page of the stated size would need gigabytes.
-    """
-
-    @pytest.mark.parametrize("dpi", [150, 300])
-    def test_an_ordinary_page_is_rendered_in_full(self, dpi: int) -> None:
-        assert _page_scale(595.28, 841.89, dpi) == dpi / 72.0  # A4
-
-    @pytest.mark.parametrize(
-        ("width", "height"),
-        [(14_400.0, 14_400.0), (2_000_000.0, 2_000_000.0), (1.0, 5_000_000.0), (0.0, 0.0)],
-    )
-    def test_no_page_is_rendered_larger_than_the_limits(self, width: float, height: float) -> None:
-        scale = _page_scale(width, height, 300)
-
-        assert scale > 0
-        assert width * scale * height * scale <= MAX_PAGE_PIXELS * 1.001
-        assert max(width, height) * scale <= MAX_PAGE_SIDE_PX * 1.001
-
-    def test_the_pages_are_rendered_at_that_scale(
-        self, sandbox_root: Path, document_store: DocumentStore, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(document_service, "MAX_PAGE_PIXELS", 10_000)
-
-        ref = _upload_scan(sandbox_root, document_store)
-
-        for image in ref.images:
-            header = (sandbox_root / image.workspace_path).read_bytes()[16:24]
-            width, height = int.from_bytes(header[:4], "big"), int.from_bytes(header[4:], "big")
-            assert (width - 1) * (height - 1) <= 10_000  # each side is rounded up
-
-    def test_a_scan_with_too_many_pages_is_refused_and_nothing_is_stored(
-        self, sandbox_root: Path, document_store: DocumentStore, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(document_service, "MAX_SCANNED_PAGES", 2)
-
-        with pytest.raises(DocumentTooLongError, match="has 3 pages.*at most 2.*Split it"):
-            _upload_scan(sandbox_root, document_store)
-
-        assert [p for p in sandbox_root.rglob("*") if p.is_file()] == []
-
-
-def _upload_scan(sandbox_root: Path, document_store: DocumentStore) -> DocumentRef:
-    """Upload the three-page scan fixture."""
-    return upload(
-        file_storage=LocalFileStorage(sandbox_root),
-        owner_id="owner",
-        persona_id="astrid",
-        conversation_id="conv1",
-        file_bytes=(FIXTURE_DIR / "scanned-like.pdf").read_bytes(),
-        filename="scan.pdf",
-        document_store=document_store,
-    )
-
-
 class TestListForConversation:
     def test_empty_when_no_uploads(self, sandbox_root: Path) -> None:
         refs = list_for_conversation(
@@ -502,6 +432,11 @@ class TestListForConversation:
         assert all(isinstance(r, DocumentRef) for r in refs)
 
 
+def _stored_before_its_text_was(storage: LocalFileStorage, ref: DocumentRef) -> None:
+    """Make ``ref`` a document from before the text was stored with the upload."""
+    assert storage.delete(f"{ref.workspace_path}.text.f5.json")
+
+
 class TestGetDocumentText:
     def test_returns_full_text_for_small_doc(
         self, sandbox_root: Path, document_store: DocumentStore
@@ -523,6 +458,42 @@ class TestGetDocumentText:
             doc_ref=ref.doc_ref,
         )
         assert "twelve months" in text
+
+    @pytest.mark.parametrize("text_is_stored", [True, False])
+    def test_only_a_document_from_before_its_text_was_stored_is_parsed_again(
+        self,
+        text_is_stored: bool,
+        sandbox_root: Path,
+        document_store: DocumentStore,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        storage = LocalFileStorage(sandbox_root)
+        scope = {
+            "file_storage": storage,
+            "owner_id": "owner",
+            "persona_id": "astrid",
+            "conversation_id": "conv1",
+        }
+        text = "Leien er på tolv måneder.\n\nOne \U0001f600 more."
+        ref = upload(
+            **scope,
+            file_bytes=text.encode("utf-8"),
+            filename="memo.txt",
+            document_store=document_store,
+        )
+        if not text_is_stored:
+            _stored_before_its_text_was(storage, ref)
+        parsed: list[Path] = []
+        real_parse = document_service.parse_document
+
+        def _parse(path: Path) -> Any:  # noqa: ANN401
+            parsed.append(path)
+            return real_parse(path)
+
+        monkeypatch.setattr(document_service, "parse_document", _parse)
+
+        assert get_document_text(**scope, doc_ref=ref.doc_ref) == text
+        assert len(parsed) == (0 if text_is_stored else 1)
 
     def test_a_missing_document_fails_loudly(self, sandbox_root: Path) -> None:
         """Spec WIN T2: never an empty string that would look like an empty document."""
@@ -549,6 +520,7 @@ class TestGetDocumentText:
             filename="memo.txt",
             document_store=document_store,
         )
+        _stored_before_its_text_was(storage, ref)
         storage.put(ref.workspace_path, b"")  # the original is now empty: unparseable
         with pytest.raises(DocumentReadError) as info:
             get_document_text(
@@ -601,6 +573,7 @@ class TestGetDocumentText:
             filename="memo.txt",
             document_store=document_store,
         )
+        _stored_before_its_text_was(storage, ref)
         storage.put(ref.workspace_path, b"")
         context = build_document_context(
             file_storage=storage,
@@ -640,6 +613,7 @@ class TestGetDocumentText:
             filename="memo.txt",
             document_store=document_store,
         )
+        _stored_before_its_text_was(storage, ref)
         get_document_text(
             file_storage=storage,
             owner_id="owner",
@@ -656,7 +630,7 @@ class TestGetDocumentText:
                 conversation_id="conv1",
                 doc_ref=ref.doc_ref,
             )
-        assert len(created) == 3
+        assert len(created) == 2
         assert not any(Path(name).exists() for name in created)
 
 
@@ -681,13 +655,7 @@ class TestRemoveDocument:
             doc_ref=ref.doc_ref,
             document_store=document_store,
         )
-        refs = list_for_conversation(
-            file_storage=LocalFileStorage(sandbox_root),
-            owner_id="owner",
-            persona_id="astrid",
-            conversation_id="conv1",
-        )
-        assert refs == []
+        assert [p for p in sandbox_root.rglob("*") if p.is_file()] == []
 
     def test_removes_document_store_chunks(
         self, sandbox_root: Path, document_store: DocumentStore, monkeypatch: pytest.MonkeyPatch

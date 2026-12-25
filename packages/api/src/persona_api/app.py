@@ -1320,6 +1320,7 @@ def create_app(config: APIConfig | None = None) -> FastAPI:
     # the lifespan hasn't run (tests hitting the app without TestClient's lifespan).
     # The lifespan re-affirms it from ``app.state.workspace_root`` (same value).
     app.state.file_storage = build_file_storage(config, Path(config.workspace_root))
+    app.state.document_slots = asyncio.Semaphore(uploads.MAX_DOCUMENTS_AT_A_TIME)
 
     # Spec R7 (R7-D-4/6): the per-user concurrency caps ride the same edition seam —
     # ``cloud`` enforces the configured caps, ``community`` no-ops (0 = unlimited; the

@@ -13,6 +13,8 @@ upload-on-the-API-boundary contract.
         {doc_ref}.{ext}           original bytes
         {doc_ref}.meta.json       DocumentRef sidecar (strategy, token_count,
                                   format, title, page_count, sheet_names, ...)
+        {doc_ref}.{ext}.text.f5.json
+                                  the text of a small whole-inject document
 
 Why workspace + sidecar (not a DB column at v0.1): adding a
 ``conversations.documents JSONB`` column is a separate Alembic migration
@@ -48,9 +50,10 @@ documents are conversation-scoped, images are persona-scoped per Spec 13
 **Scanned PDFs (T21, Spec 13's PDF contract):** when
 :class:`~persona.documents.ingest.IngestStrategy.VISION_HANDOFF_REQUIRED`
 fires (``parse_result.needs_vision_handoff=True``, so there is no text to
-extract), this service rasterises the pages, persists each page PNG through
-the storage backend, and returns a :class:`DocumentRef` whose ``images``
-carry them as :class:`~persona.schema.content.ImageContent` references with
+extract), :mod:`persona_api.document_reader` rasterises the pages, and this
+service persists each page PNG through the storage backend and returns a
+:class:`DocumentRef` whose ``images`` carry them as
+:class:`~persona.schema.content.ImageContent` references with
 ``strategy=VISION_HANDOFF``. The upload succeeds; the conversation message
 carries the page images so the router sends the turn to a vision-capable
 tier. The interim exception this path used to raise no longer exists.
@@ -58,19 +61,16 @@ tier. The interim exception this path used to raise no longer exists.
 
 from __future__ import annotations
 
-import io
-import math
+import json
 import os
 import re
 import tempfile
-import threading
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
-from persona.documents.errors import DocumentTooLongError
 from persona.documents.ingest import IngestStrategy, ingest_document
 from persona.documents.parsers import SUPPORTED_EXTENSIONS, parse_document
 from persona.errors import SandboxViolationError
@@ -83,6 +83,7 @@ from persona.tools._sandbox import (
 )
 from pydantic import BaseModel, ConfigDict, Field
 
+from persona_api.document_reader import read_document
 from persona_api.errors import DocumentReadError
 from persona_api.services.artifact_metadata import (
     SIDECAR_SUFFIX,
@@ -117,6 +118,11 @@ _log = get_logger("api.documents")
 
 #: Workspace sub-directory holding a conversation's attached documents.
 DOCUMENT_DIR_NAME: str = "documents"
+
+#: The text of a whole-inject document is stored under the key of its file with this added,
+#: so that no turn has to read the file again. The end is that of a sidecar: the file lists
+#: leave those out.
+_TEXT_SUFFIX: str = f".text{SIDECAR_SUFFIX}"
 
 #: Pattern for filename-derived doc_ref slugs (matches the make_document_chunk_id
 #: discipline: no ``::`` delimiter, alphanumerics + dashes + dots safe).
@@ -227,8 +233,7 @@ def upload(
         MissingDependencyError: A parser library isn't installed
             (for the ``[documents]`` extra interim state).
         DocumentTooLongError: The document holds more than is read of one
-            document, or it is a scanned PDF with more than
-            :data:`MAX_SCANNED_PAGES` pages. Nothing of it is stored.
+            document, or takes too long to read. Nothing of it is stored.
     """
     # The name is a name, never a path: only its last part is kept (``upload_name``).
     name = upload_name(filename)
@@ -250,13 +255,14 @@ def upload(
     key = f"{prefix}/{doc_ref}{extension}"
     document_format = _format_for_extension(extension)
 
-    # R5-D-4: parse + rasterise need a real local path (pypdfium2 + the parsers
-    # read from disk), so stage the bytes in a NODE-LOCAL temp file — transient
-    # scratch, NOT the durable copy. The durable bytes go to ``file_storage``
+    # R5-D-4: the child process that reads the document does so from a NODE-LOCAL temp
+    # folder, NOT the durable copy. The durable bytes go to ``file_storage``
     # (local byte-identical / S3 object) only AFTER a successful parse, so a parse
-    # failure leaves NO orphan (the temp auto-deletes; nothing was persisted).
-    with _staged_file(file_bytes, extension) as tmp_path:
-        parse_result = parse_document(tmp_path)
+    # failure leaves NO orphan (the folder is removed; nothing was persisted).
+    with read_document(
+        file_bytes, extension=extension, filename=_safe_filename(filename)
+    ) as reading:
+        parse_result = reading.result
         title = filename
         ingest_result = ingest_document(
             parse_result=parse_result,
@@ -269,16 +275,10 @@ def upload(
 
         images: tuple[ImageContent, ...] = ()
         if ingest_result.strategy == IngestStrategy.VISION_HANDOFF_REQUIRED:
-            # T21 vision handoff: rasterise pages via pypdfium2 + Pillow (from the
-            # local temp), persist each page PNG through the backend, and produce
-            # ImageContent references (Spec 13 option (c): workspace_path-only).
-            images = _rasterise_and_persist_pages(
-                file_storage=file_storage,
-                owner_id=owner_id,
-                persona_id=persona_id,
-                conversation_id=conversation_id,
-                doc_ref=doc_ref,
-                pdf_path=tmp_path,
+            # T21 vision handoff: persist the PNG of each page through the backend, and
+            # produce ImageContent references (Spec 13 option (c): workspace_path-only).
+            images = _persist_pages(
+                reading.pages, file_storage=file_storage, stem=f"{prefix}/{doc_ref}"
             )
             ingest_result = ingest_result.model_copy(
                 update={"strategy": IngestStrategy.VISION_HANDOFF}
@@ -301,6 +301,9 @@ def upload(
     # R5-D-4: durable writes through the backend (local byte-identical / S3 object),
     # AFTER a successful parse so a bad upload never persists.
     file_storage.put(key, file_bytes)
+    if ref.strategy == IngestStrategy.WHOLE_INJECT:
+        text = json.dumps({"text": parse_result.full_text}).encode("utf-8")
+        file_storage.put(f"{key}{_TEXT_SUFFIX}", text)
     # The ``.meta.json`` DocumentRef sidecar — a SIBLING object (list works on S3).
     file_storage.put(f"{key}.meta.json", ref.model_dump_json().encode("utf-8"))
     # Spec 35: ALSO register the upload as a conversation ARTIFACT via the distinct
@@ -500,8 +503,9 @@ def get_document_text(
     """Read the full text for a small whole-inject document.
 
     Used by T14's :class:`PromptBuilder` extension for the small-doc
-    whole-injection section. Re-parses the workspace original — the
-    parsers are idempotent and fast for the small-doc threshold.
+    whole-injection section. The text was stored with the upload; a document
+    from before that is parsed again (the parsers are idempotent and fast for
+    the small-doc threshold).
 
     Args:
         sandbox_root: Workspace root.
@@ -523,6 +527,8 @@ def get_document_text(
         if not _is_original_name(name, doc_ref):
             continue
         try:
+            if file_storage.exists(f"{obj.key}{_TEXT_SUFFIX}"):
+                return str(json.loads(file_storage.get(f"{obj.key}{_TEXT_SUFFIX}"))["text"])
             data = file_storage.get(obj.key)
         except OSError as exc:
             raise DocumentReadError(
@@ -573,7 +579,8 @@ def _is_original_name(name: str, doc_ref: str) -> bool:
 
     Matches the ``{doc_ref}.<ext>`` original while excluding BOTH co-located
     sidecars: the ``.meta.json`` DocumentRef sidecar AND the ``.f5.json`` artifact
-    sidecar (Spec 35), and the rasterised ``{doc_ref}.page-NNNN.png`` pages. Without
+    sidecar (Spec 35; the stored text ends the same way), and the rasterised
+    ``{doc_ref}.page-NNNN.png`` pages. Without
     these exclusions the listing could pick the sidecar (it also starts with
     ``{doc_ref}.``) and parse JSON metadata as the document body."""
     return (
@@ -665,8 +672,8 @@ def remove_document(
     for obj in file_storage.list(prefix):
         name = obj.key.rsplit("/", 1)[-1]
         # Matches the original ``{doc_ref}.pdf``, both sidecars
-        # (``.meta.json`` / ``.f5.json``), and the ``{doc_ref}.page-NNNN.png``
-        # rasterised pages — all start with ``{doc_ref}.``.
+        # (``.meta.json`` / ``.f5.json``), the stored text, and the
+        # ``{doc_ref}.page-NNNN.png`` rasterised pages: all start with ``{doc_ref}.``.
         if name.startswith(f"{doc_ref}."):
             file_storage.delete(obj.key)
 
@@ -758,129 +765,22 @@ def _remove_staged_copies(
         delete_regular_file_nofollow(target, root=root)
 
 
-#: T21 — DPI for PDF page rasterisation (R-14-2 lean: 150 — sweet spot for
-#: Anthropic + GPT-4o-class vision per the research; Spec 13's downscale
-#: D-13-1 reduces effective post-downscale resolution to ~1568 px long edge).
-#: Overridable via ``PERSONA_DOC_PDF_RASTER_DPI`` (R-14-2 + D-14-2 sub).
-DEFAULT_RASTER_DPI: int = 150
-
-#: Env var for operators tuning the rasterisation DPI (operates at the
-#: rasterisation stage, NOT after Spec 13's downscale — see D-14-2 sub).
-RASTER_DPI_ENV_VAR: str = "PERSONA_DOC_PDF_RASTER_DPI"
-
-#: The most pages of a scanned PDF that are rendered; a longer one is refused before its
-#: first page. An ordinary scan (a contract, a report, a slide deck) is well under it.
-MAX_SCANNED_PAGES: int = 100
-
-#: The most pixels one rendered page may have, and the most along one side. The file states
-#: its own page size, so the size is not trusted: A4 at 300 DPI, the highest setting, is 8.7
-#: million pixels and is rendered in full, and a larger page is rendered at a lower scale.
-MAX_PAGE_PIXELS: int = 10_000_000
-MAX_PAGE_SIDE_PX: int = 10_000
-
-#: PDFium is not thread safe, and uploads run in worker threads: one document at a time.
-_PDFIUM_LOCK = threading.Lock()
-
-
-def _resolve_raster_dpi() -> int:
-    """Resolve the rasterisation DPI from env override (range 100–300)."""
-    raw = os.environ.get(RASTER_DPI_ENV_VAR)
-    if not raw:
-        return DEFAULT_RASTER_DPI
-    try:
-        parsed = int(raw)
-    except ValueError:
-        return DEFAULT_RASTER_DPI
-    if parsed < 100 or parsed > 300:
-        return DEFAULT_RASTER_DPI
-    return parsed
-
-
-def _page_scale(width: float, height: float, dpi: int) -> float:
-    """The scale a page of ``width`` by ``height`` points is rendered at.
-
-    ``dpi`` unless that would pass :data:`MAX_PAGE_PIXELS` or :data:`MAX_PAGE_SIDE_PX`.
-    """
-    width, height = max(width, 1.0), max(height, 1.0)
-    return min(
-        dpi / 72.0,
-        math.sqrt(MAX_PAGE_PIXELS / (width * height)),
-        MAX_PAGE_SIDE_PX / max(width, height),
-    )
-
-
-def _rasterise_and_persist_pages(
-    *,
-    file_storage: FileStorage,
-    owner_id: str,
-    persona_id: str,
-    conversation_id: str,
-    doc_ref: str,
-    pdf_path: Path,
+def _persist_pages(
+    pages: Iterable[Path], *, file_storage: FileStorage, stem: str
 ) -> tuple[ImageContent, ...]:
-    """T21 — rasterise PDF pages to PNG and persist under the workspace.
+    """T21: store the PNG of each page of a scanned PDF as ``{stem}.page-{N:04d}.png``.
 
-    Uses ``pypdfium2`` (BSD-3 / Apache-2.0, license-stack-clean per
-    D-14-X-pdf-library-license) for rendering. Each page lands at
-    ``{sandbox_root}/persona_{id}/conversations/{conv}/documents/
-    {doc_ref}.page-{N:04d}.png``. Returns a tuple of
-    :class:`~persona.schema.content.ImageContent` (workspace-path
-    references; Spec 13 D-13-X-now option (c) shape — no inlined bytes).
-
-    The conversation message that references this document carries these
-    ``ImageContent`` instances so the Spec 13 T09 router pre-filter
+    Returns the pages as :class:`~persona.schema.content.ImageContent` (workspace-path
+    references; Spec 13 D-13-X-now option (c) shape, no inlined bytes). The conversation
+    message that references this document carries them so the Spec 13 T09 router pre-filter
     routes the turn to a vision-capable tier (D-13-X-pdf-contract).
-
-    Raises:
-        DocumentTooLongError: More than :data:`MAX_SCANNED_PAGES` pages, before any is
-            rendered or stored.
     """
-    import pypdfium2  # noqa: PLC0415 — lazy import (optional pypdfium2 dep)
-
-    dpi = _resolve_raster_dpi()
-
-    base_relative = conversation_documents_prefix(owner_id, persona_id, conversation_id)
-
     images: list[ImageContent] = []
-    with _PDFIUM_LOCK:
-        pdf = pypdfium2.PdfDocument(str(pdf_path))
-        try:
-            page_count = len(pdf)
-            if page_count > MAX_SCANNED_PAGES:
-                raise DocumentTooLongError(
-                    f"This scanned PDF has {page_count} pages. A scanned PDF can have at most "
-                    f"{MAX_SCANNED_PAGES}. Split it into smaller files and upload each one.",
-                    context={
-                        "reason": "scanned_pages",
-                        "pages": str(page_count),
-                        "max_pages": str(MAX_SCANNED_PAGES),
-                    },
-                )
-            for page_index in range(page_count):
-                page = pdf[page_index]
-                try:
-                    width, height = page.get_size()
-                    pil_image = page.render(scale=_page_scale(width, height, dpi)).to_pil()
-                    buf = io.BytesIO()
-                    pil_image.save(buf, format="PNG")
-                    png_bytes = buf.getvalue()
-                finally:
-                    page.close()
-
-                page_key = f"{base_relative}/{doc_ref}.page-{page_index + 1:04d}.png"
-                # R5-D-4: persist the page PNG through the backend (local byte-identical
-                # / S3 object) instead of an inline O_NOFOLLOW write.
-                file_storage.put(page_key, png_bytes, content_type="image/png")
-
-                images.append(
-                    ImageContent(
-                        workspace_path=page_key,
-                        media_type="image/png",
-                    )
-                )
-        finally:
-            pdf.close()
-
+    for number, page in enumerate(pages, start=1):
+        # R5-D-4: through the backend (local byte-identical / S3 object).
+        key = f"{stem}.page-{number:04d}.png"
+        file_storage.put(key, page.read_bytes(), content_type="image/png")
+        images.append(ImageContent(workspace_path=key, media_type="image/png"))
     return tuple(images)
 
 
