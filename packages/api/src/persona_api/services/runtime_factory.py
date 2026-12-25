@@ -31,6 +31,7 @@ from persona.errors import PersonaNotFoundError, ScheduleNotFoundError
 from persona.history import ConversationHistoryManager
 from persona.imagegen import make_generate_image_tool
 from persona.logging import get_logger
+from persona.registry import PersonaRegistry
 from persona.schedules.disclosure import ScheduleDisclosureLedger
 from persona.schema.persona import Persona
 from persona.skills import (
@@ -72,7 +73,7 @@ from persona_runtime.turn_preparer import TurnPreparer
 from sqlalchemy import select, text
 
 from persona_api.approvals.action_executor import ToolboxActionExecutor
-from persona_api.db.models import persona_complete
+from persona_api.db.models import persona_complete, shared_copy
 from persona_api.db.models import personas as personas_t
 from persona_api.editions import MeteredCreditsPolicy
 from persona_api.imagegen.chat_charge import ChatImageChargeHook
@@ -82,6 +83,7 @@ from persona_api.sandbox import make_pool_code_execution_tool
 from persona_api.services.forget_graph import ForgetReleaser
 from persona_api.services.llm_usage_collector import UsageCollectingBackend
 from persona_api.services.model_tiers import ownerless_background_backend, select_plan_tier_registry
+from persona_api.services.shared_persona_service import AUTHORED_KINDS
 from persona_api.services.skill_consent_service import PostgresSkillConsentStore
 from persona_api.services.workspace_persister import WorkspaceDirPersister
 from persona_api.workspace_paths import persona_root
@@ -103,6 +105,7 @@ if TYPE_CHECKING:
     from persona.schema.skills import SkillSpec
     from persona.skills.summary import SkillSummaryReport
     from persona.stores.backend import Backend
+    from persona.stores.base import TypedStore
     from persona.stores.core_memory import CoreMemoryStore
     from persona.stores.embedder import Embedder
     from persona.stores.protocol import MemoryStore
@@ -572,7 +575,9 @@ class RuntimeFactory:
 
         return provider
 
-    def _build_unified_recall(self, persona_id: str) -> Callable[[str], UnifiedProjection] | None:
+    def _build_unified_recall(
+        self, persona_id: str, *, account_wide: bool = True
+    ) -> Callable[[str], UnifiedProjection] | None:
         """The K9 unified recall for the chat/voice loop (K9-D-1/D-11), env-gated OFF by default.
 
         Fuses the K8 pyramid AND the K7 graph into one reranked+gated path, projected into the
@@ -581,7 +586,8 @@ class RuntimeFactory:
         cross-encoder scorer (``rerank_enabled``-gated; absent/failed ⇒ fused order, the D-12
         stub-safe path — P7 later swaps a stronger model behind the same seam); K4 gating is the
         SAME allowlist the graph path uses (single-sourced). Owner is resolved per turn
-        (fail-closed graph scope).
+        (fail-closed graph scope). ``account_wide=False`` leaves the graph out: it holds what the
+        person told every persona, and a shared one may know only what it was told itself.
         """
         from persona.graph.config import GraphSettings
         from persona.graph.retrieval import HybridRetriever
@@ -611,7 +617,7 @@ class RuntimeFactory:
         graph_retrieve: Callable[[str], list[HybridResult]] | None = None
         neighbour_provider: GraphNeighbourProvider | None = None
         allowlist_provider: Callable[[GatingContext], set[str] | None] | None = None
-        if self._graph_store is not None:
+        if self._graph_store is not None and account_wide:
             retriever = HybridRetriever(store=self._graph_store, settings=GraphSettings())
             allowlist_provider = self._build_graph_allowlist_provider(self._graph_store)
             neighbour_provider = GraphNeighbourProvider(self._graph_store, current_user_id.get)
@@ -885,13 +891,16 @@ class RuntimeFactory:
             found = conn.execute(select(personas_t.c.id).where(personas_t.c.id == persona_id))
             return found.first() is not None
 
-    def _load_persona(self, persona_id: str) -> Persona:
-        """Load + validate the persona's YAML from the RLS-scoped row (→ 404)."""
+    def _load_persona(self, persona_id: str, *, shared: bool = False) -> Persona:
+        """Load + validate the persona's YAML from the RLS-scoped row (→ 404).
+
+        ``shared`` finds a member's copy of a shared persona and nothing else; without it a copy
+        is a 404, so no other turn, run or call can use one.
+        """
+        which = shared_copy if shared else persona_complete
         with self._engine.begin() as conn:
             row = (
-                conn.execute(
-                    select(personas_t.c.yaml).where(personas_t.c.id == persona_id, persona_complete)
-                )
+                conn.execute(select(personas_t.c.yaml).where(personas_t.c.id == persona_id, which))
                 .mappings()
                 .first()
             )
@@ -926,6 +935,47 @@ class RuntimeFactory:
         return EpisodicStore(
             backend=self._memory_backend_for(), audit_logger=self._resolve_audit_logger()
         )
+
+    def build_shared_turn_preparer(self, copy_id: str) -> TurnPreparer:
+        """The same for a member's copy of a shared persona.
+
+        It remembers what this person told this persona and nothing else, so what belongs to the
+        whole account is left out: the knowledge graph, the person's name and the summary of the
+        person that the prompt otherwise carries.
+        """
+        return TurnPreparer(
+            persona=self._load_persona(copy_id, shared=True),
+            stores=self._build_stores(),
+            crisis_encoder=self._crisis_encoder,
+            unified_recall=self._build_unified_recall(copy_id, account_wide=False),
+        )
+
+    def shared_episodic_store_for(self, copy_id: str) -> EpisodicStore:
+        """The episodic store of a member's copy, once it is known to be the caller's."""
+        self._load_persona(copy_id, shared=True)
+        return EpisodicStore(
+            backend=self._memory_backend_for(), audit_logger=self._resolve_audit_logger()
+        )
+
+    def replace_shared_definition(self, persona: Persona) -> None:
+        """Make a copy's identity, facts and views exactly those of ``persona``.
+
+        Replaced as a whole rather than matched entry by entry: on a copy nothing else writes
+        these three kinds, and what the owner took out must not stay behind as history. Safe to
+        run again after a crash; the caller lets no turn of this copy run meanwhile.
+        """
+        assert persona.persona_id is not None  # the copy's id, set by the caller
+        backend = self._memory_backend_for()
+        audit = self._resolve_audit_logger()
+        stores: dict[str, TypedStore] = {
+            "identity": IdentityStore(backend=backend, audit_logger=audit),
+            "self_facts": SelfFactsStore(backend=backend, audit_logger=audit),
+            "worldview": WorldviewStore(backend=backend, audit_logger=audit),
+            "episodic": EpisodicStore(backend=backend, audit_logger=audit),
+        }
+        for kind in AUTHORED_KINDS:
+            stores[kind].delete(persona.persona_id)
+        PersonaRegistry(stores=stores, audit_logger=audit).load_persona(persona)
 
     def _recall_parts(self, persona_id: str) -> _RecallParts:
         """What a chat turn recalls with. One place, so chat and the connector cannot differ."""

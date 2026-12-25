@@ -10,6 +10,7 @@ import asyncio
 import threading
 import time
 from collections.abc import Callable, Iterator  # noqa: TC003 - fixture signatures
+from contextlib import contextmanager
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -22,19 +23,22 @@ from fastapi.testclient import TestClient
 from jose import jwt
 from jose.backends.cryptography_backend import CryptographyRSAKey
 from loguru import logger as _loguru_logger
-from persona.errors import PersonaNotFoundError
+from persona.errors import PersonaError, PersonaNotFoundError
 from persona_api.app import _build_rate_limiter, create_app
 from persona_api.config import APIConfig, Edition
 from persona_api.errors import (
     AccountErasedError,
     CloudConfigRefusedError,
     RateLimitExceededError,
+    SensitiveDataAnswerRequiredError,
+    SharingEndedError,
     register_exception_handlers,
 )
 from persona_api.mcp import server as mcp_server
 from persona_api.middleware.rate_limit import InMemoryRateLimitStore, RateLimiter
 from persona_api.middleware.rls_context import current_user_id
 from persona_api.services import claude_connector_service, user_service
+from persona_api.services.shared_turns import ConnectorPersona
 from persona_runtime.turn_preparer import PreparedTurn
 from pydantic import SecretStr
 
@@ -506,3 +510,85 @@ def test_saving_has_its_own_limit(app: FastAPI, factory: _Factory) -> None:
     assert limited["isError"] is True
     assert "Too many requests" in limited["content"][0]["text"]
     assert len(factory.saved) == 1
+
+
+# --- shared personas ------------------------------------------------------------------------
+
+
+class _Shared:
+    """Stands in for ``SharedTurns``: records what it was asked and can refuse."""
+
+    refuse: type[PersonaError] | None = None
+    asked: list[tuple[str, str]] = []  # noqa: RUF012 - reset by the fixture
+
+    def __init__(self, *, factory: _Factory, **_: object) -> None:
+        self._factory = factory
+
+    def with_shared(self, user_id: str, own: list[dict[str, str]]) -> list[ConnectorPersona]:
+        copy = ConnectorPersona(id=f"copy_{user_id}", name="A", role="r", share_id="share_1")
+        return [*(ConnectorPersona(**p) for p in own), copy]
+
+    @contextmanager
+    def source_for(self, user_id: str, persona_id: str) -> Iterator[_Factory]:
+        self.asked.append((user_id, persona_id))
+        if self.refuse is not None:
+            raise self.refuse("no")
+        yield self._factory
+
+
+@pytest.fixture
+def shared(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> type[_Shared]:
+    monkeypatch.setattr(mcp_server, "SharedTurns", _Shared)
+    _Shared.refuse, _Shared.asked = None, []
+    app.state.shared_personas = True
+    app.state.platform_engine = MagicMock()
+    return _Shared
+
+
+_SAVE = {"conversation_id": "c", "turn_id": "t", "message": "m", "reply": "r"}
+
+
+def test_without_sharing_the_list_is_what_it_was(client: TestClient) -> None:
+    [persona] = _call(client, "list_personas")["structuredContent"]["personas"]
+    assert persona == {"id": "p1", "name": "u1", "role": "r", "share_id": None}
+
+
+def test_a_shared_persona_is_listed_with_the_members_id_and_the_share_id(
+    shared: type[_Shared],  # noqa: ARG001
+    client: TestClient,
+) -> None:
+    own, copy = _call(client, "list_personas", user="u2")["structuredContent"]["personas"]
+    assert own["share_id"] is None
+    assert (copy["id"], copy["share_id"]) == ("copy_u2", "share_1")
+
+
+def test_every_turn_asks_whether_the_sharing_still_stands(
+    shared: type[_Shared], client: TestClient
+) -> None:
+    assert not _call(client, "prepare_turn", persona_id="p1", message="hi").get("isError")
+    assert not _call(client, "save_turn", persona_id="p1", **_SAVE).get("isError")
+    assert shared.asked == [("u1", "p1"), ("u1", "p1")]
+
+
+@pytest.mark.parametrize(
+    ("refusal", "says"),
+    [
+        (SharingEndedError, "no longer shared with you"),
+        (SensitiveDataAnswerRequiredError, "open the Open Personas web app"),
+    ],
+)
+def test_a_refused_turn_says_why_and_where_to_go(
+    shared: type[_Shared],
+    client: TestClient,
+    factory: _Factory,
+    refusal: type[PersonaError],
+    says: str,
+) -> None:
+    shared.refuse = refusal
+    for answer in (
+        _call(client, "prepare_turn", persona_id="p1", message="hi"),
+        _call(client, "save_turn", persona_id="p1", **_SAVE),
+    ):
+        assert answer["isError"] is True
+        assert says in answer["content"][0]["text"]
+    assert factory.seen == []

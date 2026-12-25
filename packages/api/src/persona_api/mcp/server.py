@@ -14,6 +14,10 @@ value bound around the request would not reach it. The user id travels on the re
 instead. The tool binds it to ``current_user_id`` inside the worker thread that does the work,
 whose context is a copy, so two calls at once cannot see each other's user.
 
+**Shared personas.** With sharing on, a persona somebody shared with this person is in the list as
+their own copy, and each turn goes through :class:`~persona_api.services.shared_turns.SharedTurns`
+first, which checks that the sharing still stands.
+
 **Errors.** A tool answers with a plain sentence. Another person's persona and one that does not
 exist read the same. Persona text, messages, facts and tokens are never logged.
 """
@@ -22,7 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeVar
 from urllib.parse import urlsplit
 
@@ -45,20 +49,30 @@ from starlette.routing import Route
 
 from persona_api.config import Edition
 from persona_api.editions.owner_resolver import CloudOwnerResolver
-from persona_api.errors import AuthenticationError, CloudConfigRefusedError, RateLimitExceededError
+from persona_api.errors import (
+    AuthenticationError,
+    CloudConfigRefusedError,
+    RateLimitExceededError,
+    SensitiveDataAnswerRequiredError,
+    SharingEndedError,
+)
 from persona_api.middleware.rls_context import current_user_id
 from persona_api.services import claude_connector_service as service
+from persona_api.services.shared_turns import SharedTurns
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
+    from contextlib import AbstractContextManager
 
     from fastapi import FastAPI
     from persona.auth import AuthenticatedUser
+    from persona_runtime.turn_preparer import PreparedTurn
     from sqlalchemy import Engine
     from starlette.types import Message, Receive, Scope, Send
 
     from persona_api.config import APIConfig
     from persona_api.middleware.rate_limit import RateLimiter
+    from persona_api.services.shared_turns import TurnFactory
 
 __all__ = [
     "MCP_PATH",
@@ -145,6 +159,11 @@ class PersonaInfo(BaseModel):
     id: str
     name: str
     role: str
+    share_id: str | None = Field(
+        default=None,
+        description="Set for a shared persona: the same for its owner and everyone it is "
+        "shared with, while id is each person's own.",
+    )
 
 
 class PersonaList(BaseModel):
@@ -197,6 +216,16 @@ async def _as_user(user_id: str, work: Callable[[], _T]) -> _T:
         return await asyncio.to_thread(bound)
     except (PersonaNotFoundError, MemoryOwnerMissingError):
         raise ToolError("No persona with this id. Call list_personas for the ids.") from None
+    except SharingEndedError:
+        raise ToolError(
+            "This persona is no longer shared with you. What you told it is still yours: open "
+            "the Open Personas web app, Personas, Shared with you, to read or delete it."
+        ) from None
+    except SensitiveDataAnswerRequiredError:
+        raise ToolError(
+            "Before your first conversation, open the Open Personas web app, sign in and answer "
+            "the question about sensitive information. Then try again here."
+        ) from None
     except service.EmptyTextError:
         raise ToolError("The message, the reply and every fact must contain text.") from None
     except RateLimitExceededError as exc:
@@ -209,8 +238,18 @@ async def _as_user(user_id: str, work: Callable[[], _T]) -> _T:
 
 
 def _build_server(
-    config: APIConfig, *, engine: Engine, factory: service.TurnSource, limiter: RateLimiter
+    config: APIConfig,
+    *,
+    engine: Engine,
+    factory: service.TurnSource,
+    limiter: RateLimiter,
+    shared: SharedTurns | None = None,
 ) -> FastMCP:
+    def source_for(user_id: str, persona_id: str) -> AbstractContextManager[service.TurnSource]:
+        if shared is None:
+            return nullcontext(factory)
+        return shared.source_for(user_id, persona_id)
+
     server = FastMCP(
         "Open Persona",
         instructions=(
@@ -232,8 +271,15 @@ def _build_server(
     @server.tool(title="List personas", annotations=reads)
     async def list_personas(ctx: Context[Any, Any, Any]) -> PersonaList:
         """List the personas this user can talk to, with id, name and role."""
-        found = await _as_user(_user_of(ctx), lambda: service.list_personas(engine))
-        return PersonaList(personas=[PersonaInfo(**p) for p in found])
+        user_id = _user_of(ctx)
+
+        def find() -> list[PersonaInfo]:
+            own = service.list_personas(engine)
+            if shared is None:
+                return [PersonaInfo(**p) for p in own]
+            return [PersonaInfo(**p.model_dump()) for p in shared.with_shared(user_id, own)]
+
+        return PersonaList(personas=await _as_user(user_id, find))
 
     @server.tool(title="Prepare a turn", annotations=reads)
     async def prepare_turn(
@@ -254,12 +300,15 @@ def _build_server(
         fixed_reply exactly as it is and do not write an answer.
         """
         earlier = [(t.role, t.content) for t in earlier_turns]
-        turn = await _as_user(
-            _user_of(ctx),
-            lambda: service.prepare_turn(
-                factory, persona_id=persona_id, message=message, earlier=earlier
-            ),
-        )
+        user_id = _user_of(ctx)
+
+        def prepare() -> PreparedTurn:
+            with source_for(user_id, persona_id) as source:
+                return service.prepare_turn(
+                    source, persona_id=persona_id, message=message, earlier=earlier
+                )
+
+        turn = await _as_user(user_id, prepare)
         return PreparedTurnResult(
             crisis=turn.fixed_reply is not None,
             instructions=turn.instructions,
@@ -299,17 +348,18 @@ def _build_server(
 
         def save() -> bool:
             limiter.check(user_id, SAVE_RATE_LIMIT_KEY)
-            return service.save_turn(
-                factory,
-                engine=engine,
-                owner_id=user_id,
-                persona_id=persona_id,
-                conversation_id=conversation_id,
-                turn_id=turn_id,
-                message=message,
-                reply=reply,
-                facts=facts,
-            )
+            with source_for(user_id, persona_id) as source:
+                return service.save_turn(
+                    source,
+                    engine=engine,
+                    owner_id=user_id,
+                    persona_id=persona_id,
+                    conversation_id=conversation_id,
+                    turn_id=turn_id,
+                    message=message,
+                    reply=reply,
+                    facts=facts,
+                )
 
         return SavedTurnResult(status="saved" if await _as_user(user_id, save) else "already_saved")
 
@@ -419,7 +469,7 @@ def mount_mcp_server(app: FastAPI, config: APIConfig) -> None:
 
 
 @asynccontextmanager
-async def serve_mcp(app: FastAPI, factory: service.TurnSource | None) -> AsyncIterator[None]:
+async def serve_mcp(app: FastAPI, factory: TurnFactory | None) -> AsyncIterator[None]:
     """Run the MCP server while the app runs. Nothing happens when it is off."""
     endpoint: _McpEndpoint | None = app.state.mcp_endpoint
     if endpoint is None:
@@ -434,7 +484,14 @@ async def serve_mcp(app: FastAPI, factory: service.TurnSource | None) -> AsyncIt
             context={"reason": "mcp_server_no_runtime"},
         )
     # One session manager runs once, so a new server for each start of the app.
-    server = _build_server(config, engine=engine, factory=factory, limiter=app.state.rate_limiter)
+    shared = (
+        SharedTurns(platform=app.state.platform_engine, engine=engine, factory=factory)
+        if getattr(app.state, "shared_personas", False)
+        else None
+    )
+    server = _build_server(
+        config, engine=engine, factory=factory, limiter=app.state.rate_limiter, shared=shared
+    )
     server.streamable_http_app()  # builds the session manager; its routes are not used
     async with httpx.AsyncClient(timeout=_JWKS_TIMEOUT_S) as http:
 
