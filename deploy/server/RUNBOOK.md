@@ -864,7 +864,9 @@ Turning the setting off stops new ones; it does not remove those already stored.
   `sudo du -xsh /srv/*` (old pre-deploy dumps under `/srv/open-persona/backups` add up too),
   free it, and deploy again. Lower the threshold for one run
   (`OP_DEPLOY_MIN_FREE_GB=10 bin/deploy.sh`) only when you know the build fits: a full disk
-  stops Postgres.
+  stops Postgres. **On the voice host** `bin/deploy_voice.sh` does the same (R9-382), for
+  `open-persona/voice` and `open-persona/livekit` only, once both answer; everything there is
+  on the one OS disk.
 - **A new release:** `git -C /opt/open-persona/repo pull`, then `bin/deploy.sh`.
 - **Debugging the api process:** the api marks itself non-dumpable at start (R9-258,
   D-ORCH-11-18-g), so the built-in MCP servers, which run as the same uid, cannot read
@@ -1183,7 +1185,8 @@ above all once `PERSONA_HOLOGRAM_MODEL` names a paid model.
 
 ### Rolling back voice
 
-`bin/deploy_voice.sh` tags the images it replaces as `:previous`:
+`bin/deploy_voice.sh` tags the images it replaces as `:previous`, each only when its service
+answers, so after a failed deploy `:previous` is still the last good image:
 
 ```bash
 # on the host (the voice VM), as deploy, in /opt/open-persona/repo/deploy/server
