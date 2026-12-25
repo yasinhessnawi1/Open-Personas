@@ -38,8 +38,8 @@ it keeps the image.
 **What bills nothing.** No credits policy; community's unlimited policy (every move is a
 no-op); no request owner bound (the CLI); a surface that cannot show the image, which the
 connector registry states explicitly (``delivers_images=False``, the owner's ruling: the
-house pays for an image Telegram never delivers). A task leg also binds no request owner,
-so an image made in a leg bills nothing (R9-309). ``code_execution`` is NOT the precedent
+house pays for an image Telegram never delivers). A task leg's scope says the same, so an
+image made in a leg is saved and bills nothing (R9-309). ``code_execution`` is NOT the precedent
 there: since 2026-09-19 it reports ``SpendKind.SANDBOX`` through ``report_leg_spend`` and
 the leg bills it; the leg ledger has no image kind yet.
 
@@ -116,7 +116,7 @@ class ChatImageChargeHook:
             return None
         if not ctx.delivers_images:
             _LOG.info(
-                "chat image not charged: this surface cannot deliver images",
+                "chat image not charged: this surface does not bill images",
                 owner=ctx.owner_id,
                 provider=provider,
             )

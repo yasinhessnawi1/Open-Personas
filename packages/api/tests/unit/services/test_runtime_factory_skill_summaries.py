@@ -2,10 +2,11 @@
 
 Two production ``SkillInjector`` constructions (chat loop + agentic loop) used to pass no
 summariser, so every over-budget skill was character-cut; the built-in ``web_research`` lost
-its whole source-evaluation rubric on every injection. These tests drive the real chain the
+its whole source-evaluation rubric on every injection (it fits since Spec S4, so an external
+skill from the mirror stands in for it here). These tests drive the real chain the
 api composes: ``warm_skill_summaries`` (boot, background tier, ownerless) → the cache file
 beside the mirror → the injector the loops get from ``_build_skill_injector`` → the summary
-is what ``inject`` returns for the scanned built-in, with the backend untouched by injection.
+is what ``inject`` returns for the scanned skill, with the backend untouched by injection.
 """
 
 # ruff: noqa: ANN401
@@ -20,7 +21,10 @@ from persona.backends.errors import TierNotConfiguredError
 from persona.backends.types import ChatResponse, TokenUsage
 from persona.config import PersonaCoreConfig
 from persona.schema.persona import Persona, PersonaIdentity
+from persona.schema.skills import SkillSpec, SkillTrust
+from persona.skills import count_tokens
 from persona.skills.injector import MARKER, SkillInjector
+from persona.skills.skill_mirror import write_skill_mirror_atomic
 from persona.skills.summary import SkillSummaryCache
 from persona_api.services import runtime_factory as factory_module
 from persona_api.services.runtime_factory import RuntimeFactory, tier_for
@@ -92,9 +96,27 @@ def _persona(skills: list[str]) -> Persona:
     )
 
 
-async def _scanned_web_research(factory: RuntimeFactory) -> Any:
-    _scanner, scanned = factory._scan_skills(_persona(["web_research"]))  # noqa: SLF001
-    return next(s for s in scanned if s.name == "web_research")  # type: ignore[attr-defined]
+@pytest.fixture(autouse=True)
+def _long_skill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An over-budget skill in the mirror both the factory and the scan read."""
+    mirror = tmp_path / "mirror" / "skill_mirror.json"
+    body = "Evaluate the source before you cite it. " * 400
+    spec = SkillSpec(
+        name="long_skill",
+        description="A long skill.",
+        path=tmp_path / "long_skill",
+        content=body,
+        content_token_count=count_tokens(body),
+        trust=SkillTrust.VETTED,
+    )
+    write_skill_mirror_atomic([spec], mirror)
+    monkeypatch.setenv("PERSONA_SKILL_MIRROR_PATH", str(mirror))
+
+
+def _scanned_long_skill(factory: RuntimeFactory) -> Any:
+    _scanner, scanned = factory._scan_skills(_persona(["long_skill"]))  # noqa: SLF001
+    [spec] = scanned
+    return spec
 
 
 def test_both_loops_build_their_injector_through_the_one_wired_construction() -> None:
@@ -120,7 +142,7 @@ def test_disabled_flag_is_the_pre_fix_injector(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_boot_warm_summarises_web_research_and_the_loops_injector_serves_it(
+async def test_boot_warm_summarises_a_long_skill_and_the_loops_injector_serves_it(
     tmp_path: Path,
 ) -> None:
     backend = _SpyBackend("## Web research, condensed\n1. Evaluate the source.")
@@ -130,13 +152,13 @@ async def test_boot_warm_summarises_web_research_and_the_loops_injector_serves_i
     report = await factory.warm_skill_summaries()
 
     assert report is not None
-    assert "web_research" in report.summarised
+    assert "long_skill" in report.summarised
     assert registry.asked == [tier_for("background")], "the small surface, resolved once"
     warm_calls = len(backend.calls)
     assert warm_calls == len(report.summarised)
     assert (tmp_path / "mirror" / "skill_summaries.json").exists()
 
-    spec = await _scanned_web_research(factory)
+    spec = _scanned_long_skill(factory)
     assert spec.content_token_count > SkillInjector.TOKEN_BUDGET
     out = await factory._build_skill_injector().inject(spec)  # noqa: SLF001
     assert out == "## Web research, condensed\n1. Evaluate the source."
@@ -145,7 +167,7 @@ async def test_boot_warm_summarises_web_research_and_the_loops_injector_serves_i
     # The next boot finds a warm cache: nothing to do, no model call.
     again = await factory.warm_skill_summaries()
     assert again is not None
-    assert "web_research" in again.cached
+    assert "long_skill" in again.cached
     assert again.summarised == ()
     assert len(backend.calls) == warm_calls
 
@@ -155,9 +177,9 @@ async def test_no_registry_leaves_truncation_with_its_warning(tmp_path: Path) ->
     factory = _factory(tmp_path, registry=None)
     report = await factory.warm_skill_summaries()
     assert report is not None
-    assert "web_research" in report.unavailable
+    assert "long_skill" in report.unavailable
     assert report.summarised == ()
-    spec = await _scanned_web_research(factory)
+    spec = _scanned_long_skill(factory)
     out = await factory._build_skill_injector().inject(spec)  # noqa: SLF001
     assert out.endswith(MARKER)
 
@@ -168,7 +190,7 @@ async def test_unconfigured_background_tier_is_fail_soft(tmp_path: Path) -> None
     factory = _factory(tmp_path, registry=registry)
     report = await factory.warm_skill_summaries()
     assert report is not None
-    assert "web_research" in report.unavailable
+    assert "long_skill" in report.unavailable
     assert registry.asked == [tier_for("background")]
 
 

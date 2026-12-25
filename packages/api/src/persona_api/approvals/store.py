@@ -26,7 +26,7 @@ Discipline held here (mirrors ``TaskStore``):
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from persona.approvals import ActionProposal, ApprovalDecision, ProposalStatus
 from persona.errors import ApprovalNotFoundError
@@ -41,7 +41,7 @@ from persona_api.approvals.serde import (
     row_to_decision,
     row_to_proposal,
 )
-from persona_api.db.engine import rls_connection
+from persona_api.db.engine import aware_utc, rls_connection
 from persona_api.db.models import approval_decisions as decisions_t
 from persona_api.db.models import approval_proposals as proposals_t
 from persona_api.db.models import connector_conversations as connector_conversations_t
@@ -229,6 +229,33 @@ class ApprovalStore:
                 .distinct()
             ).all()
         return frozenset(str(r[0]) for r in rows)
+
+    def list_started_for_task(
+        self, owner_id: str, task_id: str
+    ) -> list[tuple[ActionProposal, datetime]]:
+        """The task's approved actions that were never used up, each with when it was approved.
+
+        The green light lasts only while the action runs: once the task knows what came of it,
+        the proposal is ``consumed``. One that is read here outside of that moment was cut off
+        by a process that died (R9-417). Oldest first; almost always empty.
+        """
+        with rls_connection(self._engine, owner_id) as conn:
+            rows = (
+                conn.execute(
+                    select(proposals_t)
+                    .where(
+                        proposals_t.c.owner_id == owner_id,
+                        proposals_t.c.task_id == task_id,
+                        proposals_t.c.status.in_(
+                            sorted(s.value for s in ProposalStatus.executable())
+                        ),
+                    )
+                    .order_by(proposals_t.c.updated_at.asc())
+                )
+                .mappings()
+                .all()
+            )
+        return [(row_to_proposal(r), cast("datetime", aware_utc(r["updated_at"]))) for r in rows]
 
     def list_pending_for_conversation(
         self, owner_id: str, conversation_id: str

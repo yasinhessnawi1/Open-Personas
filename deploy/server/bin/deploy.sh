@@ -134,57 +134,10 @@ if [ "${SKIP_BUILD}" = 0 ]; then
 fi
 
 # --- 4 ------------------------------------------------------------------------------
-# Free space first (R9-379). On 2026-12-19 a build filled /srv, which holds the images AND
-# the Postgres volume: the image export failed ('failed to extract layer') and Postgres,
-# unable to write its lock file, restarted in a loop. A new api image is about 2.2 GB and its
-# export needs room on top, so below OP_DEPLOY_MIN_FREE_GB (default 15) there is no build.
-# Measured where the images really are (lib/disk.sh image_store_root: containerd's root
-# under the containerd image store, not Docker's data-root) AND on OP_DATA_DIR, the
-# database's disk; the smaller counts, so a wrong guess at the image root can never let the
-# database's disk fill. When Docker cannot say where its images are, there is no build.
-# Short of room, the safe prune runs once and the space is measured again: a disk that only
-# holds old images and build cache needs no human. The prune keeps :current, :previous
-# (tagged in step 3 from the running container) and every image a container uses, so a
-# refused deploy still serves and still rolls back.
-MIN_FREE_GB="${OP_DEPLOY_MIN_FREE_GB:-15}"
-case "${MIN_FREE_GB}" in
-  [0-9] | [0-9][0-9] | [0-9][0-9][0-9] | [0-9][0-9][0-9][0-9]) ;;
-  *) die "OP_DEPLOY_MIN_FREE_GB must be a whole number of GB (1 to 4 digits), not '${MIN_FREE_GB}'" ;;
-esac
-# measure_free: sets free (GB) and where (the path with the least free space).
-measure_free() {
-  local path gb
-  free=""; where=""
-  for path in "${store}" "${OP_DATA_DIR}"; do
-    gb="$(free_gb "${path}")"
-    [ -n "${gb}" ] || die "could not measure the free space on ${path} (df); nothing was built"
-    if [ -z "${free}" ] || [ "${gb}" -lt "${free}" ]; then
-      free="${gb}"; where="${path}"
-    fi
-  done
-}
+# Free space first (R9-379, lib/disk.sh require_build_space): a build that fills the disk
+# stops Postgres. A new api image is about 2.2 GB and its export needs room on top.
 if [ "${SKIP_BUILD}" = 0 ]; then
-  store="$(image_store_root)" \
-    || die "\`docker info\` failed, so where Docker keeps its images is unknown; nothing was built"
-  measure_free
-  pruned=0
-  if [ "${free}" -lt "${MIN_FREE_GB}" ]; then
-    say "only ${free} GB free on ${where}, need ${MIN_FREE_GB} GB to build: removing old images and the build cache once"
-    prune_old_images
-    prune_build_cache
-    pruned=1
-    measure_free
-  fi
-  if [ "${free}" -lt "${MIN_FREE_GB}" ]; then
-    tried=""
-    [ "${pruned}" = 0 ] || tried=" after one try at removing old images and the build cache (see the lines above)"
-    die "only ${free} GB free on ${where}, need ${MIN_FREE_GB} GB (OP_DEPLOY_MIN_FREE_GB)" \
-      "to build${tried}. See what holds the space with \`docker system df\`" \
-      "and \`sudo du -xsh ${where%/*}/*\`, drop the build cache with \`docker builder prune -a -f\`," \
-      "then deploy again (RUNBOOK.md, 'Disk')." \
-      "Nothing was built or restarted: the running containers still serve."
-  fi
-  say "${free} GB free on ${where} (images under ${store}; need ${MIN_FREE_GB} GB)"
+  require_build_space
 fi
 
 # The build runs inside dockerd (BuildKit), so `nice` on this client would change

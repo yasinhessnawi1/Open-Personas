@@ -215,7 +215,8 @@ export function MemoryDetailPanel({
       onDeleted(detail.id);
     } catch {
       notify({ level: "error", title: t("deleteError") });
-      setBusy(false);
+    } finally {
+      setBusy(false); // the panel stays, for the next memory (R9-434)
     }
   };
 
@@ -279,6 +280,7 @@ export function MemoryDetailPanel({
       onDeleted(detail.id);
     } catch {
       notify({ level: "error", title: t("deleteError") });
+    } finally {
       setBusy(false);
     }
   };

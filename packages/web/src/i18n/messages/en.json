@@ -45,21 +45,6 @@
     "create": "New persona",
     "jumpBackIn": "Jump back in",
     "manageAll": "Manage all personas",
-    "entry": {
-      "chat": "Chat",
-      "call": "Call"
-    },
-    "stats": {
-      "balance": "Balance",
-      "creditsUnlimited": "Unlimited",
-      "personas": "Active personas",
-      "conversations": "Conversations"
-    },
-    "recent": {
-      "heading": "Recent conversations",
-      "untitled": "Untitled conversation",
-      "unknownPersona": "Unknown persona"
-    },
     "onboarding": {
       "kicker": "Get started",
       "title": "Give your AI a self worth trusting.",
@@ -146,6 +131,7 @@
       "actionOpen": "Open {name}",
       "actionEdit": "Edit {name}",
       "actionFiles": "{name}'s files",
+      "actionRoutine": "New routine for {name}",
       "newRoutine": "New routine",
       "footerNavigate": "navigate",
       "footerOpen": "open",
@@ -201,6 +187,12 @@
     "languageHint": "English ships now; the pseudo-locale verifies full i18n coverage.",
     "langEnglish": "English",
     "langPseudo": "Pseudo",
+    "timezone": "Time zone",
+    "timezoneHint": "What \"9 in the morning\" means, in chat and in new routines. Routines you already have keep their own.",
+    "timezoneNone": "None saved yet",
+    "timezoneBrowser": "This browser is in {timezone}.",
+    "timezoneSwitch": "Switch to {timezone}",
+    "timezoneFailed": "Your time zone did not change. Try again.",
     "sectionsNav": "Settings sections",
     "profileLabel": "Profile",
     "aboutLabel": "About",
@@ -244,7 +236,7 @@
     "enabledIntro": "You are on the Free plan. Plans, credit packs, and auto top-up land here shortly.",
     "unmeteredBody": "This install runs unmetered, so there is nothing to pay for. Every persona, every conversation, no credits and no limits.",
     "successTitle": "Payment confirmed",
-    "successBody": "Thank you. Your credits are being added right now and will show on your balance within a few seconds.",
+    "successBody": "Thank you. Your new credits show in your balance below, usually within a few seconds.",
     "cancelTitle": "Checkout cancelled",
     "cancelBody": "No payment was taken and nothing changed. Come back whenever you are ready.",
     "backToSettings": "Back to settings",
@@ -552,7 +544,8 @@
     "approve": "Approve",
     "deny": "Deny",
     "modify": "Change",
-    "submitChange": "Save & re-confirm",
+    "submitChange": "Approve with my changes",
+    "changeHint": "Changes to the text, such as the subject or the message, go out right away, including amounts and dates in it. A change to any other field is confirmed once more.",
     "cancel": "Cancel",
     "expired": "expired",
     "expiresInHours": "expires in {hours}h",
@@ -562,7 +555,11 @@
     "handledTitle": "Recently handled",
     "handledBody": "What you decided, and what the record says happened.",
     "loadFailed": "Couldn't load your approvals. Try again in a moment.",
+    "loadFailedTitle": "Couldn't load your approvals",
+    "loadFailedBody": "Something may be waiting on you. Check your connection and try again.",
+    "retry": "Try again",
     "decideFailed": "That didn't go through. Try again in a moment.",
+    "decideUnknown": "Couldn't tell whether that went through. Reload the page to check.",
     "reflection": {
       "approved": "Approved.",
       "approvedWithEdits": "Approved with your edits.",
@@ -577,7 +574,8 @@
       "heldWhilePaused": "The task is paused, so it carries on from here when you resume it.",
       "heldAtTheCap": "The task has used its budget, so it carries on from here when you raise the cap with Raise cap on the task page.",
       "holdFailed": "The task could not be set to carry on by itself. Pick it up from the task page when you want it to continue.",
-      "heldNoWorker": "The action is done, and the task will carry on once background work is running again."
+      "heldNoWorker": "The action is done, and the task will carry on once background work is running again.",
+      "declinedNoWorker": "Your answer is saved, and the task will carry on once background work is running again."
     },
     "valueNone": "Not set"
   },
@@ -606,7 +604,7 @@
     "dialogCancel": "Cancel",
     "startNow": "Start now",
     "whenLabel": "When (optional)",
-    "whenHint": "Leave empty to start right away.",
+    "whenHint": "Leave empty to start right away. Times are in {timezone}.",
     "scheduleForLater": "Schedule for later",
     "scheduling": "Scheduling…",
     "schedulePreview": "<b>{name}</b> will take this on <b>{when}</b>. It'll sit under Tasks as Scheduled until then.",
@@ -616,6 +614,8 @@
     "ctaBody": "Delegate a goal to a persona. They'll work in the background.",
     "noPersonas": "Create a persona first to dispatch a task.",
     "dispatchError": "Couldn't start the task. Try again.",
+    "dispatchTooMany": "You started several tasks in a short time. Wait a minute and try again.",
+    "dispatchUnknown": "The connection broke, so the task may have started. Check your tasks before you try again.",
     "previous": "Previous tasks",
     "empty": "No tasks yet",
     "emptyHint": "Dispatch one above and it'll appear here.",
@@ -717,6 +717,7 @@
     },
     "close": "Close",
     "downloadFailed": "Couldn't download that file. Try again.",
+    "deleteFailed": "Couldn't delete that file. Try again.",
     "previewLabel": "Preview {name}",
     "metaSize": "Size",
     "metaType": "Type",
@@ -810,6 +811,9 @@
     "directSubtitle": "Edit any field, then create. No authoring wait, because your edits become the persona directly.",
     "safetyConstraintLocked": "Required safety constraint (always kept)",
     "createValidationFailed": "Fix these fields before creating: {fields}",
+    "createFailed": "Couldn't create your persona. Try again in a moment. Everything you entered is still here.",
+    "createTooMany": "Too many requests in a short time. Wait a moment and try again. Everything you entered is still here.",
+    "createUnknown": "The connection broke, so your persona may have been created. Check your personas before you try again. Everything you entered is still here.",
     "quickEyebrow": "Editable draft",
     "editableChip": "editable",
     "createNamed": "Create {name}",
@@ -840,7 +844,8 @@
       "categoryVoices": "Voices & characters"
     },
     "generate": "Generate persona",
-    "authorError": "Authoring failed. Try rephrasing your description.",
+    "authorError": "The draft didn't come through. Try again, or use other words.",
+    "authorLost": "The connection broke before the draft was done. Try again. What you wrote is still here.",
     "rateLimited": "Too many authoring requests. Wait a moment and try again.",
     "loadingTitle": "Authoring your persona",
     "loadingStep1": "Shaping identity and voice…",
@@ -886,10 +891,12 @@
     "saveError": "Couldn't save. {error}",
     "saveFailed": "Something went wrong while saving.",
     "conflictTitle": "This persona was changed somewhere else",
-    "conflictBody": "This persona was changed somewhere else after you opened this page, for example a tool allowed in a chat or a new voice, and that change could not be combined with your edits here. Your edits are still on this page, and nothing was saved over the other change. To save them, undo your change to that part (for example the list of tools or the voice) and saving starts again. Or reload to get the latest version, which throws away your edits here.",
+    "conflictBody": "This persona was changed somewhere else after you opened this page, for example in another tab or with a new voice, and that change could not be combined with your edits here. Your edits are still on this page, and nothing was saved over the other change. To save them, undo your change to that part (for example the name or the voice) and saving starts again. Or reload to get the latest version, which throws away your edits here.",
     "conflictReload": "Reload and lose my edits",
     "conflictKeepEditing": "Keep editing",
     "conflictStatus": "Not saved: this persona was changed somewhere else",
+    "emptyLineStatus": "Not saved. Fill in the empty line.",
+    "yamlInvalidStatus": "Not saved. Fix the raw YAML first.",
     "capabilitiesTitle": "Capabilities",
     "capabilityCount": "{count} of ~10 capabilities selected",
     "capabilityCapHint": "Around 10 keeps the persona focused and accurate.",
@@ -1021,7 +1028,9 @@
         "openConversationFirst": "Open a conversation to attach documents.",
         "feedback": {
           "imageAttached": "Image attached to this message",
+          "documentWaiting": "{filename} is waiting for the files before it.",
           "documentUploading": "Uploading {filename}…",
+          "documentReading": "Still reading {filename}. Long documents take a while.",
           "documentAttached": "{filename} added to this conversation"
         },
         "remove": "Remove attachment",
@@ -1030,10 +1039,23 @@
         "folderRejected": "Folder drops aren't supported. Drop the files themselves."
       },
       "validation": {
-        "empty_file": "{filename} is empty.",
-        "oversize": "{filename} is over the {limit} upload limit.",
+        "empty_file": "{filename} is empty. Check that it was saved, then attach it again.",
+        "oversize": "{filename} is over the {limit} upload limit. Attach a smaller copy, or split it into several files.",
         "per_message_image_cap": "You can attach at most {cap} images per message.",
-        "unsupported_format": "{filename} isn't a format we can read. Attach an image, or a PDF, docx, xlsx, csv, txt, md, or code file."
+        "unsupported_format": "{filename} isn't a format we can read. Attach an image, or a PDF, docx, xlsx, csv, txt, md, or code file.",
+        "no_text": "There is no text in {filename}. Attach a file with text in it.",
+        "scan": "{filename} is a scan, so there is no text in it to read. Attach a version with text, or pictures of the pages you need.",
+        "damaged": "{filename} can't be read. It may be damaged. Open it on your device, save a new copy, and attach that.",
+        "password": "{filename} has a password. Save a copy without one, and attach that.",
+        "password_or_old_format": "{filename} has a password or an old Office format. Save it as docx or xlsx without a password, and attach that.",
+        "cell_too_long": "{filename} has a cell that is too long to read. A quotation mark that is never closed can cause that. Correct the table, and attach the new copy.",
+        "too_long": "{filename} is more than we can read in one document. Split it into smaller files, and attach each one.",
+        "picture_unreadable": "{filename} can't be read as a picture. Save it again as PNG or JPEG, and attach that.",
+        "picture_too_large": "{filename} has too many pixels. Save a smaller copy, and attach that.",
+        "not_installed": "This server can't read {filename}, because the software for that format isn't installed on it. Save the text as txt, md or csv, and attach that.",
+        "busy": "{filename} was not read, because other documents are being read right now. Attach it again in a minute.",
+        "connection_lost": "The connection was lost before {filename} was uploaded. Check your connection, then try again.",
+        "failed": "{filename} couldn't be uploaded. Try again in a minute."
       },
       "upload": {
         "uploading": "Uploading {filename}…",
@@ -1044,7 +1066,7 @@
       "documents": {
         "panelTitle": "Documents in this conversation",
         "panelEmpty": "No documents attached yet",
-        "scannedCue": "Read as scanned pages",
+        "pagesWithoutText": "Pages with little or no text: {pages}",
         "removeConfirmation": "Remove {filename}?"
       }
     },
@@ -1299,7 +1321,7 @@
       "at": "At",
       "every": "Every",
       "hoursSuffix": "hours (wall clock, at these local times in {timezone})",
-      "localTimeHint": "(your local time, shown on the calendar in {timezone})",
+      "localTimeHint": "(time in {timezone})",
       "on": "On",
       "onDay": "On day",
       "lastDayHint": "(use -1 for the last day of the month)",
@@ -1364,6 +1386,12 @@
       "firedNoSubject": "{persona} ran your reminder.",
       "executor_missing": "A reminder was paused because its persona is no longer available",
       "taskPaused": "A reminder was paused because its schedule was removed"
+    },
+    "event_trigger": {
+      "dropped": "Something your persona watches for happened, but it couldn't act: your daily credit limit was reached. It can act again the next day."
+    },
+    "credits": {
+      "paused": "Reminders and tasks are paused: you're out of credits. Add credits and they carry on by themselves."
     },
     "autoTopup": {
       "requiresAction": "Your bank needs to approve the top-up. Add credits once and your card is confirmed.",
@@ -1836,6 +1864,7 @@
     "saving": "Saving…",
     "saved": "All changes saved",
     "saveFailed": "Couldn't save. Check the fields.",
+    "retrySave": "Try again",
     "unnamed": "Unnamed persona",
     "message": "Message",
     "call": "Call",
@@ -1851,6 +1880,7 @@
     "duplicateBody": "Copies the definition: identity, worldview, constraints, capabilities. Memory and conversations start fresh.",
     "duplicated": "Duplicated {name}",
     "duplicateFailed": "Couldn't duplicate. Try again.",
+    "duplicateUnknown": "The connection broke, so the copy may have been made. Check your personas before you try again.",
     "files": "Files",
     "dangerZone": "Danger zone",
     "deleteHint": "Deleting removes {name} and all their typed memory, everywhere, by voice and text. This can't be undone.",
@@ -1890,6 +1920,16 @@
       "off": "Off",
       "consentWarning": "Turning this off stops future automatic tasks only. Tasks already running or completed are not affected. You'll be asked again the next time this persona wants to start a task, and every task appears in the activity log."
     }
+  },
+  "appError": {
+    "title": "This page could not be loaded",
+    "body": "Try again in a moment, or pick another page from the menu.",
+    "retry": "Try again"
+  },
+  "refusal": {
+    "billing": "Open billing in a new tab",
+    "tasks": "Open your tasks in a new tab",
+    "personas": "Open your personas in a new tab"
   },
   "authError": {
     "title": "Sign-in didn't load",

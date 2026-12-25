@@ -21,6 +21,8 @@ export interface CardResolution {
   outcome: string | null;
   status: string;
   note: string;
+  /** The version the user just edited is the one that ran. The row was read before that. */
+  edited?: boolean;
 }
 
 /** The statuses that mean the proposal is decided and the card should rest. */
@@ -42,7 +44,8 @@ const TERMINAL_STATUSES = new Set([
  *
  * The edit is the part worth getting right. `modified` is the status a decided-with-edits
  * proposal holds until the action runs; after that everything is `consumed`, so `edited` (the
- * durable decision trail) is what still remembers whose version of the action went out.
+ * durable decision trail, or the answer to the edit just sent) is what still remembers whose
+ * version of the action went out.
  *
  * Returns null when there is nothing to say yet (still pending, nothing decided).
  */
@@ -51,15 +54,16 @@ export function reflectionKey(
   resolution: CardResolution | null,
 ): string | null {
   // Edited elsewhere since this card was shown: nothing ran, and the new version is on it now.
-  if (resolution?.note === "changed") return "changed";
+  // Once that one is decided, the record says what happened to it.
+  if (resolution?.note === "changed")
+    return approval.status === "pending"
+      ? "changed"
+      : reflectionKey(approval, null);
   // The race loser: the durable record is someone else's decision, so say so and stop.
   if (resolution !== null && resolution.outcome === null)
     return "alreadyHandled";
   const status = resolution?.status ?? approval.status;
-  const edited =
-    approval.edited ||
-    status === "modified" ||
-    resolution?.outcome === "modify";
+  const edited = approval.edited || resolution?.edited;
   if (status === "modified") return "approvedWithEdits";
   if (status === "approved" || status === "consumed")
     return edited ? "approvedWithEdits" : "approved";
@@ -77,7 +81,11 @@ interface ApprovalCardProps {
   personaName: string;
   resolution: CardResolution | null;
   busy: boolean;
-  onDecide: (req: ApprovalDecisionRequest) => void;
+  /** Its last answer got lost and the record could not be read, so this may be an old
+   * version: the card says so and takes no answer. */
+  unread?: boolean;
+  /** Says whether the answer arrived. If it did not, the person's edits stay open. */
+  onDecide: (req: ApprovalDecisionRequest) => Promise<boolean>;
 }
 
 /** Render a value verbatim as TEXT — never HTML (a safety surface; React escapes strings). */
@@ -131,6 +139,7 @@ export function ApprovalCard({
   personaName,
   resolution,
   busy,
+  unread = false,
   onDecide,
 }: ApprovalCardProps) {
   const t = useTranslations("approvals");
@@ -162,8 +171,9 @@ export function ApprovalCard({
     setModifying(true);
   }
 
-  function submitModify() {
-    // Send the edited payload; the resolver's floor decides materiality (material → re-confirm).
+  async function submitModify() {
+    // Send the edited payload; the resolver's floor decides materiality (material → re-confirm,
+    // wording only → it runs now). The hint above the button says so (R9-431).
     const editedArgs: Record<string, JsonValue> = {};
     for (const [k, v] of Object.entries(edited)) {
       const original = approval.arguments[k];
@@ -180,8 +190,13 @@ export function ApprovalCard({
         }
       }
     }
-    onDecide({ decision: "modify", edited_arguments: editedArgs });
-    setModifying(false);
+    // Sent as it stands on screen, also when nothing was edited: the server compares it with
+    // what it holds, so a card that is out of date never runs a version nobody saw.
+    const arrived = await onDecide({
+      decision: "modify",
+      edited_arguments: editedArgs,
+    });
+    if (arrived) setModifying(false);
   }
 
   return (
@@ -234,6 +249,10 @@ export function ApprovalCard({
           >
             {t(`held.${heldKey}`)}
           </p>
+        ) : null}
+
+        {unread && !resolved ? (
+          <p className="text-sm text-muted-foreground">{t("decideUnknown")}</p>
         ) : null}
 
         {/* see-then-grant: the proposal + actions are gated behind expand — you cannot approve
@@ -292,16 +311,22 @@ export function ApprovalCard({
                   </dl>
                 </div>
 
+                {modifying ? (
+                  <p className="text-xs text-muted-foreground">
+                    {t("changeHint")}
+                  </p>
+                ) : null}
+
                 {/* the grant — below the full proposal, seen-then-granted */}
                 <div className="flex flex-wrap gap-2">
                   {modifying ? (
                     <>
-                      <Button disabled={busy} onClick={submitModify}>
+                      <Button disabled={busy || unread} onClick={submitModify}>
                         {t("submitChange")}
                       </Button>
                       <Button
                         variant="ghost"
-                        disabled={busy}
+                        disabled={busy || unread}
                         onClick={() => setModifying(false)}
                       >
                         {t("cancel")}
@@ -310,21 +335,21 @@ export function ApprovalCard({
                   ) : (
                     <>
                       <Button
-                        disabled={busy}
+                        disabled={busy || unread}
                         onClick={() => onDecide({ decision: "approve" })}
                       >
                         {t("approve")}
                       </Button>
                       <Button
                         variant="outline"
-                        disabled={busy}
+                        disabled={busy || unread}
                         onClick={startModify}
                       >
                         {t("modify")}
                       </Button>
                       <Button
                         variant="ghost"
-                        disabled={busy}
+                        disabled={busy || unread}
                         onClick={() => onDecide({ decision: "deny" })}
                       >
                         {t("deny")}

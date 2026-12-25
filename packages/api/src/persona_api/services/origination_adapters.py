@@ -390,7 +390,12 @@ def render_which_one(
 
 
 def render_approval_message(
-    kind: str, proposal: ActionProposal, *, page_only: bool = False, approvals_url: str = ""
+    kind: str,
+    proposal: ActionProposal,
+    *,
+    page_only: bool = False,
+    approvals_url: str = "",
+    paused: bool = False,
 ) -> str:
     """Render an approval-loop C0 line deterministically (no model) from the proposal (A6 T-seam).
 
@@ -407,10 +412,18 @@ def render_approval_message(
 
     ``page_only`` is for a channel where no yes is taken (``APPROVING_CHANNELS``): there the message
     sends the person to the Approvals page.
+
+    ``paused`` (R9-423): the task was paused when its request expired. "Ask me again" is no
+    way forward then, so the line says where the task can be started again.
     """
     do = _what_to_do(proposal)
     if kind == "expired":
-        return f"The request to {do} expired, so I didn't do it. Ask me again whenever you like."
+        return (
+            f"The request to {do} expired, so I didn't do it, and the task is paused. "
+            "You can start it again on the task page."
+            if paused
+            else f"The request to {do} expired, so I didn't do it. Ask me again whenever you like."
+        )
     how_to_answer = {
         "ask": f". Yes to go ahead, no to skip it, or tell me what to change. {_ELSEWHERE}",
         "reconfirm": f". Yes to go ahead, or no to leave it. {_ELSEWHERE}",
@@ -477,10 +490,10 @@ class OriginatorApprovalNotifier:
             return
         approvals = ApprovalStore(self._engine)
         conversation_id = approvals.asked_in(proposal.owner_id, proposal.proposal_id)
-        if conversation_id is None:
-            with contextlib.suppress(TaskNotFoundError):
-                task = self._tasks.get(proposal.owner_id, proposal.task_id)
-                conversation_id = task.conversation_id
+        paused = False
+        with contextlib.suppress(TaskNotFoundError):
+            task = self._tasks.get(proposal.owner_id, proposal.task_id)
+            conversation_id, paused = conversation_id or task.conversation_id, task.paused
         page_only = conversation_id is not None and not takes_approvals(
             self._engine, proposal.owner_id, conversation_id
         )
@@ -498,7 +511,11 @@ class OriginatorApprovalNotifier:
             persona=tag,
             owner_id=proposal.owner_id,
             content=render_approval_message(
-                kind, proposal, page_only=page_only, approvals_url=self._approvals_url
+                kind,
+                proposal,
+                page_only=page_only,
+                approvals_url=self._approvals_url,
+                paused=paused,
             ),
             conversation_id=conversation_id or "",
             now=datetime.now(UTC),

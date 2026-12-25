@@ -18,10 +18,9 @@
  *     loading state at all.
  *   * `loadCachedImage` deduplicates: N components asking for the same ref
  *     while a fetch is in flight share that one fetch and one object URL.
- *   * The cache is bounded by entry count AND by bytes (chat images and
- *     rasterised PDF pages go through the same route as avatars and are much
- *     larger). Evicting an entry revokes its object URL, which is the only
- *     place a revoke happens now.
+ *   * The cache is bounded by entry count AND by bytes (chat images go through
+ *     the same route as avatars and are much larger). Evicting an entry revokes
+ *     its object URL, which is the only place a revoke happens now.
  *
  * Consequence worth stating: unmounting no longer revokes and no longer aborts
  * the fetch. Both would be wrong here, because the object URL and the in-flight

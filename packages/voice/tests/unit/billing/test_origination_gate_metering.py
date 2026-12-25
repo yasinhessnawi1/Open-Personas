@@ -183,7 +183,7 @@ def _gate_and_backend(small: _Small) -> tuple[VoiceOriginationGate, UsageReporti
     """The gate exactly as the runner composes it, over ``small`` as the small tier."""
     backend = _gate_backend_for(_config(), _registry(small))
     assert backend is not None
-    gate = _build_gate(_config(), _persona(), backend)
+    gate = _build_gate(_config(), _persona(), backend, timezone="Europe/Oslo")
     assert gate is not None
     return gate, backend
 
@@ -439,7 +439,7 @@ def test_a_call_without_delegation_has_no_gate_backend() -> None:
     off = _config(delegation=False)
 
     assert _gate_backend_for(off, _registry(small)) is None
-    assert _build_gate(off, _persona(), None) is None
+    assert _build_gate(off, _persona(), None, timezone="Europe/Oslo") is None
     assert small.calls == 0
 
 
@@ -662,8 +662,8 @@ async def test_two_wrappers_over_one_backend_report_to_their_own_listeners() -> 
     second = _gate_backend_for(_config(), registry)
     assert first is not None
     assert second is not None
-    first_gate = _build_gate(_config(), _persona(), first)
-    second_gate = _build_gate(_config(), _persona(), second)
+    first_gate = _build_gate(_config(), _persona(), first, timezone="Europe/Oslo")
+    second_gate = _build_gate(_config(), _persona(), second, timezone="Europe/Oslo")
     assert first_gate is not None
     assert second_gate is not None
     first_listener, second_listener = _Listener(), _Listener()

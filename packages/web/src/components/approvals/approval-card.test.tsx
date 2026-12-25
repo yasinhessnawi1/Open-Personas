@@ -41,7 +41,7 @@ function renderCard(
   resolution: CardResolution | null = null,
   approval: ApprovalOut = APPROVAL,
 ) {
-  const onDecide = vi.fn();
+  const onDecide = vi.fn(async () => true);
   const utils = render(
     <NextIntlClientProvider locale="en" messages={messages}>
       <ApprovalCard
@@ -98,13 +98,47 @@ describe("ApprovalCard", () => {
   // --- an approval the user edited (part1 F10) --------------------------------------------
 
   it("says whose version went out when an edit executed straight away", () => {
-    // An immaterial edit: the floor let it run, so the record is already consumed.
+    // An immaterial edit: the floor let it run, so the server answers approve and consumed,
+    // and the row on screen is still the one from before the edit (R9-431).
     const { getByText } = renderCard({
-      outcome: "modify",
+      outcome: "approve",
       status: "consumed",
       note: "",
+      edited: true,
     });
     expect(getByText("Approved with your edits.")).toBeTruthy();
+  });
+
+  it("says on the way out which changes are asked again (R9-431)", () => {
+    const { getByText, queryByText } = renderCard();
+    fireEvent.click(getByText("Review the request"));
+    expect(queryByText(messages.approvals.changeHint)).toBeNull();
+    fireEvent.click(getByText("Change"));
+    expect(getByText(messages.approvals.changeHint)).toBeTruthy();
+    expect(getByText("Approve with my changes")).toBeTruthy();
+    expect(document.body.textContent).not.toMatch(/re-confirm/i);
+  });
+
+  it("sends the action as it stands on screen, edited or not (R9-431)", async () => {
+    const { getByText, getByDisplayValue, findByText, onDecide } = renderCard();
+    fireEvent.click(getByText("Review the request"));
+    fireEvent.click(getByText("Change"));
+    fireEvent.click(getByText("Approve with my changes"));
+    // Not a plain yes: that would run whatever the server holds by now, seen or not.
+    expect(onDecide).toHaveBeenLastCalledWith({
+      decision: "modify",
+      edited_arguments: APPROVAL.arguments,
+    });
+
+    fireEvent.click(await findByText("Change")); // the answer arrived, so the editor closed
+    fireEvent.change(getByDisplayValue("the deposit"), {
+      target: { value: "Our deposit" },
+    });
+    fireEvent.click(getByText("Approve with my changes"));
+    expect(onDecide).toHaveBeenLastCalledWith({
+      decision: "modify",
+      edited_arguments: { ...APPROVAL.arguments, subject: "Our deposit" },
+    });
   });
 
   it("says the same thing on a reopened card, with no live resolution at all", () => {
@@ -134,6 +168,16 @@ describe("ApprovalCard", () => {
     );
     expect(reflectionKey({ status: "expired", edited: false }, null)).toBe(
       "expiredReflection",
+    );
+  });
+
+  it("says that the action changed only while it still waits (R9-405)", () => {
+    const changed = { outcome: null, status: "pending", note: "changed" };
+    expect(reflectionKey({ status: "pending", edited: true }, changed)).toBe(
+      "changed",
+    );
+    expect(reflectionKey({ status: "consumed", edited: true }, changed)).toBe(
+      "approvedWithEdits",
     );
   });
 
@@ -215,6 +259,20 @@ describe("ApprovalCard", () => {
     expect(
       getByText(
         "The action is done, and the task will carry on once background work is running again.",
+      ),
+    ).toBeTruthy();
+  });
+
+  it("does not call a declined action done when no worker runs (R9-363)", () => {
+    const { getByText } = renderCard({
+      outcome: "deny",
+      status: "denied",
+      note: "declined_no_worker",
+    });
+    expect(getByText("Denied.")).toBeTruthy();
+    expect(
+      getByText(
+        "Your answer is saved, and the task will carry on once background work is running again.",
       ),
     ).toBeTruthy();
   });

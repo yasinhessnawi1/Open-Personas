@@ -30,7 +30,10 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from persona.approvals import DecisionType, ProposalStatus, is_decision_cue
-from persona.jobs.worker_presence import APPROVAL_DONE_NO_LIVE_WORKER_NOTE
+from persona.jobs.worker_presence import (
+    APPROVAL_DONE_NO_LIVE_WORKER_NOTE,
+    DECLINE_KEPT_NO_LIVE_WORKER_NOTE,
+)
 from sqlalchemy import select
 
 from persona_api.approvals.resolver import ACTION_CHANGED, ResolutionOutcome
@@ -45,7 +48,10 @@ from persona_api.services.origination_adapters import (
     resolve_persona_tag,
 )
 from persona_api.services.origination_delivery import takes_approvals
-from persona_api.services.worker_gate import APPROVAL_DONE_NO_LIVE_WORKER
+from persona_api.services.worker_gate import (
+    APPROVAL_DONE_NO_LIVE_WORKER,
+    DECLINE_KEPT_NO_LIVE_WORKER,
+)
 from persona_api.tasks.hold import (
     APPROVAL_HELD_AT_THE_CAP,
     APPROVAL_HELD_WHILE_PAUSED,
@@ -77,6 +83,7 @@ _WAITS = {
         "want it to continue."
     ),
     APPROVAL_DONE_NO_LIVE_WORKER: APPROVAL_DONE_NO_LIVE_WORKER_NOTE,
+    DECLINE_KEPT_NO_LIVE_WORKER: DECLINE_KEPT_NO_LIVE_WORKER_NOTE,
 }
 
 

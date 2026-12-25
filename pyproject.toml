@@ -50,14 +50,9 @@ dev = [
     # ``tz`` surface A1 uses, so ``mypy --strict`` on persona-core type-checks
     # the recurrence code rather than ``ignore_missing_imports`` it.
     "types-python-dateutil>=2.9,<3",
-    # Spec 14 parser libraries — needed for Phase 5 test runs even though
-    # D-14-X-documents-extra is "deferred v0.2" (the lazy-import +
-    # MissingDependencyError discipline is the structural defence at the
-    # import-graph level; these are direct test-environment deps so
-    # pytest can exercise the actual parsers, not just simulated-missing
-    # paths).
-    "pypdf>=6.0,<7",
-    "pypdfium2>=5.0,<6",
+    # Spec 14 parser libraries, as in persona-core's `documents` extra: the
+    # tests use them directly to build and inspect files.
+    "pypdf>=7.4,<8",
     "python-docx>=1.1,<2",
     "openpyxl>=3.1,<4",
     # Spec 16 T11-T14 — host-side parsers for the §3.7 inspection asserts.
@@ -219,18 +214,11 @@ ignore_missing_imports = true
 module = ["docker", "docker.*"]
 ignore_missing_imports = true
 
-# pypdfium2 (persona-core [documents] extra, spec 14 T21 rasterisation for the
-# scanned-PDF → vision handoff) ships an embedded PDFium binding without a
-# py.typed marker; surface is small (PdfDocument, render_to_pil) and stable.
-[[tool.mypy.overrides]]
-module = ["pypdfium2", "pypdfium2.*"]
-ignore_missing_imports = true
-
 # regex (persona-core, spec 15 T09 categorical hard-line filter) ships no
 # py.typed marker; the ``types-regex`` stubs lag the runtime and the API
 # surface we touch (``compile``, ``Pattern[str]``, ``sub``, ``split``) is
-# stable + small. Mirror the docker/pgvector/jose/e2b/openpyxl/pypdfium2
-# discipline rather than depend on partial third-party stubs.
+# stable + small. Mirror the docker/pgvector/jose/e2b/openpyxl discipline
+# rather than depend on partial third-party stubs.
 [[tool.mypy.overrides]]
 module = ["regex", "regex.*"]
 ignore_missing_imports = true
@@ -256,8 +244,7 @@ ignore_missing_imports = true
 # and `livekit-api` package (AccessToken issuance, import path `livekit.api`)
 # are both Apache-2.0 per D-V1-X-livekit-sdk-license-stack. py.typed status is
 # inconsistent across LiveKit SDK versions; mirror the docker/pgvector/jose/
-# e2b/openpyxl/pypdfium2/regex discipline rather than depend on partial third-
-# party stubs.
+# e2b/openpyxl/regex discipline rather than depend on partial third-party stubs.
 [[tool.mypy.overrides]]
 module = ["livekit", "livekit.*"]
 ignore_missing_imports = true
@@ -268,7 +255,7 @@ ignore_missing_imports = true
 # typed surface around `client.listen.asyncwebsocket.v('1').on(event, handler)`
 # uses untyped event-bus callbacks (Callable without parameter types) that
 # strict mypy cannot resolve cleanly across the handler boundary. Mirror the
-# livekit / docker / pgvector / jose / e2b / openpyxl / pypdfium2 / regex
+# livekit / docker / pgvector / jose / e2b / openpyxl / regex
 # discipline — ignore missing imports at the boundary so the V2 backend
 # implementation stays untouched by partial third-party stubs.
 [[tool.mypy.overrides]]

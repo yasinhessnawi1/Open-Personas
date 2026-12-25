@@ -38,17 +38,21 @@ export function ComposerImageChip({
           <FileImage className="size-4 shrink-0" aria-hidden />
         )}
       </span>
-      <span
-        className="type-ui truncate text-foreground"
-        title={attachment.file.name}
-      >
-        {attachment.file.name}
-      </span>
-      {isError ? (
-        <span className="type-caption text-destructive" role="alert">
-          {attachment.detail}
+      {/* The part that grows. The sentence repeats the file name, which can be one long word,
+          so it breaks anywhere: the remove button beside it stays on the card. */}
+      <span className="flex min-w-0 flex-col">
+        <span
+          className="type-ui truncate text-foreground"
+          title={attachment.file.name}
+        >
+          {attachment.file.name}
         </span>
-      ) : null}
+        {isError ? (
+          <span className="wrap-anywhere text-destructive text-xs" role="alert">
+            {attachment.detail}
+          </span>
+        ) : null}
+      </span>
       <button
         type="button"
         onClick={() => onRemove(attachment.id)}

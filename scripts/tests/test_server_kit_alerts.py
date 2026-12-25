@@ -175,6 +175,19 @@ def test_an_empty_value_is_no_notifier_and_says_so(tmp_path: Path, value: str) -
     assert "no notifier is set" in result.stderr
 
 
+def test_a_failing_notifier_is_recorded_in_the_marker(tmp_path: Path) -> None:
+    """R9-387: an alert that never left the host says so where the operator looks."""
+    host = Host(tmp_path)
+    host.alert_env("OP_ALERT_CMD='exit 7'")
+    result = host.run("backup", "a test message")
+    assert result.returncode == 0, result.stderr
+    marker = host.marker()
+    assert len(marker) == 2, marker
+    assert marker[0].endswith("backup: a test message"), "the alert itself comes first"
+    assert marker[1].endswith("alert.sh: the notifier command failed")
+    assert "the notifier command failed" in result.stderr
+
+
 # --- the reason, from the failed unit's journal -----------------------------------------
 
 
@@ -202,6 +215,17 @@ def test_the_alert_line_carries_the_units_own_error_line(tmp_path: Path) -> None
     args = (host.state / "journalctl_args").read_text(encoding="utf-8")
     assert "_SYSTEMD_INVOCATION_ID=0123456789abcdef0123456789abcdef" in args, "that run only"
     assert "-p err" in args, "error lines only"
+
+
+def test_a_line_that_only_contains_the_prefix_is_no_reason(tmp_path: Path) -> None:
+    """R9-387: the prefix starts the line. Another tool's line may quote it, and hold more."""
+    host = Host(tmp_path)
+    host.journal("psql: password=hunter2 while running diskcheck: / is 91% full\n")
+    host.run("--unit", "open-persona-diskcheck.service")
+    marker = host.marker()
+    assert len(marker) == 1
+    assert "hunter2" not in marker[0]
+    assert "no reason in its journal" in marker[0]
 
 
 def test_the_backups_refused_line_is_the_reason(tmp_path: Path) -> None:
@@ -461,6 +485,32 @@ def test_the_journal_lookup_prefers_monitor_invocation_id(tmp_path: Path) -> Non
     args = (host.state / "journalctl_args").read_text(encoding="utf-8")
     assert f"_SYSTEMD_INVOCATION_ID={monitor}" in args
     assert "0123456789abcdef" not in args
+
+
+# R9-387: each is wrong in one way only, so the length and the alphabet are both checked.
+_BAD_IDS = {
+    "too short": "0123456789abcdef0123456789abcde",
+    "too long": "0123456789abcdef0123456789abcdef0",
+    "not hex": "0123456789abcdef0123456789abcdeg",
+    "upper case": "0123456789ABCDEF0123456789ABCDEF",
+    "a second match": "0123456789abcdef _TRANSPORT=krnl",
+}
+
+
+@pytest.mark.parametrize("bad", _BAD_IDS.values(), ids=_BAD_IDS.keys())
+def test_an_id_that_is_not_one_never_reaches_the_journal(tmp_path: Path, bad: str) -> None:
+    host = Host(tmp_path)
+    host.journal("diskcheck: / is 91% full (limit 85%)\n")
+    host.run("--unit", "open-persona-diskcheck.service", MONITOR_INVOCATION_ID=bad)
+    args = (host.state / "journalctl_args").read_text(encoding="utf-8")
+    assert "_SYSTEMD_INVOCATION_ID=0123456789abcdef0123456789abcdef\n" in args, "systemctl's id"
+    assert "91% full" in host.marker()[0]
+
+    (host.state / "journalctl_args").unlink()
+    (host.state / "invocation_id").write_text(bad + "\n", encoding="utf-8")
+    host.run("--unit", "open-persona-diskcheck.service", MONITOR_INVOCATION_ID=bad)
+    assert not (host.state / "journalctl_args").exists(), "no id: the journal is not asked"
+    assert "no reason in its journal" in host.marker()[1]
 
 
 @pytest.mark.parametrize("systemctl", ["hangs", "no id", "not an id"])

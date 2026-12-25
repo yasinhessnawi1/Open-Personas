@@ -6,15 +6,17 @@
  * redirects. So the page must never assert a settled balance it has not observed.
  *
  * These tests drive the re-poll through the REAL return path — the component mounted
- * with `awaitingGrant` exactly as the `?checkout=success` page mounts it — and let the
- * served balance change underneath, rather than hand-invoking a refresh. The transition
- * out of "pending" has to be caused by the same chain production uses.
+ * with `awaitingGrant` exactly as the `?checkout=success` page mounts it, on that address
+ * and with the balance the purchase button kept — and let the served balance change
+ * underneath, rather than hand-invoking a refresh. The transition out of "pending" has to
+ * be caused by the same chain production uses.
  */
 
 import { render, screen, waitFor } from "@testing-library/react";
 import { NextIntlClientProvider } from "next-intl";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import messages from "@/i18n/messages/en.json";
+import { keepBalanceBeforePayment } from "./balance-before-payment";
 import { BillingWallet } from "./billing-wallet";
 
 // R9-269: the client must keep ONE identity across renders, as the real `useApi` does
@@ -56,13 +58,24 @@ function wallet(overrides: Record<string, unknown> = {}) {
 function renderWallet(props: Record<string, unknown> = {}) {
   return render(
     <NextIntlClientProvider locale="en" messages={messages}>
-      <BillingWallet pollIntervalMs={5} {...props} />
+      <BillingWallet pollIntervalMs={5} accountId="user_1" {...props} />
     </NextIntlClientProvider>,
   );
 }
 
+const slot = (name: string) => document.querySelector(`[data-slot="${name}"]`);
+
+/** Back from Stripe, having left with `before` credits (null: none was kept). */
+function returnFromStripe(before: number | null, props = {}) {
+  window.history.replaceState(null, "", "/settings/billing?checkout=success");
+  if (before !== null) keepBalanceBeforePayment("user_1", before);
+  return renderWallet({ awaitingGrant: true, ...props });
+}
+
 afterEach(() => {
   walletGet.mockReset();
+  window.sessionStorage.clear();
+  window.history.replaceState(null, "", "/");
 });
 
 describe("billing wallet", () => {
@@ -144,7 +157,7 @@ describe("billing wallet", () => {
 
   it("says credits are on the way before the webhook lands", async () => {
     walletGet.mockResolvedValue(wallet({ total_balance: 500 }));
-    renderWallet({ awaitingGrant: true });
+    returnFromStripe(500, { pollIntervalMs: 10_000 });
     await waitFor(() =>
       expect(
         document.querySelector('[data-slot="billing-wallet-pending"]'),
@@ -156,6 +169,7 @@ describe("billing wallet", () => {
       document.querySelector('[data-slot="billing-wallet-balance"]')
         ?.textContent,
     ).toBe("$5");
+    expect(window.location.search).toBe("?checkout=success");
   });
 
   it("clears the pending state when the balance actually moves", async () => {
@@ -164,7 +178,7 @@ describe("billing wallet", () => {
     walletGet
       .mockResolvedValueOnce(wallet({ total_balance: 500 }))
       .mockResolvedValue(wallet({ total_balance: 1500 }));
-    renderWallet({ awaitingGrant: true });
+    returnFromStripe(500);
 
     await waitFor(() =>
       expect(
@@ -183,7 +197,7 @@ describe("billing wallet", () => {
     // A webhook that never arrives must not spin forever. The copy stays truthful: the
     // payment did go through, so it says so and asks the user to check back.
     walletGet.mockResolvedValue(wallet({ total_balance: 500 }));
-    renderWallet({ awaitingGrant: true });
+    returnFromStripe(500);
     await waitFor(
       () =>
         expect(
@@ -194,6 +208,58 @@ describe("billing wallet", () => {
     expect(
       document.querySelector('[data-slot="billing-wallet-pending"]'),
     ).toBeNull();
+    await waitFor(() => expect(window.location.search).toBe(""));
+  });
+
+  it("waits for nothing when the credits are already there (R9-436)", async () => {
+    walletGet.mockResolvedValue(wallet({ total_balance: 1500 }));
+    returnFromStripe(500);
+    await waitFor(() =>
+      expect(slot("billing-wallet-balance")?.textContent).toBe("$15"),
+    );
+    await new Promise((r) => setTimeout(r, 60));
+    expect(slot("billing-wallet-pending")).toBeNull();
+    expect(slot("billing-wallet-slow")).toBeNull();
+    expect(walletGet).toHaveBeenCalledTimes(1);
+    expect(window.location.search).toBe("");
+  });
+
+  it("does not take spent credits for the ones on the way (R9-436)", async () => {
+    // A task went on while the buyer was at Stripe, so the first reads are LOWER.
+    walletGet
+      .mockResolvedValueOnce(wallet({ total_balance: 480 }))
+      .mockResolvedValueOnce(wallet({ total_balance: 480 }))
+      .mockResolvedValue(wallet({ total_balance: 1480 }));
+    returnFromStripe(500);
+    await waitFor(() =>
+      expect(slot("billing-wallet-balance")?.textContent).toBe("$14.80"),
+    );
+    expect(slot("billing-wallet-pending")).toBeNull();
+    await waitFor(() => expect(window.location.search).toBe(""));
+  });
+
+  it("keeps the number fresh, and says nothing, when no balance was kept (R9-436)", async () => {
+    walletGet.mockResolvedValue(wallet());
+    returnFromStripe(500).unmount(); // this visit took the kept balance
+    walletGet.mockReset();
+    walletGet
+      .mockResolvedValueOnce(wallet({ total_balance: 500 }))
+      .mockResolvedValueOnce(wallet({ total_balance: 500 }))
+      .mockResolvedValue(wallet({ total_balance: 1500 }));
+    returnFromStripe(null);
+    await waitFor(() =>
+      expect(slot("billing-wallet-balance")?.textContent).toBe("$5"),
+    );
+    expect(slot("billing-wallet-pending")).toBeNull();
+    expect(window.location.search).toBe(""); // so a reload is a normal visit
+    await waitFor(() =>
+      expect(slot("billing-wallet-balance")?.textContent).toBe("$15"),
+    );
+    // It stops after the first read and the 15 that follow, and calls nothing slow.
+    await waitFor(() => expect(walletGet).toHaveBeenCalledTimes(16));
+    await new Promise((r) => setTimeout(r, 60));
+    expect(walletGet).toHaveBeenCalledTimes(16);
+    expect(slot("billing-wallet-slow")).toBeNull();
   });
 
   it("does not poll at all on a normal visit", async () => {

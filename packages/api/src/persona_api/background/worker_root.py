@@ -74,6 +74,7 @@ from persona_runtime.routing import tier_for
 
 from persona_api.approvals import ApprovalStore
 from persona_api.approvals.kill_switch import KillSwitchStore
+from persona_api.approvals.record import UnrecordedApprovals
 from persona_api.db.audit_factory import build_audit_logger, build_tool_audit_logger
 from persona_api.editions.factory import build_credits_policy, build_stripe_gateway
 from persona_api.errors import CommunityDbError
@@ -156,7 +157,10 @@ from persona_api.tasks.handler import (
 )
 from persona_api.tasks.leg_retrieval import LegRetrieval
 from persona_api.tasks.leg_runner import RuntimeFactoryLegRunnerBuilder
-from persona_api.tasks.scheduled_fire import register_scheduled_task_fire_handler
+from persona_api.tasks.scheduled_fire import (
+    ReminderRanNotice,
+    register_scheduled_task_fire_handler,
+)
 from persona_api.tasks.store import CheckpointStore, TaskStore
 
 if TYPE_CHECKING:
@@ -168,7 +172,7 @@ if TYPE_CHECKING:
     from persona.imagegen.protocol import ImageBackend
     from persona.stores.backend import Backend
     from persona.stores.embedder import Embedder
-    from persona.tasks import ResumeTrigger, StuckReport, Task
+    from persona.tasks import ResumeTrigger, StuckReport, Task, TaskCheckpoint
     from persona_runtime.legs import CheckpointWriter, LegOutcome
     from persona_runtime.tier import TierRegistry
     from sqlalchemy import Engine
@@ -1105,6 +1109,19 @@ def _register_task_leg_tenant(
         live_sessions=live_sessions,
         channels=channels,
     )
+    ran_notice = ReminderRanNotice(
+        schedule_store=ScheduleStore(rls_engine), rls_engine=rls_engine, event_channel=event_channel
+    )
+
+    async def _leg_settled(outcome: LegOutcome, trigger: ResumeTrigger, now: datetime) -> None:
+        # R9-420: "your reminder ran" is said here, by a step that ran, not by the fire that
+        # queued it. ``finally``: neither may keep the other from happening.
+        try:
+            if on_leg_settled is not None:
+                await on_leg_settled(outcome, trigger, now)
+        finally:
+            await ran_notice.on_leg_settled(outcome, trigger, now)
+
     register_task_leg_handler(
         registry,
         # R9-129: the deploy drain reaches a leg that is already running, so a redeploy
@@ -1148,12 +1165,18 @@ def _register_task_leg_tenant(
         # digest the user reads; this is what the persona itself remembers afterwards. Two
         # different audiences, so two hooks, off one gate.
         milestones=milestones,
-        on_leg_settled=on_leg_settled,
+        on_leg_settled=_leg_settled,
         runnable_guard=runnable_guard,
         budget_gate=budget_gate,
         leg_budget_micros=leg_budget_micros,
         on_approval_parked=on_approval_parked,
         on_task_stuck=on_task_stuck,
+        # R9-417: a task is told about an approved action that a dying process never recorded.
+        tell_unrecorded_approvals=UnrecordedApprovals(
+            approvals=ApprovalStore(rls_engine),
+            tasks=task_store,
+            checkpoints=CheckpointStore(rls_engine, token_budget=checkpoint_token_budget),
+        ).tell,
         # Spec M3 (T4b): OWNER-billed, CAS-ridden idempotent leg billing. The
         # ``cost_source`` is the shared pricing chain (full catalog coverage);
         # ``rls_engine`` is the same owner-scoped engine the stores use (the A0
@@ -1163,6 +1186,7 @@ def _register_task_leg_tenant(
         cost_source=runtime_factory.metadata_resolver,
         billing_config=BillingConfig(),
         agentic_floor=agentic_floor,
+        event_channel=event_channel,
     )
     # The A1→A2 bridge: a schedule fire → a task leg at the head-of-fire seq (Spec A4). Without it
     # an origination-created schedule fires a payload the leg handler can't parse (the inert trap).
@@ -1193,7 +1217,8 @@ def _build_budget_gate(
 
     Returns an async gate the leg handler consults before enqueueing a CONTINUE's next leg: over
     cap ⇒ the task is paused (the A2 overlay, so no new legs) and the "budget reached; extend?"
-    account is originated on the task's conversation. When no memory backend is present (community
+    account is originated on the task's conversation, or on a new one for a routine made in the
+    calendar, which has none (R9-423). When no memory backend is present (community
     without C0), the pause still holds — only the voiced ask degrades to the persist-only floor
     (the Tasks surface still shows the budget-paused "extend?" affordance). The pause emits a
     ``task.updated`` ping through ``emit_task_updated`` (A11) so the surface refetches live.
@@ -1235,7 +1260,7 @@ def _build_budget_gate(
         if not budget.enforce(owner, task, now=now):
             return False  # within cap — the leg continues
         # Paused at cap. Voice the "extend?" ask (best-effort; persist-only floor with no backend).
-        if notifier is not None and task.conversation_id is not None:
+        if notifier is not None:
             try:
                 persona = resolve_persona_tag(rls_engine, task.persona_id)
                 if persona is not None:
@@ -1248,7 +1273,7 @@ def _build_budget_gate(
                         account,
                         persona=persona,
                         owner_id=owner,
-                        conversation_id=task.conversation_id,
+                        conversation_id=task.conversation_id or "",
                     )
             except Exception:  # noqa: BLE001 — the ask is additive; never fail the paused leg
                 _log.warning("budget extend ask voicing failed", task_id=task.id)
@@ -1451,7 +1476,9 @@ def _build_milestone_hook(
     Maps a settled leg outcome onto the update's milestone/completion flags, resolves the persona
     tag, and publishes through the granularity filter (:class:`TaskUpdatePublisher`) on the real C0
     sender. Completion + timed-wait are milestones; a plain continuation is progress (delivered only
-    under an ``every_leg`` contract). ``memory_backend``/``edition`` absent → no digest (``None``).
+    under an ``every_leg`` contract). A leg that stopped on a question sends the question, in the
+    class that always passes: the task stands still until it is answered (R9-421).
+    ``memory_backend``/``edition`` absent → no digest (``None``).
     """
     if memory_backend is None or edition is None:
         return None
@@ -1498,14 +1525,19 @@ def _build_milestone_hook(
         completed = is_terminal(settled.state)
         occurrence = outcome.disposition is LegDisposition.COMPLETED and not completed
         waiting = outcome.disposition is LegDisposition.CONTINUE and outcome.resume_at is not None
-        content = _render_digest(
-            task.contract.goal, completed=completed, occurrence=occurrence, waiting=waiting
+        asks = outcome.disposition is LegDisposition.WAITING_USER and not completed
+        content = (
+            _render_question(task.contract.goal, outcome.checkpoint)
+            if asks
+            else _render_digest(
+                task.contract.goal, completed=completed, occurrence=occurrence, waiting=waiting
+            )
         )
         await publisher.publish(
             task=task,
             persona=tag,
-            priority=MessagePriority.PROGRESS,
-            is_milestone=completed or occurrence or waiting,
+            priority=MessagePriority.APPROVAL if asks else MessagePriority.PROGRESS,
+            is_milestone=completed or occurrence or waiting or asks,
             is_completion=completed,
             content=content,
             now=now,
@@ -1523,6 +1555,21 @@ def _render_digest(goal: str, *, completed: bool, occurrence: bool, waiting: boo
     if waiting:
         return f'Progress on "{goal}". I\'ve paused until the next scheduled check.'
     return f'I\'ve made progress on "{goal}".'
+
+
+def _render_question(goal: str, checkpoint: TaskCheckpoint | None) -> str:
+    """The question a task stopped on, and where to answer it (a chat reply does not reach it).
+
+    The newest open question, the same one the review page shows.
+    """
+    if checkpoint is None or not checkpoint.open_questions:
+        return (
+            f'I need an answer from you before I can go on with "{goal}". It\'s on the task page.'
+        )
+    return (
+        f'I have a question about "{goal}":\n\n{checkpoint.open_questions[-1]}\n\n'
+        "Answer it on the task page and I'll carry on."
+    )
 
 
 # R9-093: a crashed worker loop is RESTARTED, not left dead. Mirrors the connector
@@ -1794,6 +1841,7 @@ def start_in_process_worker(
             dispatch_engine=dispatch_engine,
             approvals=ApprovalStore(worker_rls_engine),
             tasks=TaskStore(worker_rls_engine),
+            rls_engine=worker_rls_engine,
             remind_after=timedelta(hours=config.approval_remind_after_hours),
             expire_after=timedelta(hours=config.approval_expire_after_hours),
         )

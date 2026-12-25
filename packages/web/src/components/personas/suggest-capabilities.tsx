@@ -4,8 +4,10 @@ import { Sparkles } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { useCallback, useState } from "react";
 import { useAuth } from "@/auth";
+import { RefusalText } from "@/components/patterns/refusal-text";
 import { buttonVariants } from "@/components/ui/button";
 import { createApiClient, unwrap } from "@/lib/api/client";
+import { type Refusal, readRefusal } from "@/lib/api/refusal";
 import type { components } from "@/lib/api/schema";
 import { cn } from "@/lib/utils";
 
@@ -41,12 +43,12 @@ export function SuggestCapabilities({
   const { getToken } = useAuth();
   const [picks, setPicks] = useState<ToolRecommendation[] | null>(null);
   const [pending, setPending] = useState(false);
-  const [error, setError] = useState(false);
+  const [error, setError] = useState<Refusal | null>(null);
 
   const suggest = useCallback(async () => {
     if (pending || !description.trim()) return;
     setPending(true);
-    setError(false);
+    setError(null);
     try {
       const jwt = await getToken(TEMPLATE ? { template: TEMPLATE } : undefined);
       const client = createApiClient(() => Promise.resolve(jwt));
@@ -56,12 +58,14 @@ export function SuggestCapabilities({
         }),
       );
       setPicks(res.recommendations ?? []);
-    } catch {
-      setError(true);
+    } catch (e) {
+      setError(
+        readRefusal(e, t("rateLimited")) ?? { message: t("suggestError") },
+      );
     } finally {
       setPending(false);
     }
-  }, [description, getToken, pending]);
+  }, [description, getToken, pending, t]);
 
   return (
     <div className="flex flex-col gap-3" data-slot="suggest-capabilities">
@@ -79,7 +83,9 @@ export function SuggestCapabilities({
       </button>
 
       {error ? (
-        <p className="text-xs text-destructive">{t("suggestError")}</p>
+        <p className="text-xs text-destructive" role="alert">
+          <RefusalText refusal={error} />
+        </p>
       ) : null}
 
       {picks !== null && picks.length === 0 && !error ? (

@@ -73,13 +73,18 @@ export function AutoTopupCard({
         // A later re-arm asks again: each arming is its own request on record.
         setImmediateStart(false);
       } catch {
-        setError(t("autoTopupFailed"));
-        setEnabled(initialEnabled);
+        // The change can be stored although its answer got lost, so ask what is stored
+        // now (R9-436). Without an answer the switch stays as it was.
+        const wallet = await api.GET("/v1/me/wallet").catch(() => null);
+        const stored = wallet?.data?.auto_topup_enabled ?? !next;
+        setEnabled(stored);
+        if (stored === next) setImmediateStart(false);
+        else setError(t("autoTopupFailed"));
       } finally {
         setBusy(false);
       }
     },
-    [api, t, initialEnabled],
+    [api, t],
   );
 
   // Not offered on this plan: say so plainly instead of rendering a switch that 409s.

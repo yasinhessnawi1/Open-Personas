@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, cast
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 from persona.graph.errors import GraphNodeBusyError
+from persona.logging import get_logger
 from persona.stores.episodic import EpisodicStore
 
 from persona_api.auth import AuthenticatedUser, get_current_user
@@ -24,6 +25,7 @@ from persona_api.jobs.handlers.conversation_memory_forget import (
     conversation_memory_forget_queue_available,
 )
 from persona_api.jobs.handlers.file_extract import (
+    FILE_EXTRACT_JOB_TYPE,
     enqueue_file_extract,
     file_extract_queue_ready,
 )
@@ -50,6 +52,7 @@ from persona_api.services import (
     forget_conversation_graph,
     memory_service,
     notifications_service,
+    worker_gate,
 )
 from persona_api.services.approval_reply import answer_approval
 from persona_api.services.origination_adapters import approvals_page_url
@@ -58,6 +61,8 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
     from persona_api.services.approval_reply import AnsweredApproval
+
+_log = get_logger("api.conversations")
 
 router = APIRouter(prefix="/v1", tags=["conversations"])
 
@@ -259,14 +264,18 @@ async def delete_conversation(
     # failure leaves the conversation in place and the delete can be retried.
     file_storage = getattr(request.app.state, "file_storage", None)
     build_document_store = getattr(request.app.state, "build_document_store", None)
+    remove_documents = None
     if file_storage is not None and build_document_store is not None:
-        document_service.remove_all_for_conversation(
+        remove_documents = functools.partial(
+            document_service.remove_all_for_conversation,
             file_storage=file_storage,
             owner_id=user.id,
             persona_id=persona_id,
             conversation_id=conversation_id,
             document_store=build_document_store(),
+            workspace_root=getattr(request.app.state, "workspace_root", None),
         )
+        remove_documents()
 
     # R9-311: how the episodic forget is kept from being stranded by a failure. Durable when a
     # worker here runs the forget job; otherwise the forget runs before the row delete.
@@ -317,6 +326,19 @@ async def delete_conversation(
             "this conversation's memory is being reorganised, try again",
             context={"conversation_id": conversation_id},
         ) from exc
+
+    # An upload that ended between the two steps above has stored its document again. One that
+    # ends from here on finds the row gone and removes its own (routes/uploads.py). The delete
+    # has happened, so a failure is logged and does not answer 500.
+    if remove_documents is not None:
+        try:
+            await asyncio.to_thread(remove_documents)
+        except Exception as exc:  # noqa: BLE001 - logged; the row cannot come back
+            _log.warning(
+                "documents of a deleted conversation may be left; conversation={cid} error={err}",
+                cid=conversation_id,
+                err=type(exc).__name__,
+            )
 
     # (Spec 13 T12 inserts its image-workspace-cascade here when it lands.)
 
@@ -524,7 +546,10 @@ async def post_message(
             conversation_id=conversation_id,
         )
         persona_id_for_docs = str(conversation_row["persona_id"])
-        document_context = document_service.build_document_context(
+        # In a thread, so other requests go on: it embeds the message for the documents that
+        # are searched, and parses one that was stored before its text was.
+        document_context = await asyncio.to_thread(
+            document_service.build_document_context,
             file_storage=request.app.state.file_storage,
             owner_id=user.id,
             persona_id=persona_id_for_docs,
@@ -856,7 +881,8 @@ async def turn_message_into_file(
     REPLY as a file," not the user's own words. 503 if the feature isn't
     configured (no model backend / no sandbox pool composed) — the
     ``file_extract_queue_ready`` gate mirrors ``avatar_queue_ready``'s R9-013
-    lesson: never enqueue into a handler-less worker.
+    lesson: never enqueue into a handler-less worker. 503 ``background_work_unavailable`` on
+    SQLite, where no worker can run (R9-469).
     """
     conv = chat_service.get_conversation(
         rls_engine=request.app.state.rls_engine, conversation_id=conversation_id
@@ -896,6 +922,8 @@ async def turn_message_into_file(
                 "reason": "turn-into-file is not configured on this deployment",
             },
         )
+
+    worker_gate.require_worker_database(request.app.state.rls_engine, (FILE_EXTRACT_JOB_TYPE,))
 
     record = enqueue_file_extract(
         job_queue,

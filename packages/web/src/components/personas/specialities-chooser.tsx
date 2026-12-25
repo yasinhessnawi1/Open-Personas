@@ -42,8 +42,9 @@ const TEMPLATE = process.env.NEXT_PUBLIC_CLERK_JWT_TEMPLATE;
  * Enablement = the `skills:` declaration (drives `onChange`, the existing YAML path).
  * Consent = a separate server-side record: a community/third_party speciality shows an
  * honest disclosure and requires an explicit grant before it can enable (S1-D-4);
- * declined → not enabled. Consent binds to the body hash server-side, so a changed
- * body re-gates (S1-D-5): a `stale`/`none` gated declaration surfaces as needs-consent.
+ * declined → not enabled. Consent binds to a hash of the skill's text, sections
+ * included, server-side, so a changed skill re-gates (S1-D-5): a
+ * `stale`/`none` gated declaration surfaces as needs-consent.
  * **Friction sits on enable only** — disabling is one click, no ceremony.
  */
 export function SpecialitiesChooser({

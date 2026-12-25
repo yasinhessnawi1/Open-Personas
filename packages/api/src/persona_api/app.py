@@ -19,6 +19,7 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
+from weakref import WeakValueDictionary
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -69,6 +70,7 @@ from persona_api.editions import (
 )
 from persona_api.errors import register_exception_handlers
 from persona_api.jobs import JobQueue
+from persona_api.jobs.queue import upkeep_queue, worker_can_take_jobs
 from persona_api.mcp.fly import HttpxFlyMachinesClient
 from persona_api.mcp.fly_runtime import FlyPerTenantMCPRuntime
 from persona_api.mcp.runtime_config import FlyRuntimeConfig
@@ -123,6 +125,7 @@ from persona_api.services.origination_delivery import ChannelDeliverers
 from persona_api.services.runtime_factory import RuntimeFactory
 from persona_api.services.turn_log_writer import PostgresTurnLogWriter
 from persona_api.services.verb_service_composition import build_conversational_verb_services
+from persona_api.services.worker_gate import TASK_LEG_WORK, worker_gate
 from persona_api.storage import build_file_storage
 
 if TYPE_CHECKING:
@@ -317,6 +320,11 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         if rls_engine is not None:
             memory_backend = PostgresBackend(engine=rls_engine, embedder=app.state.embedder)
     app.state.rls_engine = rls_engine
+    # R9-363: the task page's own actions (new task, pickup, reply, resume, retry) ask this
+    # right before they queue a leg, and refuse plainly when no live worker would run it.
+    app.state.task_leg_gate = (
+        worker_gate(rls_engine, TASK_LEG_WORK) if rls_engine is not None else None
+    )
     app.state.admin_engine = admin_engine
     # R9-284: the engine an erasure works on. It must see every row the persona left behind,
     # which persona_app cannot once the persona row is gone: the persona_platform engine on
@@ -352,6 +360,10 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # (``avatar_queue_available``), in-request BackgroundTasks otherwise.
     _dispatch_engine = admin_engine if admin_engine is not None else rls_engine
     app.state.job_queue = JobQueue(_dispatch_engine) if _dispatch_engine is not None else None
+    # R9-469: on SQLite no worker ever runs a task's next step, so resume, pickup, reply and
+    # retry on a task an older version accepted answer with the sentence and queue nothing.
+    if rls_engine is not None and not worker_can_take_jobs(rls_engine):
+        app.state.task_leg_gate = worker_gate(rls_engine, TASK_LEG_WORK)
     app.state.audit_root = Path(config.audit_root)
     # Audit loggers (R5-D-2). Postgres-backed (multi-worker-safe
     # store_audit_events / tool_audit_events) when PERSONA_API_AUDIT_BACKEND=postgres
@@ -445,11 +457,12 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     # Spec K2 (T8d): thread the durable ``job_queue`` so a completed agentic run
     # enqueues synthesis (the producer was inert — ``job_queue=None`` — until now).
-    # ``None`` queue keeps the producer a no-op (the community / no-dispatch path).
+    # ``None`` keeps the producer a no-op: no dispatch engine, or SQLite, where no worker could
+    # ever take the job (R9-469).
     run_registry = (
         RunRegistry(
             rls_engine,
-            job_queue=app.state.job_queue,
+            job_queue=upkeep_queue(app.state.job_queue),
             origination=within_runtime_originator,
             # Spec A11: a completed run's run_terminal notification pings the bell live.
             event_channel=event_channel,
@@ -775,7 +788,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 # image-runtime servers through it to per-tenant /mcp URLs (acceptance #4).
                 mcp_runtime=mcp_runtime,
                 # R9-353: a chat door that hands work to the worker first asks whether a live
-                # worker runs it (fails open where ``worker_job_types`` is missing).
+                # worker runs it (a failed check lets it queue; on SQLite none ever runs).
                 check_worker_presence=True,
             )
             app.state.tier_registry = tier_registry
@@ -873,9 +886,10 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # ON by default for community-on-managed-Postgres (so K2 synthesis / K7
     # consolidation / K8 gist actually RUN — real parity), an explicit env flag still
     # wins. The keyless fail-safe is UNTOUCHED: this also requires an RLS engine +
-    # tier registry, so a keyless / legacy-sqlite boot keeps the producers' enqueues
-    # no-op-consumed. (``start_in_process_worker`` additionally REFUSES a non-Postgres
-    # engine — the worker's graph/jobs substrate is Postgres-only.)
+    # tier registry, so a keyless boot has no worker. Neither has legacy-sqlite, ever:
+    # ``start_in_process_worker`` REFUSES a non-Postgres engine (the worker's graph/jobs
+    # substrate is Postgres-only). There the app refuses background work with a sentence and
+    # queues no upkeep (R9-469).
     in_process_worker = None
     _worker_tier_registry = getattr(app.state, "tier_registry", None)
     _worker_enabled = config.effective_in_process_worker(
@@ -1325,6 +1339,8 @@ def create_app(config: APIConfig | None = None) -> FastAPI:
     # the lifespan hasn't run (tests hitting the app without TestClient's lifespan).
     # The lifespan re-affirms it from ``app.state.workspace_root`` (same value).
     app.state.file_storage = build_file_storage(config, Path(config.workspace_root))
+    app.state.document_slots = asyncio.Semaphore(uploads.MAX_DOCUMENTS_AT_A_TIME)
+    app.state.document_locks = WeakValueDictionary[str, asyncio.Lock]()
 
     # Spec R7 (R7-D-4/6): the per-user concurrency caps ride the same edition seam —
     # ``cloud`` enforces the configured caps, ``community`` no-ops (0 = unlimited; the

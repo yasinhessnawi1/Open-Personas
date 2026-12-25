@@ -19,10 +19,12 @@ export function ChatRightPanelGroup({
   personaId,
   conversationId,
   personaName,
+  personaAvatarUrl,
 }: {
   personaId: string;
   conversationId: string;
   personaName: string;
+  personaAvatarUrl?: string | null;
 }) {
   const [openPanel, setOpenPanel] = useState<Panel>(null);
 
@@ -47,6 +49,7 @@ export function ChatRightPanelGroup({
       <ConversationCalendar
         personaId={personaId}
         personaName={personaName}
+        personaAvatarUrl={personaAvatarUrl}
         open={openPanel === "calendar"}
         onOpenChange={onCalendarOpenChange}
       />

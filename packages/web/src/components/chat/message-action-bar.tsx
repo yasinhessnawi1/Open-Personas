@@ -7,8 +7,9 @@
  * persona's REAL voice via the api TTS proxy). R9-025 leg C also adds edit
  * (user messages — opens the inline edit form owned by message-element.tsx's
  * `UserMessage`). Visible on hover/focus of the message row (the parent
- * applies `group`); buttons stay in the tab order regardless (opacity-only
- * hide, not `display:none`) so keyboard users can reach them.
+ * applies `group`) and always where there is no mouse (`reveal-on-hover`);
+ * buttons stay in the tab order regardless (opacity-only hide, not
+ * `display:none`) so keyboard users can reach them.
  */
 
 import {
@@ -38,6 +39,11 @@ import { cn } from "@/lib/utils";
 import { fetchPersonaTts } from "@/lib/voice/tts";
 
 const TEMPLATE = process.env.NEXT_PUBLIC_CLERK_JWT_TEMPLATE;
+
+const ACTION_BUTTON = cn(
+  buttonVariants({ variant: "ghost", size: "icon-sm" }),
+  "pointer-coarse:size-11",
+);
 
 export interface MessageActionBarProps {
   // NOTE: named `messageRole` (not `role`) so it can never be mistaken for —
@@ -86,10 +92,7 @@ export function MessageActionBar({
 }: MessageActionBarProps) {
   return (
     <div
-      className={cn(
-        "flex items-center gap-0.5 opacity-0 transition-opacity duration-[var(--motion-duration-fast)] focus-within:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100",
-        className,
-      )}
+      className={cn("reveal-on-hover flex items-center gap-0.5", className)}
       data-slot="message-action-bar"
     >
       <CopyMessageButton content={content} />
@@ -140,7 +143,7 @@ function CopyMessageButton({ content }: { content: string }) {
       aria-label={label}
       title={label}
       data-slot="message-action-copy"
-      className={buttonVariants({ variant: "ghost", size: "icon-sm" })}
+      className={ACTION_BUTTON}
     >
       {copied ? (
         <Check className="size-4" aria-hidden="true" />
@@ -168,7 +171,7 @@ function RetryButton({
       aria-label={label}
       title={label}
       data-slot="message-action-retry"
-      className={buttonVariants({ variant: "ghost", size: "icon-sm" })}
+      className={ACTION_BUTTON}
     >
       <RotateCcw className="size-4" aria-hidden="true" />
     </button>
@@ -192,7 +195,7 @@ function EditButton({
       aria-label={label}
       title={label}
       data-slot="message-action-edit"
-      className={buttonVariants({ variant: "ghost", size: "icon-sm" })}
+      className={ACTION_BUTTON}
     >
       <Pencil className="size-4" aria-hidden="true" />
     </button>
@@ -283,7 +286,7 @@ function ReadAloudButton({
       aria-label={label}
       title={label}
       data-slot="message-action-read-aloud"
-      className={buttonVariants({ variant: "ghost", size: "icon-sm" })}
+      className={ACTION_BUTTON}
     >
       {state === "loading" ? (
         <Loader2 className="size-4 animate-spin" aria-hidden="true" />
@@ -326,7 +329,7 @@ function TurnIntoFileControl({
         aria-label={mainLabel}
         title={mainLabel}
         data-slot="message-action-turn-into-file-auto"
-        className={buttonVariants({ variant: "ghost", size: "icon-sm" })}
+        className={ACTION_BUTTON}
       >
         <FileOutput className="size-4" aria-hidden="true" />
       </button>
@@ -336,10 +339,7 @@ function TurnIntoFileControl({
           aria-label={menuLabel}
           title={menuLabel}
           data-slot="message-action-turn-into-file-menu-trigger"
-          className={cn(
-            buttonVariants({ variant: "ghost", size: "icon-sm" }),
-            "w-4",
-          )}
+          className={cn(ACTION_BUTTON, "w-4")}
         >
           <ChevronDown className="size-3" aria-hidden="true" />
         </DropdownMenuTrigger>

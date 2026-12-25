@@ -15,6 +15,9 @@ PATH (the real kit is copied to tmp_path, its preflight replaced by a stub):
 * :current, :previous and every image a container uses are kept, third-party images too;
 * a prune that fails warns and never fails the deploy;
 * the daily disk check watches the containerd root as well.
+
+R9-382: the voice host's bin/deploy_voice.sh has the same guard and the same prune, for its
+own images only (open-persona/voice, open-persona/livekit).
 """
 
 from __future__ import annotations
@@ -71,7 +74,18 @@ case "${name}" in
       *pcent*) echo Use%; echo "$(f pcent)%" ;;
     esac
     exit 0 ;;
-  curl) [ -e "${STUB_DIR}/curl_fails" ] && exit 7; exit 0 ;;
+  curl)
+    [ -e "${STUB_DIR}/curl_fails" ] && exit 7
+    # The voice host: voice answers 401, livekit 200; voice_fails, livekit_fails: no answer.
+    case "$*" in
+      *127.0.0.1:8001*) [ -e "${STUB_DIR}/voice_fails" ] && { printf 000; exit 7; }; printf 401 ;;
+      *127.0.0.1:7880*) [ -e "${STUB_DIR}/livekit_fails" ] && exit 7 ;;
+      *http_code*/v1/voices*) printf 401 ;;
+      *http_code*) printf 200 ;;
+    esac
+    exit 0 ;;
+  ip) echo "9: opvoice inet 10.213.0.2/24 scope global opvoice"; exit 0 ;;
+  timeout) exit 0 ;;
   git) echo abc1234; exit 0 ;;
   sudo|sleep) exit 0 ;;
 esac
@@ -105,7 +119,13 @@ case "$1" in
             retag "sha256:build${n}" open-persona/api:current
           fi
           exit 0 ;;
-        ps) echo cid-api; exit 0 ;;
+        ps)
+          case "$*" in
+            *" -q voice") echo cid-voice ;;
+            *" -q livekit") echo cid-livekit ;;
+            *) echo cid-api ;;
+          esac
+          exit 0 ;;
         exec)
           case "$*" in
             *pg_tables*) echo 7 ;;
@@ -113,7 +133,8 @@ case "$1" in
             *pg_dump*) echo dump ;;
           esac
           exit 0 ;;
-        up|run) exit 0 ;;
+        run) case "$*" in *alembic_version*) echo 099_head ;; esac; exit 0 ;;
+        up) exit 0 ;;
       esac
     done
     exit 0 ;;
@@ -175,6 +196,28 @@ cid-pg sha256:fff
 cid-old sha256:ccc
 """
 
+# The voice host: V and L serve, v04 is an old untagged build, v05 one a container still
+# holds, and the core's image, an untagged core build and a third party's are not its own.
+VOICE_IMAGES = """\
+sha256:v00 open-persona/voice:current open-persona-voice
+sha256:v01 open-persona/voice:previous open-persona-voice
+sha256:l00 open-persona/livekit:current open-persona-voice
+sha256:l01 open-persona/livekit:previous open-persona-voice
+sha256:v03 open-persona/voice:r9-1 open-persona-voice
+sha256:l03 open-persona/livekit:v1.9 open-persona-voice
+sha256:v04 <none>:<none> open-persona-voice
+sha256:v05 <none>:<none> open-persona-voice
+sha256:a01 open-persona/api:r9-1 open-persona
+sha256:a02 <none>:<none> open-persona
+sha256:ggg caddy:2.10.2 -
+sha256:hhh <none>:<none> -
+"""
+VOICE_CONTAINERS = """\
+cid-voice sha256:v00
+cid-livekit sha256:l00
+cid-old sha256:v05
+"""
+
 
 def _bash() -> str:
     bash = shutil.which("bash")
@@ -185,7 +228,8 @@ def _bash() -> str:
 
 def _host(tmp_path: Path, *, avail: int = 40, containerd: bool = True) -> dict[str, Path]:
     """A fake host under tmp_path: the kit, the stubs and a containerd config."""
-    kit = tmp_path / "kit"
+    # Two levels down, as in the repo: deploy_voice.sh reads the migrations from there.
+    kit = tmp_path / "deploy" / "server"
     shutil.copytree(KIT, kit)
     (kit / "bin" / "preflight.sh").write_text(_PREFLIGHT_STUB, encoding="utf-8")
     stubs = tmp_path / "stubs"
@@ -248,10 +292,10 @@ def _env(host: dict[str, Path], **extra: str) -> dict[str, str]:
 
 
 def _deploy(
-    host: dict[str, Path], *args: str, **extra: str
+    host: dict[str, Path], *args: str, script: str = "deploy.sh", **extra: str
 ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     result = subprocess.run(
-        [_bash(), str(host["kit"] / "bin" / "deploy.sh"), *args],
+        [_bash(), str(host["kit"] / "bin" / script), *args],
         capture_output=True,
         text=True,
         check=False,
@@ -507,6 +551,88 @@ def test_skip_build_never_runs_the_guard_and_still_prunes_after_the_swap(tmp_pat
     assert result.returncode == 0, result.stderr
     assert _builds(calls) == []
     assert "sha256:ddd" in _removed(calls)
+
+
+def _voice_host(tmp_path: Path, *, avail: int = 40) -> dict[str, Path]:
+    """The fake host as the voice VM: its images, containers, preflight, link and schema."""
+    host = _host(tmp_path, avail=avail)
+    (host["kit"] / "bin" / "preflight_voice.sh").write_text(_PREFLIGHT_STUB, encoding="utf-8")
+    for tool in ("ip", "timeout"):
+        (host["stubs"] / tool).symlink_to(host["stubs"] / "stub")
+    versions = tmp_path / "packages" / "api" / "alembic" / "versions"
+    versions.mkdir(parents=True)
+    (versions / "099_head.py").write_text(
+        'revision = "099_head"\ndown_revision = "098"\n', encoding="utf-8"
+    )
+    (host["state"] / "images").write_text(VOICE_IMAGES, encoding="utf-8")
+    (host["state"] / "containers").write_text(VOICE_CONTAINERS, encoding="utf-8")
+    return host
+
+
+def _deploy_voice(
+    host: dict[str, Path], *args: str
+) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    return _deploy(host, *args, script="deploy_voice.sh", OP_HOST_PROFILE="azure")
+
+
+def test_the_voice_deploy_refuses_a_build_below_the_threshold(tmp_path: Path) -> None:
+    host = _voice_host(tmp_path, avail=6)
+    (host["state"] / "avail_after").write_text("8\n", encoding="utf-8")
+    result, calls = _deploy_voice(host)
+    assert result.returncode == 1, result.stderr
+    assert _builds(calls) == []
+    assert "sha256:v04" in _removed(calls), "it tried the safe prune once"
+    assert "deploy_voice: FAILED: only 8 GB free" in result.stderr
+    assert "Nothing was built or restarted" in result.stderr
+
+
+def test_a_good_voice_deploy_removes_only_its_own_old_images(tmp_path: Path) -> None:
+    host = _voice_host(tmp_path)
+    result, calls = _deploy_voice(host)
+    assert result.returncode == 0, result.stderr
+    build = _builds(calls)[0]
+    assert _first(calls, "df ") < build, "measured before the build"
+    up = _first(calls, "up -d --remove-orphans")
+    livekit = max(i for i, c in enumerate(calls) if "http://127.0.0.1:7880/" in c)
+    assert _first(calls, "docker image rm") > livekit > up > build, "after the new ones answer"
+    assert _first(calls, "docker builder prune -a -f") > livekit
+    assert sorted(_removed(calls)) == [
+        "open-persona/livekit:v1.9",
+        "open-persona/voice:r9-1",
+        "sha256:v04",
+    ], "not :current, :previous, one in use, the core's, or a third party's"
+
+
+@pytest.mark.parametrize("fails", ["build_fails", "voice_fails", "livekit_fails"])
+def test_a_failed_voice_deploy_removes_nothing(tmp_path: Path, fails: str) -> None:
+    host = _voice_host(tmp_path)
+    (host["state"] / fails).touch()
+    result, calls = _deploy_voice(host)
+    assert result.returncode == 1
+    assert _removed(calls) == []
+    assert not [c for c in calls if c.startswith("docker builder prune")]
+
+
+@pytest.mark.parametrize(("broken", "works"), [("voice", "livekit"), ("livekit", "voice")])
+def test_a_voice_service_that_does_not_answer_is_no_rollback(
+    tmp_path: Path, broken: str, works: str
+) -> None:
+    """After a failed swap the running image is the broken build: tagging it :previous would
+    untag the last good one, and the prune would then remove it."""
+    host = _voice_host(tmp_path)
+    (host["state"] / f"{broken}_fails").touch()
+    result, calls = _deploy_voice(host)
+    tagged = [c.split()[-1] for c in calls if c.startswith("docker image tag")]
+    assert tagged == [f"open-persona/{works}:previous"]
+    assert f"keeping the existing open-persona/{broken}:previous" in result.stderr
+
+
+def test_a_voice_restart_without_a_build_needs_no_space(tmp_path: Path) -> None:
+    host = _voice_host(tmp_path, avail=1)
+    result, calls = _deploy_voice(host, "--skip-build")
+    assert result.returncode == 0, result.stderr
+    assert _builds(calls) == []
+    assert "sha256:v04" in _removed(calls)
 
 
 def _with_images(host: dict[str, Path], extra: str) -> None:

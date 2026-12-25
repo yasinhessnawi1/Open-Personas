@@ -38,7 +38,7 @@ export type AttachedDoc = {
   filename: string;
   format: string;
   size_bytes: number | null;
-  strategy?: "whole_inject" | "retrieval" | "vision_handoff";
+  pages_without_text?: string | null;
 };
 
 type Patch = (fn: (a: ChatMessageView) => ChatMessageView) => void;

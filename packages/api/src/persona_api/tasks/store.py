@@ -50,6 +50,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from persona_api.db.engine import rls_connection
 from persona_api.db.models import audit_log as audit_log_t
+from persona_api.db.models import event_triggers as event_triggers_t
 from persona_api.db.models import task_checkpoints as checkpoints_t
 from persona_api.db.models import tasks as tasks_t
 from persona_api.services import audit_service
@@ -78,7 +79,8 @@ __all__ = ["STUCK_AUDIT_ACTION", "CheckpointStore", "TaskStore"]
 
 _log = get_logger("api.tasks.store")
 
-#: The audit action a stuck park writes (R9-219): which dead job it parked on, at which head.
+#: The audit action a stuck park writes (R9-219): which dead job it parked on, at which head,
+#: or a null job when no job died and trying again cannot help (R9-294).
 #: The revival sweep reads it when the dead job's own key no longer matches the head, which
 #: is what a leg leaves behind when it appended its checkpoint and then kept failing.
 STUCK_AUDIT_ACTION = "task.stuck"
@@ -118,6 +120,21 @@ class TaskStore:
         if row is None:
             raise TaskNotFoundError("task not found", context={"task_id": task_id})
         return row_to_task(row)
+
+    def went_on_after(self, owner_id: str, task_id: str, *, job_id: str) -> bool:
+        """Whether a newer leg was queued for the task after this one of its leg jobs."""
+        from persona_api.tasks.live_legs import latest_legs
+
+        latest = latest_legs(self._engine, owner_id, [task_id]).get(task_id)
+        return latest is not None and latest.id != job_id
+
+    def watches_events(self, owner_id: str, task_id: str) -> bool:
+        """Whether an event trigger, paused or not, belongs to the task (a standing watch)."""
+        with rls_connection(self._engine, owner_id) as conn:
+            found = conn.execute(
+                select(event_triggers_t.c.id).where(event_triggers_t.c.task_id == task_id).limit(1)
+            ).first()
+        return found is not None
 
     def list_for_owner(self, owner_id: str) -> list[Task]:
         """All of the owner's tasks, newest first.
@@ -247,8 +264,10 @@ class TaskStore:
         )
         return True
 
-    def record_stuck(self, owner_id: str, task_id: str, *, head: str, job_id: str) -> None:
+    def record_stuck(self, owner_id: str, task_id: str, *, head: str, job_id: str | None) -> None:
         """Record that a stuck park parked on dead job ``job_id`` at head ``head`` (R9-219).
+
+        ``job_id`` is ``None`` when the park has no dead job behind it (R9-294).
 
         Written on the owner's scope explicitly: the dead-leg sweep runs with no ambient
         tenant, so the audit service's ambient-scope write would be refused by RLS and
@@ -449,6 +468,11 @@ class CheckpointStore:
     ) -> None:
         self._engine = engine
         self._budget = token_budget
+
+    @property
+    def token_budget(self) -> int:
+        """What :meth:`append` lets a checkpoint hold, for a writer that must fit in it."""
+        return self._budget
 
     # --- reads (CQS) --------------------------------------------------------
 

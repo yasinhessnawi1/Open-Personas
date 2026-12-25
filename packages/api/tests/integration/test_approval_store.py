@@ -246,6 +246,38 @@ def test_consumed_terminal_after_approve(migrated_engine: Engine, app_engine: En
     assert again is None
 
 
+def test_only_an_approval_cut_off_in_the_middle_is_listed_as_started(
+    migrated_engine: Engine, app_engine: Engine
+) -> None:
+    """R9-417: approved and never used up, with the moment of the yes, for its owner alone."""
+    _seed(migrated_engine, "user_a", "persona_a", "t1")
+    _seed(migrated_engine, "user_b", "persona_b", "t2")
+    store = ApprovalStore(app_engine)
+    store.create_proposal(_proposal(pid="p1", owner="user_a", task="t1", persona="persona_a"))
+    assert store.list_started_for_task("user_a", "t1") == []
+
+    approved_at = datetime.now(UTC)
+    store.transition_proposal(
+        "user_a",
+        "p1",
+        expected=ProposalStatus.PENDING,
+        new=ProposalStatus.APPROVED,
+        now=approved_at,
+    )
+    started = store.list_started_for_task("user_a", "t1")
+    assert [(p.proposal_id, at) for p, at in started] == [("p1", approved_at)]
+    assert store.list_started_for_task("user_b", "t1") == []
+
+    store.transition_proposal(
+        "user_a",
+        "p1",
+        expected=ProposalStatus.APPROVED,
+        new=ProposalStatus.CONSUMED,
+        now=datetime.now(UTC),
+    )
+    assert store.list_started_for_task("user_a", "t1") == []
+
+
 # --- decisions (append-only audit trail) + RLS ------------------------------
 
 

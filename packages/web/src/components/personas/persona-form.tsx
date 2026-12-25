@@ -650,7 +650,7 @@ function ListEditor({
                 type="button"
                 aria-label="remove"
                 onClick={() => onChange(items.filter((_, j) => j !== i))}
-                className="mt-1 grid size-6 shrink-0 place-items-center rounded text-muted-foreground opacity-50 transition-opacity hover:text-destructive group-hover:opacity-100"
+                className="mt-1 grid size-6 shrink-0 place-items-center rounded text-muted-foreground opacity-50 transition-opacity hover:text-destructive group-hover:opacity-100 pointer-coarse:-my-1 pointer-coarse:size-11 pointer-coarse:opacity-100"
               >
                 <X className="size-3.5" aria-hidden="true" />
               </button>
@@ -758,7 +758,7 @@ function StoreRow({
           type="button"
           aria-label={removeLabel}
           onClick={onRemove}
-          className="mt-1 grid size-6 shrink-0 place-items-center rounded text-muted-foreground opacity-0 transition-opacity hover:text-destructive focus-visible:opacity-100 group-hover:opacity-100"
+          className="reveal-on-hover mt-1 grid size-6 shrink-0 place-items-center rounded text-muted-foreground hover:text-destructive pointer-coarse:-my-1 pointer-coarse:size-11"
         >
           <X className="size-3.5" aria-hidden="true" />
         </button>

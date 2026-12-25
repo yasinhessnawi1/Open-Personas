@@ -55,7 +55,7 @@ from persona_api.services.turn_log_writer import PostgresTurnLogWriter
 from persona_api.services.verb_service_composition import build_conversational_verb_services
 from persona_connectors.composition import build_reply_runner
 from persona_runtime.tier import TierConfig, TierRegistry
-from sqlalchemy import insert
+from sqlalchemy import create_engine, insert
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -152,7 +152,9 @@ def _connector_engine(tmp_path: Path) -> Engine:
     return engine
 
 
-def _build_connector_runner(config: APIConfig, engine: Engine) -> None:
+def _build_connector_runner(
+    config: APIConfig, engine: Engine, *, job_queue: JobQueue | None = None
+) -> None:
     """Compose the connector reply runner exactly as ``__main__._amain`` does.
 
     R9-081: the verb services are built here the same way the service entry builds
@@ -174,7 +176,7 @@ def _build_connector_runner(config: APIConfig, engine: Engine) -> None:
         api_config=config,
         credits_policy=build_credits_policy(config),
         gateway=build_stripe_gateway(config),
-        job_queue=JobQueue(engine),
+        job_queue=job_queue if job_queue is not None else JobQueue(engine),
         task_steering_service=TaskSteeringService(tasks=TaskControlMutator(engine)),
         task_reschedule_service=verb_services.reschedule,
         initiative_verb_service=verb_services.initiative,
@@ -225,13 +227,15 @@ def test_a_cloud_connector_turn_is_metered_like_a_cloud_web_turn(
     is the assertion that would have failed on the shipped code.
     """
     config = _config(tmp_path, edition=Edition.cloud)
-    _build_connector_runner(config, _connector_engine(tmp_path))
+    # Hosted queues live on Postgres. The engine never connects here.
+    hosted = JobQueue(create_engine("postgresql+psycopg://nobody@localhost/none"))
+    _build_connector_runner(config, _connector_engine(tmp_path), job_queue=hosted)
 
     assert len(recorder.calls) == 1, recorder.calls  # it went through the SHARED builder
     call = recorder.calls[0]
     assert call["credits_policy"] is not None
     assert isinstance(call["credits_policy"], MeteredCreditsPolicy)
-    assert call["job_queue"] is not None  # the turn-boundary synthesis enqueue, as in api
+    assert call["job_queue"] is hosted  # the turn-boundary synthesis enqueue, as in api
 
 
 def test_a_community_connector_turn_stays_unbilled(
@@ -250,6 +254,7 @@ def test_a_community_connector_turn_stays_unbilled(
     call = recorder.calls[0]
     assert isinstance(call["credits_policy"], UnlimitedCreditsPolicy)
     assert call["gateway"] is None  # no Stripe anywhere near a self-host install
+    assert call["job_queue"] is None  # SQLite: no worker would ever take the jobs (R9-469)
 
 
 def test_the_connector_wires_the_verbs_it_can_actually_apply(
