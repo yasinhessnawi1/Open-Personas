@@ -48,6 +48,15 @@ mirrors only the `persona-web`-touching surface.
 - **i18n**: `notifications.{run.*,persona.ready,personaFallback,lowBalance.*}` keys;
   server rows carry a locale-neutral `message_key` + `params`, resolved at render.
 
+### Fixed
+
+- **A message that could not be sent is kept and marked (R9-429)**: `useChat` marks both rows
+  of the pair `unsent` (`lib/chat/unsent.ts`), and Retry and Edit on it send it again with its
+  pictures and documents. A reload puts it back under the saved messages, unless the saved
+  messages show that it arrived after all. `regenerate` and `editAndRerun` run the reply or the
+  question that was pressed (`savedTailTarget`), and send nothing when that is no longer the
+  last one; they used to fall back to whatever was.
+
 ---
 
 ## [0.15.0]: 2026-06-07

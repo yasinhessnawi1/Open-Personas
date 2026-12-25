@@ -516,6 +516,13 @@ Per-spec entries are added by the close-out phase of each spec.
   the old answer before it checked whether a new one could start. With too many answers
   running at once, the refusal left an empty place for good. The old answer is now hidden in
   the same step that saves the new turn.
+- **A message that could not be sent stays yours, and Retry on it leaves older answers alone
+  (R9-429).** When a chat message did not go through (no connection, no credits left, too many
+  requests at once), Retry or Edit under it threw it away and replaced the answer before it,
+  which was charged again. Now the message says "Sending failed", and Retry or Edit sends it
+  again with its pictures and documents. It stays under the saved messages when the chat is
+  brought up to date. After a connection that broke off, the chat first looks whether the
+  message arrived, so it is not sent twice.
 - **A voice graph query that fails after its turn dropped it still says why (R9-324).** On a
   voice call the graph query runs beside the turn's store read and is dropped if it is not
   ready in time. A query already running when it was dropped, and that then failed, was

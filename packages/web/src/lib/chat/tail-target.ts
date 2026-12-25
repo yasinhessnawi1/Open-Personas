@@ -7,11 +7,14 @@
  * message list, so the retry/edit action-bar buttons render ONLY on the tail
  * — no branching of older history (a future tree-semantics feature).
  *
- * Pure + framework-free (no React) so it's directly unit-testable; chat-
- * window.tsx is the sole caller (its message-map loop uses these to decide
+ * Pure + framework-free (no React) so it's directly unit-testable. chat-
+ * window.tsx's message-map loop uses the first two to decide
  * whether to wire `onRetryMessage` / `onEditMessage` for each row, or pass
- * `undefined` — message-action-bar.tsx's existing "omit to hide" contract).
+ * `undefined`, by message-action-bar.tsx's existing "omit to hide" contract.
+ * use-chat.ts uses the third to find what was pressed in the saved conversation.
  */
+
+import { isOwnId } from "./unsent";
 
 export interface TailMessageLike {
   role: string;
@@ -41,4 +44,34 @@ export function isLastUserMessage(
     index === messages.length - 2 &&
     messages[messages.length - 1]?.role === "assistant"
   );
+}
+
+interface Message extends TailMessageLike {
+  id: string;
+  content: string;
+}
+
+/**
+ * The saved message a Retry (on a reply) or an Edit (on a question) is about.
+ * Undefined when it no longer ends the conversation, because another tab went on
+ * or the answer was already renewed: nothing is sent then (R9-429).
+ *
+ * A row this page added itself gets the server's id only at the next reload. It
+ * is the saved tail when that has the same question.
+ */
+export function savedTailTarget<T extends Message>(
+  saved: readonly T[],
+  shown: readonly Message[],
+  id: string,
+  role: "user" | "assistant",
+): T | undefined {
+  const isTail = role === "user" ? isLastUserMessage : isLastAssistantMessage;
+  const at = saved.findIndex((_, i) => isTail(saved, i));
+  const tail = saved[at];
+  if (!isOwnId(id)) return tail?.id === id ? tail : undefined;
+  const back = role === "user" ? 0 : 1;
+  const asked = shown[shown.findIndex((m) => m.id === id) - back]?.content;
+  return asked !== undefined && asked === saved[at - back]?.content
+    ? tail
+    : undefined;
 }

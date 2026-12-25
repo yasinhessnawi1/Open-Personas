@@ -3,7 +3,8 @@
 /**
  * R9-025a — the hover/focus message action bar: copy (both roles), retry
  * (persona messages — R9-025 leg C: a REAL server-side regenerate, see
- * use-chat.ts's `regenerate`), read aloud (persona messages — plays the
+ * use-chat.ts's `regenerate`; R9-429: also a user message that was not sent),
+ * read aloud (persona messages: plays the
  * persona's REAL voice via the api TTS proxy). R9-025 leg C also adds edit
  * (user messages — opens the inline edit form owned by message-element.tsx's
  * `UserMessage`). Visible on hover/focus of the message row (the parent
@@ -46,7 +47,7 @@ export interface MessageActionBarProps {
   messageRole: "user" | "persona";
   /** The message's raw text (markdown source) — copy target + read-aloud input. */
   content: string;
-  /** Persona role only. Omit to hide the retry button (e.g. no seam wired, or not the tail message). */
+  /** Omit to hide the retry button (e.g. no seam wired, not the tail reply, or a message that was sent). */
   onRetry?: () => void;
   retryDisabled?: boolean;
   /**
@@ -96,7 +97,7 @@ export function MessageActionBar({
       {messageRole === "user" && onEdit ? (
         <EditButton onEdit={onEdit} disabled={!!editDisabled} />
       ) : null}
-      {messageRole === "persona" && onRetry ? (
+      {onRetry ? (
         <RetryButton onRetry={onRetry} disabled={!!retryDisabled} />
       ) : null}
       {messageRole === "persona" && personaId ? (

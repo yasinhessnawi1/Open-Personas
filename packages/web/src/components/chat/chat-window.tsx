@@ -424,13 +424,15 @@ export function ChatWindow({
                     onRetryMessage={
                       // R9-316 / ASK-50: no retry on a delivered-but-unsaved
                       // answer; the user has it, and a retry is charged again.
-                      isLastAssistantMessage(messages, i) && retryAllowed
+                      // R9-429: an unsent message is sent again.
+                      m.unsent ||
+                      (isLastAssistantMessage(messages, i) && retryAllowed)
                         ? handleRetryMessage
                         : undefined
                     }
                     retryDisabled={streaming}
                     onEditMessage={
-                      isLastUserMessage(messages, i)
+                      m.unsent || isLastUserMessage(messages, i)
                         ? handleEditMessage
                         : undefined
                     }

@@ -1,6 +1,6 @@
 /**
  * R9-316 / ASK-50: <ChatWindow> after a turn's stream ended with an `error`
- * frame.
+ * frame, and (R9-429) after a message that could not be sent.
  *
  * A delivered-but-unsaved turn (`turn_unsaved`) keeps its streamed reply, shows
  * the delivered notice under it, and offers no Retry on that reply: a retry is
@@ -8,11 +8,12 @@
  * keeps the generic error line and the Retry. `useChat` is mocked so the window
  * is driven straight from the hook's state.
  */
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { NextIntlClientProvider } from "next-intl";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import messages from "@/i18n/messages/en.json";
 import type { TurnError } from "@/lib/chat/turn-error";
+import type { ChatMessageView } from "./message-element";
 
 vi.mock("@clerk/nextjs", () => ({
   useAuth: () => ({ getToken: () => Promise.resolve("test-token") }),
@@ -65,15 +66,20 @@ vi.mock("./mic-dictation", () => ({ MicDictation: () => null }));
 interface ChatState {
   error: boolean;
   turnError: TurnError | null;
+  /** What could not be sent, under the saved turn. */
+  unsent?: ChatMessageView[];
 }
 
 const chatState: ChatState = { error: false, turnError: null };
+const regenerate = vi.fn();
+const editAndRerun = vi.fn();
 
 vi.mock("@/lib/hooks/use-chat", () => ({
   useChat: () => ({
     messages: [
       { id: "u1", role: "user", content: "hello" },
       { id: "m1", role: "assistant", content: "the whole answer" },
+      ...(chatState.unsent ?? []),
     ],
     streaming: false,
     error: chatState.error,
@@ -82,8 +88,8 @@ vi.mock("@/lib/hooks/use-chat", () => ({
     reload: vi.fn(),
     reattach: vi.fn(),
     respondToProactive: vi.fn(),
-    regenerate: vi.fn(),
-    editAndRerun: vi.fn(),
+    regenerate,
+    editAndRerun,
   }),
 }));
 
@@ -93,8 +99,7 @@ const UNSAVED_MESSAGE =
   "The answer above was delivered, but it could not be saved to this conversation, so there is no need to send it again.";
 
 function renderWindow(state: ChatState) {
-  chatState.error = state.error;
-  chatState.turnError = state.turnError;
+  Object.assign(chatState, { unsent: undefined }, state);
   return render(
     <NextIntlClientProvider locale="en" messages={messages}>
       <ChatWindow
@@ -148,5 +153,41 @@ describe("ChatWindow: the turn_unsaved error frame", () => {
 
     expect(screen.queryByText(messages.chat.error)).toBeNull();
     expect(retryButton()).not.toBeNull();
+  });
+});
+
+describe("ChatWindow: a message that could not be sent (R9-429)", () => {
+  const unsent = {};
+  const failed: ChatState = {
+    error: true,
+    turnError: null,
+    unsent: [
+      { id: "own-q", role: "user", content: "typed", unsent },
+      { id: "own-a", role: "assistant", content: "", unsent },
+    ],
+  };
+
+  it("is marked, and has the only Retry", () => {
+    const { container } = renderWindow(failed);
+
+    expect(screen.getByText(messages.chat.unsent)).toBeTruthy();
+    // Its empty answer is not shown as a card of its own.
+    expect(container.querySelectorAll('[data-role="persona"]')).toHaveLength(1);
+    fireEvent.click(
+      screen.getByRole("button", { name: messages.chat.actions.retry }),
+    );
+    expect(regenerate).toHaveBeenCalledWith("own-q");
+  });
+
+  it("has the only Edit, which hands over the new words", () => {
+    renderWindow(failed);
+
+    const { edit, editSave } = messages.chat.actions;
+    fireEvent.click(screen.getByRole("button", { name: edit }));
+    fireEvent.change(screen.getByRole("textbox", { name: edit }), {
+      target: { value: "typed better" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: editSave }));
+    expect(editAndRerun).toHaveBeenCalledWith("own-q", "typed better");
   });
 });

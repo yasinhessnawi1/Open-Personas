@@ -1,0 +1,490 @@
+import { act, renderHook } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { persistedToView } from "@/lib/chat/reduce-chat-event";
+import { type AttachedDoc, type ImageRef, useChat } from "./use-chat";
+
+/**
+ * R9-429: a message that could not be sent is never lost, and Retry or Edit on
+ * it never touches an older answer. The fake server below keeps a conversation
+ * the way the real one does, so each test can say what became of a request.
+ */
+
+vi.mock("@clerk/nextjs", () => ({
+  useAuth: () => ({ getToken: () => Promise.resolve("test-jwt-token") }),
+}));
+
+interface Row {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  channel?: { edited_from: string };
+  streaming_status?: "running" | "complete";
+}
+
+/**
+ * What becomes of a request: answered, never there, there but its answer lost,
+ * or refused with a status.
+ */
+type Fate = "answered" | "unreachable" | "answer lost" | number;
+
+/** The saved conversation, and how many turns were ever saved. */
+let saved: Row[];
+let turns: number;
+/** What becomes of the next requests, in order; the rest is answered. */
+let fates: Fate[];
+/** Every request that asked for an answer, whether or not it arrived. */
+let asked: string[];
+let bodies: { content?: string; images?: ImageRef[] }[];
+/** The answer of a turn that runs in another tab. */
+let running: Row | null;
+let offline: boolean;
+/** Holds back what the next read of the conversation returns. */
+let heldRead: Promise<void> | null;
+/** Holds back the first look for a running answer. */
+let heldLook: Promise<void> | null;
+
+const originalFetch = globalThis.fetch;
+
+function save(words: string, channel?: Row["channel"]): Row[] {
+  turns += 1;
+  const turn: Row[] = [
+    { id: `u${turns}`, role: "user", content: words, channel },
+    {
+      id: `a${turns}`,
+      role: "assistant",
+      content: `answer to ${words}`,
+      streaming_status: "complete",
+    },
+  ];
+  saved = [...saved, ...turn];
+  return turn;
+}
+
+function json(value: unknown, status = 200): Response {
+  return new Response(JSON.stringify(value), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function stream(text: string): Response {
+  const frames = [
+    `event: chunk\ndata: ${JSON.stringify({ delta: text, is_final: false })}\n\n`,
+    `event: done\ndata: ${JSON.stringify({ tier: "mid", usage: {}, format_hints: {} })}\n\n`,
+  ];
+  return new Response(frames.join(""), {
+    headers: { "Content-Type": "text/event-stream" },
+  });
+}
+
+/** Ask for an answer. `run` does what the server does when it takes the request. */
+function ask(what: string, run: () => string): Response {
+  asked.push(what);
+  const fate = fates.shift() ?? "answered";
+  if (typeof fate === "number") return json({ error: "refused" }, fate);
+  if (fate === "unreachable") throw new TypeError("Failed to fetch");
+  const answer = run();
+  if (fate === "answer lost") throw new TypeError("Failed to fetch");
+  return stream(answer);
+}
+
+beforeEach(() => {
+  saved = [];
+  turns = 0;
+  save("first");
+  fates = [];
+  asked = [];
+  bodies = [];
+  running = null;
+  offline = false;
+  heldRead = null;
+  heldLook = null;
+  globalThis.fetch = vi.fn(
+    async (input: string | URL | Request, init?: RequestInit) => {
+      if (offline) throw new TypeError("Failed to fetch");
+      const url = input instanceof Request ? input.url : input.toString();
+      if (url.endsWith("/active-turn/events")) {
+        const answer = running;
+        running = null;
+        saved = saved.map((m) =>
+          m.id === answer?.id ? { ...m, streaming_status: "complete" } : m,
+        );
+        return stream("");
+      }
+      if (url.endsWith("/active-turn")) {
+        await heldLook;
+        return running
+          ? json({ message_id: running.id, content: running.content })
+          : json({ error: "turn_not_active" }, 404);
+      }
+      const [, id, action] = /\/messages\/([^/]+)\/(\w+)$/.exec(url) ?? [];
+      if (action === "regenerate") {
+        return ask(`regenerate ${id}`, () => {
+          saved = saved.map((m) =>
+            m.id === id ? { ...m, id: `${id}-new`, content: "new answer" } : m,
+          );
+          return "new answer";
+        });
+      }
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      if (action === "edit") {
+        return ask(`edit ${id} ${body.content}`, () => {
+          saved = saved.slice(
+            0,
+            saved.findIndex((m) => m.id === id),
+          );
+          return save(body.content, { edited_from: id })[1].content;
+        });
+      }
+      if (url.endsWith("/messages")) {
+        bodies.push(body);
+        return ask(`send ${body.content}`, () => save(body.content)[1].content);
+      }
+      const answer = json({ id: "conv_1", persona_id: "p", messages: saved });
+      await heldRead;
+      return answer;
+    },
+  ) as unknown as typeof fetch;
+});
+
+afterEach(() => {
+  globalThis.fetch = originalFetch;
+});
+
+/** Open the conversation as the page does, and wait until it is at rest. */
+async function openChat() {
+  const initial = saved.map((m) => persistedToView(m));
+  const { result } = renderHook(() => useChat("conv_1", initial, "p"));
+  await act(async () => {});
+  const last = () => {
+    const [question, reply] = result.current.messages.slice(-2);
+    return { question, reply };
+  };
+  return {
+    chat: result,
+    /** The words on screen, in order. */
+    words: () => result.current.messages.map((m) => m.content),
+    /** The last question and its answer. */
+    last,
+    send: (...message: Parameters<typeof result.current.send>) =>
+      act(async () => result.current.send(...message)),
+    retry: (id = last().reply.id) =>
+      act(async () => result.current.regenerate(id)),
+    edit: (words: string, id = last().question.id) =>
+      act(async () => result.current.editAndRerun(id, words)),
+    reload: () =>
+      act(async () => {
+        await result.current.reload();
+      }),
+  };
+}
+
+const FIRST = ["first", "answer to first"];
+
+describe("useChat: a message that could not be sent", () => {
+  it.each<Fate>(["unreachable", 402])(
+    "(%s) goes again on Retry, and the last answer is left alone",
+    async (fate) => {
+      const { chat, words, send, retry } = await openChat();
+      fates = [fate];
+      await send("typed");
+      expect(chat.current.error).toBe(true);
+      expect(words()).toEqual([...FIRST, "typed", ""]);
+
+      await retry();
+      expect(asked).toEqual(["send typed", "send typed"]);
+      expect(words()).toEqual([...FIRST, "typed", "answer to typed"]);
+      expect(chat.current.error).toBe(false);
+      expect(chat.current.messages.some((m) => m.unsent)).toBe(false);
+    },
+  );
+
+  it.each<Fate>(["unreachable", 402])(
+    "(%s) goes again with other words on Edit",
+    async (fate) => {
+      const { words, send, edit } = await openChat();
+      fates = [fate];
+      await send("typed");
+      await edit(" typed better ");
+      expect(asked).toEqual(["send typed", "send typed better"]);
+      expect(words()).toEqual([
+        ...FIRST,
+        "typed better",
+        "answer to typed better",
+      ]);
+    },
+  );
+
+  it("goes again with its pictures and documents", async () => {
+    const { last, send, retry } = await openChat();
+    const image: ImageRef = {
+      workspace_path: "uploads/a.png",
+      media_type: "image/png",
+    };
+    const document: AttachedDoc = {
+      doc_ref: "d1",
+      filename: "plan.pdf",
+      format: "pdf",
+      size_bytes: 10,
+    };
+    fates = [429];
+    await send("look", [image], [document]);
+    await retry(last().question.id);
+    expect(bodies).toEqual([
+      { content: "look", images: [image] },
+      { content: "look", images: [image] },
+    ]);
+    expect(last().question).toMatchObject({
+      images: [image],
+      documents: [document],
+    });
+  });
+
+  it("stays under the saved messages when the conversation is read again", async () => {
+    const { words, send, reload } = await openChat();
+    fates = [429, "unreachable"];
+    await send("one");
+    await send("two");
+    save("from another tab");
+    await reload();
+    expect(words()).toEqual([
+      ...FIRST,
+      "from another tab",
+      "answer to from another tab",
+      "one",
+      "",
+      "two",
+      "",
+    ]);
+  });
+
+  it.each<Fate>(["unreachable", 402])(
+    "(%s) goes once when Retry is pressed twice",
+    async (fate) => {
+      const { chat, last, send } = await openChat();
+      fates = [fate];
+      await send("typed");
+      const { id } = last().reply;
+      await act(async () => {
+        await Promise.all([
+          chat.current.regenerate(id),
+          chat.current.regenerate(id),
+        ]);
+      });
+      expect(asked).toEqual(["send typed", "send typed"]);
+    },
+  );
+
+  it("is kept when it is the first of a new conversation", async () => {
+    saved = [];
+    const { words, send, reload, retry } = await openChat();
+    fates = ["unreachable"];
+    await send("hello");
+    await reload();
+    expect(words()).toEqual(["hello", ""]);
+    await retry();
+    expect(words()).toEqual(["hello", "answer to hello"]);
+  });
+
+  it("waits for another tab's answer, which is shown meanwhile", async () => {
+    const { chat, words, send, retry } = await openChat();
+    running = save("from another tab")[1];
+    fates = [409];
+    await send("typed");
+    const others = [...FIRST, "from another tab", "answer to from another tab"];
+    expect(words()).toEqual([...others, "typed", ""]);
+    expect(chat.current.streaming).toBe(false);
+
+    await retry();
+    expect(words()).toEqual([...others, "typed", "answer to typed"]);
+  });
+
+  it("keeps its answer when it is sent while the page still looks for a running one", async () => {
+    let release = () => {};
+    heldLook = new Promise((resolve) => {
+      release = resolve;
+    });
+    const { chat, words } = await openChat();
+    running = { id: "a2", role: "assistant", content: "" };
+    await act(async () => {
+      const sending = chat.current.send("typed");
+      release();
+      await sending;
+    });
+    expect(words()).toEqual([...FIRST, "typed", "answer to typed"]);
+    expect(chat.current.messages).toHaveLength(4);
+  });
+
+  it("is not taken off the screen by an older read of the conversation", async () => {
+    const { chat, words, send } = await openChat();
+    let release = () => {};
+    heldRead = new Promise((resolve) => {
+      release = resolve;
+    });
+    let read: Promise<unknown> | undefined;
+    await act(async () => {
+      read = chat.current.reload();
+    });
+    await send("typed");
+    await act(async () => {
+      release();
+      await read;
+    });
+    expect(words()).toEqual([...FIRST, "typed", "answer to typed"]);
+  });
+});
+
+describe("useChat: a message that arrived although its answer was lost", () => {
+  it("is shown as it was saved, and not sent again", async () => {
+    const { chat, words, send } = await openChat();
+    fates = ["answer lost"];
+    await send("typed");
+    expect(asked).toEqual(["send typed"]);
+    expect(words()).toEqual([...FIRST, "typed", "answer to typed"]);
+    expect(chat.current.messages.map((m) => m.id)).toEqual(
+      saved.map((m) => m.id),
+    );
+    expect(chat.current.error).toBe(false);
+  });
+
+  it("is not sent again by Retry when it turned up later", async () => {
+    const { chat, words, send, retry } = await openChat();
+    fates = ["unreachable"];
+    await send("typed");
+    save("typed");
+    await retry();
+    expect(asked).toEqual(["send typed"]);
+    expect(words()).toEqual([...FIRST, "typed", "answer to typed"]);
+    expect(chat.current.error).toBe(false);
+  });
+
+  it("gets the new words of an Edit, instead of a second message", async () => {
+    const { words, send, edit } = await openChat();
+    fates = ["unreachable"];
+    await send("typed");
+    save("typed");
+    await edit("typed better");
+    expect(asked).toEqual(["send typed", "edit u2 typed better"]);
+    expect(words()).toEqual([
+      ...FIRST,
+      "typed better",
+      "answer to typed better",
+    ]);
+  });
+
+  it("is not sent while the server cannot be asked whether it has it", async () => {
+    const { chat, words, send, retry } = await openChat();
+    offline = true;
+    await send("typed");
+    await retry();
+    expect(asked).toEqual([]);
+    expect(words()).toEqual([...FIRST, "typed", ""]);
+    expect(chat.current.error).toBe(true);
+
+    offline = false;
+    await retry();
+    expect(asked).toEqual(["send typed"]);
+    expect(words()).toEqual([...FIRST, "typed", "answer to typed"]);
+  });
+});
+
+describe("useChat: Retry and Edit on a turn that was saved", () => {
+  it("renews the answer that has just come, once", async () => {
+    const { chat, last, words, send } = await openChat();
+    await send("typed");
+    const { id } = last().reply;
+    await act(async () => {
+      await Promise.all([
+        chat.current.regenerate(id),
+        chat.current.regenerate(id),
+      ]);
+    });
+    expect(asked).toEqual(["send typed", "regenerate a2"]);
+    expect(words()).toEqual([...FIRST, "typed", "new answer"]);
+  });
+
+  it("edits the question that has just been answered", async () => {
+    const { words, send, edit } = await openChat();
+    await send("typed");
+    await edit("typed better");
+    expect(asked).toEqual(["send typed", "edit u2 typed better"]);
+    expect(words()).toEqual([
+      ...FIRST,
+      "typed better",
+      "answer to typed better",
+    ]);
+  });
+
+  it("sends nothing when another tab went on, and shows that", async () => {
+    const { words, retry, edit } = await openChat();
+    save("from another tab");
+    const now = [...FIRST, "from another tab", "answer to from another tab"];
+    await retry("a1");
+    expect(words()).toEqual(now);
+
+    await edit("second thoughts", "u1");
+    expect(words()).toEqual([...now, "second thoughts", ""]);
+    expect(asked).toEqual([]);
+  });
+
+  it("does not renew an answer twice when the first new one was lost", async () => {
+    const { chat, words, retry } = await openChat();
+    fates = ["answer lost"];
+    await retry();
+    expect(words()).toEqual(["first", "new answer"]);
+    expect(chat.current.error).toBe(false);
+    expect(asked).toHaveLength(1);
+  });
+
+  it.each<Fate>(["unreachable", 429])(
+    "(%s) a Retry that fails puts the old answer back",
+    async (fate) => {
+      const { chat, words, retry } = await openChat();
+      fates = [fate];
+      await retry();
+      expect(words()).toEqual(FIRST);
+      expect(chat.current.error).toBe(true);
+    },
+  );
+
+  it.each<Fate>(["unreachable", 429])(
+    "(%s) an Edit that fails keeps the old answer and the new words",
+    async (fate) => {
+      const { chat, words, edit, retry } = await openChat();
+      fates = [fate];
+      await edit("second thoughts");
+      expect(words()).toEqual([...FIRST, "second thoughts", ""]);
+      expect(chat.current.error).toBe(true);
+
+      await retry();
+      expect(asked).toEqual([
+        "edit u1 second thoughts",
+        "edit u1 second thoughts",
+      ]);
+      expect(words()).toEqual(["second thoughts", "answer to second thoughts"]);
+    },
+  );
+
+  it("keeps the new words of an Edit made offline", async () => {
+    const { words, send, edit, reload, retry } = await openChat();
+    await send("typed");
+    offline = true;
+    await edit("typed better");
+    expect(words()).toEqual([
+      ...FIRST,
+      "typed",
+      "answer to typed",
+      "typed better",
+      "",
+    ]);
+
+    offline = false;
+    await reload();
+    await retry();
+    expect(words()).toEqual([
+      ...FIRST,
+      "typed better",
+      "answer to typed better",
+    ]);
+  });
+});

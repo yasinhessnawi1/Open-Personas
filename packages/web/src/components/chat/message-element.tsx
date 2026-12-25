@@ -55,6 +55,7 @@ import type { ActivityView } from "@/lib/activity";
 import type { OutputContent } from "@/lib/api/output-content";
 import type { HeldNoteKey } from "@/lib/approvals/held-note";
 import { stripToolCallMarkup } from "@/lib/chat/strip-tool-call-markup";
+import type { Unsent } from "@/lib/chat/unsent";
 import { operationFor, projectToolResult } from "@/lib/normalisers/_classify";
 import { personaIdentityStyle } from "@/lib/persona-identity";
 import type {
@@ -158,6 +159,8 @@ export interface MessageElementView {
    * live turns and on rows with no status.
    */
   streamingStatus?: string;
+  /** R9-429: set on both rows of a message that could not be sent, until it is. */
+  unsent?: Unsent;
   tools?: ToolEntry[];
   /** D-F2-15: ordered event log. When present, MessageElement renders interleaved. */
   events?: MessageEvent[];
@@ -247,7 +250,8 @@ interface MessageElementProps {
    * reply (see use-chat.ts's `regenerate`). Omit to hide the retry button
    * entirely (e.g. a read-only transcript viewer, or — per the v1
    * conversation-TAIL-only scope — this isn't the last assistant message; the
-   * caller, chat-window.tsx, only wires this for the tail).
+   * caller, chat-window.tsx, only wires this for the tail). On an unsent
+   * message it sends the message again (R9-429).
    */
   onRetryMessage?: (assistantMessageId: string) => void;
   /** Disable retry while a turn is active (mirrors the composer's own `sendBlocked`). */
@@ -295,9 +299,13 @@ export function MessageElement({
         className={className}
         onEditMessage={onEditMessage}
         editDisabled={editDisabled}
+        onRetryMessage={message.unsent ? onRetryMessage : undefined}
+        retryDisabled={retryDisabled}
       />
     );
   }
+  // An unsent message has no reply to show.
+  if (message.unsent) return null;
   return (
     <PersonaMessage
       message={message}
@@ -319,12 +327,16 @@ function UserMessage({
   className,
   onEditMessage,
   editDisabled,
+  onRetryMessage,
+  retryDisabled,
 }: {
   message: MessageElementView;
   persona: AvatarPersona;
   className?: string;
   onEditMessage?: (userMessageId: string, newContent: string) => void;
   editDisabled?: boolean;
+  onRetryMessage?: (messageId: string) => void;
+  retryDisabled?: boolean;
 }) {
   // F3 (T10) — attached images render INSIDE the bubble, above the text,
   // via AuthedImage (Bearer-fetched blob URLs per D-F3-X-image-serve-auth).
@@ -460,11 +472,25 @@ function UserMessage({
                 <span className="whitespace-pre-wrap">{message.content}</span>
               ) : null}
             </div>
+            {message.unsent ? (
+              <p
+                data-slot="message-unsent"
+                className="text-sm text-destructive"
+              >
+                {t("unsent")}
+              </p>
+            ) : null}
             <MessageActionBar
               messageRole="user"
               content={message.content}
               onEdit={onEditMessage ? startEdit : undefined}
               editDisabled={editDisabled}
+              onRetry={
+                onRetryMessage ? () => onRetryMessage(message.id) : undefined
+              }
+              retryDisabled={retryDisabled}
+              // What to do about it does not wait for a hover.
+              className={message.unsent ? "opacity-100" : undefined}
             />
           </>
         )}

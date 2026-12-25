@@ -288,16 +288,17 @@ describe("useChat: the delivered notice after a dropped stream", () => {
 });
 
 /**
- * PR #70 review: a request that never reached the server opened no turn, so
- * there is nothing saved to reconcile. Reloading would drop the user's
- * unsent message (the composer is already cleared) and could pin the previous
- * reply's delivered notice onto a message that was never sent.
+ * PR #70 review: a request that never reached the server opened no turn. The
+ * user's unsent message stays (the composer is already cleared), and the
+ * previous reply's delivered notice is not pinned onto it. R9-429: the saved
+ * conversation is read once, because the message may have arrived although its
+ * answer was lost; that read used to drop the message, so there was none.
  */
-describe("useChat: a request that never opened a turn is not reconciled", () => {
+describe("useChat: a request that never opened a turn", () => {
   let restore: () => void = () => {};
   afterEach(() => restore());
 
-  it("send keeps the unsent message and fetches nothing", async () => {
+  it("send keeps the unsent message and looks once whether it arrived", async () => {
     restore = installFetch({
       saved: [USER_ROW, DELIVERED_ROW],
       messages: [unreachable],
@@ -310,7 +311,7 @@ describe("useChat: a request that never opened a turn is not reconciled", () => 
       await result.current.send("my carefully typed question");
     });
 
-    expect(conversationGets).toBe(0);
+    expect(conversationGets).toBe(1);
     expect(
       result.current.messages.some(
         (m) => m.content === "my carefully typed question",
@@ -320,7 +321,7 @@ describe("useChat: a request that never opened a turn is not reconciled", () => 
     expect(result.current.turnError).toBeNull();
   });
 
-  it("regenerate fetches only its own up-front reload", async () => {
+  it("regenerate looks once whether it arrived, after its up-front reload", async () => {
     restore = installFetch({
       saved: [USER_ROW, FAILED_ROW],
       regenerate: [unreachable],
@@ -333,12 +334,12 @@ describe("useChat: a request that never opened a turn is not reconciled", () => 
       await result.current.regenerate("m1");
     });
 
-    expect(conversationGets).toBe(1);
+    expect(conversationGets).toBe(2);
     expect(result.current.error).toBe(true);
     expect(result.current.streaming).toBe(false);
   });
 
-  it("editAndRerun keeps the new wording and fetches only its up-front reload", async () => {
+  it("editAndRerun keeps the new wording, under the saved question", async () => {
     restore = installFetch({
       saved: [USER_ROW, FAILED_ROW],
       edit: [unreachable],
@@ -351,10 +352,14 @@ describe("useChat: a request that never opened a turn is not reconciled", () => 
       await result.current.editAndRerun("u1", "hello again");
     });
 
-    expect(conversationGets).toBe(1);
-    expect(result.current.messages.find((m) => m.id === "u1")?.content).toBe(
+    expect(conversationGets).toBe(2);
+    // The server still has the old question and its answer (R9-429).
+    expect(result.current.messages.map((m) => m.content)).toEqual([
+      "hello",
+      "partial",
       "hello again",
-    );
+      "",
+    ]);
     expect(result.current.error).toBe(true);
   });
 });
