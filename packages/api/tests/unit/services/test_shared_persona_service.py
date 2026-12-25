@@ -20,6 +20,7 @@ from persona_api.errors import (
 )
 from persona_api.services import persona_service
 from persona_api.services import shared_persona_service as service
+from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -38,7 +39,7 @@ from _shared_seed import (  # noqa: E402
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-    from sqlalchemy import Engine
+    from sqlalchemy import Connection, Engine
 
 
 @pytest.fixture
@@ -205,6 +206,24 @@ def test_an_invite_lets_one_person_in(engine: Engine) -> None:
     again = service.accept_invite(engine, token=token, user_id=MEMBER, member_name="Bo")
     assert again == copy_id
     assert service.look_at_invite(engine, token=token, user_id=MEMBER).already_joined
+
+
+def test_an_invite_somebody_else_used_a_moment_before_lets_nobody_in(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The other person's accept ends between this one's look at the token and its lock."""
+    token = _invite(engine)
+    lock_the_share = service._share_row  # noqa: SLF001
+
+    def after_the_other(conn: Connection, share_id: str, *, lock: bool = False) -> object:
+        conn.execute(text("DELETE FROM persona_share_invites"))
+        return lock_the_share(conn, share_id, lock=lock)
+
+    monkeypatch.setattr(service, "_share_row", after_the_other)
+    with pytest.raises(InviteInvalidError):
+        service.accept_invite(engine, token=token, user_id=OTHER, member_name="Cy")
+    assert service.list_shared_with(engine, user_id=OTHER) == []
+    assert _share(engine).members == []
 
 
 def test_a_member_does_not_use_up_somebody_elses_invite(engine: Engine) -> None:
