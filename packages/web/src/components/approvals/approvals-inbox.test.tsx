@@ -301,4 +301,21 @@ describe("ApprovalsInbox", () => {
     expect(document.body.textContent).toContain("kari@example.com");
     expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
   });
+
+  it("keeps the edits open when they did not go through (R9-431)", async () => {
+    api.decideApproval.mockRejectedValue(new Error("the server was down"));
+    const waiting = { to: "bjorn@example.com", body: "Hi" };
+    api.getApproval.mockResolvedValue(approval({ arguments: waiting }));
+    await approveChanged("Hi", "Dear landlord");
+
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+        "That didn't go through. Try again in a moment.",
+      ),
+    );
+    expect(screen.getByDisplayValue("Dear landlord")).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: "Approve with my changes" }),
+    ).toBeEnabled();
+  });
 });

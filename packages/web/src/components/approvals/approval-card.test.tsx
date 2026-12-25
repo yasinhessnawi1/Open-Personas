@@ -40,7 +40,7 @@ function renderCard(
   resolution: CardResolution | null = null,
   approval: ApprovalOut = APPROVAL,
 ) {
-  const onDecide = vi.fn();
+  const onDecide = vi.fn(async () => true);
   const utils = render(
     <NextIntlClientProvider locale="en" messages={messages}>
       <ApprovalCard
@@ -118,8 +118,8 @@ describe("ApprovalCard", () => {
     expect(document.body.textContent).not.toMatch(/re-confirm/i);
   });
 
-  it("sends the action as it stands on screen, edited or not (R9-431)", () => {
-    const { getByText, getByDisplayValue, onDecide } = renderCard();
+  it("sends the action as it stands on screen, edited or not (R9-431)", async () => {
+    const { getByText, getByDisplayValue, findByText, onDecide } = renderCard();
     fireEvent.click(getByText("Review the request"));
     fireEvent.click(getByText("Change"));
     fireEvent.click(getByText("Approve with my changes"));
@@ -129,7 +129,7 @@ describe("ApprovalCard", () => {
       edited_arguments: APPROVAL.arguments,
     });
 
-    fireEvent.click(getByText("Change"));
+    fireEvent.click(await findByText("Change")); // the answer arrived, so the editor closed
     fireEvent.change(getByDisplayValue("the deposit"), {
       target: { value: "Our deposit" },
     });

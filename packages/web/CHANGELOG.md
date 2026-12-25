@@ -77,7 +77,8 @@ mirrors only the `persona-web`-touching surface.
 - **Approving with changes says what happens (R9-431)**: the button is "Approve with my
   changes" with a hint about the changes that are asked again, and the card says "Approved
   with your edits." as soon as the server answers that it ran the edited version. After a lost answer to a change the inbox shows
-  the stored version, and locks the card while the record cannot be read.
+  the stored version, and locks the card while the record cannot be read. Edits that did not
+  go through stay open.
 
 ---
 

@@ -78,7 +78,8 @@ interface ApprovalCardProps {
   /** Its last answer got lost and the record could not be read, so this may be an old
    * version: the card says so and takes no answer. */
   unread?: boolean;
-  onDecide: (req: ApprovalDecisionRequest) => void;
+  /** Says whether the answer arrived. If it did not, the person's edits stay open. */
+  onDecide: (req: ApprovalDecisionRequest) => Promise<boolean>;
 }
 
 /** Render a value verbatim as TEXT — never HTML (a safety surface; React escapes strings). */
@@ -164,7 +165,7 @@ export function ApprovalCard({
     setModifying(true);
   }
 
-  function submitModify() {
+  async function submitModify() {
     // Send the edited payload; the resolver's floor decides materiality (material → re-confirm,
     // wording only → it runs now). The hint above the button says so (R9-431).
     const editedArgs: Record<string, JsonValue> = {};
@@ -185,8 +186,11 @@ export function ApprovalCard({
     }
     // Sent as it stands on screen, also when nothing was edited: the server compares it with
     // what it holds, so a card that is out of date never runs a version nobody saw.
-    onDecide({ decision: "modify", edited_arguments: editedArgs });
-    setModifying(false);
+    const arrived = await onDecide({
+      decision: "modify",
+      edited_arguments: editedArgs,
+    });
+    if (arrived) setModifying(false);
   }
 
   return (

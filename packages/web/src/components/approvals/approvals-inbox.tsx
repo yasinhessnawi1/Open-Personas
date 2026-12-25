@@ -90,6 +90,7 @@ export function ApprovalsInbox({
   // cannot be read, the card may show an old version, so it takes no answer until a read works.
   const settleLostAnswer = useCallback(
     async (proposalId: string, req: ApprovalDecisionRequest) => {
+      let arrived = false;
       try {
         const recorded = await getApproval(await getToken(), proposalId);
         setUnread((u) => ({ ...u, [proposalId]: false }));
@@ -98,10 +99,13 @@ export function ApprovalsInbox({
             a.proposal_id === proposalId ? recorded : a,
           ),
         );
-        if (recorded.status !== "pending") {
-          setResolutions((r) => ({ ...r, [proposalId]: null }));
-        } else if (holdsEdit(recorded, req)) {
-          setResolutions((r) => ({ ...r, [proposalId]: ASKED_AGAIN }));
+        const again = recorded.status === "pending" && holdsEdit(recorded, req);
+        arrived = recorded.status !== "pending" || again;
+        if (arrived) {
+          setResolutions((r) => ({
+            ...r,
+            [proposalId]: again ? ASKED_AGAIN : null,
+          }));
         } else {
           toast.error(t("decideFailed"));
         }
@@ -109,6 +113,7 @@ export function ApprovalsInbox({
         setUnread((u) => ({ ...u, [proposalId]: true }));
         toast.error(t("decideUnknown"));
       }
+      return arrived;
     },
     [getToken, toast, t],
   );
@@ -117,6 +122,7 @@ export function ApprovalsInbox({
     async (proposalId: string, req: ApprovalDecisionRequest) => {
       setBusy((b) => ({ ...b, [proposalId]: true }));
       let result: ApprovalDecisionResult | null = null;
+      let arrived = true;
       try {
         result = await decideApproval(await getToken(), proposalId, req);
         const { outcome, status, note } = result;
@@ -145,10 +151,12 @@ export function ApprovalsInbox({
         }
       } catch {
         // An answer that arrived stands. Only what the page reads after it failed then.
-        await (result === null ? settleLostAnswer(proposalId, req) : load());
+        if (result === null) arrived = await settleLostAnswer(proposalId, req);
+        else await load();
       } finally {
         setBusy((b) => ({ ...b, [proposalId]: false }));
       }
+      return arrived;
     },
     [getToken, load, settleLostAnswer],
   );
