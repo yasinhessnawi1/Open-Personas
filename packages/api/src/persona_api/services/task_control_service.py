@@ -239,9 +239,9 @@ def resume_task(
     user or on the clock only needs the overlay cleared: its own trigger resumes it. The chat
     verb and the route share this one function.
 
-    ``worker_gate`` (R9-353, the chat verb passes one, the route none) is asked only when the
-    resume would put a leg back. When it refuses, nothing changes: the task stays paused and
-    the outcome's note is the sentence the persona tells the user.
+    ``worker_gate`` (R9-353, R9-363: the chat verb and the route pass one) is asked only when
+    the resume would put a leg back. When it refuses, nothing changes: the task stays paused and
+    the outcome's note is the sentence the user is told.
     """
     from persona.tasks import is_terminal
 
@@ -294,7 +294,7 @@ def resume_task(
 def _worker_refusal(worker_gate: WorkerGate | None) -> str | None:
     """The gate's sentence when no live worker would run the leg about to be queued (R9-353).
 
-    ``None`` when no gate was passed (the routes) or the gate lets the work queue.
+    ``None`` when no gate was passed or the gate lets the work queue.
     """
     return worker_gate() if worker_gate is not None else None
 
@@ -409,9 +409,9 @@ def pickup_task(
     Rides the continuation's resume seam, so the resume key carries the retry suffix when the
     same head dead-lettered before (R9-130). A finished task is the durable truth, calmly.
 
-    ``worker_gate`` (R9-353, the chat's ``task_pickup`` tool and resume verb pass one, the
-    route none) is asked last, right before the leg would be queued; when it refuses, nothing
-    is queued or audited and the note is what the persona tells the user.
+    ``worker_gate`` (R9-353, R9-363: the chat's ``task_pickup`` tool and resume verb and the
+    route pass one) is asked last, right before the leg would be queued; when it refuses,
+    nothing is queued or audited and the note is what the user is told.
     """
     from persona.tasks import UserReply, is_terminal
 
@@ -438,7 +438,13 @@ def pickup_task(
 
 
 def reply_to_task(
-    engine: Engine, owner_id: str, task: Task, reply: str, *, now: datetime
+    engine: Engine,
+    owner_id: str,
+    task: Task,
+    reply: str,
+    *,
+    now: datetime,
+    worker_gate: WorkerGate | None = None,
 ) -> ControlOutcome:
     """Answer a task that waits on the user: the reply rides into its next leg (D-W1-4).
 
@@ -446,6 +452,9 @@ def reply_to_task(
     the task's head checkpoint and the task takes the budget pause, so Raise cap carries it
     on from the answer. A further reply before Raise cap is saved the same way, so nothing
     the user types is lost. A reply to a task the user paused is still refused (D-W1-10).
+
+    ``worker_gate`` (R9-363) is asked right before the leg would be queued, so a reply saved
+    at the cap never asks it. When it refuses, nothing changes: the question stays open.
 
     Raises:
         ApprovalPendingError: The task's wait is a pending approval; that is answered as an
@@ -474,6 +483,9 @@ def reply_to_task(
         return ControlOutcome(task=task, changed=False, note=why, owner_paused=owner_paused)
     if hold.reason(owner_id, task) is HoldReason.BUDGET:
         return _save_reply(engine, hold, owner_id, task, reply, now=now)
+    refusal = _worker_refusal(worker_gate)
+    if refusal is not None:
+        return ControlOutcome(task=task, changed=False, note=refusal)
     _continuation(engine).resume(owner_id, task.id, UserReply(reply=reply), now=now)
     _log.info("task replied to", task_id=task.id)
     return ControlOutcome(task=task, changed=True)
@@ -518,7 +530,13 @@ def _save_reply(
 
 
 def retry_task(
-    engine: Engine, owner_id: str, task: Task, *, now: datetime, queue: JobQueue | None = None
+    engine: Engine,
+    owner_id: str,
+    task: Task,
+    *,
+    now: datetime,
+    queue: JobQueue | None = None,
+    worker_gate: WorkerGate | None = None,
 ) -> ControlOutcome:
     """Run a finished task again as a NEW task with the same contract (Spec W1, T6).
 
@@ -527,6 +545,7 @@ def retry_task(
     composition the one-off door uses (``work_dispatch_service.dispatch_task``), so it gets
     its own runs, checkpoints and budget, and a persona deleted since the failure is refused
     with a sentence before anything is written. The old task stays as the record.
+    ``worker_gate`` (R9-363) refuses the same way when no live worker would run the new task.
     """
     import uuid
 
@@ -540,6 +559,9 @@ def retry_task(
     held, why, owner_paused = _blocked(engine, owner_id, task.model_copy(update={"paused": False}))
     if held:
         return ControlOutcome(task=task, changed=False, note=why, owner_paused=owner_paused)
+    refusal = _worker_refusal(worker_gate)
+    if refusal is not None:
+        return ControlOutcome(task=task, changed=False, note=refusal)
     successor = TaskEntity(
         id=f"task_{uuid.uuid4().hex}",
         owner_id=owner_id,

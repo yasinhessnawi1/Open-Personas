@@ -193,7 +193,7 @@ class ApprovalResolver:
         leg_worker_note: Callable[[], str | None] | None = None,
     ) -> None:
         self._hold = hold
-        # R9-358: asked only after an approved action ran and its next leg was queued; a note
+        # R9-358, R9-363: asked only after an answered approval's next leg was queued; a note
         # code when no live worker runs legs, else None. None here (every harness, and an
         # edition with the presence check off): nothing is asked.
         self._leg_worker_note = leg_worker_note
@@ -313,7 +313,7 @@ class ApprovalResolver:
         if resolved.outcome is DecisionType.MODIFY:
             return await self._handle_modify(owner_id, proposal, resolved, verbatim_reply, now)
         if resolved.outcome is DecisionType.DENY:
-            return self._deny_and_resume(owner_id, proposal, verbatim_reply, now)
+            return await self._deny_and_resume(owner_id, proposal, verbatim_reply, now)
         # CLARIFY — ask once more; the proposal stays pending (the floor caps this at one).
         await self._notifier.clarify(proposal)
         return ResolutionOutcome(outcome=DecisionType.CLARIFY, note="clarified")
@@ -423,7 +423,7 @@ class ApprovalResolver:
             note=note,
         )
 
-    def _deny_and_resume(
+    async def _deny_and_resume(
         self, owner_id: str, proposal: ActionProposal, reply: str, now: datetime
     ) -> ResolutionOutcome:
         """Denial is first-class: CAS-gate a one-time denial checkpoint + resume (leg adapts)."""
@@ -443,6 +443,10 @@ class ApprovalResolver:
             now=now,
         )
         resumed, note = self._resume_or_hold(owner_id, proposal.task_id, reply, now)
+        if resumed and await self._note_if_no_live_worker(proposal.task_id):
+            from persona_api.services.worker_gate import DECLINE_KEPT_NO_LIVE_WORKER
+
+            note = DECLINE_KEPT_NO_LIVE_WORKER  # R9-363: declined, so no action was done
         return ResolutionOutcome(outcome=DecisionType.DENY, resumed=resumed, note=note)
 
     def _resume_or_hold(
@@ -482,10 +486,10 @@ class ApprovalResolver:
         return True, ""
 
     async def _note_if_no_live_worker(self, task_id: str) -> str:
-        """The note for an approval whose leg was queued while no live worker runs legs (R9-358).
+        """The note for an answer whose leg was queued while no live worker runs legs (R9-358).
 
-        The action has run and the leg is queued by now, and neither is taken back: a worker
-        that comes back picks the leg up. This only decides whether the user is also told the
+        The decision is carried out and the leg is queued by now, and neither is taken back: a
+        worker that comes back picks the leg up. This only decides whether the user is also told the
         task carries on once background work is running again. A check that failed answers
         ``None`` (it logged its own warning), so nothing extra is said. The check is blocking,
         so it runs off the loop; anything it raises is logged and answered with no note, since

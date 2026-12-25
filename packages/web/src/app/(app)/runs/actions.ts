@@ -1,7 +1,7 @@
 "use server";
 
 import { redirect } from "next/navigation";
-import { unwrap } from "@/lib/api";
+import { type ApiErrorBody, unwrap } from "@/lib/api";
 import { serverApi } from "@/lib/api/server";
 
 /** One attached file as the hand-off dialog posts it (issue #16). */
@@ -47,19 +47,27 @@ function readAttachments(raw: FormDataEntryValue | null): AttachmentField[] {
  *
  * Issue #16: it also carries the files the person attached to the description, so the
  * persona opens them on its first leg instead of working from the sentence alone.
+ *
+ * R9-363: when no worker is running, the API refuses before it creates anything. That
+ * sentence is returned, so the dialog shows it and keeps what the person typed.
  */
-export async function startTask(formData: FormData) {
+export async function startTask(
+  formData: FormData,
+): Promise<string | undefined> {
   const personaId = String(formData.get("persona_id") ?? "").trim();
   const task = String(formData.get("task") ?? "").trim();
   if (!personaId || !task) return; // the form disables submit on empty input.
   const attachments = readAttachments(formData.get("attachments"));
   const api = await serverApi();
-  const dispatched = await unwrap(
-    await api.POST("/v1/personas/{persona_id}/runs", {
-      params: { path: { persona_id: personaId } },
-      body: { task, attachments },
-    }),
-  );
+  const result = await api.POST("/v1/personas/{persona_id}/runs", {
+    params: { path: { persona_id: personaId } },
+    body: { task, attachments },
+  });
+  const refused = result.error as ApiErrorBody | undefined;
+  if (refused?.error === "background_work_unavailable") {
+    return String(refused.detail);
+  }
+  const dispatched = await unwrap(result);
   // Spec W1 (D-W1-3): a one-off is an ad hoc task; its detail hosts the run as the worker
   // opens it, so the dialog lands there rather than on a run that does not exist yet.
   redirect(`/activity/tasks/${dispatched.task_id}`);

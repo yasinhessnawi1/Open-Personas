@@ -451,6 +451,11 @@ Per-spec entries are added by the close-out phase of each spec.
   in the last five minutes you are also told the action is done and the task will carry on
   once background work is running again. If the check fails, nothing extra is said. A
   declined approval and an ordinary message ask nothing, and nothing you pay changes.
+- **The task page says so when background work is not running (R9-363).** Starting a task,
+  answering its question, Resume, Pick up and Retry used to look done while no worker was
+  there to carry them out. Now nothing changes and you are told right away, with your text
+  still in its box. An approval you decline is kept, and you are told the task carries on once
+  background work is running again.
 - **In the web chat and on Telegram and the other connected channels, the persona tells you
   right away when background work cannot run (R9-353).** It used to confirm a task, book a
   one-off on your calendar, accept one of its own proposals, or pick up or resume a task

@@ -19,6 +19,7 @@ import pytest
 from loguru import logger
 from persona.jobs.worker_presence import (
     APPROVAL_DONE_NO_LIVE_WORKER_NOTE,
+    DECLINE_KEPT_NO_LIVE_WORKER_NOTE,
     NO_LIVE_WORKER_NOTE,
     PRESENCE_FRESHNESS_SECONDS,
     SEEN_RECENTLY_SQL,
@@ -190,7 +191,9 @@ def test_the_web_shows_the_sentence_kept_beside_the_other_outage_wording() -> No
     catalogue = json.loads(
         (repo / "packages/web/src/i18n/messages/en.json").read_text(encoding="utf-8")
     )
-    assert catalogue["approvals"]["held"]["heldNoWorker"] == APPROVAL_DONE_NO_LIVE_WORKER_NOTE
+    held = catalogue["approvals"]["held"]
+    assert held["heldNoWorker"] == APPROVAL_DONE_NO_LIVE_WORKER_NOTE
+    assert held["declinedNoWorker"] == DECLINE_KEPT_NO_LIVE_WORKER_NOTE
     assert chr(0x2014) not in APPROVAL_DONE_NO_LIVE_WORKER_NOTE
     assert chr(0x2013) not in APPROVAL_DONE_NO_LIVE_WORKER_NOTE
     assert "done" in APPROVAL_DONE_NO_LIVE_WORKER_NOTE
