@@ -77,6 +77,7 @@ __all__ = [
     "RunNotFoundError",
     "RunPersonaOwnerMismatchError",
     "ScheduleStateError",
+    "SubscriptionSyncError",
     "TurnAlreadyActiveError",
     "TurnNotActiveError",
     "TurnTargetInvalidError",
@@ -134,6 +135,14 @@ class BillingProviderUnavailableError(PersonaError):
 
     Nothing is charged when this is raised: the session was never created, so there is
     no partial state to reconcile.
+    """
+
+
+class SubscriptionSyncError(PersonaError):
+    """Raised when a Stripe webhook could not bring a subscription row up to date (R9-395).
+
+    Left to the 500 of an unmapped domain error on purpose: Stripe then delivers the event
+    again, so it is not lost.
     """
 
 
