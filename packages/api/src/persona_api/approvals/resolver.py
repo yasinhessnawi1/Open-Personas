@@ -107,10 +107,12 @@ class ExecutedAction:
     ``generate_image`` writes real bytes into the workspace, and before this the resolution
     checkpoint recorded only a sentence about it: the file existed and the task's pointer
     list did not know. Empty for the tools that produce only text, which is most of them.
+    ``failed`` says the action did not work; ``summary`` then tells the next leg why.
     """
 
     summary: str
     artifacts: tuple[PersistedArtifact, ...] = ()
+    failed: bool = False
 
 
 class ActionExecutor(Protocol):
@@ -141,10 +143,15 @@ class ApprovalNotifier(Protocol):
 
 @dataclass(frozen=True)
 class ResolutionOutcome:
-    """What a resolve did — enough for tests + observability without over-building."""
+    """What a resolve did: enough for tests + observability without over-building.
+
+    ``executed`` means the approved action was run, once. ``failed`` means it was run and did not
+    work, so nobody may be told that it did (R9-406).
+    """
 
     outcome: DecisionType | None  # the floor verdict; None on an idempotent no-op
     executed: bool = False
+    failed: bool = False
     executed_arguments: Mapping[str, JsonValue] | None = None
     resumed: bool = False
     note: str = ""
@@ -414,10 +421,12 @@ class ApprovalResolver:
             proposal_id=proposal.proposal_id,
             task_id=proposal.task_id,
             resumed=resumed,
+            failed=result.failed,
         )
         return ResolutionOutcome(
             outcome=DecisionType.APPROVE,
             executed=True,
+            failed=result.failed,
             executed_arguments=dict(exec_arguments),
             resumed=resumed,
             note=note,

@@ -128,6 +128,12 @@ export type MessageEvent =
  */
 export interface MessageElementView {
   id: string;
+  /**
+   * R9-405: the saved id of a reply streamed on this page, whose `id` is the page's own. Set
+   * for a question the persona asks back about an approval; the next message names it.
+   * Null for an answer that is being renewed: `id` is still that of the old one.
+   */
+  savedId?: string | null;
   role: string;
   content: string;
   tier?: string;
@@ -166,8 +172,9 @@ export interface MessageElementView {
   /**
    * R9-432: set on a question until the first frame of its answer, and on an edited
    * one until its turn ends: without a word, the server shows the old one again.
+   * `lastShown` is what goes with it (`Unsent`).
    */
-  sending?: boolean;
+  sending?: { lastShown?: string };
   tools?: ToolEntry[];
   /** D-F2-15: ordered event log. When present, MessageElement renders interleaved. */
   events?: MessageEvent[];

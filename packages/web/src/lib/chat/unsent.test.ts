@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { ChatMessageView } from "@/components/chat/message-element";
 import { ApiError } from "@/lib/api/client";
 import {
+  lastShownId,
   restoreWaiting,
   stillUnsent,
   type Unsent,
@@ -109,7 +110,7 @@ describe("restoreWaiting: a page that loads anew (R9-432)", () => {
 
   function onItsWay(id: string, content: string): ChatMessageView[] {
     const [sent, empty] = pair(id, content);
-    return [{ ...sent, sending: true }, empty];
+    return [{ ...sent, sending: {} }, empty];
   }
 
   it("brings back a message on its way as an unsent one", () => {
@@ -146,7 +147,7 @@ describe("restoreWaiting: a page that loads anew (R9-432)", () => {
 
   it("brings back an edit on its way under the message it was for", () => {
     const [first, answer] = old;
-    const kept = keep([{ ...first, content: "better", sending: true }, answer]);
+    const kept = keep([{ ...first, content: "better", sending: {} }, answer]);
     const back = restoreWaiting(old, kept);
     expect(words(back)).toEqual(["ok", "better"]);
     expect(back.at(-1)?.unsent).toMatchObject({ edits: "s1" });
@@ -175,6 +176,38 @@ describe("restoreWaiting: a page that loads anew (R9-432)", () => {
       { id: "own-a", content: "look", images, unsent: {} },
     ]);
     expect(restoreWaiting(old, kept).at(-2)).toMatchObject({ images });
+  });
+});
+
+describe("lastShownId: what a yes is about (R9-405)", () => {
+  const answer = (id: string, more?: Partial<ChatMessageView>) =>
+    ({ ...reply(id), ...more }) as ChatMessageView;
+
+  it("is the persona's last message, whatever the person wrote since", () => {
+    const shown = [answer("s1"), answer("s2"), ...pair("a", "hi").slice(0, 1)];
+    expect(lastShownId(shown)).toBe("s2");
+    expect(lastShownId([])).toBeUndefined();
+  });
+
+  it("is not the empty reply of a message that was not sent", () => {
+    expect(lastShownId([answer("s1"), ...pair("a", "hi", {})])).toBe("s1");
+  });
+
+  it("is the saved id of a reply streamed here, and never the page's own", () => {
+    const own = answer("own-a-reply");
+    expect(lastShownId([answer("s1"), own])).toBeUndefined();
+    expect(lastShownId([answer("s1"), { ...own, savedId: "s2" }])).toBe("s2");
+  });
+
+  it("is unknown for an answer that was renewed and not read again", () => {
+    expect(lastShownId([answer("s1", { savedId: null })])).toBeUndefined();
+  });
+
+  it("stays with a message that is on its way, for the next page", () => {
+    const [sent, empty] = pair("a", "yes");
+    const sending = { lastShown: "s1" };
+    const [kept] = waitingMessages([answer("s1"), { ...sent, sending }, empty]);
+    expect(kept.unsent).toMatchObject({ maybeSaved: "yes", lastShown: "s1" });
   });
 });
 

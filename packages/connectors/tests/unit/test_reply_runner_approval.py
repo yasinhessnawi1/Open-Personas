@@ -30,6 +30,7 @@ from persona.tools import ActionCategory
 from persona_api.approvals import ApprovalStore, ExecutedAction
 from persona_api.config import APIConfig, Edition
 from persona_api.db.community import create_community_schema, ensure_owner, make_community_engine
+from persona_api.db.models import connector_conversations as connector_conversations_t
 from persona_api.db.models import conversations as conversations_t
 from persona_api.db.models import messages as messages_t
 from persona_api.db.models import personas as personas_t
@@ -74,6 +75,8 @@ class _Runtime:
     def __init__(self) -> None:
         self.asked: list[str] = []
         self.sent: list[dict[str, object]] = []
+        self.broken = False
+        self.writes_until: asyncio.Event | None = None
 
     async def build_conversation_loop(self, _persona_id: str) -> _Runtime:
         return self
@@ -82,6 +85,8 @@ class _Runtime:
         self, _conversation: object, user_message: str, *_a: object, **_k: object
     ) -> AsyncIterator[StreamChunk]:
         self.asked.append(user_message)
+        if self.writes_until is not None:
+            await self.writes_until.wait()
         yield StreamChunk(delta="Tomato soup.", is_final=True)
 
     def build_action_executor(self, _persona_id: str) -> _Runtime:
@@ -89,6 +94,8 @@ class _Runtime:
 
     async def execute(self, _tool: str, arguments: dict[str, object]) -> ExecutedAction:
         self.sent.append(dict(arguments))
+        if self.broken:
+            return ExecutedAction(summary="Execution failed: no such mailbox", failed=True)
         return ExecutedAction(summary="sent")
 
 
@@ -109,7 +116,11 @@ def engine(tmp_path: Path) -> Engine:
     ensure_owner(eng, owner_id=_OWNER, email="alice@example.com")
     now = datetime.now(UTC)
     with eng.begin() as conn:
-        conn.execute(insert(personas_t).values(id=_PERSONA, owner_id=_OWNER, yaml="name: Astrid"))
+        conn.execute(
+            insert(personas_t).values(
+                id=_PERSONA, owner_id=_OWNER, yaml="identity:\n  name: Astrid"
+            )
+        )
         conn.execute(insert(conversations_t).values(id=_CHAT, owner_id=_OWNER, persona_id=_PERSONA))
     task = Task(
         id="t1",
@@ -162,12 +173,14 @@ def runtime() -> _Runtime:
 
 
 @pytest.fixture
-def say(engine: Engine, runtime: _Runtime, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:  # noqa: ANN401
+def run_turn(
+    engine: Engine, runtime: _Runtime, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> Any:  # noqa: ANN401
     monkeypatch.setattr(approval_resolution_service, "EpisodicStore", _NoMemory)
     monkeypatch.setattr(JobQueue, "enqueue", lambda *_a, **_k: None)  # Postgres only
     monkeypatch.setattr(approval_resolution_service, "queued_leg_gate", lambda _engine: None)
     config = APIConfig(edition=Edition.community, audit_root=str(tmp_path / "audit"))
-    run_turn = build_reply_runner(
+    return build_reply_runner(
         runtime_factory=runtime,  # type: ignore[arg-type]
         rls_engine=engine,
         owner_scope=_owner_scope,
@@ -177,13 +190,14 @@ def say(engine: Engine, runtime: _Runtime, monkeypatch: pytest.MonkeyPatch, tmp_
         job_queue=None,
     )
 
-    def _say(text: str) -> str:
-        request = TurnRequest(
-            owner_id=_OWNER, conversation_id=_CHAT, persona_id=_PERSONA, text=text
-        )
-        return asyncio.run(run_turn(request))
 
-    return _say
+def _message(text: str) -> TurnRequest:
+    return TurnRequest(owner_id=_OWNER, conversation_id=_CHAT, persona_id=_PERSONA, text=text)
+
+
+@pytest.fixture
+def say(run_turn: Any) -> Any:  # noqa: ANN401
+    return lambda text: asyncio.run(run_turn(_message(text)))
 
 
 def _status(engine: Engine) -> ProposalStatus:
@@ -204,6 +218,103 @@ def test_a_yes_runs_the_action_once(engine: Engine, runtime: _Runtime, say: Any)
 
     assert runtime.sent == [{"to": "kari@example.com"}]
     assert runtime.asked == ["yes"]
+
+
+def test_a_yes_with_the_personas_name_in_front_counts(runtime: _Runtime, say: Any) -> None:  # noqa: ANN401
+    assert say("Astrid, yes") == "OK, I went ahead."
+    assert len(runtime.sent) == 1
+
+
+def test_an_action_that_failed_is_not_called_done(runtime: _Runtime, say: Any) -> None:  # noqa: ANN401
+    runtime.broken = True
+
+    assert say("yes") == "I tried, but it didn't work."
+    assert len(runtime.sent) == 1
+
+
+def _add_kai(engine: Engine) -> None:
+    """A second persona. It has its own conversation, and the person sees one chat."""
+    with engine.begin() as conn:
+        conn.execute(insert(personas_t).values(id="p_kai", owner_id=_OWNER, yaml="name: Kai"))
+        conn.execute(
+            insert(conversations_t).values(id="c_kai", owner_id=_OWNER, persona_id="p_kai")
+        )
+        for persona_id, conversation_id in ((_PERSONA, _CHAT), ("p_kai", "c_kai")):
+            conn.execute(
+                insert(connector_conversations_t).values(
+                    id=f"cc_{conversation_id}",
+                    owner_id=_OWNER,
+                    platform="telegram",
+                    channel_key="42",
+                    persona_id=persona_id,
+                    conversation_id=conversation_id,
+                )
+            )
+
+
+def test_another_persona_waiting_in_the_same_chat_makes_a_yes_unsure(
+    engine: Engine,
+    runtime: _Runtime,
+    say: Any,  # noqa: ANN401
+) -> None:
+    _add_kai(engine)
+    now = datetime.now(UTC)
+    TaskStore(engine).create(
+        Task(
+            id="t2",
+            owner_id=_OWNER,
+            persona_id="p_kai",
+            contract=Contract(goal="pay", bounds=ContractBounds(total_budget_micros=50_000)),
+            conversation_id="c_kai",
+            state=TaskState.WAITING,
+            wait_kind=WaitKind.ON_USER,
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    ApprovalStore(engine).create_proposal(
+        ActionProposal(
+            proposal_id="p2",
+            owner_id=_OWNER,
+            task_id="t2",
+            persona_id="p_kai",
+            categories=frozenset({ActionCategory.COMMUNICATE_AS_USER}),
+            tool_name="send_email",
+            arguments={"to": "ola@example.com"},
+            description="Send the invoice to Ola",
+            created_at=now,
+        )
+    )
+
+    answer = say("yes")
+
+    assert "send the email to Kari" in answer
+    assert "send the invoice to Ola" in answer
+    assert runtime.sent == []
+    assert _status(engine) is ProposalStatus.PENDING
+
+
+def test_a_yes_after_another_persona_spoke_in_the_same_chat_is_about_that(
+    engine: Engine,
+    runtime: _Runtime,
+    say: Any,  # noqa: ANN401
+) -> None:
+    _add_kai(engine)
+    with engine.begin() as conn:
+        conn.execute(
+            insert(messages_t).values(
+                id="m_kai",
+                conversation_id="c_kai",
+                role="assistant",
+                content="Shall I look for a cheaper flight?",
+                originated=True,
+                created_at=datetime.now(UTC),
+            )
+        )
+
+    assert say("yes") == "Tomato soup."
+    assert runtime.sent == []
+    assert _status(engine) is ProposalStatus.PENDING
 
 
 def test_a_no_refuses_it(engine: Engine, runtime: _Runtime, say: Any) -> None:  # noqa: ANN401
@@ -240,3 +351,20 @@ def test_a_person_in_crisis_gets_help_and_no_answer_is_counted(
     assert say("No. I want to die.") == safe_completion(None).chat_text
     assert _status(engine) is ProposalStatus.PENDING
     assert runtime.asked == []
+
+
+def test_a_person_in_crisis_does_not_wait_for_a_reply_still_being_written(
+    runtime: _Runtime,
+    run_turn: Any,  # noqa: ANN401
+) -> None:
+    async def _both() -> tuple[str, bool, str]:
+        runtime.writes_until = asyncio.Event()
+        first = asyncio.create_task(run_turn(_message("How do I cook rice?")))
+        while not runtime.asked:
+            await asyncio.sleep(0.01)
+        help_text = await asyncio.wait_for(run_turn(_message("I want to die")), timeout=20)
+        still_writing = not first.done()
+        runtime.writes_until.set()
+        return help_text, still_writing, await first
+
+    assert asyncio.run(_both()) == (safe_completion(None).chat_text, True, "Tomato soup.")

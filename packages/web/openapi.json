@@ -9590,13 +9590,25 @@
               }
             ],
             "title": "Images"
+          },
+          "last_message_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Message Id"
           }
         },
         "additionalProperties": false,
         "type": "object",
         "required": ["content"],
         "title": "PostMessageRequest",
-        "description": "Send a user message; the response streams over SSE (\u00a75.2).\n\n``channel`` is the optional connector passthrough (D-08-3) \u2014 null for the\nweb UI. The runtime ignores it in v0.1; the API just stores it on the\nmessage row and echoes ``format_hints`` on the ``done`` event.\n\n``images`` is the optional spec-13 multimodal extension (D-13-X-now option\nc, D-13-5): up to 4 :class:`ImageRef` per message. ``None`` (the default)\nkeeps the text-only path byte-for-byte unchanged. An empty list is\nequivalent to ``None`` semantically but rejected as a validation error so\ncallers don't accidentally send ``images=[]`` and skip the cap check; pass\n``None`` or omit the field.\n\nThe cap is enforced via :class:`Field`'s built-in ``min_length`` /\n``max_length`` (D-13-5) so the failure surfaces as a structured\n``too_long`` / ``too_short`` Pydantic v2 error \u2014 JSON-serialisable through\nthe API's ``_request_422`` handler in :mod:`persona_api.errors` (a custom\n``field_validator`` would attach a raw :class:`ValueError` to ``ctx`` and\nbreak the response body's ``json.dumps``)."
+        "description": "Send a user message; the response streams over SSE (\u00a75.2).\n\n``channel`` is the optional connector passthrough (D-08-3) \u2014 null for the\nweb UI. The runtime ignores it in v0.1; the API just stores it on the\nmessage row and echoes ``format_hints`` on the ``done`` event.\n\n``images`` is the optional spec-13 multimodal extension (D-13-X-now option\nc, D-13-5): up to 4 :class:`ImageRef` per message. ``None`` (the default)\nkeeps the text-only path byte-for-byte unchanged. An empty list is\nequivalent to ``None`` semantically but rejected as a validation error so\ncallers don't accidentally send ``images=[]`` and skip the cap check; pass\n``None`` or omit the field.\n\nThe cap is enforced via :class:`Field`'s built-in ``min_length`` /\n``max_length`` (D-13-5) so the failure surfaces as a structured\n``too_long`` / ``too_short`` Pydantic v2 error \u2014 JSON-serialisable through\nthe API's ``_request_422`` handler in :mod:`persona_api.errors` (a custom\n``field_validator`` would attach a raw :class:`ValueError` to ``ctx`` and\nbreak the response body's ``json.dumps``).\n\n``last_message_id`` is the last message of the persona on the page. A yes or no\ndecides an approval only when that is the question (R9-405). Without it the\npersona asks again."
       },
       "RecurrenceKind": {
         "type": "string",

@@ -14,6 +14,7 @@ import {
   type TurnError,
 } from "@/lib/chat/turn-error";
 import {
+  lastShownId,
   ownId,
   stillUnsent,
   type Unsent,
@@ -175,6 +176,13 @@ export function useChat(
   // How many turns this page has begun, so a reload can tell that one began
   // while it was reading.
   const turnsRef = useRef(0);
+  // R9-405: what the page shows now. `send` tells the server the last message of the persona
+  // on it, so a yes counts only for a question this page has shown. Not `messagesRef`,
+  // which is ahead of the page.
+  const shownRef = useRef<ChatMessageView[]>(initial);
+  useEffect(() => {
+    shownRef.current = messages;
+  }, [messages]);
   // Latest `reattach`, so `send`'s 409 path + the mount effect call it without a
   // dependency cycle / re-running on every `streaming` toggle.
   const reattachRef = useRef<(opts?: ReattachOptions) => Promise<void>>(
@@ -293,6 +301,8 @@ export function useChat(
       content: string,
       attachedImages: ImageRef[] = [],
       attachedDocs: AttachedDoc[] = [],
+      // R9-429: set when a kept message is sent again.
+      again?: Unsent,
     ) => {
       if (!content.trim()) return;
       const ctrl = begin();
@@ -300,6 +310,7 @@ export function useChat(
       setFailure(null);
       const userId = ownId();
       const asstId = ownId();
+      const lastShown = again ? again.lastShown : lastShownId(shownRef.current);
       setMessages((m) => [
         ...m,
         // F3 (T06): the optimistic user-turn carries `images` so the bubble can
@@ -311,7 +322,7 @@ export function useChat(
           content,
           images: attachedImages.length > 0 ? attachedImages : undefined,
           documents: attachedDocs.length > 0 ? attachedDocs : undefined,
-          sending: true,
+          sending: { lastShown },
         },
         {
           id: asstId,
@@ -340,10 +351,15 @@ export function useChat(
         // F3 (T06) — store-by-reference: omit `images` entirely (NOT `[]`) when
         // empty (the server's min_length=1 validator rejects an empty list). The
         // body carries ONLY workspace_path + media_type, never base64 bytes.
-        const requestBody: { content: string; images?: ImageRef[] } = {
+        const requestBody: {
+          content: string;
+          images?: ImageRef[];
+          last_message_id?: string;
+        } = {
           content,
         };
         if (attachedImages.length > 0) requestBody.images = attachedImages;
+        if (lastShown) requestBody.last_message_id = lastShown;
         for await (const raw of consumeSSE(
           `${API}/v1/conversations/${conversationId}/messages`,
           {
@@ -378,7 +394,9 @@ export function useChat(
         if (!opened) {
           // R9-429: not sent, as far as this page knows. It stays, marked, and
           // Retry and Edit on it send it again.
-          const unsent: Unsent = wasRefused(e) ? {} : { maybeSaved: content };
+          const unsent: Unsent = wasRefused(e)
+            ? { lastShown }
+            : { maybeSaved: content, lastShown };
           setMessages((m) =>
             m.map((msg) =>
               msg.id === userId || msg.id === asstId
@@ -465,6 +483,7 @@ export function useChat(
                 working: false,
                 // R9-333: the rerun replaces the reply, and its saved outcome with it.
                 turnOutcome: undefined,
+                savedId: null,
               }
             : msg,
         ),
@@ -567,9 +586,7 @@ export function useChat(
 
       setMessages((prev) => {
         const base = prev.map((msg) =>
-          msg.id === targetId
-            ? { ...msg, content: trimmed, sending: true }
-            : msg,
+          msg.id === targetId ? { ...msg, content: trimmed, sending: {} } : msg,
         );
         if (hasTrailingReply) {
           return base.map((msg) =>
@@ -583,6 +600,7 @@ export function useChat(
                   working: false,
                   // R9-333: the rerun replaces the reply and its saved outcome.
                   turnOutcome: undefined,
+                  savedId: null,
                 }
               : msg,
           );
@@ -722,7 +740,9 @@ export function useChat(
       // it already shows.
       if (reply && !messagesRef.current.some((m) => m.id === asstId))
         setMessages((m) =>
-          m.map((msg) => (msg.id === reply ? { ...msg, id: asstId } : msg)),
+          m.map((msg) =>
+            msg.id === reply ? { ...msg, id: asstId, savedId: undefined } : msg,
+          ),
         );
       // R9-429: a live answer that is not on screen has a question that is not
       // either: another tab's, or the one whose request broke off. The saved
@@ -871,6 +891,7 @@ export function useChat(
           words,
           question.images as ImageRef[] | undefined,
           question.documents,
+          unsent,
         );
     },
     [begin, end, setMessages, reload, send, editAndRerun],

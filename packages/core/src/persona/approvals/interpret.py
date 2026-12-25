@@ -14,8 +14,8 @@ empties the trust ledger). So the design separates a *fallible* interpreter from
   :func:`persona.approvals.classify_modification` so a material edit re-confirms rather than
   silently executing.
 - :class:`LexiconReplyInterpreter` — a conservative deterministic NO/EN reference + fail-safe
-  fallback. It decides **only bare unambiguous tokens** (``yes``/``ja`` → approve,
-  ``no``/``nei`` → deny) and marks **every hedged form ambiguous** (``"no, wait"`` /
+  fallback. It approves only on a fixed list of whole replies (:data:`APPROVING_REPLIES`),
+  denies on bare tokens (``no``/``nei``) and marks **every other form ambiguous** (``"no, wait"`` /
   ``"nei, vent"`` / ``"ja, men endre…"`` never become an approval). The api composes
   model-primary with this as the fallback (model down → clear cases still work, unclear ones
   clarify-then-deny — fail-safe).
@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from persona.approvals.records import ActionProposal
 
 __all__ = [
+    "APPROVING_REPLIES",
     "DEFAULT_CONFIDENCE_THRESHOLD",
     "InterpretedIntent",
     "LexiconReplyInterpreter",
@@ -66,7 +67,11 @@ class InterpretedIntent(StrEnum):
 
 
 class RawInterpretation(BaseModel):
-    """An interpreter's reading of a reply — intent + confidence (never acted on directly)."""
+    """An interpreter's reading of a reply: intent + confidence (never acted on directly).
+
+    ``opens_with_yes`` marks an unclear reply that begins with a plain yes. It never approves, and
+    it is never turned into a refusal either (R9-405).
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -74,6 +79,7 @@ class RawInterpretation(BaseModel):
     confidence: float = Field(ge=0.0, le=1.0)
     edited_arguments: Mapping[str, JsonValue] | None = None
     rationale: str = ""
+    opens_with_yes: bool = False
 
 
 class ResolvedReply(BaseModel):
@@ -121,7 +127,8 @@ def resolve_reply(
       :func:`classify_modification` materiality (material re-confirms, immaterial executes);
       a low-confidence or edit-less modify → clarify-once-then-deny;
     - **ambiguous** (and every other uncertain case) → ``CLARIFY`` the first time, then
-      ``DENY`` (no zombie pending; can't be talked into approval over turns).
+      ``DENY`` (no zombie pending; can't be talked into approval over turns). One that opens
+      with a yes is asked again instead: it is no refusal, and still no approval.
 
     Args:
         raw: The interpreter's reading (never trusted directly).
@@ -152,8 +159,8 @@ def resolve_reply(
         )
 
     # Everything else — ambiguous, a low-confidence approve/modify, a modify without edits:
-    # clarify once, then deny. Never approve on uncertainty.
-    if clarifications_used == 0:
+    # clarify once, then deny. Never approve on uncertainty, and never refuse on a "yes, ...".
+    if clarifications_used == 0 or raw.opens_with_yes:
         return ResolvedReply(outcome=DecisionType.CLARIFY)
     return ResolvedReply(outcome=DecisionType.DENY)
 
@@ -171,6 +178,31 @@ class ReplyInterpreter(Protocol):
 
 # --- the conservative deterministic NO/EN lexicon (reference + fail-safe fallback) ---------
 
+#: Every reply that approves, whole and word for word (R9-405). An approval runs an action, so it
+#: needs certainty, and asking once more is cheap: "ok", "sure", "yes, tomorrow" and a yes with a
+#: signature under it are asked again. A phrase belongs here only if it can mean nothing else.
+APPROVING_REPLIES: frozenset[str] = frozenset(
+    {
+        "yes",
+        "yes please",
+        "yes do it",
+        "yes go ahead",
+        "yes of course",
+        "go ahead",
+        "do it",
+        "approve",
+        "approved",
+        "ja",
+        "ja takk",
+        "ja gjerne",
+        "ja gjør det",
+        "ja godkjent",
+        "godkjent",
+        "godkjenn",
+    }
+)
+
+#: Words that say yes, but only a phrase above approves.
 _AFFIRM: frozenset[str] = frozenset(
     {
         # English
@@ -223,8 +255,7 @@ _DENY: frozenset[str] = frozenset(
         "ikke",
     }
 )
-#: Hedge / reconsideration markers — their presence forces ambiguity even alongside an
-#: affirm/deny token, so "no, wait" / "nei, vent" / "ja, men endre…" never decide.
+#: Hedge / reconsideration markers: with one of them "no, wait" and "nei, vent" never refuse.
 _HEDGE: frozenset[str] = frozenset(
     {
         "but",
@@ -245,7 +276,7 @@ _HEDGE: frozenset[str] = frozenset(
         "usikker",
     }
 )
-#: Politeness / filler words ignored when checking whether a reply is *only* affirm/deny.
+#: Words that change nothing beside a no: "no thanks", "ikke gjør det".
 _FILLER: frozenset[str] = frozenset(
     {
         "please",
@@ -261,11 +292,12 @@ _FILLER: frozenset[str] = frozenset(
         "så",
         "snill",
         "den",
+        "det",
+        "gjør",
     }
 )
-#: Explicit change/edit markers (NO/EN) — a *deliberate* modify signal on a pending approval,
-#: distinct from the softer hedges (but/wait/maybe) so an off-topic aside is not mistaken for a
-#: decision. Used only by :func:`is_decision_cue` (the A6 chat-twin gate), never by the floor.
+#: Explicit change/edit markers (NO/EN): a *deliberate* modify signal on a pending approval. Used
+#: only by :func:`is_decision_cue` (the A6 chat-twin gate), never by the floor.
 _MODIFY_MARKERS: frozenset[str] = frozenset(
     {"change", "modify", "edit", "instead", "endre", "bytt", "rediger", "heller"}
 )
@@ -288,8 +320,7 @@ _ALSO_REQUESTS: frozenset[str] = frozenset(
         "ikke",
     }
 )
-#: Small words that leave a decision a decision: "yes, of course", "no, not now". Used only by
-#: :func:`is_decision_cue`; the floor still finds a reply with one of them unclear.
+#: Small words of an answer that is not plain: "not ok", "det er greit", "no, not now".
 _COMPANY: frozenset[str] = frozenset(
     {
         "for",
@@ -299,107 +330,108 @@ _COMPANY: frozenset[str] = frozenset(
         "not",
         "now",
         "yet",
-        "of",
-        "course",
-        "fine",
-        "good",
-        "great",
-        "perfect",
-        "cool",
-        "that's",
-        "thats",
-        "sounds",
-        "det",
-        "er",
-        "på",
-        "gjør",
-        "bra",
-        "fint",
+        "later",
         "jeg",
         "nå",
         "da",
+        "er",
         "bare",
-        "gjerne",
         "klart",
     }
 )
-#: A reply that opens with yes or no and has at most this many words is about the question
-#: ("yes, tomorrow"). A longer one has moved on to something else.
+#: A reply that opens with yes or no and has at most this many words in its first line is about
+#: the question ("yes, tomorrow"). A longer one has moved on to something else.
 _SHORT_ANSWER_WORDS = 5
 
-_AFFIRM_CONFIDENCE = 0.95
+_CERTAIN = 0.95
 _AMBIGUOUS_CONFIDENCE = 0.2
 
 
 def _tokenise(reply: str) -> list[str]:
-    """Lower-case word tokens, punctuation stripped (apostrophes kept for don't/don´t)."""
-    cleaned = "".join(ch.lower() if (ch.isalnum() or ch in "' ") else " " for ch in reply)
-    return cleaned.split()
+    """Lower-case word tokens, punctuation stripped (apostrophes kept, for "don't")."""
+    straight = reply.replace("\u2019", "'").replace("\u00b4", "'")
+    return "".join(ch.lower() if (ch.isalnum() or ch == "'") else " " for ch in straight).split()
 
 
-def is_decision_cue(reply: str, *, question: str = "") -> bool:
-    """True if the whole reply is a DECISION on a pending approval: affirm, deny, or modify.
+def _phrase(text: str) -> str:
+    """``text`` without case, spare spaces and the marks . , and !"""
+    return " ".join(text.lower().translate(str.maketrans(".,!", "   ")).split())
 
-    The A6 chat-twin's cue-gate: deterministic (no model), reusing the SAME NO/EN lexicon the floor
-    uses, so twin-parity holds (the cue only supplies the "is this a reply to the approval?"
-    determination the inbox gets structurally from a click; the resolver's floor then classifies).
+
+def _approves(reply: str, name: str) -> bool:
+    """Whether the whole reply is one of the approving phrases.
+
+    The persona's full name may stand in front, with a comma ("Astrid Berg, yes"), unless the name
+    says something itself ("Later, yes").
+    """
+    if len(reply.strip().splitlines()) != 1:
+        return False
+    called, comma, rest = reply.partition(",")
+    listed = _AFFIRM | _DENY | _HEDGE | _MODIFY_MARKERS | _FILLER | _COMPANY
+    if comma and _phrase(name) == _phrase(called) and not listed.issuperset(_tokenise(name)):
+        reply = rest
+    return _phrase(reply) in APPROVING_REPLIES
+
+
+def is_decision_cue(reply: str, *, question: str = "", name: str = "") -> bool:
+    """True if a reply is an answer to a pending approval: a yes, a no, a change, or unclear.
+
+    The A6 chat-twin's cue-gate, deterministic (no model). It decides nothing: the resolver's floor
+    reads the reply, runs the action only on an approving phrase and asks again when the answer is
+    unclear. Anything that is no answer runs a normal chat turn and leaves the proposal PENDING.
 
     One decision word somewhere in a message is not enough (R9-405): "What do you want to write to
-    him?" has one, and two such messages refused the action. A question is never a decision.
-    Anything that is not one runs a normal chat turn and leaves the proposal PENDING (never
-    auto-denied; the cue-gate's strictly-safer failure mode).
-
-    An answer that is not a plain yes or no counts too ("no, wait", "yes, tomorrow", "change the
-    amount to 100"). The floor then asks once more; v1's lexicon can't extract NL edits, so a
-    structured edit stays an inbox action.
+    him?" has one, and two such messages refused the action. A question is never an answer.
 
     Args:
         reply: The user's message.
         question: What was asked, in words. A reply may repeat it ("yes, send the email to Kari").
+        name: The persona's name. In a chat app a reply may start with it ("Astrid, yes").
     """
     if "?" in reply:
         return False
-    content = [token for token in _tokenise(reply) if token not in _FILLER]
+    unsaid = _FILLER | set(_tokenise(name))
+    content = [token for token in _tokenise(reply) if token not in unsaid]
     decisions = _AFFIRM | _DENY | _MODIFY_MARKERS
     if not any(token in decisions for token in content):
         return False
     if decisions | _HEDGE | _COMPANY | set(_tokenise(question)) >= set(content):
         return True
+    first_line = [t for t in _tokenise(reply.strip().splitlines()[0]) if t not in unsaid]
     return content[0] in decisions - _ALSO_REQUESTS and (
-        len(content) <= _SHORT_ANSWER_WORDS or any(token in _MODIFY_MARKERS for token in content)
+        len(first_line) <= _SHORT_ANSWER_WORDS or any(t in _MODIFY_MARKERS for t in content)
     )
 
 
 class LexiconReplyInterpreter:
-    """A conservative deterministic NO/EN interpreter — bare tokens only, else ambiguous.
+    """A conservative deterministic NO/EN interpreter: a fixed phrase or a bare no, else ambiguous.
 
-    The safety contract: it decides ``approve``/``deny`` **only** for replies that reduce to
-    bare affirmation/negation tokens (plus politeness fillers) with **no hedge marker**.
-    Anything hedged, mixed, empty, or unrecognised is ``ambiguous`` — so a mis-parse can never
-    upgrade to an approval (the floor then clarifies-once-then-denies). Implements the
-    :class:`ReplyInterpreter` Protocol (``proposal`` is unused — bare-token decisions need no
-    context); the api composes the model interpreter for the genuinely natural-language cases.
+    The safety contract: it decides ``approve`` **only** for a whole reply that is one of
+    :data:`APPROVING_REPLIES`, so a mis-parse can never upgrade to an approval. ``deny`` is a little
+    wider, bare negation tokens and politeness fillers, because a wrong refusal runs nothing.
+    Anything else is ``ambiguous`` and the floor asks. Implements the :class:`ReplyInterpreter`
+    Protocol (``proposal`` is unused: fixed phrases need no context); the api composes the model
+    interpreter for the genuinely natural-language cases.
     """
+
+    def __init__(self, *, name: str = "") -> None:
+        self._name = name
 
     async def interpret(
         self,
         reply: str,
-        proposal: ActionProposal | None = None,  # noqa: ARG002 — Protocol parity; lexicon is context-free
+        proposal: ActionProposal | None = None,  # noqa: ARG002 - Protocol parity, context-free
     ) -> RawInterpretation:
-        tokens = _tokenise(reply)
-        if any(token in _HEDGE for token in tokens):
-            return RawInterpretation(
-                intent=InterpretedIntent.AMBIGUOUS, confidence=_AMBIGUOUS_CONFIDENCE
-            )
-        content = [token for token in tokens if token not in _FILLER]
-        has_affirm = any(token in _AFFIRM for token in content)
-        has_deny = any(token in _DENY for token in content)
-        if content and not has_deny and all(token in _AFFIRM for token in content):
-            return RawInterpretation(
-                intent=InterpretedIntent.APPROVE, confidence=_AFFIRM_CONFIDENCE
-            )
-        if content and not has_affirm and all(token in _DENY for token in content):
-            return RawInterpretation(intent=InterpretedIntent.DENY, confidence=_AFFIRM_CONFIDENCE)
+        if _approves(reply, self._name):
+            return RawInterpretation(intent=InterpretedIntent.APPROVE, confidence=_CERTAIN)
+        unsaid = _FILLER | set(_tokenise(self._name))
+        content = [token for token in _tokenise(reply) if token not in unsaid]
+        if content and _DENY.issuperset(content):
+            return RawInterpretation(intent=InterpretedIntent.DENY, confidence=_CERTAIN)
+        # "ok, don't do it" holds a refusal, so it counts toward one. "yes, tomorrow" does not.
+        refuses = not _DENY.isdisjoint(content) or "do not" in " ".join(content)
         return RawInterpretation(
-            intent=InterpretedIntent.AMBIGUOUS, confidence=_AMBIGUOUS_CONFIDENCE
+            intent=InterpretedIntent.AMBIGUOUS,
+            confidence=_AMBIGUOUS_CONFIDENCE,
+            opens_with_yes=bool(content) and content[0] in _AFFIRM and not refuses,
         )

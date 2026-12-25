@@ -562,17 +562,18 @@ def build_reply_runner(
         )
 
     async def run_turn(request: TurnRequest) -> str:
+        # The order of the web's send route: a person in crisis gets help before the message can
+        # count as an answer to an approval, and without waiting for a reply still being written.
+        with owner_scope(request.owner_id):
+            help_text = await crisis_help.answer(
+                user_id=request.owner_id,
+                conversation_id=request.conversation_id,
+                message=request.text,
+            )
+        if help_text is not None:
+            return help_text
         async with locks.hold(request.conversation_id):
             with owner_scope(request.owner_id):
-                # The order of the web's send route: a person in crisis gets help before the
-                # message can count as an answer to an approval.
-                help_text = await crisis_help.answer(
-                    user_id=request.owner_id,
-                    conversation_id=request.conversation_id,
-                    message=request.text,
-                )
-                if help_text is not None:
-                    return help_text
                 answered = await answer_approval(
                     engine=rls_engine,
                     sink=sink,
@@ -580,6 +581,7 @@ def build_reply_runner(
                     owner_id=request.owner_id,
                     conversation_id=request.conversation_id,
                     reply=request.text,
+                    shows_newest=True,
                 )
                 if answered is not None:
                     return answer_in_words(answered)

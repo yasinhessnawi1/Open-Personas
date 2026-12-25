@@ -20,6 +20,11 @@ export interface Unsent {
    * and how many messages with the same words this page had sent after that one.
    */
   since?: { id: string | null; same: number };
+  /**
+   * R9-405: the persona's last message on the page when these words were sent. They
+   * answer that one, whatever is on the page when they are sent again.
+   */
+  lastShown?: string;
 }
 
 /** What is read of a saved message here (the API's `MessageView`). */
@@ -54,6 +59,19 @@ export function wasRefused(error: unknown): boolean {
     error.status < 500 &&
     error.status !== 409
   );
+}
+
+/**
+ * R9-405: the saved id of the persona's last message on the page, which a yes is about.
+ * None when the page does not know it: an earlier one would be a guess.
+ */
+export function lastShownId(
+  shown: readonly ChatMessageView[],
+): string | undefined {
+  const last = shown.filter((m) => m.role === "assistant" && !m.unsent).at(-1);
+  if (!last) return undefined;
+  if (last.savedId !== undefined) return last.savedId ?? undefined;
+  return isOwnId(last.id) ? undefined : last.id;
 }
 
 /** The words of the unsent pair that `id` belongs to, whichever of its rows that is. */
@@ -158,7 +176,8 @@ export function waitingMessages(
     if (m.role !== "user") continue;
     const edits = isOwnId(m.id) ? undefined : m.id;
     const unsent: Unsent | undefined =
-      m.unsent ?? (m.sending ? { maybeSaved: m.content, edits } : undefined);
+      m.unsent ??
+      (m.sending ? { maybeSaved: m.content, edits, ...m.sending } : undefined);
     if (!unsent) {
       accepted.push(m.content);
       continue;

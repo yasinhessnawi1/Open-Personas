@@ -175,6 +175,23 @@ describe("reduceChatEvent: an approval answered in chat", () => {
     expect(reduceChatEvent(base, done).approvalHeld).toBe("heldNoWorker");
   });
 
+  it("keeps the saved id of a question asked back, for the next message (R9-405)", () => {
+    const done = {
+      event: "done",
+      data: {
+        kind: "approval_resolved",
+        outcome: null,
+        executed: false,
+        note: "which_one",
+        status: "pending",
+        message_id: "msg_question",
+      },
+    } as unknown as ChatEvent;
+    const view = reduceChatEvent(base, done);
+    expect(view.savedId).toBe("msg_question");
+    expect(view.id).toBe(base.id);
+  });
+
   it("leaves an ordinary turn's done without a held note", () => {
     const done = {
       event: "done",

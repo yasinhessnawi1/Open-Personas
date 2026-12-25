@@ -50,7 +50,11 @@ let turns: number;
 let fates: Fate[];
 /** Every request that asked for an answer, whether or not it arrived. */
 let asked: string[];
-let bodies: { content?: string; images?: ImageRef[] }[];
+let bodies: {
+  content?: string;
+  images?: ImageRef[];
+  last_message_id?: string;
+}[];
 /** The answer of a turn that runs in another tab. */
 let running: Row | null;
 let offline: boolean;
@@ -309,8 +313,8 @@ describe("useChat: a message that could not be sent", () => {
     await send("look", [image], [document]);
     await retry(last().question.id);
     expect(bodies).toEqual([
-      { content: "look", images: [image] },
-      { content: "look", images: [image] },
+      { content: "look", images: [image], last_message_id: "a1" },
+      { content: "look", images: [image], last_message_id: "a1" },
     ]);
     expect(last().question).toMatchObject({
       images: [image],
@@ -603,6 +607,49 @@ describe("useChat: a page that loads anew while a message is on its way (R9-432)
     });
     await waitFor(() => expect(keptWaiting("conv_1")).toEqual([]));
     expect(chat.current.streaming).toBe(true);
+  });
+});
+
+describe("useChat: the message of the persona a reply is about (R9-405)", () => {
+  const named = () => bodies.map((b) => b.last_message_id);
+
+  it("is the one on the page after a Retry and an Edit", async () => {
+    const { send, retry, edit } = await openChat();
+    await retry();
+    await send("yes");
+    await edit("better");
+    await send("yes");
+    expect(named()).toEqual(["a1-new", "a3"]);
+  });
+
+  it("is not guessed when the page only has its own id for it", async () => {
+    const { send, reload } = await openChat();
+    await send("one");
+    await send("two");
+    await reload();
+    await send("three");
+    expect(named()).toEqual(["a1", undefined, "a3"]);
+  });
+
+  it("is the newer one once the list was renewed in the background", async () => {
+    const { send, reload } = await openChat();
+    save("from another tab");
+    await reload();
+    await send("yes");
+    expect(named()).toEqual(["a2"]);
+  });
+
+  it("stays the same for a message sent again, also from a new page", async () => {
+    const { send, retry, reload, leave } = await openChat();
+    fates = [429, 429];
+    await send("yes");
+    save("a newer question");
+    await reload();
+    await retry();
+    leave();
+    const page = await openChat();
+    await page.retry();
+    expect(named()).toEqual(["a1", "a1", "a1"]);
   });
 });
 

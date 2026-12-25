@@ -44,10 +44,13 @@ from persona.stores.episodic import EpisodicStore
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
-from persona_api.approvals.store import ApprovalStore
+from persona_api.approvals.store import ApprovalStore, remember_asked_in
 from persona_api.db.models import personas as personas_t
 from persona_api.services.origination import OriginationRecorder
-from persona_api.services.origination_delivery import build_origination_router
+from persona_api.services.origination_delivery import (
+    build_origination_router,
+    is_mail_conversation,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -57,7 +60,7 @@ if TYPE_CHECKING:
     from persona.schedules import Schedule
     from persona.stores.backend import Backend
     from persona.tasks import Task
-    from sqlalchemy import Engine
+    from sqlalchemy import Connection, Engine
 
     from persona_api.approvals.cadence import MessagePriority
     from persona_api.approvals.failure import FailureAccount
@@ -73,10 +76,11 @@ __all__ = [
     "OriginatorUpdateSender",
     "ScheduleCreatorAdapter",
     "TaskCreatorAdapter",
-    "is_approval_question",
     "make_persona_tag_resolver",
+    "reads_like_question",
     "render_approval_message",
     "render_failure_account",
+    "render_which_one",
     "resolve_persona_tag",
 ]
 
@@ -95,7 +99,7 @@ async def _originate_on_conversation(
     now: datetime,
     sessions: LiveSessionRegistry | None = None,
     channels: ChannelDeliverers | None = None,
-    on_saved: Callable[[str], None] | None = None,
+    on_saved: Callable[[Connection, str, str], None] | None = None,
 ) -> None:
     """Originate one persona message on ``conversation_id`` via the real C0 composition.
 
@@ -113,7 +117,7 @@ async def _originate_on_conversation(
     ``channels`` carries the connector channels the composition root bound. ``None`` is web only,
     which is the pre-R9-120 behaviour and stays the behaviour of any root that binds nothing.
 
-    ``on_saved`` is told which conversation the message was saved in.
+    ``on_saved`` writes in the message's own transaction (see :class:`OriginationRecorder`).
     """
     recorder = OriginationRecorder(
         rls_engine=engine, episodic_store=episodic, edition=edition, on_saved=on_saved
@@ -296,7 +300,7 @@ class OriginatorFailureNotifier:
         )
 
 
-#: How each question of the approval loop begins. ``is_approval_question`` knows it by this, so
+#: How each question of the approval loop begins. ``reads_like_question`` looks at this alone, so
 #: what follows (how to answer) can be reworded while a question is open.
 _APPROVAL_QUESTIONS = {
     "ask": "I'd like to {do}",
@@ -307,6 +311,10 @@ _APPROVAL_QUESTIONS = {
 
 #: Once the chat has moved on, a yes there is about something else: this is the place that stays.
 _ELSEWHERE = "You can also answer on the Approvals page."
+#: Only a yes or no that stands alone counts, and a mail program adds more by itself.
+_BY_MAIL = (
+    "By email, write only yes or no, with no signature under it. Or answer on the Approvals page."
+)
 
 
 def _what_to_do(proposal: ActionProposal) -> str:
@@ -315,13 +323,26 @@ def _what_to_do(proposal: ActionProposal) -> str:
     return (d[0].lower() + d[1:]) if d else f"run {proposal.tool_name}"
 
 
-def is_approval_question(text: str, proposal: ActionProposal) -> bool:
-    """Whether ``text`` is this proposal's question, in any of the ways it is asked."""
+def reads_like_question(text: str, proposal: ActionProposal) -> bool:
+    """Whether ``text`` could be this proposal's question, in any of the ways it is asked.
+
+    A reason to ask again, never to act: another proposal's question can begin with the same
+    words. Which one was asked is told by the message id (``ApprovalStore.asked_by``).
+    """
     do = _what_to_do(proposal)
     return text.startswith(tuple(q.format(do=do) for q in _APPROVAL_QUESTIONS.values()))
 
 
-def render_approval_message(kind: str, proposal: ActionProposal) -> str:
+def render_which_one(proposals: Sequence[ActionProposal]) -> str:
+    """What the persona says to a yes or no that it cannot place, naming all that wait for one."""
+    waiting = "; ".join(_what_to_do(proposal) for proposal in proposals)
+    return (
+        "I can't tell what your answer is about, so I haven't done anything yet. "
+        f"This is waiting for a yes or no: {waiting}. Please answer on the Approvals page."
+    )
+
+
+def render_approval_message(kind: str, proposal: ActionProposal, *, by_mail: bool = False) -> str:
     """Render an approval-loop C0 line deterministically (no model) from the proposal (A6 T-seam).
 
     ``kind`` ∈ {ask, reconfirm, clarify, remind, expired}. Honest + glanceable: it names what the
@@ -338,11 +359,12 @@ def render_approval_message(kind: str, proposal: ActionProposal) -> str:
     do = _what_to_do(proposal)
     if kind == "expired":
         return f"The request to {do} expired, so I didn't do it. Ask me again whenever you like."
+    elsewhere = _BY_MAIL if by_mail else _ELSEWHERE
     how_to_answer = {
-        "ask": f". Yes to go ahead, no to skip it, or tell me what to change. {_ELSEWHERE}",
-        "reconfirm": f". Yes to go ahead, or no to leave it. {_ELSEWHERE}",
-        "clarify": f"? Yes or no is enough. {_ELSEWHERE}",
-        "remind": f". Yes or no whenever you can. {_ELSEWHERE}",
+        "ask": f". Yes to go ahead, no to skip it, or tell me what to change. {elsewhere}",
+        "reconfirm": f". Yes to go ahead, or no to leave it. {elsewhere}",
+        "clarify": f"? Yes or no is enough. {elsewhere}",
+        "remind": f". Yes or no whenever you can. {elsewhere}",
     }
     kind = kind if kind in how_to_answer else "ask"
     return _APPROVAL_QUESTIONS[kind].format(do=do) + how_to_answer[kind]
@@ -402,17 +424,20 @@ class OriginatorApprovalNotifier:
             with contextlib.suppress(TaskNotFoundError):
                 task = self._tasks.get(proposal.owner_id, proposal.task_id)
                 conversation_id = task.conversation_id
+        by_mail = conversation_id is not None and is_mail_conversation(
+            self._engine, conversation_id
+        )
         await _originate_on_conversation(
             engine=self._engine,
             episodic=self._episodic,
             edition=self._edition,
             persona=tag,
             owner_id=proposal.owner_id,
-            content=render_approval_message(kind, proposal),
+            content=render_approval_message(kind, proposal, by_mail=by_mail),
             conversation_id=conversation_id or "",
             now=datetime.now(UTC),
             channels=self._channels,
-            on_saved=partial(approvals.remember_asked_in, proposal.owner_id, proposal.proposal_id),
+            on_saved=partial(remember_asked_in, proposal.proposal_id),
         )
 
 

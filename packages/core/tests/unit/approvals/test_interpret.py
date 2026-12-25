@@ -23,6 +23,7 @@ from persona.approvals.interpret import (
     LexiconReplyInterpreter,
     RawInterpretation,
     ResolvedReply,
+    is_decision_cue,
     resolve_reply,
 )
 from pydantic import ValidationError
@@ -152,7 +153,7 @@ class TestLexiconNorwegianEnglish:
 
     @pytest.mark.parametrize(
         "reply",
-        ["yes", "Yes.", "ok", "approve", "send it", "go ahead", "ja", "ja!", "godkjenn", "greit"],
+        ["yes", "Yes.", "approve", "go ahead", "ja", "ja!", "godkjenn"],
     )
     async def test_bare_affirmations_approve(
         self, interp: LexiconReplyInterpreter, reply: str
@@ -178,6 +179,9 @@ class TestLexiconNorwegianEnglish:
             "hmm not sure",
             "kanskje",
             "why are you even asking me this",
+            "ok",
+            "send it",
+            "greit",
             "",
             "   ",
         ],
@@ -269,14 +273,10 @@ class TestLexiconThroughFloorIsSafe:
     ],
 )
 def test_is_decision_cue(reply: str, is_cue: bool) -> None:
-    from persona.approvals import is_decision_cue
-
     assert is_decision_cue(reply) is is_cue
 
 
 def test_a_reply_may_repeat_what_was_asked() -> None:
-    from persona.approvals import is_decision_cue
-
     reply = "Yes, please send the email with the invoice to Kari Nordmann"
     assert not is_decision_cue(reply)
     assert is_decision_cue(reply, question="Send the email with the invoice to Kari Nordmann")

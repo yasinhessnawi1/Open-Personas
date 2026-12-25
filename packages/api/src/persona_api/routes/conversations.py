@@ -373,7 +373,12 @@ async def preview_conversation_forget(
 
 
 async def _maybe_resolve_pending_approval(
-    request: Request, *, owner_id: str, conversation_id: str, reply: str
+    request: Request,
+    *,
+    owner_id: str,
+    conversation_id: str,
+    reply: str,
+    last_shown_id: str | None = None,
 ) -> StreamingResponse | None:
     """A6 chat-twin: resolve a decision reply against a pending approval on this conversation.
 
@@ -394,6 +399,7 @@ async def _maybe_resolve_pending_approval(
         owner_id=owner_id,
         conversation_id=conversation_id,
         reply=reply,
+        last_shown_id=last_shown_id,
     )
     return _approval_resolution_response(answered) if answered is not None else None
 
@@ -402,7 +408,8 @@ def _approval_resolution_response(answered: AnsweredApproval) -> StreamingRespon
     """A minimal, immediately-ending SSE reflecting the durable resolution (A6-D-3 calm reflect).
 
     The question asked once more is saved in the chat like the first one, and sent along here: the
-    page would show an empty reply until it loads the chat again.
+    page would show an empty reply until it loads the chat again. Its id goes along too: the page
+    sends it back with the next message, which tells that the person has seen the question.
     """
     outcome = answered.outcome
     payload = {
@@ -411,6 +418,7 @@ def _approval_resolution_response(answered: AnsweredApproval) -> StreamingRespon
         "executed": outcome.executed,
         "note": outcome.note,
         "status": answered.status.value,  # the DURABLE post-state, the reflection anchor
+        "message_id": answered.question_id,
     }
 
     async def _gen() -> AsyncIterator[bytes]:
@@ -473,7 +481,11 @@ async def post_message(
     # PENDING (never auto-denied — the cue-gate's strictly-safer failure mode).
     approval_response = (
         await _maybe_resolve_pending_approval(
-            request, owner_id=user.id, conversation_id=conversation_id, reply=body.content
+            request,
+            owner_id=user.id,
+            conversation_id=conversation_id,
+            reply=body.content,
+            last_shown_id=body.last_message_id,
         )
         if not body.images  # with a picture the message is more than a yes or no
         else None

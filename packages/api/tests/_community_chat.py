@@ -205,6 +205,11 @@ class Chat:
         url = f"/v1/conversations/{self.conversation_id}/messages"
         return self.client.post(url, json={"content": text, **more})
 
+    def answer(self, text: str) -> Response:
+        """A message from a page that shows the whole chat, as the web sends it."""
+        shown = [m["id"] for m in self.messages() if m["role"] == "assistant"]
+        return self.send(text, last_message_id=shown[-1] if shown else None)
+
     def retry(self, reply_id: str) -> Response:
         url = f"/v1/conversations/{self.conversation_id}/messages/{reply_id}/regenerate"
         return self.client.post(url)
@@ -235,6 +240,17 @@ class NoMemory:
 
     def write(self, *_a: object, **_k: object) -> None:
         """An originated message is also remembered. Nothing here looks at memory."""
+
+
+def approval_notifier(chat: Chat) -> OriginatorApprovalNotifier:
+    """The app's own notifier: it asks, reminds and asks again."""
+    engine = chat.state.rls_engine
+    return OriginatorApprovalNotifier(
+        rls_engine=engine,
+        episodic=NoMemory(),  # type: ignore[arg-type]
+        edition=Edition.community,
+        tasks=TaskStore(engine),
+    )
 
 
 def ask_approval(
@@ -291,11 +307,5 @@ def ask_approval(
             created_at=now,
         )
     )
-    notifier = OriginatorApprovalNotifier(
-        rls_engine=engine,
-        episodic=NoMemory(),  # type: ignore[arg-type]
-        edition=Edition.community,
-        tasks=tasks,
-    )
-    asyncio.run(notifier.ask(proposal))
+    asyncio.run(approval_notifier(chat).ask(proposal))
     return proposal.proposal_id
