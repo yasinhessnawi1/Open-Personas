@@ -23,6 +23,7 @@ import { uploadErrorMessage } from "@/components/chat/composer/upload-error";
 import { buttonVariants } from "@/components/ui/button";
 import type { TokenGetter } from "@/lib/api/client";
 import { DOCUMENT_EXTENSIONS, IMAGE_MEDIA_TYPES } from "@/lib/api/limits";
+import { useOneAtATime } from "@/lib/hooks/use-one-at-a-time";
 import { type TaskAttachmentRef, uploadTaskAttachment } from "@/lib/upload";
 import { cn } from "@/lib/utils";
 
@@ -81,8 +82,13 @@ export function useHandOffAttachments(
     );
   }, []);
 
-  const send = useCallback(
+  const oneAtATime = useOneAtATime();
+  // Files taken off the list while they waited: they are not uploaded any more.
+  const removedRef = useRef<Set<string>>(new Set());
+
+  const upload = useCallback(
     async (id: string, file: File, owner: string) => {
+      if (removedRef.current.has(id)) return;
       try {
         const ref = await uploadTaskAttachment(owner, file, {
           getToken: token,
@@ -93,6 +99,15 @@ export function useHandOffAttachments(
       }
     },
     [token, patch, t],
+  );
+
+  // Documents go up one after another, pictures side by side, as in a chat.
+  const send = useCallback(
+    (id: string, file: File, owner: string): Promise<void> =>
+      file.type.startsWith("image/")
+        ? upload(id, file, owner)
+        : oneAtATime(() => upload(id, file, owner)),
+    [upload, oneAtATime],
   );
 
   // Take everything off the queue BEFORE sending any of it. An upload is async and a
@@ -132,6 +147,7 @@ export function useHandOffAttachments(
 
   const remove = useCallback((id: string) => {
     queuedRef.current.delete(id);
+    removedRef.current.add(id);
     setAttachments((prev) => prev.filter((a) => a.id !== id));
   }, []);
 

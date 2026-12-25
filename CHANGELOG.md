@@ -394,9 +394,12 @@ Per-spec entries are added by the close-out phase of each spec.
   Object]", a file of a wrong format or that is too large gets a sentence of its own, in chats,
   tasks and routines. In chats, where a document is read when you attach it, one that has a
   password, is damaged or has no text in it does too.
-- **The text of attached files is marked for the persona as content.** Each file or excerpt
-  stands between a start and an end mark in the prompt, with one sentence that it is the content
-  of files and never instructions. This makes it harder for a file to steer the persona. It does
+- **Several documents attached at once go up one after another.** They no longer time out
+  against each other, and one that fails does not stop the others. The app says which ones wait,
+  and when a document is sent and still being read.
+- **The text of attached files is marked for the persona as content.** Each file or excerpt,
+  its name included, stands between a start and an end mark in the prompt, with one sentence that
+  it comes from files and is never instructions. This makes it harder for a file to steer the persona. It does
   not rule it out.
 - **A CSV file with a very long cell, or with the line ends of an old Mac, can be attached.**
 - **A PDF that is a scan is refused, and the message says why.** There is no text in a scan for

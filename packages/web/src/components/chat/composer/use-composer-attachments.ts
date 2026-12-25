@@ -1,16 +1,20 @@
 "use client";
 
 import { useTranslations } from "next-intl";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useAuth } from "@/auth";
 import { useNotify } from "@/components/providers/notification-provider";
 import type { TokenGetter } from "@/lib/api/client";
 import { notifyConversationFilesChanged } from "@/lib/hooks/use-conversation-artifacts";
+import { useOneAtATime } from "@/lib/hooks/use-one-at-a-time";
 import { type DocumentRef, uploadDocument, uploadImage } from "@/lib/upload";
 import type { ImageAttachment } from "./attach-state";
 import { uploadErrorMessage } from "./upload-error";
 
 const TEMPLATE = process.env.NEXT_PUBLIC_CLERK_JWT_TEMPLATE;
+
+/** How long the server may read a sent document before the toast says that it does. */
+const READING_NOTICE_MS = 3000;
 
 /**
  * F3 (T13 + T14) — composer attachment orchestration.
@@ -45,7 +49,10 @@ export interface ComposerAttachmentsState {
   removeImage: (id: string) => void;
   /** Clear ALL image attachments (called after successful send). */
   clearImages: () => void;
-  /** Upload a document; on success appends to the conversation panel. */
+  /**
+   * Upload a document, after the ones given before it; on success appends to the
+   * conversation panel.
+   */
   uploadDocumentFile: (file: File) => Promise<void>;
 }
 
@@ -174,6 +181,10 @@ export function useComposerAttachments(
     setAttachedImages([]);
   }, []);
 
+  const oneAtATime = useOneAtATime();
+  // The documents that wait or are being uploaded.
+  const unfinished = useRef(0);
+
   const uploadDocumentFile = useCallback(
     async (file: File) => {
       // R9-051 — a document upload is a direct request (unlike images, which
@@ -183,26 +194,55 @@ export function useComposerAttachments(
       // R9-050's id-addressable toast primitive: start a persistent loading
       // toast now, swap the SAME toast to success/error once the POST
       // resolves — no polling needed, this isn't a durable background job.
+      const filename = file.name;
+      const waits = unfinished.current > 0;
+      unfinished.current += 1;
       const toastId = notifyLoading(
-        t("attach.feedback.documentUploading", { filename: file.name }),
+        waits
+          ? t("attach.feedback.documentWaiting", { filename })
+          : t("attach.feedback.documentUploading", { filename }),
       );
-      try {
-        const ref = await uploadDocument(personaId, conversationId, file, {
-          getToken: token,
-        });
-        notify({
-          level: "success",
-          title: t("attach.feedback.documentAttached", {
-            filename: ref.filename,
-          }),
-          id: toastId,
-        });
-        onDocumentAttached(ref);
-      } catch (e) {
-        const detail = uploadErrorMessage(e, file, t);
-        notify({ level: "error", title: detail, id: toastId });
-        onDocumentError(detail);
-      }
+      await oneAtATime(async () => {
+        if (waits) {
+          notifyLoading(t("attach.feedback.documentUploading", { filename }), {
+            id: toastId,
+          });
+        }
+        let notice: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const ref = await uploadDocument(personaId, conversationId, file, {
+            getToken: token,
+            onProgress: (fraction) => {
+              // All of it is sent: from here on the server reads it.
+              if (fraction !== 1) return;
+              notice ??= setTimeout(
+                () =>
+                  notifyLoading(
+                    t("attach.feedback.documentReading", { filename }),
+                    { id: toastId },
+                  ),
+                READING_NOTICE_MS,
+              );
+            },
+          });
+          clearTimeout(notice);
+          notify({
+            level: "success",
+            title: t("attach.feedback.documentAttached", {
+              filename: ref.filename,
+            }),
+            id: toastId,
+          });
+          onDocumentAttached(ref);
+        } catch (e) {
+          clearTimeout(notice);
+          const detail = uploadErrorMessage(e, file, t);
+          notify({ level: "error", title: detail, id: toastId });
+          onDocumentError(detail);
+        } finally {
+          unfinished.current -= 1;
+        }
+      });
     },
     [
       personaId,
@@ -212,6 +252,7 @@ export function useComposerAttachments(
       onDocumentError,
       notify,
       notifyLoading,
+      oneAtATime,
       t,
     ],
   );

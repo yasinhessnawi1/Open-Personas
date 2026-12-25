@@ -1020,7 +1020,9 @@
         "openConversationFirst": "Open a conversation to attach documents.",
         "feedback": {
           "imageAttached": "Image attached to this message",
+          "documentWaiting": "{filename} is waiting for the files before it.",
           "documentUploading": "Uploading {filename}…",
+          "documentReading": "Still reading {filename}. Long documents take a while.",
           "documentAttached": "{filename} added to this conversation"
         },
         "remove": "Remove attachment",
