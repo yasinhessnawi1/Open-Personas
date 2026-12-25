@@ -188,7 +188,12 @@ export function usePersonaSaveFlight(opts: {
   /** An avatar the page knows is stored (a regeneration): never sent. */
   storedAvatar?: string | null;
   onDocChange?: (doc: PersonaDoc) => void;
-  onSaveStatus?: (status: SaveStatus, error?: string) => void;
+  /** `retry` comes with a failed save, never with a conflict. */
+  onSaveStatus?: (
+    status: SaveStatus,
+    error?: string,
+    retry?: () => void,
+  ) => void;
 }) {
   const t = useTranslations("author");
   const docs = useDocState(opts.initialDoc, opts.onDocChange);
@@ -309,6 +314,9 @@ export function usePersonaSaveFlight(opts: {
     return afterSave(result, screen);
   }, [docs.errorRef, docs.yamlRef, planSend, conflictOutcome, afterSave]);
 
+  // Set once the functions it calls exist, further down.
+  const retryRef = useRef<() => void>(() => {});
+
   // Report how a save ended to the Save button and the page's status bar.
   const settle = useCallback(
     (outcome: SaveOutcome) => {
@@ -326,7 +334,7 @@ export function usePersonaSaveFlight(opts: {
       if (outcome.kind === "saved") report?.("saved");
       else if (outcome.kind === "conflict")
         report?.("error", t("conflictStatus"));
-      else report?.("error", error ?? undefined);
+      else report?.("error", error ?? undefined, () => retryRef.current());
     },
     [t],
   );
@@ -417,6 +425,15 @@ export function usePersonaSaveFlight(opts: {
     [saveOnce, afterRace],
   );
   requestRef.current = requestSave;
+  // R9-367: the same save again, without waiting for an edit.
+  retryRef.current = () => {
+    if (docs.errorRef.current) return;
+    const seq = editSeq.current;
+    live.current.onSaveStatus?.("saving");
+    void requestSave().then((o) => {
+      if (editSeq.current === seq) settle(o); // a newer edit reports instead
+    });
+  };
 
   useEffect(
     () => () => {

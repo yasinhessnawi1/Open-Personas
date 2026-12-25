@@ -4,7 +4,7 @@ import { Copy, MessageSquare, Mic, Phone, Play, Trash2 } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useFormatter, useTranslations } from "next-intl";
-import { useCallback, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { startChat, startVoice } from "@/app/actions";
 import {
   NewTaskDialog,
@@ -119,6 +119,8 @@ export function PersonaPage({
   const [identity, setIdentity] = useState(() => readIdentity(initialDoc));
   const [status, setStatus] = useState<SaveStatus>("saved");
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [retrySave, setRetrySave] = useState<(() => void) | null>(null);
+  const statusRef = useRef<HTMLOutputElement>(null);
   const [busy, setBusy] = useState(false);
   const [filesOpen, setFilesOpen] = useState(false);
   // One saver for the page's life: it carries the version from save to save.
@@ -160,10 +162,14 @@ export function PersonaPage({
     [api, personaId, savePersonaVersioned],
   );
 
-  const onSaveStatus = useCallback((s: SaveStatus, error?: string) => {
-    setStatus(s);
-    setSaveError(error ?? null);
-  }, []);
+  const onSaveStatus = useCallback(
+    (s: SaveStatus, error?: string, retry?: () => void) => {
+      setStatus(s);
+      setSaveError(error ?? null);
+      setRetrySave(() => retry ?? null);
+    },
+    [],
+  );
 
   const dialogPersona: NewTaskPersona = {
     id: personaId,
@@ -240,9 +246,12 @@ export function PersonaPage({
         >
           ‹ {t("back")}
         </Link>
-        <span
+        {/* <output> is a polite live region, so each change is announced. */}
+        <output
+          ref={statusRef}
+          tabIndex={-1}
           className={cn(
-            "type-caption normal-case tracking-normal ml-auto flex items-center gap-1.5",
+            "type-caption normal-case tracking-normal ml-auto flex items-center gap-1.5 outline-none",
             status === "error" ? "text-destructive" : "text-muted-foreground",
           )}
           data-slot="save-status"
@@ -262,7 +271,21 @@ export function PersonaPage({
             : status === "error"
               ? (saveError ?? t("saveFailed"))
               : t("saved")}
-        </span>
+        </output>
+        {retrySave ? (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              // The button goes away: focus stays here, not at the page's top.
+              statusRef.current?.focus();
+              retrySave();
+            }}
+          >
+            {t("retrySave")}
+          </Button>
+        ) : null}
       </div>
 
       {/* hero: hologram + live name/role + the three doors (kit) */}

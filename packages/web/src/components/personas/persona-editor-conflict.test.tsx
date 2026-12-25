@@ -753,6 +753,32 @@ describe("a save that ends while the user typed (R9-359)", () => {
     );
   });
 
+  it("a failed save hands the page a retry that saves the same edit (R9-367)", async () => {
+    const server = standIn();
+    server.fail(1);
+    const view = renderEditor();
+
+    view.type("name", "Astrid One");
+    await waitFor(
+      () =>
+        expect(view.onSaveStatus).toHaveBeenLastCalledWith(
+          "error",
+          copy.saveFailed,
+          expect.any(Function),
+        ),
+      LONG,
+    );
+    const retry = view.onSaveStatus.mock.lastCall?.[2] as () => void;
+    act(() => retry());
+
+    expect(view.onSaveStatus).toHaveBeenLastCalledWith("saving");
+    await waitFor(() =>
+      expect(view.onSaveStatus).toHaveBeenLastCalledWith("saved"),
+    );
+    expect(server.bodies).toHaveLength(2);
+    expect(server.stored()).toMatchObject({ identity: { name: "Astrid One" } });
+  });
+
   it("B. a valid name typed during a save refused for an empty name is sent, and the old error goes", async () => {
     const server = standIn({ validate: true });
     const release = server.hold(1);
@@ -837,10 +863,7 @@ describe("a save that ends while the user typed (R9-359)", () => {
       identity: { name: "Astrid Renamed" },
       tools: ["web_search"],
     });
-    expect(view.onSaveStatus).not.toHaveBeenCalledWith(
-      "error",
-      expect.anything(),
-    );
+    expect(view.onSaveStatus.mock.calls.map(([s]) => s)).not.toContain("error");
     expect(view.queryByText(copy.conflictTitle)).not.toBeInTheDocument();
     await waitFor(() =>
       expect(view.onSaveStatus).toHaveBeenLastCalledWith("saved"),
@@ -859,6 +882,7 @@ describe("a save that ends while the user typed (R9-359)", () => {
         expect(view.onSaveStatus).toHaveBeenLastCalledWith(
           "error",
           copy.saveFailed,
+          expect.any(Function),
         ),
       { timeout: 8000 },
     );
@@ -1013,10 +1037,7 @@ describe("review lows (R9-359)", () => {
       tools: ["web_search"],
     });
     expect(view.queryByText(copy.conflictTitle)).not.toBeInTheDocument();
-    expect(view.onSaveStatus).not.toHaveBeenCalledWith(
-      "error",
-      expect.anything(),
-    );
+    expect(view.onSaveStatus.mock.calls.map(([s]) => s)).not.toContain("error");
     await waitFor(() =>
       expect(view.onSaveStatus).toHaveBeenLastCalledWith("saved"),
     );

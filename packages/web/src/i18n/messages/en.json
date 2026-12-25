@@ -1835,6 +1835,7 @@
     "saving": "Saving…",
     "saved": "All changes saved",
     "saveFailed": "Couldn't save. Check the fields.",
+    "retrySave": "Try again",
     "unnamed": "Unnamed persona",
     "message": "Message",
     "call": "Call",
