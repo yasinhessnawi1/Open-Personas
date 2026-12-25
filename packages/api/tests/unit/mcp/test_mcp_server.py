@@ -11,6 +11,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator  # noqa: TC003 - fixture signatures
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from importlib.metadata import version
 from typing import Any
 from unittest.mock import MagicMock
@@ -55,6 +56,8 @@ _PEM = _KEY.private_bytes(
 ).decode()
 _REAL_ASYNC_CLIENT = httpx.AsyncClient
 _HEADERS = {"Accept": "application/json, text/event-stream"}
+#: The limits count per minute, so their tests hold the clock: no minute may turn in between.
+_HELD = datetime(2026, 1, 1, 12, 0, 30, tzinfo=UTC)
 #: The two ways to speak to us: with a handshake first, and since 2026-07-28 without one.
 _OLD, _NEW = "2025-06-18", "2026-07-28"
 
@@ -429,7 +432,9 @@ def test_a_huge_body_is_refused(client: TestClient) -> None:
 
 @pytest.mark.parametrize("protocol", [_OLD, _NEW])
 def test_requests_are_limited_per_user(app: FastAPI, client: TestClient, protocol: str) -> None:
-    app.state.rate_limiter = RateLimiter(InMemoryRateLimitStore(), default_limit=1)
+    app.state.rate_limiter = RateLimiter(
+        InMemoryRateLimitStore(), default_limit=1, clock=lambda: _HELD
+    )
     assert _rpc(client, "tools/list", {}, protocol=protocol).status_code == 200  # noqa: PLR2004
     limited = _rpc(client, "tools/list", {}, protocol=protocol)
     assert limited.status_code == 429  # noqa: PLR2004
@@ -597,7 +602,7 @@ def test_a_malformed_call_is_not_quoted_in_the_log(
 def test_the_app_limits_saves_like_chat_messages() -> None:
     limiter = _build_rate_limiter(
         _config(rate_limit_backend="memory", rate_limit_messages=2, rate_limit_default=1000), None
-    )
+    ).with_clock(lambda: _HELD)
     for _ in range(2):
         limiter.check("u1", mcp_server.SAVE_RATE_LIMIT_KEY)
     with pytest.raises(RateLimitExceededError):
@@ -609,6 +614,7 @@ def test_saving_has_its_own_limit(app: FastAPI, factory: _Factory) -> None:
         InMemoryRateLimitStore(),
         default_limit=1000,
         per_endpoint={mcp_server.SAVE_RATE_LIMIT_KEY: 1},
+        clock=lambda: _HELD,
     )
     turn = {"persona_id": "p1", "conversation_id": "c", "message": "m", "reply": "r"}
     with TestClient(app, base_url="https://api.example.test") as client:
