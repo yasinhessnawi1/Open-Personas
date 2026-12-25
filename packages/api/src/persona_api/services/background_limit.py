@@ -56,6 +56,7 @@ __all__ = [
     "BACKGROUND_STEP_REASON",
     "CATCH_UP_WITHIN",
     "LEDGER_GROUPS",
+    "MONTH_WAIT_REASON",
     "PERSONA_STARTED_PREFIX",
     "STEP_REASON",
     "STRANDED_REASON",
@@ -108,6 +109,10 @@ PERSONA_STARTED_PREFIX: Final = "itask_"
 #: What a step is told that was put back because nothing was running it. The person's Resume
 #: uses the same kind of trigger, so only this text tells the two apart.
 STRANDED_REASON: Final = "nothing was running it, so it was put back where it stopped"
+
+#: Why a step waits for the next month, as its job's row says it. The task page knows by this
+#: text that the step waits for the month and not for credits or for the end of a pause.
+MONTH_WAIT_REASON: Final = "background work used its credits for this month"
 
 #: The longest a paid period of one month can be. A longer period holds several months.
 _ONE_MONTH_AT_MOST: Final = timedelta(days=31)

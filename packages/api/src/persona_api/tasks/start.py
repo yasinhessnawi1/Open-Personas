@@ -25,9 +25,9 @@ from sqlalchemy import select
 from persona_api.db.engine import rls_connection
 from persona_api.db.models import credit_transactions as credit_transactions_t
 from persona_api.db.models import credits as credits_t
-from persona_api.jobs.queue import HELD_PRIORITY
+from persona_api.jobs.queue import ASKED_PRIORITY, HELD_PRIORITY
 from persona_api.schedules.store import ScheduleStore
-from persona_api.services.background_limit import is_background_step
+from persona_api.services.background_limit import MONTH_WAIT_REASON, is_background_step
 from persona_api.services.notifications_service import (
     create_notification,
     publish_notification_created,
@@ -119,10 +119,11 @@ class StepStart:
                 spell=self._dry_spell(owner_id),
             )
         # R9-094: a step nobody asked for waits once this month's share for such work is used.
-        # One that waited already goes on, whatever the new month has used by then.
+        # One that waited already goes on, whatever the new month has used by then, and so does
+        # one whose task the person resumed.
         if (
             self._held_until is None
-            or context.priority == HELD_PRIORITY
+            or context.priority in (HELD_PRIORITY, ASKED_PRIORITY)
             or not self.is_background(task, trigger)
         ):
             return None
@@ -131,7 +132,7 @@ class StepStart:
             return None
         return StepWait(
             until=until,
-            reason="background work used its credits for this month",
+            reason=MONTH_WAIT_REASON,
             priority=HELD_PRIORITY,
         )
 

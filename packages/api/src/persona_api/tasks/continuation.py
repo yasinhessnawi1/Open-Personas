@@ -44,6 +44,7 @@ from persona.tasks import (
 )
 from persona_runtime.legs import LegDisposition, TaskMilestone, render_milestone_summary
 
+from persona_api.services.background_limit import STRANDED_REASON
 from persona_api.tasks.handler import (
     TASK_LEG_JOB_TYPE,
     USER_REPLY_KIND,
@@ -321,6 +322,13 @@ class TaskContinuation:
         ):
             _log.info("task resumed; the step with the user's answer goes on", task_id=task_id)
             return
+        if isinstance(trigger, Revived) and trigger.reason != STRANDED_REASON:
+            # R9-094: a step that is still in the queue holds this key, so the one a Resume adds
+            # is dropped below. The queued one must then not wait at the background limit. It
+            # is not replaced: its trigger says what it is for (an event, a time).
+            self._queue.mark_asked_for(
+                owner_id=owner_id, job_type=TASK_LEG_JOB_TYPE, task_id=task_id
+            )
         if isinstance(trigger, UserReply):
             # R9-239 (round 2): a Resume queued while a tripped leg was still settling left a
             # Revived job at this head; the leg then parked on its question. That job will be

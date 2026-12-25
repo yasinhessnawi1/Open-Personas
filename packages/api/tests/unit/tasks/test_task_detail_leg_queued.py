@@ -26,8 +26,8 @@ from persona_api.db.models import jobs as jobs_t
 from persona_api.db.models import personas as personas_t
 from persona_api.db.models import runs as runs_t
 from persona_api.db.models import users as users_t
-from persona_api.jobs.queue import HELD_PRIORITY
 from persona_api.routes import tasks as tasks_route
+from persona_api.services.background_limit import MONTH_WAIT_REASON
 from persona_api.tasks.live_legs import live_task_leg_ids, starting_task_leg_ids
 from persona_api.tasks.store import TaskStore
 from sqlalchemy import exists, insert, select, update
@@ -88,7 +88,7 @@ def _job(
     task_id: str = "t1",
     kind: str = "task_leg",
     scheduled_at: datetime = _DUE,
-    priority: int = 0,
+    last_error: str | None = None,
 ) -> None:
     with engine.begin() as conn:
         conn.execute(
@@ -102,7 +102,7 @@ def _job(
                 attempt=0,
                 max_attempts=5,
                 scheduled_at=scheduled_at,
-                priority=priority,
+                last_error=last_error,
                 created_at=_NOW,
             )
         )
@@ -133,26 +133,26 @@ def test_the_detail_reports_a_leg_that_is_starting(
 
 
 @pytest.mark.parametrize(
-    ("priority", "due", "said"),
+    ("reason", "due", "said"),
     [
-        (HELD_PRIORITY, _MONTH_END, True),
-        (0, _MONTH_END, False),  # a step for later: its own wait, not the limit
-        (HELD_PRIORITY, _DUE, False),  # it is about to run
+        (f"{MONTH_WAIT_REASON} [task_id=t1]", _MONTH_END, True),
+        (None, _MONTH_END, False),  # a step for later: its own wait, not the limit
+        (f"{MONTH_WAIT_REASON} [task_id=t1]", _DUE, False),  # it is about to run
     ],
 )
 def test_the_detail_says_until_when_a_step_waits_for_the_month(
-    engine: Engine, client: TestClient, priority: int, due: datetime, said: bool
+    engine: Engine, client: TestClient, reason: str | None, due: datetime, said: bool
 ) -> None:
     """The date is the person's own: in Oslo the new month has begun (R9-094)."""
     TaskStore(engine).begin_wait(_OWNER, "t1", WaitKind.UNTIL_TIME, now=_NOW)
     with engine.begin() as conn:
         conn.execute(update(users_t).values(timezone="Europe/Oslo"))
-    _job(engine, "task:t1:after:0", state="queued", scheduled_at=due, priority=priority)
+    _job(engine, "task:t1:after:0", state="queued", scheduled_at=due, last_error=reason)
 
-    reason = client.get("/v1/tasks/t1").json()["wait_reason"]
+    said_reason = client.get("/v1/tasks/t1").json()["wait_reason"]
 
     sentence = "Waiting until 1 February. Background work used its credits for this month."
-    assert (reason == sentence) is said
+    assert (said_reason == sentence) is said
 
 
 def _run_row(engine: Engine, run_id: str, *, started_at: datetime) -> None:

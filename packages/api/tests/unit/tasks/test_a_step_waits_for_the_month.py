@@ -14,9 +14,11 @@ from typing import TYPE_CHECKING
 import pytest
 from persona.jobs import JobState
 from persona.tasks import EventFire, ResumeTrigger, Revived, TaskState, WaitKind
+from persona_api.config import APIConfig
 from persona_api.db.engine import aware_utc
 from persona_api.db.models import credit_transactions as credit_transactions_t
 from persona_api.db.models import jobs as jobs_t
+from persona_api.events import build_event_dispatcher
 from persona_api.jobs.queue import HELD_PRIORITY
 from persona_api.services.background_limit import (
     CATCH_UP_WITHIN,
@@ -24,8 +26,11 @@ from persona_api.services.background_limit import (
     BackgroundGate,
     month_window,
 )
+from persona_api.services.task_control_service import resume_task
 from persona_api.tasks import TaskLegPayload
+from persona_api.tasks.continuation import TaskContinuation
 from persona_api.tasks.handler import TASK_LEG_JOB_TYPE
+from persona_api.tasks.live_legs import held_leg_until
 from sqlalchemy import insert, update
 
 from .test_a_step_waits_for_credits import (
@@ -42,6 +47,13 @@ _PAUSED = "notifications.backgroundLimit.paused"
 _RAN = "notifications.schedule.fired"
 _NEXT_MONTH = timedelta(days=33)
 _NOW = datetime.now(UTC)
+_EMAIL = EventFire(
+    trigger_id="w1",
+    event_kind="connector_message_received",
+    event_id="e1",
+    fired_at=_NOW,
+    human="an email arrives",
+)
 
 
 def _use_up_the_month(house: _House) -> None:
@@ -156,13 +168,7 @@ async def test_a_routine_that_comes_due_again_meanwhile_adds_no_second_step(hous
 @pytest.mark.parametrize(
     "trigger",
     [
-        EventFire(
-            trigger_id="w1",
-            event_kind="connector_message_received",
-            event_id="e1",
-            fired_at=_NOW,
-            human="an email arrives",
-        ),
+        _EMAIL,
         Revived(reason=STRANDED_REASON, revived_at=_NOW),
     ],
     ids=["an event", "the sweep put it back"],
@@ -193,6 +199,59 @@ async def test_what_the_person_asked_for_runs(house: _House) -> None:
     assert len(house.runner.told) == 2
     assert house.state(once) == (TaskState.COMPLETED, None)
     assert _PAUSED not in house.bell()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("who", ["the person", "the sweep"])
+async def test_resume_lets_the_step_in_the_queue_run_and_keeps_its_trigger(
+    house: _House, who: str
+) -> None:
+    """The queued step has the key the Resume needs, so the Resume adds none of its own."""
+    task_id, _ = house.remind()
+    house.tasks.resume(_OWNER, task_id, now=_NOW)
+    _queue_step(house, task_id, _EMAIL)
+    if who == "the person":
+        house.tasks.pause(_OWNER, task_id, now=_NOW)
+        task = house.tasks.get(_OWNER, task_id)
+        assert resume_task(house.engine, _OWNER, task, now=_NOW).changed
+    else:
+        TaskContinuation(task_store=house.tasks, queue=house.queue).resume(
+            _OWNER, task_id, Revived(reason=STRANDED_REASON, revived_at=_NOW), now=_NOW
+        )
+    (step,) = house.waiting_steps()
+    assert step["payload"]["trigger"]["kind"] == "event_fire"
+
+    ran = who == "the person"
+    assert await house.work() == [JobState.SUCCEEDED if ran else JobState.QUEUED]
+    assert len(house.runner.told) == ran
+
+
+@pytest.mark.asyncio
+async def test_the_wait_for_the_month_is_told_only_while_it_lasts(house: _House) -> None:
+    """After the month a step can wait for credits, or for the end of a pause."""
+    task_id = await _held_routine(house)
+
+    def _told() -> bool:
+        now = datetime.now(UTC)
+        return held_leg_until(house.engine, _OWNER, task_id, now=now) is not None
+
+    assert _told() is True
+    watches = build_event_dispatcher(rls_engine=house.engine, config=APIConfig())
+    assert watches._has_waiting_step(_OWNER, task_id) is True  # noqa: SLF001
+    assert watches._has_waiting_step(_OWNER, "another") is False  # noqa: SLF001
+    house.set_credits(balance=0)
+    await house.work(_NEXT_MONTH)
+    assert "out of credits" in house.waiting_steps()[0]["last_error"]
+    assert _told() is False
+
+
+@pytest.mark.asyncio
+async def test_released_work_no_longer_says_that_it_waits(house: _House) -> None:
+    task_id = await _held_routine(house)
+    now = datetime.now(UTC)
+    house.queue.release_held(_OWNER, now=now)
+    before = now - timedelta(seconds=1)
+    assert held_leg_until(house.engine, _OWNER, task_id, now=before) is None
 
 
 @pytest.mark.asyncio

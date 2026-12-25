@@ -1680,8 +1680,8 @@ def enqueue_task_leg(
     trigger: ResumeTrigger,
     scheduled_at: datetime | None = None,
     retry: int = 0,
-) -> None:
-    """Enqueue a leg job (a schedule fire, a self-continuation, or a resume).
+) -> bool:
+    """Enqueue a leg job (a schedule fire, a self-continuation, or a resume); is it a new one?
 
     Keyed by ``(task_id, predecessor_seq)`` so a duplicate enqueue is A0's ``ON CONFLICT``
     no-op (a double fire / a re-fired tick collapses to one job); a re-delivery of the
@@ -1689,10 +1689,11 @@ def enqueue_task_leg(
     ``waiting(until_time)`` self-continuation rides A0's ``scheduled_at``, as A1's tick does).
     """
     payload = TaskLegPayload(task_id=task_id, predecessor_seq=predecessor_seq, trigger=trigger)
-    queue.enqueue(
+    queued = queue.enqueue(
         type=TASK_LEG_JOB_TYPE,
         owner_id=owner_id,
         payload=payload.model_dump(mode="json"),
         idempotency_key=task_leg_idempotency_key(payload, retry=retry),
         scheduled_at=scheduled_at,
     )
+    return queued is not None

@@ -37,7 +37,7 @@ from sqlalchemy.sql.expression import ColumnElement
 from persona_api.db.engine import aware_utc, rls_connection
 from persona_api.db.models import jobs as jobs_t
 from persona_api.db.models import runs as runs_t
-from persona_api.jobs.queue import HELD_PRIORITY
+from persona_api.services.background_limit import MONTH_WAIT_REASON
 from persona_api.tasks.handler import TASK_LEG_JOB_TYPE
 
 if TYPE_CHECKING:
@@ -204,7 +204,8 @@ def held_leg_until(
         .where(
             jobs_t.c.owner_id == owner_id,
             jobs_t.c.state == _literal("queued"),
-            jobs_t.c.priority == HELD_PRIORITY,
+            # The row's reason is the last one: after the month it can wait for credits too.
+            jobs_t.c.last_error.startswith(MONTH_WAIT_REASON, autoescape=True),
             jobs_t.c.scheduled_at > now,
         )
         .limit(1)
