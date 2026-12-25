@@ -68,6 +68,7 @@ class TestTheProcess:
     ) -> None:
         monkeypatch.setenv("APP_DATABASE_URL", "secret")
         monkeypatch.setenv("PERSONA_DOC_SPREADSHEET_ROW_CAP", "200")
+        monkeypatch.setenv("PERSONA_DOC_PDF_NO_TEXT_LAYER_THRESHOLD", "100")
         _child_runs(
             monkeypatch,
             "import json, os, pathlib, sys\n"
@@ -78,6 +79,7 @@ class TestTheProcess:
         names = _read("sample.txt").split()
 
         assert "PERSONA_DOC_SPREADSHEET_ROW_CAP" in names
+        assert "PERSONA_DOC_PDF_NO_TEXT_LAYER_THRESHOLD" in names
         assert "APP_DATABASE_URL" not in names
 
     def test_it_is_stopped_when_it_takes_too_long(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -166,6 +168,43 @@ class TestTheLimitsAreSetFirst:
         )
 
         assert done.stdout.strip() == "[]"
+
+    def test_the_process_limits_itself_and_then_reads(self, tmp_path: Path) -> None:
+        # The module's own main part, with a stand-in that records in place of each limit and
+        # of the parser: on Windows there are no limits to set.
+        code = (
+            "import os, runpy, sys, types\n"
+            "from persona.documents import parsers\n"
+            "done = []\n"
+            "sys.platform = 'linux'\n"
+            "names = ('RLIMIT_AS', 'RLIMIT_CPU', 'RLIMIT_FSIZE', 'RLIMIT_CORE')\n"
+            "sys.modules['resource'] = types.SimpleNamespace(\n"
+            "    **{name: name for name in names},\n"
+            "    RLIM_INFINITY=-1,\n"
+            "    getrlimit=lambda kind: (-1, -1),\n"
+            "    setrlimit=lambda kind, limits: done.append(kind),\n"
+            ")\n"
+            "os.nice = lambda by: done.append('nice')\n"
+            "parsers.parse_document = lambda path: done.append('read') or parsers.ParseResult(\n"
+            "    sections=()\n"
+            ")\n"
+            "sys.argv = ['child', 'document.txt', sys.argv[1]]\n"
+            "runpy.run_module('persona_api.document_reader_child', run_name='__main__')\n"
+            "print(' '.join(done))\n"
+        )
+        done = subprocess.run(
+            [sys.executable, "-c", code, str(tmp_path)],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=60,
+        )
+
+        assert done.stdout.split() == [
+            *("RLIMIT_AS", "RLIMIT_CPU", "RLIMIT_FSIZE", "RLIMIT_CORE"),
+            "nice",
+            "read",
+        ]
 
 
 class TestWhatTheProcessWrites:
