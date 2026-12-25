@@ -89,6 +89,7 @@ it("gives the editor back with every edit when the API refuses the persona", asy
   createPersona.mockResolvedValueOnce({ message: "That name is too long." });
   await editAndCreate();
   expect(screen.getByRole("alert")).toHaveTextContent("That name is too long.");
+  expect(screen.getByRole("alert")).toHaveFocus(); // the button is far below it
   expectEditorAsItWasLeft();
 
   // Pressing Create again sends the edited persona, not the first draft.

@@ -61,8 +61,9 @@ mirrors only the `persona-web`-touching surface.
   (`lib/account-storage.ts`); signing out clears everything kept that way. The key all
   accounts shared is removed on the next visit.
 - **A refused persona keeps its edits (R9-432)**: `AuthorWizard` hides the full editor while
-  it creates instead of removing it, and a call that breaks ends in the editor with an error.
-  The description survives a reload through `useSessionText`, per account and per tab.
+  it creates instead of removing it, and a call that breaks ends in the editor with an error,
+  which gets the focus. The description survives a reload through `useSessionText`, per
+  account and per tab.
 - **A refused delete is not reported as done (R9-434)**: the library card, the persona page,
   the file gallery and the episodic view read the API's answer before they say "deleted",
   "duplicated" or "forgotten". A copy whose answer got lost may be there, and is said so. A

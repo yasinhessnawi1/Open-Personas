@@ -7,7 +7,11 @@ import { useEffect, useRef, useState } from "react";
 import { MicDictation } from "@/components/chat/mic-dictation";
 import { Stack } from "@/components/layout";
 import { SkeletonLine } from "@/components/patterns/loading";
-import { type Notice, RefusalText } from "@/components/patterns/refusal-text";
+import {
+  focusNotice,
+  type Notice,
+  RefusalText,
+} from "@/components/patterns/refusal-text";
 import { buttonVariants } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Textarea } from "@/components/ui/textarea";
@@ -75,11 +79,6 @@ function hologramIn(yaml: string): Hologram | null {
   } catch {
     return null;
   }
-}
-
-/** The review's error stands above the editor: bring it to whoever pressed Apply below. */
-function showError(notice: HTMLElement | null) {
-  notice?.scrollIntoView?.({ block: "center" });
 }
 
 /** The server action redirects to the page of the persona it created. Its other
@@ -381,8 +380,9 @@ export function AuthorWizard({
             </header>
             {error ? (
               <p
-                ref={showError}
-                className="type-ui text-destructive"
+                ref={focusNotice}
+                tabIndex={-1}
+                className="type-ui text-destructive outline-none"
                 role="alert"
               >
                 <RefusalText refusal={error} />

@@ -512,9 +512,10 @@ Per-spec entries are added by the close-out phase of each spec.
 - **Creating a persona no longer throws your edits away (R9-432).** When the server refused a
   persona you had changed in the full editor, the editor came back as it was before your
   changes, and when the connection broke, "Creating your persona" stayed for ever. Now the
-  editor comes back exactly as you left it, with the reason. If no answer came, it says that
-  the persona may have been created, with a link to look. The description you write in the
-  first step is still there after a reload, until the persona is created or you sign out.
+  editor comes back exactly as you left it, and the page goes to the reason. If no answer
+  came, it says that the persona may have been created, with a link to look. The description
+  you write in the first step is still there after a reload, until the persona is created or
+  you sign out.
 - **A delete that was refused is never reported as done (R9-434).** When the server would not
   delete a persona, a file or a remembered moment, or would not duplicate a persona, the app
   said that it had, and the file even left the screen. Now you read that it did not work, and

@@ -203,6 +203,16 @@ describe("AuthorWizard — prebuilt starter → quick-edit", () => {
     expect(author).not.toHaveBeenCalled();
   });
 
+  it("goes to the reason when the quick card is refused (R9-432)", async () => {
+    createPersona.mockResolvedValueOnce({ message: "That name is too long." });
+    const { getByLabelText, container, findByRole } = renderWizard();
+    pickFirstStarter(getByLabelText);
+    fireEvent.click(bySlot(container, "quick-create"));
+    const reason = await findByRole("alert");
+    expect(reason.textContent).toBe("That name is too long.");
+    expect(document.activeElement).toBe(reason);
+  });
+
   it("carries quick edits into the full editor (Open full editor)", () => {
     const { getByLabelText, container } = renderWizard();
     pickFirstStarter(getByLabelText);

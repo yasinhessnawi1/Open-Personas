@@ -17,6 +17,16 @@ export interface Notice {
 }
 
 /**
+ * The `ref` of an error that stands away from the button that caused it: bring it into view
+ * and give it the focus, so a keyboard or a screen reader goes on from there. The element
+ * needs `tabIndex={-1}`.
+ */
+export function focusNotice(notice: HTMLElement | null) {
+  notice?.scrollIntoView?.({ block: "center" });
+  notice?.focus({ preventScroll: true });
+}
+
+/**
  * The words of a refusal (R9-430) and a link to the page that helps. It opens in a new
  * tab, so the text or draft on this page is still there afterwards.
  */
