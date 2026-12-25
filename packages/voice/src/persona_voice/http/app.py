@@ -399,10 +399,14 @@ def _check_persona_ownership(
     if engine is None:
         msg = "ownership_engine not configured on app.state"
         raise RuntimeError(msg)
-    # A create still in progress (or abandoned) is not the owner's persona yet (R9-293).
+    # A create still in progress (or abandoned) is not the owner's persona yet (R9-293), and a
+    # member's copy of a shared persona has no calls.
     with engine.connect() as conn:
         row = conn.execute(
-            text("SELECT 1 FROM personas WHERE id = :pid AND owner_id = :uid AND create_complete"),
+            text(
+                "SELECT 1 FROM personas WHERE id = :pid AND owner_id = :uid AND create_complete "
+                "AND shared_from IS NULL"
+            ),
             {"pid": persona_id, "uid": user_id},
         ).first()
     if row is None:

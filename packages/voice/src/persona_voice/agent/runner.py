@@ -194,11 +194,15 @@ def _load_persona(engine: Engine, persona_id: str) -> Persona:
     """
     import yaml
 
-    # As the api's read, a create still in progress (or abandoned) is not found (R9-293).
+    # As the api's read, a create still in progress (or abandoned) is not found (R9-293), and
+    # neither is a member's copy of a shared persona, which has no calls.
     with engine.begin() as conn:
         row = (
             conn.execute(
-                text("SELECT yaml FROM personas WHERE id = :pid AND create_complete"),
+                text(
+                    "SELECT yaml FROM personas WHERE id = :pid AND create_complete "
+                    "AND shared_from IS NULL"
+                ),
                 {"pid": persona_id},
             )
             .mappings()

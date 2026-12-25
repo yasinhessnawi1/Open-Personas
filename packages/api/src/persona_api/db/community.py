@@ -90,6 +90,10 @@ _CLOUD_ONLY_TABLES = frozenset(
         # R9-347: only the Postgres worker writes it; cloud voice reads it, and so do the
         # chat doors (R9-353), which fail open with a warning where it is missing.
         "worker_job_types",
+        # Shared personas are hosted only: there is one owner here and nobody to share with.
+        "persona_shares",
+        "persona_share_members",
+        "persona_share_invites",
     }
 )
 

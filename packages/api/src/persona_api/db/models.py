@@ -48,6 +48,7 @@ from sqlalchemy import (
     Table,
     Text,
     UniqueConstraint,
+    and_,
     func,
     text,
     true,
@@ -91,6 +92,9 @@ __all__ = [
     "metadata",
     "payg_grants",
     "persona_mcp_assignments",
+    "persona_share_invites",
+    "persona_share_members",
+    "persona_shares",
     "personas",
     "rate_limit_buckets",
     "subscription",
@@ -328,16 +332,42 @@ personas = Table(
     # ``schema_version``). ``initiative_dial_updated_at`` NULL = never changed.
     Column("initiative_dial", Text, nullable=False, server_default=text("'propose_only'")),
     Column("initiative_dial_updated_at", DateTime(timezone=True)),
+    # Shared personas (migration 074). Set on a member's copy only: the ``persona_shares.id``
+    # it came from. Never changed afterwards and set by the platform role alone (a trigger).
+    # No foreign key: a copy outlives the share, so its owner keeps what they told it.
+    Column("shared_from", Text),
+    # The fingerprint of the definition a copy holds; empty until it is first indexed. NULL on
+    # a copy means the share has ended: the row then holds the persona's name and nothing else.
+    Column("shared_revision", Text),
+    CheckConstraint(
+        "shared_revision IS NULL OR shared_from IS NOT NULL",
+        name="ck_personas_shared_revision",
+    ),
     # Lets conversations/runs reference (persona_id, owner_id) as a composite FK
     # so a row can never attach to another tenant's persona (defence-in-depth
     # beyond RLS — see spec-07 closeout / security review finding 1).
     UniqueConstraint("id", "owner_id", name="uq_personas_id_owner"),
     Index("idx_personas_owner", "owner_id"),
+    # One copy of a shared persona for each person, whoever races.
+    Index(
+        "uq_personas_shared_copy",
+        "shared_from",
+        "owner_id",
+        unique=True,
+        postgresql_where=text("shared_from IS NOT NULL"),
+        sqlite_where=text("shared_from IS NOT NULL"),
+    ),
 )
 
-#: R9-293: every owner-facing read of personas keeps this; a create that has not finished
-#: (or never will: the process died before its undo) is not the owner's persona yet.
-persona_complete = personas.c.create_complete == true()
+#: Every owner-facing read of personas keeps this. It leaves out two kinds of row. R9-293: a
+#: create that has not finished (or never will: the process died before its undo) is not the
+#: owner's persona yet. And a member's copy of a shared persona, which only the Claude
+#: connector can use: chat, voice, tasks, tools, files, schedules and editing all read through
+#: this, so for them a copy does not exist unless its own code asks for it (``shared_copy``).
+persona_complete = and_(personas.c.create_complete == true(), personas.c.shared_from.is_(None))
+
+#: A member's copy of a shared persona. The opposite of what ``persona_complete`` lets through.
+shared_copy = and_(personas.c.create_complete == true(), personas.c.shared_from.is_not(None))
 
 conversations = Table(
     "conversations",
@@ -1830,6 +1860,75 @@ forgotten_conversations = Table(
     Column("forgotten_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     Index("idx_forgotten_conversations_owner", "owner_id"),
     Index("idx_forgotten_conversations_persona", "persona_id"),
+)
+
+
+# Shared personas (migration 074). The owner of a persona lets named people use it through the
+# Claude connector. Each member gets a copy, a ``personas`` row they own, so everything a person
+# says stays under their own ``owner_id`` and every existing policy holds unchanged. The three
+# tables say only who may use what: no memory, no count and no last use is kept, because the
+# owner may see who joined and when, and nothing else. The app role can read its own rows and
+# write none (the policies in 074); the platform role writes, after the checks in
+# ``services.shared_persona_service``. Hosted only.
+persona_shares = Table(
+    "persona_shares",
+    metadata,
+    # The share id a page sees: the same for the owner and every member.
+    Column("id", Text, primary_key=True),
+    Column("persona_id", Text, nullable=False),
+    Column("owner_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
+    # How the people they invite see the owner.
+    Column("owner_name", Text, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    UniqueConstraint("persona_id", name="uq_persona_shares_persona"),
+    # No cascade on purpose: a shared persona cannot go before its copies are closed.
+    ForeignKeyConstraint(
+        ["persona_id", "owner_id"],
+        ["personas.id", "personas.owner_id"],
+        name="fk_persona_shares_persona_owner",
+    ),
+    Index("idx_persona_shares_owner", "owner_id"),
+)
+
+persona_share_members = Table(
+    "persona_share_members",
+    metadata,
+    # What the owner names a member by; never the member's user id or copy id.
+    Column("id", Text, primary_key=True),
+    # No cascade here either: a share cannot go while a member still holds the definition.
+    Column("share_id", Text, ForeignKey("persona_shares.id"), nullable=False),
+    Column("member_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
+    Column("copy_id", Text, nullable=False),
+    # The name the member chose to show the owner when they joined.
+    Column("member_name", Text, nullable=False),
+    Column("joined_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    # The invite they used, so accepting it again after a lost answer is not refused.
+    Column("invite_hash", Text, nullable=False),
+    ForeignKeyConstraint(
+        ["copy_id", "member_id"],
+        ["personas.id", "personas.owner_id"],
+        name="fk_persona_share_members_copy_owner",
+        ondelete="CASCADE",
+    ),
+    UniqueConstraint("share_id", "member_id", name="uq_persona_share_members_member"),
+    UniqueConstraint("copy_id", name="uq_persona_share_members_copy"),
+    Index("idx_persona_share_members_member", "member_id"),
+    Index("idx_persona_share_members_invite", "invite_hash"),
+)
+
+persona_share_invites = Table(
+    "persona_share_invites",
+    metadata,
+    Column("id", Text, primary_key=True),
+    Column("share_id", Text, ForeignKey("persona_shares.id", ondelete="CASCADE"), nullable=False),
+    Column("owner_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
+    # SHA-256 of the token. The token itself is shown once and never stored.
+    Column("token_hash", Text, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    Column("expires_at", DateTime(timezone=True), nullable=False),
+    UniqueConstraint("token_hash", name="uq_persona_share_invites_token"),
+    Index("idx_persona_share_invites_share", "share_id"),
+    Index("idx_persona_share_invites_owner", "owner_id"),
 )
 
 
