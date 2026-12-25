@@ -37,7 +37,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import Response
 from fastapi.routing import APIRoute
-from persona.documents.errors import CorruptDocumentError
+from persona.documents.errors import CorruptDocumentError, DocumentTooLongError
 from persona.errors import PersonaError, PersonaNotFoundError
 from persona.files.errors import (
     FileEditConsentRequiredError,
@@ -356,6 +356,8 @@ async def _run(work: Callable[[], Any]) -> Any:  # noqa: ANN401
         ) from exc
     except CorruptDocumentError as exc:
         raise _refusal(status.HTTP_422_UNPROCESSABLE_CONTENT, "corrupt_document", exc) from exc
+    except DocumentTooLongError as exc:
+        raise _refusal(status.HTTP_422_UNPROCESSABLE_CONTENT, "document_too_long", exc) from exc
     except (DocumentParseBudgetError, DocumentParseCooldownError) as exc:
         retry = exc.context.get("retry_after_seconds", "60")
         raise _refusal(

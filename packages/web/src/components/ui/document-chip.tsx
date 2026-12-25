@@ -1,7 +1,6 @@
 "use client";
 
 import {
-  Eye,
   FileCode,
   FileSpreadsheet,
   FileText,
@@ -22,9 +21,8 @@ import { cn } from "@/lib/utils";
  * consumer reuse (strangler-fig).
  *
  * Renders a per-document chip: format icon + truncating filename +
- * size label + remove affordance. Scanned-PDF cue (T18) appears when
- * `strategy === "vision_handoff"` — the persona will "see" the pages
- * rather than "read" the text.
+ * size label + remove affordance. For a PDF with scans or pictures among its
+ * pages it says which pages those are: the persona has not read them.
  */
 export interface DocumentChipProps {
   /** Stable identifier within the conversation (mirrors `DocumentRef.doc_ref`). */
@@ -34,8 +32,8 @@ export interface DocumentChipProps {
   format: string;
   /** Original file size in bytes (mirrors DocumentRef.size_bytes). null when unknown. */
   sizeBytes: number | null;
-  /** F3 T18: scanned-PDF cue when set. Mirrors DocumentRef.strategy. */
-  strategy?: "whole_inject" | "retrieval" | "vision_handoff";
+  /** The pages with little or no text, as `2, 5-7` (mirrors DocumentRef.pages_without_text). */
+  pagesWithoutText?: string | null;
   /** D-FV0-31: the background index's state. Mirrors DocumentRef.index_state. */
   indexState?:
     | "not_needed"
@@ -89,15 +87,14 @@ export function DocumentChip({
   filename,
   format,
   sizeBytes,
-  strategy,
   indexState,
   textPartial,
+  pagesWithoutText,
   onRemove,
   className,
 }: DocumentChipProps) {
   const t = useTranslations("chat.composer");
   const icon = FORMAT_ICONS[format] ?? FORMAT_ICONS.txt;
-  const isScanned = strategy === "vision_handoff";
   const sizeLabel = formatSize(sizeBytes);
   const stateKey = documentStateKey(indexState, textPartial);
 
@@ -113,7 +110,6 @@ export function DocumentChip({
       )}
       data-slot="document-chip"
       data-format={format}
-      data-strategy={strategy}
       data-index-state={indexState}
     >
       <span className="text-muted-foreground">{icon}</span>
@@ -131,18 +127,12 @@ export function DocumentChip({
             </span>
           ) : null}
         </span>
+        {pagesWithoutText ? (
+          <span className="type-caption text-muted-foreground">
+            {t("documents.pagesWithoutText", { pages: pagesWithoutText })}
+          </span>
+        ) : null}
       </div>
-
-      {isScanned ? (
-        <span
-          className="text-muted-foreground"
-          title={t("documents.scannedCue")}
-          role="img"
-          aria-label={t("documents.scannedCue")}
-        >
-          <Eye className="size-3.5" aria-hidden />
-        </span>
-      ) : null}
 
       {onRemove ? (
         <button

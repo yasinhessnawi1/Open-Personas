@@ -85,7 +85,7 @@ def create_notification(
     level: str,
     message_key: str,
     params: dict[str, str] | None = None,
-) -> None:
+) -> bool:
     """Idempotent server-authored write on the caller's RLS connection (P6-D-11).
 
     ``ON CONFLICT (owner_id, kind, ref_id) DO NOTHING`` makes a retried write —
@@ -95,6 +95,9 @@ def create_notification(
     only owner-scoped DB access the job context exposes. Best-effort is the
     caller's concern: it owns the transaction and wraps this so a feed-write
     failure never fails the authoritative run/avatar persist (D-P6-12).
+
+    Returns whether the entry is new, so a caller that writes the same one often pings the
+    open tabs only for the first.
     """
     stmt = (
         pg_insert(notifications_t)
@@ -108,7 +111,7 @@ def create_notification(
         )
         .on_conflict_do_nothing(constraint="uq_notifications_owner_kind_ref")
     )
-    conn.execute(stmt)
+    return conn.execute(stmt).rowcount == 1
 
 
 def upsert_coalesced_notification(

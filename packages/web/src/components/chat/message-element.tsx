@@ -54,7 +54,9 @@ import { Textarea } from "@/components/ui/textarea";
 import type { ActivityView } from "@/lib/activity";
 import type { OutputContent } from "@/lib/api/output-content";
 import type { HeldNoteKey } from "@/lib/approvals/held-note";
+import { CHAT_STOP_ENABLED } from "@/lib/chat/stop-switch";
 import { stripToolCallMarkup } from "@/lib/chat/strip-tool-call-markup";
+import type { Unsent } from "@/lib/chat/unsent";
 import { operationFor, projectToolResult } from "@/lib/normalisers/_classify";
 import { personaIdentityStyle } from "@/lib/persona-identity";
 import type {
@@ -127,6 +129,12 @@ export type MessageEvent =
  */
 export interface MessageElementView {
   id: string;
+  /**
+   * R9-405: the saved id of a reply streamed on this page, whose `id` is the page's own. Set
+   * for a question the persona asks back about an approval; the next message names it.
+   * Null for an answer that is being renewed: `id` is still that of the old one.
+   */
+  savedId?: string | null;
   role: string;
   content: string;
   tier?: string;
@@ -158,6 +166,24 @@ export interface MessageElementView {
    * live turns and on rows with no status.
    */
   streamingStatus?: string;
+  /** R9-429: set on both rows of a message that could not be sent, until it is. */
+  unsent?: Unsent;
+  /**
+   * R9-429: set on an unsent message while the conversation is read, before it is
+   * sent. Not kept for a page that loads anew: nothing is on its way there.
+   */
+  looking?: boolean;
+  /** R9-429: the stream of this answer broke off; the server may have all of it. */
+  brokeOff?: boolean;
+  /**
+   * R9-432: set on a question until the first frame of its answer, and on an edited
+   * one until its turn ends: without a word, the server shows the old one again.
+   * `lastShown` is what goes with it (`Unsent`). `pair` is the id the edited words
+   * had as an unsent message, and get again if they come back as one.
+   */
+  sending?: { lastShown?: string; pair?: string };
+  /** R9-429: the saved message this question replaced, when it is an edit. */
+  editedFrom?: string;
   tools?: ToolEntry[];
   /** D-F2-15: ordered event log. When present, MessageElement renders interleaved. */
   events?: MessageEvent[];
@@ -181,7 +207,7 @@ export interface MessageElementView {
     filename: string;
     format: string;
     size_bytes: number | null;
-    strategy?: "whole_inject" | "retrieval" | "vision_handoff";
+    pages_without_text?: string | null;
   }[];
   /**
    * Spec 30 (D-30-2): an in-chat proactive question (the chat rail). Present on
@@ -247,7 +273,8 @@ interface MessageElementProps {
    * reply (see use-chat.ts's `regenerate`). Omit to hide the retry button
    * entirely (e.g. a read-only transcript viewer, or — per the v1
    * conversation-TAIL-only scope — this isn't the last assistant message; the
-   * caller, chat-window.tsx, only wires this for the tail).
+   * caller, chat-window.tsx, only wires this for the tail). On an unsent
+   * message it sends the message again (R9-429).
    */
   onRetryMessage?: (assistantMessageId: string) => void;
   /** Disable retry while a turn is active (mirrors the composer's own `sendBlocked`). */
@@ -295,9 +322,13 @@ export function MessageElement({
         className={className}
         onEditMessage={onEditMessage}
         editDisabled={editDisabled}
+        onRetryMessage={message.unsent ? onRetryMessage : undefined}
+        retryDisabled={retryDisabled}
       />
     );
   }
+  // An unsent message has no reply to show.
+  if (message.unsent) return null;
   return (
     <PersonaMessage
       message={message}
@@ -319,12 +350,16 @@ function UserMessage({
   className,
   onEditMessage,
   editDisabled,
+  onRetryMessage,
+  retryDisabled,
 }: {
   message: MessageElementView;
   persona: AvatarPersona;
   className?: string;
   onEditMessage?: (userMessageId: string, newContent: string) => void;
   editDisabled?: boolean;
+  onRetryMessage?: (messageId: string) => void;
+  retryDisabled?: boolean;
 }) {
   // F3 (T10) — attached images render INSIDE the bubble, above the text,
   // via AuthedImage (Bearer-fetched blob URLs per D-F3-X-image-serve-auth).
@@ -451,7 +486,7 @@ function UserMessage({
                       filename={d.filename}
                       format={d.format}
                       sizeBytes={d.size_bytes}
-                      strategy={d.strategy}
+                      pagesWithoutText={d.pages_without_text}
                     />
                   ))}
                 </div>
@@ -460,11 +495,30 @@ function UserMessage({
                 <span className="whitespace-pre-wrap">{message.content}</span>
               ) : null}
             </div>
+            {message.unsent ? (
+              <p
+                data-slot="message-unsent"
+                className={cn(
+                  "text-sm",
+                  message.looking
+                    ? "text-muted-foreground"
+                    : "text-destructive",
+                )}
+              >
+                {t(message.looking ? "sending" : "unsent")}
+              </p>
+            ) : null}
             <MessageActionBar
               messageRole="user"
               content={message.content}
               onEdit={onEditMessage ? startEdit : undefined}
               editDisabled={editDisabled}
+              onRetry={
+                onRetryMessage ? () => onRetryMessage(message.id) : undefined
+              }
+              retryDisabled={retryDisabled}
+              // What to do about it does not wait for a hover.
+              className={message.unsent ? "opacity-100" : undefined}
             />
           </>
         )}
@@ -528,6 +582,11 @@ function PersonaMessage({
   const thinkingLabel = t("thinking", { name: persona.name });
 
   const hasEvents = message.events && message.events.length > 0;
+  // TC0: the person stopped this answer.
+  const stopped =
+    CHAT_STOP_ENABLED &&
+    !message.streaming &&
+    message.streamingStatus === "cancelled";
 
   // F4 T12: per-message lightbox state. Tracks the workspace_path the
   // user clicked "view larger" on; closes via ESC / backdrop / close
@@ -565,6 +624,7 @@ function PersonaMessage({
             <InterleavedContent
               events={message.events ?? []}
               streaming={!!message.streaming}
+              stopped={stopped}
               working={!!message.working}
               thinkingLabel={thinkingLabel}
               personaName={persona.name}
@@ -598,6 +658,17 @@ function PersonaMessage({
           ) : null}
           {message.approvalHeld ? (
             <ApprovalHeldNote held={message.approvalHeld} />
+          ) : null}
+          {stopped ? (
+            <p
+              className="text-sm text-muted-foreground"
+              data-slot="message-stopped"
+            >
+              {/* A tool may have acted before the stop; never imply otherwise. */}
+              {message.events?.some((e) => e.kind === "tool_call")
+                ? t("stop.labelAfterTool")
+                : t("stop.label")}
+            </p>
           ) : null}
         </div>
 
@@ -773,6 +844,7 @@ function StackedContent({
 function InterleavedContent({
   events,
   streaming,
+  stopped = false,
   working = false,
   thinkingLabel,
   personaName,
@@ -781,6 +853,8 @@ function InterleavedContent({
 }: {
   events: readonly MessageEvent[];
   streaming: boolean;
+  /** TC0: the turn was stopped, so a tool with no result is no longer running. */
+  stopped?: boolean;
   /** Model is generating this round (thinking event); shows a working pulse. */
   working?: boolean;
   thinkingLabel: string;
@@ -889,7 +963,8 @@ function InterleavedContent({
           args: ev.args,
           result: result?.content,
           isError: result?.isError,
-          pending: !result,
+          pending: !result && !stopped,
+          stopped: !result && stopped,
           // Spec 30 T01 (D-30-1): prefer the call's kind; fall back to the
           // matched result's (both carry it when the runtime resolved it).
           kind: ev.toolKind ?? result?.toolKind,
@@ -912,7 +987,8 @@ function InterleavedContent({
         // shared <WorkingState> via the dispatcher. Unrecognized tools
         // (web_search, file_*) contribute nothing — they already surface via
         // the ToolCallCard.
-        const outputs = projectToolEvents(ev.toolName, result);
+        const outputs =
+          !result && stopped ? [] : projectToolEvents(ev.toolName, result);
         for (const o of outputs) {
           out.push(
             <OutputDispatcher
@@ -939,7 +1015,7 @@ function InterleavedContent({
     flushText(`text-${textIdx++}`, isLive);
 
     return { items: out, pendingToolName: pending, isLiveText: isLive };
-  }, [events, streaming, personaId, onViewLarger]);
+  }, [events, streaming, stopped, personaId, onViewLarger]);
 
   // Activity indicator state machine:
   //   - empty + streaming  → thinking

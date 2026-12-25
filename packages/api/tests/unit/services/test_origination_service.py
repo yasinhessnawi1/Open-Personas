@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 from persona.schedules import Schedule
 from persona.schema.origination import PersonaIdentityTag
-from persona.tasks import Contract, Task, TaskState, WaitKind
+from persona.tasks import Contract, Task, TaskKind, TaskState, WaitKind
 from persona_api.approvals.cadence import MessagePriority
 from persona_api.approvals.failure import FailureAccount, FailureKind
 from persona_api.services.origination_service import (
@@ -117,6 +117,7 @@ async def test_creates_task_and_schedule_with_the_contract() -> None:
     # A schedule-backed task is born WAITING(until_time), awaiting its first fire (so it executes).
     assert outcome.task.state is TaskState.WAITING
     assert outcome.task.wait_kind is WaitKind.UNTIL_TIME
+    assert outcome.task.kind is TaskKind.STANDING  # every day: it goes on by itself
     # The schedule fires the A1→A2 bridge (which builds the leg), NOT task_leg directly.
     assert len(schedules.store) == 1
     created_schedule = next(iter(schedules.store.values()))
@@ -128,6 +129,28 @@ async def test_creates_task_and_schedule_with_the_contract() -> None:
         "notify_on_fire": True,
         "subject": "track the fares every morning",
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "schedule",
+    [
+        {
+            "recurrence": None,
+            "one_time_at": "2099-01-05T09:00:00+00:00",
+            "timezone": "Europe/Oslo",
+            "human_terms": "on January 5 at 10:00",
+        },
+        {},
+    ],
+    ids=["once at a time", "no time at all"],
+)
+async def test_work_confirmed_to_happen_once_is_a_one_off(schedule: dict[str, Any]) -> None:
+    service, _, _, _ = _service()
+    outcome = await service.originate({**_event_data(), "schedule": schedule})
+    assert outcome.status is OriginationStatus.CREATED
+    assert outcome.task is not None
+    assert outcome.task.kind is TaskKind.AD_HOC
 
 
 # --- A7: the event-trigger creation door (criterion 1) ---------------------------------
@@ -182,6 +205,7 @@ async def test_confirmed_trigger_contract_creates_task_and_trigger_row() -> None
     # An event-triggered task is born WAITING(on_event) — the dispatcher's door-a fires its leg.
     assert outcome.task.state is TaskState.WAITING
     assert outcome.task.wait_kind is WaitKind.ON_EVENT
+    assert outcome.task.kind is TaskKind.STANDING  # a watch goes on by itself
     assert outcome.task.schedule_id is None  # no schedule (trigger XOR schedule)
     assert len(schedules.store) == 0
     # Criterion 1: the trigger registry row was created HERE (the confirmed-contract door) — exactly

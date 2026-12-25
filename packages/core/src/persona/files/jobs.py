@@ -81,13 +81,11 @@ class _Message(BaseModel):
 
 
 class ParseJob(_Message):
-    """T0's parse: text and, for a scanned PDF, page images rendered into ``render_dir``."""
+    """Read a document's text."""
 
     type: Literal["parse"] = "parse"
     job_id: _JobId
     path: _Path
-    render_dir: _Path | None = None
-    dpi: int = Field(ge=1, le=1200)
 
 
 class _FileJob(_Message):
@@ -145,7 +143,6 @@ class ParseReply(_Reply):
     kind: Literal["ok"] = "ok"
     type: Literal["parse"] = "parse"
     parse_result: ParseResult
-    page_images: tuple[_Path, ...] = ()
 
 
 class InspectReply(_Reply):
@@ -187,6 +184,7 @@ class EditReply(_Reply):
 WorkerErrorCode = Literal[
     "unsupported",
     "corrupt",
+    "too_long",
     "missing_dependency",
     "memory_limit",
     "internal",

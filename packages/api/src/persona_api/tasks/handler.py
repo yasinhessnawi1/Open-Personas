@@ -49,10 +49,11 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Final, Protocol
 
 from persona.billing import BillingConfig, credits_charged
-from persona.errors import CheckpointTooLargeError, CreditsExhaustedError
+from persona.errors import CheckpointTooLargeError, JobPostponedError
 from persona.jobs import LONG_LEASE, JobPayload, JobTypeSpec, RetryPolicy
 from persona.logging import get_logger
 from persona.tasks import (
+    CheckpointKind,
     EventFire,
     LegBox,
     RecentLegSummary,
@@ -61,9 +62,11 @@ from persona.tasks import (
     ScheduledFire,
     SpendKind,
     TaskState,
+    UserReply,
     WaitKind,
     bind_leg_spend_reporter,
     bound_reached,
+    checkpoint_kind,
     is_terminal,
     micros_from_cents,
     reset_leg_spend_reporter,
@@ -84,11 +87,16 @@ from persona_runtime.legs import (
 )
 
 from persona_api.services import run_record
+from persona_api.services.background_limit import (
+    BACKGROUND_STEP_REASON,
+    STEP_REASON,
+)
 from persona_api.services.llm_usage_collector import collect_llm_usage
 from persona_api.services.user_facing_errors import owner_on_free_plan, user_facing_error_message
 from persona_api.tasks.drain import LegDrainSignal
 from persona_api.tasks.leg_profile import leg_profile
 from persona_api.tasks.leg_retrieval import LegRetrieval  # noqa: TC001 (a constructor arg)
+from persona_api.tasks.start import PAUSE_RECHECK, StepStart
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
@@ -110,6 +118,8 @@ if TYPE_CHECKING:
 
     from persona_api.editions.credits_policy import CreditsPolicy
     from persona_api.jobs.queue import JobQueue
+    from persona_api.realtime.channel import UserEventChannel
+    from persona_api.services.background_limit import HeldUntil
     from persona_api.services.llm_usage_collector import LLMUsageSink
     from persona_api.tasks.continuation import TaskContinuation
     from persona_api.tasks.store import CheckpointStore, TaskStore
@@ -121,6 +131,7 @@ MilestoneHook = "Callable[[LegOutcome, datetime], Awaitable[None]]"
 
 __all__ = [
     "TASK_LEG_JOB_TYPE",
+    "USER_REPLY_KIND",
     "LegRunnerBuilder",
     "RunnableGuard",
     "TaskLegHandler",
@@ -131,6 +142,10 @@ __all__ = [
 ]
 
 TASK_LEG_JOB_TYPE = "task_leg"
+
+#: A person's answer (``persona.tasks.UserReply``), as A0 stores it in a job's payload. It
+#: takes the place of any other step still queued for the task (R9-239, R9-420).
+USER_REPLY_KIND: Final = "user_reply"
 
 _log = get_logger("api.tasks.handler")
 
@@ -705,6 +720,9 @@ class TaskLegHandler:
         acceptance: AcceptanceAssessor | None = None,
         milestones: MilestoneRecorder | None = None,
         drain: LegDrainSignal | None = None,
+        tell_unrecorded_approvals: Callable[[str, str, datetime], bool] | None = None,
+        event_channel: UserEventChannel | None = None,
+        held_until: HeldUntil | None = None,
     ) -> None:
         self._tasks = task_store
         self._checkpoints = checkpoint_store
@@ -739,6 +757,10 @@ class TaskLegHandler:
         #: seam real: a redeploy stops the leg at its next step boundary with its work saved,
         #: instead of killing it mid-step and paying for the whole leg again on the retry.
         self._drain = drain
+        # R9-417: given (owner_id, task_id, now), writes approved actions whose outcome nobody
+        # recorded into the task's notes and says whether it wrote any. ``None`` (a plain A2
+        # worker, which has no approvals) asks nothing.
+        self._tell_unrecorded_approvals = tell_unrecorded_approvals
         # Spec A4 (T10): the digest hook — publishes a granularity-gated update after the leg's
         # continuation applies. Optional + best-effort; a plain A2 worker wires none.
         self._on_milestone = on_milestone
@@ -790,11 +812,30 @@ class TaskLegHandler:
         self._cost_source = cost_source
         self._billing_config = billing_config or BillingConfig()
         self._agentic_floor = agentic_floor
+        # R9-420: whether a due step may start now, and telling the owner when it has to wait.
+        self._start = (
+            StepStart(
+                credits_policy=credits_policy,
+                rls_engine=rls_engine,
+                event_channel=event_channel,
+                held_until=held_until,
+            )
+            if credits_policy is not None and rls_engine is not None
+            else None
+        )
 
     def _billing_enabled(self) -> bool:
         return self._credits_policy is not None and self._rls_engine is not None
 
-    async def _bill_leg(self, owner: str, task_id: str, seq: int, cost: _LegCost) -> None:
+    def _ledger_reason(self, task: Task, trigger: ResumeTrigger) -> str:
+        """Which ledger reason this step is booked under: asked for, or background work."""
+        if self._start is not None and self._start.is_background(task, trigger):
+            return BACKGROUND_STEP_REASON
+        return STEP_REASON
+
+    async def _bill_leg(
+        self, owner: str, task: Task, trigger: ResumeTrigger, seq: int, cost: _LegCost
+    ) -> None:
         """Owner-bill a committed leg's real cost, CAS-ridden idempotent (Spec M3, T4b, D-M3-R5).
 
         Called ONLY when the leg's checkpoint CAS-append committed (disposition
@@ -808,12 +849,12 @@ class TaskLegHandler:
 
         Prices the leg's MODEL cost plus its SANDBOX spend. The sandbox execution inside a
         leg is NOT billed by the tool: the tool bills only outside a leg (it defers the
-        moment a leg is listening), because the task worker binds no request context and
-        because one charge per leg, keyed to the checkpoint, is the retry story that
-        matches the rest of this handler. Until 2026-09-19 this priced the model alone on
-        the belief the tool had charged it, while the tool skipped its deduct on the
-        matching belief, so sandbox work inside a task leg was free. An EXTERNAL call's
-        infra is still subsumed by this deduct's floor (M3 T7) and is not added.
+        moment a leg is listening), because one charge per leg, keyed to the checkpoint, is
+        the retry story that matches the rest of this handler. Until 2026-09-19 this priced
+        the model alone on the belief the tool had charged it, while the tool skipped its
+        deduct on the matching belief, so sandbox work inside a task leg was free. An
+        EXTERNAL call's infra is still subsumed by this deduct's floor (M3 T7) and is not
+        added.
 
         Sandbox rides ``infra_flat_cents``, not ``provider_cents``: it is a per-execution
         infra charge, which is what that parameter of the one credit formula is for.
@@ -838,15 +879,15 @@ class TaskLegHandler:
                 rls_engine=self._rls_engine,
                 user_id=owner,
                 amount=charge,
-                reason=f"task_leg:{effective_basis}",
-                billing_key=f"{task_id}:leg:{seq}",
+                reason=f"{self._ledger_reason(task, trigger)}:{effective_basis}",
+                billing_key=f"{task.id}:leg:{seq}",
                 cost_cents=cost_cents,
                 cost_basis=effective_basis,
             )
         except Exception as exc:  # noqa: BLE001 — billing must never fail a committed leg
             _log.warning(
                 "task-leg owner-billing failed (fail-soft) task_id={tid} seq={seq}: {err}",
-                tid=task_id,
+                tid=task.id,
                 seq=seq,
                 err=str(exc),
             )
@@ -893,33 +934,27 @@ class TaskLegHandler:
         now = datetime.now(UTC)
         task = self._tasks.get(owner, payload.task_id)
 
-        # A stale job for a non-runnable task → no leg. Terminal = done; budget-paused = no new
-        # legs (criterion 7); the A3 kill-switch guard adds persona-suspend / global-pause. The
-        # standing guarantee that a stop halts work — the next leg is prevented here.
-        if self._runnable_guard is not None and not self._runnable_guard.is_runnable(owner, task):
-            _log.info("task leg skipped (kill switch)", task_id=task.id)
+        if is_terminal(task.state):
+            _log.info("task leg skipped (finished)", task_id=task.id, state=task.state.value)
             return
-        if is_terminal(task.state) or task.paused:
-            _log.info("task leg skipped (terminal/paused)", task_id=task.id, state=task.state.value)
+        # The person's answer is taken in before anything can make its step wait: the question
+        # does not stay open, and a second answer is not dropped as a copy of the first.
+        if isinstance(payload.trigger, UserReply) and task.state == TaskState.WAITING:
+            task = self._tasks.resume(owner, payload.task_id, now=now)
+        # A stop halts work: no leg under a pause of the task (its own or the budget's,
+        # criterion 7), of everything, or of the persona (the A3 kill-switch guard).
+        if task.paused or (
+            self._runnable_guard is not None and not self._runnable_guard.is_runnable(owner, task)
+        ):
+            if self._lost_without_this_step(owner, task, payload.trigger, now=now):
+                raise JobPostponedError(
+                    "paused",
+                    until=now + PAUSE_RECHECK,
+                    gives_way_to=USER_REPLY_KIND,
+                    context={"task_id": task.id},
+                )
+            _log.info("task leg skipped (paused)", task_id=task.id)
             return
-        # R9-108: no credits, no leg. The leg path had only a post-hoc CAPTURE
-        # (``capture_up_to_idempotent``), never a pre-flight gate, so an owner at zero
-        # kept running work that billed nothing: production showed 61 legs in 24h
-        # against ``balance=0``, each capturing 0 and consuming provider quota anyway.
-        # The chat path has gated on ``require_credits`` all along; this brings the
-        # background path to the same rule.
-        #
-        # SKIP, do not fail: an empty balance is transient (a top-up, or the monthly
-        # allowance reset), so the task stays exactly as it is and its next fire runs
-        # normally once there is credit. Marking it failed would turn a billing state
-        # into a lost task. Community is unaffected — ``UnlimitedCreditsPolicy``
-        # returns a constant and never raises.
-        if self._credits_policy is not None and self._rls_engine is not None:
-            try:
-                self._credits_policy.require_credits(rls_engine=self._rls_engine, user_id=owner)
-            except CreditsExhaustedError:
-                _log.info("task leg skipped (no credits)", task_id=task.id, state=task.state.value)
-                return
         # R9-239 (part 2): a Revived leg is only ever queued for a task that is not waiting
         # (Resume on a paused live task, Raise cap, the stranded sweep). Finding the task
         # waiting on the user means it parked on a question after the enqueue: a pause
@@ -933,6 +968,25 @@ class TaskLegHandler:
         ):
             _log.info("task leg skipped (stale resume; waiting on the user)", task_id=task.id)
             return
+        # R9-420: whether a due step may start now is decided in ``StepStart``, nowhere else.
+        # One that may not is neither skipped nor failed (R9-108 skipped it, which spent its
+        # key): the task stays as it is and this same job comes back later, so a one-time task
+        # is not lost and no step runs twice.
+        if self._start is not None:
+            wait = self._start.wait(task, payload.trigger, context, now=now)
+            if wait is not None:
+                self._start.tell(owner, wait)
+                # R9-094: this one waits for weeks, so the task stops saying that it is worked
+                # on. Before the job goes back: a crash in between ends in this same place.
+                if wait.for_the_month and task.state == TaskState.ACTIVE:
+                    self._tasks.begin_wait(owner, task.id, WaitKind.UNTIL_TIME, now=now)
+                raise JobPostponedError(
+                    wait.reason,
+                    until=wait.until,
+                    gives_way_to=USER_REPLY_KIND,
+                    priority=wait.priority,
+                    context={"task_id": task.id},
+                )
         # The job firing IS the trigger arriving: resume a waiting task (one resume point).
         if task.state == TaskState.WAITING:
             task = self._tasks.resume(owner, payload.task_id, now=now)
@@ -947,7 +1001,25 @@ class TaskLegHandler:
         ):
             return
 
+        # R9-417: a process that died while an approved action ran left the notes silent about
+        # it, and a step that starts from them would ask for the action again. They are told
+        # first. That takes the place this step was going to write to, so the same trigger is
+        # queued again behind it. The notes themselves show it too, for a process that died
+        # after telling them and before queueing: a step that ran on would do its work for
+        # nothing, because its result has no place any more, and charge for it.
+        told = (
+            self._tell_unrecorded_approvals is not None
+            and self._continuation is not None
+            and self._tell_unrecorded_approvals(owner, task.id, now)
+        )
         prior = self._checkpoints.get_latest(owner, payload.task_id)
+        if self._continuation is not None and (
+            told or _an_answer_took_its_place(prior, payload.predecessor_seq)
+        ):
+            self._continuation.resume(owner, task.id, payload.trigger, now=now)
+            _log.info("an answer is in the notes since; step queued again", task_id=task.id)
+            return
+
         seq = 0 if payload.predecessor_seq is None else payload.predecessor_seq + 1
         # Spec W1 (T12): what the last few legs concluded, and what this persona already
         # knows about the goal. Both are best-effort context for the reconstruction, so both
@@ -1116,7 +1188,7 @@ class TaskLegHandler:
             LegDisposition.COMPLETED,
             LegDisposition.WAITING_USER,
         ):
-            await self._bill_leg(owner, payload.task_id, seq, cost)
+            await self._bill_leg(owner, task, payload.trigger, seq, cost)
         # Spec A2 (T10, D-A2-4): what the persona will REMEMBER of this leg. At the same
         # boundary as the spend accounting and before the continuation, because a FAILED
         # outcome raises out of ``apply`` and a failure the persona cannot recall is the one
@@ -1158,6 +1230,8 @@ class TaskLegHandler:
         # so A0 re-delivers (transient). Skipped when no continuation is wired (idempotency-only).
         # A ScheduledFire's fire_time is the recurrence anchor — "is there a fire after THIS one?" —
         # so a one-time task completes and a recurring one survives regardless of leg-run latency.
+        # A step that waited started later than that, and the fires that came due meanwhile were
+        # folded into it (R9-420): only one after its start is still to come.
         if self._continuation is not None:
             # A3 budget gate (T10): a CONTINUE outcome is about to enqueue the NEXT leg — first
             # consult the per-task cap. Over cap ⇒ the gate pauses the task + voices "extend?" and
@@ -1177,14 +1251,14 @@ class TaskLegHandler:
             ):
                 return
             trigger = payload.trigger
-            fired_at = trigger.fire_time if isinstance(trigger, ScheduledFire) else None
+            fired_at = max(trigger.fire_time, now) if isinstance(trigger, ScheduledFire) else None
             # A7 standing watch: an EventFire-fired leg that completes returns to WAITING(on_event).
             self._continuation.apply(
                 owner,
                 outcome,
                 now=now,
                 fired_at=fired_at,
-                event_fired=isinstance(trigger, EventFire),
+                event=trigger if isinstance(trigger, EventFire) else None,
             )
             # A3 notify-on-park: the leg gated an action and the task just parked waiting(on_user).
             # Proactively voice the persona's "may I do X?" ask so the user isn't left to discover
@@ -1221,6 +1295,25 @@ class TaskLegHandler:
                 _log.warning(
                     "task lifecycle emit failed task_id={tid}: {err}", tid=task.id, err=str(exc)
                 )
+
+    def _lost_without_this_step(
+        self, owner: str, task: Task, trigger: ResumeTrigger, *, now: datetime
+    ) -> bool:
+        """Whether spending this step under a pause would lose something for good (R9-420).
+
+        A paused step is normally spent: Resume, or the sweep for stranded tasks, queues a new
+        one for a task that was being worked. Two steps have nothing that replaces them. A
+        person's answer is written nowhere but in its own step. And a task that waits for its
+        time, with no later time to come, has only this step to run it.
+        """
+        if isinstance(trigger, UserReply):
+            return True
+        if task.state is not TaskState.WAITING or task.wait_kind is not WaitKind.UNTIL_TIME:
+            return False
+        after = max(trigger.fire_time, now) if isinstance(trigger, ScheduledFire) else now
+        return self._continuation is not None and not self._continuation.comes_due_again(
+            owner, task, after=after
+        )
 
     def _record_milestone(
         self,
@@ -1441,6 +1534,20 @@ class TaskLegHandler:
                 _log.warning("stuck voicing failed task_id={tid}: {err}", tid=task.id, err=str(exc))
 
 
+def _an_answer_took_its_place(head: TaskCheckpoint | None, predecessor: int | None) -> bool:
+    """Whether the notes gained a person's answer after a step was queued to follow them.
+
+    Only an answer: a head that a step wrote is this very step's own, delivered a second time,
+    and that is settled where its result is saved.
+    """
+    return (
+        head is not None
+        and head.checkpoint_seq != predecessor
+        and checkpoint_kind(head.task_id, head.leg_id)
+        in (CheckpointKind.APPROVAL, CheckpointKind.REPLY)
+    )
+
+
 def _run_stop_reason(outcome: LegOutcome) -> run_record.RunStopReason | None:
     """Why the leg's run was stopped early, in the run record's vocabulary (R9-158).
 
@@ -1520,6 +1627,9 @@ def register_task_leg_handler(
     acceptance: AcceptanceAssessor | None = None,
     milestones: MilestoneRecorder | None = None,
     drain: LegDrainSignal | None = None,
+    tell_unrecorded_approvals: Callable[[str, str, datetime], bool] | None = None,
+    event_channel: UserEventChannel | None = None,
+    held_until: HeldUntil | None = None,
 ) -> None:
     """Register the ``task_leg`` handler (A0's task tenant) with its declared idempotency."""
     registry.register(
@@ -1550,6 +1660,9 @@ def register_task_leg_handler(
                 acceptance=acceptance,
                 milestones=milestones,
                 drain=drain,
+                tell_unrecorded_approvals=tell_unrecorded_approvals,
+                event_channel=event_channel,
+                held_until=held_until,
             ),
             idempotency_key=task_leg_idempotency_key,
             retry=TASK_LEG_RETRY_POLICY,
@@ -1567,8 +1680,8 @@ def enqueue_task_leg(
     trigger: ResumeTrigger,
     scheduled_at: datetime | None = None,
     retry: int = 0,
-) -> None:
-    """Enqueue a leg job (a schedule fire, a self-continuation, or a resume).
+) -> bool:
+    """Enqueue a leg job (a schedule fire, a self-continuation, or a resume); is it a new one?
 
     Keyed by ``(task_id, predecessor_seq)`` so a duplicate enqueue is A0's ``ON CONFLICT``
     no-op (a double fire / a re-fired tick collapses to one job); a re-delivery of the
@@ -1576,10 +1689,11 @@ def enqueue_task_leg(
     ``waiting(until_time)`` self-continuation rides A0's ``scheduled_at``, as A1's tick does).
     """
     payload = TaskLegPayload(task_id=task_id, predecessor_seq=predecessor_seq, trigger=trigger)
-    queue.enqueue(
+    queued = queue.enqueue(
         type=TASK_LEG_JOB_TYPE,
         owner_id=owner_id,
         payload=payload.model_dump(mode="json"),
         idempotency_key=task_leg_idempotency_key(payload, retry=retry),
         scheduled_at=scheduled_at,
     )
+    return queued is not None

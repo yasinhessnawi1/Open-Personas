@@ -29,11 +29,11 @@ The jobs-table RLS still governs tenant-facing reads (A6) and the enqueue check.
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 from persona.jobs import JobState
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import func, select, text, update
+from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from persona_api.db.engine import rls_connection
@@ -42,7 +42,37 @@ from persona_api.db.models import jobs, jobs_archive
 if TYPE_CHECKING:
     from sqlalchemy import Connection, Engine, RowMapping
 
-__all__ = ["JobQueue", "JobRecord", "enqueue_on"]
+__all__ = [
+    "ASKED_PRIORITY",
+    "HELD_PRIORITY",
+    "JobQueue",
+    "JobRecord",
+    "enqueue_on",
+    "release_held_on",
+    "upkeep_queue",
+    "worker_can_take_jobs",
+]
+
+#: The place in the queue of background work that waits, or waited, for the next month because
+#: this one's share is used up (R9-094). It is behind everything a person asked for. It is also
+#: the mark such a job keeps through every retry: a job that has it never waits a second time.
+HELD_PRIORITY: Final = -1
+
+#: The place of a queued step whose task a person set going again. The background limit does not
+#: stop it (R9-094).
+ASKED_PRIORITY: Final = 1
+
+#: How far apart the held jobs of one person start when they are released early.
+_RELEASED_APART: Final = timedelta(seconds=20)
+
+
+def worker_can_take_jobs(engine: Engine) -> bool:
+    """Whether a worker could ever take a job from this database (R9-469).
+
+    The worker runs on Postgres only (``worker_root.start_in_process_worker`` refuses the rest),
+    so on SQLite, the database a self-hosted install starts with, a queued job waits for ever.
+    """
+    return engine.dialect.name != "sqlite"
 
 
 class JobRecord(BaseModel):
@@ -112,7 +142,7 @@ def _record(row: RowMapping) -> JobRecord:
 # another job of its type is claimed or running, so at most one of that type is in
 # flight across every worker (the document index embeds one slice at a time). It reads
 # the same durable state, so the same brief overlap under simultaneous claims applies.
-# ``idx_jobs_inflight_by_type`` (migration 074) serves the check.
+# ``idx_jobs_inflight_by_type`` (migration 077) serves the check.
 _CLAIM_SQL = text(
     """
     WITH claimed AS (
@@ -163,7 +193,8 @@ _ARCHIVE_TERMINAL_SQL = text(
     WITH candidates AS (
         SELECT id
         FROM   jobs
-        WHERE  state IN ('succeeded', 'failed', 'dead') AND created_at < :older_than
+        WHERE  state IN ('succeeded', 'failed', 'dead')
+               AND created_at < :older_than AND scheduled_at < :older_than
         ORDER BY created_at
         LIMIT  :limit
         FOR UPDATE SKIP LOCKED
@@ -258,6 +289,11 @@ class JobQueue:
 
     def __init__(self, engine: Engine) -> None:
         self._engine = engine
+
+    @property
+    def can_be_worked(self) -> bool:
+        """Whether a worker could ever take a job from this queue."""
+        return worker_can_take_jobs(self._engine)
 
     def enqueue(
         self,
@@ -457,12 +493,27 @@ class JobQueue:
         with self._engine.begin() as conn:
             return conn.execute(stmt).rowcount == 1
 
-    def defer(self, *, job_id: str, worker_id: str, reason: str, scheduled_at: datetime) -> bool:
-        """Return a running job to ``queued``, due at ``scheduled_at``, at the same attempt.
+    def postpone(
+        self,
+        *,
+        job_id: str,
+        worker_id: str,
+        reason: str,
+        until: datetime,
+        gives_way_to: str | None = None,
+        priority: int | None = None,
+    ) -> bool:
+        """Return a job whose work could not start to ``queued``, due at ``until`` (R9-420).
 
-        For a handler's :class:`~persona.errors.JobDeferredError`: the claim counted an
-        attempt, so the attempt goes back by one and the next claim counts the same one
-        again. Records the reason and releases the lease. Owner-checked.
+        Unlike :meth:`retry` nothing was tried, so the attempt this claim counted is given
+        back: however often a job waits, its retries and the crash-loop cap stay whole.
+        ``reason`` lands in ``last_error``. ``priority`` gives the job a new place in the
+        queue; ``None`` keeps it. Owner-checked.
+
+        ``gives_way_to`` names the trigger kind that replaces this job. One queued while the
+        worker held this job could not retire it (:meth:`retire_queued` leaves a held job
+        alone), so this looks for it, in a transaction of its own: whichever of the two
+        commits last then sees the other.
         """
         stmt = (
             update(jobs)
@@ -473,15 +524,98 @@ class JobQueue:
             )
             .values(
                 state=JobState.QUEUED.value,
+                attempt=jobs.c.attempt - 1,
                 last_error=reason,
-                scheduled_at=scheduled_at,
+                scheduled_at=until,
                 lease_expires_at=None,
                 locked_by=None,
-                attempt=func.greatest(jobs.c.attempt - 1, 0),
+                **({} if priority is None else {"priority": priority}),
             )
         )
         with self._engine.begin() as conn:
-            return conn.execute(stmt).rowcount == 1
+            postponed = conn.execute(stmt).rowcount == 1
+        if postponed and gives_way_to is not None:
+            self._retire_beside(job_id, trigger_kind=gives_way_to)
+        return postponed
+
+    def hold(
+        self,
+        *,
+        type: str,  # noqa: A002 - mirrors the durable ``jobs.type`` column name.
+        owner_id: str,
+        payload: dict[str, Any],
+        idempotency_key: str,
+        until: datetime,
+    ) -> JobRecord | None:
+        """Queue background work that has to wait until ``until`` (R9-094).
+
+        Two calls with the same key leave one job, like any enqueue. A job that ended under
+        this key does not absorb the new one, or the work it stands for would be lost.
+        """
+        spent = self.count_spent_attempts(owner_id=owner_id, idempotency_key=idempotency_key)
+        return self.enqueue(
+            type=type,
+            owner_id=owner_id,
+            payload=payload,
+            idempotency_key=f"{idempotency_key}:retry:{spent}" if spent else idempotency_key,
+            priority=HELD_PRIORITY,
+            scheduled_at=until,
+        )
+
+    def release_held(
+        self, owner_id: str, *, now: datetime | None = None, due_after: datetime | None = None
+    ) -> int:
+        """Start this owner's held work now, a few seconds apart; return how many jobs (R9-094).
+
+        ``due_after`` leaves alone what comes due by then anyway. One that a worker takes
+        meanwhile is left to it, and none is made to wait longer than it had to.
+        """
+        with rls_connection(self._engine, owner_id) as conn:
+            return release_held_on(conn, owner_id, now=_utcnow(now), due_after=due_after)
+
+    def _retire_beside(self, job_id: str, *, trigger_kind: str) -> None:
+        """Retire a queued job when one of ``trigger_kind`` does the work of the same task.
+
+        A queued one always does. One that a worker holds only counts when it started from the
+        same place: otherwise this job may be the step that follows it.
+        """
+        other = jobs.alias("other")
+        kind = ("trigger", "kind")
+        replaced = (
+            select(other.c.id)
+            .where(
+                other.c.owner_id == jobs.c.owner_id,
+                other.c.type == jobs.c.type,
+                other.c.payload["task_id"].as_string() == jobs.c.payload["task_id"].as_string(),
+                other.c.payload[kind].as_string() == trigger_kind,
+                or_(
+                    other.c.state == JobState.QUEUED.value,
+                    and_(
+                        other.c.state.in_((JobState.CLAIMED.value, JobState.RUNNING.value)),
+                        other.c.payload["predecessor_seq"]
+                        .as_string()
+                        .is_not_distinct_from(jobs.c.payload["predecessor_seq"].as_string()),
+                    ),
+                ),
+            )
+            .correlate(jobs)
+            .exists()
+        )
+        stmt = (
+            update(jobs)
+            .where(
+                jobs.c.id == job_id,
+                jobs.c.state == JobState.QUEUED.value,
+                jobs.c.payload[kind].as_string() != trigger_kind,
+                replaced,
+            )
+            .values(
+                state=JobState.SUCCEEDED.value,
+                last_error=f"retired: a {trigger_kind} job took over",
+            )
+        )
+        with self._engine.begin() as conn:
+            conn.execute(stmt)
 
     def mark_dead(self, *, job_id: str, worker_id: str, error: str) -> bool:
         """Dead-letter a job (retries exhausted) — terminal ``dead`` with cause."""
@@ -535,14 +669,23 @@ class JobQueue:
             return int(conn.execute(hot).scalar_one()) + int(conn.execute(cold).scalar_one())
 
     def retire_queued(
-        self, *, owner_id: str, job_type: str, task_id: str, trigger_kind: str, reason: str
+        self,
+        *,
+        owner_id: str,
+        job_type: str,
+        task_id: str,
+        keep_trigger_kind: str,
+        reason: str,
+        idempotency_key: str | None = None,
     ) -> int:
-        """Retire this task's still-QUEUED jobs of one trigger kind; return how many (R9-239).
+        """Retire this task's still-QUEUED jobs, except one trigger kind's; return how many.
 
         A retired job is ``succeeded`` without running, the state a job the claim consumes
         ends in, so :meth:`count_spent_attempts` counts it and a later enqueue at its key is
         suffixed past it rather than absorbed by it. ``WHERE state = 'queued'`` is the whole
         guard: a job a worker has already claimed is left to its own handler.
+
+        ``idempotency_key`` limits it to the jobs at that key or its ``:retry:N`` successors.
         """
         stmt = (
             update(jobs)
@@ -551,15 +694,83 @@ class JobQueue:
                 jobs.c.type == job_type,
                 jobs.c.state == JobState.QUEUED.value,
                 jobs.c.payload["task_id"].as_string() == task_id,
-                jobs.c.payload[("trigger", "kind")].as_string() == trigger_kind,
+                jobs.c.payload[("trigger", "kind")].as_string() != keep_trigger_kind,
             )
             .values(state=JobState.SUCCEEDED.value, last_error=reason)
         )
+        if idempotency_key is not None:
+            stmt = stmt.where(
+                (jobs.c.idempotency_key == idempotency_key)
+                | jobs.c.idempotency_key.like(f"{idempotency_key}:retry:%")
+            )
         with rls_connection(self._engine, owner_id) as conn:
             return int(conn.execute(stmt).rowcount or 0)
 
-    def count_live_attempts(self, *, owner_id: str, idempotency_key: str, trigger_kind: str) -> int:
-        """Claimed or running jobs of one trigger kind at ``idempotency_key`` or its successors.
+    def mark_asked_for(self, *, owner_id: str, job_type: str, task_id: str, now: datetime) -> int:
+        """Give this task's queued jobs the place of work a person asked for (R9-094).
+
+        For a Resume that finds a step in the queue: the step is as good as the one the Resume
+        would add, and it knows what set it going. Its time does not change, except for one held
+        for the next month: that is due ``now``.
+        """
+        of_task = update(jobs).where(
+            jobs.c.owner_id == owner_id,
+            jobs.c.type == job_type,
+            jobs.c.state == JobState.QUEUED.value,
+            jobs.c.payload["task_id"].as_string() == task_id,
+        )
+        held = of_task.where(jobs.c.priority == HELD_PRIORITY).values(
+            priority=ASKED_PRIORITY, scheduled_at=now, last_error=None
+        )
+        other = of_task.where(jobs.c.priority == 0).values(priority=ASKED_PRIORITY)
+        with rls_connection(self._engine, owner_id) as conn:
+            return sum(int(conn.execute(stmt).rowcount or 0) for stmt in (held, other))
+
+    def bring_forward(
+        self,
+        *,
+        owner_id: str,
+        job_type: str,
+        task_id: str,
+        trigger_kind: str,
+        idempotency_key: str,
+        due: datetime,
+    ) -> bool:
+        """Make this task's queued job of one trigger kind due at ``due``; is there one? (R9-420)
+
+        One that a worker holds at ``idempotency_key`` or its successors counts too: it has not
+        ended, so it still does its work or goes back to waiting.
+        """
+        of_kind = (
+            jobs.c.owner_id == owner_id,
+            jobs.c.type == job_type,
+            jobs.c.payload["task_id"].as_string() == task_id,
+            jobs.c.payload[("trigger", "kind")].as_string() == trigger_kind,
+        )
+        moved = (
+            update(jobs)
+            .where(*of_kind, jobs.c.state == JobState.QUEUED.value)
+            .values(scheduled_at=due)
+        )
+        held = (
+            select(jobs.c.id)
+            .where(
+                *of_kind,
+                jobs.c.state.in_((JobState.CLAIMED.value, JobState.RUNNING.value)),
+                (jobs.c.idempotency_key == idempotency_key)
+                | jobs.c.idempotency_key.like(f"{idempotency_key}:retry:%"),
+            )
+            .limit(1)
+        )
+        with rls_connection(self._engine, owner_id) as conn:
+            if conn.execute(moved).rowcount:
+                return True
+            return conn.execute(held).first() is not None
+
+    def count_live_attempts(
+        self, *, owner_id: str, idempotency_key: str, except_trigger_kind: str
+    ) -> int:
+        """Claimed or running jobs at ``idempotency_key`` or its successors, except one kind's.
 
         The companion of :meth:`retire_queued` for the job a worker claimed a moment ago: it
         cannot be retired, and an enqueue at its key would be absorbed by it.
@@ -572,14 +783,19 @@ class JobQueue:
                 jobs.c.state.in_((JobState.CLAIMED.value, JobState.RUNNING.value)),
                 (jobs.c.idempotency_key == idempotency_key)
                 | jobs.c.idempotency_key.like(f"{idempotency_key}:retry:%"),
-                jobs.c.payload[("trigger", "kind")].as_string() == trigger_kind,
+                jobs.c.payload[("trigger", "kind")].as_string() != except_trigger_kind,
             )
         )
         with rls_connection(self._engine, owner_id) as conn:
             return int(conn.execute(stmt).scalar_one())
 
     def latest(
-        self, *, owner_id: str, job_type: str, idempotency_key_prefix: str
+        self,
+        *,
+        owner_id: str,
+        job_type: str,
+        idempotency_key_prefix: str,
+        or_archived: bool = False,
     ) -> JobRecord | None:
         """The newest hot job of ``job_type`` for ``owner_id`` under a key prefix, or ``None``.
 
@@ -587,22 +803,26 @@ class JobQueue:
         and regenerate jobs share the ``avatar:{persona_id}:`` prefix, so the
         newest row is the one the web is waiting on. Hot table only: the archive
         sweep ages terminal rows out after a day, and a failure that old is not
-        worth telling anyone about. Owner-scoped (RLS + the explicit predicate).
-        Read-only (CQS).
+        worth telling anyone about. ``or_archived`` looks there too when the hot table
+        has none: work that still has to be done does not age out (R9-094).
+        Owner-scoped (RLS + the explicit predicate). Read-only (CQS).
         """
-        stmt = (
-            jobs.select()
-            .where(
-                jobs.c.owner_id == owner_id,
-                jobs.c.type == job_type,
-                jobs.c.idempotency_key.like(f"{idempotency_key_prefix}%"),
-            )
-            .order_by(jobs.c.created_at.desc())
-            .limit(1)
-        )
         with rls_connection(self._engine, owner_id) as conn:
-            row = conn.execute(stmt).mappings().first()
-        return _record(row) if row is not None else None
+            for table in (jobs, jobs_archive) if or_archived else (jobs,):
+                stmt = (
+                    table.select()
+                    .where(
+                        table.c.owner_id == owner_id,
+                        table.c.type == job_type,
+                        table.c.idempotency_key.like(f"{idempotency_key_prefix}%"),
+                    )
+                    .order_by(table.c.created_at.desc())
+                    .limit(1)
+                )
+                row = conn.execute(stmt).mappings().first()
+                if row is not None:
+                    return _record(row)
+        return None
 
     def dead_letters(self, *, limit: int = 50, offset: int = 0) -> list[JobRecord]:
         """List dead-lettered jobs (newest first) — the A3/A6 observability seam.
@@ -627,7 +847,10 @@ class JobQueue:
         claim path and its indexes — small while A3/A6 still read history from
         ``jobs_archive``. ``older_than`` (caller computes ``now - archive_after``)
         leaves a window so recently-terminal jobs (incl. dead-letters) stay hot and
-        queryable for a while. Race-safe under concurrent workers. Returns the count
+        queryable for a while. A job that waited is counted from when it was last due
+        (``scheduled_at``, the closest thing to its end that the row keeps), not from when
+        it was made: one that waited for days and then died has to stay long enough for the
+        dead-leg sweep to see it. Race-safe under concurrent workers. Returns the count
         archived.
         """
         with self._engine.begin() as conn:
@@ -641,3 +864,46 @@ class JobQueue:
             return conn.execute(
                 _PURGE_ARCHIVE_SQL, {"older_than": older_than, "limit": limit}
             ).rowcount
+
+
+def release_held_on(
+    conn: Connection, owner_id: str, *, now: datetime, due_after: datetime | None = None
+) -> int:
+    """:meth:`JobQueue.release_held` inside a transaction of the caller, in the owner's scope.
+
+    For a change that must not be stored without the work it starts.
+    """
+    held = (
+        select(jobs.c.id, jobs.c.scheduled_at)
+        .where(
+            jobs.c.owner_id == owner_id,
+            jobs.c.state == JobState.QUEUED.value,
+            jobs.c.priority == HELD_PRIORITY,
+            jobs.c.scheduled_at > (due_after or now),
+        )
+        .order_by(jobs.c.scheduled_at, jobs.c.id)
+    )
+    released = 0
+    for place, row in enumerate(conn.execute(held).all()):
+        due = now + place * _RELEASED_APART
+        stmt = (
+            update(jobs)
+            .where(
+                jobs.c.id == row.id,
+                jobs.c.state == JobState.QUEUED.value,
+                jobs.c.scheduled_at > due,
+            )
+            .values(scheduled_at=due, last_error=None)
+        )
+        released += conn.execute(stmt).rowcount
+    return released
+
+
+def upkeep_queue(queue: JobQueue | None) -> JobQueue | None:
+    """The queue for jobs nobody asked for (memory, chat titles), or ``None`` to queue none.
+
+    Where no worker can ever take them (R9-469) they would only pile up, one or more per chat
+    answer. Work a person asks for is refused with a sentence instead
+    (``services.worker_gate``).
+    """
+    return queue if queue is not None and queue.can_be_worked else None

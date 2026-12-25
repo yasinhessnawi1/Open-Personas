@@ -10,11 +10,12 @@ reading another tenant's rows → zero) is the integration test.
 # ruff: noqa: ARG002, ANN401 — protocol-required handler args (unused / Any context).
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from persona.errors import JobPostponedError
 from persona.jobs import JobPayload, JobRegistry, JobState, JobTypeSpec
 from persona_api.jobs.executor import JobExecutor
 from persona_api.jobs.queue import JobRecord
@@ -28,15 +29,18 @@ class _Payload(JobPayload):
 class _ProbeHandler:
     """Records the owner scope it saw at handle time; optionally raises."""
 
-    def __init__(self, *, boom: bool = False) -> None:
+    def __init__(self, *, boom: bool = False, wait_until: datetime | None = None) -> None:
         self.seen_owner: str | None = "UNSET"
         self._boom = boom
+        self._wait_until = wait_until
 
     async def handle(self, payload: _Payload, context: Any) -> None:
         self.seen_owner = current_user_id.get()
         if self._boom:
             msg = "handler failure"
             raise RuntimeError(msg)
+        if self._wait_until is not None:
+            raise JobPostponedError("out of credits", until=self._wait_until)
 
 
 class _FakeQueue:
@@ -48,6 +52,7 @@ class _FakeQueue:
         self.completed_called = False
 
         self.retried_called = False
+        self.postponed: list[datetime] = []
 
     def mark_running(self, *, job_id: str, worker_id: str) -> bool:  # noqa: ARG002
         return self.running
@@ -58,6 +63,20 @@ class _FakeQueue:
 
     def retry(self, *, job_id: str, worker_id: str, error: str, scheduled_at: object) -> bool:  # noqa: ARG002
         self.retried_called = True
+        return True
+
+    def postpone(
+        self,
+        *,
+        job_id: str,  # noqa: ARG002
+        worker_id: str,  # noqa: ARG002
+        reason: str,
+        until: datetime,
+        gives_way_to: str | None,  # noqa: ARG002
+        priority: int | None,  # noqa: ARG002
+    ) -> bool:
+        assert "out of credits" in reason
+        self.postponed.append(until)
         return True
 
     def mark_dead(self, *, job_id: str, worker_id: str, error: str) -> bool:  # noqa: ARG002
@@ -133,6 +152,19 @@ async def test_choke_point_releases_scope_after_handler_raises() -> None:
     assert queue.retried_called
     assert handler.seen_owner == "user_a"  # it WAS bound before the raise
     assert current_user_id.get() is None, "the finally must reset the GUC even on failure"
+
+
+@pytest.mark.asyncio
+async def test_work_that_cannot_start_yet_is_postponed_and_not_failed() -> None:
+    """R9-420: the job waits, with no retry spent and nothing marked done."""
+    queue, until = _FakeQueue(), datetime.now(UTC) + timedelta(minutes=5)
+
+    outcome = await _executor(queue, _ProbeHandler(wait_until=until)).execute(_record("user_a"))
+
+    assert outcome is JobState.QUEUED
+    assert queue.postponed == [until]
+    assert (queue.retried_called, queue.completed_called) == (False, False)
+    assert current_user_id.get() is None
 
 
 @pytest.mark.asyncio

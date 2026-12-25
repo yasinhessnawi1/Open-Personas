@@ -28,24 +28,29 @@ from persona.events import (
 from persona.initiative import DEFAULT_INITIATIVE_DIAL, InitiativeDial
 from persona.tasks import EventFire
 from persona_api.events import (
+    BACKGROUND_LIMIT_METADATA_KEYS,
     CANDIDATE_INITIATIVE_OFF_METADATA_KEYS,
     CANDIDATE_WELLBEING_DROPPED_METADATA_KEYS,
     DEPTH_EXCEEDED_METADATA_KEYS,
     EVENT_FIRE_IDENTITY_FIELDS,
     EVENT_TRIGGER_AUDIT_ACTIONS,
+    EVENT_TRIGGER_BACKGROUND_LIMIT,
     EVENT_TRIGGER_CANDIDATE_DIAL_OFF_DROPPED,
     EVENT_TRIGGER_CANDIDATE_PAUSED_DROPPED,
     EVENT_TRIGGER_CANDIDATE_WELLBEING_DROPPED,
     EVENT_TRIGGER_DEPTH_EXCEEDED,
     EVENT_TRIGGER_FIRED,
+    EVENT_TRIGGER_FOLDED,
     EVENT_TRIGGER_LOOP_REFUSED,
     EVENT_TRIGGER_STORM_DROPPED,
     EVENT_TRIGGER_TASK_MISSING,
     EVENT_TRIGGER_UNGROUNDABLE,
     FIRED_METADATA_KEYS,
+    FOLDED_METADATA_KEYS,
     LOOP_REFUSED_METADATA_KEYS,
     PROVENANCE_RENDER_FIELD,
     STORM_DROPPED_METADATA_KEYS,
+    DispatchDisposition,
     EventCandidateHandler,
     EventCandidatePayload,
     EventDispatcher,
@@ -82,9 +87,13 @@ class _FakeStore:
 class _FakeQueue:
     def __init__(self) -> None:
         self.enqueued: list[dict[str, Any]] = []
+        self.absorbs = False  # a job at this key is there already
 
-    def enqueue(self, **kwargs: Any) -> None:  # noqa: ANN401
+    def enqueue(self, **kwargs: Any) -> object | None:  # noqa: ANN401
+        if self.absorbs:
+            return None
         self.enqueued.append(kwargs)
+        return object()
 
 
 class _FakeTaskStore:
@@ -157,6 +166,8 @@ def _dispatcher(
     *,
     task_store: _FakeTaskStore | None = None,
     budget_ok: bool = True,
+    may_start: bool = True,
+    waiting: bool = False,
 ) -> EventDispatcher:
     return EventDispatcher(
         store=store,  # type: ignore[arg-type]
@@ -167,6 +178,8 @@ def _dispatcher(
         audit=rec.audit,
         surface_drop=rec.surface,
         budget_check=lambda _o: budget_ok,
+        background_may_start=lambda _o: may_start,
+        has_waiting_step=lambda _o, _t: waiting,
     )
 
 
@@ -222,6 +235,36 @@ def test_storm_dropped_row_matches_the_frozen_shape() -> None:
     _owner, _act, target, meta = rec.only(EVENT_TRIGGER_STORM_DROPPED)
     assert target == "trg-1"
     assert set(meta.keys()) == STORM_DROPPED_METADATA_KEYS
+
+
+def test_background_limit_row_matches_the_frozen_shape() -> None:
+    store = _FakeStore([_trigger(FireTaskLeg(task_id="task-1"))], fired=True)
+    rec = _Recorder()
+    _dispatcher(store, _FakeQueue(), rec, may_start=False).dispatch(_message_event(), now=_NOW)
+    _owner, act, target, meta = rec.only(EVENT_TRIGGER_BACKGROUND_LIMIT)
+    assert act in EVENT_TRIGGER_AUDIT_ACTIONS
+    assert target == "trg-1"
+    assert set(meta.keys()) == BACKGROUND_LIMIT_METADATA_KEYS
+
+
+@pytest.mark.parametrize("the_step", ["waits in the queue", "is with a worker", "ended"])
+def test_an_event_that_starts_no_step_is_never_logged_as_fired(the_step: str) -> None:
+    """R9-094: an earlier step can wait for hours, and the daily summary reads ``fired``."""
+    store = _FakeStore([_trigger(FireTaskLeg(task_id="task-1"))], fired=True)
+    queue, rec = _FakeQueue(), _Recorder()
+    dispatcher = _dispatcher(store, queue, rec, waiting=the_step == "waits in the queue")
+    queue.absorbs = the_step != "waits in the queue"
+
+    (outcome,) = dispatcher.dispatch(_message_event(), now=_NOW)
+
+    assert outcome.disposition is DispatchDisposition.FOLDED
+    assert queue.enqueued == []
+    ((_owner, act, target, meta),) = rec.audits
+    assert (act, target) == (EVENT_TRIGGER_FOLDED, "task-1")
+    assert act in EVENT_TRIGGER_AUDIT_ACTIONS
+    assert meta is not None
+    assert set(meta.keys()) == FOLDED_METADATA_KEYS
+    assert meta["reason"] == "the task already had a step in this place"  # true for all three
 
 
 def test_task_missing_and_ungroundable_are_in_the_closed_vocabulary() -> None:

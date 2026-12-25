@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING
 import pytest
 from persona.documents.errors import (
     CorruptDocumentError,
+    DocumentTooLongError,
     MissingDependencyError,
     UnsupportedFormatError,
 )
@@ -97,6 +98,7 @@ sys.stdout.write("\n" + json.dumps(out) + "\n")
 
 _DOMAIN_ERRORS: dict[str, type[Exception]] = {
     "CorruptDocumentError": CorruptDocumentError,
+    "DocumentTooLongError": DocumentTooLongError,
     "UnsupportedFormatError": UnsupportedFormatError,
     "MissingDependencyError": MissingDependencyError,
 }
@@ -120,8 +122,7 @@ def bounded_parse(
     """Run ``target(path)`` in a memory-limited child and return its result.
 
     Raises:
-        CorruptDocumentError, UnsupportedFormatError, MissingDependencyError: Rebuilt from
-            the child, with their context, as the parser raised them.
+        DocumentError: Rebuilt from the child, with its context, as the parser raised it.
         pytest.fail: The child ran out of memory, raised anything else, died or timed
             out. One clean failure, never a dead test run.
     """

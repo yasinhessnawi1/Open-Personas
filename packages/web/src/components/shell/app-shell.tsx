@@ -11,17 +11,19 @@
  */
 
 import type { ReactNode } from "react";
-import { EDITION } from "@/auth/server";
+import { auth, EDITION } from "@/auth/server";
 import { HologramsProvider } from "@/components/hologram/holograms-provider";
 import { ToastProvider } from "@/components/patterns/toast";
 import { NameNudge } from "@/components/profile/name-nudge";
 import { SensitiveDataConsentGate } from "@/components/profile/sensitive-data-consent-gate";
+import { TimezoneSaver } from "@/components/profile/timezone-saver";
 import { ConfirmProvider } from "@/components/providers/confirm-provider";
 import { FileVersionRefresh } from "@/components/providers/file-version-refresh";
 import { MeEventsProvider } from "@/components/providers/me-events-provider";
 import { MeLiveRefresh } from "@/components/providers/me-live-refresh";
 import { NotificationProvider } from "@/components/providers/notification-provider";
 import { ServerNotificationsProvider } from "@/components/providers/server-notifications-provider";
+import { InviteForwarder } from "@/components/sharing/invite-forwarder";
 import { CommandPalette } from "@/components/shell/command-palette";
 import { LowBalanceWatcher } from "@/components/shell/low-balance-watcher";
 import { NotificationBell } from "@/components/shell/notification-bell";
@@ -44,7 +46,7 @@ export async function AppShell({
   children: ReactNode;
   className?: string;
 }) {
-  const data = await fetchSidebarData();
+  const [data, { userId }] = await Promise.all([fetchSidebarData(), auth()]);
 
   return (
     // Spec 35 clusters L + M: the global notification (D-35-10/11) + confirm
@@ -67,7 +69,7 @@ export async function AppShell({
     // risking the "never two Rooms" guarantee.
     // HARD GUARD: the call's Room + <audio> + mic live inside CallSessionProvider,
     // never a route. The mini-bar (T2) renders inside it, bound to the session.
-    <NotificationProvider>
+    <NotificationProvider accountId={userId}>
       {/* Spec A11: the persistent user-level live channel (GET /v1/me/events),
           subscribed ONCE. Wraps ServerNotificationsProvider so the bell goes live
           (notification.created → refetch), and the open chat consumes message.delivered.
@@ -120,6 +122,9 @@ export async function AppShell({
                 shown only when our DB has no name for the caller; skippable, no
                 dark pattern; dismissed for the session. */}
                       <NameNudge />
+                      {/* R9-422: headless; saves the browser's time zone when none is saved,
+                so a time said in chat means the user's own time. */}
+                      <TimezoneSaver />
                       {/* Spec V7 D-V7-2: the persistent mini call-bar — hidden until a call is
                 active; binds the hoisted session, never owns a Room. */}
                       <MiniCallBar />
@@ -132,6 +137,8 @@ export async function AppShell({
                       {/* Spec V7 D-V7-3: the resume-after-reload prompt — shown only when a
                 recent call is found in sessionStorage on load. */}
                       <ResumeCallPrompt />
+                      {/* An invite opened before signing in: on to its question. */}
+                      <InviteForwarder />
                     </div>
                   </HologramsProvider>
                 </SensitiveDataConsentGate>

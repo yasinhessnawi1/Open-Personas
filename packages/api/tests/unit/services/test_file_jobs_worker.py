@@ -246,12 +246,12 @@ def test_a_malformed_job_is_answered_not_raised(tmp_path: Path) -> None:
 def test_the_worker_dispatches_on_the_job_type(tmp_path: Path, engine: _Engine) -> None:
     memo = tmp_path / "memo.txt"
     memo.write_text("twelve months", encoding="utf-8")
-    parsed, _ = worker._run_job({"type": "parse", "job_id": JOB, "path": str(memo), "dpi": 150})
+    parsed, _ = worker._run_job({"type": "parse", "job_id": JOB, "path": str(memo)})
     assert (parsed["kind"], parsed["type"]) == ("ok", "parse")
     path, _ = _scratch(tmp_path, b"plain", name="in2.txt")
     rendered, _ = worker._run_job(_job("txt", path, "render"))
     assert rendered["type"] == "render"
     unknown, leave = worker._run_job({"type": "format_disk", "job_id": JOB})
     assert (unknown["error"], leave) == ("internal", False)
-    untyped, _ = worker._run_job({"job_id": JOB, "path": str(memo), "dpi": 150})
+    untyped, _ = worker._run_job({"job_id": JOB, "path": str(memo)})
     assert untyped["error"] == "internal"

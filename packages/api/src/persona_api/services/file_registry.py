@@ -117,6 +117,7 @@ class FileRegistrar:
     def __init__(
         self, *, rls_engine: Engine, file_storage: FileStorage, owner_id: str, persona_id: str
     ) -> None:
+        self._engine = rls_engine
         self._store = PostgresFileVersionStore(rls_engine, owner_id)
         self._storage = file_storage
         self._owner = owner_id
@@ -130,6 +131,19 @@ class FileRegistrar:
         """The conversation a produced file belongs to: ``conversation_id`` if it is this
         persona's conversation, else none (a background run's context names the run)."""
         return self._store.conversation_of(self._persona, conversation_id)
+
+    def forget_document(self, conversation_id: str, doc_ref: str) -> None:
+        """Delete the file recorded for a document that could not be stored after all."""
+        from persona_api.services import file_lifecycle  # noqa: PLC0415 - no import cycle
+
+        file_lifecycle.delete_document_files(
+            rls_engine=self._engine,
+            file_storage=self._storage,
+            owner_id=self._owner,
+            persona_id=self._persona,
+            conversation_id=conversation_id,
+            doc_ref=doc_ref,
+        )
 
     def put_version(
         self, data: bytes, name: str, *, media_type: str | None = None

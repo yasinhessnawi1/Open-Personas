@@ -12,6 +12,7 @@ __all__ = [
     "MAX_EDIT_BYTES_TEXT",
     "MAX_LISTED_FILES",
     "MAX_OPERATIONS",
+    "MAX_PDF_PAGES",
     "MAX_READ_JSON_BYTES",
     "MAX_RENDER_BYTES",
     "MAX_VALUE_CHARS",
@@ -26,6 +27,10 @@ MAX_EDIT_BYTES_TEXT: int = 5 * 1024 * 1024
 
 #: The largest xlsx, docx, pptx or pdf file an edit opens (D-FV0-08).
 MAX_EDIT_BYTES_OFFICE: int = 25 * 1024 * 1024
+
+#: The most pages of a PDF an edit opens, checked against the declared count first, then
+#: the real one. A thousand-page manual is ordinary; ten thousand pages is an attack.
+MAX_PDF_PAGES: int = 10_000
 
 #: The most operations in one edit (D-FV0-08).
 MAX_OPERATIONS: int = 200

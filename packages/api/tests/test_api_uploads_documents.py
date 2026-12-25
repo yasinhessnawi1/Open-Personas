@@ -13,21 +13,31 @@ in-memory ``DocumentStore`` and a ``tmp_path``-backed workspace root.
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
+import httpx
 import pytest
 from _rate_limit import frozen_rate_limiter
 from fastapi.testclient import TestClient
+from persona.documents import parsers
 from persona.stores.document_store import DocumentStore
 from persona_api.app import create_app
 from persona_api.auth import AuthenticatedUser
 from persona_api.config import APIConfig
 from persona_api.document_worker.pool import ProcessDocumentParser
 from persona_api.errors import ConversationNotFoundError, PersonaNotFoundError
-from persona_api.services import audit_service, chat_service, persona_service
+from persona_api.routes import uploads
+from persona_api.services import (
+    audit_service,
+    chat_service,
+    document_service,
+    persona_service,
+)
 from persona_api.services.document_parsing import ThreadDocumentParser
+from persona_api.storage import LocalFileStorage
 
 #: The persona the stubbed lookup shows the caller (minted id format).
 _PID = "persona_a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
@@ -117,6 +127,7 @@ def client(
     app.state.verify_token = _verify
     app.state.rls_engine = None
     app.state.workspace_root = workspace_root
+    app.state.file_storage = LocalFileStorage(workspace_root)  # R5-D-4: routes read this
     app.state.build_document_store = lambda: document_store
     # Rate limiter (in-memory; never hits the limit in these tests).
     app.state.rate_limiter = frozen_rate_limiter(default_limit=1000)
@@ -165,8 +176,22 @@ def in_process_parser(client: TestClient) -> None:
     client.app.state.document_parser = ThreadDocumentParser()  # type: ignore[attr-defined]
 
 
-def _auth() -> dict[str, str]:
-    return {"Authorization": "Bearer u1"}
+def _auth(user_id: str = "u1") -> dict[str, str]:
+    return {"Authorization": f"Bearer {user_id}"}
+
+
+async def _upload_in_this_loop(
+    client: TestClient, *, user_id: str = "u1", data: bytes = b"The lease runs for a year."
+) -> httpx.Response:
+    """Upload a text file without a loop of its own, so that uploads can wait for each other."""
+    transport = httpx.ASGITransport(app=client.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+        return await http.post(
+            f"/v1/personas/{_PID}/uploads",
+            headers=_auth(user_id),
+            files={"file": ("memo.txt", data, "text/plain")},
+            data={"conversation_id": "conv_u1"},
+        )
 
 
 class TestDocumentMIMEDispatch:
@@ -310,36 +335,168 @@ class TestCorruptDocument:
         assert body["detail"]["error"] == "corrupt_document"
 
 
-class TestVisionHandoffPath:
-    """T21 — scanned PDFs succeed via rasterisation + ImageContent
-    (no longer 422). The interim VisionHandoffRequiredError → 422 path has
-    been removed per the TODO(T21) close-out.
-    """
+class TestScannedPages:
+    def _upload(self, client: TestClient, name: str) -> httpx.Response:
+        fixtures = Path(__file__).resolve().parents[2] / "core" / "tests" / "fixtures"
+        data = (fixtures / "documents" / name).read_bytes()
+        return client.post(
+            f"/v1/personas/{_PID}/uploads",
+            headers=_auth(),
+            files={"file": ("lease.pdf", data, "application/pdf")},
+            data={"conversation_id": "conv_u1"},
+        )
 
-    def test_scanned_pdf_returns_201_with_vision_handoff_strategy(self, client: TestClient) -> None:
-        scanned_path = (
-            Path(__file__).resolve().parents[2]
-            / "core"
-            / "tests"
-            / "fixtures"
-            / "documents"
-            / "scanned-like.pdf"
-        ).resolve()
-        scanned_bytes = scanned_path.read_bytes()
+    def test_a_scan_is_refused_in_plain_words(
+        self, client: TestClient, workspace_root: Path
+    ) -> None:
+        resp = self._upload(client, "scanned-like.pdf")
+
+        assert resp.status_code == 422
+        detail = resp.json()["detail"]
+        assert detail["error"] == "corrupt_document"
+        assert detail["context"]["reason"] == "scan"
+        assert detail["detail"] == (
+            "This PDF is a scan, so there is no text in it to read. Attach a version with "
+            "text, or pictures of the pages you need."
+        )
+        assert [p for p in workspace_root.rglob("*") if p.is_file()] == []
+
+    def test_scans_among_other_pages_are_named(self, client: TestClient) -> None:
+        resp = self._upload(client, "partly-scanned.pdf")
+
+        assert resp.status_code == 201
+        assert resp.json()["pages_without_text"] == "2, 4-5"
+
+
+class TestTheWorkIsBounded:
+    @pytest.mark.asyncio
+    async def test_a_refused_upload_gives_its_place_back(self, client: TestClient) -> None:
+        for _ in range(3):
+            assert (await _upload_in_this_loop(client, data=b" ")).status_code == 422
+
+        client.app.state.document_admission._turn_wait = 0.05  # type: ignore[attr-defined]
+        assert (await _upload_in_this_loop(client)).status_code == 201
+
+    @pytest.mark.asyncio
+    async def test_the_files_of_one_person_do_not_take_the_places_of_others(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        read: list[str] = []
+        first_is_read, go_on = threading.Event(), threading.Event()
+        real_upload = document_service.upload
+
+        def _upload(**kwargs: Any) -> document_service.DocumentRef:  # noqa: ANN401
+            read.append(kwargs["owner_id"])
+            if kwargs["owner_id"] == "u1":
+                first_is_read.set()
+                assert go_on.wait(30), "the other person was not served"
+            return real_upload(**kwargs)
+
+        monkeypatch.setattr(document_service, "upload", _upload)
+        many = [asyncio.create_task(_upload_in_this_loop(client)) for _ in range(3)]
+        try:
+            assert await asyncio.to_thread(first_is_read.wait, 10)
+            async with asyncio.timeout(10):
+                other = await _upload_in_this_loop(client, user_id="u2")
+            assert other.status_code == 201
+            assert read == ["u1", "u2"]
+        finally:
+            go_on.set()
+            done = await asyncio.gather(*many)
+
+        assert [response.status_code for response in done] == [201, 201, 201]
+        assert client.app.state.document_admission._lines == {}  # type: ignore[attr-defined]
+
+    @pytest.mark.usefixtures("in_process_parser")
+    def test_a_document_over_a_limit_is_refused_and_not_stored(
+        self, client: TestClient, workspace_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(parsers, "MAX_DOCUMENT_CHARS", 10)
+
         resp = client.post(
             f"/v1/personas/{_PID}/uploads",
             headers=_auth(),
-            files={"file": ("scan.pdf", scanned_bytes, "application/pdf")},
+            files={"file": ("memo.txt", b"The lease runs for a year.", "text/plain")},
             data={"conversation_id": "conv_u1"},
         )
-        assert resp.status_code == 201
-        body = resp.json()
-        assert body["strategy"] == "vision_handoff"
-        assert len(body["images"]) == 3  # fixture has 3 pages
-        for image in body["images"]:
-            assert image["type"] == "image"
-            assert image["media_type"] == "image/png"
-            assert image["workspace_path"].endswith(".png")
+
+        assert resp.status_code == 422
+        assert resp.json()["detail"]["error"] == "document_too_long"
+        assert resp.json()["detail"]["context"]["reason"] == "text"
+        assert [p for p in workspace_root.rglob("*") if p.is_file()] == []
+
+
+class TestReadingRunsOffTheEventLoop:
+    @pytest.mark.asyncio
+    async def test_other_requests_are_answered_while_a_document_is_read(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        other_answered = threading.Event()
+        real_upload = document_service.upload
+
+        def _slow_upload(**kwargs: Any) -> document_service.DocumentRef:  # noqa: ANN401
+            assert other_answered.wait(10), "no other request was answered meanwhile"
+            return real_upload(**kwargs)
+
+        monkeypatch.setattr(document_service, "upload", _slow_upload)
+        transport = httpx.ASGITransport(app=client.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+            upload = asyncio.create_task(
+                http.post(
+                    f"/v1/personas/{_PID}/uploads",
+                    headers=_auth(),
+                    files={"file": ("memo.txt", b"The lease runs for a year.", "text/plain")},
+                    data={"conversation_id": "conv_u1"},
+                )
+            )
+            await asyncio.sleep(0.1)  # the upload is being read now
+            assert (await http.get("/livez")).status_code == 200
+            other_answered.set()
+            assert (await upload).status_code == 201
+
+    def test_a_conversation_deleted_meanwhile_leaves_nothing_behind(
+        self, client: TestClient, workspace_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        real_upload = document_service.upload
+
+        def _gone(**_kw: Any) -> dict[str, Any]:  # noqa: ANN401
+            raise ConversationNotFoundError("conversation not found", context={})
+
+        def _upload_then_delete(**kwargs: Any) -> document_service.DocumentRef:  # noqa: ANN401
+            ref = real_upload(**kwargs)
+            monkeypatch.setattr(chat_service, "get_conversation", _gone)
+            return ref
+
+        monkeypatch.setattr(document_service, "upload", _upload_then_delete)
+        resp = client.post(
+            f"/v1/personas/{_PID}/uploads",
+            headers=_auth(),
+            files={"file": ("memo.txt", b"The lease runs for a year.", "text/plain")},
+            data={"conversation_id": "conv_u1"},
+        )
+
+        assert resp.status_code == 404
+        assert [p for p in workspace_root.rglob("*") if p.is_file()] == []
+
+    def test_a_conversation_deleted_before_the_text_was_stored_is_not_found(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def _gone(**_kw: Any) -> dict[str, Any]:  # noqa: ANN401
+            raise ConversationNotFoundError("conversation not found", context={})
+
+        def _refused(**_kw: Any) -> None:  # noqa: ANN401
+            monkeypatch.setattr(chat_service, "get_conversation", _gone)
+            raise RuntimeError("the file's row names a conversation that is gone")
+
+        monkeypatch.setattr(document_service, "upload", _refused)
+        resp = client.post(
+            f"/v1/personas/{_PID}/uploads",
+            headers=_auth(),
+            files={"file": ("memo.txt", b"The lease runs for a year.", "text/plain")},
+            data={"conversation_id": "conv_u1"},
+        )
+
+        assert resp.status_code == 404
 
 
 class TestAuthRequired:
@@ -406,7 +563,7 @@ class TestDocumentByteCap:
         for tokenising twenty megabytes of text.
         """
         from persona.documents.errors import CorruptDocumentError  # noqa: PLC0415
-        from persona_api.document_worker import untrusted as document_parsing  # noqa: PLC0415
+        from persona_api.services import document_parsing  # noqa: PLC0415
 
         calls: list[int] = []
 
@@ -421,7 +578,6 @@ class TestDocumentByteCap:
 
     def test_the_caps_on_every_upload_branch_are_one_number(self) -> None:
         """The route's bounded read assumes no branch allows more than the read takes."""
-        from persona_api.routes import uploads  # noqa: PLC0415
         from persona_api.services import (  # noqa: PLC0415
             document_service,
             image_service,
@@ -512,7 +668,6 @@ class TestOneAnswerForTooLarge:
     def test_it_is_413_upload_too_large(
         self, client: TestClient, tmp_path: Path, branch: str, over: str
     ) -> None:
-        from persona_api.routes import uploads  # noqa: PLC0415
         from persona_api.services import image_service  # noqa: PLC0415
 
         _isolated_storage(client, tmp_path / "store")
@@ -540,7 +695,6 @@ class TestUploadRequestBodyLimit:
     """The request body is bounded before Starlette spools any of it (review item 6)."""
 
     def test_the_body_limit_is_the_upload_cap_plus_multipart_headroom(self) -> None:
-        from persona_api.routes import uploads  # noqa: PLC0415
         from persona_api.services import image_service  # noqa: PLC0415
 
         assert uploads.MAX_UPLOAD_BODY_BYTES == image_service.MAX_UPLOAD_BYTES + 64 * 1024
@@ -548,7 +702,6 @@ class TestUploadRequestBodyLimit:
     def test_a_declared_length_over_the_limit_is_refused_before_reading(
         self, client: TestClient, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from persona_api.routes import uploads  # noqa: PLC0415
 
         read: list[int] = []
         real = uploads._counting_receive
@@ -579,7 +732,6 @@ class TestUploadRequestBodyLimit:
 
     def test_a_body_at_the_limit_is_accepted_by_the_route(self, client: TestClient) -> None:
         """Valid input passes: a body exactly at the limit reaches the handler."""
-        from persona_api.routes import uploads  # noqa: PLC0415
 
         boundary = "b0undary"
         head = (
@@ -667,7 +819,6 @@ class TestUploadRequestBodyLimit:
         return {"status": start["status"], "consumed": len(chunks) - len(pending)}
 
     def _oversize_chunks(self) -> list[bytes]:
-        from persona_api.routes import uploads  # noqa: PLC0415
 
         head = (
             b'--b\r\nContent-Disposition: form-data; name="file"; filename="x.txt"\r\n'
@@ -740,7 +891,6 @@ class TestUploadBodyIsBoundedInTime:
     def test_a_trickling_body_is_cut_off_at_the_deadline(
         self, client: TestClient, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from persona_api.routes import uploads  # noqa: PLC0415
 
         monkeypatch.setattr(uploads, "MAX_UPLOAD_BODY_SECONDS", 0.5)
         chunks = [*self._body()[:1], *[b"a"] * 40, *self._body()[2:]]
@@ -751,7 +901,6 @@ class TestUploadBodyIsBoundedInTime:
     def test_a_client_that_goes_silent_is_cut_off_at_the_deadline(
         self, client: TestClient, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from persona_api.routes import uploads  # noqa: PLC0415
 
         monkeypatch.setattr(uploads, "MAX_UPLOAD_BODY_SECONDS", 0.5)
         result = self._post(client.app, self._body()[:1], self._HEADERS, then_silence=True)
@@ -761,7 +910,6 @@ class TestUploadBodyIsBoundedInTime:
         self, client: TestClient, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Valid input passes: slow is fine, as long as it arrives within the deadline."""
-        from persona_api.routes import uploads  # noqa: PLC0415
 
         monkeypatch.setattr(uploads, "MAX_UPLOAD_BODY_SECONDS", 3.0)
         chunks = self._body()
@@ -769,7 +917,6 @@ class TestUploadBodyIsBoundedInTime:
         assert result["status"] == 201
 
     def test_the_deadline_is_sixty_seconds(self) -> None:
-        from persona_api.routes import uploads  # noqa: PLC0415
 
         assert uploads.MAX_UPLOAD_BODY_SECONDS == 60.0
 
@@ -887,7 +1034,7 @@ class TestHostileArchiveUpload:
         assert resp.status_code == 422
         detail = resp.json()["detail"]
         assert detail["error"] == "corrupt_document"
-        assert detail["context"]["reason"] == "size_mismatch"
+        assert detail["context"]["reason"] == "not_a_zip"
         assert _stored_files(root) == []
 
 
@@ -950,15 +1097,15 @@ class TestDocumentParseRunsOffTheEventLoop:
 
         started = threading.Event()
         release = threading.Event()
-        real_parse = document_parsing.parse_untrusted_document
+        real_parse = document_parsing.parse_document
 
-        def _slow_parse(path: Path, *, render_dir: Path | None, dpi: int | None) -> Any:  # noqa: ANN401
+        def _slow_parse(path: Path) -> Any:  # noqa: ANN401
             started.set()
             if not release.wait(timeout=5):
                 raise RuntimeError("the event loop never ran while the parse was in progress")
-            return real_parse(path, render_dir=render_dir, dpi=dpi)
+            return real_parse(path)
 
-        monkeypatch.setattr(document_parsing, "parse_untrusted_document", _slow_parse)
+        monkeypatch.setattr(document_parsing, "parse_document", _slow_parse)
         transport = httpx.ASGITransport(app=client.app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
             request = asyncio.create_task(
@@ -1039,13 +1186,12 @@ class TestAbandonedUploadIsStoredAndAudited:
 class TestReparseGoesThroughTheParserPort:
     """Review item 8: an older whole-inject document is re-parsed through the same port."""
 
-    def test_get_document_text_parses_through_the_port_without_rendering(
+    def test_get_document_text_parses_through_the_port(
         self, client: TestClient, tmp_path: Path
     ) -> None:
         """A document without an extracted-text sidecar (stored before D-FV0-31)."""
         from persona.documents.parsers import ParseResult  # noqa: PLC0415
         from persona_api.services import document_service  # noqa: PLC0415
-        from persona_api.services.document_parsing import ParsedDocument  # noqa: PLC0415
 
         root = _isolated_storage(client, tmp_path / "store")
         resp = client.post(
@@ -1065,18 +1211,14 @@ class TestReparseGoesThroughTheParserPort:
             ref = document_service.DocumentRef.model_validate_json(meta.read_text(encoding="utf-8"))
             return ref.model_copy(update={"text_stored": False})
 
-        calls: list[tuple[str, Path | None, str, str]] = []
+        calls: list[tuple[str, str, str]] = []
 
         class _RecordingParser:
-            async def parse(
-                self, path: Path, *, render_dir: Path | None, owner_id: str, purpose: str
-            ) -> ParsedDocument:
-                calls.append((path.suffix, render_dir, owner_id, purpose))
+            async def parse(self, path: Path, *, owner_id: str, purpose: str) -> ParseResult:
+                calls.append((path.suffix, owner_id, purpose))
                 from persona.documents.chunker import DocumentSection  # noqa: PLC0415
 
-                return ParsedDocument(
-                    parse_result=ParseResult(sections=(DocumentSection(text="from the port"),))
-                )
+                return ParseResult(sections=(DocumentSection(text="from the port"),))
 
         from persona_api.storage import LocalFileStorage  # noqa: PLC0415
 
@@ -1091,7 +1233,7 @@ class TestReparseGoesThroughTheParserPort:
             )
         )
         assert text == "from the port"
-        assert calls == [(".txt", None, "u1", "reparse")]
+        assert calls == [(".txt", "u1", "reparse")]
 
     def test_the_chat_route_hands_its_parser_to_the_document_context(self) -> None:
         """Structure: the one composition site passes the app's port, not a parser of its own."""
@@ -1138,10 +1280,10 @@ class TestUploadsThroughTheWorkerPool:
             )
             assert resp.status_code == 422, resp.text
             detail = resp.json()["detail"]
-            assert detail["error"] == "corrupt_document"
+            assert detail["error"] == "document_too_long"
             assert detail["context"] == {
                 "format": "pdf",
-                "reason": "parse_limit",
+                "reason": "effort",
                 "limit": "deadline",
             }
             assert _stored_files(root) == []
@@ -1167,16 +1309,14 @@ class TestUploadsThroughTheWorkerPool:
         finally:
             asyncio.run(pool.aclose())
 
-    def test_the_reviewers_text_bomb_crosses_as_at_most_the_text_budget(
-        self, client: TestClient, tmp_path: Path, document_store: DocumentStore
+    def test_the_reviewers_text_bomb_is_refused_as_too_long(
+        self, client: TestClient, tmp_path: Path
     ) -> None:
         """F1: 12 KB of PDF used to hand the api 60 million characters to ingest."""
         from _hostile_documents import text_bomb_pdf  # noqa: PLC0415
-        from persona.documents.ingest import MAX_DOCUMENT_CHUNKS  # noqa: PLC0415
-        from persona.documents.parsers import MAX_DOCUMENT_TEXT_CHARS  # noqa: PLC0415
 
         pool = self._use_pool(client)
-        _isolated_storage(client, tmp_path / "store")
+        root = _isolated_storage(client, tmp_path / "store")
         bomb = text_bomb_pdf(tmp_path / "textbomb_60p_1MB.pdf").read_bytes()
         try:
             resp = client.post(
@@ -1187,49 +1327,9 @@ class TestUploadsThroughTheWorkerPool:
             )
         finally:
             asyncio.run(pool.aclose())
-        assert resp.status_code == 201, resp.text
-        body = resp.json()
-        assert body["strategy"] == "retrieval"
-        # Third review: the request embeds nothing. The document waits for its index.
-        assert (body["index_state"], body["chunks_indexed"]) == ("pending", 0)
-        assert document_store.get_all("conv_u1") == []
-        from _document_upload import index_document  # noqa: PLC0415
-
-        index_document(
-            file_storage=client.app.state.file_storage,  # type: ignore[attr-defined]
-            owner_id="u1",
-            persona_id=_PID,
-            conversation_id="conv_u1",
-            doc_ref=body["doc_ref"],
-            document_store=document_store,
-        )
-        chunks = document_store.get_all("conv_u1")
-        assert 0 < len(chunks) <= MAX_DOCUMENT_CHUNKS
-        assert sum(len(c.text) for c in chunks) < 2 * MAX_DOCUMENT_TEXT_CHARS
-
-    def test_a_page_image_linked_to_a_secret_is_refused_and_nothing_is_stored(
-        self, client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """F5: the reviewer's ``symlink`` probe, through the real upload path."""
-        from persona_api.document_worker import pool as pool_module  # noqa: PLC0415
-
-        monkeypatch.setattr(pool_module, "WORKER_MODULE", "_fake_document_worker")
-        monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parent))
-        pool = self._use_pool(client)
-        root = _isolated_storage(client, tmp_path / "store")
-        try:
-            resp = client.post(
-                f"/v1/personas/{_PID}/uploads",
-                headers=_auth(),
-                files={"file": ("scan.pdf", b"page:symlink", "application/pdf")},
-                data={"conversation_id": "conv_u1"},
-            )
-        finally:
-            asyncio.run(pool.aclose())
         assert resp.status_code == 422, resp.text
-        assert resp.json()["detail"]["context"]["limit"] == "page_image"
+        assert resp.json()["detail"]["error"] == "document_too_long"
         assert _stored_files(root) == []
-        assert not client.app.state.document_admission.upload_in_flight("u1")  # type: ignore[attr-defined]
 
     @pytest.mark.asyncio
     async def test_a_busy_pool_answers_503_with_retry_after_and_one_user_gets_429(
@@ -1237,6 +1337,7 @@ class TestUploadsThroughTheWorkerPool:
     ) -> None:
         import httpx  # noqa: PLC0415
 
+        client.app.state.document_admission._turn_wait = 0.2  # type: ignore[attr-defined]
         pool = self._use_pool(
             client, deadline_seconds=3, upload_wait_seconds=0.3, retry_after_seconds=9
         )
@@ -1277,7 +1378,7 @@ class TestTheUploadSlotCoversStoreAndIngest:
     """
 
     @pytest.mark.asyncio
-    async def test_a_second_upload_during_the_first_ones_ingest_is_refused(
+    async def test_a_second_upload_during_the_first_ones_store_waits_its_turn(
         self, client: TestClient, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         import threading  # noqa: PLC0415
@@ -1296,6 +1397,7 @@ class TestTheUploadSlotCoversStoreAndIngest:
 
         monkeypatch.setattr(document_service, "upload", _slow_store)
         admission = client.app.state.document_admission  # type: ignore[attr-defined]
+        admission._turn_wait = 0.2
         transport = httpx.ASGITransport(app=client.app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
 
@@ -1314,12 +1416,16 @@ class TestTheUploadSlotCoversStoreAndIngest:
             assert second.json()["detail"]["error"] == "upload_in_progress"
             assert admission.upload_in_flight("u1")
             parse_seconds = admission.worker_seconds_used("u1")  # the parse is charged
+            admission._turn_wait = 30
+            waiting = asyncio.create_task(post("two.txt"))
             await asyncio.sleep(0.3)  # the store is held for at least this long
+            assert not waiting.done()
             release.set()
             assert (await first).status_code == 201
+            assert (await waiting).status_code == 201
             assert not admission.upload_in_flight("u1")
             # Only the parse is charged: the store embeds nothing.
-            assert admission.worker_seconds_used("u1") == pytest.approx(parse_seconds)
+            assert admission.worker_seconds_used("u1") < 3 * parse_seconds + 0.5
             third = await post("three.txt")
             assert third.status_code == 201, third.text
 
@@ -1541,7 +1647,7 @@ class TestUploadsAreBoundedBeforeTheBody:
     """Third review finding 5: the rate limit and a per-owner body cap, before the body."""
 
     @pytest.mark.asyncio
-    async def test_a_third_body_from_one_owner_is_refused_before_any_of_it_is_read(
+    async def test_a_third_body_from_one_owner_waits_and_none_of_it_is_read(
         self, client: TestClient
     ) -> None:
         import json  # noqa: PLC0415
@@ -1561,7 +1667,10 @@ class TestUploadsAreBoundedBeforeTheBody:
             for flag in holding:
                 await asyncio.wait_for(flag.wait(), 30)
             assert admission.bodies_arriving("u1") == 2
+            admission._turn_wait = 0.2
             third = await _asgi_upload(app, _memo_body())
+            admission._turn_wait = 30
+            fourth = asyncio.create_task(_asgi_upload(app, _memo_body()))
             other_owner = await _asgi_upload(app, _memo_body(), user="u2")
         finally:
             hold.set()
@@ -1570,8 +1679,8 @@ class TestUploadsAreBoundedBeforeTheBody:
         assert third["consumed"] == 0
         assert json.loads(third["body"])["detail"]["error"] == "uploads_arriving"
         assert other_owner["status"] == 201, other_owner["body"]
-        assert statuses[0] == 201  # the two held bodies were read and handled
-        assert statuses[1] in (201, 429)  # 429 only as the one-upload-in-flight rule
+        assert statuses == [201, 201]  # the two held bodies were read and handled
+        assert (await fourth)["status"] == 201  # and the one that waited, after them
         assert admission.bodies_arriving("u1") == 0
         assert (await _asgi_upload(app, _memo_body()))["status"] == 201
 
@@ -1641,7 +1750,7 @@ class TestUploadsAreBoundedBeforeTheBody:
 
 
 class TestACancelledUploadIsNotTheOwnersFault:
-    """Third review finding 7: a disconnect during render costs the owner nothing."""
+    """Third review finding 7: a disconnect during a parse costs the owner nothing."""
 
     @pytest.mark.asyncio
     async def test_the_scratch_directory_outlives_the_request_until_the_worker_is_done(
@@ -1652,7 +1761,6 @@ class TestACancelledUploadIsNotTheOwnersFault:
 
         import httpx  # noqa: PLC0415
         from persona_api.document_worker import pool as pool_module  # noqa: PLC0415
-        from persona_api.routes import uploads  # noqa: PLC0415
 
         monkeypatch.setattr(pool_module, "WORKER_MODULE", "_fake_document_worker")
         monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parent))
@@ -1684,7 +1792,7 @@ class TestACancelledUploadIsNotTheOwnersFault:
                     http.post(
                         f"/v1/personas/{_PID}/uploads",
                         headers=_auth(),
-                        files={"file": ("scan.txt", b"render_after:1.0", "text/plain")},
+                        files={"file": ("scan.txt", b"slow:1.0", "text/plain")},
                         data={"conversation_id": "conv_u1"},
                     )
                 )
@@ -1693,7 +1801,7 @@ class TestACancelledUploadIsNotTheOwnersFault:
                 with pytest.raises(asyncio.CancelledError):
                     await upload
                 (scratch,) = made
-                assert Path(scratch).is_dir()  # the worker is still rendering into it
+                assert Path(scratch).is_dir()  # the worker may still read it
                 assert await asyncio.to_thread(removed.wait, 10), "never removed"
                 assert not Path(scratch).exists()
                 assert not admission.upload_in_flight("u1")

@@ -20,6 +20,7 @@ import pytest
 from _hostile_documents import flate_bomb_pdf, genuine, paragraph_flood_docx
 from persona.documents.errors import (
     CorruptDocumentError,
+    DocumentTooLongError,
     MissingDependencyError,
     UnsupportedFormatError,
 )
@@ -50,9 +51,8 @@ async def _parse(
     *,
     owner: str = "u1",
     purpose: str = "upload",
-    render_dir: Path | None = None,
 ) -> Any:  # noqa: ANN401
-    return await pool.parse(path, render_dir=render_dir, owner_id=owner, purpose=purpose)  # type: ignore[arg-type]
+    return await pool.parse(path, owner_id=owner, purpose=purpose)  # type: ignore[arg-type]
 
 
 _TESTS_DIR = Path(__file__).resolve().parents[2]
@@ -100,34 +100,14 @@ class TestGenuineFilesParse:
             parsed = await _parse(pool, genuine(tmp_path / fixture, fixture))
         finally:
             await pool.aclose()
-        assert parsed.parse_result.full_text.strip()
-        assert parsed.page_images == ()
-
-    @pytest.mark.asyncio
-    async def test_a_scanned_pdf_renders_its_pages_in_the_worker(self, tmp_path: Path) -> None:
-        pages = tmp_path / "pages"
-        pages.mkdir()
-        pool = _pool()
-        try:
-            parsed = await _parse(
-                pool, genuine(tmp_path / "scan.pdf", "scanned-like.pdf"), render_dir=pages
-            )
-        finally:
-            await pool.aclose()
-        assert parsed.parse_result.needs_vision_handoff
-        assert [p.name for p in parsed.page_images] == [
-            "page-0001.png",
-            "page-0002.png",
-            "page-0003.png",
-        ]
-        assert all(p.parent == pages and p.stat().st_size > 0 for p in parsed.page_images)
+        assert parsed.full_text.strip()
 
     @pytest.mark.asyncio
     async def test_a_document_at_the_text_layer_flags_round_trips_exactly(
         self, tmp_path: Path
     ) -> None:
         """What crosses the pipe is the same ParseResult an in-process parse gives."""
-        from persona_api.document_worker.untrusted import parse_untrusted_document  # noqa: PLC0415
+        from persona.documents.parsers import parse_document  # noqa: PLC0415
 
         source = genuine(tmp_path / "sample.xlsx", "sample.xlsx")
         pool = _pool()
@@ -135,7 +115,7 @@ class TestGenuineFilesParse:
             parsed = await _parse(pool, source)
         finally:
             await pool.aclose()
-        assert parsed.parse_result == parse_untrusted_document(source, render_dir=None).parse_result
+        assert parsed == parse_document(source)
 
 
 class TestAHostileFileKillsOnlyItsWorker:
@@ -145,17 +125,17 @@ class TestAHostileFileKillsOnlyItsWorker:
     ) -> None:
         pool = _pool(deadline_seconds=2)
         try:
-            with pytest.raises(CorruptDocumentError) as caught:
+            with pytest.raises(DocumentTooLongError, match="takes too long to read") as caught:
                 await _parse(pool, bomb)
             assert caught.value.context == {
                 "format": "pdf",
-                "reason": "parse_limit",
+                "reason": "effort",
                 "limit": "deadline",
             }
             assert pool.worker_pids == ()
             # The next upload works; the hostile file's owner is cooling down (F2).
             parsed = await _parse(pool, memo, owner="u2")
-            assert parsed.parse_result.full_text == "The lease runs for twelve months."
+            assert parsed.full_text == "The lease runs for twelve months."
             with pytest.raises(DocumentParseCooldownError):
                 await _parse(pool, memo, owner="u1")
         finally:
@@ -166,10 +146,10 @@ class TestAHostileFileKillsOnlyItsWorker:
     async def test_past_the_cpu_limit_the_worker_is_killed(self, bomb: Path, memo: Path) -> None:
         pool = _pool(cpu_seconds=1, deadline_seconds=60)
         try:
-            with pytest.raises(CorruptDocumentError) as caught:
+            with pytest.raises(DocumentTooLongError) as caught:
                 await _parse(pool, bomb)
             assert caught.value.context["limit"] == "cpu_limit"
-            assert (await _parse(pool, memo, owner="u2")).parse_result.full_text
+            assert (await _parse(pool, memo, owner="u2")).full_text
         finally:
             await pool.aclose()
 
@@ -178,12 +158,12 @@ class TestAHostileFileKillsOnlyItsWorker:
     async def test_past_the_memory_limit_the_parse_is_refused(self, bomb: Path, memo: Path) -> None:
         pool = _pool(memory_limit_bytes=200 * 1024 * 1024, deadline_seconds=60)
         try:
-            with pytest.raises(CorruptDocumentError) as caught:
+            with pytest.raises(DocumentTooLongError) as caught:
                 await _parse(pool, bomb)
             assert caught.value.context["limit"] == "memory_limit"
             # A worker that hit MemoryError is never reused: its heap may be in any state.
             assert pool.worker_pids == ()
-            assert (await _parse(pool, memo, owner="u2")).parse_result.full_text
+            assert (await _parse(pool, memo, owner="u2")).full_text
         finally:
             await pool.aclose()
 
@@ -199,7 +179,7 @@ class TestAHostileFileKillsOnlyItsWorker:
             parsed = await _parse(pool, flood)
         finally:
             await pool.aclose()
-        assert parsed.parse_result.full_text
+        assert parsed.full_text
 
     @pytest.mark.asyncio
     @pytest.mark.skipif(not _LINUX, reason="RLIMIT_AS is enforced on Linux only")
@@ -239,7 +219,7 @@ class TestTheCpuAllowanceIsPerJob:
             pids = set()
             for _ in range(5):
                 parsed = await _parse(pool, ledger)
-                assert "entry 19999" in parsed.parse_result.full_text
+                assert "entry 19999" in parsed.full_text
                 pids.update(pool.worker_pids)
         finally:
             await pool.aclose()
@@ -258,8 +238,8 @@ class TestBoundedWaiting:
             hostile = asyncio.create_task(_parse(pool, bomb, owner="u1"))
             await asyncio.sleep(0.3)
             parsed = await _parse(pool, memo, owner="u2")
-            assert parsed.parse_result.full_text
-            with pytest.raises(CorruptDocumentError):
+            assert parsed.full_text
+            with pytest.raises(DocumentTooLongError):
                 await hostile
         finally:
             await pool.aclose()
@@ -294,8 +274,8 @@ class TestBoundedWaiting:
             assert caught.value.context["reason"] == "queue_full"
             assert loop.time() - started < 0.5
             # The one that queued still gets its turn once the hostile file is killed.
-            assert (await waiting).parse_result.full_text
-            with pytest.raises(CorruptDocumentError):
+            assert (await waiting).full_text
+            with pytest.raises(DocumentTooLongError):
                 await hostile
         finally:
             await pool.aclose()
@@ -312,8 +292,8 @@ class TestBoundedWaiting:
             first = asyncio.create_task(_parse(pool, memo, owner="u2"))
             second = asyncio.create_task(_parse(pool, memo, owner="u3"))
             results = await asyncio.gather(first, second)
-            assert all(r.parse_result.full_text for r in results)
-            with pytest.raises(CorruptDocumentError):
+            assert all(r.full_text for r in results)
+            with pytest.raises(DocumentTooLongError):
                 await hostile
         finally:
             await pool.aclose()
@@ -346,12 +326,12 @@ class TestOneUploadPerUser:
             with pytest.raises(DocumentUploadInProgressError):
                 await _parse(pool, echo, owner="u1")
             # Another user is not held back, and neither is this user's re-parse.
-            assert (await _parse(pool, echo, owner="u2")).parse_result.full_text
+            assert (await _parse(pool, echo, owner="u2")).full_text
             reparsed = await _parse(pool, echo, owner="u1", purpose="reparse")
-            assert reparsed.parse_result.full_text
-            assert (await first).parse_result.full_text
+            assert reparsed.full_text
+            assert (await first).full_text
             # Once the first upload is over, the user may upload again.
-            assert (await _parse(pool, echo, owner="u1")).parse_result.full_text
+            assert (await _parse(pool, echo, owner="u1")).full_text
         finally:
             await pool.aclose()
 
@@ -379,12 +359,12 @@ class TestOneOwnerCannotHoldTheWorker:
         slow = _mode(tmp_path, "spin:0.6", "slow.pdf")
         echo = _mode(tmp_path, "echo", "echo.pdf")
         try:
-            assert (await _parse(pool, slow, owner="u1")).parse_result.full_text
+            assert (await _parse(pool, slow, owner="u1")).full_text
             with pytest.raises(DocumentParseBudgetError):
                 await _parse(pool, echo, owner="u1")
             with pytest.raises(DocumentParseBudgetError):  # the re-parse is not exempt
                 await _parse(pool, echo, owner="u1", purpose="reparse")
-            assert (await _parse(pool, echo, owner="u2")).parse_result.full_text
+            assert (await _parse(pool, echo, owner="u2")).full_text
         finally:
             await pool.aclose()
 
@@ -392,7 +372,7 @@ class TestOneOwnerCannotHoldTheWorker:
     async def test_a_cooling_owner_cannot_re_parse_either(self, bomb: Path, memo: Path) -> None:
         pool = _pool(deadline_seconds=1)
         try:
-            with pytest.raises(CorruptDocumentError):
+            with pytest.raises(DocumentTooLongError):
                 await _parse(pool, bomb, owner="u1")
             assert pool.admission.is_suspect("u1")
             with pytest.raises(DocumentParseCooldownError):
@@ -506,7 +486,7 @@ class TestWorkerLifecycle:
             with pytest.raises(DocumentParserBusyError):
                 await _parse(pool, memo, owner="u2")
             await asyncio.sleep(2.5)  # the deadline kills the hostile job's worker
-            assert (await _parse(pool, memo, owner="u2")).parse_result.full_text
+            assert (await _parse(pool, memo, owner="u2")).full_text
         finally:
             await pool.aclose()
 
@@ -529,7 +509,7 @@ class TestWorkerLifecycle:
                 while not hostile.done():
                     await asyncio.sleep(0.01)
                     ticks += 1
-            with pytest.raises(CorruptDocumentError):
+            with pytest.raises(DocumentTooLongError):
                 await hostile
         finally:
             await pool.aclose()
@@ -587,7 +567,7 @@ class TestOnlyPlainDataCrosses:
         monkeypatch.setattr(pool_module.subprocess, "Popen", _recording_popen)
         pool = _pool()
         try:
-            assert (await _parse(pool, memo)).parse_result.full_text
+            assert (await _parse(pool, memo)).full_text
         finally:
             await pool.aclose()
         assert launches
@@ -601,7 +581,7 @@ class TestOnlyPlainDataCrosses:
         probe = (
             "import sys\n"
             "import persona_api.document_worker.worker\n"
-            "import persona_api.document_worker.untrusted\n"
+            "import persona.documents.parsers\n"
             "heavy = ('anthropic', 'openai', 'httpx', 'tiktoken', 'sqlalchemy', "
             "'persona_api.services', 'persona.skills')\n"
             "print(','.join(m for m in heavy if m in sys.modules))\n"
@@ -666,21 +646,20 @@ class TestTheWire:
         assert MAX_FRAME_BYTES == 48 * 1024 * 1024
 
     def test_the_largest_legal_reply_fits_the_frame_cap(self) -> None:
-        """Valid input passes: the whole text budget, at the worst JSON cost per character.
-
-        Four million control characters (6 bytes each as ``\\u00XX``) spread over the
-        200,000 sections a docx may have.
-        """
+        """Valid input passes: the most text of one document, at the worst JSON cost per
+        character (a control character takes 6 bytes, as ``\\u00XX``)."""
         import io  # noqa: PLC0415
 
-        from persona.documents.parsers import MAX_DOCUMENT_TEXT_CHARS  # noqa: PLC0415
-        from persona.documents.parsers.docx import MAX_DOCX_BLOCKS  # noqa: PLC0415
+        from persona.documents.parsers import (  # noqa: PLC0415
+            MAX_DOCUMENT_CHARS,
+            MAX_DOCUMENT_SECTIONS,
+        )
         from persona_api.document_worker.protocol import (  # noqa: PLC0415
             MAX_FRAME_BYTES,
             write_frame,
         )
 
-        per_section = MAX_DOCUMENT_TEXT_CHARS // MAX_DOCX_BLOCKS
+        per_section = MAX_DOCUMENT_CHARS // MAX_DOCUMENT_SECTIONS
         reply = {
             "kind": "ok",
             "leaving": False,
@@ -688,15 +667,13 @@ class TestTheWire:
             "parse_result": {
                 "sections": [
                     {"text": "\x01" * per_section, "page": None, "section": None, "sheet": None}
-                    for _ in range(MAX_DOCX_BLOCKS)
+                    for _ in range(MAX_DOCUMENT_SECTIONS)
                 ],
                 "flags": ["partial_extraction"],
                 "page_count": None,
                 "sheet_names": None,
                 "size_bytes": 20 * 1024 * 1024,
-                "needs_vision_handoff": False,
             },
-            "page_images": [],
         }
         buffer = io.BytesIO()
         write_frame(buffer, reply)
@@ -716,7 +693,7 @@ class TestTheWire:
             "sys.exit(worker.main([]))\n"
         )
         job = io.BytesIO()
-        write_frame(job, {"path": str(memo), "render_dir": None, "dpi": 150})
+        write_frame(job, {"path": str(memo)})
         run = subprocess.run(
             [sys.executable, "-P", "-c", probe],
             input=job.getvalue(),
@@ -748,34 +725,6 @@ class TestTheWire:
         assert b"native noise" in run.stderr
 
 
-class TestAFailedRenderLeavesNothingBehind:
-    @pytest.mark.asyncio
-    @pytest.mark.usefixtures("fake_worker")
-    async def test_pages_written_before_the_worker_died_are_removed(self, tmp_path: Path) -> None:
-        render = _pages(tmp_path)
-        pool = _pool()
-        try:
-            with pytest.raises(CorruptDocumentError) as caught:
-                await _parse(pool, _mode(tmp_path, "pages_then_die"), render_dir=render)
-        finally:
-            await pool.aclose()
-        assert caught.value.context["limit"] == "crashed"
-        assert list(render.iterdir()) == []
-
-    @pytest.mark.asyncio
-    @pytest.mark.usefixtures("fake_worker")
-    async def test_a_successful_parse_keeps_its_pages(self, tmp_path: Path) -> None:
-        """Valid input passes: the render directory is only cleared on failure."""
-        render = _pages(tmp_path)
-        pool = _pool()
-        try:
-            parsed = await _parse(pool, _mode(tmp_path, "page:bytes=2048"), render_dir=render)
-        finally:
-            await pool.aclose()
-        assert [p.name for p in parsed.page_images] == ["page-0001.png"]
-        assert (render / "page-0001.png").exists()
-
-
 class TestACompromisedWorkerIsContained:
     """F5 (second review): a stand-in misbehaves the way a taken-over worker could."""
 
@@ -790,7 +739,7 @@ class TestACompromisedWorkerIsContained:
             (pid,) = pool.worker_pids
         finally:
             await pool.aclose()
-        info = json.loads(parsed.parse_result.full_text)
+        info = json.loads(parsed.full_text)
         assert info["cwd_entries"] == []
         assert Path(info["cwd"]) != Path.cwd()
         assert Path(info["cwd"]).name.startswith("persona-docworker-")
@@ -806,13 +755,13 @@ class TestACompromisedWorkerIsContained:
         pool = _pool()
         try:
             first = await _parse(pool, _mode(tmp_path, "twoframes", "a.pdf"))
-            assert first.parse_result.full_text == "reply one, for this job"
+            assert first.full_text == "reply one, for this job"
             with pytest.raises(CorruptDocumentError) as caught:
                 await _parse(pool, _mode(tmp_path, "echo", "b.pdf"))
             assert caught.value.context["limit"] == "protocol"
             assert pool.worker_pids == ()  # killed
             parsed = await _parse(pool, _mode(tmp_path, "echo", "c.pdf"), owner="u2")
-            assert parsed.parse_result.full_text == "plain"
+            assert parsed.full_text == "plain"
         finally:
             await pool.aclose()
 
@@ -870,7 +819,7 @@ class TestAnyFailureToReadAReplyKillsTheWorker:
                 await _parse(pool, _mode(tmp_path, "deepjson"))
             assert pool.worker_pids == ()
             parsed = await _parse(pool, _mode(tmp_path, "echo", "next.pdf"), owner="u2")
-            assert parsed.parse_result.full_text == "plain"
+            assert parsed.full_text == "plain"
         finally:
             await pool.aclose()
         assert caught.value.context["limit"] == "reply"
@@ -890,12 +839,11 @@ class TestAnyFailureToReadAReplyKillsTheWorker:
     async def test_a_reply_that_is_not_a_valid_result_kills_its_worker(
         self, tmp_path: Path
     ) -> None:
-        """A page image outside the render directory: the worker that said so is killed."""
-        render = _pages(tmp_path)
+        """A result of too many sections: the worker that sent it is killed."""
         pool = _pool()
         try:
             with pytest.raises(CorruptDocumentError) as caught:
-                await _parse(pool, _mode(tmp_path, "page:outside"), render_dir=render)
+                await _parse(pool, _mode(tmp_path, "sections:20000"))
             assert pool.worker_pids == ()
         finally:
             await pool.aclose()
@@ -918,7 +866,7 @@ class TestAnyFailureToReadAReplyKillsTheWorker:
                 await _parse(pool, memo)
             assert pid not in pool.worker_pids
             monkeypatch.undo()
-            assert (await _parse(pool, memo, owner="u2")).parse_result.full_text
+            assert (await _parse(pool, memo, owner="u2")).full_text
         finally:
             await pool.aclose()
 
@@ -943,7 +891,7 @@ class TestAnUnexpectedErrorRunningAJob:
             assert caught.value.context["limit"] == "api_error"
             assert pid not in pool.worker_pids
             monkeypatch.undo()
-            assert (await _parse(pool, memo, owner="u2")).parse_result.full_text
+            assert (await _parse(pool, memo, owner="u2")).full_text
         finally:
             await pool.aclose()
 
@@ -956,6 +904,7 @@ class TestRepliesBecomeDomainErrors:
         [
             ("unsupported", UnsupportedFormatError),
             ("corrupt", CorruptDocumentError),
+            ("too_long", DocumentTooLongError),
             ("missing_dependency", MissingDependencyError),
         ],
     )
@@ -979,52 +928,26 @@ class TestRepliesBecomeDomainErrors:
 
         monkeypatch.setitem(sys.modules, "docx", None)
         source = genuine(tmp_path / "sample.docx", "sample.docx")
-        reply, leave = worker._run_job(
-            {"type": "parse", "path": str(source), "render_dir": None, "dpi": 150}
-        )
+        reply, leave = worker._run_job({"type": "parse", "path": str(source)})
         assert reply["error"] == "missing_dependency"
         assert reply["context"]["install_hint"] == "pip install persona-core[documents]"
         assert leave is False
 
-    @pytest.mark.parametrize(
-        "image",
-        [
-            "/etc/passwd",
-            "{render}/../page-0001.png",
-            "{render}/notes.txt",
-            "{render}/sub/page-0001.png",
-        ],
-    )
-    def test_a_page_image_outside_the_render_directory_is_refused(
-        self, tmp_path: Path, image: str
-    ) -> None:
-        render = tmp_path / "pages"
-        with pytest.raises(CorruptDocumentError):
-            ProcessDocumentParser._page_images([image.format(render=render)], render)
-
-    def test_page_images_inside_the_render_directory_pass(self, tmp_path: Path) -> None:
-        render = tmp_path / "pages"
-        names = [str(render / "page-0001.png"), str(render / "page-0002.png")]
-        assert ProcessDocumentParser._page_images(names, render) == tuple(Path(n) for n in names)
-
 
 class TestTheLimitsAndTheWait:
-    """Third review finding 2: the limits, and an upload wait Fly's proxy allows."""
+    """The limits of one document, and how many are read at a time (R9-401)."""
 
-    def test_the_cpu_limit_is_30_s_and_the_deadline_60_s(self) -> None:
-        assert pool_module.CPU_SECONDS == 30
-        assert pool_module.DEADLINE_SECONDS == 60.0
-
-    def test_the_default_upload_wait_keeps_the_request_under_55_s(self) -> None:
-        """Wait, a CPU-bound parse to its limit, and ten seconds for the store."""
-        assert pool_module.UPLOAD_WAIT_SECONDS == 15.0
-        assert pool_module.UPLOAD_WAIT_SECONDS + pool_module.CPU_SECONDS + 10 <= 55
+    def test_the_limits_of_a_document(self) -> None:
+        assert pool_module.CPU_SECONDS == 60
+        assert pool_module.DEADLINE_SECONDS == 90.0
+        assert pool_module.UPLOAD_WAIT_SECONDS == 60.0
+        assert pool_module.DEFAULT_WORKERS == 2
 
     def test_the_upload_wait_is_the_default_when_unset(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.delenv(pool_module.UPLOAD_WAIT_ENV_VAR, raising=False)
-        assert pool_module.upload_wait_from_env() == 15.0
+        assert pool_module.upload_wait_from_env() == 60.0
 
     @pytest.mark.parametrize("raw", ["1", "40", "300", "2.5"])
     def test_the_upload_wait_is_settable(self, raw: str, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1036,7 +959,7 @@ class TestTheLimitsAndTheWait:
         self, raw: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv(pool_module.UPLOAD_WAIT_ENV_VAR, raw)
-        assert pool_module.upload_wait_from_env() == 15.0
+        assert pool_module.upload_wait_from_env() == 60.0
 
     @pytest.mark.asyncio
     @pytest.mark.usefixtures("fake_worker")
@@ -1098,7 +1021,7 @@ class TestChargedByCpu:
         """It used no CPU, but it held the worker until the deadline."""
         pool = _pool(deadline_seconds=1)
         try:
-            with pytest.raises(CorruptDocumentError):
+            with pytest.raises(DocumentTooLongError):
                 await _parse(pool, _mode(tmp_path, "sleep"), owner="u1")
         finally:
             await pool.aclose()
@@ -1112,7 +1035,7 @@ class TestChargedByCpu:
         """Read from the killed worker before it is reaped."""
         pool = _pool(cpu_seconds=1, deadline_seconds=60)
         try:
-            with pytest.raises(CorruptDocumentError) as caught:
+            with pytest.raises(DocumentTooLongError) as caught:
                 await _parse(pool, bomb, owner="u1")
         finally:
             await pool.aclose()
@@ -1193,7 +1116,7 @@ class TestOnlyRealLimitsCoolAnOwnerDown:
             with pytest.raises(CorruptDocumentError):
                 await _parse(pool, _mode(tmp_path, "internal"), owner="u1")
             assert not pool.admission.is_suspect("u1")
-            assert (await _parse(pool, _mode(tmp_path, "echo", "e.pdf"), owner="u1")).parse_result
+            assert await _parse(pool, _mode(tmp_path, "echo", "e.pdf"), owner="u1")
         finally:
             await pool.aclose()
 
@@ -1211,7 +1134,7 @@ class TestOnlyRealLimitsCoolAnOwnerDown:
             with pytest.raises(CorruptDocumentError):
                 await _parse(pool, memo, owner="u1")
             monkeypatch.undo()
-            assert (await _parse(pool, memo, owner="u1")).parse_result.full_text
+            assert (await _parse(pool, memo, owner="u1")).full_text
         finally:
             await pool.aclose()
 
@@ -1349,7 +1272,7 @@ class TestTheSpareWorker:
             os.kill(spare, 9)
             assert pool._spare.worker is not None
             pool._spare.worker.process.wait(timeout=10)
-            assert (await _parse(pool, echo, owner="u2", purpose="reparse")).parse_result
+            assert await _parse(pool, echo, owner="u2", purpose="reparse")
             (pid,) = pool.worker_pids
         finally:
             await pool.aclose()
@@ -1386,32 +1309,31 @@ class TestTheApiBoundsTheReply:
 
     @pytest.mark.asyncio
     @pytest.mark.usefixtures("fake_worker")
-    async def test_text_past_the_budget_is_cut_in_the_api(self, tmp_path: Path) -> None:
-        from persona.documents.parsers import (  # noqa: PLC0415
-            FLAG_PARTIAL_EXTRACTION,
-            MAX_DOCUMENT_TEXT_CHARS,
-        )
+    async def test_more_text_than_a_genuine_worker_sends_kills_the_worker(
+        self, tmp_path: Path
+    ) -> None:
+        from persona.documents.parsers import MAX_DOCUMENT_CHARS  # noqa: PLC0415
 
         pool = _pool()
         try:
-            parsed = await _parse(pool, _mode(tmp_path, f"huge:{MAX_DOCUMENT_TEXT_CHARS + 100}"))
+            with pytest.raises(CorruptDocumentError) as caught:
+                await _parse(pool, _mode(tmp_path, f"huge:{MAX_DOCUMENT_CHARS + 1}"))
+            assert pool.worker_pids == ()
         finally:
             await pool.aclose()
-        assert len(parsed.parse_result.full_text) == MAX_DOCUMENT_TEXT_CHARS
-        assert FLAG_PARTIAL_EXTRACTION in parsed.parse_result.flags
+        assert caught.value.context["limit"] == "reply"
 
     @pytest.mark.asyncio
     @pytest.mark.usefixtures("fake_worker")
-    async def test_text_within_the_budget_is_untouched(self, tmp_path: Path) -> None:
-        from persona.documents.parsers import MAX_DOCUMENT_TEXT_CHARS  # noqa: PLC0415
+    async def test_text_at_the_limit_passes(self, tmp_path: Path) -> None:
+        from persona.documents.parsers import MAX_DOCUMENT_CHARS  # noqa: PLC0415
 
         pool = _pool()
         try:
-            parsed = await _parse(pool, _mode(tmp_path, f"huge:{MAX_DOCUMENT_TEXT_CHARS}"))
+            parsed = await _parse(pool, _mode(tmp_path, f"huge:{MAX_DOCUMENT_CHARS}"))
         finally:
             await pool.aclose()
-        assert len(parsed.parse_result.full_text) == MAX_DOCUMENT_TEXT_CHARS
-        assert parsed.parse_result.flags == ()
+        assert len(parsed.full_text) == MAX_DOCUMENT_CHARS
 
     @pytest.mark.asyncio
     @pytest.mark.usefixtures("fake_worker")
@@ -1441,6 +1363,6 @@ class TestTheApiBoundsTheReply:
             parsed = await _parse(pool, _mode(tmp_path, f"{field}:{MAX_DOCUMENT_SECTIONS}"))
         finally:
             await pool.aclose()
-        result = parsed.parse_result
+        result = parsed
         count = len(result.sections) if field == "sections" else len(result.sheet_names or ())
         assert count == MAX_DOCUMENT_SECTIONS

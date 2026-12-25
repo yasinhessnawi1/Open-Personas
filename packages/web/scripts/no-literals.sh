@@ -59,7 +59,7 @@ ALLOWLIST=(
   # Sans-serif 13px segmented-toggle / inline label text: sits between
   # .type-ui (14px) and text-xs (12px) as a deliberate toggle-button size;
   # not mono, so .type-code is the wrong family.
-  'src/components/artifacts/artifact-gallery.tsx:384'  # text-[13px]: segmented-control button label (default size)
+  'src/components/artifacts/artifact-gallery.tsx:387'  # text-[13px]: segmented-control button label (default size)
   'src/components/memory/memory-view.tsx:60'           # text-[13px] — mode-toggle button label (same pattern)
   'src/components/activity/review.tsx:503'             # text-[13px] — upcoming-card persona label (same pattern); :457→:503 via the W1 T7 action wiring above it
   # Sans-serif semibold uppercase status Pill (attention/critical/good/

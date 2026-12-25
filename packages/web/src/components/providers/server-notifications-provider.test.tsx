@@ -10,6 +10,7 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
 import { NextIntlClientProvider } from "next-intl";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import en from "@/i18n/messages/en.json";
 
 const toastFns = vi.hoisted(() => ({
   success: vi.fn(),
@@ -110,9 +111,9 @@ function Probe() {
   );
 }
 
-function renderProvider() {
+function renderProvider(texts: Record<string, unknown> = messages) {
   return render(
-    <NextIntlClientProvider locale="en" messages={messages}>
+    <NextIntlClientProvider locale="en" messages={texts}>
       <ServerNotificationsProvider>
         <Probe />
       </ServerNotificationsProvider>
@@ -155,6 +156,58 @@ describe("ServerNotificationsProvider", () => {
     expect(screen.getByTestId("entry-n2")).toHaveAttribute(
       "data-href",
       "/personas/p9",
+    );
+  });
+
+  it("says that work is paused for credits and opens billing (R9-420)", async () => {
+    currentRows = [
+      row("c1", "auto_topup", "out_of_credits:2026-12:tx1", {
+        level: "warning",
+        message_key: "notifications.credits.paused",
+        params: {},
+      }),
+    ];
+    renderProvider(en);
+    const entry = await screen.findByTestId("entry-c1");
+    expect(entry).toHaveAttribute(
+      "data-title",
+      "Reminders and tasks are paused: you're out of credits. Add credits and they carry on by themselves.",
+    );
+    expect(entry).toHaveAttribute("data-href", "/settings/billing");
+  });
+
+  it("says what background work used in dollars, and until when it pauses (R9-094)", async () => {
+    const params = {
+      used: "155",
+      limit: "150",
+      until: "2027-01-15T12:00:00+00:00",
+    };
+    currentRows = [
+      row("b1", "background_limit", "warning:2026-12-15:150", {
+        level: "warning",
+        message_key: "notifications.backgroundLimit.warning",
+        params,
+      }),
+      row("b2", "background_limit", "paused:2026-12-15:150", {
+        level: "warning",
+        message_key: "notifications.backgroundLimit.paused",
+        params,
+      }),
+    ];
+    renderProvider(en);
+    const warning = await screen.findByTestId("entry-b1");
+    const title = warning.getAttribute("data-title");
+    expect(title).toContain("used $1.55 of their $1.50 this month");
+    expect(title).toMatch(/pause until .*January/);
+    // Both lead to the place where the person can do something about it.
+    for (const id of ["entry-b1", "entry-b2"]) {
+      expect(screen.getByTestId(id)).toHaveAttribute(
+        "data-href",
+        "/settings#usage",
+      );
+    }
+    expect(screen.getByTestId("entry-b2").getAttribute("data-title")).toMatch(
+      /^Background work is paused until .*January.*\$1\.50 for this month\.$/,
     );
   });
 

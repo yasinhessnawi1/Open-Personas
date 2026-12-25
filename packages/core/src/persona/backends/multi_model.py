@@ -35,6 +35,7 @@ import random
 import re
 import time
 from dataclasses import asdict, dataclass
+from enum import StrEnum
 from typing import TYPE_CHECKING, Final
 
 from persona.backends.config import LOCAL_PROVIDERS
@@ -70,6 +71,8 @@ __all__ = [
     "AllModelsFailedError",
     "AttemptRecord",
     "MultiModelChatBackend",
+    "ProviderFailure",
+    "provider_failure",
     "single_backend_chain",
 ]
 
@@ -250,6 +253,9 @@ _UPSTREAM_OUTAGE_MARKERS: Final[tuple[str, ...]] = (
 #: The longest description of an unrecognised upstream 400 the INFO line carries.
 _UPSTREAM_DESCRIPTION_MAX_CHARS: Final[int] = 80
 
+#: A model answered, with nothing that can be used.
+_UNUSABLE_REPLIES: Final = (EmptyCompletionError, DegenerateCompletionError)
+
 #: A quoted span of an upstream message: where an echo of the request usually sits.
 _QUOTED_SPAN: Final[re.Pattern[str]] = re.compile(r"'[^']*'|\"[^\"]*\"")
 
@@ -287,7 +293,12 @@ def _upstream_400_verdict(exc: PersonaError) -> tuple[str, str]:
     checks the refusal markers, then the request-fault markers, then the outage markers.
     ``("unrecognised", "")`` when none matches (also when there is no message).
     """
-    message = exc.context.get("upstream_message", "").lower()
+    return _verdict_on(exc.context.get("upstream_message", ""))
+
+
+def _verdict_on(message: str) -> tuple[str, str]:
+    """What a provider's own words say about a 400: the verdict, and the marker for it."""
+    message = message.lower()
     for verdict, markers in (
         ("refusal", _UPSTREAM_REFUSAL_MARKERS),
         ("request_fault", _UPSTREAM_REQUEST_FAULT_MARKERS),
@@ -297,6 +308,74 @@ def _upstream_400_verdict(exc: PersonaError) -> tuple[str, str]:
             if marker in message:
                 return verdict, marker
     return "unrecognised", ""
+
+
+class ProviderFailure(StrEnum):
+    """What a failed model call says about asking the same thing again later."""
+
+    #: No provider was there to answer: later one may be.
+    OUTAGE = "outage"
+    #: A provider answered, and this request gets no usable reply: a refusal, a fault in the
+    #: request, or a reply that was empty or one long repetition.
+    REFUSED = "refused"
+    #: It cannot be told.
+    UNKNOWN = "unknown"
+
+
+#: 402 is the account's own credits at the provider, 429 a rate limit.
+_NOT_NOW_STATUS_CODES: Final[frozenset[int]] = _TRANSIENT_STATUS_CODES | {402, 429}
+
+#: The lowest status with which a provider says that the failure is its own.
+_SERVER_ERROR: Final = 500
+
+
+def provider_failure(exc: BaseException) -> ProviderFailure:
+    """Whether work that can wait should ask again after ``exc``, for hours if it has to (R9-094).
+
+    Not the chain's own question, which is whether ANOTHER model may answer now. It shares the
+    chain's markers, so a new wording is added in one place.
+    """
+    if isinstance(exc, AllModelsFailedError):
+        unusable = exc.context.get("unusable_replies", "0")
+        if unusable == "0":
+            return ProviderFailure.OUTAGE
+        all_answered = unusable == exc.context.get("attempt_count")
+        return ProviderFailure.REFUSED if all_answered else ProviderFailure.UNKNOWN
+    if isinstance(exc, _UNUSABLE_REPLIES):
+        return ProviderFailure.REFUSED
+    if isinstance(
+        exc,
+        BackendTimeoutError
+        | RateLimitError
+        | AuthenticationError
+        | ModelNotFoundError
+        | ModelUnavailableError,
+    ):
+        return ProviderFailure.OUTAGE
+    if not isinstance(exc, ProviderError):
+        return ProviderFailure.UNKNOWN
+    if exc.context.get("reason") == "content_policy_violation":
+        return ProviderFailure.REFUSED
+    if _is_retired_model_error(exc):
+        return ProviderFailure.OUTAGE
+    status = _status_code(exc)
+    if status is None or status == 400:  # noqa: PLR2004
+        return _failure_in_words(exc)
+    if status in _NOT_NOW_STATUS_CODES or status >= _SERVER_ERROR:
+        return ProviderFailure.OUTAGE
+    return ProviderFailure.REFUSED
+
+
+def _failure_in_words(exc: ProviderError) -> ProviderFailure:
+    """The same for a failure whose status, if it has one, does not say enough."""
+    upstream = exc.context.get("upstream_message", "")
+    verdict, _ = _verdict_on(upstream or exc.message)
+    if verdict in {"refusal", "request_fault"}:
+        return ProviderFailure.REFUSED
+    busy = _status_code(exc) is None and _is_overloaded_error(exc)
+    if busy or (upstream and verdict == "outage"):
+        return ProviderFailure.OUTAGE
+    return ProviderFailure.UNKNOWN
 
 
 def _short_upstream_description(exc: PersonaError) -> str:
@@ -1231,6 +1310,7 @@ class MultiModelChatBackend:
     def _build_exhausted_error(self, attempts: list[AttemptRecord]) -> AllModelsFailedError:
         """Construct the terminal :class:`AllModelsFailedError` (D-20-16)."""
         final_cls = attempts[-1].last_error_class if attempts else ""
+        unusable = {error.__name__ for error in _UNUSABLE_REPLIES}
         return AllModelsFailedError(
             "every backend in MultiModelChatBackend exhausted",
             context={
@@ -1238,6 +1318,7 @@ class MultiModelChatBackend:
                 "attempt_count": str(len(attempts)),
                 "attempts_json": str([asdict(a) for a in attempts]),
                 "final_error_class": final_cls,
+                "unusable_replies": str(sum(a.last_error_class in unusable for a in attempts)),
             },
         )
 

@@ -18,15 +18,17 @@ from __future__ import annotations
 import hashlib
 import math
 import os
+import sqlite3
 from typing import TYPE_CHECKING
 
 import pytest
+from sqlalchemy import Connection, MetaData, event
+from sqlalchemy.engine import Engine
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
     from _erase_seed import SeedTemplates
-    from sqlalchemy import Engine
 
 # --- R9-027: the api suite NEVER touches huggingface.co ---------------------
 # huggingface_hub reads HF_HUB_OFFLINE / TRANSFORMERS_OFFLINE ONCE, at IMPORT
@@ -53,6 +55,26 @@ os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 # Creating a persona makes a hologram with whatever model the environment names. An app booted
 # by a test must never do that by accident; the hologram tests switch it on with a fake model.
 os.environ["PERSONA_API_HOLOGRAM_GENERATION_ENABLED"] = "false"
+
+
+@event.listens_for(Engine, "connect")
+def _make_a_new_sqlite_file_quickly(connection: object, _record: object) -> None:
+    """Each statement of a new schema waits for the disk: 1.3 seconds a test, instead of 0.1."""
+    if (
+        isinstance(connection, sqlite3.Connection)
+        and connection.execute("SELECT count(*) FROM sqlite_master").fetchone()[0] == 0
+    ):
+        connection.execute("PRAGMA synchronous=OFF")
+        connection.execute("PRAGMA journal_mode=MEMORY")
+
+
+@event.listens_for(MetaData, "after_create")
+def _then_keep_the_usual_pace(_metadata: MetaData, connection: object, **_: object) -> None:
+    """Some tests need two writes to have two times, and the clock of Windows moves in steps of
+    several milliseconds."""
+    if isinstance(connection, Connection) and connection.dialect.name == "sqlite":
+        connection.exec_driver_sql("PRAGMA journal_mode=DELETE")
+        connection.exec_driver_sql("PRAGMA synchronous=FULL")
 
 
 def _derive_isolated_db_name() -> str:

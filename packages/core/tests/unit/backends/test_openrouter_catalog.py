@@ -165,6 +165,15 @@ class TestListModels:
         models = _client(handler).list_models()
         assert [m.id for m in models] == ["openai/gpt-4o"]
 
+    @pytest.mark.parametrize("cached", ["", "free", "NaN", {}, None])
+    def test_an_unreadable_cached_input_price_does_not_drop_the_model(self, cached: object) -> None:
+        item = _model_item("openai/gpt-4o")
+        item["pricing"]["input_cache_read"] = cached
+
+        [model] = _client(lambda _request: httpx.Response(200, json={"data": [item]})).list_models()
+        assert model.pricing.input_cache_read is None
+        assert model.pricing.prompt > 0
+
     def test_missing_data_array_raises_malformed(self) -> None:
         def handler(_request: httpx.Request) -> httpx.Response:
             return httpx.Response(200, json={"not_data": []})

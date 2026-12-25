@@ -23,6 +23,7 @@ file is not involved in the cascade path.
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, Depends, Request, status
@@ -34,7 +35,6 @@ from persona_api.services import (
     audit_service,
     chat_service,
     document_service,
-    file_lifecycle,
 )
 
 if TYPE_CHECKING:
@@ -132,40 +132,17 @@ async def delete_document(
         conversation_id=conversation_id,
     )
     persona_id = str(conv["persona_id"])
-    # Review B second pass, C-5: what the document's staged copy could hold, read before
-    # the document and its file go, so the copy goes with them.
-    staged = document_service.staged_copies(
-        file_storage=request.app.state.file_storage,
-        rls_engine=getattr(request.app.state, "rls_engine", None),
-        owner_id=user.id,
-        persona_id=persona_id,
-        conversation_id=conversation_id,
-        doc_ref=doc_ref,
-    )
-    # Spec FV0 T9b: the document's file goes with it (rows, and the bytes no other file
-    # references), uploaded or made for the conversation.
-    if getattr(request.app.state, "rls_engine", None) is not None:
-        file_lifecycle.delete_document_files(
-            rls_engine=request.app.state.rls_engine,
-            file_storage=request.app.state.file_storage,
-            owner_id=user.id,
-            persona_id=persona_id,
-            conversation_id=conversation_id,
-            doc_ref=doc_ref,
-        )
-    document_service.remove_document(
+    # Its file goes with it (Spec FV0 T9b), every version, and the copy staged for the tools.
+    await asyncio.to_thread(
+        document_service.remove_document,
         file_storage=request.app.state.file_storage,
         owner_id=user.id,
         persona_id=persona_id,
         conversation_id=conversation_id,
         doc_ref=doc_ref,
         document_store=_build_document_store(request),
-    )
-    document_service.remove_staged_copies(
-        file_storage=request.app.state.file_storage,
-        owner_id=user.id,
-        persona_id=persona_id,
-        copies=staged,
+        workspace_root=getattr(request.app.state, "workspace_root", None),
+        rls_engine=getattr(request.app.state, "rls_engine", None),
     )
     audit_service.record(
         engine=request.app.state.rls_engine,

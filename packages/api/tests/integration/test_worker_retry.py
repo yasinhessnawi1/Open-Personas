@@ -16,7 +16,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import pytest
-from persona.errors import JobDeferredError, PermanentJobError
+from persona.errors import JobPostponedError, PermanentJobError
 from persona.jobs import JobPayload, JobRegistry, JobState, JobTypeSpec, RetryPolicy
 from persona_api.jobs import JobQueue
 from persona_api.jobs.executor import JobExecutor
@@ -216,7 +216,7 @@ def test_crash_loop_cap_dead_letters_without_running(seeded: Engine, app_engine:
 
 
 class _Paused:
-    """Handler that defers its job (D-FV0-31: the document indexer's lane pause)."""
+    """Handler that postpones its job (D-FV0-31: the document indexer's lane pause)."""
 
     def __init__(self) -> None:
         self.calls = 0
@@ -224,7 +224,7 @@ class _Paused:
     async def handle(self, payload: _Payload, context: JobContext) -> None:
         self.calls += 1
         msg = "paused"
-        raise JobDeferredError(msg, delay_seconds=120.0)
+        raise JobPostponedError(msg, until=datetime.now(UTC) + timedelta(seconds=120))
 
 
 def test_a_deferred_job_goes_back_due_later_at_the_same_attempt(

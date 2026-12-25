@@ -121,6 +121,7 @@ class ActionProposal(BaseModel):
             send; the amount and payee).
         status: The proposal lifecycle state (defaults to ``pending``).
         created_at: When the proposal was recorded (tz-aware UTC; drives expiry, A3-D-2).
+        version: Counts the edits of the payload, from 1. A yes is a yes to one version.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -135,6 +136,7 @@ class ActionProposal(BaseModel):
     description: str
     status: ProposalStatus = ProposalStatus.PENDING
     created_at: datetime
+    version: int = 1
 
     @field_validator("created_at", mode="after")
     @classmethod

@@ -20,7 +20,7 @@ dependencies = [
     "python-jose[cryptography]>=3.3,<4",
     # Spec 13 T10b — Pillow for image downscale + EXIF strip.
     # ``persona-api``-only per D-13-X-pillow (HPND license; ``persona-core``
-    # stays Apache-2.0 clean). Used by services/image_service::_maybe_downscale.
+    # stays Apache-2.0 clean). Used by services/image_service::_clean_picture.
     "pillow>=13.0,<14",
     # Spec 12 T08/T09 — HostedSandbox (E2B Code Interpreter SDK, D-12-12
     # substrate) backs the production `code_execution` tool. DIRECT dep, not an

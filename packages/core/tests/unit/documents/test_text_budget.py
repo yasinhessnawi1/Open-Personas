@@ -1,10 +1,7 @@
-"""One text budget for every format (second security review F1).
+"""How much of one document is read, and how much of it is indexed.
 
-A 12 KB PDF whose 60 pages share one content stream of a million characters of text
-parsed to 60 million characters, all of which crossed to the api to be tokenised,
-chunked and embedded. Every format is now cut at the same four million characters, in
-the dispatcher no parser can bypass, and the PDF parser stops reading pages once the
-budget is spent. Valid input at the budget passes whole.
+A document past the limit on text is refused (R9-401): what a person reads is then never a
+silent part of it. What is accepted is indexed whole.
 """
 
 from __future__ import annotations
@@ -12,24 +9,24 @@ from __future__ import annotations
 import zlib
 from typing import TYPE_CHECKING
 
+import pytest
 from persona.documents import ingest as ingest_module
-from persona.documents.chunker import DocumentSection
-from persona.documents.ingest import MAX_DOCUMENT_CHUNKS, IngestStrategy, ingest_document
-from persona.documents.parsers import (
-    FLAG_PARTIAL_EXTRACTION,
-    MAX_DOCUMENT_SECTIONS,
-    MAX_DOCUMENT_TEXT_CHARS,
-    ParseResult,
-    cap_document_text,
-    parse_document,
+from persona.documents.chunker import DEFAULT_CHUNK_SIZE_TOKENS
+from persona.documents.errors import DocumentTooLongError
+from persona.documents.ingest import (
+    MAX_DOCUMENT_CHUNKS,
+    MAX_DOCUMENT_TOKENS,
+    IngestStrategy,
+    decide_strategy,
+    ingest_document,
 )
+from persona.documents.parsers import MAX_DOCUMENT_SECTIONS, ParseResult
+from persona.schema.documents import DocumentSection
 
 from tests.unit.documents._bounded_parse import bounded_parse
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-    import pytest
 
 
 def _shared_stream_pdf(path: Path, *, pages: int, text: bytes) -> Path:
@@ -71,187 +68,17 @@ def _shared_stream_pdf(path: Path, *, pages: int, text: bytes) -> Path:
 _LOREM = b"lorem ipsum dolor sit amet "
 
 
-# --------------------------------------------------------------------------- the bomb
+def test_the_reviewers_text_bomb_is_refused(tmp_path: Path) -> None:
+    """textbomb_60p_1MB.pdf: 12 KB of file, 60 million characters.
 
-
-def test_the_reviewers_text_bomb_is_cut_at_the_budget(tmp_path: Path) -> None:
-    """textbomb_60p_1MB.pdf: 12 KB of file, 60 million characters before the fix."""
+    In a memory-limited child, so a parser that reads all of it first fails this test only.
+    """
     text = _LOREM * (1_000_000 // len(_LOREM))
     bomb = _shared_stream_pdf(tmp_path / "textbomb_60p_1MB.pdf", pages=60, text=text)
     assert bomb.stat().st_size < 20_000, "precondition: a tiny file"
-    result = bounded_parse(bomb).result
-    assert len(result.full_text) <= MAX_DOCUMENT_TEXT_CHARS
-    assert len(result.full_text) > MAX_DOCUMENT_TEXT_CHARS - 1_000_000
-    assert FLAG_PARTIAL_EXTRACTION in result.flags
-    # The parser stopped reading pages once the budget was spent: 4 of 60.
-    assert len(result.sections) <= 5
-    assert result.page_count == 60
-
-
-def test_the_pdf_parser_stops_reading_pages_once_the_budget_is_spent(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The work, not only the output: 4 of the bomb's 60 pages are extracted, not 60.
-
-    A smaller bomb (40 pages of 200,000 characters) keeps this in-process test cheap.
-    """
-    import pypdf  # noqa: PLC0415
-
-    extracted: list[int] = []
-    real = pypdf.PageObject.extract_text
-
-    def _counting(self: object, *args: object, **kwargs: object) -> str:
-        extracted.append(1)
-        return real(self, *args, **kwargs)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(pypdf.PageObject, "extract_text", _counting)
-    text = _LOREM * (200_000 // len(_LOREM))
-    bomb = _shared_stream_pdf(tmp_path / "bomb.pdf", pages=40, text=text)
-    monkeypatch.setattr("persona.documents.parsers.pdf.MAX_DOCUMENT_TEXT_CHARS", 1_000_000)
-    result = parse_document(bomb)
-    assert FLAG_PARTIAL_EXTRACTION in result.flags
-    assert len(extracted) == 6  # five full pages and the one that crosses the budget
-
-
-def test_the_text_parser_cuts_before_splitting(tmp_path: Path) -> None:
-    """The plain-text parser applies the budget itself, not only through the dispatcher."""
-    from persona.documents.parsers.text import parse_text  # noqa: PLC0415
-
-    result = parse_text(_text_file(tmp_path, MAX_DOCUMENT_TEXT_CHARS + 10))
-    assert len(result.full_text) == MAX_DOCUMENT_TEXT_CHARS
-    assert FLAG_PARTIAL_EXTRACTION in result.flags
-
-
-def test_a_genuine_long_pdf_inside_the_budget_is_read_whole(tmp_path: Path) -> None:
-    """Valid input passes: 900 pages of 4,000 characters each, 3.6 million in all."""
-    page_text = (_LOREM * (4_000 // len(_LOREM)))[:4_000]
-    path = _shared_stream_pdf(tmp_path / "report.pdf", pages=900, text=page_text)
-    result = bounded_parse(path).result
-    assert FLAG_PARTIAL_EXTRACTION not in result.flags
-    assert len(result.sections) == 900
-
-
-# --------------------------------------------------------------------------- the dispatcher
-
-
-def _text_file(tmp_path: Path, chars: int) -> Path:
-    path = tmp_path / f"t{chars}.txt"
-    path.write_text("a" * chars, encoding="utf-8")
-    return path
-
-
-def test_a_text_file_exactly_at_the_budget_is_read_whole(tmp_path: Path) -> None:
-    result = parse_document(_text_file(tmp_path, MAX_DOCUMENT_TEXT_CHARS))
-    assert len(result.full_text) == MAX_DOCUMENT_TEXT_CHARS
-    assert FLAG_PARTIAL_EXTRACTION not in result.flags
-
-
-def test_a_text_file_one_character_past_the_budget_is_cut_and_flagged(tmp_path: Path) -> None:
-    result = parse_document(_text_file(tmp_path, MAX_DOCUMENT_TEXT_CHARS + 1))
-    assert len(result.full_text) == MAX_DOCUMENT_TEXT_CHARS
-    assert FLAG_PARTIAL_EXTRACTION in result.flags
-
-
-def test_the_dispatcher_cuts_whatever_a_parser_returns(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """No parser can skip the budget: a parser that ignores it is cut at the dispatcher."""
-    import importlib  # noqa: PLC0415
-
-    csv_module = importlib.import_module("persona.documents.parsers.csv")
-
-    def _flood(_path: Path) -> ParseResult:
-        return ParseResult(sections=(DocumentSection(text="x" * (MAX_DOCUMENT_TEXT_CHARS * 2)),))
-
-    monkeypatch.setattr(csv_module, "parse_csv", _flood)
-    path = tmp_path / "f.csv"
-    path.write_text("a,b\n1,2\n", encoding="utf-8")
-    result = parse_document(path)
-    assert len(result.full_text) == MAX_DOCUMENT_TEXT_CHARS
-    assert FLAG_PARTIAL_EXTRACTION in result.flags
-
-
-# --------------------------------------------------------------------------- cap_document_text
-
-
-def _sections(*lengths: int) -> ParseResult:
-    return ParseResult(sections=tuple(DocumentSection(text="s" * n) for n in lengths))
-
-
-def test_sections_that_fit_exactly_with_their_separators_are_untouched() -> None:
-    half = (MAX_DOCUMENT_TEXT_CHARS - 2) // 2
-    result = _sections(half, half)
-    assert len(result.full_text) == MAX_DOCUMENT_TEXT_CHARS
-    assert cap_document_text(result) is result
-
-
-def test_the_section_that_crosses_the_budget_is_cut_and_later_ones_dropped() -> None:
-    half = (MAX_DOCUMENT_TEXT_CHARS - 2) // 2
-    capped = cap_document_text(_sections(half, half + 1, 10))
-    assert len(capped.full_text) == MAX_DOCUMENT_TEXT_CHARS
-    assert len(capped.sections) == 2
-    assert FLAG_PARTIAL_EXTRACTION in capped.flags
-
-
-def test_an_existing_partial_flag_is_not_repeated() -> None:
-    result = ParseResult(
-        sections=(DocumentSection(text="z" * (MAX_DOCUMENT_TEXT_CHARS + 5)),),
-        flags=(FLAG_PARTIAL_EXTRACTION,),
-    )
-    assert cap_document_text(result).flags == (FLAG_PARTIAL_EXTRACTION,)
-
-
-# --------------------------------------------------------------------------- the section cap
-
-
-def _labelled(count: int) -> ParseResult:
-    return ParseResult(
-        sections=tuple(DocumentSection(text=f"para {n}", page=n + 1) for n in range(count))
-    )
-
-
-def test_the_section_cap_is_ten_thousand() -> None:
-    assert MAX_DOCUMENT_SECTIONS == 10_000
-
-
-def test_sections_at_the_cap_are_untouched() -> None:
-    result = _labelled(MAX_DOCUMENT_SECTIONS)
-    assert cap_document_text(result) is result
-
-
-def test_sections_past_the_cap_are_joined_into_the_last_with_the_text_unchanged() -> None:
-    """Third review finding 11: a million one-word paragraphs become at most 10,000."""
-    result = _labelled(MAX_DOCUMENT_SECTIONS + 50)
-    capped = cap_document_text(result)
-    assert len(capped.sections) == MAX_DOCUMENT_SECTIONS
-    assert capped.full_text == result.full_text
-    assert capped.sections[-2] == result.sections[MAX_DOCUMENT_SECTIONS - 2]
-    last = capped.sections[-1]
-    assert last.page == MAX_DOCUMENT_SECTIONS  # the first joined section's label
-    assert last.text.startswith(f"para {MAX_DOCUMENT_SECTIONS - 1}\n\npara ")
-    assert last.text.endswith(f"para {MAX_DOCUMENT_SECTIONS + 49}")
-    assert capped.flags == ()  # no text was lost
-
-
-def test_blank_sections_past_the_cap_add_no_blank_lines() -> None:
-    sections = [DocumentSection(text="a")] * MAX_DOCUMENT_SECTIONS
-    sections += [DocumentSection(text="  "), DocumentSection(text="b")]
-    result = ParseResult(sections=tuple(sections))
-    capped = cap_document_text(result)
-    assert capped.sections[-1].text == "a\n\nb"
-    assert capped.full_text == result.full_text
-
-
-def test_the_text_budget_and_the_section_cap_apply_together() -> None:
-    per = MAX_DOCUMENT_TEXT_CHARS // (MAX_DOCUMENT_SECTIONS * 2)
-    result = _sections(*([per] * (MAX_DOCUMENT_SECTIONS * 3)))
-    capped = cap_document_text(result)
-    assert len(capped.sections) == MAX_DOCUMENT_SECTIONS
-    assert len(capped.full_text) == MAX_DOCUMENT_TEXT_CHARS
-    assert FLAG_PARTIAL_EXTRACTION in capped.flags
-
-
-# --------------------------------------------------------------------------- chunks
+    with pytest.raises(DocumentTooLongError) as caught:
+        bounded_parse(bomb)
+    assert caught.value.context["reason"] == "text"
 
 
 class _Store:
@@ -281,11 +108,6 @@ def _ingest(sections: int) -> tuple[object, _Store]:
     return result, store
 
 
-def test_the_chunk_cap_is_one_thousand() -> None:
-    """Third security review, approved: 1,000 chunks per document, about 448,000 tokens."""
-    assert MAX_DOCUMENT_CHUNKS == 1_000
-
-
 def test_a_document_at_the_chunk_cap_writes_every_chunk(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(ingest_module, "MAX_DOCUMENT_CHUNKS", 5)
     result, store = _ingest(5)
@@ -303,3 +125,22 @@ def test_a_document_one_chunk_past_the_cap_is_cut_and_says_so(
     assert result.chunk_count == 5  # type: ignore[attr-defined]
     assert result.chunks_truncated is True  # type: ignore[attr-defined]
     assert len(store.written) == 5
+
+
+def test_nothing_that_is_accepted_is_cut() -> None:
+    """The most chunks an accepted document can make: one per section, and one for each
+    window of tokens, which moves on by at least five eighths of its size."""
+    windows = MAX_DOCUMENT_TOKENS // (DEFAULT_CHUNK_SIZE_TOKENS * 5 // 8)
+    assert MAX_DOCUMENT_SECTIONS + windows < MAX_DOCUMENT_CHUNKS
+
+
+def test_the_upload_decision_refuses_what_ingesting_refuses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(ingest_module, "MAX_DOCUMENT_TOKENS", 20)
+    at_most = ParseResult(sections=(DocumentSection(text=" word" * 20),))
+    past = ParseResult(sections=(DocumentSection(text=" word" * 21),))
+    accepted = decide_strategy(at_most, doc_ref="d", threshold_tokens=1)
+    assert (accepted.strategy, accepted.token_count) == (IngestStrategy.RETRIEVAL, 20)
+    with pytest.raises(DocumentTooLongError):
+        decide_strategy(past, doc_ref="d", threshold_tokens=1)

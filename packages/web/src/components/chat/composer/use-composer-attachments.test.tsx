@@ -20,20 +20,8 @@ const toastFns = vi.hoisted(() => ({
 vi.mock("@/components/patterns/toast", () => ({ toast: toastFns }));
 
 import { NotificationProvider } from "@/components/providers/notification-provider";
+import messages from "@/i18n/messages/en.json";
 import { useComposerAttachments } from "./use-composer-attachments";
-
-const messages = {
-  chat: {
-    composer: {
-      attach: {
-        feedback: {
-          documentUploading: "Uploading {filename}…",
-          documentAttached: "{filename} added to this conversation",
-        },
-      },
-    },
-  },
-};
 
 function wrapper({ children }: { children: ReactNode }) {
   return (
@@ -156,8 +144,11 @@ describe("useComposerAttachments", () => {
       xhr.send = vi.fn(() => {
         xhr.status = 422;
         xhr.responseText = JSON.stringify({
-          error: "image_validation_error",
-          detail: "magic bytes mismatch",
+          detail: {
+            error: "image_validation_error",
+            detail: "magic bytes mismatch",
+            context: { reason: "magic_bytes_mismatch" },
+          },
         });
         queueMicrotask(() => xhr.onload?.());
       });
@@ -176,17 +167,17 @@ describe("useComposerAttachments", () => {
     const att = result.current.attachedImages[0];
     if (att.state !== "error") throw new Error("expected error state");
     expect(att.reason).toBe("server_rejected");
-    expect(att.detail).toContain("image_validation_error");
+    expect(att.detail).toContain("bad.png can't be read as a picture.");
   });
 
-  it("an image too large shows the server's sentence on its chip (PR 17)", async () => {
+  it("an image too large says so on its chip", async () => {
     restore = installFakeXhr((xhr) => {
       xhr.send = vi.fn(() => {
         xhr.status = 413;
         xhr.responseText = JSON.stringify({
           detail: {
             error: "upload_too_large",
-            detail: "The file is too large: the upload limit is 20 MB.",
+            detail: "for the log",
             context: { reason: "oversize" },
           },
         });
@@ -206,19 +197,17 @@ describe("useComposerAttachments", () => {
     );
     const att = result.current.attachedImages[0];
     if (att.state !== "error") throw new Error("expected error state");
-    expect(att.detail).toBe(
-      "The file is too large: the upload limit is 20 MB.",
-    );
+    expect(att.detail).toContain("big.png is over the 20.0 MB upload limit");
   });
 
-  it("a document too large shows the server's sentence in its toast (PR 17)", async () => {
+  it("a document too large says so in its toast", async () => {
     restore = installFakeXhr((xhr) => {
       xhr.send = () => {
         xhr.status = 413;
         xhr.responseText = JSON.stringify({
           detail: {
             error: "upload_too_large",
-            detail: "The file is too large: the upload limit is 20 MB.",
+            detail: "for the log",
             context: { reason: "oversize" },
           },
         });
@@ -236,7 +225,7 @@ describe("useComposerAttachments", () => {
       );
     });
     expect(onDocumentError).toHaveBeenCalledWith(
-      "The file is too large: the upload limit is 20 MB.",
+      expect.stringContaining("big.pdf is over the 20.0 MB upload limit"),
     );
   });
 
@@ -338,7 +327,6 @@ describe("useComposerAttachments", () => {
           page_count: 1,
           sheet_names: null,
           size_bytes: 100,
-          images: [],
         });
         // Verify the body carries conversation_id BEFORE firing onload.
         if (body?.get("conversation_id") !== "conv_1") {
@@ -382,8 +370,11 @@ describe("useComposerAttachments", () => {
       xhr.send = () => {
         xhr.status = 422;
         xhr.responseText = JSON.stringify({
-          error: "corrupt_document",
-          detail: "couldn't parse",
+          detail: {
+            error: "corrupt_document",
+            detail: "couldn't parse",
+            context: { reason: "not_a_pdf" },
+          },
         });
         queueMicrotask(() => xhr.onload?.());
       };
@@ -398,21 +389,23 @@ describe("useComposerAttachments", () => {
     });
     expect(onDocumentAttached).not.toHaveBeenCalled();
     expect(onDocumentError).toHaveBeenCalledTimes(1);
-    expect(onDocumentError.mock.calls[0][0]).toContain("corrupt_document");
+    const sentence = onDocumentError.mock.calls[0][0];
+    expect(sentence).toContain("r.pdf can't be read. It may be damaged.");
 
     // R9-051 — failure resolves the SAME toast id to an honest error, never
     // leaves the loading toast hanging and never stacks a second toast.
     expect(toastFns.loading).toHaveBeenCalledTimes(1);
     expect(toastFns.success).not.toHaveBeenCalled();
     expect(toastFns.error).toHaveBeenCalledTimes(1);
-    const [, errorOpts] = toastFns.error.mock.calls[0] as [
+    const [title, errorOpts] = toastFns.error.mock.calls[0] as [
       string,
       { id?: string } | undefined,
     ];
+    expect(title).toBe(sentence);
     expect(errorOpts?.id).toBe("toast-id-1");
   });
 
-  it("uploadDocumentFile shows the server's reason, never [object Object], for the real 503 body (D-FV0-09)", async () => {
+  it("uploadDocumentFile says what the real 503 body means, never [object Object] (D-FV0-09)", async () => {
     // The exact body FastAPI sends for the upload route's HTTPException: the
     // structured error sits one level down, under `detail`.
     restore = installFakeXhr((xhr) => {
@@ -441,12 +434,12 @@ describe("useComposerAttachments", () => {
     });
 
     expect(onDocumentError).toHaveBeenCalledTimes(1);
-    expect(onDocumentError.mock.calls[0][0]).toBe(
-      "missing_dependency: pypdf is not installed",
+    expect(onDocumentError.mock.calls[0][0]).toContain(
+      "This server can't read r.pdf",
     );
     expect(toastFns.error).toHaveBeenCalledTimes(1);
     const [title] = toastFns.error.mock.calls[0] as [string, unknown];
-    expect(title).toBe("missing_dependency: pypdf is not installed");
+    expect(title).toContain("This server can't read r.pdf");
     expect(title).not.toContain("[object Object]");
   });
 

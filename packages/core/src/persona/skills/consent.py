@@ -33,7 +33,7 @@ from persona.schema.skills import SkillTrust
 if TYPE_CHECKING:
     from datetime import datetime
 
-    from persona.schema.skills import SkillSpec
+    from persona.schema.skills import SkillSection, SkillSpec
 
 __all__ = [
     "DenyUnvettedConsent",
@@ -95,6 +95,7 @@ def skill_audit_event(
     action: AuditAction,
     consent_state: str,
     timestamp: datetime,
+    section: SkillSection | None = None,
 ) -> AuditEvent:
     """Build the one :class:`AuditEvent` for a skill injection or refusal (S1-D-7).
 
@@ -102,7 +103,8 @@ def skill_audit_event(
     activation is a platform action), ``written_by`` = the provenance source.
     Provenance (tier / source / source_ref / content_hash) + the consent state
     ride in ``metadata`` so the security trail is queryable. The caller supplies
-    ``timestamp`` (core stays clock-free).
+    ``timestamp`` (core stays clock-free). ``section`` marks the event as a read of that
+    section rather than of the front page (Spec S4), with the hash of what was read.
     """
     prov = spec.provenance
     metadata: dict[str, str] = {
@@ -116,6 +118,9 @@ def skill_audit_event(
             metadata["source_ref"] = prov.source_ref
         if prov.content_hash is not None:
             metadata["content_hash"] = prov.content_hash
+    if section is not None:
+        metadata["section"] = section.name
+        metadata["section_sha256"] = section.sha256
     return AuditEvent(
         timestamp=timestamp,
         persona_id=persona_id,

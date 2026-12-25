@@ -11,7 +11,15 @@ from datetime import datetime  # noqa: TC003 — a runtime Pydantic field type
 from typing import Literal
 
 from persona.schedules import RecurrencePattern  # noqa: TC001 — a runtime Pydantic field type
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    field_validator,
+    model_validator,
+)
 
 __all__ = [
     "ApprovalDecisionRequest",
@@ -142,7 +150,7 @@ class SetConsentRequest(_Input):
 class SetSkillConsentRequest(_Input):
     """Record consent for a community/third-party speciality (Spec S3, S3-D-2).
 
-    ``granted``: ``True`` = grant (the skill may inject at its current body hash),
+    ``granted``: ``True`` = grant (the skill may inject at its current hash),
     ``False`` = revoke. That is the ONLY field a client may send — the
     ``content_hash`` consent binds to and the trust ``tier`` are **server-derived**
     from the catalog on every request, never accepted from the client (the
@@ -246,11 +254,16 @@ class PostMessageRequest(_Input):
     the API's ``_request_422`` handler in :mod:`persona_api.errors` (a custom
     ``field_validator`` would attach a raw :class:`ValueError` to ``ctx`` and
     break the response body's ``json.dumps``).
+
+    ``last_message_id`` is the last message of the persona on the page. A yes or no
+    decides an approval only when that is the question (R9-405). Without it the
+    persona asks again.
     """
 
     content: str = Field(min_length=1)
     channel: ChannelContext | None = None
     images: list[ImageRef] | None = Field(default=None, min_length=1, max_length=4)
+    last_message_id: str | None = Field(default=None, max_length=200)
 
 
 class EditMessageRequest(_Input):
@@ -545,11 +558,16 @@ class ApprovalDecisionRequest(_Input):
     material change presented as instantly-applied would be a lie, so the client reflects the
     resolver's outcome, never assumes. ``note`` is optional free text, recorded as the decision's
     durable verbatim reply.
+
+    ``version`` is the ``version`` of the approval the person was looking at. An approve or a modify
+    of an older one does nothing and answers ``note="changed"``.
     """
 
     decision: Literal["approve", "deny", "modify"]
     edited_arguments: dict[str, JsonValue] | None = None
     note: str = Field(default="", max_length=2000)
+    # Left out means the first version, which is right as long as nobody has edited the action.
+    version: int = Field(default=1, ge=1)
 
 
 #: The 422 message for a purchase without the buyer's request for an immediate start.
@@ -586,6 +604,20 @@ class AutoTopupRequest(_Input):
         if self.enabled and not self.immediate_start_consent:
             raise ValueError(_IMMEDIATE_START_REQUIRED)
         return self
+
+
+class BackgroundLimitRequest(_Input):
+    """What the caller decides about their limit for background work (R9-094).
+
+    PATCH semantics: an omitted field, or ``null``, leaves that choice as it is. ``enabled``
+    switches the limit on or off until it is changed again. ``continue_month`` lets background
+    work go on for the rest of one month, named by its start as ``GET /v1/me/usage/month``
+    gave it. Naming the month keeps a page left open over the turn of the month from lifting
+    the next month's limit too.
+    """
+
+    enabled: bool | None = None
+    continue_month: AwareDatetime | None = None
 
 
 class CheckoutRequest(_Input):

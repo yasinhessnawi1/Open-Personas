@@ -302,12 +302,17 @@ def _resolve(world: _World, ref: str) -> Any:  # noqa: ANN401
     return world.client.get(f"/v1/personas/{world.pid}/files/resolve", params={"ref": ref})
 
 
+def _copy(world: _World, conversation: str | None = None) -> str:
+    """Where a turn stages ``contract.txt``: in its conversation's own folder."""
+    return f"uploads/{conversation or world.conv}/contract.txt"
+
+
 def test_a_staged_copy_is_never_listed_and_resolves_as_staged(world: _World) -> None:
     world.upload("contract.txt", b"confidential terms\n", "text/plain")
     _stage(world)
-    assert _at(world, "uploads/contract.txt").is_file()
-    assert "uploads/contract.txt" not in _listed(world)
-    r = _resolve(world, "uploads/contract.txt")
+    assert _at(world, _copy(world)).is_file()
+    assert _copy(world) not in _listed(world)
+    r = _resolve(world, _copy(world))
     assert (r.status_code, r.json()["error"]) == (422, "staged_copy")
 
 
@@ -324,8 +329,8 @@ def test_a_deleted_document_never_comes_back_through_its_staged_copy(
         gone = world.client.delete(f"/v1/conversations/{world.conv}/documents/{doc_ref}")
     assert gone.status_code == 204, gone.text
 
-    assert not _at(world, "uploads/contract.txt").exists()
-    assert _resolve(world, "uploads/contract.txt").status_code == 404
+    assert not _at(world, _copy(world)).exists()
+    assert _resolve(world, _copy(world)).status_code == 404
     assert _listed(world) == []
     assert world.rows() == []
 
@@ -344,10 +349,10 @@ def test_a_copy_staged_before_an_edit_goes_too(world: _World) -> None:
     )
     assert edited.status_code == 200, edited.text
     assert world.client.delete(f"/v1/conversations/{world.conv}").status_code == 204
-    assert not _at(world, "uploads/contract.txt").exists()
+    assert not _at(world, _copy(world)).exists()
 
 
-def test_a_copy_another_document_still_stages_stays(world: _World) -> None:
+def test_a_copy_of_another_conversation_stays(world: _World) -> None:
     world.upload("contract.txt", b"first conversation's terms\n", "text/plain")
     _stage(world)
     other = world.client.post(f"/v1/personas/{world.pid}/conversations", json={"title": ""}).json()[
@@ -359,9 +364,11 @@ def test_a_copy_another_document_still_stages_stays(world: _World) -> None:
         data={"conversation_id": other},
     )
     assert r.status_code == 201, r.text
+    _stage(world, other)
     assert world.client.delete(f"/v1/conversations/{world.conv}").status_code == 204
-    assert _at(world, "uploads/contract.txt").is_file()
-    assert _resolve(world, "uploads/contract.txt").json()["error"] == "staged_copy"
+    assert not _at(world, _copy(world)).exists()
+    assert _at(world, _copy(world, other)).is_file()
+    assert _resolve(world, _copy(world, other)).json()["error"] == "staged_copy"
 
 
 def test_a_persona_file_of_other_bytes_at_that_name_stays(world: _World) -> None:

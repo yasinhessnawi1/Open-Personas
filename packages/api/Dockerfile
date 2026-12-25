@@ -39,7 +39,7 @@ COPY packages/connectors/pyproject.toml packages/connectors/pyproject.toml
 COPY packages/ packages/
 # Only the api process's closure (frozen): persona-connectors depends on persona-api
 # (C1-D-1) and runs inside it (the I1 fold), so this installs connectors, api, runtime
-# and core[postgres], and NOT persona-voice, which the api never imports (it reaches voice
+# and core[documents,postgres], NOT persona-voice, which the api never imports (it reaches voice
 # over HTTP). Every native package here has an arm64 wheel, so the image builds on arm64
 # (the Oracle box) and amd64 alike.
 # The cache mount keeps uv's download cache out of the image layer.
@@ -62,6 +62,10 @@ RUN install -d -m 0755 /opt/tiktoken \
 # and tiktoken builds cl100k_base from the baked file. Any import-time download fails the
 # build here instead of a deploy.
 RUN --network=none TIKTOKEN_CACHE_DIR=/opt/tiktoken PYTHONDONTWRITEBYTECODE=1 /opt/venv/bin/python packages/api/offline_import_check.py
+# A PDF, a Word and an Excel file are read, in a process of their own, as an upload is.
+# This writes bytecode on purpose: the app cannot (its uid does not own the venv), and
+# without it that process spends most of its time compiling the libraries it loads.
+RUN --network=none /opt/venv/bin/python packages/api/document_reader_check.py
 
 # ---------- runtime ----------
 FROM python:3.12-slim@sha256:4840d514c583a4d3d8cad3940e68dee6f0f6f3635c12fcd0a3d74c21a5b93a54 AS runtime

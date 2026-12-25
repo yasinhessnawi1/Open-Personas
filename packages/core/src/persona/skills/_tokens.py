@@ -140,8 +140,11 @@ def count_tokens(text: str) -> int:
 
     Pure function: same input always returns the same output; no side
     effects; thread-safe (the encoder is stateless). Never raises on content:
-    special-token strings count as ordinary text, and long text is encoded in
-    segments (see the module docstring).
+    special-token strings count as ordinary text (R9-475), and long text is encoded
+    in segments (see the module docstring).
+
+    Everything is counted as ordinary text. ``encode`` refuses the marks a model uses itself
+    (``<|endoftext|>``), and text from a person or a web page can hold one (R9-475).
 
     Args:
         text: The string to tokenise. Empty string returns ``0``.

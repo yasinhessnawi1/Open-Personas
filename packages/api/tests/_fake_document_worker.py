@@ -17,23 +17,19 @@ from pathlib import Path
 
 from persona_api.document_worker.protocol import read_frame, write_frame
 
-_PNG = b"\x89PNG\r\n\x1a\n"
 
-
-def _ok(job: dict[str, object], text: str = "plain", pages: list[str] | None = None) -> dict:
+def _ok(job: dict[str, object], text: str = "plain") -> dict:
     return {
         "kind": "ok",
         "type": "parse",
         "leaving": False,
         "job_id": job.get("job_id"),
         "parse_result": {
-            "sections": [{"text": text}] if text else [],
-            "flags": [] if text else ["no_text_layer"],
+            "sections": [{"text": text}],
+            "flags": [],
             "page_count": 1,
             "size_bytes": 1,
-            "needs_vision_handoff": not text,
         },
-        "page_images": pages or [],
     }
 
 
@@ -189,34 +185,10 @@ def main() -> None:
         if mode.startswith("file:"):
             _file_job(job, frames, mode)
             continue
-        render = Path(str(job["render_dir"])) if job.get("render_dir") else None
         if mode == "echo":
             write_frame(frames, _ok(job))
         elif mode == "recon":
             write_frame(frames, _ok(job, _recon()))
-        elif mode == "pages_then_die":
-            assert render is not None
-            for n in range(1, 4):
-                (render / f"page-{n:04d}.png").write_bytes(_PNG + b"\0" * 1024)
-            os._exit(1)
-        elif mode.startswith("page:"):
-            # page:<kind>  write one page image of that kind and return it.
-            assert render is not None
-            kind = mode.split(":", 1)[1]
-            target = render / "page-0001.png"
-            if kind == "symlink":
-                secret = render.parent / "secret.txt"
-                secret.write_text("not for the user", encoding="utf-8")
-                target.symlink_to(secret)
-            elif kind == "notpng":
-                target.write_bytes(b"GIF89a" + b"\0" * 100)
-            elif kind.startswith("bytes="):
-                target.write_bytes(_PNG + b"\0" * (int(kind.split("=", 1)[1]) - len(_PNG)))
-            elif kind == "dir":
-                target.mkdir()
-            elif kind == "outside":
-                target = render.parent / "page-0001.png"
-            write_frame(frames, _ok(job, "", [str(target)]))
         elif mode == "deepjson":
             body = b'{"kind":"ok","x":' + b"[" * 200_000 + b"]" * 200_000 + b"}"
             frames.write(struct.pack(">I", len(body)) + body)
@@ -255,7 +227,7 @@ def main() -> None:
             time.sleep(pause)
             os._exit(1)
         elif mode.startswith("huge:"):
-            # huge:<chars>  one section past the text budget (finding 11).
+            # huge:<chars>  one section of that length (finding 11).
             write_frame(frames, _ok(job, "x" * int(mode.split(":", 1)[1])))
         elif mode.startswith("sections:"):
             # sections:<n>  n one-word sections.
@@ -268,13 +240,6 @@ def main() -> None:
             reply = _ok(job)
             reply["parse_result"]["sheet_names"] = ["s"] * int(mode.split(":", 1)[1])
             write_frame(frames, reply)
-        elif mode.startswith("render_after:"):
-            # render_after:<s>  render one page after s seconds, as a slow scan does.
-            assert render is not None
-            time.sleep(float(mode.split(":", 1)[1]))
-            target = render / "page-0001.png"
-            target.write_bytes(_PNG + b"\0" * 64)
-            write_frame(frames, _ok(job, "", [str(target)]))
         elif mode == "internal":
             # The worker's own unexpected error, as the real worker answers one.
             write_frame(

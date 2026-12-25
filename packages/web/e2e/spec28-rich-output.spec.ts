@@ -204,6 +204,12 @@ test.describe("Spec 28 — Rich Tool Output Delivery (live operator-pass)", () =
     ).toBeVisible({
       timeout: 30_000,
     });
+    // R9-438: the boxes hold their words.
+    for (const word of ["Idea", "Build", "Ship"]) {
+      await expect(
+        page.locator('[data-slot="renderer-mermaid"]').first(),
+      ).toContainText(word);
+    }
     await recordEvidence(page, "j3-mermaid-inline.png");
 
     await card.click();

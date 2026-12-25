@@ -20,6 +20,7 @@ import { useSearchParams } from "next/navigation";
 import { NextIntlClientProvider } from "next-intl";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import en from "@/i18n/messages/en.json";
+import { keepDraft, keptDraft } from "@/lib/chat/drafts";
 import {
   ConversationList,
   type ConversationListItem,
@@ -104,6 +105,14 @@ beforeEach(() => {
   );
 });
 
+it("shows a row's menu where there is no mouse, big enough to tap (R9-433)", () => {
+  renderList();
+  expect(screen.getByLabelText("Actions for Battery chemistry")).toHaveClass(
+    "reveal-on-hover",
+    "pointer-coarse:size-11",
+  );
+});
+
 describe("ConversationList — delete-conversation forget checkbox (K11-T5)", () => {
   it("shows a persona-labelled, unchecked-by-default forget checkbox", async () => {
     renderList();
@@ -154,6 +163,24 @@ describe("ConversationList — delete-conversation forget checkbox (K11-T5)", ()
       ),
     );
   });
+
+  it.each([
+    ["deleted", {}, null],
+    ["already gone", { error: {}, response: { status: 404 } }, null],
+    ["refused", { error: {}, response: { status: 409 } }, "half a message"],
+  ])(
+    "(%s) what was typed in it stays only when it does (R9-432)",
+    async (_, answer, text) => {
+      keepDraft("conv1", "half a message");
+      h.del.mockResolvedValue(answer);
+      renderList();
+      await openDeleteDialog();
+      fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+      await waitFor(() => expect(h.del).toHaveBeenCalled());
+      await act(async () => {});
+      expect(keptDraft("conv1")).toBe(text);
+    },
+  );
 
   it("cancel closes the dialog without calling DELETE", async () => {
     renderList();

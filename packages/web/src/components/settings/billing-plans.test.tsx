@@ -20,6 +20,7 @@ import { NextIntlClientProvider } from "next-intl";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import messages from "@/i18n/messages/en.json";
 import { ApiError } from "@/lib/api/client";
+import { takeBalanceBeforePayment } from "./balance-before-payment";
 import { BillingPlans } from "./billing-plans";
 
 const { apiGet, apiPost } = vi.hoisted(() => ({
@@ -98,7 +99,7 @@ function setup(
 function renderPlans() {
   return render(
     <NextIntlClientProvider locale="en" messages={messages}>
-      <BillingPlans />
+      <BillingPlans accountId="user_1" />
     </NextIntlClientProvider>,
   );
 }
@@ -151,6 +152,7 @@ afterEach(() => {
   apiGet.mockReset();
   apiPost.mockReset();
   assign.mockReset();
+  window.sessionStorage.clear();
 });
 
 describe("billing plans", () => {
@@ -525,6 +527,35 @@ describe("billing plans", () => {
         "https://checkout.stripe.test/session_x",
       ),
     );
+  });
+
+  it("keeps the balance from before the payment for the return (R9-436)", async () => {
+    setup();
+    apiPost.mockResolvedValue(ok({ url: "https://checkout.stripe.test/p" }));
+    renderPlans();
+    await waitFor(() => expect(purchaseButtons().length).toBe(4));
+    // Credits were spent since the page opened: what it read then is not "before".
+    apiGet.mockResolvedValue(ok({ total_balance: 120 }));
+    tickConsent();
+    document
+      .querySelector<HTMLButtonElement>('[data-slot="pack-cta"]')
+      ?.click();
+    await waitFor(() => expect(assign).toHaveBeenCalledTimes(1));
+    expect(takeBalanceBeforePayment("user_1")).toBe(120);
+  });
+
+  it("opens Stripe even when the balance cannot be read (R9-436)", async () => {
+    setup();
+    apiPost.mockResolvedValue(ok({ url: "https://checkout.stripe.test/p" }));
+    renderPlans();
+    await waitFor(() => expect(purchaseButtons().length).toBe(4));
+    apiGet.mockRejectedValue(new Error("offline"));
+    tickConsent();
+    document
+      .querySelector<HTMLButtonElement>('[data-slot="pack-cta"]')
+      ?.click();
+    await waitFor(() => expect(assign).toHaveBeenCalledTimes(1));
+    expect(takeBalanceBeforePayment("user_1")).toBeNull();
   });
 
   it("keeps every purchase button disabled until the immediate-start box is ticked", async () => {

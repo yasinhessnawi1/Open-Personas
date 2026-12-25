@@ -1542,15 +1542,16 @@ class TestTheIndexerPausesWhenItsThreadsAreStuck:
         monkeypatch: pytest.MonkeyPatch,
         attempt: int,
     ) -> None:
-        from persona.errors import JobDeferredError
+        from persona.errors import JobPostponedError
 
         ref = _retrieval_doc(storage, monkeypatch)
         deps = _deps(storage, backend, indexer=_exhausted_indexer())
         _wait(deps, ref)
         queue = _Queue()
-        with pytest.raises(JobDeferredError) as caught:
+        with pytest.raises(JobPostponedError) as caught:
             _run(_handler(deps, queue), DocumentIndexJobPayload(), _Context(attempt=attempt))
-        assert caught.value.delay_seconds == document_index.INDEXER_PAUSE_SECONDS
+        wait = (caught.value.until - datetime.now(UTC)).total_seconds()
+        assert 0 < document_index.INDEXER_PAUSE_SECONDS - wait < 5
         assert queue.turns == []  # the same job comes back; no second one
         assert _listed(storage)[0].index_state == "pending"  # not marked, even on the last
         assert deps.backlog.has(OWNER, conversation_id=CONV, doc_ref=ref.doc_ref)

@@ -16,9 +16,13 @@ from persona_api.editions.credits_policy import (
     UnlimitedCreditsPolicy,
 )
 from persona_api.editions.factory import (
+    build_background_gate,
+    build_background_hold,
     build_credits_policy,
+    build_held_release,
     build_owner_resolver,
     build_stripe_gateway,
+    has_background_limit,
 )
 from persona_api.editions.gateway_guard import check_gateway_edition_posture
 from persona_api.editions.guard import check_public_noauth_guard
@@ -36,11 +40,15 @@ __all__ = [
     "MeteredCreditsPolicy",
     "OwnerResolver",
     "UnlimitedCreditsPolicy",
+    "build_background_gate",
+    "build_background_hold",
     "build_credits_policy",
+    "build_held_release",
     "build_owner_resolver",
     "build_stripe_gateway",
     "check_cloud_config_guard",
     "check_gateway_edition_posture",
     "check_per_tenant_mcp_posture",
     "check_public_noauth_guard",
+    "has_background_limit",
 ]

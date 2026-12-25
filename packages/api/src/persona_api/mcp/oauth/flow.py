@@ -19,11 +19,11 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode
 
-from persona_api.errors import MCPOAuthError
+import httpx
+
+from persona_api.errors import MCPOAuthError, MCPOAuthUnavailableError
 
 if TYPE_CHECKING:
-    import httpx
-
     from persona_api.mcp.oauth.providers import OAuthProvider
 
 __all__ = [
@@ -31,6 +31,7 @@ __all__ = [
     "build_authorize_url",
     "callback_redirect_uri",
     "exchange_code",
+    "is_unavailable",
     "refresh_access_token",
 ]
 
@@ -140,10 +141,25 @@ def _parse_token_payload(payload: dict[str, Any]) -> TokenResponse:
     )
 
 
+def is_unavailable(status_code: int) -> bool:
+    """Whether a server answers that it cannot serve now, and nothing about the user.
+
+    A server error, "too many requests", or a redirect, which is how a maintenance page is
+    often shown. No redirect is followed in this flow.
+    """
+    return status_code >= 500 or status_code == 429 or 300 <= status_code < 400
+
+
 async def _post_token(
     *, http_client: httpx.AsyncClient, token_url: str, data: dict[str, str]
 ) -> TokenResponse:
-    """POST the back-channel token request and normalize the response. Fail-closed."""
+    """POST the back-channel token request and normalize the response. Fail-closed.
+
+    Raises:
+        MCPOAuthUnavailableError: the token address is down (see :func:`is_unavailable`) or
+            could not be reached.
+        MCPOAuthError: the request was refused, or the answer cannot be read.
+    """
     _assert_https(token_url)
     try:
         resp = await http_client.post(
@@ -151,11 +167,19 @@ async def _post_token(
             data=data,
             headers={"Accept": "application/json"},
         )
-    except Exception as exc:  # noqa: BLE001 — any transport error is a fail-closed oauth error
+    except httpx.HTTPError as exc:
         # Type only — the exception text could echo the URL/params; keep it off the wire.
-        raise MCPOAuthError(
+        raise MCPOAuthUnavailableError(
             "token endpoint unreachable", context={"reason": "transport_error"}
         ) from exc
+    except Exception as exc:  # noqa: BLE001 - anything else is a fail-closed oauth error
+        raise MCPOAuthError(
+            "token request failed", context={"reason": "token_request_failed"}
+        ) from exc
+    if is_unavailable(resp.status_code):
+        raise MCPOAuthUnavailableError(
+            "token endpoint unavailable", context={"reason": "token_server_unavailable"}
+        )
     if resp.status_code >= 400:
         raise MCPOAuthError("token exchange rejected", context={"reason": "token_http_error"})
     try:

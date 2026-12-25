@@ -1,9 +1,9 @@
 """The wire between the api and the document parse worker: framed JSON over pipes.
 
 Each message is a 4-byte big-endian length followed by that many bytes of UTF-8 JSON.
-Only plain data crosses: a job is a path, a render directory and a DPI; a reply is the
-parse result as JSON, page image paths, or a typed error. No pickle, so neither side
-can make the other run code by what it sends.
+Only plain data crosses: a job is a path and what to do with it; a reply is the result as
+JSON, or a typed error. No pickle, so neither side can make the other run code by what it
+sends.
 
 Imported by the worker process, so it imports only the standard library.
 """
@@ -22,11 +22,11 @@ __all__ = [
 ]
 
 #: The largest message either side accepts. A reply carries a document's whole text,
-#: at most :data:`persona.documents.parsers.MAX_DOCUMENT_TEXT_CHARS` (four million
-#: characters). In JSON a character costs at most 6 bytes (a control character escaped as
-#: ``\u00XX``; anything else is at most 4 bytes of UTF-8): 24 MB, plus the sections'
-#: own JSON, about 60 bytes each for the 200,000 a docx may have: 12 MB. 48 MiB holds
-#: the largest legal reply with room to spare; a test builds that reply and checks.
+#: at most :data:`persona.documents.parsers.MAX_DOCUMENT_CHARS` (two million characters).
+#: In JSON a character costs at most 6 bytes (a control character escaped as ``\u00XX``;
+#: anything else is at most 4 bytes of UTF-8): 12 MB, plus a little for the sections' own
+#: JSON. 48 MiB also holds the largest legal reply of a file job, with room to spare; a
+#: test builds the largest document reply and checks.
 #: The worker refuses to send more, and the api refuses to read more.
 MAX_FRAME_BYTES: int = 48 * 1024 * 1024
 

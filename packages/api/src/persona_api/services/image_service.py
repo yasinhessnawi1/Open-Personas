@@ -3,10 +3,11 @@
 Owns the per-persona image upload boundary. Validates declared media-type,
 re-validates magic bytes, performs a **pre-decode dimension guard**
 (decompression-bomb defence-in-depth — the headline T10a security feature),
-**downscales** above the 1568 px long-edge ceiling and **strips EXIF** via
-Pillow (T10b), resolves the workspace path through ``persona.tools._sandbox``
-(Spec 03 ``resolve_sandbox_path``), and writes the bytes via the
-``O_NOFOLLOW`` opener pattern from :mod:`persona.tools.builtin.file_write`.
+**downscales** above the 1568 px long-edge ceiling, turns a photo upright and
+**strips EXIF** at every size via Pillow (T10b, R9-455), resolves the
+workspace path through ``persona.tools._sandbox`` (Spec 03 ``resolve_sandbox_path``),
+and writes the bytes via the ``O_NOFOLLOW`` opener pattern from
+:mod:`persona.tools.builtin.file_write`.
 
 **Pre-decode dimension guard:** all four supported formats (PNG, JPEG, WebP,
 GIF) carry width+height in their fixed-offset / well-known headers. We parse
@@ -58,9 +59,10 @@ from typing import TYPE_CHECKING
 
 from persona.errors import PersonaError, SandboxViolationError
 from persona.logging import get_logger
-from PIL import Image, UnidentifiedImageError
+from PIL import ExifTags, Image, UnidentifiedImageError
 
 from persona_api.services.artifact_storage import artifact_key
+from persona_api.services.picture_parts import only_the_picture
 
 if TYPE_CHECKING:
     from persona_api.services.file_registry import FileRegistrar
@@ -229,12 +231,9 @@ def upload(
             },
         )
 
-    # T10b: Pillow-backed downscale + EXIF strip. If long-edge >
-    # ``HARD_REJECT_PX`` we reject (raises ``image_too_large``); if long-edge
-    # > ``DOWNSCALE_CEILING_PX`` we resize to fit; else we pass through
-    # unchanged. Pillow's re-encode (without ``exif=...``) drops EXIF
-    # metadata for free — that's the secondary EXIF-strip behaviour.
-    file_bytes = _maybe_downscale(file_bytes, declared_media_type)
+    # T10b: reject above ``HARD_REJECT_PX``, resize to fit ``DOWNSCALE_CEILING_PX``, and
+    # leave out everything a photo says about where and with what it was taken.
+    file_bytes = _clean_picture(file_bytes, declared_media_type)
 
     # Storage path. blake2b gives a stable content-addressed ref so two
     # uploads of the same bytes collapse to one file (idempotent).
@@ -601,23 +600,53 @@ _PIL_FORMAT_BY_MEDIA_TYPE: dict[str, str] = {
 }
 
 
-def _maybe_downscale(
+#: What Pillow raises on a damaged file, besides its own errors for a bomb or an unknown format.
+_PILLOW_ERRORS = (OSError, ValueError, SyntaxError, LookupError, TypeError, struct.error)
+
+
+#: What to do with the picture for each EXIF orientation. 1 is upright already.
+_TURNS = {
+    2: Image.Transpose.FLIP_LEFT_RIGHT,
+    3: Image.Transpose.ROTATE_180,
+    4: Image.Transpose.FLIP_TOP_BOTTOM,
+    5: Image.Transpose.TRANSPOSE,
+    6: Image.Transpose.ROTATE_270,
+    7: Image.Transpose.TRANSVERSE,
+    8: Image.Transpose.ROTATE_90,
+}
+
+
+def _upright(img: Image.Image) -> Image.Image:
+    """The picture turned as its EXIF data asks, or ``img`` when it asks nothing or is unreadable.
+
+    Not with ``ImageOps.exif_transpose``: that writes the other EXIF data anew, which fails on odd
+    values, and it follows XMP data, which browsers do not. A moving picture is left alone, since
+    turning keeps one frame. A phone photo with a second picture in it (MPO) does not move.
+    """
+    exif = Image.Exif()
+    try:
+        exif.load(img.info.get("exif") or b"")
+        turn = _TURNS.get(exif.get(ExifTags.Base.Orientation, 1))
+    except _PILLOW_ERRORS:
+        return img
+    # `is_animated` reads on to the next picture, which may be damaged: ask only when it matters.
+    if turn is None or (img.format != "MPO" and getattr(img, "is_animated", False)):
+        return img
+    return img.transpose(turn)
+
+
+def _clean_picture(
     file_bytes: bytes,
     media_type: str,
     ceiling_px: int = DOWNSCALE_CEILING_PX,
     hard_reject_px: int = HARD_REJECT_PX,
 ) -> bytes:
-    """Downscale to ``ceiling_px`` long-edge if needed; strip EXIF as a side-effect.
+    """The picture to store: at most ``ceiling_px`` long, upright, and only the picture (R9-455).
 
-    Behaviour by long-edge bucket (per D-13-1):
-
-    * ``> hard_reject_px`` (4096 px) → ``PersonaError(reason="image_too_large")``.
-    * ``> ceiling_px`` (1568 px) and ``<= hard_reject_px`` → resize via LANCZOS,
-      re-encode to the original format. No ``exif=`` kwarg means EXIF is
-      stripped for free.
-    * ``<= ceiling_px`` → return ``file_bytes`` unchanged (no-op; we don't
-      re-encode when we don't need to, preserving idempotent content addressing
-      for already-small uploads).
+    A photo says in its EXIF data where and when it was taken, with which camera, and how to
+    turn it. The turn is made in the picture itself and the rest is left out, whatever the size.
+    A picture that is small enough, upright and says nothing more is returned as it came, so the
+    same upload keeps the same address. Longer than ``hard_reject_px``: refused (D-13-1).
 
     Args:
         file_bytes: The raw bytes from the multipart upload, post-T10a gates.
@@ -626,8 +655,8 @@ def _maybe_downscale(
         hard_reject_px: Long-edge above which we reject outright.
 
     Returns:
-        Either the original bytes (no-op path) or the downscaled+EXIF-stripped
-        re-encoded bytes.
+        The original bytes, the same without the parts that do not draw, or the picture
+        written anew.
 
     Raises:
         PersonaError: ``reason="image_too_large"`` if long-edge exceeds
@@ -658,27 +687,26 @@ def _maybe_downscale(
                     },
                 )
 
-            if long_edge <= ceiling_px:
-                # No-op: small enough to pass through unmodified. Note that
-                # this branch DOES preserve any EXIF on the way through —
-                # the dominant defence is the downscale path. Tiny images
-                # carrying EXIF are extremely rare in practice and the
-                # bandwidth/latency cost of always re-encoding outweighs the
-                # marginal privacy gain on a 100×100 thumbnail.
-                return file_bytes
+            upright = _upright(img)
+            if upright is img and long_edge <= ceiling_px:
+                try:
+                    return only_the_picture(file_bytes, media_type)
+                except ValueError:
+                    pass  # A damaged file that Pillow can still draw is written anew.
 
-            scale = ceiling_px / long_edge
-            new_size = (round(width * scale), round(height * scale))
-            resized = img.resize(new_size, Image.Resampling.LANCZOS)
+            if long_edge > ceiling_px:
+                scale = ceiling_px / long_edge
+                new_size = (round(upright.width * scale), round(upright.height * scale))
+                upright = upright.resize(new_size, Image.Resampling.LANCZOS)
 
             save_kwargs: dict[str, object] = {}
             if pil_format in {"JPEG", "WEBP"}:
-                save_kwargs["quality"] = 90
+                save_kwargs = {"quality": 90, "icc_profile": img.info.get("icc_profile")}
 
             buf = BytesIO()
-            # NOTE: we deliberately do NOT pass ``exif=`` — that drops EXIF.
-            resized.save(buf, format=pil_format, **save_kwargs)
-            return buf.getvalue()
+            upright.save(buf, format=pil_format, **save_kwargs)
+            # Pillow writes some of what it read back on its own (a comment, for one).
+            return only_the_picture(buf.getvalue(), media_type)
     except Image.DecompressionBombError as exc:
         raise PersonaError(
             "image trips Pillow decompression-bomb guard",
@@ -695,7 +723,7 @@ def _maybe_downscale(
     except PersonaError:
         # Re-raise our own ``image_too_large`` without remapping.
         raise
-    except (OSError, ValueError) as exc:
+    except _PILLOW_ERRORS as exc:
         # Catch-all for Pillow decode failures (e.g. truncated payload,
         # syntax errors mid-decode). Map to a stable domain error rather
         # than leaking the raw PIL message.

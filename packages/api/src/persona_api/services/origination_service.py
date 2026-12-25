@@ -23,14 +23,14 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Protocol
 
 from persona.errors import PersonaError
 from persona.logging import get_logger
 from persona.schedules import RecurrenceRule, Schedule
-from persona.tasks import Contract, Task
+from persona.tasks import Contract, Task, TaskKind
 
 from persona_api.approvals.failure import FailureAccount, account_for_origination_failure
 from persona_api.tasks.scheduled_task_builders import (
@@ -204,6 +204,7 @@ class OriginationService:
         scheduled = bool(data.get("schedule"))
         triggered = bool(data.get("trigger"))
         trigger_id = derive_trigger_id(key) if triggered else None
+        recurring = False
         try:
             if scheduled:
                 _contract = data.get("contract")
@@ -221,6 +222,7 @@ class OriginationService:
                     subject=_subject,
                 )
                 self._schedules.create_if_absent(schedule, now=now)
+                recurring = schedule.recurrence is not None
             task = _build_task(
                 task_id=task_id,
                 owner_id=owner_id,
@@ -232,6 +234,9 @@ class OriginationService:
                 # door-a fires its leg; it carries no schedule.
                 wait_on_event=triggered,
                 now=now,
+                # Confirmed to happen once: one piece of work the person asked for. A cadence
+                # or a watch goes on by itself.
+                kind=TaskKind.STANDING if recurring or triggered else TaskKind.AD_HOC,
             )
             self._tasks.create_if_absent(task)
             if triggered:
@@ -317,6 +322,7 @@ def _build_task(
     conversation_id: str,
     schedule_id: str | None,
     now: datetime,
+    kind: TaskKind,
     wait_on_event: bool = False,
 ) -> Task:
     """The A2 task for a confirmed contract — the shared builder (A10-D-8), A4 anchors."""
@@ -329,6 +335,7 @@ def _build_task(
         schedule_id=schedule_id,
         now=now,
         wait_on_event=wait_on_event,
+        kind=kind,
     )
 
 
@@ -345,9 +352,17 @@ def _build_schedule(
 
     The JSON-payload parsing is A4's (the runtime→api event crosses as data); the
     fire-bridge/one-mechanism construction is the shared module's.
+
+    A one-time moment that is not after ``now`` becomes one second from now (R9-425). "Run it
+    once", said when no time was named, is the moment of the question, and a time that was named
+    can pass before the yes. A next fire is only looked for after the schedule is made, so such a
+    row was never picked up: the person was told it is set up, and nothing ran.
     """
     recurrence_payload = payload.get("recurrence")
     one_time_raw = payload.get("one_time_at")
+    one_time_at = datetime.fromisoformat(one_time_raw) if isinstance(one_time_raw, str) else None
+    if one_time_at is not None and one_time_at <= now:
+        one_time_at = now + timedelta(seconds=1)
     return build_backing_schedule(
         schedule_id=schedule_id,
         owner_id=owner_id,
@@ -355,7 +370,7 @@ def _build_schedule(
         recurrence=RecurrenceRule.model_validate(recurrence_payload)
         if recurrence_payload
         else None,
-        one_time_at=datetime.fromisoformat(one_time_raw) if isinstance(one_time_raw, str) else None,
+        one_time_at=one_time_at,
         task_id=task_id,
         now=now,
         # A chat/voice-originated schedule reaches here ONLY from a user-CONFIRMED contract

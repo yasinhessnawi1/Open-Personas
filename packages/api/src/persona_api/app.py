@@ -72,16 +72,12 @@ from persona_api.editions import (
 )
 from persona_api.errors import register_exception_handlers
 from persona_api.jobs import JobQueue
+from persona_api.jobs.queue import upkeep_queue, worker_can_take_jobs
 from persona_api.mcp.fly import HttpxFlyMachinesClient
 from persona_api.mcp.fly_runtime import FlyPerTenantMCPRuntime
 from persona_api.mcp.runtime_config import FlyRuntimeConfig
 from persona_api.mcp.server import SAVE_RATE_LIMIT_KEY, mount_mcp_server, serve_mcp
-from persona_api.middleware.rate_limit import (
-    InMemoryRateLimitStore,
-    PostgresRateLimitStore,
-    RateLimiter,
-    RateLimitStore,
-)
+from persona_api.middleware.rate_limit import RateLimiter, build_rate_limiter
 from persona_api.middleware.request_telemetry import RequestTelemetryMiddleware, TelemetryBuffer
 from persona_api.middleware.rls_context import make_rls_engine
 from persona_api.process_hardening import make_non_dumpable
@@ -108,6 +104,7 @@ from persona_api.routes import (
     models,
     personas,
     runs,
+    shared_personas,
     tasks,
     tools,
     uploads,
@@ -122,6 +119,7 @@ from persona_api.sandbox import (
 from persona_api.services import erasure_start, persona_service
 from persona_api.services.chat_turn_composition import build_chat_turn_registry
 from persona_api.services.chat_turn_sink import MessagesTurnSink
+from persona_api.services.crisis_help import CrisisHelp
 from persona_api.services.document_index import DocumentIndexer
 from persona_api.services.erasure_ledger import ErasureLedger
 from persona_api.services.flag_report import log_effective_flags
@@ -137,6 +135,7 @@ from persona_api.services.persona_file_gateway import (
 from persona_api.services.runtime_factory import RuntimeFactory
 from persona_api.services.turn_log_writer import PostgresTurnLogWriter
 from persona_api.services.verb_service_composition import build_conversational_verb_services
+from persona_api.services.worker_gate import TASK_LEG_WORK, worker_gate
 from persona_api.storage import build_file_storage
 
 if TYPE_CHECKING:
@@ -144,6 +143,7 @@ if TYPE_CHECKING:
 
     from persona.backends.openrouter_catalog import OpenRouterSubscriptionMode
     from persona.stores.backend import Backend
+    from persona_runtime.crisis_encoder import CrisisEncoder
     from sqlalchemy import Engine
 
     from persona_api.services.document_index import (
@@ -343,6 +343,11 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         if rls_engine is not None:
             memory_backend = PostgresBackend(engine=rls_engine, embedder=app.state.embedder)
     app.state.rls_engine = rls_engine
+    # R9-363: the task page's own actions (new task, pickup, reply, resume, retry) ask this
+    # right before they queue a leg, and refuse plainly when no live worker would run it.
+    app.state.task_leg_gate = (
+        worker_gate(rls_engine, TASK_LEG_WORK) if rls_engine is not None else None
+    )
     app.state.admin_engine = admin_engine
     # R9-284: the engine an erasure works on. It must see every row the persona left behind,
     # which persona_app cannot once the persona row is gone: the persona_platform engine on
@@ -378,6 +383,10 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # (``avatar_queue_available``), in-request BackgroundTasks otherwise.
     _dispatch_engine = admin_engine if admin_engine is not None else rls_engine
     app.state.job_queue = JobQueue(_dispatch_engine) if _dispatch_engine is not None else None
+    # R9-469: on SQLite no worker ever runs a task's next step, so resume, pickup, reply and
+    # retry on a task an older version accepted answer with the sentence and queue nothing.
+    if rls_engine is not None and not worker_can_take_jobs(rls_engine):
+        app.state.task_leg_gate = worker_gate(rls_engine, TASK_LEG_WORK)
     app.state.audit_root = Path(config.audit_root)
     # Audit loggers (R5-D-2). Postgres-backed (multi-worker-safe
     # store_audit_events / tool_audit_events) when PERSONA_API_AUDIT_BACKEND=postgres
@@ -474,11 +483,12 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     # Spec K2 (T8d): thread the durable ``job_queue`` so a completed agentic run
     # enqueues synthesis (the producer was inert — ``job_queue=None`` — until now).
-    # ``None`` queue keeps the producer a no-op (the community / no-dispatch path).
+    # ``None`` keeps the producer a no-op: no dispatch engine, or SQLite, where no worker could
+    # ever take the job (R9-469).
     run_registry = (
         RunRegistry(
             rls_engine,
-            job_queue=app.state.job_queue,
+            job_queue=upkeep_queue(app.state.job_queue),
             origination=within_runtime_originator,
             # Spec A11: a completed run's run_terminal notification pings the bell live.
             event_channel=event_channel,
@@ -714,6 +724,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # AND a DB engine exists; tests override app.state.build_conversation_loop
     # with a scripted loop, so a missing registry doesn't block them.
     runtime_factory: RuntimeFactory | None = None
+    crisis_encoder: CrisisEncoder | None = None
     if rls_engine is not None:
         try:
             tier_registry = tier_registry_from_env(openrouter_subscription_mode=openrouter_mode)
@@ -810,7 +821,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 # D-FV0-20: ``file_edit``'s ``ToolAuditEvent(action="edit")``.
                 tool_audit_logger=app.state.tool_audit_logger,
                 # R9-353: a chat door that hands work to the worker first asks whether a live
-                # worker runs it (fails open where ``worker_job_types`` is missing).
+                # worker runs it (a failed check lets it queue; on SQLite none ever runs).
                 check_worker_presence=True,
             )
             app.state.tier_registry = tier_registry
@@ -854,6 +865,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 from persona_api.services.approval_resolution_service import (
                     ApprovalResolutionService,
                 )
+                from persona_api.services.origination_adapters import approvals_page_url
 
                 _approval_resolution_service = ApprovalResolutionService(
                     engine=rls_engine,
@@ -869,6 +881,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                     # R9-081: an approval ask belongs in the conversation that raised it,
                     # which may be a Telegram chat.
                     channels=channel_deliverers,
+                    approvals_url=approvals_page_url(config),
                     # R9-358: an approval carried out while no worker runs legs says the
                     # task carries on once background work is running again (fails open).
                     check_worker_presence=True,
@@ -892,6 +905,11 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             # shutdown neither waits for nor joins a stuck load.
             if crisis_encoder is not None:
                 app.state.crisis_encoder_warmup = start_crisis_encoder_warmup(crisis_encoder)
+        # R9-403: the same crisis check in front of the chat routes, before anything can refuse
+        # a message. It shares the loop's encoder; a boot without a model has the word list.
+        app.state.crisis_help = CrisisHelp(
+            rls_engine, limiter=app.state.rate_limiter, encoder=crisis_encoder
+        )
 
     # Spec K2 (T8d): the CONSUMER. Single-process deploy (D-08-5) ⇒ the durable A0
     # worker + A1 scheduler tick run as an in-process background task. Composes the
@@ -901,9 +919,10 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # ON by default for community-on-managed-Postgres (so K2 synthesis / K7
     # consolidation / K8 gist actually RUN — real parity), an explicit env flag still
     # wins. The keyless fail-safe is UNTOUCHED: this also requires an RLS engine +
-    # tier registry, so a keyless / legacy-sqlite boot keeps the producers' enqueues
-    # no-op-consumed. (``start_in_process_worker`` additionally REFUSES a non-Postgres
-    # engine — the worker's graph/jobs substrate is Postgres-only.)
+    # tier registry, so a keyless boot has no worker. Neither has legacy-sqlite, ever:
+    # ``start_in_process_worker`` REFUSES a non-Postgres engine (the worker's graph/jobs
+    # substrate is Postgres-only). There the app refuses background work with a sentence and
+    # queues no upkeep (R9-469).
     in_process_worker = None
     _worker_tier_registry = getattr(app.state, "tier_registry", None)
     _worker_enabled = config.effective_in_process_worker(
@@ -1423,6 +1442,7 @@ def create_app(config: APIConfig | None = None) -> FastAPI:
                 "X-RateLimit-Remaining",
                 "X-RateLimit-Reset",
                 "Retry-After",
+                conversations.TURN_MESSAGE_ID_HEADER,
             ],
         )
 
@@ -1437,6 +1457,7 @@ def create_app(config: APIConfig | None = None) -> FastAPI:
     # T11 runs, T12 me/health, T13 tools). Kept as an explicit include list so
     # the surface is visible in one place.
     _register_routers(app)
+    app.state.shared_personas = shared_personas.check_shared_personas_config(config)
     mount_mcp_server(app, config)
 
     return app
@@ -1507,20 +1528,15 @@ def _build_document_index_scheduler(
 
 
 def _build_rate_limiter(config: APIConfig, rls_engine: Engine | None) -> RateLimiter:
-    """Build the §6 limiter: Postgres-backed when an engine exists + configured,
-    else in-memory (dev/tests)."""
-    per_endpoint = {
-        "messages": config.rate_limit_messages,
-        "runs": config.rate_limit_runs,
-        "author": config.rate_limit_author,
-        SAVE_RATE_LIMIT_KEY: config.rate_limit_messages,
-    }
-    store: RateLimitStore
-    if config.rate_limit_backend == "postgres" and rls_engine is not None:
-        store = PostgresRateLimitStore(rls_engine)
-    else:
-        store = InMemoryRateLimitStore()
-    return RateLimiter(store, default_limit=config.rate_limit_default, per_endpoint=per_endpoint)
+    """The §6 limiter, with the limits that only this app needs."""
+    return build_rate_limiter(
+        config,
+        rls_engine,
+        per_endpoint={
+            SAVE_RATE_LIMIT_KEY: config.rate_limit_messages,
+            shared_personas.INVITE_RATE_LIMIT_KEY: shared_personas.INVITE_RATE_LIMIT,
+        },
+    )
 
 
 def _register_routers(app: FastAPI) -> None:
@@ -1548,4 +1564,5 @@ def _register_routers(app: FastAPI) -> None:
     app.include_router(tasks.router)  # spec A6: the tasks read surface (list / detail / audit)
     app.include_router(models.router)  # spec M1: model catalog — curated shortlist + browse-all
     app.include_router(voice.router)  # R9-025a: tts/stt proxy — read-aloud + mic dictation
+    app.include_router(shared_personas.router)  # shared personas (no way in when off)
     app.include_router(billing.router)  # spec M4: Stripe billing (gated dark; 404 when off)

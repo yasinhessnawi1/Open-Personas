@@ -1,9 +1,8 @@
 """Tests for ``persona.documents.ingest`` (spec 14 T12).
 
-Verifies the three-path decision (whole_inject / retrieval /
-vision_handoff_required), the D-14-1 threshold behaviour with the env
-override, and the boundary cases (empty text, very large doc, scanned PDF
-short-circuit).
+Verifies the two-path decision (whole_inject / retrieval), the D-14-1
+threshold behaviour with the env override, and the boundary cases (empty
+text, very large doc).
 """
 
 from __future__ import annotations
@@ -87,7 +86,6 @@ def _parse_result(
     text: str,
     *,
     page_count: int | None = None,
-    needs_vision_handoff: bool = False,
 ) -> ParseResult:
     """Build a minimal ParseResult for ingest tests."""
     sections = (DocumentSection(text=text),) if text else ()
@@ -95,7 +93,6 @@ def _parse_result(
         sections=sections,
         page_count=page_count,
         size_bytes=len(text.encode("utf-8")),
-        needs_vision_handoff=needs_vision_handoff,
     )
 
 
@@ -127,49 +124,6 @@ class TestResolveThreshold:
         assert resolve_inject_threshold() == DEFAULT_INJECT_THRESHOLD
         monkeypatch.setenv(INJECT_THRESHOLD_ENV_VAR, "999999")  # over MAX
         assert resolve_inject_threshold() == DEFAULT_INJECT_THRESHOLD
-
-
-class TestVisionHandoffShortCircuit:
-    """When ParseResult.needs_vision_handoff=True, ingest does NOT chunk.
-
-    Per the user's T10/T13 framing: ingest doesn't try to chunk-and-embed
-    (no text to chunk); T13 catches strategy=VISION_HANDOFF_REQUIRED and
-    returns 422. The actual vision handoff is T21's substance.
-    """
-
-    def test_returns_vision_handoff_strategy(self, document_store: DocumentStore) -> None:
-        result = ingest_document(
-            parse_result=_parse_result("", needs_vision_handoff=True),
-            conversation_id="conv",
-            doc_ref="scan.pdf",
-            title="scan.pdf",
-            document_format="pdf",
-            document_store=document_store,
-        )
-        assert result.strategy == IngestStrategy.VISION_HANDOFF_REQUIRED
-
-    def test_no_chunks_written(self, document_store: DocumentStore) -> None:
-        backend: _InMemoryBackend = document_store._backend  # type: ignore[assignment]
-        ingest_document(
-            parse_result=_parse_result("irrelevant", needs_vision_handoff=True),
-            conversation_id="conv",
-            doc_ref="scan.pdf",
-            title="scan.pdf",
-            document_format="pdf",
-            document_store=document_store,
-        )
-        assert backend.upsert_count == 0
-
-    def test_doc_ref_preserved(self, document_store: DocumentStore) -> None:
-        result = ingest_document(
-            parse_result=_parse_result("", needs_vision_handoff=True),
-            conversation_id="conv",
-            doc_ref="scan-001.pdf",
-            title="scan-001.pdf",
-            document_format="pdf",
-            document_store=document_store,
-        )
-        assert result.doc_ref == "scan-001.pdf"
 
 
 class TestWholeInjectPath:
@@ -361,54 +315,3 @@ class TestIngestResultShape:
         )
         with pytest.raises(ValidationError):
             result.strategy = IngestStrategy.RETRIEVAL  # type: ignore[misc]
-
-
-class TestTheUploadOnlyDecides:
-    """D-FV0-31: the upload decides the strategy; it never chunks, embeds or counts it all."""
-
-    def test_a_retrieval_document_is_decided_without_a_store(self) -> None:
-        from persona.documents.ingest import decide_strategy  # noqa: PLC0415
-        from persona.documents.parsers import ParseResult  # noqa: PLC0415
-
-        result = decide_strategy(
-            ParseResult(sections=(DocumentSection(text="word " * 5000),)),
-            doc_ref="d-1234abcd",
-            threshold_tokens=1000,
-        )
-        assert result.strategy == IngestStrategy.RETRIEVAL
-        assert result.chunk_count == 0
-        assert 1000 < result.token_count <= 1000 + 20_000  # a partial count past the threshold
-
-    def test_counting_stops_one_segment_past_the_threshold(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from persona.documents.ingest import decide_strategy  # noqa: PLC0415
-        from persona.documents.parsers import ParseResult  # noqa: PLC0415
-        from persona.skills import _tokens  # noqa: PLC0415
-
-        seen = [0]
-        real = _tokens.encode
-
-        def _spy(text: str) -> list[int]:
-            seen[0] += len(text)
-            return real(text)
-
-        monkeypatch.setattr(_tokens, "encode", _spy)
-        decide_strategy(
-            ParseResult(sections=(DocumentSection(text="word " * 800_000),)),
-            doc_ref="d-1234abcd",
-            threshold_tokens=3000,
-        )
-        assert seen[0] <= _tokens.SEGMENT_CHARS
-
-    def test_at_the_threshold_it_is_still_whole_inject(self) -> None:
-        from persona.documents.ingest import decide_strategy  # noqa: PLC0415
-        from persona.documents.parsers import ParseResult  # noqa: PLC0415
-        from persona.skills import count_tokens  # noqa: PLC0415
-
-        text = ("word " * 200).strip()
-        n = count_tokens(text)
-        result = decide_strategy(
-            ParseResult(sections=(DocumentSection(text=text),)), doc_ref="d", threshold_tokens=n
-        )
-        assert (result.strategy, result.token_count) == (IngestStrategy.WHOLE_INJECT, n)

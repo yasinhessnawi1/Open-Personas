@@ -98,10 +98,8 @@ class TestTheRealWorker:
         memo = tmp_path / "memo.txt"
         memo.write_text("The lease runs for twelve months.", encoding="utf-8")
         pool = _pool()
-        parsed = _run(
-            _with(pool, pool.parse(memo, render_dir=None, owner_id="u1", purpose="reparse"))
-        )
-        assert "twelve months" in parsed.parse_result.sections[0].text
+        parsed = _run(_with(pool, pool.parse(memo, owner_id="u1", purpose="reparse")))
+        assert "twelve months" in parsed.sections[0].text
 
 
 # ----- well-formed replies come back as the contract's models -------------------------
@@ -168,7 +166,7 @@ class TestWellFormedReplies:
         upload.write_text("notype", encoding="utf-8")
         pool = _pool()
         with pytest.raises(CorruptDocumentError) as caught:
-            _run(_with(pool, pool.parse(upload, render_dir=None, owner_id="u1", purpose="reparse")))
+            _run(_with(pool, pool.parse(upload, owner_id="u1", purpose="reparse")))
         assert caught.value.context["limit"] == "reply"
 
     def test_the_scratch_directory_holds_only_the_input_and_the_output_directory(self) -> None:

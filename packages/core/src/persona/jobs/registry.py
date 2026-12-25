@@ -66,6 +66,25 @@ class JobContext(Protocol):
         """
         ...
 
+    @property
+    def idempotency_key(self) -> str:
+        """The key this job was queued under, the one a charge for its work is booked by.
+
+        Not always the key its type's recipe makes of the payload: work that waited is queued
+        again under a key of its own, with the same payload (R9-094).
+        """
+        ...
+
+    @property
+    def priority(self) -> int:
+        """This job's place in the queue; higher is claimed sooner."""
+        ...
+
+    @property
+    def last_error(self) -> str | None:
+        """Why this job is not done yet: its last failure, or what it waited for."""
+        ...
+
     def connection(self) -> AbstractContextManager[Connection]:
         """An owner-scoped DB connection (a transaction with the owner GUC set).
 

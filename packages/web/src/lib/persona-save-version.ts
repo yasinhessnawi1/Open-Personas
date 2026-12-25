@@ -17,11 +17,22 @@ export type SaveBase = { yaml: string; updatedAt: string };
  * actually sent (after any rebase onto a change made elsewhere), or an error.
  * `conflict` marks a change elsewhere that cannot be combined with this one;
  * `raced` marks a retry after a rebase refused again because the persona
- * changed once more in between. `unversioned` marks a save the API took only
+ * changed once more in between. `again` marks one that says nothing about the
+ * persona itself (a server error, too many requests), so the same save can work
+ * later. `emptyLine` marks a refusal because a line in the form is empty.
+ * `unversioned` marks a save the API took only
  * without `expected_updated_at` (an API from before R9-359). */
 export type InlineSaveResult =
   | { saved: SaveBase; sent: string; unversioned?: true }
-  | { error: string; conflict?: boolean; raced?: boolean };
+  | SaveFailure;
+
+type SaveFailure = {
+  error: string;
+  conflict?: boolean;
+  raced?: boolean;
+  again?: boolean;
+  emptyLine?: boolean;
+};
 
 /** What the editor gets back: the YAML the save stored (which can differ from
  * what was sent: defaults the server put back) and the YAML it actually sent
@@ -29,7 +40,7 @@ export type InlineSaveResult =
  * elsewhere), the error, or nothing from a save that reports no stored version. */
 export type EditorSaveResult =
   | { stored: string; sent: string }
-  | { error: string; conflict?: boolean; raced?: boolean }
+  | SaveFailure
   | undefined;
 
 export interface VersionedSaver {

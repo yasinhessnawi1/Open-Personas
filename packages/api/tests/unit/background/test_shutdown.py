@@ -175,33 +175,34 @@ def test_a_capped_phase_ends_at_its_cap_or_with_the_budget() -> None:
 
 @pytest.mark.asyncio
 async def test_a_hung_step_in_a_capped_phase_leaves_the_rest_of_the_budget() -> None:
+    """The budget is far larger than any pause of a busy machine (R9-387), never waited for."""
     release = asyncio.Event()
-    deadline = ShutdownDeadline(5)
+    deadline = ShutdownDeadline(60)
     try:
         abandoned = await asyncio.wait_for(
-            deadline.capped(0.1).run({"telemetry flush": _ignores_cancel(release)}), timeout=5
+            deadline.capped(0.1).run({"telemetry flush": _ignores_cancel(release)}), timeout=20
         )
     finally:
         release.set()
 
     assert abandoned == ["telemetry flush"]
-    assert deadline.remaining() > 4
+    assert deadline.remaining() > 30
 
 
 @pytest.mark.asyncio
 async def test_the_reserve_is_held_back_for_the_steps_after() -> None:
     """Round 3 N3: a stuck closer group leaves the sandbox and MCP closes their reserve."""
     release = asyncio.Event()
-    deadline = ShutdownDeadline(0.6)
+    deadline = ShutdownDeadline(60.2)
     try:
         abandoned = await asyncio.wait_for(
-            deadline.run({"chat turns": _ignores_cancel(release)}, reserve_s=0.4), timeout=5
+            deadline.run({"chat turns": _ignores_cancel(release)}, reserve_s=60), timeout=20
         )
     finally:
         release.set()
 
     assert abandoned == ["chat turns"]
-    assert deadline.remaining() > 0.3
+    assert deadline.remaining() > 30
     assert await deadline.run({"sandbox pool": asyncio.sleep(0.05)}) == []
 
 

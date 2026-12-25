@@ -74,8 +74,15 @@ from persona_runtime.routing import tier_for
 
 from persona_api.approvals import ApprovalStore
 from persona_api.approvals.kill_switch import KillSwitchStore
+from persona_api.approvals.record import UnrecordedApprovals
 from persona_api.db.audit_factory import build_audit_logger, build_tool_audit_logger
-from persona_api.editions.factory import build_credits_policy, build_stripe_gateway
+from persona_api.editions.factory import (
+    build_background_gate,
+    build_background_hold,
+    build_credits_policy,
+    build_held_release,
+    build_stripe_gateway,
+)
 from persona_api.errors import CommunityDbError
 from persona_api.initiative.deferred_flush import (
     InitiativeDeferredFlushHandler,
@@ -143,10 +150,12 @@ from persona_api.schedules.store import ScheduleStore
 from persona_api.schedules.tick import build_scheduler_tick
 from persona_api.schedules.tombstones import ScheduleTombstoneStore
 from persona_api.services import chat_service, persona_service
+from persona_api.services.background_limit import paused_or_at_limit
 from persona_api.services.forget_graph import ForgetReleaser
 from persona_api.services.hologram_design_service import hologram_backend
 from persona_api.services.model_tiers import plan_scoped_background_backend
 from persona_api.services.notifications_service import publish_task_updated
+from persona_api.services.shared_copy_sweep import SharedCopySweep
 from persona_api.tasks.continuation import TaskContinuation
 from persona_api.tasks.drain import LegDrainSignal
 from persona_api.tasks.handler import (
@@ -156,7 +165,10 @@ from persona_api.tasks.handler import (
 )
 from persona_api.tasks.leg_retrieval import LegRetrieval
 from persona_api.tasks.leg_runner import RuntimeFactoryLegRunnerBuilder
-from persona_api.tasks.scheduled_fire import register_scheduled_task_fire_handler
+from persona_api.tasks.scheduled_fire import (
+    ReminderRanNotice,
+    register_scheduled_task_fire_handler,
+)
 from persona_api.tasks.store import CheckpointStore, TaskStore
 
 if TYPE_CHECKING:
@@ -168,7 +180,7 @@ if TYPE_CHECKING:
     from persona.imagegen.protocol import ImageBackend
     from persona.stores.backend import Backend
     from persona.stores.embedder import Embedder
-    from persona.tasks import ResumeTrigger, StuckReport, Task
+    from persona.tasks import ResumeTrigger, StuckReport, Task, TaskCheckpoint
     from persona_runtime.legs import CheckpointWriter, LegOutcome
     from persona_runtime.tier import TierRegistry
     from sqlalchemy import Engine
@@ -382,6 +394,16 @@ def build_worker_registry(
             rls_engine=rls_engine,
         )
 
+    # R9-094: whether background work may start for an owner now. Always yes with the flag off
+    # and in the community edition. Memory and the steps of tasks are not left out at the
+    # limit but wait, so they ask until when (``None``: there is no limit to ask).
+    background_may_start = build_background_gate(
+        config, rls_engine=rls_engine, event_channel=event_channel
+    )
+    background_held_until = build_background_hold(
+        config, rls_engine=rls_engine, event_channel=event_channel
+    )
+
     # Graph consolidation (Spec K7, K7-D-5) — the durable background pass, enabled by
     # config (default ON in the worker). Wire it BEFORE synthesis so the synthesis-tail
     # trigger can enqueue it. Built-but-inert is the failure class this guards against:
@@ -418,6 +440,8 @@ def build_worker_registry(
         runner=synthesizer,
         repository=PgSynthesisRepository(),
         enqueue_consolidation=enqueue_consolidation,
+        queue=JobQueue(rls_engine),
+        held_until=background_held_until,
         # Spec M3 (T5): owner-billed extractor cost, idempotent + fail-soft.
         credits_policy=build_credits_policy(config),
         rls_engine=rls_engine,
@@ -455,6 +479,7 @@ def build_worker_registry(
         rls_engine=rls_engine,
         cost_source=(runtime_factory.metadata_resolver if runtime_factory is not None else None),
         floor=config.agentic_credit_floor,
+        may_start=background_may_start,
     )
 
     # Turn-into-file (R9-025b): message action -> LLM extraction (mid tier by
@@ -560,6 +585,8 @@ def build_worker_registry(
             registry,
             engine=episodic_engine,
             core_refresher=core_refresher,
+            queue=JobQueue(rls_engine),
+            held_until=background_held_until,
             # Spec M3 (T5): owner-billed summarizer cost, idempotent + fail-soft.
             credits_policy=build_credits_policy(config),
             rls_engine=rls_engine,
@@ -801,6 +828,11 @@ def build_worker_registry(
             # end through the deferred-flush tenant registered just below.
             deferred_flush=QueueDeferredFlushScheduler(JobQueue(rls_engine)),
         )
+        # A persona speaks first only while its owner lets it (A6-D-8) and while their month has
+        # room for background work (R9-094). One check for the scan, the flush and the event door.
+        may_not_speak_first = paused_or_at_limit(
+            kill_switch.is_owner_autonomy_paused, background_may_start
+        )
         register_initiative_scan_handler(
             registry,
             handler=InitiativeScanHandler(
@@ -811,7 +843,7 @@ def build_worker_registry(
                 # releases (or expires) the owner's held batch. Same object as the sink;
                 # a distinct seam because A7's event door gets the sink and not this.
                 held_batch=pipeline,
-                pause_check=kill_switch.is_owner_autonomy_paused,
+                pause_check=may_not_speak_first,
                 # Spec M3 (T5b): owner-billed scan cost, idempotent + fail-soft.
                 credits_policy=build_credits_policy(config),
                 rls_engine=rls_engine,
@@ -831,7 +863,7 @@ def build_worker_registry(
                     n.persona_id for n in initiative_ledger.held_for_owner(owner)
                 },
                 dial_reader=_dial_reader,
-                pause_check=kill_switch.is_owner_autonomy_paused,
+                pause_check=may_not_speak_first,
                 credits_policy=build_credits_policy(config),
                 rls_engine=rls_engine,
                 cost_source=(
@@ -884,7 +916,7 @@ def build_worker_registry(
                     runtime_factory.metadata_resolver if runtime_factory is not None else None
                 ),
                 floor=0,
-                pause_check=kill_switch.is_owner_autonomy_paused,
+                pause_check=may_not_speak_first,
                 dial_reader=_dial_reader,
             )
     # Avatar generation (Spec A0 T9 → completed at R9-013, default path since the
@@ -1103,6 +1135,8 @@ def _register_task_leg_tenant(
     token budget. .env.example documented all four as "injected by the worker composition" since
     Spec A2 and this is the composition that finally does it, so an operator can bound a leg.
     """
+    from persona_api.services.origination_adapters import approvals_page_url
+
     task_store = TaskStore(rls_engine)
     # Findings F+K: every checkpoint store on the leg path enforces the CONFIGURED core budget.
     # The continuation's is the one that actually writes (``CheckpointStore.append`` runs the
@@ -1164,6 +1198,7 @@ def _register_task_leg_tenant(
         audit_root=audit_root,
         audit_logger=audit_logger,
         channels=channels,
+        approvals_url=approvals_page_url(config),
     )
     on_task_stuck = _build_task_stuck_hook(
         rls_engine=rls_engine,
@@ -1175,6 +1210,19 @@ def _register_task_leg_tenant(
         live_sessions=live_sessions,
         channels=channels,
     )
+    ran_notice = ReminderRanNotice(
+        schedule_store=ScheduleStore(rls_engine), rls_engine=rls_engine, event_channel=event_channel
+    )
+
+    async def _leg_settled(outcome: LegOutcome, trigger: ResumeTrigger, now: datetime) -> None:
+        # R9-420: "your reminder ran" is said here, by a step that ran, not by the fire that
+        # queued it. ``finally``: neither may keep the other from happening.
+        try:
+            if on_leg_settled is not None:
+                await on_leg_settled(outcome, trigger, now)
+        finally:
+            await ran_notice.on_leg_settled(outcome, trigger, now)
+
     register_task_leg_handler(
         registry,
         # R9-129: the deploy drain reaches a leg that is already running, so a redeploy
@@ -1218,12 +1266,18 @@ def _register_task_leg_tenant(
         # digest the user reads; this is what the persona itself remembers afterwards. Two
         # different audiences, so two hooks, off one gate.
         milestones=milestones,
-        on_leg_settled=on_leg_settled,
+        on_leg_settled=_leg_settled,
         runnable_guard=runnable_guard,
         budget_gate=budget_gate,
         leg_budget_micros=leg_budget_micros,
         on_approval_parked=on_approval_parked,
         on_task_stuck=on_task_stuck,
+        # R9-417: a task is told about an approved action that a dying process never recorded.
+        tell_unrecorded_approvals=UnrecordedApprovals(
+            approvals=ApprovalStore(rls_engine),
+            tasks=task_store,
+            checkpoints=CheckpointStore(rls_engine, token_budget=checkpoint_token_budget),
+        ).tell,
         # Spec M3 (T4b): OWNER-billed, CAS-ridden idempotent leg billing. The
         # ``cost_source`` is the shared pricing chain (full catalog coverage);
         # ``rls_engine`` is the same owner-scoped engine the stores use (the A0
@@ -1233,6 +1287,11 @@ def _register_task_leg_tenant(
         cost_source=runtime_factory.metadata_resolver,
         billing_config=BillingConfig(),
         agentic_floor=agentic_floor,
+        event_channel=event_channel,
+        # R9-094: a step nobody asked for waits once background work used its share.
+        held_until=build_background_hold(
+            config, rls_engine=rls_engine, event_channel=event_channel
+        ),
     )
     # The A1→A2 bridge: a schedule fire → a task leg at the head-of-fire seq (Spec A4). Without it
     # an origination-created schedule fires a payload the leg handler can't parse (the inert trap).
@@ -1263,7 +1322,8 @@ def _build_budget_gate(
 
     Returns an async gate the leg handler consults before enqueueing a CONTINUE's next leg: over
     cap ⇒ the task is paused (the A2 overlay, so no new legs) and the "budget reached; extend?"
-    account is originated on the task's conversation. When no memory backend is present (community
+    account is originated on the task's conversation, or on a new one for a routine made in the
+    calendar, which has none (R9-423). When no memory backend is present (community
     without C0), the pause still holds — only the voiced ask degrades to the persist-only floor
     (the Tasks surface still shows the budget-paused "extend?" affordance). The pause emits a
     ``task.updated`` ping through ``emit_task_updated`` (A11) so the surface refetches live.
@@ -1305,7 +1365,7 @@ def _build_budget_gate(
         if not budget.enforce(owner, task, now=now):
             return False  # within cap — the leg continues
         # Paused at cap. Voice the "extend?" ask (best-effort; persist-only floor with no backend).
-        if notifier is not None and task.conversation_id is not None:
+        if notifier is not None:
             try:
                 persona = resolve_persona_tag(rls_engine, task.persona_id)
                 if persona is not None:
@@ -1318,7 +1378,7 @@ def _build_budget_gate(
                         account,
                         persona=persona,
                         owner_id=owner,
-                        conversation_id=task.conversation_id,
+                        conversation_id=task.conversation_id or "",
                     )
             except Exception:  # noqa: BLE001 — the ask is additive; never fail the paused leg
                 _log.warning("budget extend ask voicing failed", task_id=task.id)
@@ -1339,6 +1399,7 @@ def _build_approval_announce_hook(
     audit_root: Path,
     audit_logger: AuditLogger | None,
     channels: ChannelDeliverers | None,
+    approvals_url: str = "",
 ) -> Callable[[str, str], Awaitable[None]] | None:
     """The A3 notify-on-park hook — proactively voice a freshly-parked approval's "may I do X?".
 
@@ -1366,6 +1427,7 @@ def _build_approval_announce_hook(
         edition=edition,  # type: ignore[arg-type]  # Edition; typed object (import cycle)
         tasks=TaskStore(rls_engine),
         channels=channels,
+        approvals_url=approvals_url,
     )
     approvals = ApprovalStore(rls_engine)
 
@@ -1504,6 +1566,15 @@ def _register_delegated_turn_tenant(
     )
 
 
+def _shared_copy_hooks(
+    config: APIConfig, platform_engine: Engine | None
+) -> tuple[SharedCopySweep, ...]:
+    """What an owner takes out of a shared persona leaves the copies. Nothing with sharing off."""
+    if platform_engine is None or not config.shared_personas_enabled:
+        return ()
+    return (SharedCopySweep(platform_engine),)
+
+
 def _build_milestone_hook(
     *,
     rls_engine: Engine,
@@ -1519,7 +1590,9 @@ def _build_milestone_hook(
     Maps a settled leg outcome onto the update's milestone/completion flags, resolves the persona
     tag, and publishes through the granularity filter (:class:`TaskUpdatePublisher`) on the real C0
     sender. Completion + timed-wait are milestones; a plain continuation is progress (delivered only
-    under an ``every_leg`` contract). ``memory_backend``/``edition`` absent → no digest (``None``).
+    under an ``every_leg`` contract). A leg that stopped on a question sends the question, in the
+    class that always passes: the task stands still until it is answered (R9-421).
+    ``memory_backend``/``edition`` absent → no digest (``None``).
     """
     if memory_backend is None or edition is None:
         return None
@@ -1566,14 +1639,19 @@ def _build_milestone_hook(
         completed = is_terminal(settled.state)
         occurrence = outcome.disposition is LegDisposition.COMPLETED and not completed
         waiting = outcome.disposition is LegDisposition.CONTINUE and outcome.resume_at is not None
-        content = _render_digest(
-            task.contract.goal, completed=completed, occurrence=occurrence, waiting=waiting
+        asks = outcome.disposition is LegDisposition.WAITING_USER and not completed
+        content = (
+            _render_question(task.contract.goal, outcome.checkpoint)
+            if asks
+            else _render_digest(
+                task.contract.goal, completed=completed, occurrence=occurrence, waiting=waiting
+            )
         )
         await publisher.publish(
             task=task,
             persona=tag,
-            priority=MessagePriority.PROGRESS,
-            is_milestone=completed or occurrence or waiting,
+            priority=MessagePriority.APPROVAL if asks else MessagePriority.PROGRESS,
+            is_milestone=completed or occurrence or waiting or asks,
             is_completion=completed,
             content=content,
             now=now,
@@ -1591,6 +1669,21 @@ def _render_digest(goal: str, *, completed: bool, occurrence: bool, waiting: boo
     if waiting:
         return f'Progress on "{goal}". I\'ve paused until the next scheduled check.'
     return f'I\'ve made progress on "{goal}".'
+
+
+def _render_question(goal: str, checkpoint: TaskCheckpoint | None) -> str:
+    """The question a task stopped on, and where to answer it (a chat reply does not reach it).
+
+    The newest open question, the same one the review page shows.
+    """
+    if checkpoint is None or not checkpoint.open_questions:
+        return (
+            f'I need an answer from you before I can go on with "{goal}". It\'s on the task page.'
+        )
+    return (
+        f'I have a question about "{goal}":\n\n{checkpoint.open_questions[-1]}\n\n'
+        "Answer it on the task page and I'll carry on."
+    )
 
 
 # R9-093: a crashed worker loop is RESTARTED, not left dead. Mirrors the connector
@@ -1814,6 +1907,9 @@ def start_in_process_worker(
             dispatch_engine=dispatch_engine,
             rls_engine=tick_rls_engine,
             autonomy_pause_check=KillSwitchStore(tick_rls_engine).is_owner_autonomy_paused,
+            background_may_start=build_background_gate(
+                config, rls_engine=tick_rls_engine, event_channel=event_channel
+            ),
         )
 
     # N2 catalog auto-sync — additive, leader-gated, on the worker's cross-tenant dispatch
@@ -1858,12 +1954,16 @@ def start_in_process_worker(
             ApprovalSweepRunner,
         )
         from persona_api.schedules.leadership import SchedulerLeader
-        from persona_api.services.origination_adapters import OriginatorApprovalNotifier
+        from persona_api.services.origination_adapters import (
+            OriginatorApprovalNotifier,
+            approvals_page_url,
+        )
 
         sweeper = ApprovalSweeper(
             dispatch_engine=dispatch_engine,
             approvals=ApprovalStore(worker_rls_engine),
             tasks=TaskStore(worker_rls_engine),
+            rls_engine=worker_rls_engine,
             remind_after=timedelta(hours=config.approval_remind_after_hours),
             expire_after=timedelta(hours=config.approval_expire_after_hours),
         )
@@ -1877,6 +1977,8 @@ def start_in_process_worker(
                 ),
                 edition=config.edition,
                 tasks=TaskStore(worker_rls_engine),
+                channels=channels,
+                approvals_url=approvals_page_url(config),
             )
         return ApprovalSweepRunner(
             sweeper=sweeper,
@@ -2032,10 +2134,15 @@ def start_in_process_worker(
         revival_sweep_builder=_revival_sweep_builder,
         title_backfill_builder=_title_backfill_builder,
         on_drain=_on_drain,
+        # R9-094: a step of a task is back in the queue only when the worker put it there.
+        on_held=build_held_release(config, rls_engine=rls_engine),
         # R9-284 (review M2): erasures whose job died, or whose request failed between the
         # row delete and the enqueue, are resumed on the maintenance cadence; the erasure
         # lock makes a resume beside a live run a no-op.
-        maintenance_hooks=(erase_sweep,) if erase_sweep is not None else (),
+        maintenance_hooks=(
+            *((erase_sweep,) if erase_sweep is not None else ()),
+            *_shared_copy_hooks(config, platform_engine),
+        ),
     )
     handle = InProcessWorker(worker, job_types=frozenset(registry.types()))
     handle.start()

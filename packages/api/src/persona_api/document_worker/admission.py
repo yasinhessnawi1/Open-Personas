@@ -4,12 +4,15 @@ One owner could hold the parse worker as long as they liked: each upload was bou
 nothing bounded the uploads. This service bounds the owner:
 
 - **At most two upload bodies arriving per owner.** A :class:`BodySlot` is held while
-  an upload's body arrives (third security review finding 5); a third answers 429
-  ``uploads_arriving`` before a byte of it is read.
+  an upload's body arrives (third security review finding 5); a third waits, and not a
+  byte of it is read meanwhile. Past the wait it answers 429 ``uploads_arriving``.
 - **One upload in flight per owner.** An :class:`UploadLease` is held from the moment
   an upload is admitted until its parse has finished in the worker AND its store has
-  finished in the api, cancellation included. A second upload meanwhile answers 429
-  ``upload_in_progress``.
+  finished in the api, cancellation included. A second upload waits for it, and past the
+  wait answers 429 ``upload_in_progress``.
+- **Waiting is in turn, and bounded.** People attach several files at once, so an upload
+  waits up to :data:`TURN_WAIT_SECONDS` for the owner's others, first come first served,
+  and at most :data:`MAX_WAITING_PER_OWNER` of one owner wait at a time.
 - **A worker-time budget.** Every job charges its owner the CPU seconds it used in the
   worker (wall seconds where the platform cannot say; see the pool).
   Past :data:`WORKER_SECONDS_BUDGET` within the last :data:`BUDGET_WINDOW_SECONDS`, the
@@ -29,22 +32,27 @@ from worker-waiter threads and store threads.
 
 from __future__ import annotations
 
+import asyncio
 import collections
 import math
 import threading
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar
 
 from persona.errors import PersonaError
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Hashable
+
+_Taken = TypeVar("_Taken")
 
 __all__ = [
     "BUDGET_WINDOW_SECONDS",
     "COOLDOWN_SECONDS",
     "MAX_BODIES_PER_OWNER",
+    "MAX_WAITING_PER_OWNER",
     "SUSPECT_SECONDS",
+    "TURN_WAIT_SECONDS",
     "WORKER_SECONDS_BUDGET",
     "BodySlot",
     "DocumentAdmission",
@@ -72,6 +80,16 @@ SUSPECT_SECONDS: float = 600.0
 
 #: Upload bodies one owner may have arriving at once.
 MAX_BODIES_PER_OWNER: int = 2
+
+#: How long an upload waits for the owner's other uploads.
+TURN_WAIT_SECONDS: float = 60.0
+
+#: Uploads of one owner that may wait at once, for a body place and again for the slot.
+MAX_WAITING_PER_OWNER: int = 20
+
+#: How often a waiting upload looks whether it is its turn. A lease is released from
+#: worker and store threads, so the wait looks instead of being told.
+_TURN_POLL_SECONDS: float = 0.05
 
 
 class DocumentUploadInProgressError(PersonaError):
@@ -124,6 +142,8 @@ class UploadLease:
         self._store_started = False
         self._abandoned = False
         self._on_released: list[Callable[[], None]] = []
+        #: How long the upload waited for its turn: its wait for a worker is that much less.
+        self.waited_seconds: float = 0.0
 
     def on_released(self, callback: Callable[[], None]) -> None:
         """Run ``callback`` once the last reference is released (now, if it already is)."""
@@ -196,6 +216,8 @@ class DocumentAdmission:
         cooldown_seconds: float = COOLDOWN_SECONDS,
         suspect_seconds: float = SUSPECT_SECONDS,
         max_bodies_per_owner: int = MAX_BODIES_PER_OWNER,
+        turn_wait_seconds: float = TURN_WAIT_SECONDS,
+        max_waiting_per_owner: int = MAX_WAITING_PER_OWNER,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._budget = worker_seconds_budget
@@ -210,6 +232,9 @@ class DocumentAdmission:
         self._bodies: dict[str, int] = {}
         self._max_bodies = max_bodies_per_owner
         self._suspect_seconds = suspect_seconds
+        self._turn_wait = turn_wait_seconds
+        self._max_waiting = max_waiting_per_owner
+        self._lines: dict[Hashable, collections.deque[object]] = {}
 
     # ----- checks ------------------------------------------------------------------
 
@@ -292,6 +317,67 @@ class DocumentAdmission:
             lease = UploadLease(self, owner_id)
             self._uploads[owner_id] = lease
             return lease
+
+    # ----- waiting in turn ------------------------------------------------------------
+
+    async def body_in_turn(self, owner_id: str) -> BodySlot:
+        """:meth:`begin_body`, after a bounded wait for the owner's other bodies.
+
+        Raises:
+            DocumentUploadsArrivingError: No place came free in time, or too many of the
+                owner's uploads wait already.
+        """
+        return await self._in_turn(
+            ("body", owner_id), lambda: self.begin_body(owner_id), DocumentUploadsArrivingError
+        )
+
+    async def upload_in_turn(self, owner_id: str) -> UploadLease:
+        """:meth:`begin_upload`, after a bounded wait for the owner's other uploads.
+
+        Raises:
+            DocumentUploadInProgressError: The upload before it did not end in time, or too
+                many of the owner's uploads wait already.
+            DocumentParseCooldownError, DocumentParseBudgetError: As :meth:`check`, also
+                when that starts to apply during the wait.
+        """
+        started = time.monotonic()
+        lease = await self._in_turn(
+            ("upload", owner_id), lambda: self.begin_upload(owner_id), DocumentUploadInProgressError
+        )
+        lease.waited_seconds = time.monotonic() - started
+        return lease
+
+    async def _in_turn(
+        self, line_key: Hashable, take: Callable[[], _Taken], taken: type[PersonaError]
+    ) -> _Taken:
+        """What ``take`` returns, once no earlier caller waits and it does not raise ``taken``."""
+        ticket = object()
+        with self.lock:
+            line = self._lines.setdefault(line_key, collections.deque())
+            full = len(line) >= self._max_waiting
+            if not full:
+                line.append(ticket)
+        if full:
+            msg = "too many uploads of yours are waiting; try again when they finish"
+            raise taken(msg, context={"reason": "too_many_waiting", "retry_after_seconds": "60"})
+        deadline = time.monotonic() + self._turn_wait
+        try:
+            while True:
+                late = time.monotonic() >= deadline
+                with self.lock:
+                    first = line[0] is ticket
+                if first or late:
+                    try:
+                        return take()
+                    except taken:
+                        if late:
+                            raise
+                await asyncio.sleep(_TURN_POLL_SECONDS)
+        finally:
+            with self.lock:
+                line.remove(ticket)
+                if not line:
+                    self._lines.pop(line_key, None)
 
     # ----- accounting --------------------------------------------------------------
 

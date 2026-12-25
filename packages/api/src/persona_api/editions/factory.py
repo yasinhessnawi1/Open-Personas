@@ -7,6 +7,7 @@ selected interface from ``app.state`` — no scattered ``if edition`` checks.
 
 from __future__ import annotations
 
+from functools import partial
 from typing import TYPE_CHECKING
 
 from persona.logging import get_logger
@@ -24,10 +25,24 @@ from persona_api.editions.owner_resolver import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from sqlalchemy import Engine
+
     from persona_api.billing import StripeGateway
     from persona_api.config import APIConfig
+    from persona_api.realtime.channel import UserEventChannel
+    from persona_api.services.background_limit import BackgroundGate, HeldUntil, MayStart
 
-__all__ = ["build_credits_policy", "build_owner_resolver", "build_stripe_gateway"]
+__all__ = [
+    "build_background_gate",
+    "build_background_hold",
+    "build_credits_policy",
+    "build_held_release",
+    "build_owner_resolver",
+    "build_stripe_gateway",
+    "has_background_limit",
+]
 
 _log = get_logger("api.editions.factory")
 
@@ -49,8 +64,65 @@ def build_credits_policy(config: APIConfig) -> CreditsPolicy:
     the cap never applies to a self-host install.
     """
     if config.edition is Edition.cloud:
-        return MeteredCreditsPolicy(daily_cap=config.credits_max_per_day)
+        return MeteredCreditsPolicy(
+            daily_cap=config.credits_max_per_day, background_limit=has_background_limit(config)
+        )
     return UnlimitedCreditsPolicy()
+
+
+def has_background_limit(config: APIConfig) -> bool:
+    """Whether this install limits background work: cloud, and switched on (R9-094)."""
+    return config.edition is Edition.cloud and config.background_limit_enabled
+
+
+def build_background_gate(
+    config: APIConfig, *, rls_engine: Engine, event_channel: UserEventChannel | None = None
+) -> MayStart:
+    """What every start of background work asks first (R9-094).
+
+    The limit exists in the cloud edition with ``PERSONA_BACKGROUND_LIMIT_ENABLED`` on.
+    Anywhere else the answer is always yes, and nothing is read or written for it.
+    """
+    # Here and not above: the services import the credits policy of this package.
+    from persona_api.services.background_limit import always_open  # noqa: PLC0415
+
+    gate = _the_limit(config, rls_engine=rls_engine, event_channel=event_channel)
+    return always_open if gate is None else gate.may_start
+
+
+def build_background_hold(
+    config: APIConfig, *, rls_engine: Engine, event_channel: UserEventChannel | None = None
+) -> HeldUntil | None:
+    """The same gate for work that waits instead of being left out: memory, a task's step.
+
+    ``None`` where there is no limit, so that nothing is read to find out what is background.
+    """
+    gate = _the_limit(config, rls_engine=rls_engine, event_channel=event_channel)
+    return None if gate is None else gate.held_until
+
+
+def build_held_release(config: APIConfig, *, rls_engine: Engine) -> Callable[[str], None] | None:
+    """What the worker does once it held an owner's job: look if the limit was lifted meanwhile.
+
+    ``None`` where there is no limit, since nothing is held there.
+    """
+    from persona_api.jobs.queue import JobQueue  # noqa: PLC0415
+    from persona_api.services.background_limit import release_if_lifted  # noqa: PLC0415
+
+    held_until = build_background_hold(config, rls_engine=rls_engine)
+    if held_until is None:
+        return None
+    return partial(release_if_lifted, JobQueue(rls_engine), held_until=held_until)
+
+
+def _the_limit(
+    config: APIConfig, *, rls_engine: Engine, event_channel: UserEventChannel | None
+) -> BackgroundGate | None:
+    if not has_background_limit(config):
+        return None
+    from persona_api.services.background_limit import BackgroundGate  # noqa: PLC0415
+
+    return BackgroundGate(rls_engine, event_channel=event_channel)
 
 
 def build_stripe_gateway(config: APIConfig) -> StripeGateway | None:

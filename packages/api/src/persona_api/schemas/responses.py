@@ -714,8 +714,8 @@ class WalletResponse(_Output):
 
     Spec M5 (B4 + B6, D-M5-27) adds the three renewal/status fields. All three are
     EXPOSE-ONLY: the columns already exist and the Stripe webhook already writes them
-    (``customer.subscription.updated`` → ``subscription_service.upsert_subscription``;
-    ``invoice.payment_failed`` → ``mark_past_due``). No new webhook events, no
+    (``customer.subscription.updated`` → ``subscription_service.store_subscription_state``;
+    ``invoice.payment_failed`` → the same). No new webhook events, no
     migration — the data was simply unreadable. ``subscription_status`` is what lets
     the billing page tell a ``past_due`` user their payment failed and their allowance
     will not renew until it is fixed (D-M5-14), instead of leaving them to wonder why
@@ -883,6 +883,53 @@ class LedgerEntry(_Output):
     created_at: datetime
 
 
+class MonthSpend(_Output):
+    """What one source cost in the month: a chat, a routine's steps, a voice call (R9-094).
+
+    * ``source`` is the ledger reason without its price basis, such as ``"chat_turn"``.
+    * ``credits`` is what was spent. A refund has a source of its own and is below zero.
+    * ``cost_cents`` is what the providers charged; ``None`` when no row recorded it.
+    * ``cost_basis`` is how it was priced, or ``"mixed"`` when that differs between rows.
+    """
+
+    source: str
+    credits: int
+    events: int
+    cost_cents: float | None = None
+    cost_basis: str | None = None
+
+
+class MonthUsageResponse(_Output):
+    """The caller's current month: what was spent, by source, and on background work (R9-094).
+
+    The month runs from ``month_start`` up to ``month_end``: the calendar month in UTC on
+    Free, the monthly return of the day the paid period began on a plan. ``month_credits`` is
+    what the plan includes for a month, and ``None`` where nothing is metered (self-hosted).
+    ``background_used`` is the part of ``spent`` that went to work nobody asked for at that
+    moment: routines, memory, and personas that speak first.
+
+    ``limit`` is how many credits background work may use in a month before it pauses. It is
+    ``None`` where there is no such limit (self-hosted, or not switched on by the operator),
+    and there is nothing to show or to change then. ``limit_enabled`` is the caller's own
+    switch for it. ``paused_until`` is when the pause ends, and ``None`` while background work
+    runs, also when the caller let it go on.
+
+    ``as_of`` is when this was read. Of two answers the later one is true: an answer read
+    before a change can arrive after it.
+    """
+
+    as_of: datetime
+
+    month_start: datetime
+    month_end: datetime
+    month_credits: int | None
+    spent: list[MonthSpend]
+    background_used: int
+    limit: int | None = None
+    limit_enabled: bool | None = None
+    paused_until: datetime | None = None
+
+
 # -- profile (Spec K6, K6-D-1) ----------------------------------------------
 
 
@@ -1043,7 +1090,8 @@ class SpecialitySummary(_Output):
 
     The user-facing "Specialities" surface renders skills with their source-assigned
     trust tier (S1-D-3 — never self-declared) and binds consent to ``content_hash``
-    (S1-D-5: a synced body change → new hash → prior consent is stale → re-gate).
+    (S1-D-5: a synced change to the body or a section → new hash → prior consent is
+    stale → re-gate).
     ``requires_consent`` is the enablement gate (S1-D-4: ``community``/``third_party``
     need owner consent before injection; ``builtin``/``vetted`` activate freely).
     """
@@ -1055,7 +1103,8 @@ class SpecialitySummary(_Output):
     trust: str
     #: True for community/third_party (S1-D-4); drives the consent flow.
     requires_consent: bool
-    #: sha256 of the SKILL.md body — the version handle consent binds to (S1-D-5).
+    #: The version handle consent binds to (S1-D-5): sha256 of the SKILL.md body or, for a
+    #: skill with sections, of the body and every section (``sections.skill_content_hash``).
     content_hash: str | None = None
     #: Provenance (source-assigned, S1-D-3) — "builtin" or an S2 source id, + repo/commit.
     source: str | None = None
@@ -1069,7 +1118,7 @@ class PersonaSpecialitySummary(SpecialitySummary):
     The persona-scoped surface adds the server-computed ``consent_state`` — the one
     security-authoritative bit the client cannot derive (it needs the consent store +
     the current hash). ``not_required`` (builtin/vetted), ``granted`` (consented at the
-    current hash), ``stale`` (consented at an old body hash → re-gate, S1-D-5), or
+    current hash), ``stale`` (consented at an old hash → re-gate, S1-D-5), or
     ``none`` (never/revoked → default-deny). Enablement (the ``skills:`` declaration)
     and ``unavailable`` stay client-derived from the edited persona draft.
     """
@@ -1531,6 +1580,8 @@ class ApprovalOut(_Output):
     status: str
     #: True when the user changed the action before saying yes (a ``modify`` decision exists).
     edited: bool = False
+    #: Counts the edits of the action. The decision sends it back, so it is about what was shown.
+    version: int = 1
 
 
 class ApprovalDecisionResult(_Output):
@@ -1626,7 +1677,8 @@ class TaskSummaryOut(_Output):
     task_id: str
     persona_id: str
     goal: str
-    #: ``standing`` (confirmed, usually scheduled) or ``ad_hoc`` (a one-off; Spec W1, D-W1-2).
+    #: ``standing`` (goes on by itself) or ``ad_hoc`` (a one-off; Spec W1, D-W1-2). With a
+    #: schedule, that says which: it can be edited, the task's stored kind cannot.
     kind: str
     status: str  # IntrospectionStatus (just_created/progressing/waiting_on_user/scheduled/…)
     paused: bool

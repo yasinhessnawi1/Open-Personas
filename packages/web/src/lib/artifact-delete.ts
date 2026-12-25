@@ -6,6 +6,7 @@
  */
 
 import type { Client } from "openapi-fetch";
+import { unwrap } from "@/lib/api/client";
 import type { paths } from "@/lib/api/schema";
 
 /** The fields of a listed artifact the delete needs. */
@@ -14,16 +15,24 @@ export interface DeletableArtifact {
   metadata?: { conversation_id: string | null } | null;
 }
 
+/**
+ * @returns `false` when it was already gone: deleted in another tab, so it only has to
+ *   leave this view.
+ * @throws ApiError when the server refuses.
+ */
 export async function deleteArtifact(
   api: Pick<Client<paths>, "DELETE">,
   personaId: string,
   item: DeletableArtifact,
-): Promise<void> {
+): Promise<boolean> {
   const conversationId = item.metadata?.conversation_id ?? undefined;
-  await api.DELETE("/v1/personas/{persona_id}/artifacts/{ref}", {
+  const answer = await api.DELETE("/v1/personas/{persona_id}/artifacts/{ref}", {
     params: {
       path: { persona_id: personaId, ref: item.ref },
       query: conversationId ? { conversation_id: conversationId } : undefined,
     },
   });
+  if (answer.response.status === 404) return false;
+  await unwrap(answer);
+  return true;
 }

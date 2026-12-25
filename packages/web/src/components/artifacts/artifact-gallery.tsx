@@ -14,7 +14,7 @@ import {
   Trash2,
   Upload,
 } from "lucide-react";
-import { useTranslations } from "next-intl";
+import { useLocale, useTranslations } from "next-intl";
 import { useEffect, useMemo, useState } from "react";
 import { useAuth } from "@/auth";
 import { SkeletonBlock } from "@/components/patterns/loading";
@@ -225,11 +225,14 @@ export function ArtifactGallery({ personaId, initial }: ArtifactGalleryProps) {
     if (!ok) return;
     setDeleting(item.ref);
     try {
-      await deleteArtifact(api, personaId, item);
-      notify({ level: "success", title: tn("deleted", { name }) });
+      if (await deleteArtifact(api, personaId, item)) {
+        notify({ level: "success", title: tn("deleted", { name }) });
+      }
       // Reflect immediately (the sheet has no server re-render cycle).
       setRemoved((prev) => new Set(prev).add(item.ref));
       setPreview((p) => (p?.ref === item.ref ? null : p));
+    } catch {
+      notify({ level: "error", title: t("deleteFailed") });
     } finally {
       setDeleting(null);
     }
@@ -527,6 +530,7 @@ function DocMeta({
   error?: boolean;
 }) {
   const t = useTranslations("artifacts");
+  const locale = useLocale();
   const Icon = typeIcon(item);
   const rows: [string, string][] = [
     [t("metaSize"), formatBytes(item.size_bytes)],
@@ -537,7 +541,10 @@ function DocMeta({
   if (item.metadata?.created_at)
     rows.push([
       t("metaCreated"),
-      new Date(item.metadata.created_at).toLocaleString(),
+      new Date(item.metadata.created_at).toLocaleString(locale, {
+        dateStyle: "medium",
+        timeStyle: "short",
+      }),
     ]);
   return (
     <div className="flex flex-col items-center gap-4 px-6 py-10">
@@ -626,13 +633,13 @@ function ArtifactTile({
         </div>
       </button>
 
-      {/* hover-revealed actions (always visible to keyboard/touch via focus-within) */}
-      <div className="absolute top-2 right-2 flex gap-1 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100">
+      {/* hover-revealed actions, always there without a mouse */}
+      <div className="reveal-on-hover absolute top-2 right-2 flex gap-1">
         <button
           type="button"
           onClick={onDownload}
           aria-label={t("download")}
-          className="grid size-7 place-items-center rounded-md border border-border bg-background/90 text-muted-foreground backdrop-blur hover:text-foreground"
+          className="grid size-7 place-items-center rounded-md border border-border bg-background/90 text-muted-foreground backdrop-blur hover:text-foreground pointer-coarse:size-11"
         >
           <Download className="size-3.5" aria-hidden="true" />
         </button>
@@ -641,7 +648,7 @@ function ArtifactTile({
           onClick={onDelete}
           disabled={disabled}
           aria-label={t("deleteLabel", { ref: name })}
-          className="grid size-7 place-items-center rounded-md border border-border bg-background/90 text-destructive backdrop-blur hover:bg-destructive/10 disabled:opacity-50"
+          className="grid size-7 place-items-center rounded-md border border-border bg-background/90 text-destructive backdrop-blur hover:bg-destructive/10 disabled:opacity-50 pointer-coarse:size-11"
         >
           <Trash2 className="size-3.5" aria-hidden="true" />
         </button>

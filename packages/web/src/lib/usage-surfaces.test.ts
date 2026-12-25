@@ -3,21 +3,21 @@ import {
   aggregateBySurface,
   creditShare,
   type LedgerEntry,
+  ledgerRow,
+  monthRow,
   SURFACE_ORDER,
   surfaceKey,
   totalsOf,
 } from "./usage-surfaces";
 
-function entry(
-  partial: Partial<LedgerEntry> & { reason: string },
-): LedgerEntry {
-  return {
+function entry(partial: Partial<LedgerEntry> & { reason: string }) {
+  return ledgerRow({
     delta: -10,
     cost_cents: 1.0,
     cost_basis: "actual_openrouter",
     created_at: "2026-07-18T00:00:00Z",
     ...partial,
-  };
+  });
 }
 
 describe("surfaceKey", () => {
@@ -40,9 +40,8 @@ describe("surfaceKey", () => {
     expect(surfaceKey("agentic_run:estimate_static")).toBe("agentic");
     expect(surfaceKey("task_leg:actual_openrouter")).toBe("task");
     expect(surfaceKey("sandbox:infra_flat")).toBe("sandbox");
-    // Background LLM — including voice-autopick (voice_pick), per the backend
-    // LedgerEntry docstring which buckets it with episodic + initiative.
-    expect(surfaceKey("voice_pick:estimate_static")).toBe("background");
+    // Choosing a new persona's voice is part of making it, not talking to it.
+    expect(surfaceKey("voice_pick:estimate_static")).toBe("authoring");
     expect(surfaceKey("episodic_consolidation:estimate_static")).toBe(
       "background",
     );
@@ -53,6 +52,54 @@ describe("surfaceKey", () => {
     );
     expect(surfaceKey("embeddings:actual_openrouter")).toBe("background");
     expect(surfaceKey("connectors_mcp:infra_flat")).toBe("background");
+  });
+
+  it("puts exactly the server's background sources under background (R9-094)", () => {
+    // LEDGER_GROUPS in services/background_limit.py: the row must equal the
+    // `background_used` the server sums.
+    const background = [
+      "episodic_consolidation",
+      "initiative_deferred_flush",
+      "initiative_event_candidate",
+      "initiative_scan",
+      "synthesis",
+      "task_leg_background",
+      "title_refresh",
+    ];
+    const askedFor = {
+      agentic_run: "agentic",
+      avatar_gen: "image",
+      chat_turn: "chat",
+      chat_turn_delegated: "chat",
+      file_extract: "files",
+      file_extract_sandbox: "files",
+      image_chat: "image",
+      image_chat_pre: "image",
+      image_chat_refund: "image",
+      image_chat_trueup: "image",
+      image_gen: "image",
+      image_gen_pre: "image",
+      image_gen_refund: "image",
+      image_gen_trueup: "image",
+      persona_authoring: "authoring",
+      persona_authoring_refine: "authoring",
+      persona_capability_recommend: "authoring",
+      persona_tool_recommend: "authoring",
+      sandbox: "sandbox",
+      sms_segments: "messages",
+      task_leg: "task",
+      voice: "voice",
+      voice_pick: "authoring",
+    };
+    for (const source of background) {
+      expect(surfaceKey(source), source).toBe("background");
+      expect(surfaceKey(`${source}:estimate_static:shortfall`)).toBe(
+        "background",
+      );
+    }
+    for (const [source, surface] of Object.entries(askedFor)) {
+      expect(surfaceKey(source), source).toBe(surface);
+    }
   });
 
   it("files an image a persona made in chat under image spend, not chat (R9-308)", () => {
@@ -107,7 +154,7 @@ describe("aggregateBySurface", () => {
       }),
       entry({ reason: "sandbox:infra_flat", delta: -2, cost_cents: 0 }),
       entry({
-        reason: "voice_pick:estimate_static",
+        reason: "initiative_scan:estimate_static",
         delta: -1,
         cost_cents: 0.1,
       }),
@@ -146,6 +193,29 @@ describe("aggregateBySurface", () => {
     const chat = groups.find((g) => g.key === "chat");
     expect(chat?.basis).toBeNull();
     expect(chat?.hasCost).toBe(false);
+  });
+
+  it("adds up a month's totals, counting the charges behind each one", () => {
+    const groups = aggregateBySurface([
+      monthRow({
+        source: "task_leg_background",
+        credits: 40,
+        events: 12,
+        cost_cents: 30,
+        cost_basis: "actual_openrouter",
+      }),
+      monthRow({ source: "synthesis", credits: 3, events: 2 }),
+      monthRow({ source: "task_leg", credits: 5, events: 1 }),
+    ]);
+    expect(groups.map((g) => g.key)).toEqual(["task", "background"]);
+    expect(groups[1]).toEqual({
+      key: "background",
+      count: 14,
+      creditsCharged: 43,
+      costCents: 30,
+      hasCost: true,
+      basis: "actual_openrouter",
+    });
   });
 
   it("returns [] for an empty ledger (community edition)", () => {
@@ -187,6 +257,6 @@ describe("totalsOf + creditShare", () => {
 describe("SURFACE_ORDER", () => {
   it("covers every SurfaceKey exactly once", () => {
     expect(new Set(SURFACE_ORDER).size).toBe(SURFACE_ORDER.length);
-    expect(SURFACE_ORDER).toHaveLength(9);
+    expect(SURFACE_ORDER).toHaveLength(11);
   });
 });

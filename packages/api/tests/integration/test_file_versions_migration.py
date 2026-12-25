@@ -1,4 +1,4 @@
-"""Spec FV0 T8: migration 076, ``files`` and ``file_versions`` on Postgres.
+"""Spec FV0 T8: migration 079, ``files`` and ``file_versions`` on Postgres.
 
 - The migration on a deployed database: upgrade, downgrade (in the stated order, leaving
   every other table), upgrade again; RLS ENABLE and FORCE with ``user_isolation`` on both.
@@ -92,14 +92,14 @@ def _tables(url: str) -> set[str]:
         engine.dispose()
 
 
-def test_076_round_trips_on_a_deployed_database(clean_db: str) -> None:
+def test_079_round_trips_on_a_deployed_database(clean_db: str) -> None:
     cfg = _config(clean_db)
     command.upgrade(cfg, "head")  # fresh: 001's create_all built them, 076 adds the RLS
     expected = (True, True, "user_isolation", _PREDICATE, _PREDICATE)
     assert _rls(clean_db) == {"files": expected, "file_versions": expected}
     before = _tables(clean_db)
 
-    command.downgrade(cfg, "075_document_index_backlog")
+    command.downgrade(cfg, "078_document_index_backlog")
     assert _rls(clean_db) == {}
     assert _tables(clean_db) == before - set(_TABLES)  # only these two go
 
@@ -110,7 +110,7 @@ def test_076_round_trips_on_a_deployed_database(clean_db: str) -> None:
 
 def test_the_downgrade_drops_in_the_stated_order() -> None:
     """Policies, NO FORCE, DISABLE, then file_versions, then files."""
-    source = (_API_DIR / "alembic" / "versions" / "076_file_versions.py").read_text()
+    source = (_API_DIR / "alembic" / "versions" / "079_file_versions.py").read_text()
     body = source[source.index("def downgrade") :]
     order = [
         body.index("DROP POLICY"),

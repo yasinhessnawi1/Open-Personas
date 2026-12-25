@@ -44,6 +44,9 @@ class ModelMetadata(BaseModel):
     Attributes:
         cost_input_per_1k_tokens: Provider cost per 1k INPUT tokens (cents).
         cost_output_per_1k_tokens: Provider cost per 1k OUTPUT tokens (cents).
+        cost_cached_input_per_1k_tokens: The lower cost of input the provider had cached
+            (cents), when the OpenRouter catalog publishes one. Only prices a call that
+            was stopped before it reported its cost (TC0).
         latency_p50_ms: Published / best-estimate first-token p50 latency (ms).
             The live
             :class:`~persona_runtime.routing.latency.FirstTokenLatencyTracker`
@@ -61,6 +64,7 @@ class ModelMetadata(BaseModel):
 
     cost_input_per_1k_tokens: float = Field(ge=0.0)
     cost_output_per_1k_tokens: float = Field(ge=0.0)
+    cost_cached_input_per_1k_tokens: float | None = Field(default=None, ge=0.0)
     latency_p50_ms: float = Field(ge=0.0)
     quality_benchmark: float = Field(ge=0.0, le=1.0)
     tools_supported: bool

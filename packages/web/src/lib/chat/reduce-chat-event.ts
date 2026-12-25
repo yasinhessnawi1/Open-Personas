@@ -195,6 +195,7 @@ export function reduceChatEvent(
       budget: ev.data.budget,
       // An approval answered in chat whose task waits: say why (D-ORCH-11-18-d (2)).
       ...(held ? { approvalHeld: held } : {}),
+      ...(ev.data.message_id ? { savedId: ev.data.message_id } : {}),
     };
   }
   return a;
@@ -233,6 +234,8 @@ export interface PersistedMessage {
   originated?: boolean;
   /** R9-333: how the saved turn ended (`complete`, `error`, ...); null when it has none. */
   streaming_status?: string | null;
+  /** On an edited question it names the message it replaced (`edited_from`). */
+  channel?: Record<string, unknown> | null;
 }
 
 /**
@@ -255,6 +258,9 @@ export function persistedToView(m: PersistedMessage): ChatMessageView {
   const status = m.streaming_status
     ? { streamingStatus: m.streaming_status }
     : {};
+  // R9-429: likewise, only on an edited question.
+  const editedFrom = m.channel?.edited_from;
+  const edited = typeof editedFrom === "string" ? { editedFrom } : {};
   const events = m.events;
   if (!events || events.length === 0) {
     return {
@@ -264,6 +270,7 @@ export function persistedToView(m: PersistedMessage): ChatMessageView {
       tier,
       originated,
       ...status,
+      ...edited,
     };
   }
   let view: ChatMessageView = {

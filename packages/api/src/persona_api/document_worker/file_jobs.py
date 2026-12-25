@@ -9,7 +9,8 @@ Before any engine opens the bytes:
 
 - the file must be at most the edit size for its kind (5 MiB for text kinds, 25 MiB for
   the rest), else ``too_large``;
-- an Office file (xlsx, docx, pptx) must pass the archive guard, as a parse must.
+- an Office file (xlsx, docx, pptx) must pass the files' archive guard, which is stricter
+  than the one a parse uses: an edit writes the archive back.
 
 Every reply is built as its contract model, so a read past its bounds is refused here
 instead of being sent.
@@ -25,13 +26,14 @@ import os
 from pathlib import Path
 from typing import Any
 
-from persona.documents.archive_guard import check_ooxml_archive, is_encrypted_office_file
 from persona.documents.errors import (
     CorruptDocumentError,
+    DocumentTooLongError,
     MissingDependencyError,
     UnsupportedFormatError,
 )
-from persona.documents.parsers import SUPPORTED_EXTENSIONS
+from persona.documents.parsers import SUPPORTED_EXTENSIONS, parse_document
+from persona.files.archive_guard import check_ooxml_archive, is_encrypted_office_file
 from persona.files.engines import engine_for
 from persona.files.errors import (
     FileEditWouldDamageError,
@@ -49,8 +51,6 @@ from persona.files.jobs import (
 )
 from persona.files.limits import edit_byte_cap
 from pydantic import TypeAdapter
-
-from persona_api.document_worker.untrusted import parse_untrusted_document
 
 __all__ = ["OUTPUT_SUFFIX_BY_KIND", "content_hash", "run_file_job"]
 
@@ -132,7 +132,7 @@ def _run(job: InspectJob | RenderJob | EditJob) -> dict[str, Any]:
     # A kind the parsers do not read (pptx, deferred by D-14-X-pptx-deferral) has no
     # text to re-extract: the edit still stands, with no parse result.
     parse_result = (
-        parse_untrusted_document(out_path, render_dir=None).parse_result
+        parse_document(out_path)
         if job.extract_text and out_path.suffix in SUPPORTED_EXTENSIONS
         else None
     )
@@ -167,6 +167,9 @@ def run_file_job(raw: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         return _error("unsupported", exc), False
     except CorruptDocumentError as exc:
         return _error("corrupt", exc), False
+    except DocumentTooLongError as exc:
+        # The edit made the document longer than one the api reads: it would not be found.
+        return _error("too_long", exc), False
     except MissingDependencyError as exc:
         return _error("missing_dependency", exc), False
     except MemoryError as exc:

@@ -39,7 +39,7 @@ from persona.errors import (
 )
 from persona.logging import get_logger
 from persona.schedules import next_fire_after, pattern_to_rule
-from persona.tasks import Contract, ContractAttachment, Task
+from persona.tasks import Contract, ContractAttachment, Task, TaskKind
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -204,6 +204,8 @@ def create_user_schedule(
         conversation_id=None,  # no originating chat turn — the calendar is the door
         schedule_id=schedule_id,
         now=now,
+        # Booked once is one piece of work the person asked for; a cadence is a routine.
+        kind=TaskKind.STANDING if recurrence is not None else TaskKind.AD_HOC,
     )
     try:
         tasks.create(task)

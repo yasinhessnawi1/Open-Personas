@@ -154,23 +154,20 @@ def _run_parse(job: dict[str, Any]) -> tuple[dict[str, Any], bool]:
     """Parse one file."""
     from persona.documents.errors import (  # noqa: PLC0415
         CorruptDocumentError,
+        DocumentTooLongError,
         MissingDependencyError,
         UnsupportedFormatError,
     )
+    from persona.documents.parsers import parse_document  # noqa: PLC0415
 
-    from persona_api.document_worker.untrusted import parse_untrusted_document  # noqa: PLC0415
-
-    render_dir = job.get("render_dir")
     try:
-        parsed = parse_untrusted_document(
-            Path(job["path"]),
-            render_dir=Path(render_dir) if render_dir else None,
-            dpi=int(job["dpi"]),
-        )
+        result = parse_document(Path(job["path"]))
     except UnsupportedFormatError as exc:
         return _error("unsupported", exc), False
     except CorruptDocumentError as exc:
         return _error("corrupt", exc), False
+    except DocumentTooLongError as exc:
+        return _error("too_long", exc), False
     except MissingDependencyError as exc:
         return _error("missing_dependency", exc), False
     except MemoryError as exc:
@@ -183,8 +180,7 @@ def _run_parse(job: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         {
             "kind": "ok",
             "type": "parse",
-            "parse_result": parsed.parse_result.model_dump(mode="json"),
-            "page_images": [str(p) for p in parsed.page_images],
+            "parse_result": result.model_dump(mode="json"),
         },
         False,
     )
@@ -200,12 +196,13 @@ def main(argv: list[str] | None = None) -> int:
     frames = _private_stdout()
     jobs = sys.stdin.buffer
     applied = _apply_limits(args.memory_bytes, args.cpu_seconds)
+    if sys.platform != "win32":
+        os.nice(10)  # answering people comes before reading files
     applied["oom_first"] = sys.platform.startswith("linux") and _volunteer_for_the_oom_killer()
     _quiet()
     # Import the parsers and the file contract now, under the limits, so the first job
     # does not pay for it. The engines' libraries load with the first job of their kind.
     import persona_api.document_worker.file_jobs  # noqa: F401, PLC0415
-    import persona_api.document_worker.untrusted  # noqa: F401, PLC0415
 
     write_frame(frames, {"kind": "ready", "pid": os.getpid(), "limits": applied})
     while True:

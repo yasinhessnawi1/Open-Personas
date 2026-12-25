@@ -29,7 +29,6 @@ const FAKE_DOC = {
   page_count: 5,
   sheet_names: null,
   size_bytes: 20_000,
-  images: [],
   text_stored: false,
   text_partial: false,
   index_state: "not_needed" as const,

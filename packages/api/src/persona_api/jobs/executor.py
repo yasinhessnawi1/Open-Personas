@@ -20,12 +20,12 @@ a future persona-leg handler drives), so both the direct-DB and collaborator
 paths are owner-bound by the same one act — belt and suspenders.
 
 Failure policy (T6): a :class:`~persona.errors.PermanentJobError` from the handler
-terminates the job as ``failed`` (non-retryable). A
-:class:`~persona.errors.JobDeferredError` puts the job back, due later, without spending an
-attempt (D-FV0-31). Any other exception is transient
+terminates the job as ``failed`` (non-retryable). Any other exception is transient
 — the job retries with capped-exponential backoff (jittered) until the type's
 ``max_attempts`` is reached, then dead-letters as ``dead`` with the recorded
-cause. A worker that *crashes* mid-job (no exception fires) is the lease-expiry
+cause. A :class:`~persona.errors.JobPostponedError` is neither: the work cannot start
+yet, so the same job waits in the queue until the time it names, its attempt given
+back (R9-420). A worker that *crashes* mid-job (no exception fires) is the lease-expiry
 reclaim path; the crash-loop cap dead-letters a job re-claimed past its attempts
 so neither failure mode storms (criterion 5). A drain cancellation re-raises and
 leaves the job for reclaim (T5). A **pre-dispatch poison** — a job type this
@@ -43,14 +43,17 @@ import secrets
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from persona.errors import JobDeferredError, PermanentJobError, UnknownJobTypeError
+from persona.errors import JobPostponedError, PermanentJobError, UnknownJobTypeError
 from persona.jobs import JobState
 from persona.logging import get_logger
 
 from persona_api.jobs.context import WorkerJobContext
+from persona_api.jobs.queue import HELD_PRIORITY
 from persona_api.middleware.rls_context import current_user_id
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from persona.jobs import JobRegistry, JobTypeSpec, LeasePolicy, RetryPolicy
     from sqlalchemy import Engine
 
@@ -81,6 +84,8 @@ class JobExecutor:
         rls_engine: The ``persona_app`` RLS engine handlers' owner-scoped
             connections are built on — NOT the dispatch engine.
         worker_id: This worker's identity (lease ownership checks).
+        on_held: Called with the owner once a job of theirs waits for the next month (R9-094).
+            Only here is the job back in the queue; its handler ended before that.
     """
 
     def __init__(
@@ -90,11 +95,13 @@ class JobExecutor:
         registry: JobRegistry,
         rls_engine: Engine,
         worker_id: str,
+        on_held: Callable[[str], None] | None = None,
     ) -> None:
         self._queue = queue
         self._registry = registry
         self._rls_engine = rls_engine
         self._worker_id = worker_id
+        self._on_held = on_held
 
     async def execute(self, record: JobRecord) -> JobState:
         """Run one claimed job; return its terminal-or-failed state.
@@ -145,6 +152,9 @@ class JobExecutor:
             job_id=record.id,
             job_type=record.type,
             attempt=record.attempt,
+            idempotency_key=record.idempotency_key,
+            priority=record.priority,
+            last_error=record.last_error,
         )
 
         # THE CHOKE POINT — bind the job owner's RLS scope for the whole handler
@@ -161,22 +171,25 @@ class JobExecutor:
             # so the task is truly cancelled — never fall through to complete().
             _log.info("job cancelled mid-flight (drain)", job_id=record.id, type=record.type)
             raise
-        except JobDeferredError as exc:
-            # The handler cannot run for now, through no fault of the job: back to the
-            # queue, due later, at the same attempt (D-FV0-31, fifth review F1).
-            scheduled_at = datetime.now(UTC) + timedelta(seconds=max(exc.delay_seconds, 0.0))
-            self._queue.defer(
+        except JobPostponedError as exc:
+            # The work cannot start yet: the same job waits its turn, no retry spent.
+            self._queue.postpone(
                 job_id=record.id,
                 worker_id=self._worker_id,
                 reason=str(exc),
-                scheduled_at=scheduled_at,
+                until=exc.until,
+                gives_way_to=exc.gives_way_to,
+                priority=exc.priority,
             )
-            _log.warning(
-                "job deferred",
+            _log.info(
+                "job postponed",
                 job_id=record.id,
                 type=record.type,
-                delay_seconds=round(exc.delay_seconds, 3),
+                reason=exc.message,
+                until=exc.until.isoformat(),
             )
+            if exc.priority == HELD_PRIORITY and self._on_held is not None:
+                self._on_held(record.owner_id)
             return JobState.QUEUED
         except PermanentJobError as exc:
             # The handler declared this failure permanent (non-retryable) → terminal.

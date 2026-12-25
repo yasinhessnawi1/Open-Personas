@@ -42,7 +42,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Literal, Protocol
 
-from persona.documents.ingest import IngestStrategy
+from persona.documents.ingest import IngestStrategy, decide_strategy
 from persona.errors import PersonaError, PersonaNotFoundError, SandboxViolationError
 from persona.files.errors import (
     FileTooLargeError,
@@ -81,7 +81,6 @@ if TYPE_CHECKING:
 
     from persona_api.document_worker.admission import UploadLease
     from persona_api.document_worker.pool import FileEditOutcome, ParsePurpose
-    from persona_api.document_worker.untrusted import ParsedDocument
     from persona_api.services.document_index import DocumentIndexScheduler
     from persona_api.services.document_service import DocumentRef
     from persona_api.storage import FileStorage
@@ -106,8 +105,8 @@ AUDIT_ACTION = "file.edit"
 
 
 class StagedCopyError(PersonaError):
-    """A ref naming the copy of a conversation document a turn stages for the tools
-    (``uploads/<name>``): a working copy, never a file (D-FV0-02)."""
+    """A ref naming the copy of a conversation document a turn stages for the tools: a
+    working copy, never a file (D-FV0-02)."""
 
     def __init__(self, ref: str) -> None:
         super().__init__(
@@ -151,11 +150,10 @@ class FileEditor(Protocol):
         self,
         path: Path,
         *,
-        render_dir: Path | None,
         owner_id: str,
         purpose: ParsePurpose,
         lease: UploadLease | None = None,
-    ) -> ParsedDocument: ...
+    ) -> ParseResult: ...
 
 
 class _NoChunks:
@@ -163,6 +161,19 @@ class _NoChunks:
 
     def delete_document(self, conversation_id: str, doc_ref: str) -> None:
         _ = (conversation_id, doc_ref)
+
+
+def _refuse_too_long(parse_result: ParseResult | None) -> None:
+    """Refuse a document's new text when an upload of it would be refused as too long.
+
+    Before anything is committed: afterwards the document could not be stored as what its
+    file now is.
+
+    Raises:
+        DocumentTooLongError: It holds more than is read of one document.
+    """
+    if parse_result is not None:
+        decide_strategy(parse_result, doc_ref="")
 
 
 class FileEditService:
@@ -206,6 +217,7 @@ class FileEditService:
             UnsupportedFileOperationError, FileEditWouldDamageError: Refused (the
                 worker's refusals come back as the contract's errors, untouched).
             FileEditConsentRequiredError: Refused by the consent gate (T12).
+            DocumentTooLongError: A document would hold more than is read of one.
             DocumentParserUnavailableError, DocumentParserBusyError: As the pool's jobs.
         """
         target, head = await asyncio.to_thread(self._prepare, owner_id, persona_id, file, actor)
@@ -232,6 +244,7 @@ class FileEditService:
         if not outcome.changed or outcome.data is None:
             return EditResult(file=target, version=head, changed=False)
         new_data = outcome.data
+        await asyncio.to_thread(_refuse_too_long, outcome.parse_result)
         result = await asyncio.to_thread(
             self._commit_edit, owner_id, persona_id, target, head, edit, new_data, actor
         )
@@ -274,6 +287,7 @@ class FileEditService:
                 self._storage.get, artifact_key(owner_id, persona_id, earlier.workspace_path)
             )
             parse_result = await self._reparse(owner_id, data, target.display_name)
+            await asyncio.to_thread(_refuse_too_long, parse_result)
         result = await asyncio.to_thread(
             self._commit_rollback, owner_id, persona_id, target, rollback, actor
         )
@@ -550,10 +564,7 @@ class FileEditService:
         with tempfile.TemporaryDirectory(prefix="persona-rollback-") as scratch:
             path = Path(scratch) / f"document{PurePosixPath(name).suffix.lower()}"
             await asyncio.to_thread(path.write_bytes, data)
-            parsed = await self._editor.parse(
-                path, render_dir=None, owner_id=owner_id, purpose="reparse"
-            )
-        return parsed.parse_result
+            return await self._editor.parse(path, owner_id=owner_id, purpose="reparse")
 
     async def _requeue(
         self, owner_id: str, result: EditResult, rewritten: DocumentRef | None
@@ -612,8 +623,8 @@ class FileEditService:
           ``files/<hash>/<name>`` unless the path is already content-addressed (an
           ``uploads/<32 hex><ext>`` whose bytes hash to its name), so a by-name path
           that changes later never changes version 1.
-        - **The staged document mirror never registers** (D-FV0-02): ``uploads/<name>``
-          of a conversation document is a copy staged for the tools each turn.
+        - **The staged document mirror never registers** (D-FV0-02): a document's copy is
+          staged for the tools each turn (:func:`document_service.is_staged_copy`).
         """
         if ref.split("/", 1)[0] == VERSIONS_PREFIX or is_any_sidecar(Path(ref)):
             raise _not_found(ref)  # version bytes no row names, or a sidecar: no file
@@ -627,7 +638,9 @@ class FileEditService:
             present = False
         if not present:
             raise _not_found(ref)
-        if self._is_staged_mirror(owner_id, persona_id, ref):
+        if document_service.is_staged_copy(
+            file_storage=self._storage, owner_id=owner_id, persona_id=persona_id, ref=ref
+        ):
             raise StagedCopyError(ref)
         meta = read_sidecar(self._storage, key)
         return registrar.register_legacy(
@@ -648,16 +661,6 @@ class FileEditService:
         if re.fullmatch(r"[0-9a-f]{32}", path.stem) is None:
             return False
         return content_hash(self._storage.get(key)) == path.stem
-
-    def _is_staged_mirror(self, owner_id: str, persona_id: str, ref: str) -> bool:
-        """Whether ``ref`` is ``uploads/<name>`` that a turn stages from a document named
-        ``name`` (``chat_service._resolve_turn_documents``) in any conversation."""
-        path = PurePosixPath(ref)
-        if len(path.parts) != 2 or path.parts[0] != "uploads":  # noqa: PLR2004
-            return False
-        return path.name in document_service.staged_document_names(
-            file_storage=self._storage, owner_id=owner_id, persona_id=persona_id
-        )
 
     def _register_document(
         self, owner_id: str, persona_id: str, ref: str, conversation_id: str, name: str

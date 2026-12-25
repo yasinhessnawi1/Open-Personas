@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 import _document_upload
 import pytest
+from _document_upload import upload
 from _rate_limit import frozen_rate_limiter
 from fastapi.testclient import TestClient
 from persona.stores.document_store import DocumentStore
@@ -218,6 +219,25 @@ class TestDocumentCascadeOnConversationDelete:
         )
         assert remaining == []
 
+    def test_the_copy_staged_for_the_file_tools_is_removed(
+        self, client: TestClient, workspace_root: Path, document_store: DocumentStore
+    ) -> None:
+        upload(
+            file_storage=LocalFileStorage(workspace_root),
+            owner_id="u1",
+            persona_id="astrid",
+            conversation_id="conv_u1",
+            file_bytes=b"private",
+            filename="letter.txt",
+            document_store=document_store,
+        )
+        copy = workspace_root / "u1/astrid/uploads/conv_u1/letter.txt"
+        copy.parent.mkdir(parents=True)
+        copy.write_bytes(b"private")
+
+        assert client.delete("/v1/conversations/conv_u1", headers=_auth()).status_code == 204
+        assert not copy.exists()
+
     def test_document_store_chunks_removed(
         self,
         client: TestClient,
@@ -377,7 +397,8 @@ class TestTheCascadeRunsWhileTheRowStillExists:
         client.app.state.document_index_scheduler = _Scheduler()  # type: ignore[attr-defined]
         resp = client.delete("/v1/conversations/conv_u1", headers=_auth())
         assert resp.status_code == 204
-        assert order == ["documents", "backlog:u1:conv_u1", "row"]
+        # Once more after the row: an upload can end while the conversation is deleted.
+        assert order == ["documents", "backlog:u1:conv_u1", "row", "documents"]
 
     def test_a_backlog_that_cannot_be_dropped_does_not_stop_the_delete(
         self, client: TestClient, monkeypatch: pytest.MonkeyPatch
@@ -427,7 +448,7 @@ class TestDocumentsGoWhileTheConversationExists:
         resp = client.delete("/v1/conversations/conv_u1", headers=_auth())
 
         assert resp.status_code == 204
-        assert events == ["documents", "row"]
+        assert "documents" in events[: events.index("row")]
 
     def test_a_document_store_failure_leaves_the_conversation_in_place(
         self,
@@ -446,3 +467,59 @@ class TestDocumentsGoWhileTheConversationExists:
             client.delete("/v1/conversations/conv_u1", headers=_auth())
 
         assert "row" not in events
+
+
+class TestAnUploadThatEndsDuringTheDelete:
+    """It stored its document after the documents were removed and before the row was gone, so
+    its own check still found the conversation."""
+
+    @pytest.fixture
+    def _upload_during_the_row_delete(
+        self,
+        client: TestClient,  # noqa: ARG002 - its fixture stubs the row delete replaced here
+        workspace_root: Path,
+        document_store: DocumentStore,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("PERSONA_DOC_INJECT_THRESHOLD", "100")  # so the text is chunked
+
+        def _delete_row(**_kw: Any) -> None:  # noqa: ANN401
+            upload(
+                file_storage=LocalFileStorage(workspace_root),
+                owner_id="u1",
+                persona_id="astrid",
+                conversation_id="conv_u1",
+                file_bytes=("Paragraph. " * 200).encode(),
+                filename="late.txt",
+                document_store=document_store,
+            )
+            assert document_store.get_all("conv_u1")
+
+        monkeypatch.setattr(chat_service, "delete_conversation", _delete_row)
+
+    @pytest.mark.usefixtures("_upload_during_the_row_delete")
+    def test_leaves_nothing_behind(
+        self, client: TestClient, workspace_root: Path, document_store: DocumentStore
+    ) -> None:
+        assert client.delete("/v1/conversations/conv_u1", headers=_auth()).status_code == 204
+
+        assert [p for p in workspace_root.rglob("*") if p.is_file()] == []
+        assert document_store.get_all("conv_u1") == []
+
+    @pytest.mark.usefixtures("_upload_during_the_row_delete")
+    def test_a_failure_to_remove_it_does_not_fail_a_delete_that_happened(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        real = document_service.remove_all_for_conversation
+        calls: list[str] = []
+
+        def _second_fails(**kwargs: Any) -> None:  # noqa: ANN401
+            calls.append("remove")
+            if len(calls) == 2:
+                raise OSError("the store is unavailable")
+            real(**kwargs)
+
+        monkeypatch.setattr(document_service, "remove_all_for_conversation", _second_fails)
+
+        assert client.delete("/v1/conversations/conv_u1", headers=_auth()).status_code == 204
+        assert len(calls) == 2

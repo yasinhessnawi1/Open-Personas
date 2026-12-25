@@ -80,6 +80,7 @@ class ApprovalSweeper:
             worker's dispatch engine, as A0's dead-letter sweep uses.
         approvals: The RLS-scoped store (the per-proposal CAS runs owner-scoped).
         tasks: The RLS-scoped task store (the auto-pause runs owner-scoped).
+        rls_engine: The engine behind those stores, for the schedule of a paused routine.
         remind_after: How long pending before a single reminder (default 24h).
         expire_after: How long pending before auto-pause (default 72h).
     """
@@ -90,12 +91,14 @@ class ApprovalSweeper:
         dispatch_engine: Engine,
         approvals: ApprovalStore,
         tasks: TaskStore,
+        rls_engine: Engine,
         remind_after: timedelta = REMIND_AFTER_DEFAULT,
         expire_after: timedelta = EXPIRE_AFTER_DEFAULT,
     ) -> None:
         self._engine = dispatch_engine
         self._approvals = approvals
         self._tasks = tasks
+        self._rls_engine = rls_engine
         self._remind_after = remind_after
         self._expire_after = expire_after
 
@@ -161,10 +164,16 @@ class ApprovalSweeper:
         return [(r.owner_id, r.id) for r in rows]
 
     def _auto_pause(self, owner_id: str, task_id: str, now: datetime) -> None:
-        """Pause the task (A2 overlay) so an expired wait stops silently. Idempotent-guarded."""
+        """Pause the task (A2 overlay) so an expired wait stops silently. Idempotent-guarded.
+
+        Its schedule too (R9-423): a routine would otherwise keep coming due for nothing.
+        """
+        from persona_api.services.task_control_service import mirror_schedule_pause
+
         task = self._tasks.get(owner_id, task_id)
         if not task.paused and not is_terminal(task.state):
-            self._tasks.pause(owner_id, task_id, now=now)
+            paused = self._tasks.pause(owner_id, task_id, now=now)
+            mirror_schedule_pause(self._rls_engine, owner_id, paused, paused=True)
 
 
 class ApprovalSweepVoicer(Protocol):

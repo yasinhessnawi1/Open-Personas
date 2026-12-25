@@ -2,7 +2,7 @@
 
 The app wires :class:`persona_api.document_worker.pool.ProcessDocumentParser` as
 ``app.state.document_parser``: the parse runs in a limited, killable worker process.
-Callers (the upload route, and the re-parse of an older whole-inject document) only see
+Callers (the upload route, and the re-parse of a document stored without its text) only see
 :class:`DocumentParser`.
 
 :class:`ThreadDocumentParser` runs the same function in this process. It exists for
@@ -14,21 +14,19 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
+from persona.documents.parsers import parse_document
+
 from persona_api.document_worker.admission import UploadLease
 from persona_api.document_worker.pool import ParsePurpose
-from persona_api.document_worker.untrusted import (
-    ParsedDocument,
-    parse_untrusted_document,
-    resolve_raster_dpi,
-)
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from persona.documents.parsers import ParseResult
+
 __all__ = [
     "DocumentParser",
     "ParsePurpose",
-    "ParsedDocument",
     "ThreadDocumentParser",
 ]
 
@@ -41,12 +39,11 @@ class DocumentParser(Protocol):
         self,
         path: Path,
         *,
-        render_dir: Path | None,
         owner_id: str,
         purpose: ParsePurpose,
         lease: UploadLease | None = None,
-    ) -> ParsedDocument:
-        """Parse ``path`` (see ``untrusted.parse_untrusted_document``).
+    ) -> ParseResult:
+        """Parse ``path`` (see :func:`persona.documents.parsers.parse_document`).
 
         ``owner_id``, ``purpose`` and ``lease`` drive admission: one upload per owner at
         a time (the lease covers the store too), each owner's worker-time budget, and
@@ -62,12 +59,9 @@ class ThreadDocumentParser:
         self,
         path: Path,
         *,
-        render_dir: Path | None,
         owner_id: str,  # noqa: ARG002 (no admission in-process)
         purpose: ParsePurpose,  # noqa: ARG002
         lease: UploadLease | None = None,  # noqa: ARG002
-    ) -> ParsedDocument:
+    ) -> ParseResult:
         """Parse ``path`` in a worker thread."""
-        return await asyncio.to_thread(
-            parse_untrusted_document, path, render_dir=render_dir, dpi=resolve_raster_dpi()
-        )
+        return await asyncio.to_thread(parse_document, path)

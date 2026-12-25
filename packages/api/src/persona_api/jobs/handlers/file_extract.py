@@ -100,13 +100,13 @@ import uuid
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
-from persona.documents.chunker import DocumentSection
 from persona.documents.ingest import IngestStrategy
 from persona.errors import FileExtractionError
 from persona.jobs import MEDIUM_LEASE, JobPayload, JobTypeSpec, RetryPolicy
 from persona.logging import get_logger
 from persona.sandbox.errors import SandboxError
 from persona.sandbox.result import NetworkPolicy, ResourceLimits
+from persona.schema.documents import DocumentSection
 from persona.skills import count_tokens
 from persona.tools._sandbox import (
     read_nofollow_bytes,
@@ -910,7 +910,7 @@ class SandboxFileRenderer:
                 conversation_id=conversation_id,
                 document_ref=doc.doc_ref,
             )
-        self._storage.put(key + SPEC_14_SIDECAR_SUFFIX, doc.model_dump_json().encode("utf-8"))
+        self._storage.put(key + SPEC_14_SIDECAR_SUFFIX, doc.to_sidecar())
         # The F5 `.f5.json` sidecar, its contract unchanged; this is what
         # GET /v1/personas/{id}/artifacts (the chat Files viewer's actual data source,
         # useConversationArtifacts) reads. original_name carries the human-readable title

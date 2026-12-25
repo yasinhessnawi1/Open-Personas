@@ -43,14 +43,15 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
 from fastapi.responses import Response
 from fastapi.routing import APIRoute
-from persona.documents.archive_guard import check_ooxml_directory, is_encrypted_office_file
 from persona.documents.errors import (
     CorruptDocumentError,
+    DocumentTooLongError,
     MissingDependencyError,
     UnsupportedFormatError,
 )
 from persona.documents.parsers import SUPPORTED_EXTENSIONS
 from persona.errors import PersonaError, PersonaNotFoundError
+from persona.files.archive_guard import check_ooxml_directory, is_encrypted_office_file
 from persona.files.paths import canonical_ref
 from persona.logging import get_logger
 
@@ -68,6 +69,7 @@ from persona_api.document_worker.pool import (
     DocumentParserBusyError,
     DocumentParserUnavailableError,
 )
+from persona_api.errors import ConversationNotFoundError
 from persona_api.middleware.rate_limit import RateLimiter, rate_limit
 from persona_api.routes._params import PersonaIdPath
 from persona_api.services import (
@@ -78,11 +80,12 @@ from persona_api.services import (
     task_attachment_service,
 )
 from persona_api.services.document_index import DocumentIndexBacklogFullError
-from persona_api.services.document_parsing import ParsedDocument
 from persona_api.services.file_registry import VERSIONS_PREFIX, registrar_for
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
+
+    from persona.documents.parsers import ParseResult
 
 #: Room for the multipart framing around the file: boundaries, part headers and the
 #: two small form fields. Generous; a real request uses well under a kilobyte.
@@ -247,9 +250,10 @@ class _BoundedUploadRoute(APIRoute):
     """Bounds every upload request body before Starlette spools any of it.
 
     Before the body is read: the caller is authenticated, counted against the rate
-    limit, and given one of their places for a body arriving (``MAX_BODIES_PER_OWNER``,
-    else 429), and a declared ``Content-Length`` over the limit is refused. The body
-    itself is counted as it arrives; the form allows one file.
+    limit, and given one of their places for a body arriving (``MAX_BODIES_PER_OWNER``;
+    it waits for one, and past the wait answers 429), and a declared ``Content-Length``
+    over the limit is refused. The body itself is counted as it arrives; the form allows
+    one file.
     """
 
     def get_route_handler(self) -> Any:  # noqa: ANN401 (Starlette's handler type)
@@ -277,7 +281,7 @@ class _BoundedUploadRoute(APIRoute):
                     request.app.state, "document_admission", None
                 )
                 try:
-                    body = admission.begin_body(user.id) if admission is not None else None
+                    body = await admission.body_in_turn(user.id) if admission is not None else None
                 except DocumentUploadsArrivingError as exc:
                     raise _too_many_bodies(exc) from exc
                 try:
@@ -466,14 +470,12 @@ async def create_upload(
 
     Cross-tenant persona id → 404 (persona pre-flight); cross-tenant
     conversation_id → 404 (chat_service.get_conversation under RLS).
-    Validation errors → 422 with structured body. A scanned PDF is not one of
-    them: T21 rasterises its pages and the returned
-    :class:`document_service.DocumentRef` carries them as ``ImageContent``
-    references for the vision tier (Spec 13's PDF contract).
+    Validation errors → 422 with structured body. A scanned PDF is one of them:
+    there is no text in it to read. A PDF where only some pages are scans is
+    accepted, and ``pages_without_text`` in the answer names those pages.
     """
     _ensure_persona_visible(request, persona_id)
 
-    file_bytes = await file.read(_MAX_UPLOAD_READ_BYTES)
     declared_media_type = file.content_type or ""
     filename = file.filename or ""
 
@@ -484,7 +486,7 @@ async def create_upload(
             request=request,
             user=user,
             persona_id=persona_id,
-            file_bytes=file_bytes,
+            file_bytes=await file.read(_MAX_UPLOAD_READ_BYTES),
             declared_media_type=declared_media_type,
             conversation_id=conversation_id,
             filename=filename or None,
@@ -500,7 +502,7 @@ async def create_upload(
                 request=request,
                 user=user,
                 persona_id=persona_id,
-                file_bytes=file_bytes,
+                file_bytes=await file.read(_MAX_UPLOAD_READ_BYTES),
                 filename=filename,
                 declared_media_type=declared_media_type,
             )
@@ -520,7 +522,7 @@ async def create_upload(
             user=user,
             persona_id=persona_id,
             conversation_id=conversation_id,
-            file_bytes=file_bytes,
+            file=file,
             filename=filename,
         )
 
@@ -655,21 +657,17 @@ async def _handle_document_upload(
     user: AuthenticatedUser,
     persona_id: str,
     conversation_id: str,
-    file_bytes: bytes,
+    file: UploadFile,
     filename: str,
 ) -> dict[str, Any]:
     """The Spec 14 document path. Calls :func:`document_service.upload`.
 
     Conversation ownership is verified via
     :func:`chat_service.get_conversation` (404 if not the caller's). Then
-    the document service runs the parse → ingest pipeline and returns a
-    :class:`DocumentRef`.
+    the file is read in a worker process and stored, which returns a :class:`DocumentRef`.
+    A long document is not searchable yet then: it is indexed in the background.
 
-    A scanned PDF is not rejected here. T21 wired the real vision handoff, so
-    the document service rasterises the pages and the returned
-    :class:`DocumentRef` carries them as ``ImageContent`` references (Spec 13's
-    PDF contract); the interim exception and the catch that translated it to a
-    422 are both gone, as the comment further down records.
+    A scanned PDF is refused like a file that cannot be read (422, reason ``scan``).
     """
     # 404 on cross-tenant conversation_id (RLS-scoped via chat_service).
     chat_service.get_conversation(
@@ -689,26 +687,22 @@ async def _handle_document_upload(
     lease: UploadLease | None = None
     store_scheduled = False
     try:
-        extension = document_service.validate_upload(file_bytes=file_bytes, filename=filename)
         # F2: one upload per owner, held until the worker AND the store are done with it,
-        # within the owner's worker-time budget and not during a cooldown.
-        lease = admission.begin_upload(user.id)
+        # within the owner's worker-time budget and not during a cooldown. The owner's other
+        # files wait here for their turn, on disk: a file is read into memory in its turn.
+        lease = await admission.upload_in_turn(user.id)
+        file_bytes = await file.read(_MAX_UPLOAD_READ_BYTES)
+        extension = document_service.validate_upload(file_bytes=file_bytes, filename=filename)
         # F7 (third review): the scratch directory outlives a cancelled request. It is
-        # removed when the lease is last released, that is once neither the worker
-        # (still rendering into it) nor the store (reading the page images) can use it.
+        # removed when the lease is last released, that is once the worker cannot read it.
         scratch = tempfile.mkdtemp(prefix="persona-upload-")
         lease.on_released(functools.partial(shutil.rmtree, scratch, ignore_errors=True))
-        # The parser port reads a path, never request state: the bytes go to a
-        # private scratch directory, and page images come back inside it.
+        # The parser port reads a path, never request state.
         source = Path(scratch) / f"upload{extension}"
-        render_dir = Path(scratch) / "pages"
-        render_dir.mkdir()
         await asyncio.to_thread(source.write_bytes, file_bytes)
-        # D-FV0-31: the parse runs in a limited, killable worker process. One upload
-        # per user at a time; a busy pool queues briefly, then refuses.
-        parsed = await parser.parse(
-            source, render_dir=render_dir, owner_id=user.id, purpose="upload", lease=lease
-        )
+        # D-FV0-31: the parse runs in a limited, killable worker process. A busy pool
+        # queues for a while, then refuses.
+        parse_result = await parser.parse(source, owner_id=user.id, purpose="upload", lease=lease)
         store_scheduled = True
         # Persisting and auditing are synchronous; they run together in ONE thread
         # call. ``asyncio.to_thread`` copies the context, so the RLS owner contextvar
@@ -726,7 +720,7 @@ async def _handle_document_upload(
                 conversation_id=conversation_id,
                 file_bytes=file_bytes,
                 filename=filename,
-                parsed=parsed,
+                parse_result=parse_result,
                 lease=lease,
             )
         except asyncio.CancelledError:
@@ -760,6 +754,15 @@ async def _handle_document_upload(
             detail={
                 "error": "missing_dependency",
                 "detail": exc.message or "parser library not installed",
+                "context": dict(exc.context),
+            },
+        ) from exc
+    except DocumentTooLongError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={
+                "error": "document_too_long",
+                "detail": exc.message,
                 "context": dict(exc.context),
             },
         ) from exc
@@ -861,7 +864,7 @@ def _store_and_audit(
     conversation_id: str,
     file_bytes: bytes,
     filename: str,
-    parsed: ParsedDocument,
+    parse_result: ParseResult,
     lease: UploadLease,
 ) -> document_service.DocumentRef | None:
     """Persist a parsed upload, then record its audit row (runs in a thread).
@@ -881,10 +884,24 @@ def _store_and_audit(
             conversation_id=conversation_id,
             file_bytes=file_bytes,
             filename=filename,
-            parsed=parsed,
+            parse_result=parse_result,
         )
     finally:
         lease.release()
+
+
+def _conversation_is_gone(request: Request, conversation_id: str) -> bool:
+    try:
+        chat_service.get_conversation(
+            rls_engine=request.app.state.rls_engine, conversation_id=conversation_id
+        )
+    except ConversationNotFoundError:
+        return True
+    return False
+
+
+def _conversation_gone(conversation_id: str) -> ConversationNotFoundError:
+    return ConversationNotFoundError("conversation not found", context={"id": conversation_id})
 
 
 def _store_and_audit_held(
@@ -895,23 +912,43 @@ def _store_and_audit_held(
     conversation_id: str,
     file_bytes: bytes,
     filename: str,
-    parsed: ParsedDocument,
+    parse_result: ParseResult,
 ) -> document_service.DocumentRef:
     scheduler = getattr(request.app.state, "document_index_scheduler", None)
-    ref = document_service.upload(
-        file_storage=request.app.state.file_storage,
-        owner_id=user.id,
-        persona_id=persona_id,
-        conversation_id=conversation_id,
-        file_bytes=file_bytes,
-        filename=filename,
-        parsed=parsed,
-        # Fourth review finding 1: at most MAX_PENDING_DOCUMENTS_PER_OWNER documents wait
-        # for the index per owner; past it the upload is refused before anything is stored.
-        admit_retrieval=(lambda: scheduler.admit(user.id)) if scheduler is not None else None,
-        # Spec FV0 T9a: the upload is a file, version 1 under files/, linked by doc ref.
-        registrar=registrar_for(request.app.state, owner_id=user.id, persona_id=persona_id),
-    )
+    try:
+        ref = document_service.upload(
+            file_storage=request.app.state.file_storage,
+            owner_id=user.id,
+            persona_id=persona_id,
+            conversation_id=conversation_id,
+            file_bytes=file_bytes,
+            filename=filename,
+            parse_result=parse_result,
+            # Fourth review finding 1: at most MAX_PENDING_DOCUMENTS_PER_OWNER documents wait
+            # for the index per owner; past it the upload is refused before anything is stored.
+            admit_retrieval=(lambda: scheduler.admit(user.id)) if scheduler is not None else None,
+            # Spec FV0 T9a: the upload is a file, version 1 under files/, linked by doc ref.
+            registrar=registrar_for(request.app.state, owner_id=user.id, persona_id=persona_id),
+        )
+    except Exception as exc:
+        # The conversation was deleted while its file was being read: its file could not be
+        # recorded, and nothing was stored.
+        if _conversation_is_gone(request, conversation_id):
+            raise _conversation_gone(conversation_id) from exc
+        raise
+    # The conversation can be deleted while its file is being read. The delete removes what is
+    # stored by the time the row is gone; what was stored after that is removed here.
+    if _conversation_is_gone(request, conversation_id):
+        document_service.remove_all_for_conversation(
+            file_storage=request.app.state.file_storage,
+            owner_id=user.id,
+            persona_id=persona_id,
+            conversation_id=conversation_id,
+            document_store=request.app.state.build_document_store(),
+            workspace_root=getattr(request.app.state, "workspace_root", None),
+            rls_engine=request.app.state.rls_engine,
+        )
+        raise _conversation_gone(conversation_id)
     audit_service.record(
         engine=request.app.state.rls_engine,
         user_id=user.id,

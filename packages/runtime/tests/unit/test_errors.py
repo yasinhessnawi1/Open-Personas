@@ -61,12 +61,17 @@ class TestRuntimeImportable:
         # honestly rather than coerced (parse-honesty). R9-224 names
         # ``InvalidSubscriptionModeError``, the invalid OpenRouter mode override that
         # used to be a bare ValueError, so voice can catch exactly that and nothing
-        # wider (it is still a ValueError). All are exported.
+        # wider (it is still a ValueError). R9-422 and R9-424 add two reasons a
+        # schedule is declined: its one moment has passed, or a change asks for a
+        # number of runs.
+        # All are exported.
         from persona_runtime import errors
 
         assert errors.__all__ == [
             "InvalidQuestionAnswerError",
             "InvalidSubscriptionModeError",
+            "ScheduleCountOnChangeError",
             "ScheduleParseError",
+            "ScheduleTimePassedError",
             "TierNotConfiguredError",
         ]

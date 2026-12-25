@@ -61,6 +61,12 @@ class _FakeQueue:
     def count_live_attempts(self, **_: object) -> int:
         return 0
 
+    def bring_forward(self, **_: object) -> bool:
+        return False
+
+    def mark_asked_for(self, **_: object) -> int:
+        return 0
+
 
 def _seed(engine: Engine, user: str, persona: str) -> None:
     with engine.begin() as conn:

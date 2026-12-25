@@ -40,35 +40,32 @@ describe("<DocumentChip>", () => {
     expect(caption.textContent).toBe("MD");
   });
 
-  it("scanned-PDF cue (T18) renders when strategy=vision_handoff", () => {
+  it("says which pages have little or no text", () => {
     renderWithIntl(
       <DocumentChip
         docRef="r-3"
-        filename="scanned.pdf"
+        filename="lease.pdf"
         format="pdf"
         sizeBytes={1_000_000}
-        strategy="vision_handoff"
+        pagesWithoutText="2, 5-7"
       />,
     );
-    // The cue is rendered as a span with the scannedCue i18n string as aria-label.
     expect(
-      screen.getByLabelText(en.chat.composer.documents.scannedCue),
+      screen.getByText("Pages with little or no text: 2, 5-7"),
     ).toBeDefined();
   });
 
-  it("hides scanned cue for whole_inject / retrieval strategies", () => {
+  it("says nothing about pages when all of them have text", () => {
     renderWithIntl(
       <DocumentChip
         docRef="r-4"
-        filename="report.docx"
-        format="docx"
+        filename="report.pdf"
+        format="pdf"
         sizeBytes={20_000}
-        strategy="whole_inject"
+        pagesWithoutText={null}
       />,
     );
-    expect(
-      screen.queryByLabelText(en.chat.composer.documents.scannedCue),
-    ).toBeNull();
+    expect(screen.queryByText(/little or no text/)).toBeNull();
   });
 
   it("calls onRemove with docRef when remove clicked", () => {
@@ -105,19 +102,12 @@ describe("<DocumentChip>", () => {
         filename="r.pdf"
         format="pdf"
         sizeBytes={100}
-        strategy="vision_handoff"
         onRemove={vi.fn()}
       />,
     );
     const remove = screen.getByLabelText(en.chat.composer.attach.remove);
     expect(remove.getAttribute("aria-label")).toBe(
       en.chat.composer.attach.remove,
-    );
-    const scanned = screen.getByLabelText(
-      en.chat.composer.documents.scannedCue,
-    );
-    expect(scanned.getAttribute("aria-label")).toBe(
-      en.chat.composer.documents.scannedCue,
     );
   });
 

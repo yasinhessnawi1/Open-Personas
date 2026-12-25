@@ -15,6 +15,10 @@ refresh never regresses a good title to a first-6-words fallback. A conversation
 with NO title yet gets that fallback instead (:func:`first_words_title`), so the
 first exchange's one job never leaves it unnamed.
 
+Background work paused for the month (R9-094) means no model call and no charge: a titled
+conversation keeps its title, an untitled one gets the same first words. Left unnamed, the
+untitled sweep would queue it again.
+
 Every successful title write publishes ``sidebar.changed``
 (reason=``conversation.title_updated``) post-commit, so open tabs pick the new
 title up live over the R9-012 me-events channel.
@@ -49,6 +53,7 @@ from sqlalchemy import select, update
 
 from persona_api.db.models import conversations, messages
 from persona_api.services.background_billing import bill_background_llm
+from persona_api.services.background_limit import MayStart, always_open
 from persona_api.services.llm_usage_collector import collect_llm_usage
 
 if TYPE_CHECKING:
@@ -229,6 +234,7 @@ class TitleRefreshHandler:
         rls_engine: Engine | None = None,
         cost_source: CostSource | None = None,
         floor: int = 1,
+        may_start: MayStart = always_open,
     ) -> None:
         self._generate = generator
         self._repo = repository
@@ -242,6 +248,8 @@ class TitleRefreshHandler:
         self._rls_engine = rls_engine
         self._cost_source = cost_source
         self._floor = floor
+        #: R9-094: whether background work may start for the owner now.
+        self._may_start = may_start
 
     async def handle(self, payload: TitleRefreshJobPayload, context: JobContext) -> None:
         # R9-020 keep-existing contract: import the STRICT sanitizer half — a
@@ -252,6 +260,12 @@ class TitleRefreshHandler:
             data = self._repo.read(conn, conversation_id=payload.conversation_id)
         if data is None or not data.transcript:
             return  # conversation deleted (or empty) between enqueue and run — nothing to do.
+
+        if not self._may_start(context.owner_id):
+            words = None if data.title else first_words_title(data.transcript)
+            if words is not None:
+                self._write(context, payload.conversation_id, words)
+            return
 
         # The model call runs OUTSIDE any DB transaction (never hold a conn
         # across an LLM await); the write below re-checks existence.
@@ -293,12 +307,8 @@ class TitleRefreshHandler:
         if candidate == data.title:
             return  # already describes the conversation — no write, no ping.
 
-        with context.connection() as conn:
-            written = self._repo.write_title(
-                conn, conversation_id=payload.conversation_id, title=candidate
-            )
-        if not written:
-            return  # deleted mid-generation — graceful no-op.
+        if not self._write(context, payload.conversation_id, candidate):
+            return  # deleted mid-generation: graceful no-op.
 
         context.meter(
             amount_micros=0,
@@ -309,6 +319,13 @@ class TitleRefreshHandler:
                 "threshold": str(payload.threshold),
             },
         )
+
+    def _write(self, context: JobContext, conversation_id: str, title: str) -> bool:
+        """Store the title and tell the open tabs; ``False`` when the conversation is gone."""
+        with context.connection() as conn:
+            written = self._repo.write_title(conn, conversation_id=conversation_id, title=title)
+        if not written:
+            return False
         # Post-commit liveness ping (R9-012 channel): open tabs refetch the
         # sidebar and see the improved title without a reload. Best-effort.
         from persona_api.services.notifications_service import (  # noqa: PLC0415
@@ -320,6 +337,7 @@ class TitleRefreshHandler:
             owner_id=context.owner_id,
             reason="conversation.title_updated",
         )
+        return True
 
 
 def register_title_refresh_handler(
@@ -332,6 +350,7 @@ def register_title_refresh_handler(
     rls_engine: Engine | None = None,
     cost_source: CostSource | None = None,
     floor: int = 1,
+    may_start: MayStart = always_open,
 ) -> None:
     """Register the title-refresh tenant (R9-020; the episodic-registration shape)."""
     registry.register(
@@ -346,6 +365,7 @@ def register_title_refresh_handler(
                 rls_engine=rls_engine,
                 cost_source=cost_source,
                 floor=floor,
+                may_start=may_start,
             ),
             idempotency_key=title_refresh_idempotency_key,
             retry=RetryPolicy(max_attempts=2),

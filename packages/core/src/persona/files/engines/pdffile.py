@@ -50,14 +50,13 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 from persona.documents.errors import CorruptDocumentError
-from persona.documents.parsers.pdf import MAX_PDF_PAGES
 from persona.files.engines._text import cut, within_read_budget
 from persona.files.errors import (
     FileEditWouldDamageError,
     FileTooLargeError,
     UnsupportedFileOperationError,
 )
-from persona.files.limits import MAX_RENDER_BYTES
+from persona.files.limits import MAX_PDF_PAGES, MAX_RENDER_BYTES
 from persona.files.operations import FillFields
 from persona.files.ports import EngineOutput
 from persona.files.reads import FormField, PageText, PdfRead, RenderedText

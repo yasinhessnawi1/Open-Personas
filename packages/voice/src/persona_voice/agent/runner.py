@@ -54,6 +54,7 @@ from persona.stores import (
     WorldviewStore,
 )
 from persona.stores.postgres import PostgresBackend
+from persona.timezone import resolve_timezone
 from persona.tools import build_default_toolbox
 from persona_runtime.prompt import PromptBuilder
 from persona_runtime.routing import FirstTokenLatencyTracker, PolicyRouter
@@ -194,11 +195,15 @@ def _load_persona(engine: Engine, persona_id: str) -> Persona:
     """
     import yaml
 
-    # As the api's read, a create still in progress (or abandoned) is not found (R9-293).
+    # As the api's read, a create still in progress (or abandoned) is not found (R9-293), and
+    # neither is a member's copy of a shared persona, which has no calls.
     with engine.begin() as conn:
         row = (
             conn.execute(
-                text("SELECT yaml FROM personas WHERE id = :pid AND create_complete"),
+                text(
+                    "SELECT yaml FROM personas WHERE id = :pid AND create_complete "
+                    "AND shared_from IS NULL"
+                ),
                 {"pid": persona_id},
             )
             .mappings()
@@ -242,6 +247,24 @@ def _load_user_name(engine: Engine, user_id: str) -> str | None:
     return " ".join(parts) or None
 
 
+def _load_user_timezone(engine: Engine, user_id: str, *, default: str) -> str:
+    """The zone a time said on this call is read in (R9-422): the caller's own, else ``default``.
+
+    The chat's rule, so a plan echoed on a call names the zone the task is then booked in. A
+    raw ``SELECT`` resolved once at session setup, like :func:`_load_user_name`. Fail-soft: no
+    row, no saved zone, one that is not a known zone, or any error means ``default``.
+    """
+    try:
+        with engine.begin() as conn:
+            stored = conn.execute(
+                text("SELECT timezone FROM users WHERE id = :uid"), {"uid": user_id}
+            ).scalar_one_or_none()
+    except Exception:  # noqa: BLE001 - fail soft, as the docstring says
+        _logger.opt(exception=True).warning("voice user-timezone resolution failed (non-fatal)")
+        return default
+    return resolve_timezone(stored, default=default)
+
+
 def _load_plan_code(engine: Engine, user_id: str) -> str:
     """The plan the caller is ENTITLED to (Spec M4, T5c): raw SELECT, fail-safe to 'free'.
 
@@ -252,7 +275,7 @@ def _load_plan_code(engine: Engine, user_id: str) -> str:
 
     Reads ``status`` as well as ``plan_code``, and answers through the one entitlement rule
     (:func:`persona.billing.plans.entitled_plan_code`, core and MIT, so no layering crossing).
-    ``plan_code`` alone is not entitlement: ``mark_past_due`` leaves it saying "pro", so
+    ``plan_code`` alone is not entitlement: a failed payment leaves it saying "pro", so
     reading it by itself handed a subscriber who had stopped paying the full paid voice
     registry. That was the third of three copies of this read; the other two were fixed on
     the api side first, which for one commit left voice, the fastest-burning surface, as the
@@ -416,7 +439,7 @@ def _origination_gate_backend(
 
 
 def _build_origination_gate(
-    config: VoiceConfig, persona: Persona, backend: ChatBackend | None
+    config: VoiceConfig, persona: Persona, backend: ChatBackend | None, *, timezone: str
 ) -> VoiceOriginationGate | None:
     """Compose the A9 origination gate when delegation is enabled (A9-D-1), else ``None``.
 
@@ -428,7 +451,8 @@ def _build_origination_gate(
     execution is the chat pipeline's (delegated off this loop).
 
     ``backend`` is :func:`_origination_gate_backend`'s metered small tier; ``None`` (delegation
-    off) means no gate.
+    off) means no gate. ``timezone`` is the zone the spoken plan reads and names its times in
+    (:func:`_load_user_timezone`).
     """
     if not config.delegation_enabled or backend is None:
         return None
@@ -438,7 +462,9 @@ def _build_origination_gate(
         StandingIntentRecognizer,
     )
 
-    recognizer = StandingIntentRecognizer(ModelStandingIntentJudge(backend=backend))
+    recognizer = StandingIntentRecognizer(
+        ModelStandingIntentJudge(backend=backend, default_timezone=timezone)
+    )
     return VoiceOriginationGate(
         recognizer=recognizer,
         amendment_interpreter=ModelAmendmentInterpreter(backend=backend),
@@ -872,7 +898,12 @@ async def build_agent_session(
     # R9-317: the gate's model calls go through a metered backend, bound to the turn meter
     # once that is built (below), so they are priced with the turn they run in.
     gate_backend = _origination_gate_backend(config, tier_registry)
-    origination_gate = _build_origination_gate(config, persona, gate_backend)
+    origination_gate = _build_origination_gate(
+        config,
+        persona,
+        gate_backend,
+        timezone=_load_user_timezone(rls_engine, user_id, default=core_config.default_timezone),
+    )
 
     # --- V5 persona-conditioned, streaming, cancellable producer ---
     conversation = Conversation(conversation_id=conversation_id, persona_id=persona_id)

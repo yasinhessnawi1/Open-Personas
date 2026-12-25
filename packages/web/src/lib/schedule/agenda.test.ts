@@ -107,6 +107,9 @@ describe("fireStatusLabel", () => {
     expect(fireStatusLabel("missed", t)).toBe(
       messages.schedule.calendar.fireMissed,
     );
+    expect(fireStatusLabel("skipped", t)).toBe(
+      "Skipped, background work was paused",
+    );
   });
 });
 

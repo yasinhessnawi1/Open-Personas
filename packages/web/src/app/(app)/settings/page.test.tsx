@@ -12,13 +12,14 @@
  * page catches that.
  *
  * The DO-NOT-TOUCH plumbing is deliberately exercised rather than stubbed: the same
- * four reads, and the same `credits.balance === 0` branch that decides which warning
+ * reads, and the same `credits.balance === 0` branch that decides which warning
  * shows.
  */
 
 import { render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import messages from "@/i18n/messages/en.json";
+import type { LedgerEntry, MonthSpend } from "@/lib/usage-surfaces";
 import SettingsPage from "./page";
 
 const apiGet = vi.fn();
@@ -48,12 +49,17 @@ vi.mock("next-intl/server", () => ({
       string,
       string
     >;
-    return Promise.resolve((key: string) => table[key] ?? `${ns}.${key}`);
+    const translate = (key: string, values: Record<string, string> = {}) => {
+      const text = table[key] ?? `${ns}.${key}`;
+      return text.replace(/\{(\w+)\}/g, (slot, name) => values[name] ?? slot);
+    };
+    return Promise.resolve(translate);
   },
   getFormatter: () =>
     Promise.resolve({
       number: (n: number) => String(n),
-      dateTime: (d: Date) => d.toISOString(),
+      dateTime: (d: Date, options?: Intl.DateTimeFormatOptions) =>
+        d.toLocaleString("en-US", options),
     }),
 }));
 
@@ -73,6 +79,22 @@ vi.mock("@/components/settings/delete-account-card", () => ({
 vi.mock("@/components/settings/sensitive-data-consent-card", () => ({
   SensitiveDataConsentCard: () => <div data-slot="sensitive-data-card-stub" />,
 }));
+
+// R9-094: a client card with a suite of its own. The stub shows what the page hands it.
+vi.mock("@/components/settings/background-limit-setting", () => ({
+  BackgroundLimitSetting: (props: { initial: { limit: number | null } }) => (
+    <div data-slot="background-limit-stub">{props.initial.limit}</div>
+  ),
+}));
+
+/** A month in which nothing was spent yet. */
+const MONTH = {
+  month_start: "2026-12-01T00:00:00Z",
+  month_end: "2027-01-01T00:00:00Z",
+  month_credits: 2000,
+  spent: [] as MonthSpend[],
+  background_used: 0,
+};
 
 /**
  * Drives the page's real reads with a given balance. Billing is on (cloud) by default;
@@ -94,6 +116,7 @@ function serveBalance(
         : Promise.resolve({ data: { enabled: billing === "on" } });
     }
     if (path === "/v1/me/usage") return Promise.resolve({ data: [] });
+    if (path === "/v1/me/usage/month") return Promise.resolve({ data: MONTH });
     return Promise.resolve({ data: [] });
   });
 }
@@ -274,4 +297,153 @@ describe("sensitive-data consent (D-OWNER-12-10-b ruling 8)", () => {
       }
     },
   );
+});
+
+describe("usage this month (R9-094)", () => {
+  /** The page's reads, with one of them answered differently. */
+  function serve(path: string, answer: () => Promise<unknown>) {
+    serveBalance(5000, false);
+    const others = apiGet.getMockImplementation();
+    apiGet.mockImplementation((asked: string) =>
+      asked === path ? answer() : others?.(asked),
+    );
+  }
+
+  function usageCard(): string {
+    return (
+      document.querySelector('[data-slot="settings-usage"]')?.textContent ?? ""
+    );
+  }
+
+  function surface(key: string) {
+    return document.querySelector(
+      `[data-surface="${key}"] [data-slot="surface-credits"]`,
+    )?.textContent;
+  }
+
+  it("says in dollars what the month cost, and what background work took of it", async () => {
+    serve("/v1/me/usage/month", () =>
+      Promise.resolve({
+        data: {
+          ...MONTH,
+          month_start: "2026-12-10T23:30:00Z",
+          month_end: "2027-01-10T23:30:00Z",
+          spent: [
+            { source: "chat_turn", credits: 250, events: 40 },
+            { source: "synthesis", credits: 25, events: 9 },
+            { source: "task_leg_background", credits: 130, events: 6 },
+            { source: "task_leg", credits: 45, events: 3 },
+          ],
+          background_used: 155,
+        },
+      }),
+    );
+    await renderPage();
+
+    expect(usageCard()).toContain(
+      "$4.50 spent since December 10. Your plan includes $20 a month. A new month starts on January 10.",
+    );
+    expect(usageCard()).toContain("$1.55 of it went to background work");
+    expect(surface("chat")).toBe("$2.50");
+    expect(surface("task")).toBe("$0.45");
+    expect(surface("background")).toBe("$1.55");
+    expect(usageCard()).toContain(messages.settings.colSpent);
+    expect(usageCard()).not.toContain(messages.settings.colCredits);
+  });
+
+  it.each([
+    ["America/New_York", "since November 30", "on December 31"],
+    ["Asia/Tokyo", "since December 1", "on January 1"],
+    [null, "since December 1", "on January 1"],
+    ["Not/AZone", "since December 1", "on January 1"],
+  ])(
+    "names the days of the month as they are in %s",
+    async (timezone, start, end) => {
+      serve("/v1/me/profile", () => Promise.resolve({ data: { timezone } }));
+      await renderPage();
+
+      expect(usageCard()).toContain(start);
+      expect(usageCard()).toContain(end);
+    },
+  );
+
+  it("shows the month also when the time zone cannot be read", async () => {
+    serve("/v1/me/profile", () => Promise.reject(new Error("500")));
+    await renderPage();
+
+    expect(usageCard()).toContain("A new month starts on January 1.");
+  });
+
+  it("offers the limit for background work where there is one", async () => {
+    const month = { ...MONTH, limit: 1000, limit_enabled: true };
+    serve("/v1/me/usage/month", () => Promise.resolve({ data: month }));
+    await renderPage();
+
+    expect(
+      document.querySelector('[data-slot="background-limit-stub"]')
+        ?.textContent,
+    ).toBe("1000");
+    expect(
+      document.querySelector('[data-slot="settings-usage-background"]'),
+    ).toBeNull();
+    // The bell's rows about the limit link to `/settings#usage`.
+    expect(document.getElementById("usage")).toContainElement(
+      document.querySelector('[data-slot="background-limit-stub"]'),
+    );
+  });
+
+  it("does not speak of a limit where there is none", async () => {
+    const month = { ...MONTH, background_used: 155, limit: null };
+    serve("/v1/me/usage/month", () => Promise.resolve({ data: month }));
+    await renderPage();
+
+    expect(
+      document.querySelector('[data-slot="background-limit-stub"]'),
+    ).toBeNull();
+    expect(usageCard()).toContain("$1.55 of it went to background work");
+  });
+
+  it("does not speak of background work when it cost nothing", async () => {
+    serveBalance(5000, false);
+    await renderPage();
+
+    expect(usageCard()).toContain("$0 spent since December 1.");
+    expect(
+      document.querySelector('[data-slot="settings-usage-background"]'),
+    ).toBeNull();
+    expect(usageCard()).toContain(messages.settings.usageEmpty);
+  });
+
+  it("says so when the month could not be loaded, and never that nothing was used", async () => {
+    serve("/v1/me/usage/month", () => Promise.reject(new Error("500")));
+    await renderPage();
+
+    expect(usageCard()).toContain(messages.settings.usageMonthFailed);
+    expect(usageCard()).not.toContain(messages.settings.usageEmpty);
+  });
+
+  it("keeps the view self-hosted has, without asking for a month", async () => {
+    build.edition = "community";
+    try {
+      const charge: LedgerEntry = {
+        reason: "chat_turn",
+        delta: -12,
+        created_at: "2026-12-24T00:00:00Z",
+      };
+      apiGet.mockClear();
+      serve("/v1/me/usage/ledger", () => Promise.resolve({ data: [charge] }));
+      await renderPage();
+
+      expect(surface("chat")).toBe("12");
+      expect(usageCard()).toContain(messages.settings.colCredits);
+      expect(
+        document.querySelector('[data-slot="settings-usage-month"]'),
+      ).toBeNull();
+      expect(apiGet.mock.calls.map(([path]) => path)).not.toContain(
+        "/v1/me/usage/month",
+      );
+    } finally {
+      build.edition = "cloud";
+    }
+  });
 });

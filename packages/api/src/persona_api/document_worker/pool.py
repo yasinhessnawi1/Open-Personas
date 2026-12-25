@@ -38,8 +38,8 @@ worker process started by this pool:
   parse.
 
 The worker runs as the same OS user as the api. A worker compromised through a bug in
-native parsing code could read what that user can read and return it as text or page
-images; a separate user or a syscall filter is the next step and is not part of this.
+native parsing code could read what that user can read and return it as text; a separate
+user or a syscall filter is the next step and is not part of this.
 """
 
 from __future__ import annotations
@@ -49,7 +49,6 @@ import collections
 import contextlib
 import functools
 import os
-import re
 import shutil
 import signal
 import stat
@@ -67,14 +66,11 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from persona.documents.errors import (
     CorruptDocumentError,
+    DocumentTooLongError,
     MissingDependencyError,
     UnsupportedFormatError,
 )
-from persona.documents.parsers import (
-    MAX_DOCUMENT_SECTIONS,
-    ParseResult,
-    cap_document_text,
-)
+from persona.documents.parsers import MAX_DOCUMENT_SECTIONS, ParseResult, check_text_size
 from persona.documents.parsers.csv import ROW_CAP_ENV_VAR
 from persona.documents.parsers.pdf import NO_TEXT_LAYER_THRESHOLD_ENV_VAR
 from persona.errors import PersonaError
@@ -98,7 +94,6 @@ from persona_api.document_worker.admission import (
 )
 from persona_api.document_worker.file_jobs import OUTPUT_SUFFIX_BY_KIND, content_hash
 from persona_api.document_worker.protocol import read_frame, write_frame
-from persona_api.document_worker.untrusted import ParsedDocument, resolve_raster_dpi
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -171,22 +166,21 @@ WORKER_MODULE: str = "persona_api.document_worker.worker"
 #: Env var for the number of worker processes.
 WORKERS_ENV_VAR: str = "PERSONA_DOC_PARSER_WORKERS"
 
-#: One worker: the production VM has 2 GB, and one worker may use up to
+#: How many documents are read at a time (R9-401). Each worker may use up to
 #: :data:`MEMORY_LIMIT_BYTES`.
-DEFAULT_WORKERS: int = 1
+DEFAULT_WORKERS: int = 2
 
 #: Address-space limit per worker. Measured on genuine large files (D-FV0-31): the
 #: largest peak was 531 MB of address space (316 MB resident) with the old heavy
 #: import, and 606 MB for the worst file the parsers' own bounds let through.
 MEMORY_LIMIT_BYTES: int = 1024 * 1024 * 1024
 
-#: CPU seconds per job: about 1.5 times the worst genuine file (19.5 s of CPU,
-#: D-FV0-31 measurements).
-CPU_SECONDS: int = 30
+#: CPU seconds per job: three times a genuine report of 1,200 pages, which needs 20 (R9-401).
+CPU_SECONDS: int = 60
 
-#: Wall-clock seconds per job before this side kills the worker. Twice the CPU limit,
-#: because a shared CPU can be throttled to half speed and wall time stretches.
-DEADLINE_SECONDS: float = 60.0
+#: Wall-clock seconds per job before this side kills the worker: more than the CPU limit,
+#: because a shared CPU stretches wall time.
+DEADLINE_SECONDS: float = 90.0
 
 #: Jobs a worker serves before it is replaced.
 MAX_JOBS_PER_WORKER: int = 25
@@ -194,16 +188,12 @@ MAX_JOBS_PER_WORKER: int = 25
 #: Parses that may wait for a busy pool; one more is refused at once.
 QUEUE_DEPTH: int = 4
 
-#: The longest an upload waits for a worker before it is refused. Fly's proxy closes
-#: a connection that carries no bytes for about 60 s (research A11-R-2), and an upload
-#: sends nothing back until it is parsed and stored, so the wait, a CPU-bound parse up
-#: to :data:`CPU_SECONDS` and the store must fit under 55 s: 15 + 30 + a few. A longer
-#: wait would serve more uploads behind a slow job instead of refusing them, but a
-#: request the proxy cuts is lost after its parse has been paid for.
-UPLOAD_WAIT_SECONDS: float = 15.0
+#: The longest an upload waits for a worker, behind the documents before it, before it is
+#: refused (R9-401).
+UPLOAD_WAIT_SECONDS: float = 60.0
 
-#: Env var for the upload wait, in seconds (1 to 300). Raise it only behind a proxy
-#: that keeps a silent request open longer.
+#: Env var for the upload wait, in seconds (1 to 300). Lower it behind a proxy that closes a
+#: request which is silent for longer than the wait and the read together.
 UPLOAD_WAIT_ENV_VAR: str = "PERSONA_DOC_PARSER_UPLOAD_WAIT_SECONDS"
 
 #: The longest a re-parse waits for a worker before the turn goes without that text.
@@ -237,10 +227,14 @@ WORKER_ENV_ALLOWLIST: frozenset[str] = frozenset(
     }
 )
 
-#: The page image names the worker may return: ``page-NNNN.png`` in the render directory.
-_PAGE_IMAGE_NAME = re.compile(r"^page-\d{4}\.png$")
+#: Said to the person when a document takes more than a worker's limits to read.
+TOO_MUCH_WORK: str = (
+    "This document takes too long to read. Split it into smaller files, or save a simpler "
+    "copy of it, and upload that."
+)
 
 _SIGXCPU: int | None = getattr(signal, "SIGXCPU", None)
+_SIGKILL: int = getattr(signal, "SIGKILL", 9)
 
 
 class DocumentParserBusyError(PersonaError):
@@ -277,6 +271,8 @@ def _refusal(error: WorkerError, kind: str) -> PersonaError | None:
         return UnsupportedFormatError(error.message, context=context)
     if error.error == "corrupt":
         return CorruptDocumentError(error.message, context=context)
+    if error.error == "too_long":
+        return DocumentTooLongError(error.message, context=context)
     if error.error == "missing_dependency":
         return MissingDependencyError(error.message, context=context)
     if error.error == "would_damage" and reason in DAMAGE_REASONS:
@@ -412,26 +408,6 @@ def _hit_limit(outcome: dict[str, Any]) -> bool:
     )
 
 
-def _clear_render_dir(render_dir: object) -> None:
-    """Empty a failed job's render directory: a killed render can leave pages behind.
-
-    Entries are removed without following links; a directory the worker made is removed
-    with ``shutil.rmtree``, which does not follow links inside it either.
-    """
-    if not isinstance(render_dir, str):
-        return
-    try:
-        entries = list(os.scandir(render_dir))
-    except OSError:
-        return
-    for entry in entries:
-        with contextlib.suppress(OSError):
-            if entry.is_dir(follow_symlinks=False):
-                shutil.rmtree(entry.path)
-            else:
-                Path(entry.path).unlink()
-
-
 def _kill_all(slots: tuple[_Slot, ...]) -> None:
     for slot in slots:
         worker, slot.worker = slot.worker, None
@@ -516,16 +492,14 @@ class ProcessDocumentParser:
         self,
         path: Path,
         *,
-        render_dir: Path | None,
         owner_id: str,
         purpose: ParsePurpose,
         lease: UploadLease | None = None,
-    ) -> ParsedDocument:
+    ) -> ParseResult:
         """Parse ``path`` in a worker process.
 
         Args:
             path: The file.
-            render_dir: Where page images go, or ``None``.
             owner_id: Whose parse this is: the budget, the cooldown, the upload slot and
                 the queue are all per owner.
             purpose: ``upload`` or ``reparse``.
@@ -534,10 +508,11 @@ class ProcessDocumentParser:
                 upload without one takes its own, held until the worker is done.
 
         Raises:
-            UnsupportedFormatError, CorruptDocumentError, MissingDependencyError: As
-                the parsers raise them. A file that exhausts a worker limit, or crashes
-                the worker, is a :class:`CorruptDocumentError` with reason
-                ``parse_limit``.
+            UnsupportedFormatError, CorruptDocumentError, DocumentTooLongError,
+                MissingDependencyError: As the parsers raise them. A file that takes more
+                time or memory than a worker has is a :class:`DocumentTooLongError` with
+                reason ``effort``; one that crashes the worker, or whose text it cannot
+                hand over, is a :class:`CorruptDocumentError` with reason ``unreadable``.
             DocumentUploadInProgressError: An upload without a lease, and this owner
                 has an upload in flight.
             DocumentParseBudgetError, DocumentParseCooldownError: The owner is over
@@ -557,13 +532,13 @@ class ProcessDocumentParser:
             self.admission.check(owner_id)
         try:
             wait = self._upload_wait_seconds if purpose == "upload" else self._reparse_wait_seconds
+            if lease is not None:  # the wait for the owner's own files is part of it
+                wait = max(0.0, wait - lease.waited_seconds)
             slot = await self._acquire(loop, wait, owner_id)
             job = {
                 "type": "parse",
                 "job_id": uuid.uuid4().hex,
                 "path": str(path),
-                "render_dir": str(render_dir) if render_dir is not None else None,
-                "dpi": resolve_raster_dpi(),
             }
             if lease is not None:
                 lease.hold()  # released when the worker is done with this job
@@ -924,7 +899,6 @@ class ProcessDocumentParser:
         except Exception as exc:  # noqa: BLE001 (F8: never leave a worker in an unknown state)
             worker, slot.worker = slot.worker, None
             _kill(worker)
-            _clear_render_dir(job.get("render_dir"))
             _log.warning("document parse job failed in the api: {}", type(exc).__name__)
             outcome = {"kind": "failed", "failure": "api_error", "pid": None}
         wall = time.monotonic() - started
@@ -961,15 +935,12 @@ class ProcessDocumentParser:
         cpu = None if cpu_before is None or cpu_after is None else max(0.0, cpu_after - cpu_before)
         if failure is not None:
             slot.worker = None
-            _clear_render_dir(job.get("render_dir"))
             return {
                 "kind": "failed",
                 "failure": failure,
                 "pid": worker.process.pid,
                 "cpu_seconds": cpu,
             }
-        if reply is not None and reply.get("kind") != "ok":
-            _clear_render_dir(job.get("render_dir"))
         assert reply is not None  # noqa: S101 (_exchange returns one or the other)
         if job.get("type") != "parse":
             # An inspect, render or edit job: its reply is checked against the job it
@@ -988,22 +959,14 @@ class ProcessDocumentParser:
         elif reply.get("kind") == "ok":
             # Built here, in the waiter thread, so a reply that is not a valid result kills
             # the worker that sent it (F8) instead of failing later with the worker kept.
-            render_dir = job.get("render_dir")
             try:
                 if reply.get("type") != "parse":
                     msg = "the reply is not a parse reply"
                     raise ValueError(msg)  # noqa: TRY301 (handled below like any bad reply)
-                reply["parsed"] = ParsedDocument(
-                    parse_result=self._checked_result(reply["parse_result"]),
-                    page_images=self._page_images(
-                        reply.get("page_images") or [],
-                        Path(render_dir) if render_dir else None,
-                    ),
-                )
+                reply["parsed"] = self._checked_result(reply["parse_result"])
             except Exception:  # noqa: BLE001 (any malformed reply)
                 slot.worker = None
                 _kill(worker)
-                _clear_render_dir(render_dir)
                 return {
                     "kind": "failed",
                     "failure": "reply",
@@ -1021,11 +984,11 @@ class ProcessDocumentParser:
     def _checked_result(raw: object) -> ParseResult:
         """A reply's parse result, within the document bounds whatever the worker sent.
 
-        A worker caps its own result, but a compromised one need not (third security
-        review finding 11: 48 million characters in one frame). More sections than a
-        genuine worker ever sends (:data:`MAX_DOCUMENT_SECTIONS`, or sheet names) are
-        refused before validation builds an object for each; the text budget and the
-        section cap are applied again to what validates.
+        A worker refuses a longer document itself, but a compromised one need not (third
+        security review finding 11: 48 million characters in one frame). More sections than
+        a genuine worker ever sends (:data:`MAX_DOCUMENT_SECTIONS`, or sheet names) are
+        refused before validation builds an object for each; the limit on text is applied
+        again to what validates.
         """
         if not isinstance(raw, dict):
             msg = "the parse result is not an object"
@@ -1035,7 +998,9 @@ class ProcessDocumentParser:
             if isinstance(items, list) and len(items) > MAX_DOCUMENT_SECTIONS:
                 msg = f"the parse result has too many {field}"
                 raise ValueError(msg)
-        return cap_document_text(ParseResult.model_validate(raw))
+        result = ParseResult.model_validate(raw)
+        check_text_size(sum(len(section.text) for section in result.sections))
+        return result
 
     # ----- the spare worker (its own thread) -------------------------------------------
 
@@ -1217,10 +1182,10 @@ class ProcessDocumentParser:
 
     # ----- turning a reply into a result (event loop) ----------------------------------
 
-    def _parsed(self, outcome: dict[str, Any], *, path: Path) -> ParsedDocument:
+    def _parsed(self, outcome: dict[str, Any], *, path: Path) -> ParseResult:
         kind = outcome.get("kind")
         if kind == "ok":
-            parsed: ParsedDocument = outcome["parsed"]
+            parsed: ParseResult = outcome["parsed"]
             return parsed
         document_format = path.suffix.lower().lstrip(".") or "unknown"
         if kind == "error":
@@ -1231,6 +1196,8 @@ class ProcessDocumentParser:
                 raise UnsupportedFormatError(message, context=context)
             if error == "corrupt":
                 raise CorruptDocumentError(message, context=context)
+            if error == "too_long":
+                raise DocumentTooLongError(message, context=context)
             if error == "missing_dependency":
                 raise MissingDependencyError(message, context=context)
             failure = error if error in ("memory_limit", "reply_too_large") else "worker_error"
@@ -1243,25 +1210,15 @@ class ProcessDocumentParser:
         raise self._limit_refusal(failure, document_format)
 
     @staticmethod
-    def _limit_refusal(failure: str, document_format: str) -> CorruptDocumentError:
+    def _limit_refusal(failure: str, document_format: str) -> PersonaError:
+        # SIGKILL, when it was not ours, is how the kernel ends a process once all memory is
+        # taken.
+        if failure in ("deadline", "cpu_limit", "memory_limit", f"signal_{_SIGKILL}"):
+            return DocumentTooLongError(
+                TOO_MUCH_WORK,
+                context={"format": document_format, "reason": "effort", "limit": failure},
+            )
         return CorruptDocumentError(
-            "this document could not be read within the limits for documents",
-            context={"format": document_format, "reason": "parse_limit", "limit": failure},
+            "the document could not be read",
+            context={"format": document_format, "reason": "unreadable", "limit": failure},
         )
-
-    @staticmethod
-    def _page_images(paths: list[Any], render_dir: Path | None) -> tuple[Path, ...]:
-        """The worker's page images, each checked to be ``page-NNNN.png`` in ``render_dir``."""
-        if not paths:
-            return ()
-        if render_dir is None:
-            msg = "the parse returned page images it was not asked for"
-            raise CorruptDocumentError(msg, context={"reason": "parse_limit", "limit": "reply"})
-        checked: list[Path] = []
-        for raw in paths:
-            image = Path(str(raw))
-            if image.parent != render_dir or not _PAGE_IMAGE_NAME.match(image.name):
-                msg = "the parse returned a page image outside its render directory"
-                raise CorruptDocumentError(msg, context={"reason": "parse_limit", "limit": "reply"})
-            checked.append(image)
-        return tuple(checked)

@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from persona.documents.chunker import ChunkCursor
-from persona_api.document_worker.untrusted import parse_untrusted_document
+from persona.documents.parsers import parse_document
 from persona_api.services import document_service
 from persona_api.services.document_index import (
     SLICE_CHUNKS,
@@ -37,10 +37,7 @@ def upload(*, index: bool = True, **kwargs: Any) -> document_service.DocumentRef
     with tempfile.TemporaryDirectory(prefix="persona-test-upload-") as scratch:
         source = Path(scratch) / f"upload{extension}"
         source.write_bytes(kwargs["file_bytes"])
-        render_dir = Path(scratch) / "pages"
-        render_dir.mkdir()
-        parsed = parse_untrusted_document(source, render_dir=render_dir)
-        ref = document_service.upload(**kwargs, parsed=parsed)
+        ref = document_service.upload(**kwargs, parse_result=parse_document(source))
     if not index or store is None or ref.index_state != "pending":
         return ref
     index_document(

@@ -6,7 +6,7 @@ The route's half of D-R9-284-erase, in this order:
    the ids the job needs are read while their rows exist.
 2. Claim the erasure in the ledger, on the platform engine (the ledger is SELECT-only to
    ``persona_app``).
-3. Fence: delete the persona's schedules and jobs so nothing fires for it.
+3. Fence: delete the persona's schedules and jobs so nothing fires for it, and end its sharing.
 4. Delete the row in one transaction on the RLS engine. The persona is gone from the owner's
    view now, and no memory or graph write can name it (the memory owner guard, and the graph
    write guard that holds the persona's row in each write).
@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Any
 from persona.errors import PersonaNotFoundError
 from persona.logging import get_logger
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from persona_api.db.models import personas as personas_t
 from persona_api.errors import ErasureRecordError
@@ -47,6 +48,7 @@ from persona_api.services.erasure_service import (
     PersonaEraseDeps,
     capture_persona,
     delete_row_capturing,
+    end_persona_sharing,
     erase_persona,
     fence_persona,
 )
@@ -97,11 +99,13 @@ def begin_persona_erasure(
         if not held:
             return erasure
         ledger.record_step(erasure.id, "fence", fence_persona(platform_engine, erasure))
+        ledger.record_step(erasure.id, "shares", end_persona_sharing(platform_engine, erasure))
         try:
             deleted = delete_row_capturing(rls_engine, erasure, ledger_engine=platform_engine)
-        except ErasureRaceError:
-            # Conversations kept appearing under the row lock. The erasure is claimed and
-            # fenced; its job deletes the row and retries this race (review LOW): accepted,
+        except (ErasureRaceError, IntegrityError):
+            # Conversations kept appearing under the row lock, or the persona was shared again
+            # just now and the database refused. The erasure is claimed and fenced; its job
+            # ends the sharing, deletes the row and retries this race (review LOW): accepted,
             # not a 500.
             _log.warning("persona row delete raced; left to the job erasure={eid}", eid=erasure.id)
             return erasure

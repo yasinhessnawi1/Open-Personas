@@ -75,14 +75,12 @@ pip install persona-core[local]          # + torch / transformers for local HF i
 pip install persona-core[postgres]       # + psycopg + pgvector for the Postgres backend
 pip install persona-core[sandbox]        # + docker SDK for the LocalDockerSandbox
 pip install persona-core[turbovec]       # + turbovec for the optional quantized graph index
-pip install persona-core[documents]      # + pypdf, python-docx, python-pptx, openpyxl, lxml, pypdfium2 for pdf, docx, pptx and xlsx
+pip install persona-core[documents]      # + pypdf, python-docx, python-pptx, openpyxl and lxml for pdf, docx, pptx and xlsx
 ```
 
 Without `[documents]`, parsing or editing a pdf, docx, pptx or xlsx raises
 `MissingDependencyError` naming this extra; text, markdown, csv, json and code need
 only the standard library.
-pypdfium2 bundles the PDFium library, which carries its own permissive third-party
-licences in the wheel's `dist-info/licenses`.
 
 Python 3.11 or newer, on Linux, macOS or Windows (the `[sandbox]` extra's local
 Docker sandbox is not supported on Windows). For workspace development from the
@@ -249,7 +247,9 @@ turn logging), compose `persona-core` with
 - **Skills.** Four built in packs: `web_research`, `data_analysis`,
   `document_generation` (one parameterized skill spanning docx, pdf, pptx, xlsx, md,
   txt), and `code_review`. Injection is budgeted at 2k tokens
-  (`SkillInjector.TOKEN_BUDGET`), composition goes three deep (cycle detection plus a
+  (`SkillInjector.TOKEN_BUDGET`). Longer detail goes in `sections/<name>.md` beside the
+  `SKILL.md`, listed under its `## Sections` heading and read in full through `use_skill`
+  when needed; the `content_hash` covers every section. Composition goes three deep (cycle detection plus a
   shared budget), `collection:` refs resolve, and an alias shim keeps deprecated
   skill names working.
 - **Skill injection trust.** Skills are prompt content the persona follows, so every

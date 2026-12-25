@@ -750,6 +750,8 @@ PERSONA_TABLES: dict[str, str] = {
     # Spec FV0. The backlog has no foreign key to the persona.
     "files": "delete_persona_row, before the cascade reaches their conversation",
     "document_index_backlog": "delete_persona_row, and late_writes",
+    # Shared personas: the shares step closes a share and its copies before the row can go.
+    "persona_shares": "the shares step",
     # R9-303: no persona column, so the schema scan cannot find it; named here by hand. Its
     # rows are keyed by conversation id: a conversation's delete takes its marker, the row step
     # deletes those of the persona's conversations in the transaction that deletes the row,

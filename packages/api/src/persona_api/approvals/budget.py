@@ -302,6 +302,7 @@ class BudgetEnforcer:
         """After a recorded extension: clear a pause, and queue a leg only where one is due."""
         if not task.paused or not self._tasks.cas_unpause(owner_id, task.id, now=now):
             return
+        self._mirror_to_the_schedule(owner_id, task, paused=False)
         if task.state is TaskState.WAITING:
             return  # its reply, a pickup or its own trigger carries it on
         if task.state is TaskState.DEFINED:
@@ -346,6 +347,7 @@ class BudgetEnforcer:
                 return True  # already paused (e.g. a re-checked leg): still halt, no re-audit
             if not self._tasks.cas_pause(conn, owner_id, current, now=now):
                 return True
+        self._mirror_to_the_schedule(owner_id, current, paused=True)
         self._audit(owner_id, _BUDGET_REACHED, task.id, self._usage_meta(owner_id, current))
         _log.info("task paused at budget cap", task_id=task.id, spent=task.ledger.total_micros)
         if self._on_state_change is not None:  # A11 budget-paused ping (best-effort, post-write)
@@ -354,6 +356,12 @@ class BudgetEnforcer:
             except Exception:  # noqa: BLE001 — a live-ping failure must not fail the pause
                 _log.warning("task.updated signal failed; degrading to poll", task_id=task.id)
         return True
+
+    def _mirror_to_the_schedule(self, owner_id: str, task: Task, *, paused: bool) -> None:
+        """A routine that stopped at its cap must not keep coming due (R9-423). Best-effort."""
+        from persona_api.services.task_control_service import mirror_schedule_pause
+
+        mirror_schedule_pause(self._engine, owner_id, task, paused=paused)
 
     def _usage_meta(self, owner_id: str, task: Task) -> dict[str, str]:
         return {

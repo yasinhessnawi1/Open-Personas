@@ -449,7 +449,7 @@ export interface paths {
      *
      *     A turn still streaming in this conversation is cancelled first (R9-316), the way
      *     persona erasure cancels its live work: it ends ``cancelled``, stops calling the
-     *     model, and is not charged, like any user cancel. Without this it ran on, failed
+     *     model, and is not charged. Without this it ran on, failed
      *     at its write-back once the row was gone, and ended as an error.
      *
      *     404 if not the caller's conversation (RLS-scoped).
@@ -642,8 +642,11 @@ export interface paths {
      * Cancel Active Turn
      * @description Explicitly cancel a live chat turn (mirrors ``/runs/{id}/cancel``; P1, T4).
      *
-     *     Flips the turn's task cancel (``ChatTurnRegistry.request_cancel``): the worker
-     *     finalizes the partial as ``cancelled`` and does NOT bill (D-P1-billing-contract).
+     *     Flips the turn's task cancel (``ChatTurnRegistry.request_stop``): the worker
+     *     finalizes the partial as ``cancelled`` and charges the part already used, once.
+     *     A turn stopped before it used anything is not charged.
+     *     With ``message_id`` (the ``X-Turn-Message-Id`` of the turn's stream) only the turn
+     *     writing that message is stopped, so a late stop cannot end the next answer.
      *     RLS-scoped → 404 if the conversation isn't the caller's; 404 if no live turn.
      */
     post: operations["cancel_active_turn_v1_conversations__conversation_id__active_turn_cancel_post"];
@@ -678,7 +681,8 @@ export interface paths {
      *     REPLY as a file," not the user's own words. 503 if the feature isn't
      *     configured (no model backend / no sandbox pool composed) — the
      *     ``file_extract_queue_ready`` gate mirrors ``avatar_queue_ready``'s R9-013
-     *     lesson: never enqueue into a handler-less worker.
+     *     lesson: never enqueue into a handler-less worker. 503 ``background_work_unavailable`` on
+     *     SQLite, where no worker can run (R9-469).
      */
     post: operations["turn_message_into_file_v1_conversations__conversation_id__messages__message_id__turn_into_file_post"];
     delete?: never;
@@ -1001,6 +1005,57 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v1/me/usage/month": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * Get Month Usage
+     * @description What the caller spent in their current month, by source (R9-094).
+     *
+     *     Every charge since the month began counts, where ``/v1/me/usage/ledger`` returns the
+     *     newest rows only. Self-hosted meters nothing: the month comes back empty, without a
+     *     query. ``limit`` and what follows it tell where the caller stands with the limit for
+     *     background work, and are null where there is none.
+     */
+    get: operations["get_month_usage_v1_me_usage_month_get"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/me/background-limit": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    /**
+     * Set Background Limit
+     * @description Switch the caller's limit for background work, or lift it for this month (R9-094).
+     *
+     *     Lifting it either way also starts the work that waited for the next month. The answer is
+     *     the caller's month as it is stored now, the same as ``GET /v1/me/usage/month`` gives. Safe
+     *     to repeat, from one tab or two.
+     *
+     *     404 where background work has no limit: self-hosted, or not switched on by the operator.
+     */
+    patch: operations["set_background_limit_v1_me_background_limit_patch"];
+    trace?: never;
+  };
   "/v1/me/nav-counts": {
     parameters: {
       query?: never;
@@ -1168,7 +1223,8 @@ export interface paths {
      *     CAS door + the A2 task path underneath (one mechanism, A10-D-9). The named persona is
      *     the executor; the user is the originator. Idempotent on the client-minted
      *     ``idempotency_key`` (a double-click converges; two deliberate submits stay distinct).
-     *     422 on a never-firing cadence; 404 on an executor persona that isn't the caller's.
+     *     422 on a never-firing cadence; 404 on an executor persona that isn't the caller's; 503
+     *     ``background_work_unavailable`` on SQLite, where no worker can run (R9-476).
      */
     post: operations["create_schedule_v1_me_schedule_post"];
     delete?: never;
@@ -1590,10 +1646,9 @@ export interface paths {
      *
      *     Cross-tenant persona id → 404 (persona pre-flight); cross-tenant
      *     conversation_id → 404 (chat_service.get_conversation under RLS).
-     *     Validation errors → 422 with structured body. A scanned PDF is not one of
-     *     them: T21 rasterises its pages and the returned
-     *     :class:`document_service.DocumentRef` carries them as ``ImageContent``
-     *     references for the vision tier (Spec 13's PDF contract).
+     *     Validation errors → 422 with structured body. A scanned PDF is one of them:
+     *     there is no text in it to read. A PDF where only some pages are scans is
+     *     accepted, and ``pages_without_text`` in the answer names those pages.
      */
     post: operations["create_upload_v1_personas__persona_id__uploads_post"];
     delete?: never;
@@ -2943,6 +2998,179 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v1/personas/{persona_id}/share": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * Get Share
+     * @description Whether this persona is shared, who joined and which invites are open.
+     *
+     *     While sharing is switched off, a persona that is not shared is a 404: there is nothing to offer.
+     */
+    get: operations["get_share_v1_personas__persona_id__share_get"];
+    /**
+     * Start Sharing
+     * @description Share this persona, or change the name its owner is shown by.
+     */
+    put: operations["start_sharing_v1_personas__persona_id__share_put"];
+    post?: never;
+    /**
+     * Stop Sharing
+     * @description End the sharing for everyone. Members keep what they told it and lose the persona.
+     */
+    delete: operations["stop_sharing_v1_personas__persona_id__share_delete"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/personas/{persona_id}/share/invites": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Create Invite
+     * @description A new invite for one person. The answer holds its token, which is not shown again.
+     */
+    post: operations["create_invite_v1_personas__persona_id__share_invites_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/personas/{persona_id}/share/invites/{invite_id}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /**
+     * Cancel Invite
+     * @description Take an open invite back.
+     */
+    delete: operations["cancel_invite_v1_personas__persona_id__share_invites__invite_id__delete"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/personas/{persona_id}/share/members/{membership_id}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /**
+     * Remove Member
+     * @description Take the persona away from one member, at once.
+     */
+    delete: operations["remove_member_v1_personas__persona_id__share_members__membership_id__delete"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/persona-invites/look": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Look At Invite
+     * @description What an invite is for, before saying yes. Changes nothing and tells the owner nothing.
+     */
+    post: operations["look_at_invite_v1_persona_invites_look_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/persona-invites/accept": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Accept Invite
+     * @description Join. Safe to send again: the same person gets the same copy.
+     */
+    post: operations["accept_invite_v1_persona_invites_accept_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/shared-personas": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * List Shared Personas
+     * @description The personas others shared with this person, also those whose sharing has ended.
+     */
+    get: operations["list_shared_personas_v1_shared_personas_get"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/shared-personas/{persona_id}/membership": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /**
+     * Leave
+     * @description Leave a shared persona. What this person told it stays theirs until they delete it.
+     *
+     *     Deleting the copy with everything in it is ``DELETE /v1/personas/{persona_id}``, as for any
+     *     persona.
+     */
+    delete: operations["leave_v1_shared_personas__persona_id__membership_delete"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v1/billing/config": {
     parameters: {
       query?: never;
@@ -3091,6 +3319,16 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
   schemas: {
+    /**
+     * AcceptInviteRequest
+     * @description ``name`` is the only thing about this person the owner will see, with the day.
+     */
+    AcceptInviteRequest: {
+      /** Name */
+      name: string;
+      /** Token */
+      token: string;
+    };
     /** AcceptanceCriterionOut */
     AcceptanceCriterionOut: {
       /** Id */
@@ -3099,6 +3337,14 @@ export interface components {
       statement: string;
       /** Status */
       status: string;
+    };
+    /**
+     * AcceptedInvite
+     * @description The member's own copy.
+     */
+    AcceptedInvite: {
+      /** Persona Id */
+      persona_id: string;
     };
     /**
      * AccountEraseConfirmation
@@ -3236,6 +3482,9 @@ export interface components {
      *     material change presented as instantly-applied would be a lie, so the client reflects the
      *     resolver's outcome, never assumes. ``note`` is optional free text, recorded as the decision's
      *     durable verbatim reply.
+     *
+     *     ``version`` is the ``version`` of the approval the person was looking at. An approve or a modify
+     *     of an older one does nothing and answers ``note="changed"``.
      */
     ApprovalDecisionRequest: {
       /**
@@ -3252,6 +3501,11 @@ export interface components {
        * @default
        */
       note: string;
+      /**
+       * Version
+       * @default 1
+       */
+      version: number;
     };
     /**
      * ApprovalDecisionResult
@@ -3318,6 +3572,11 @@ export interface components {
        * @default false
        */
       edited: boolean;
+      /**
+       * Version
+       * @default 1
+       */
+      version: number;
     };
     /**
      * ArtifactItem
@@ -3474,6 +3733,22 @@ export interface components {
     AvatarRegenerateResult: {
       /** Queued */
       queued: boolean;
+    };
+    /**
+     * BackgroundLimitRequest
+     * @description What the caller decides about their limit for background work (R9-094).
+     *
+     *     PATCH semantics: an omitted field, or ``null``, leaves that choice as it is. ``enabled``
+     *     switches the limit on or off until it is changed again. ``continue_month`` lets background
+     *     work go on for the rest of one month, named by its start as ``GET /v1/me/usage/month``
+     *     gave it. Naming the month keeps a page left open over the turn of the month from lifting
+     *     the next month's limit too.
+     */
+    BackgroundLimitRequest: {
+      /** Enabled */
+      enabled?: boolean | null;
+      /** Continue Month */
+      continue_month?: string | null;
     };
     /**
      * BillingConfigResponse
@@ -4100,15 +4375,12 @@ export interface components {
       token_count: number;
       /** Page Count */
       page_count?: number | null;
+      /** Pages Without Text */
+      pages_without_text?: string | null;
       /** Sheet Names */
       sheet_names?: string[] | null;
       /** Size Bytes */
       size_bytes?: number | null;
-      /**
-       * Images
-       * @default []
-       */
-      images: components["schemas"]["ImageContent"][];
       /**
        * Text Stored
        * @default false
@@ -4599,59 +4871,6 @@ export interface components {
       move?: ("spin" | "sway" | "bob" | "flap" | "pulse" | "talk") | null;
     };
     /**
-     * ImageContent
-     * @description An image *reference* block within a multimodal message ``content`` list.
-     *
-     *     Per Spec 13 D-13-X-now option (c), the message store carries only the
-     *     workspace reference — image bytes live exactly once under the persona's
-     *     Spec 03 workspace and are resolved at send time by the backend
-     *     serialisers (Spec 13 T05/T06). This is the structural guard behind
-     *     Dominant Concern #2: the ``messages`` table size grows with reference
-     *     count, not with image bytes. See
-     *     ``docs/specs/phase2/spec_13/decisions.md`` (D-13-X-now) and the T13
-     *     store-by-reference regression test.
-     *
-     *     Attributes:
-     *         type: Discriminator tag — always the literal ``"image"`` so the
-     *             :data:`MessageContent` tagged union can resolve this block by
-     *             its ``type`` field on deserialisation.
-     *         workspace_path: The reference into the persona workspace (Spec 03).
-     *             Resolved to bytes only at backend-send time; the message store
-     *             never holds the bytes themselves.
-     *         media_type: One of the four supported image MIME types per
-     *             **D-13-3**: ``image/png``, ``image/jpeg``, ``image/webp``,
-     *             ``image/gif``. Any other value is rejected at validation time.
-     *         inline_bytes: Optional already-resolved raw image bytes. When a caller
-     *             (e.g. the hosted ``chat_service``, which resolves upload bytes at
-     *             the API boundary) sets this, the backend vision serialisers
-     *             base64-encode it DIRECTLY and skip both the ``workspace_root``
-     *             filesystem read and the ``workspace_root is None`` guard. This is
-     *             the transport for the live image-workspace cascade: the chat tier
-     *             backend is app-scoped/cached and never receives a per-request
-     *             ``workspace_root``, so without inline bytes the image would never
-     *             reach the model. ``None`` keeps the legacy workspace-path resolution
-     *             path (used by the persisted-history replay path). This field is
-     *             NEVER persisted — the API collapses message content to its
-     *             :class:`TextContent` blocks at the store boundary (D-13-X-now
-     *             option c keeps the ``messages`` table bounded by reference count,
-     *             not image bytes), so the store invariant is unaffected.
-     */
-    ImageContent: {
-      /**
-       * Type
-       * @default image
-       * @constant
-       */
-      type: "image";
-      /** Workspace Path */
-      workspace_path: string;
-      /**
-       * Media Type
-       * @enum {string}
-       */
-      media_type: "image/png" | "image/jpeg" | "image/webp" | "image/gif";
-    };
-    /**
      * ImageGenRequest
      * @description Body of ``POST /v1/personas/:id/imagegen``.
      *
@@ -4724,19 +4943,11 @@ export interface components {
      * IngestStrategy
      * @description The ingestion paths a document can take.
      *
-     *     ``VISION_HANDOFF_REQUIRED`` is what :func:`ingest_document` returns when
-     *     the parser sets ``needs_vision_handoff=True`` — the caller (T13's
-     *     :func:`persona_api.services.document_service.upload`) detects this and
-     *     performs the actual rasterisation + ImageContent creation (T21). The
-     *     caller-side outcome ``VISION_HANDOFF`` records the completed handoff
-     *     on the persisted :class:`DocumentRef`.
+     *     ``VISION_HANDOFF`` is no longer taken: it marks a scanned PDF that an earlier
+     *     version stored, which can still be listed and removed.
      * @enum {string}
      */
-    IngestStrategy:
-      | "whole_inject"
-      | "retrieval"
-      | "vision_handoff_required"
-      | "vision_handoff";
+    IngestStrategy: "whole_inject" | "retrieval" | "vision_handoff";
     /**
      * InitiativeDeclineOut
      * @description A declined initiative opportunity — user-level, LEDGER-anchored, reflect never error (B4).
@@ -4872,6 +5083,14 @@ export interface components {
       before_row: number;
       /** Cells */
       cells: string[];
+    };
+    /**
+     * InviteTokenRequest
+     * @description The secret part of an invite link.
+     */
+    InviteTokenRequest: {
+      /** Token */
+      token: string;
     };
     /** JsonDelete */
     JsonDelete: {
@@ -5568,6 +5787,75 @@ export interface components {
       stale: boolean;
     };
     /**
+     * MonthSpend
+     * @description What one source cost in the month: a chat, a routine's steps, a voice call (R9-094).
+     *
+     *     * ``source`` is the ledger reason without its price basis, such as ``"chat_turn"``.
+     *     * ``credits`` is what was spent. A refund has a source of its own and is below zero.
+     *     * ``cost_cents`` is what the providers charged; ``None`` when no row recorded it.
+     *     * ``cost_basis`` is how it was priced, or ``"mixed"`` when that differs between rows.
+     */
+    MonthSpend: {
+      /** Source */
+      source: string;
+      /** Credits */
+      credits: number;
+      /** Events */
+      events: number;
+      /** Cost Cents */
+      cost_cents?: number | null;
+      /** Cost Basis */
+      cost_basis?: string | null;
+    };
+    /**
+     * MonthUsageResponse
+     * @description The caller's current month: what was spent, by source, and on background work (R9-094).
+     *
+     *     The month runs from ``month_start`` up to ``month_end``: the calendar month in UTC on
+     *     Free, the monthly return of the day the paid period began on a plan. ``month_credits`` is
+     *     what the plan includes for a month, and ``None`` where nothing is metered (self-hosted).
+     *     ``background_used`` is the part of ``spent`` that went to work nobody asked for at that
+     *     moment: routines, memory, and personas that speak first.
+     *
+     *     ``limit`` is how many credits background work may use in a month before it pauses. It is
+     *     ``None`` where there is no such limit (self-hosted, or not switched on by the operator),
+     *     and there is nothing to show or to change then. ``limit_enabled`` is the caller's own
+     *     switch for it. ``paused_until`` is when the pause ends, and ``None`` while background work
+     *     runs, also when the caller let it go on.
+     *
+     *     ``as_of`` is when this was read. Of two answers the later one is true: an answer read
+     *     before a change can arrive after it.
+     */
+    MonthUsageResponse: {
+      /**
+       * As Of
+       * Format: date-time
+       */
+      as_of: string;
+      /**
+       * Month Start
+       * Format: date-time
+       */
+      month_start: string;
+      /**
+       * Month End
+       * Format: date-time
+       */
+      month_end: string;
+      /** Month Credits */
+      month_credits: number | null;
+      /** Spent */
+      spent: components["schemas"]["MonthSpend"][];
+      /** Background Used */
+      background_used: number;
+      /** Limit */
+      limit?: number | null;
+      /** Limit Enabled */
+      limit_enabled?: boolean | null;
+      /** Paused Until */
+      paused_until?: string | null;
+    };
+    /**
      * MorningDigest
      * @description The render-agnostic morning review — the same content the web surface and C0 both render.
      */
@@ -5646,6 +5934,21 @@ export interface components {
       attention: number;
       /** Schedules */
       schedules: number;
+    };
+    /**
+     * NewPersonaShareInvite
+     * @description A new invite with its token, the only time anyone can read it.
+     */
+    NewPersonaShareInvite: {
+      /** Id */
+      id: string;
+      /** Token */
+      token: string;
+      /**
+       * Expires At
+       * Format: date-time
+       */
+      expires_at: string;
     };
     /**
      * NotificationMarkReadResult
@@ -5931,6 +6234,20 @@ export interface components {
       design?: components["schemas"]["HologramDesign"] | null;
     };
     /**
+     * PersonaInvitePreview
+     * @description What someone would join.
+     */
+    PersonaInvitePreview: {
+      /** Persona Name */
+      persona_name: string;
+      /** Persona Role */
+      persona_role: string;
+      /** Shared By */
+      shared_by: string;
+      /** Already Joined */
+      already_joined: boolean;
+    };
+    /**
      * PersonaMemoriesResponse
      * @description R11-B6 — a persona's graph memories, newest first (capped; honest total).
      */
@@ -6028,13 +6345,77 @@ export interface components {
       appearance?: string | null;
     };
     /**
+     * PersonaShare
+     * @description A shared persona, as its owner sees it.
+     */
+    PersonaShare: {
+      /** Share Id */
+      share_id: string;
+      /** Owner Name */
+      owner_name: string;
+      /** Members */
+      members: components["schemas"]["PersonaShareMember"][];
+      /** Invites */
+      invites: components["schemas"]["PersonaShareInvite"][];
+    };
+    /**
+     * PersonaShareInvite
+     * @description An invite nobody has used yet. Its token is not here: it is shown once.
+     */
+    PersonaShareInvite: {
+      /** Id */
+      id: string;
+      /**
+       * Created At
+       * Format: date-time
+       */
+      created_at: string;
+      /**
+       * Expires At
+       * Format: date-time
+       */
+      expires_at: string;
+    };
+    /**
+     * PersonaShareMember
+     * @description One person who joined, as the owner sees them. ``id`` names the membership only.
+     */
+    PersonaShareMember: {
+      /** Id */
+      id: string;
+      /** Name */
+      name: string;
+      /**
+       * Joined At
+       * Format: date-time
+       */
+      joined_at: string;
+    };
+    /**
+     * PersonaShareState
+     * @description Whether a persona is shared, and with whom.
+     *
+     *     ``paused``: sharing is switched off here. Nobody can join or talk to it, and ending it works.
+     *     ``connector_url`` is what the people who join add in Claude; ``None`` while it is switched off.
+     */
+    PersonaShareState: {
+      share: components["schemas"]["PersonaShare"] | null;
+      /**
+       * Paused
+       * @default false
+       */
+      paused: boolean;
+      /** Connector Url */
+      connector_url?: string | null;
+    };
+    /**
      * PersonaSpecialitySummary
      * @description A speciality plus THIS persona's consent state (Spec S3, S3-D-3).
      *
      *     The persona-scoped surface adds the server-computed ``consent_state`` — the one
      *     security-authoritative bit the client cannot derive (it needs the consent store +
      *     the current hash). ``not_required`` (builtin/vetted), ``granted`` (consented at the
-     *     current hash), ``stale`` (consented at an old body hash → re-gate, S1-D-5), or
+     *     current hash), ``stale`` (consented at an old hash → re-gate, S1-D-5), or
      *     ``none`` (never/revoked → default-deny). Enablement (the ``skills:`` declaration)
      *     and ``unavailable`` stay client-derived from the edited persona draft.
      */
@@ -6199,6 +6580,10 @@ export interface components {
      *     the API's ``_request_422`` handler in :mod:`persona_api.errors` (a custom
      *     ``field_validator`` would attach a raw :class:`ValueError` to ``ctx`` and
      *     break the response body's ``json.dumps``).
+     *
+     *     ``last_message_id`` is the last message of the persona on the page. A yes or no
+     *     decides an approval only when that is the question (R9-405). Without it the
+     *     persona asks again.
      */
     PostMessageRequest: {
       /** Content */
@@ -6206,6 +6591,8 @@ export interface components {
       channel?: components["schemas"]["ChannelContext"] | null;
       /** Images */
       images?: components["schemas"]["ImageRef"][] | null;
+      /** Last Message Id */
+      last_message_id?: string | null;
     };
     /** PptxEdit */
     PptxEdit: {
@@ -6671,7 +7058,7 @@ export interface components {
      * SetSkillConsentRequest
      * @description Record consent for a community/third-party speciality (Spec S3, S3-D-2).
      *
-     *     ``granted``: ``True`` = grant (the skill may inject at its current body hash),
+     *     ``granted``: ``True`` = grant (the skill may inject at its current hash),
      *     ``False`` = revoke. That is the ONLY field a client may send — the
      *     ``content_hash`` consent binds to and the trust ``tier`` are **server-derived**
      *     from the catalog on every request, never accepted from the client (the
@@ -6699,12 +7086,38 @@ export interface components {
       text: string;
     };
     /**
+     * SharedPersonaOut
+     * @description A persona somebody shared with this person. An ended one still holds their memories.
+     *
+     *     ``paused``: sharing is switched off here, so an active one cannot be talked to for now.
+     */
+    SharedPersonaOut: {
+      /** Id */
+      id: string;
+      /** Name */
+      name: string;
+      /** Role */
+      role: string;
+      /** Active */
+      active: boolean;
+      /** Shared By */
+      shared_by: string | null;
+      /** Joined At */
+      joined_at: string | null;
+      /**
+       * Paused
+       * @default false
+       */
+      paused: boolean;
+    };
+    /**
      * SpecialitySummary
      * @description A speciality (skill) catalog entry with its trust tier + version handle (Spec S3).
      *
      *     The user-facing "Specialities" surface renders skills with their source-assigned
      *     trust tier (S1-D-3 — never self-declared) and binds consent to ``content_hash``
-     *     (S1-D-5: a synced body change → new hash → prior consent is stale → re-gate).
+     *     (S1-D-5: a synced change to the body or a section → new hash → prior consent is
+     *     stale → re-gate).
      *     ``requires_consent`` is the enablement gate (S1-D-4: ``community``/``third_party``
      *     need owner consent before injection; ``builtin``/``vetted`` activate freely).
      */
@@ -6737,6 +7150,14 @@ export interface components {
       task: string;
       /** Attachments */
       attachments?: components["schemas"]["TaskAttachmentIn"][];
+    };
+    /**
+     * StartSharingRequest
+     * @description ``name`` is what the people the owner invites see.
+     */
+    StartSharingRequest: {
+      /** Name */
+      name: string;
     };
     /**
      * TaskAttachmentIn
@@ -7277,8 +7698,8 @@ export interface components {
      *
      *     Spec M5 (B4 + B6, D-M5-27) adds the three renewal/status fields. All three are
      *     EXPOSE-ONLY: the columns already exist and the Stripe webhook already writes them
-     *     (``customer.subscription.updated`` → ``subscription_service.upsert_subscription``;
-     *     ``invoice.payment_failed`` → ``mark_past_due``). No new webhook events, no
+     *     (``customer.subscription.updated`` → ``subscription_service.store_subscription_state``;
+     *     ``invoice.payment_failed`` → the same). No new webhook events, no
      *     migration — the data was simply unreadable. ``subscription_status`` is what lets
      *     the billing page tell a ``past_due`` user their payment failed and their allowance
      *     will not renew until it is fixed (D-M5-14), instead of leaving them to wonder why
@@ -8228,7 +8649,9 @@ export interface operations {
   };
   cancel_active_turn_v1_conversations__conversation_id__active_turn_cancel_post: {
     parameters: {
-      query?: never;
+      query?: {
+        message_id?: string | null;
+      };
       header?: never;
       path: {
         conversation_id: string;
@@ -8701,6 +9124,59 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["LedgerEntry"][];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  get_month_usage_v1_me_usage_month_get: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MonthUsageResponse"];
+        };
+      };
+    };
+  };
+  set_background_limit_v1_me_background_limit_patch: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["BackgroundLimitRequest"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MonthUsageResponse"];
         };
       };
       /** @description Validation Error */
@@ -11412,6 +11888,314 @@ export interface operations {
         content: {
           "application/json": components["schemas"]["STTProxyResponse"];
         };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  get_share_v1_personas__persona_id__share_get: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
+        persona_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PersonaShareState"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  start_sharing_v1_personas__persona_id__share_put: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
+        persona_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["StartSharingRequest"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PersonaShareState"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  stop_sharing_v1_personas__persona_id__share_delete: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
+        persona_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  create_invite_v1_personas__persona_id__share_invites_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
+        persona_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["NewPersonaShareInvite"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  cancel_invite_v1_personas__persona_id__share_invites__invite_id__delete: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
+        persona_id: string;
+        invite_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  remove_member_v1_personas__persona_id__share_members__membership_id__delete: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
+        persona_id: string;
+        membership_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  look_at_invite_v1_persona_invites_look_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["InviteTokenRequest"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PersonaInvitePreview"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  accept_invite_v1_persona_invites_accept_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AcceptInviteRequest"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AcceptedInvite"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  list_shared_personas_v1_shared_personas_get: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["SharedPersonaOut"][];
+        };
+      };
+    };
+  };
+  leave_v1_shared_personas__persona_id__membership_delete: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
+        persona_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
       };
       /** @description Validation Error */
       422: {

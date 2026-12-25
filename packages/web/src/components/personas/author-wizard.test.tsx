@@ -15,10 +15,19 @@
  * no Clerk provider or network is needed.
  */
 
-import { act, fireEvent, render, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { NextIntlClientProvider } from "next-intl";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { Notice } from "@/components/patterns/refusal-text";
 import messages from "@/i18n/messages/en.json";
+import { clearAccountStorage } from "@/lib/account-storage";
+import { ApiError, readRateLimit } from "@/lib/api/client";
 import { PERSONA_EXAMPLE_CATEGORIES } from "@/lib/persona-examples";
 import { SAFETY_CONSTRAINT } from "@/lib/persona-safety";
 import { AuthorWizard } from "./author-wizard";
@@ -51,7 +60,7 @@ const refine = vi.fn(
   }),
 );
 const createPersona = vi.fn(
-  async (_yaml: string): Promise<{ error: string } | undefined> => undefined,
+  async (_yaml: string): Promise<Notice | undefined> => undefined,
 );
 
 // Capture the props the wizard hands the editor + expose a save trigger.
@@ -193,6 +202,16 @@ describe("AuthorWizard — prebuilt starter → quick-edit", () => {
     expect(yaml).toContain(SAFETY_CONSTRAINT);
     expect(yaml).toContain(firstStarter.name);
     expect(author).not.toHaveBeenCalled();
+  });
+
+  it("goes to the reason when the quick card is refused (R9-432)", async () => {
+    createPersona.mockResolvedValueOnce({ message: "That name is too long." });
+    const { getByLabelText, container, findByRole } = renderWizard();
+    pickFirstStarter(getByLabelText);
+    fireEvent.click(bySlot(container, "quick-create"));
+    const reason = await findByRole("alert");
+    expect(reason.textContent).toBe("That name is too long.");
+    expect(document.activeElement).toBe(reason);
   });
 
   it("carries quick edits into the full editor (Open full editor)", () => {
@@ -356,6 +375,128 @@ describe("AuthorWizard — sticky model prefill (Spec M1, M1-T7)", () => {
       routing?: { preferred_model?: string };
     };
     expect(doc.routing?.preferred_model).toBe("openai/gpt-5.1");
+  });
+});
+
+describe("AuthorWizard: a refused draft says why (R9-430)", () => {
+  const SENTENCE =
+    "You're out of credits. Upgrade your plan or add a credit pack to keep going.";
+  const refused = (status: number, error: string, detail: string) =>
+    new ApiError(status, { error, detail }, readRateLimit(new Headers()));
+  const noCredits = refused(402, "credits_exhausted", SENTENCE);
+
+  function describeAndGenerate(container: HTMLElement) {
+    fireEvent.change(bySlot(container, "author-wizard-description"), {
+      target: { value: "a storyteller" },
+    });
+    fireEvent.click(bySlot(container, "author-wizard-generate"));
+  }
+
+  function expectWayToBilling(alert: HTMLElement) {
+    expect(alert).toHaveTextContent(SENTENCE);
+    expect(alert).not.toHaveTextContent(/rephras/i);
+    const link = within(alert).getByRole("link", { name: /open billing/i });
+    expect(link).toHaveAttribute("href", "/settings/billing");
+    // In a new tab: the description or the draft on this page stays.
+    expect(link).toHaveAttribute("target", "_blank");
+  }
+
+  it("shows the API's sentence and the way to billing when the credits are gone", async () => {
+    author.mockRejectedValueOnce(noCredits);
+    const { container, findByRole } = renderWizard();
+    describeAndGenerate(container);
+    expectWayToBilling(await findByRole("alert"));
+    expect(bySlot(container, "author-wizard-description")).toHaveValue(
+      "a storyteller",
+    );
+  });
+
+  it("does so for an answer to a question too, brought into view above the draft", async () => {
+    const intoView = vi.fn();
+    Element.prototype.scrollIntoView = intoView;
+    author.mockResolvedValueOnce({
+      yaml: 'schema_version: "1.0"\nidentity:\n  name: Drafted\n',
+      questions: [],
+    });
+    refine.mockRejectedValueOnce(noCredits);
+    const { container, findByRole } = renderWizard();
+    describeAndGenerate(container);
+    await waitFor(() => expect(bySlot(container, "mock-editor")).toBeTruthy());
+    const { onAnswer } = captured.props?.refinement as {
+      onAnswer: (q: string, a: string, yaml: string) => void;
+    };
+    onAnswer("Where?", "In the forest", "identity: {}");
+    const alert = await findByRole("alert");
+    expectWayToBilling(alert);
+    expect(intoView.mock.contexts).toContain(alert);
+    expect(bySlot(container, "mock-editor")).toBeTruthy();
+    Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+  });
+
+  it("keeps its own words for too many requests, and for a draft that failed", async () => {
+    author.mockRejectedValueOnce(
+      refused(429, "rate_limit_exceeded", "rate limit exceeded"),
+    );
+    const { container, findByText, queryByRole } = renderWizard();
+    describeAndGenerate(container);
+    await findByText(messages.author.rateLimited);
+    author.mockRejectedValueOnce(refused(0, "authoring_stream_incomplete", ""));
+    describeAndGenerate(container);
+    await findByText(messages.author.authorError);
+    expect(queryByRole("link", { name: /open billing/i })).toBeNull();
+  });
+
+  it("does not ask for other words when the connection broke", async () => {
+    author.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    const { container, findByText } = renderWizard();
+    describeAndGenerate(container);
+    await findByText(messages.author.authorLost);
+  });
+
+  it("goes to the reason after a failed draft (R9-432)", async () => {
+    author.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    const { container, findByRole } = renderWizard();
+    describeAndGenerate(container);
+    // The button that was pressed was gone while it drafted, so the focus was lost.
+    const reason = await findByRole("alert");
+    expect(reason.textContent).toBe(messages.author.authorLost);
+    expect(document.activeElement).toBe(reason);
+  });
+});
+
+describe("AuthorWizard: what was typed is not lost (R9-432)", () => {
+  beforeEach(() => window.sessionStorage.clear());
+
+  /** The description box of a page opened (or loaded again) by this account. */
+  function openedBy(accountId: string) {
+    const view = render(
+      <NextIntlClientProvider locale="en" messages={messages}>
+        <AuthorWizard tools={[]} skills={[]} accountId={accountId} />
+      </NextIntlClientProvider>,
+    );
+    return bySlot(view.container, "author-wizard-description");
+  }
+
+  it("has the description again after a reload, for the same account only", () => {
+    fireEvent.change(openedBy("user_a"), {
+      target: { value: "a storyteller" },
+    });
+    expect(openedBy("user_a")).toHaveValue("a storyteller");
+    expect(openedBy("user_b")).toHaveValue("");
+    clearAccountStorage(); // what signing out does
+    expect(openedBy("user_a")).toHaveValue("");
+  });
+
+  it("leaves the creating screen when no answer comes, with the quick edits", async () => {
+    createPersona.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    const { container, getByLabelText, findByText } = renderWizard();
+    pickFirstStarter(getByLabelText);
+    fireEvent.change(bySlot(container, "quick-name"), {
+      target: { value: "Renamed Persona" },
+    });
+    fireEvent.click(bySlot(container, "quick-create"));
+    await findByText(new RegExp(messages.author.createUnknown));
+    expect(bySlot(container, "quick-name")).toHaveValue("Renamed Persona");
   });
 });
 

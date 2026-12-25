@@ -11,6 +11,12 @@
 import { act, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MeEventHandler } from "@/components/providers/me-events-provider";
+import {
+  allowDrafts,
+  clearDrafts,
+  keepDraft,
+  keptDraft,
+} from "@/lib/chat/drafts";
 import { SIDEBAR_REFRESH_DEBOUNCE_MS } from "@/lib/hooks/use-sidebar-refresh";
 import { MeLiveRefresh } from "./me-live-refresh";
 
@@ -101,6 +107,59 @@ describe("MeLiveRefresh (R9-012)", () => {
       window.dispatchEvent(new Event("focus"));
     });
     act(() => vi.advanceTimersByTime(SIDEBAR_REFRESH_DEBOUNCE_MS));
+    expect(refresh).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("MeLiveRefresh when another tab signs out (R9-432)", () => {
+  function signOutElsewhere() {
+    // Signing out in this tab too gives the event that the other tabs get.
+    const said = vi.spyOn(Storage.prototype, "setItem");
+    clearDrafts();
+    const [key, newValue] = said.mock.calls[0];
+    said.mockRestore();
+    allowDrafts();
+    keepDraft("c1", "a diary");
+    window.dispatchEvent(new StorageEvent("storage", { key, newValue }));
+  }
+
+  it("forgets what was typed here, and keeps nothing after it", () => {
+    render(<MeLiveRefresh />);
+    signOutElsewhere();
+    expect(keptDraft("c1")).toBeNull();
+    keepDraft("c1", "a diary, and more");
+    expect(keptDraft("c1")).toBeNull();
+  });
+
+  it("does not mind any other change", () => {
+    render(<MeLiveRefresh />);
+    allowDrafts();
+    keepDraft("c1", "a diary");
+    window.dispatchEvent(
+      new StorageEvent("storage", { key: "theme", newValue: "dark" }),
+    );
+    expect(keptDraft("c1")).toBe("a diary");
+  });
+});
+
+describe("MeLiveRefresh without a network (R9-432)", () => {
+  const online = vi.spyOn(window.navigator, "onLine", "get");
+  afterEach(() => online.mockReset());
+
+  it("leaves the page alone on focus, and refreshes when it is back", () => {
+    online.mockReturnValue(false);
+    render(<MeLiveRefresh />);
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+      vi.advanceTimersByTime(SIDEBAR_REFRESH_DEBOUNCE_MS);
+    });
+    expect(refresh).not.toHaveBeenCalled();
+
+    online.mockReturnValue(true);
+    act(() => {
+      window.dispatchEvent(new Event("online"));
+      vi.advanceTimersByTime(SIDEBAR_REFRESH_DEBOUNCE_MS);
+    });
     expect(refresh).toHaveBeenCalledTimes(1);
   });
 });

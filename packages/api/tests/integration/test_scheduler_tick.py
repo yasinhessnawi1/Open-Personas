@@ -32,6 +32,9 @@ from persona.schedules import (
     Schedule,
 )
 from persona_api.schedules import SchedulerLeader, SchedulerTick, ScheduleStore
+from persona_api.services.background_limit import BackgroundGate
+from persona_api.services.occurrences_service import _fire_history
+from persona_api.tasks.scheduled_fire import TASK_SCHEDULED_FIRE_JOB_TYPE
 from pydantic import ConfigDict
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
@@ -131,6 +134,7 @@ def _make_due_schedule(
     schedule_id: str = "s1",
     due_at: datetime = _DUE,
     created_at: datetime | None = None,
+    target_job_type: str = "briefing",
 ) -> None:
     """Create a daily-07:00 Oslo schedule, then force its next_fire_at to ``due_at``."""
     created = created_at or datetime(2026, 1, 1, 0, 0, tzinfo=UTC)
@@ -140,7 +144,7 @@ def _make_due_schedule(
             owner_id=owner,
             timezone="Europe/Oslo",
             recurrence=RecurrenceRule(freq=RecurrenceFreq.DAILY, byhour=(7,), byminute=(0,)),
-            target_job_type="briefing",
+            target_job_type=target_job_type,
             payload_template={"kind": "morning"},
             created_at=created,
             updated_at=created,
@@ -330,3 +334,54 @@ def test_tick_materialises_across_tenants(
     assert tick.run_once(now=_NOW) == 2  # one global tick fires both owners' due
     assert len(_jobs_for(migrated_engine, "user_a")) == 1
     assert len(_jobs_for(migrated_engine, "user_b")) == 1
+
+
+# --- the limit for background work (R9-094) ---------------------------------
+
+
+def test_a_routine_at_the_limit_is_skipped_and_somebody_elses_fires(
+    migrated_engine: Engine,
+    dispatch_engine: Engine,
+    app_engine: Engine,
+    leader: SchedulerLeader,
+    store: ScheduleStore,
+) -> None:
+    """The gate reads the ledger and writes the bell behind row level security, per owner."""
+    for uid, schedule_id in (("user_a", "s1"), ("user_b", "s2")):
+        _seed_user(migrated_engine, uid)
+        _make_due_schedule(
+            migrated_engine,
+            store,
+            owner=uid,
+            schedule_id=schedule_id,
+            target_job_type=TASK_SCHEDULED_FIRE_JOB_TYPE,
+        )
+    with migrated_engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO credit_transactions (user_id, delta, reason) "
+                "VALUES ('user_a', -150, 'synthesis:estimate_static')"
+            )
+        )
+    tick = SchedulerTick(
+        dispatch_engine=dispatch_engine,
+        rls_engine=app_engine,
+        leader=leader,
+        default_grace_seconds=_TEST_GRACE_SECONDS,
+        background_may_start=BackgroundGate(app_engine).may_start,
+    )
+
+    assert tick.run_once(now=_NOW) == 1
+
+    assert _jobs_for(migrated_engine, "user_a") == []
+    assert len(_jobs_for(migrated_engine, "user_b")) == 1
+    next_fire = store.get("user_a", "s1").next_fire_at
+    assert next_fire is not None
+    assert next_fire > _NOW
+    history = _fire_history(app_engine, "user_a", from_=_DUE, to=_NOW, cap=10)
+    assert [event.status for event in history] == ["skipped"]
+    with migrated_engine.begin() as conn:
+        bells = conn.execute(text("SELECT owner_id, kind, message_key FROM notifications")).all()
+    assert [tuple(b) for b in bells] == [
+        ("user_a", "background_limit", "notifications.backgroundLimit.paused")
+    ]

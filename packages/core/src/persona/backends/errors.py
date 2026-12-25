@@ -433,6 +433,8 @@ class AllModelsFailedError(PersonaError):
       last_error_status_code, retried_same_model).
     * ``final_error_class`` — class name of the last backend's terminal
       exception, repeated for fast log filtering.
+    * ``unusable_replies``: how many of the attempts did get a reply, but an empty or a
+      degenerate one.
     """
 
 

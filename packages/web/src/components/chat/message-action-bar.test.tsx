@@ -103,13 +103,34 @@ describe("MessageActionBar", () => {
     });
   });
 
+  it("shows where there is no mouse, with buttons big enough to tap (R9-433)", () => {
+    renderBar({
+      personaId: "p1",
+      onRetry: () => {},
+      onTurnIntoFile: () => {},
+    });
+    const buttons = screen.getAllByRole("button");
+    expect(buttons).toHaveLength(5);
+    for (const button of buttons) {
+      expect(button).toHaveClass("pointer-coarse:size-11");
+    }
+    expect(buttons[0].parentElement).toHaveClass("reveal-on-hover");
+  });
+
   describe("role gating", () => {
-    it("user role: only the copy button renders (no retry, no edit, no read-aloud) when onEdit isn't wired", () => {
-      renderBar({ messageRole: "user", onRetry: () => {}, personaId: "p1" });
+    it("user role: only the copy button renders (no retry, no edit, no read-aloud) when neither is wired", () => {
+      renderBar({ messageRole: "user", personaId: "p1" });
       expect(screen.getByRole("button", { name: "Copy message" })).toBeTruthy();
       expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
       expect(screen.queryByRole("button", { name: "Edit message" })).toBeNull();
       expect(screen.queryByRole("button", { name: "Read aloud" })).toBeNull();
+    });
+
+    it("user role: a message that could not be sent has a Retry (R9-429)", () => {
+      const onRetry = vi.fn();
+      renderBar({ messageRole: "user", onRetry, personaId: "p1" });
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+      expect(onRetry).toHaveBeenCalledOnce();
     });
 
     it("persona role: no edit affordance even when onEdit is (nonsensically) wired", () => {

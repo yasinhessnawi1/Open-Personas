@@ -39,6 +39,7 @@ import { useAuth } from "@/auth";
 import { toast } from "@/components/patterns/toast";
 import { useMeEvent } from "@/components/providers/me-events-provider";
 import type { NotifyLevel } from "@/components/providers/notification-provider";
+import { usdFromCredits } from "@/lib/money";
 
 const API = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 const TEMPLATE = process.env.NEXT_PUBLIC_CLERK_JWT_TEMPLATE;
@@ -99,7 +100,31 @@ function hrefFor(kind: string, refId: string | null): string | undefined {
   // A fired reminder → the schedule/calendar page. (Follow-up: deep-link to the fire's
   // conversation by carrying conversation_id in params, so the row opens the actual update.)
   if (kind === "schedule_fired") return "/schedule";
+  // Both rows of this kind (a top-up that needs you, no credits left) are settled there.
+  if (kind === "auto_topup") return "/settings/billing";
+  // Usage says how much it was, and has the button and the switch (R9-094).
+  if (kind === "background_limit") return "/settings#usage";
   return undefined;
+}
+
+/**
+ * The limit for background work sends credits and an instant (R9-094): the reader gets
+ * dollars and a date. Every other row's params are shown as they came.
+ */
+function readableParams(
+  kind: string,
+  params: Record<string, string>,
+): Record<string, string> {
+  if (kind !== "background_limit") return params;
+  return {
+    ...params,
+    used: usdFromCredits(Number(params.used)),
+    limit: usdFromCredits(Number(params.limit)),
+    until: new Intl.DateTimeFormat(undefined, {
+      day: "numeric",
+      month: "long",
+    }).format(new Date(params.until)),
+  };
 }
 
 export function ServerNotificationsProvider({
@@ -188,7 +213,10 @@ export function ServerNotificationsProvider({
         }
         return tRef.current("notifications.genericUpdate", { persona });
       }
-      const title = tRef.current(row.message_key, params);
+      const title = tRef.current(
+        row.message_key,
+        readableParams(row.kind, params),
+      );
       // Belt-and-braces: never surface a raw dotted key in the bell.
       if (title === row.message_key || title.startsWith("notifications.")) {
         return tRef.current("notifications.genericUpdate", { persona });

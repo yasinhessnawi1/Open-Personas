@@ -50,6 +50,7 @@ from persona_api.db.models import audit_log as audit_log_t
 from persona_api.db.models import jobs as jobs_t
 from persona_api.db.models import jobs_archive as jobs_archive_t
 from persona_api.db.models import tasks as tasks_t
+from persona_api.services.background_limit import STRANDED_REASON
 from persona_api.tasks.handler import TASK_LEG_JOB_TYPE, leg_anchor
 from persona_api.tasks.live_legs import live_task_leg_ids
 from persona_api.tasks.store import STUCK_AUDIT_ACTION
@@ -90,9 +91,6 @@ REVIVAL_AUDIT_ACTION = "task.revived"
 
 #: The one-line note the revival records, so the audit trail says who moved the task and why.
 _STRANDED_NOTE = "stranded: no live leg"
-#: What the revived leg is TOLD, in the reconstruction it reads (D-W1-38). The audit note above
-#: is for the operator; this is for the persona, so it says the thing in the persona's terms.
-_STRANDED_REASON = "nothing was running it, so it was put back where it stopped"
 _TRANSIENT_NOTE = "transient failure retried"
 
 
@@ -238,8 +236,15 @@ class RevivalSweeper:
         parked on and the head it parked at, so when the key finds nothing the park's own
         record is read at this head. It is keyed on the head at the park, so a head that
         moved after the park still matches nothing, and the rule above stands.
+
+        The latest park at this head can also say that no job died (R9-294): the user picked
+        the task up and the leg then failed in a way that trying again cannot fix. A dead job
+        left at this head is an earlier park's cause, so there is nothing to revive.
         """
-        return self._dead_cause_by_key(task_id, head) or self._dead_cause_by_park(task_id, head)
+        park = self._latest_park(task_id, head)
+        if park is not None and park.get("job_id") is None:
+            return None
+        return self._dead_cause_by_key(task_id, head) or self._dead_cause_by_park(park)
 
     def _dead_cause_by_key(self, task_id: str, head: int | None) -> str | None:
         """The dead leg whose idempotency key is anchored at ``head`` (the R9-173 match)."""
@@ -259,8 +264,8 @@ class RevivalSweeper:
             row = conn.execute(stmt).first()
         return str(row.last_error) if row is not None and row.last_error else None
 
-    def _dead_cause_by_park(self, task_id: str, head: int | None) -> str | None:
-        """The dead leg the stuck park recorded at ``head``, hot or archived (R9-219)."""
+    def _latest_park(self, task_id: str, head: int | None) -> dict[str, object] | None:
+        """What the latest stuck park at ``head`` recorded, or ``None`` if none did."""
         marker = (
             select(audit_log_t.c.metadata)
             .where(
@@ -273,13 +278,17 @@ class RevivalSweeper:
         )
         with self._dispatch.begin() as conn:
             row = conn.execute(marker).first()
-            job_id = row.metadata.get("job_id") if row is not None else None
-            if not job_id:
-                return None
+        return dict(row.metadata) if row is not None else None
+
+    def _dead_cause_by_park(self, park: dict[str, object] | None) -> str | None:
+        """The dead leg a stuck park recorded, hot or archived (R9-219)."""
+        if park is None:
+            return None
+        with self._dispatch.begin() as conn:
             for table in (jobs_t, jobs_archive_t):
                 cause = conn.execute(
                     select(table.c.last_error).where(
-                        table.c.id == str(job_id), table.c.state == "dead"
+                        table.c.id == str(park["job_id"]), table.c.state == "dead"
                     )
                 ).scalar()
                 if cause:
@@ -330,7 +339,9 @@ class RevivalSweeper:
                 # Spec W1 (D-W1-38): nothing failed and no schedule fired, so the next leg is
                 # told what actually happened. A ScheduledFire here would have it believe its
                 # own schedule woke it.
-                else Revived(reason=_STRANDED_REASON, revived_at=now),
+                # The audit note is for the operator; this text is for the persona. The limit
+                # for background work knows by it that nobody pressed Resume (R9-094).
+                else Revived(reason=STRANDED_REASON, revived_at=now),
                 now=now,
             )
             # AFTER the enqueue, never before. A marker written first would survive a resume

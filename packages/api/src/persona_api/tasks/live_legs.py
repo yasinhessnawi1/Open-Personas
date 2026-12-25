@@ -1,9 +1,15 @@
-"""Whether a task has a leg still to run: one base question, two askers (R9-158).
+"""A task's leg jobs: whether one is still to run, and which came last (R9-158).
 
-Both filter a task's own leg jobs, and differ only in which of them count:
+All filter a task's own leg jobs, and differ only in which of them count:
 
+- whether a dead leg is still why the task stands still: only when no leg came after it
+  (:func:`latest_legs`, R9-294);
+- a schedule's fire asks whether a leg is still waiting in the queue: it then adds none
+  (:func:`has_queued_leg`, R9-420);
 - the revival sweep (R9-148) asks whether ANY leg is still going to run, running included,
   so it never revives a task something is already working on (:func:`live_task_leg_ids`);
+- the task detail asks whether a leg waits for the next month, and until when, to say so
+  (:func:`held_leg_until`, R9-094);
 - the task detail asks whether the NEXT leg is about to start, so the page can say
   "Starting" between a Resume and the worker picking the leg up (:func:`has_starting_leg`).
   A leg queued for later (a timed continuation, a retry backing off) is not starting, so
@@ -22,18 +28,20 @@ partial index's predicate, nor match ``payload ->> $1`` to ``payload ->> 'task_i
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
 from sqlalchemy import Text, and_, bindparam, exists, literal_column, or_, select
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql.expression import ColumnElement
 
-from persona_api.db.engine import rls_connection
+from persona_api.db.engine import aware_utc, rls_connection
 from persona_api.db.models import jobs as jobs_t
 from persona_api.db.models import runs as runs_t
+from persona_api.services.background_limit import MONTH_WAIT_REASON
 from persona_api.tasks.handler import TASK_LEG_JOB_TYPE
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
     from datetime import datetime
 
     from sqlalchemy import Engine, Select
@@ -42,7 +50,11 @@ if TYPE_CHECKING:
 __all__ = [
     "LIVE_JOB_STATES",
     "STARTING_JOB_STATES",
+    "LegJob",
+    "has_queued_leg",
     "has_starting_leg",
+    "held_leg_until",
+    "latest_legs",
     "live_task_leg_ids",
     "starting_task_leg_ids",
 ]
@@ -130,6 +142,76 @@ def starting_task_leg_ids(task_id: str, *, now: datetime) -> Select[tuple[str]]:
             and_(jobs_t.c.state == _literal("running"), ~run_opened),
         ),
     )
+
+
+class LegJob(NamedTuple):
+    """The parts of a leg's job that say how it ended and where it started from."""
+
+    id: str
+    state: str
+    last_error: str | None
+    idempotency_key: str
+
+
+def latest_legs(engine: Engine, owner_id: str, task_ids: Collection[str]) -> dict[str, LegJob]:
+    """Each task's newest leg job, in the owner's scope; a task without one is left out.
+
+    A dead job stays in the table for a day. Once a newer leg was queued for its task it is
+    history: it neither stops the task again nor explains why the task waits.
+    """
+    if not task_ids:
+        return {}
+    legs = (
+        select(
+            _TaskIdOfPayload().label("task_id"),
+            jobs_t.c.id,
+            jobs_t.c.state,
+            jobs_t.c.last_error,
+            jobs_t.c.idempotency_key,
+        )
+        .where(
+            jobs_t.c.owner_id == owner_id,
+            jobs_t.c.type == _literal(TASK_LEG_JOB_TYPE),
+            _TaskIdOfPayload().in_(list(task_ids)),
+        )
+        .order_by(jobs_t.c.created_at)
+    )
+    with rls_connection(engine, owner_id) as conn:
+        rows = conn.execute(legs).all()
+    return {str(task_id): LegJob(*leg) for task_id, *leg in rows}  # a later row wins
+
+
+def has_queued_leg(engine: Engine, owner_id: str, task_id: str) -> bool:
+    """Whether a leg of this task still waits in the queue, due or not, in the owner's scope.
+
+    Normally the leg's key answers this by itself. It stops being enough once a leg can wait
+    for days (R9-420): a leg a person's answer replaced is archived and its key comes free.
+    """
+    legs = _task_legs(task_id).where(
+        jobs_t.c.owner_id == owner_id, jobs_t.c.state == _literal("queued")
+    )
+    with rls_connection(engine, owner_id) as conn:
+        return bool(conn.execute(select(exists(legs))).scalar_one())
+
+
+def held_leg_until(
+    engine: Engine, owner_id: str, task_id: str, *, now: datetime
+) -> datetime | None:
+    """When the task's step goes on that waits for the next month (R9-094), else ``None``."""
+    legs = (
+        _task_legs(task_id)
+        .with_only_columns(jobs_t.c.scheduled_at)
+        .where(
+            jobs_t.c.owner_id == owner_id,
+            jobs_t.c.state == _literal("queued"),
+            # The row's reason is the last one: after the month it can wait for credits too.
+            jobs_t.c.last_error.startswith(MONTH_WAIT_REASON, autoescape=True),
+            jobs_t.c.scheduled_at > now,
+        )
+        .limit(1)
+    )
+    with rls_connection(engine, owner_id) as conn:
+        return aware_utc(conn.execute(legs).scalar_one_or_none())
 
 
 def has_starting_leg(engine: Engine, owner_id: str, task_id: str, *, now: datetime) -> bool:

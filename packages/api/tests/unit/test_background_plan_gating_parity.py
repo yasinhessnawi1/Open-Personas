@@ -415,7 +415,12 @@ def _persona_found() -> Iterator[MagicMock]:
 
 def _ctx(owner_id: str) -> object:
     return SimpleNamespace(
-        owner_id=owner_id, job_id="j1", meter=lambda **_k: None, connection=_persona_found
+        owner_id=owner_id,
+        job_id="j1",
+        priority=0,
+        idempotency_key="episodic_consolidation:p1:b1",
+        meter=lambda **_k: None,
+        connection=_persona_found,
     )
 
 
@@ -612,7 +617,7 @@ def _set_plan_with_status(eng: Engine, plan_code: str, status: str) -> None:
 
 @pytest.mark.asyncio
 async def test_a_past_due_subscriber_is_served_the_free_models(engine: Engine) -> None:
-    """The defect: ``mark_past_due`` leaves plan_code='pro' and the gate read only plan_code,
+    """The defect: a failed payment leaves plan_code='pro' and the gate read only plan_code,
     so a subscriber whose payment failed kept every paid model."""
     _set_plan_with_status(engine, "pro", "past_due")
     paid, free = _RecordingBackend("paid-model"), _RecordingBackend("free-model")

@@ -173,7 +173,7 @@ The community edition is moving to a **Postgres + pgvector the product manages f
 
 | mode | what it does |
 | --- | --- |
-| `legacy-sqlite` (current default) | the original SQLite + Chroma, no infra at all. **Deprecated** (retained one release as the auto import source + rollback target); prints a deprecation notice at boot. |
+| `legacy-sqlite` (current default) | the original SQLite + Chroma, no infra at all. No background work: tasks and bookings do not run, an answer cannot be turned into a file, and chats get no titles. **Deprecated** (retained one release as the auto import source + rollback target); prints a deprecation notice at boot. |
 | `auto` | detects a legacy SQLite store → **imports it automatically** into managed Postgres → boots managed; no legacy store → a fresh bundled Postgres. *(Becomes the default once the migration is field verified.)* |
 | `embedded` | always the bundled Postgres (datadir under `~/.persona/pg16/`). |
 | `external` | use your own `DATABASE_URL`. |

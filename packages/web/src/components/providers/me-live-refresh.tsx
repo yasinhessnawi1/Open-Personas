@@ -23,14 +23,19 @@
  * - `sidebar.changed` — the generic cross-device ping from the mutation routes
  *   (persona/conversation create+delete, schedule create).
  * - `resync` — the channel could not replay; refetch everything.
+ * - back online: a refresh that fell due while offline was left out (R9-432).
  * - window focus — the fail-soft floor: with the channel down, a returning tab
  *   still catches up on focus (never broken, never spinning).
+ *
+ * It also clears what was typed in this tab's chats when another tab signs out
+ * (R9-432), because it is on every page of the app.
  *
  * Mounted once inside {@link MeEventsProvider}.
  */
 
 import { useCallback, useEffect, useRef } from "react";
 import { useMeEvent } from "@/components/providers/me-events-provider";
+import { clearDraftsWithOtherTabs } from "@/lib/chat/drafts";
 import { useDebouncedSidebarRefresh } from "@/lib/hooks/use-sidebar-refresh";
 import { emitTaskSignal } from "@/lib/task-signal";
 
@@ -65,8 +70,14 @@ export function MeLiveRefresh() {
   useEffect(() => {
     const onFocus = () => refresh();
     window.addEventListener("focus", onFocus);
-    return () => window.removeEventListener("focus", onFocus);
+    window.addEventListener("online", onFocus);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("online", onFocus);
+    };
   }, [refresh]);
+
+  useEffect(clearDraftsWithOtherTabs, []);
 
   return null;
 }

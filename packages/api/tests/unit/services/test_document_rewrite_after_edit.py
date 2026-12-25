@@ -15,7 +15,6 @@ from persona.documents.chunker import DocumentSection
 from persona.documents.ingest import IngestStrategy
 from persona.documents.parsers import ParseResult
 from persona.schema.chunks import PersonaChunk
-from persona.schema.content import ImageContent
 from persona.schema.documents import DocumentChunk
 from persona.stores.chroma import _chroma_where
 from persona_api.services import document_service
@@ -76,24 +75,25 @@ def _rewrite(storage: LocalFileStorage, chunks: _Chunks, result: ParseResult | N
 def test_an_edit_invalidates_a_scanned_documents_pages(tmp_path: Path) -> None:
     """U4: the pages of the old version are removed, never shown stale."""
     storage = LocalFileStorage(tmp_path)
-    pages = tuple(
-        ImageContent(
-            workspace_path=f"{PREFIX}/scan-0123abcd.page-{n:04d}.png", media_type="image/png"
-        )
+    pages = [
+        {"workspace_path": f"{PREFIX}/scan-0123abcd.page-{n:04d}.png", "media_type": "image/png"}
         for n in (1, 2)
-    )
+    ]
     for page in pages:
-        storage.put(page.workspace_path, b"\x89PNG old page")
+        storage.put(page["workspace_path"], b"\x89PNG old page")
     storage.put(f"{PREFIX}/scan-0123abcd0.page-0001.png", b"another document's page")
-    key = _document(storage, strategy="vision_handoff", images=[p.model_dump() for p in pages])
+    key = _document(storage, strategy="vision_handoff", images=pages)
 
-    new, _ = _rewrite(
-        storage, _Chunks(), ParseResult(sections=(), needs_vision_handoff=True, page_count=2)
+    storage.put(f"{key}.text.f5.json", b'{"text": "what an earlier version stored"}')
+
+    result = ParseResult(
+        sections=(DocumentSection(text="Now with text."),), page_count=2, pages_without_text="2"
     )
+    new, _ = _rewrite(storage, _Chunks(), result)
 
-    assert (new.strategy, new.images, new.file_id, new.file_version) == (
-        IngestStrategy.VISION_HANDOFF,
-        (),
+    assert (new.strategy, new.pages_without_text, new.file_id, new.file_version) == (
+        IngestStrategy.WHOLE_INJECT,
+        "2",
         "f1",
         2,
     )
@@ -101,14 +101,13 @@ def test_an_edit_invalidates_a_scanned_documents_pages(tmp_path: Path) -> None:
     assert left == [
         "scan-0123abcd.pdf",
         "scan-0123abcd.pdf.meta.json",
+        "scan-0123abcd.pdf.text.json",
         "scan-0123abcd0.page-0001.png",
     ]
     assert storage.get(key) == b"%PDF-1.7 new"
     stored = DocumentRef.model_validate_json(storage.get(f"{key}.meta.json"))
     assert stored == new
-    assert document_service.document_note(stored) == (
-        '"scan.pdf" is a scanned document whose pages are images you cannot see here.'
-    )
+    assert document_service.document_note(stored) is None
 
 
 def test_a_retrieval_document_edited_into_a_whole_one_stops_indexing(tmp_path: Path) -> None:

@@ -6,6 +6,8 @@ impls, and the public-no-auth safety guard.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 import pytest
 from persona_api.config import APIConfig, Edition
 from persona_api.editions import (
@@ -13,6 +15,8 @@ from persona_api.editions import (
     CommunityOwnerResolver,
     MeteredCreditsPolicy,
     UnlimitedCreditsPolicy,
+    build_background_gate,
+    build_background_hold,
     build_credits_policy,
     build_owner_resolver,
     check_gateway_edition_posture,
@@ -20,6 +24,7 @@ from persona_api.editions import (
 )
 from persona_api.editions.guard import _is_loopback
 from persona_api.errors import CloudGatewayNotVettedError, PublicNoAuthRefusedError
+from persona_api.services.background_limit import BackgroundGate, always_open
 
 
 def test_edition_defaults_to_community(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -53,6 +58,45 @@ def test_build_credits_policy_selects_by_edition() -> None:
     assert isinstance(community, UnlimitedCreditsPolicy)
 
 
+def test_the_background_limit_is_off_until_it_is_switched_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("PERSONA_BACKGROUND_LIMIT_ENABLED", raising=False)
+    assert APIConfig(edition=Edition.cloud).background_limit_enabled is False
+    monkeypatch.setenv("PERSONA_BACKGROUND_LIMIT_ENABLED", "true")
+    assert APIConfig(edition=Edition.cloud).background_limit_enabled is True
+
+
+@pytest.mark.parametrize(
+    ("edition", "enabled"),
+    [(Edition.cloud, False), (Edition.community, False), (Edition.community, True)],
+)
+def test_without_the_limit_the_gate_is_open_and_asks_nothing(
+    edition: Edition,
+    enabled: bool,  # noqa: FBT001
+) -> None:
+    untouched = object()  # any query or write on it would raise
+    gate = build_background_gate(
+        APIConfig(edition=edition, background_limit_enabled=enabled),
+        rls_engine=untouched,  # type: ignore[arg-type]
+    )
+    assert gate is always_open
+    assert gate("somebody") is True
+    hold = build_background_hold(
+        APIConfig(edition=edition, background_limit_enabled=enabled),
+        rls_engine=untouched,  # type: ignore[arg-type]
+    )
+    assert hold is None
+
+
+def test_the_cloud_with_the_flag_on_has_the_limit() -> None:
+    gate = build_background_gate(
+        APIConfig(edition=Edition.cloud, background_limit_enabled=True),
+        rls_engine=object(),  # type: ignore[arg-type]
+    )
+    assert isinstance(getattr(gate, "__self__", None), BackgroundGate)
+
+
 @pytest.mark.asyncio
 async def test_community_owner_resolver_returns_fixed_owner() -> None:
     resolver = CommunityOwnerResolver(owner_id="local-owner", email="local@localhost")
@@ -75,6 +119,14 @@ def test_unlimited_credits_policy_is_a_noop() -> None:
     assert policy.refund(rls_engine=eng, user_id="x", amount=1000, reason="t") > 0  # type: ignore[arg-type]
     assert policy.list_usage(rls_engine=eng, user_id="x", limit=10, offset=0) == []  # type: ignore[arg-type]
     assert policy.list_turn_usage(rls_engine=eng, limit=10, offset=0) == []  # type: ignore[arg-type]
+    # Nothing is metered, so nothing was spent and there is no amount to compare it with.
+    month = policy.month_usage(
+        rls_engine=eng,  # type: ignore[arg-type]
+        user_id="x",
+        now=datetime(2026, 12, 25, 12, 0, tzinfo=UTC),
+    )
+    assert (month.month_credits, month.spent, month.background_used) == (None, (), 0)
+    assert month.month.start == datetime(2026, 12, 1, tzinfo=UTC)
 
 
 @pytest.mark.parametrize(

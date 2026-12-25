@@ -18,6 +18,7 @@ from persona.tasks import ContractAttachment
 from persona.timezone import validate_timezone
 
 from persona_api.auth import AuthenticatedUser, get_current_user
+from persona_api.editions import has_background_limit
 from persona_api.realtime.stream import stream_user_events
 from persona_api.schedules.store import ScheduleStore
 from persona_api.schedules.tombstones import ScheduleTombstoneStore
@@ -25,6 +26,8 @@ from persona_api.schemas import (
     AutoTopupResponse,
     CreditsResponse,
     LedgerEntry,
+    MonthSpend,
+    MonthUsageResponse,
     NavCountsResponse,
     NotificationMarkReadResult,
     NotificationOut,
@@ -37,6 +40,7 @@ from persona_api.schemas import (
 )
 from persona_api.schemas.requests import (
     AutoTopupRequest,
+    BackgroundLimitRequest,
     ScheduleCreateRequest,
     ScheduleRescheduleRequest,
 )
@@ -49,7 +53,9 @@ from persona_api.services import (
     schedule_delete_service,
     subscription_service,
     user_service,
+    worker_gate,
 )
+from persona_api.services.background_limit import choose_background_limit
 from persona_api.services.calendar_reschedule_service import ReschedulePreview
 from persona_api.services.occurrences_service import OccurrencesResult
 from persona_api.services.schedule_create_service import ScheduleCreateResult
@@ -285,6 +291,77 @@ async def get_usage_ledger(
     ]
 
 
+@router.get("/usage/month", response_model=MonthUsageResponse)
+async def get_month_usage(
+    request: Request,
+    user: AuthenticatedUser = Depends(get_current_user),
+) -> MonthUsageResponse:
+    """What the caller spent in their current month, by source (R9-094).
+
+    Every charge since the month began counts, where ``/v1/me/usage/ledger`` returns the
+    newest rows only. Self-hosted meters nothing: the month comes back empty, without a
+    query. ``limit`` and what follows it tell where the caller stands with the limit for
+    background work, and are null where there is none.
+    """
+    return _month_response(request, user_id=user.id)
+
+
+@router.patch("/background-limit", response_model=MonthUsageResponse)
+async def set_background_limit(
+    request: Request,
+    body: BackgroundLimitRequest,
+    user: AuthenticatedUser = Depends(get_current_user),
+) -> MonthUsageResponse:
+    """Switch the caller's limit for background work, or lift it for this month (R9-094).
+
+    Lifting it either way also starts the work that waited for the next month. The answer is
+    the caller's month as it is stored now, the same as ``GET /v1/me/usage/month`` gives. Safe
+    to repeat, from one tab or two.
+
+    404 where background work has no limit: self-hosted, or not switched on by the operator.
+    """
+    if not has_background_limit(request.app.state.config):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="background work has no limit here"
+        )
+    choose_background_limit(
+        request.app.state.rls_engine,
+        user_id=user.id,
+        now=datetime.now(UTC),
+        enabled=body.enabled,
+        continue_month=body.continue_month,
+    )
+    return _month_response(request, user_id=user.id)
+
+
+def _month_response(request: Request, *, user_id: str) -> MonthUsageResponse:
+    """The caller's month as the web app reads it, with the time from before it was read."""
+    now = datetime.now(UTC)
+    usage = request.app.state.credits_policy.month_usage(
+        rls_engine=request.app.state.rls_engine, user_id=user_id, now=now
+    )
+    return MonthUsageResponse(
+        as_of=now,
+        month_start=usage.month.start,
+        month_end=usage.month.end,
+        month_credits=usage.month_credits,
+        spent=[
+            MonthSpend(
+                source=s.source,
+                credits=s.credits,
+                events=s.events,
+                cost_cents=s.cost_cents,
+                cost_basis=s.cost_basis,
+            )
+            for s in usage.spent
+        ],
+        background_used=usage.background_used,
+        limit=usage.limit,
+        limit_enabled=usage.limit_enabled,
+        paused_until=usage.paused_until,
+    )
+
+
 @router.get("/nav-counts", response_model=NavCountsResponse)
 async def get_nav_counts(
     request: Request,
@@ -509,7 +586,8 @@ async def create_schedule(
     CAS door + the A2 task path underneath (one mechanism, A10-D-9). The named persona is
     the executor; the user is the originator. Idempotent on the client-minted
     ``idempotency_key`` (a double-click converges; two deliberate submits stay distinct).
-    422 on a never-firing cadence; 404 on an executor persona that isn't the caller's.
+    422 on a never-firing cadence; 404 on an executor persona that isn't the caller's; 503
+    ``background_work_unavailable`` on SQLite, where no worker can run (R9-476).
     """
     _reschedule_body(body)
     from datetime import UTC, datetime
@@ -517,6 +595,8 @@ async def create_schedule(
     from persona_api.tasks.store import TaskStore
 
     engine = request.app.state.rls_engine
+    # R9-476: SQLite has no worker, so the schedule would never fire.
+    worker_gate.require_worker_database(engine, worker_gate.SCHEDULED_TASK_WORK)
     try:
         result = schedule_create_service.create_user_schedule(
             engine,

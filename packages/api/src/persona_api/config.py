@@ -280,6 +280,12 @@ class APIConfig(BaseSettings):
     billing_stripe_enabled: bool = Field(
         default=False, validation_alias="PERSONA_BILLING_STRIPE_ENABLED"
     )
+    # R9-094: background work (routines, memory, event watches, a persona that speaks first)
+    # may use half of a month's credits, then it pauses until the next month. Off by default
+    # until it is tested, and only in the cloud edition: self-hosted has no credits to limit.
+    background_limit_enabled: bool = Field(
+        default=False, validation_alias="PERSONA_BACKGROUND_LIMIT_ENABLED"
+    )
     stripe_secret_key: str = Field(default="", validation_alias="PERSONA_STRIPE_SECRET_KEY")
     stripe_webhook_secret: str = Field(default="", validation_alias="PERSONA_STRIPE_WEBHOOK_SECRET")
     # R9-284 T9 (D-R9-284-account-erase): how long an erased account's paid billing rows are
@@ -517,6 +523,10 @@ class APIConfig(BaseSettings):
     mcp_server_url: str = ""
     mcp_server_issuer: str = ""
     mcp_server_jwks_url: str = ""
+    # Shared personas: an owner lets named people use a persona through the Claude connector,
+    # each with a copy and memories of their own. Hosted only. Off, there is no way in: the ways
+    # out stay for whoever shared or joined before (persona_api.routes.shared_personas).
+    shared_personas_enabled: bool = False
     # R9-081 / R9-120: may a persona SPEAK FIRST on a connector, or only reply there?
     # ON by default, because the capability is the point and a flag that ships off is how
     # sixteen capabilities once ran dark here. It exists because the only other off switch
@@ -615,7 +625,8 @@ class APIConfig(BaseSettings):
     # The fixed, pre-registered HTTPS callback base — the OAuth redirect_uri is
     # ``{base}/v1/mcp/oauth/callback`` and is validated EXACTLY (never taken from the
     # form/user). MUST be the https origin registered at each provider (R8-D-6). Empty
-    # → OAuth initiate fails closed (no redirect can be built).
+    # → OAuth initiate fails closed (no redirect can be built). It is the web app's address,
+    # so the link to the Approvals page in a mail starts with it too.
     mcp_oauth_redirect_base_url: str = Field(
         default="", validation_alias="PERSONA_MCP_OAUTH_REDIRECT_BASE_URL"
     )
@@ -1057,11 +1068,11 @@ class APIConfig(BaseSettings):
     def plan_code_for_price(self, price_id: str) -> str | None:
         """The plan a configured Stripe Price id belongs to (Spec M4, T3b — reverse map).
 
-        The webhook's ``invoice.paid`` / ``customer.subscription.updated`` handlers resolve
-        the plan from the event's line-item Price id (robust vs event ordering). Returns
-        ``'plus'`` / ``'pro'`` for a configured Price, else ``None`` (an empty ``price_id``,
-        or a Price we do not recognise → the handler treats it as "not our plan" and
-        no-ops). Empty config never matches a real (non-empty) Price id.
+        The webhook resolves the plan from the Price id on the invoice's line or on the
+        subscription's item (robust vs event ordering). Returns ``'plus'`` / ``'pro'`` for a
+        configured Price, else ``None`` (an empty ``price_id``, or a Price we do not
+        recognise → the handler grants nothing, with a WARNING when a customer of ours paid
+        for it). Empty config never matches a real (non-empty) Price id.
         """
         if not price_id:
             return None

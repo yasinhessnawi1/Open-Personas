@@ -605,10 +605,11 @@ def check_a_by_name_and_a_staged_ref_record_no_version_at_their_path(chain: Chai
     chain.upload("contract.txt", b"confidential terms\n", "text/plain")
     before = len(chain.all_versions())
 
-    # The real turn stages its documents for the tools, ``uploads/contract.txt`` among them.
+    # The real turn stages its documents for the tools, in the conversation's own folder.
+    staged_path = f"uploads/{chain.conv}/contract.txt"
     seen = chain.turn(
         [
-            ("file_inspect", {"file": "uploads/contract.txt"}),
+            ("file_inspect", {"file": staged_path}),
             ("file_inspect", {"file": "uploads/report.txt"}),
         ]
     )
@@ -620,7 +621,7 @@ def check_a_by_name_and_a_staged_ref_record_no_version_at_their_path(chain: Chai
     assert len(recorded) == before + 1  # the by-name file's version 1, nothing staged
     paths = {v.workspace_path for _, v in recorded}
     assert "uploads/report.txt" not in paths
-    assert "uploads/contract.txt" not in paths
+    assert staged_path not in paths
     assert version_path(b"by name\n", "report.txt") in paths  # copied, not in place
 
     chain.grant()

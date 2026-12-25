@@ -135,8 +135,9 @@ def test_handler_context_exposes_no_dispatch_engine(
 
     # Structural: the context surface is owner-scoped affordances only — no engine,
     # no dispatch handle, nothing cross-tenant reachable.
-    # ``attempt`` (R9-254) is the run's own attempt number, an int: no handle either.
-    assert handler.context_attrs == {"owner_id", "job_id", "attempt", "connection", "meter"}
+    # The rest is plain values from the job's own row (R9-254, R9-094): no handle either.
+    row = {"owner_id", "job_id", "attempt", "idempotency_key", "priority", "last_error"}
+    assert handler.context_attrs == row | {"connection", "meter"}
 
 
 def test_worker_runs_trivial_handler_end_to_end(

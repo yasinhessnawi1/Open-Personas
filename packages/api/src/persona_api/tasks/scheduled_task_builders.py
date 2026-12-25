@@ -22,7 +22,7 @@ import hashlib
 from typing import TYPE_CHECKING
 
 from persona.schedules import Schedule
-from persona.tasks import Task, TaskState, WaitKind
+from persona.tasks import Task, TaskKind, TaskState, WaitKind
 
 from persona_api.tasks.scheduled_fire import TASK_SCHEDULED_FIRE_JOB_TYPE
 
@@ -70,6 +70,7 @@ def build_backing_task(
     schedule_id: str | None,
     now: datetime,
     wait_on_event: bool = False,
+    kind: TaskKind = TaskKind.STANDING,
 ) -> Task:
     """Construct the A2 task carrying the contract (the matrix rides ``contract``).
 
@@ -79,6 +80,10 @@ def build_backing_task(
     — dormant until the A7 dispatcher fires its leg (door-a); it carries no ``schedule_id``. A plain
     scheduleless task stays DEFINED (the pre-schedule shape). ``conversation_id`` is ``None`` for a
     calendar-created task (no originating chat turn).
+
+    ``kind`` says whether the person asked for this one piece of work (``AD_HOC``: it runs
+    once) or for something that goes on by itself (``STANDING``: a routine, a watch). Each
+    door knows which, so it passes it: the kind decides whether a step is background work.
     """
     scheduled = schedule_id is not None
     if wait_on_event:
@@ -92,6 +97,7 @@ def build_backing_task(
         owner_id=owner_id,
         persona_id=persona_id,
         contract=contract,
+        kind=kind,
         conversation_id=conversation_id,
         schedule_id=schedule_id,
         state=state,

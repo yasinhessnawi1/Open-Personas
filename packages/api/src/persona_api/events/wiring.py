@@ -6,21 +6,25 @@ platform surfaces: the R7 day-cap (``book_day_spend``, A7-D-8), the ``audit_log`
 composed into the worker + connector emission wiring at T6. The autonomy-pause seam is injectable;
 the composition roots (worker, connector-unlink hook, connectors service) bind the real
 ``KillSwitchStore.is_owner_autonomy_paused`` reader — wired live at the A6 merge-back (A6-D-8).
+The gate for background work (R9-094) is built here from the config, so every root has it.
 """
 
 from __future__ import annotations
 
+from functools import partial
 from typing import TYPE_CHECKING
 
 from persona.credits.service import book_day_spend
 from persona.events import EventTriggerSettings
 
 from persona_api.db.engine import rls_connection
+from persona_api.editions import build_background_gate
 from persona_api.events.dispatcher import EventDispatcher, PauseCheck, _default_pause_check
 from persona_api.events.store import EventTriggerStore
 from persona_api.jobs.queue import JobQueue
 from persona_api.services import audit_service
 from persona_api.services.notifications_service import create_notification
+from persona_api.tasks.live_legs import has_queued_leg
 from persona_api.tasks.store import TaskStore
 
 if TYPE_CHECKING:
@@ -96,4 +100,6 @@ def build_event_dispatcher(
         surface_drop=_surface_drop,
         pause_check=pause_check,
         budget_check=_budget_check,
+        background_may_start=build_background_gate(config, rls_engine=rls_engine),
+        has_waiting_step=partial(has_queued_leg, rls_engine),
     )

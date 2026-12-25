@@ -30,11 +30,13 @@ from __future__ import annotations
 from typing import Final
 
 __all__ = [
+    "BACKGROUND_LIMIT_METADATA_KEYS",
     "CANDIDATE_INITIATIVE_OFF_METADATA_KEYS",
     "CANDIDATE_WELLBEING_DROPPED_METADATA_KEYS",
     "DEPTH_EXCEEDED_METADATA_KEYS",
     "EVENT_FIRE_IDENTITY_FIELDS",
     "EVENT_TRIGGER_AUDIT_ACTIONS",
+    "EVENT_TRIGGER_BACKGROUND_LIMIT",
     "EVENT_TRIGGER_CANDIDATE_DIAL_OFF_DROPPED",
     "EVENT_TRIGGER_CANDIDATE_PAUSED_DROPPED",
     "EVENT_TRIGGER_CANDIDATE_WELLBEING_DROPPED",
@@ -61,11 +63,15 @@ EVENT_TRIGGER_LOOP_REFUSED: Final = "event_trigger.loop_refused"
 #: A fire was dropped over the R7 day-cap (storm safety). ``target`` = trigger id. Also surfaced to
 #: the user via a durable P6 bell (never silent).
 EVENT_TRIGGER_STORM_DROPPED: Final = "event_trigger.storm_dropped"
+#: A match did not fire because the owner's background work is paused for the month (R9-094).
+#: ``target`` = trigger id.
+EVENT_TRIGGER_BACKGROUND_LIMIT: Final = "event_trigger.background_limit"
 #: A door-b candidate was dropped because its grounding is a wellbeing-gated subject (criterion 8,
 #: the handler seam). ``target`` = trigger id.
 EVENT_TRIGGER_CANDIDATE_WELLBEING_DROPPED: Final = "event_trigger.candidate_wellbeing_dropped"
 #: A door-b candidate job was dropped before any model call because the owner had paused autonomy
 #: (A6-D-8), checked when the job RUNS, so a job queued before the pause stops too (R9-317).
+#: Also when their background work is paused for the month (R9-094).
 #: ``target`` = trigger id.
 EVENT_TRIGGER_CANDIDATE_PAUSED_DROPPED: Final = "event_trigger.candidate_paused_dropped"
 #: A door-b candidate job was dropped before any model call because the persona's initiative dial
@@ -79,6 +85,8 @@ EVENT_TRIGGER_DEPTH_EXCEEDED: Final = "event_trigger.depth_exceeded"
 EVENT_TRIGGER_TASK_MISSING: Final = "event_trigger.task_missing"
 #: A door-b match had no citable conversation/task grounding (e.g. a link event; A7-D-7).
 EVENT_TRIGGER_UNGROUNDABLE: Final = "event_trigger.ungroundable"
+#: Door a's task already had a step in this place, so this event added none (R9-094).
+EVENT_TRIGGER_FOLDED: Final = "event_trigger.folded"
 
 #: The CLOSED set of audit actions A7 writes. A6 renders these or falls back generically; a NEW
 #: action is a contract change (the shape test asserts every emitted action is in this set).
@@ -87,12 +95,14 @@ EVENT_TRIGGER_AUDIT_ACTIONS: Final[frozenset[str]] = frozenset(
         EVENT_TRIGGER_FIRED,
         EVENT_TRIGGER_LOOP_REFUSED,
         EVENT_TRIGGER_STORM_DROPPED,
+        EVENT_TRIGGER_BACKGROUND_LIMIT,
         EVENT_TRIGGER_CANDIDATE_WELLBEING_DROPPED,
         EVENT_TRIGGER_CANDIDATE_PAUSED_DROPPED,
         EVENT_TRIGGER_CANDIDATE_DIAL_OFF_DROPPED,
         EVENT_TRIGGER_DEPTH_EXCEEDED,
         EVENT_TRIGGER_TASK_MISSING,
         EVENT_TRIGGER_UNGROUNDABLE,
+        EVENT_TRIGGER_FOLDED,
     }
 )
 
@@ -106,6 +116,10 @@ FIRED_METADATA_KEYS: Final[frozenset[str]] = frozenset(
 LOOP_REFUSED_METADATA_KEYS: Final[frozenset[str]] = frozenset({"event_id", "chain"})
 #: ``event_trigger.storm_dropped`` — ``reason`` (e.g. ``over_day_cap``) + the coalesced count.
 STORM_DROPPED_METADATA_KEYS: Final[frozenset[str]] = frozenset({"reason", "coalesced_count"})
+#: ``event_trigger.background_limit``: the event that was skipped.
+BACKGROUND_LIMIT_METADATA_KEYS: Final[frozenset[str]] = frozenset({"event_id"})
+#: ``event_trigger.folded``: the event that started nothing, and why.
+FOLDED_METADATA_KEYS: Final[frozenset[str]] = frozenset({"trigger_id", "event_id", "reason"})
 #: ``event_trigger.candidate_wellbeing_dropped`` — ``grounding`` is ``{kind}/{ref}``.
 CANDIDATE_WELLBEING_DROPPED_METADATA_KEYS: Final[frozenset[str]] = frozenset(
     {"event_id", "grounding"}

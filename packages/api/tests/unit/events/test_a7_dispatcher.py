@@ -67,9 +67,13 @@ class FireClaimStub:
 class _FakeQueue:
     def __init__(self) -> None:
         self.enqueued: list[dict[str, Any]] = []
+        self.absorbs = False  # a job at this key is there already
 
-    def enqueue(self, **kwargs: Any) -> None:  # noqa: ANN401
+    def enqueue(self, **kwargs: Any) -> object | None:  # noqa: ANN401
+        if self.absorbs:
+            return None
         self.enqueued.append(kwargs)
+        return object()
 
 
 class _FakeTaskStore:
@@ -141,6 +145,7 @@ def _dispatcher(
     task_store: _FakeTaskStore | None = None,
     pause: bool = False,
     budget_ok: bool = True,
+    may_start: bool = True,
 ) -> EventDispatcher:
     return EventDispatcher(
         store=store,  # type: ignore[arg-type]
@@ -152,6 +157,7 @@ def _dispatcher(
         surface_drop=rec.surface,
         pause_check=lambda _o: pause,
         budget_check=lambda _o: budget_ok,
+        background_may_start=lambda _o: may_start,
     )
 
 
@@ -185,6 +191,22 @@ def test_matching_routes_to_candidate_door() -> None:
     assert job["type"] == EVENT_CANDIDATE_JOB_TYPE
     assert job["payload"]["grounding_kind"] == "conversation"
     assert job["payload"]["grounding_ref"] == "conv-9"
+
+
+@pytest.mark.parametrize("action", [FireTaskLeg(task_id="task-1"), EnqueueInitiativeCandidate()])
+def test_a_watch_is_skipped_and_noted_while_background_work_is_paused(action: object) -> None:
+    """R9-094. Before the claim, so the first event after the pause fires at once."""
+    store = _FakeStore([_trigger(action)], FireClaimStub(fired=True))
+    queue, rec = _FakeQueue(), _Recorder()
+    outcomes = _dispatcher(store, queue, rec, may_start=False).dispatch(_message_event(), now=_NOW)
+
+    assert [o.disposition for o in outcomes] == [DispatchDisposition.BACKGROUND_LIMIT]
+    assert queue.enqueued == []
+    assert store.claim_calls == []
+    assert rec.surfaced == []
+    assert rec.audits == [
+        (_OWNER, "event_trigger.background_limit", "trg-1", {"event_id": "evt-1"})
+    ]
 
 
 def test_non_matching_filter_produces_no_action() -> None:

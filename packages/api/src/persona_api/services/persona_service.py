@@ -683,13 +683,16 @@ def lock_persona_row(
     waits for the first to commit and then reads what it wrote. Without it a grant racing
     another grant lost one, and a grant racing a revoke wrote the revoked tool back.
 
-    The lock is the budget gate's (``BudgetEnforcer._row_lock``): ``SELECT ... FOR UPDATE``
-    on Postgres, where row level security still scopes the read to the caller's rows, and on
-    SQLite, which renders no ``FOR UPDATE`` and whose driver begins a transaction only at the
-    first write, ``BEGIN IMMEDIATE`` first, so this must be the transaction's first
-    statement there. The wait is bounded by the engine's ``statement_timeout`` on Postgres
-    and the driver's busy timeout on SQLite. Callers hold it across nothing but local YAML
-    work: no model, network call or user input runs inside the transaction.
+    The lock is ``SELECT ... FOR NO KEY UPDATE`` on Postgres, where row level security still
+    scopes the read to the caller's rows: the lock the write itself takes, since no caller
+    changes the id or the owner. It holds off every other writer and a delete, but not the
+    insert of a conversation, a task or a run of this persona, which only needs the row to
+    stay (R9-364). On SQLite, which renders no row lock and whose driver begins a transaction
+    only at the first write, it is ``BEGIN IMMEDIATE`` first (as in
+    ``BudgetEnforcer._row_lock``), so this must be the transaction's first statement there.
+    The wait is bounded by the engine's ``statement_timeout`` on Postgres and the driver's
+    busy timeout on SQLite. Callers hold it across nothing but local YAML work: no model,
+    network call or user input runs inside the transaction.
 
     Returns ``None`` when there is no such row (or, with ``only_complete``, its create has
     not finished), and then holds no row lock.
@@ -699,7 +702,7 @@ def lock_persona_row(
     query = select(personas_t.c.yaml, personas_t.c.updated_at).where(personas_t.c.id == persona_id)
     if only_complete:
         query = query.where(persona_complete)
-    row = conn.execute(query.with_for_update()).first()
+    row = conn.execute(query.with_for_update(key_share=True)).first()
     return None if row is None else (str(row[0]), row[1])
 
 

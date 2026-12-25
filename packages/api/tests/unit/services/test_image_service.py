@@ -31,11 +31,13 @@ from persona_api.services.image_service import (
     MAX_PIXELS,
     MAX_UPLOAD_BYTES,
     ImageRef,
-    _maybe_downscale,
+    _clean_picture,
     fetch,
     upload,
 )
 from persona_api.storage import LocalFileStorage
+from PIL import Image, ImageCms, ImageOps
+from PIL.PngImagePlugin import PngInfo
 
 # Fixture directory (decompression bombs ship as committed files for repeatable
 # review — they are tiny and never decoded).
@@ -392,10 +394,9 @@ def _synthesize_png(width: int, height: int) -> bytes:
     Solid-colour image so the on-disk byte count stays small even for
     multi-thousand-pixel canvases.
     """
-    from PIL import Image as _PILImage
 
     buf = BytesIO()
-    _PILImage.new("RGB", (width, height), color=(73, 109, 137)).save(buf, format="PNG")
+    Image.new("RGB", (width, height), color=(73, 109, 137)).save(buf, format="PNG")
     return buf.getvalue()
 
 
@@ -475,7 +476,7 @@ class TestHardReject:
         """5000×5000 PNG > 4096 px long-edge → ``image_too_large``.
 
         Pre-decode dim guard at 50 MP does NOT fire (5000² = 25 MP < 50 MP),
-        so this exercises ``_maybe_downscale``'s hard-reject branch directly.
+        so this exercises ``_clean_picture``'s hard-reject branch directly.
         """
         big = _synthesize_png(5000, 5000)
         with pytest.raises(PersonaError) as exc:
@@ -494,12 +495,11 @@ class TestHardReject:
 class TestEXIFStrip:
     def test_jpeg_exif_is_stripped_on_downscale(self, workspace: Path) -> None:
         """A 3000×3000 JPEG with EXIF metadata loses the APP1 EXIF marker after upload."""
-        from PIL import Image as _PILImage
 
         # Build a JPEG with synthetic EXIF (GPS-style payload bytes).
-        img = _PILImage.new("RGB", (3000, 3000), color=(10, 20, 30))
+        img = Image.new("RGB", (3000, 3000), color=(10, 20, 30))
         # Pillow's ``Image.Exif`` accepts an ``IFD`` we can populate.
-        exif = _PILImage.Exif()
+        exif = Image.Exif()
         # 0x0110 = Model; 0x010F = Make. Arbitrary strings — Pillow encodes
         # them into the APP1 segment.
         exif[0x010F] = "TestMake"
@@ -534,22 +534,274 @@ class TestEXIFStrip:
         assert b"TestModel" not in stored
 
 
+def _saved(img: Image.Image, fmt: str, **kwargs: object) -> bytes:
+    buf = BytesIO()
+    img.save(buf, format=fmt, **kwargs)
+    return buf.getvalue()
+
+
+_FORMATS = [
+    ("JPEG", "image/jpeg"),
+    ("PNG", "image/png"),
+    ("WEBP", "image/webp"),
+    ("GIF", "image/gif"),
+]
+
+
+def _photo_exif(turn: int = 1) -> Image.Exif:
+    """What a phone writes: its maker, how to turn the photo, and where it was taken."""
+    exif = Image.Exif()
+    exif[0x010F] = "TestMake"
+    exif[0x0112] = turn
+    exif.get_ifd(0x8825)[1] = "N"
+    return exif
+
+
+class TestOnlyThePictureIsStored:
+    """R9-455: a photo loses where it was taken at every size, and stands upright."""
+
+    @pytest.mark.parametrize(("fmt", "media_type"), _FORMATS[:3])
+    def test_a_small_photo_loses_its_exif_data(self, fmt: str, media_type: str) -> None:
+        sent = _saved(Image.new("RGB", (40, 30), "red"), fmt, exif=_photo_exif())
+        assert b"TestMake" in sent
+
+        stored = _clean_picture(sent, media_type)
+
+        assert b"TestMake" not in stored
+        with Image.open(BytesIO(stored)) as img:
+            assert (img.format, img.size, dict(img.getexif())) == (fmt, (40, 30), {})
+
+    @pytest.mark.parametrize("size", [(40, 20), (2000, 1000)])
+    def test_a_photo_taken_on_its_side_stands_upright(self, size: tuple[int, int]) -> None:
+        photo = Image.new("RGB", size, "red")
+        photo.paste("blue", (0, 0, size[0] // 2, size[1]))
+
+        # 6: the camera was held upright, so the left of the stored picture is the top.
+        stored = _clean_picture(_saved(photo, "JPEG", exif=_photo_exif(6)), "image/jpeg")
+
+        with Image.open(BytesIO(stored)) as img:
+            assert img.height == 2 * img.width
+            top, bottom = (img.getpixel((img.width // 2, y)) for y in (2, img.height - 3))
+        assert top[2] > 200 > 50 > top[0]
+        assert bottom[0] > 200 > 50 > bottom[2]
+
+    def test_a_phone_photo_with_a_second_picture_in_it_stands_upright(self) -> None:
+        """Pillow calls such a file (MPO) animated, but it is one photo."""
+        photo = Image.new("RGB", (40, 30), "red")
+        sent = _saved(
+            photo, "MPO", save_all=True, append_images=[photo.copy()], exif=_photo_exif(6)
+        )
+        with Image.open(BytesIO(sent)) as img:
+            assert (img.format, img.n_frames) == ("MPO", 2)
+
+        with Image.open(BytesIO(_clean_picture(sent, "image/jpeg"))) as img:
+            assert (img.format, img.size) == ("JPEG", (30, 40))
+
+    def test_every_way_to_hold_the_camera_ends_upright(self) -> None:
+        for turn in range(1, 9):
+            photo = Image.new("RGB", (48, 32), "red")
+            photo.paste("blue", (0, 0, 16, 16))
+            sent = _saved(photo, "PNG", exif=_photo_exif(turn))
+            with Image.open(BytesIO(sent)) as img:
+                expected = ImageOps.exif_transpose(img).tobytes()
+            with Image.open(BytesIO(_clean_picture(sent, "image/png"))) as img:
+                assert img.tobytes() == expected
+
+    @pytest.mark.parametrize("fmt", ["JPEG", "PNG", "WEBP"])
+    def test_odd_values_beside_the_turn_do_not_stop_it(self, fmt: str) -> None:
+        """An image description as a fraction, and a resolution as text."""
+        entries = [
+            (0x010E, 5, 1, 8 + 2 + 3 * 12 + 4),
+            (0x0112, 3, 1, 6),
+            (0x011A, 2, 4, 0x41414141),
+        ]
+        exif = b"Exif\0\0II*\0\x08\0\0\0" + struct.pack("<H", len(entries))
+        exif += b"".join(struct.pack("<HHII", *entry) for entry in entries)
+        exif += struct.pack("<III", 0, 1, 2)
+        sent = _saved(Image.new("RGB", (40, 30)), fmt, exif=exif)
+
+        with Image.open(BytesIO(_clean_picture(sent, f"image/{fmt.lower()}"))) as img:
+            assert img.size == (30, 40)
+
+    def test_only_exif_data_turns_a_picture(self) -> None:
+        """Browsers do not follow XMP data, so neither does what is stored."""
+        xmp = b'<x:xmpmeta xmlns:x="adobe:ns:meta/"><a tiff:Orientation="6"/></x:xmpmeta>'
+        sent = _saved(Image.new("RGB", (40, 30)), "JPEG", xmp=xmp)
+        assert xmp in sent
+
+        with Image.open(BytesIO(_clean_picture(sent, "image/jpeg"))) as img:
+            assert img.size == (40, 30)
+
+    def test_a_moving_picture_without_its_end_keeps_moving(self) -> None:
+        frames = [Image.new("RGB", (8, 8), c) for c in ("red", "blue", "green")]
+        for fmt, end in (("GIF", 1), ("PNG", 12)):
+            whole = _saved(frames[0], fmt, save_all=True, append_images=frames[1:], loop=0)
+            assert _clean_picture(whole[:-end], f"image/{fmt.lower()}") == whole
+        gif = _saved(frames[0], "GIF", save_all=True, append_images=frames[1:], loop=0)
+        repeats = gif.index(b"\x21\xff")
+        assert _clean_picture(gif[:repeats] + b"\0" + gif[repeats:], "image/gif") == gif
+
+    def test_a_moving_picture_damaged_after_its_first_frame_is_stored(self) -> None:
+        frames = [Image.effect_noise((40, 40), 90), Image.effect_noise((40, 40), 60)]
+        whole = _saved(frames[0], "GIF", save_all=True, append_images=frames[1:], duration=100)
+        second = whole.index(b"\x21\xf9", whole.index(b"\x21\xf9") + 2)
+        with Image.open(BytesIO(_clean_picture(whole[: second + 12], "image/gif"))) as img:
+            assert img.size == (40, 40)
+
+    def test_a_png_with_text_in_its_first_part_can_still_be_opened(self) -> None:
+        png = _saved(Image.new("RGB", (40, 30), "red"), "PNG")
+        head = png[12:29] + b"at home"
+        longer = struct.pack(">I", 20) + head + struct.pack(">I", zlib.crc32(head))
+        stored = _clean_picture(png[:8] + longer + png[33:], "image/png")
+        assert b"at home" not in stored
+        with Image.open(BytesIO(stored)) as img:
+            assert img.size == (40, 30)
+
+    def test_text_behind_a_known_start_is_left_out(self) -> None:
+        red = Image.new("RGB", (40, 30), "red")
+        jpeg = _saved(red, "JPEG")
+        # The header with a preview picture in it, and an Adobe part with more behind it.
+        preview = b"JFIF\0\x01\x01\0\0\x01\0\x01\x01\x01" + b"\xaa\xbb\xcc"
+        adobe = b"Adobe\0\x64\0\0\0\0\x01"
+        longer = b"\xff\xe0" + struct.pack(">H", 2 + len(preview)) + preview
+        longer += b"\xff\xee" + struct.pack(">H", 2 + len(adobe) + 7) + adobe + b"at home"
+        stored = _clean_picture(jpeg[:2] + longer + jpeg[20:], "image/jpeg")
+        assert stored == jpeg[:20] + b"\xff\xee\0\x0e" + adobe + jpeg[20:]
+
+        gif = _saved(red, "GIF")
+        comment = b"\x21\xfe\x12NETSCAPE2.0at home\0"
+        assert _clean_picture(gif[:-1] + comment + gif[-1:], "image/gif") == gif
+        png = _saved(red, "PNG")
+        chunk = b"gAMA" + b"\0\0\xb1\x8fat home"
+        chunk = struct.pack(">I", 11) + chunk + struct.pack(">I", zlib.crc32(chunk))
+        assert _clean_picture(png[:33] + chunk + png[33:], "image/png") == png
+
+    def test_a_comment_is_not_written_back(self) -> None:
+        for size in ((40, 30), (2000, 30)):
+            sent = _saved(Image.new("RGB", size), "JPEG", comment=b"at home")
+            assert b"at home" in sent
+            assert b"at home" not in _clean_picture(sent, "image/jpeg")
+
+    def test_a_segment_pillow_does_not_read_is_left_out(self) -> None:
+        sent = _saved(Image.new("RGB", (40, 30)), "JPEG")
+        secret = b"\xff\xed" + struct.pack(">H", 9) + b"at home"
+        assert b"at home" not in _clean_picture(sent[:2] + secret + sent[2:], "image/jpeg")
+
+    def test_text_in_a_png_goes_and_what_is_see_through_stays(self) -> None:
+        note = PngInfo()
+        note.add_text("Location", "at home")
+        drawing = Image.new("P", (4, 4), 0)
+        drawing.putpalette([255, 0, 0, 0, 255, 0])
+        sent = _saved(drawing, "PNG", pnginfo=note, transparency=0)
+
+        stored = _clean_picture(sent, "image/png")
+
+        assert b"at home" not in stored
+        with Image.open(BytesIO(stored)) as img:
+            assert img.convert("RGBA").getpixel((0, 0))[3] == 0
+
+    def test_a_picture_that_says_nothing_more_is_stored_as_sent(self) -> None:
+        red = Image.new("RGB", (40, 30), "red")
+        for fmt, media_type in _FORMATS:
+            sent = _saved(red, fmt)
+            assert _clean_picture(sent, media_type) is sent
+        slowly = _saved(red, "JPEG", progressive=True)
+        assert _clean_picture(slowly, "image/jpeg") is slowly
+
+    def test_a_small_moving_picture_keeps_moving(self) -> None:
+        frames = [Image.new("RGB", (8, 8), c) for c in ("red", "blue")]
+        for fmt, media_type in _FORMATS:
+            if fmt == "JPEG":
+                continue
+            sent = _saved(
+                frames[0],
+                fmt,
+                save_all=True,
+                append_images=frames[1:],
+                duration=100,
+                loop=0,
+                **({"comment": b"TestMake"} if fmt == "GIF" else {"exif": _photo_exif(6)}),
+            )
+            assert b"TestMake" in sent
+
+            stored = _clean_picture(sent, media_type)
+
+            assert b"TestMake" not in stored
+            with Image.open(BytesIO(stored)) as img:
+                assert (img.n_frames, img.size, dict(img.getexif())) == (2, (8, 8), {})
+                img.seek(1)
+                red, _, blue = img.convert("RGB").getpixel((4, 4))
+                assert blue > 200 > 50 > red
+            assert _clean_picture(stored, media_type) is stored
+
+    @pytest.mark.parametrize(("fmt", "media_type"), _FORMATS)
+    def test_what_stands_behind_the_picture_is_left_out(self, fmt: str, media_type: str) -> None:
+        """A cropped picture can still hold the tail of the one before."""
+        sent = _saved(Image.new("RGB", (40, 30), "red"), fmt)
+        assert _clean_picture(sent + b"at home", media_type) == sent
+
+    def test_a_part_pillow_does_not_name_is_left_out(self) -> None:
+        red = Image.new("RGB", (40, 30), "red")
+        gif = _saved(red, "GIF")
+        comment = b"\x21\xfe\x07at home\x00"
+        assert _clean_picture(gif[:-1] + comment + gif[-1:], "image/gif") == gif
+        png = _saved(red, "PNG")
+        chunk = b"vpAg" + b"at home"
+        chunk = struct.pack(">I", 7) + chunk + struct.pack(">I", zlib.crc32(chunk))
+        assert _clean_picture(png[:33] + chunk + png[33:], "image/png") == png
+        webp = _saved(red, "WEBP")
+        body = webp[8:] + b"EXIF" + struct.pack("<I", 8) + b"at home!"
+        longer = b"RIFF" + struct.pack("<I", len(body)) + body
+        assert _clean_picture(longer, "image/webp") == webp
+
+    @pytest.mark.parametrize(("fmt", "media_type"), _FORMATS[:3])
+    @pytest.mark.parametrize("width", [40, 1700])
+    def test_damaged_exif_data_does_not_refuse_the_picture(
+        self, fmt: str, media_type: str, width: int
+    ) -> None:
+        for damaged in (b"Exif\0\0TestMake", b"Exif\0\0II*\0\xff\xff\0\0TestMake"):
+            sent = _saved(Image.new("RGB", (width, 30)), fmt, exif=damaged, dpi=(72, 72))
+            assert b"TestMake" not in _clean_picture(sent, media_type)
+
+    @pytest.mark.parametrize(("fmt", "media_type"), _FORMATS)
+    def test_a_picture_cut_off_anywhere_is_stored_or_refused(
+        self, fmt: str, media_type: str
+    ) -> None:
+        frames = [Image.new("RGB", (8, 8), c) for c in ("red", "blue", "green")]
+        moving = {"save_all": True, "append_images": frames[1:]} if fmt != "JPEG" else {}
+        whole = _saved(frames[0], fmt, **moving)
+        for end in range(12, len(whole)):
+            try:
+                stored = _clean_picture(whole[:end], media_type)
+            except PersonaError:
+                continue
+            with Image.open(BytesIO(stored)) as img:
+                img.load()
+
+    def test_the_colours_of_a_photo_stay(self) -> None:
+        profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+        for fmt, media_type in _FORMATS[:3]:
+            for width in (40, 1700):
+                sent = _saved(Image.new("RGB", (width, 30)), fmt, icc_profile=profile)
+                with Image.open(BytesIO(_clean_picture(sent, media_type))) as img:
+                    assert img.info["icc_profile"] == profile
+
+
 class TestPillowMaxImagePixelsGuard:
     def test_max_image_pixels_is_50mp(self) -> None:
         """Module-load guarantee: PIL's bomb-guard is clamped to 50 MP."""
-        from PIL import Image as _PILImage
 
         # The service module sets ``Image.MAX_IMAGE_PIXELS = 50_000_000`` at
         # import time as defence-in-depth. Re-import-safe (module-level
         # assignment is idempotent).
-        assert _PILImage.MAX_IMAGE_PIXELS == 50_000_000
+        assert Image.MAX_IMAGE_PIXELS == 50_000_000
         # And the service module's own reference matches.
         assert image_service.Image.MAX_IMAGE_PIXELS == 50_000_000
 
     def test_under_50mp_passes_through_decode(self, workspace: Path) -> None:
         """4000×4000 = 16 MP — DOES decode (under both the pre-decode guard and Pillow's bomb)."""
         valid_big = _synthesize_png(4000, 4000)
-        # Reaches upload + _maybe_downscale without DecompressionBombError.
+        # Reaches upload + _clean_picture without DecompressionBombError.
         ref = upload(
             file_storage=LocalFileStorage(workspace),
             owner_id="o",
@@ -564,33 +816,32 @@ class TestPillowMaxImagePixelsGuard:
 
         We can't reach this through ``upload`` because the T10a pre-decode
         header guard fires at 50 MP, and the hard-reject branch in
-        ``_maybe_downscale`` fires at 4096 px long-edge — both gates would
+        ``_clean_picture`` fires at 4096 px long-edge: both gates would
         intercept a real bomb before Pillow's own check. To exercise the
-        defence-in-depth Pillow layer directly we call ``_maybe_downscale``
+        defence-in-depth Pillow layer directly we call ``_clean_picture``
         with a relaxed ``hard_reject_px`` so the bytes reach ``Image.load()``.
         Pillow raises ``DecompressionBombError`` once the decoded canvas
         exceeds ``2 × MAX_IMAGE_PIXELS`` (a warning fires between 1× and 2×).
         We synthesise a 12000×12000 = 144 MP PNG (≥ 2× 50 MP) and confirm
         the wrapper maps the error to ``reason="decompression_bomb"``.
         """
-        from PIL import Image as _PILImage
 
         # Temporarily lift Pillow's guard so we can MAKE the file.
-        original = _PILImage.MAX_IMAGE_PIXELS
+        original = Image.MAX_IMAGE_PIXELS
         try:
-            _PILImage.MAX_IMAGE_PIXELS = None
+            Image.MAX_IMAGE_PIXELS = None
             buf = BytesIO()
-            _PILImage.new("RGB", (12000, 12000), color=(0, 0, 0)).save(buf, format="PNG")
+            Image.new("RGB", (12000, 12000), color=(0, 0, 0)).save(buf, format="PNG")
             big_png = buf.getvalue()
         finally:
-            _PILImage.MAX_IMAGE_PIXELS = original
+            Image.MAX_IMAGE_PIXELS = original
 
         # Re-impose the 50 MP guard (the module-level default the service set).
-        _PILImage.MAX_IMAGE_PIXELS = 50_000_000
+        Image.MAX_IMAGE_PIXELS = 50_000_000
 
         # Bypass the hard-reject branch so we reach Pillow's own bomb guard.
         with pytest.raises(PersonaError) as exc:
-            _maybe_downscale(big_png, "image/png", hard_reject_px=100_000)
+            _clean_picture(big_png, "image/png", hard_reject_px=100_000)
         assert exc.value.context["reason"] == "decompression_bomb"
 
 
@@ -605,7 +856,7 @@ class TestMalformedImage:
         """
         garbage = b"\x89PNG\r\n\x1a\n" + b"\xff" * 512
         with pytest.raises(PersonaError) as exc:
-            _maybe_downscale(garbage, "image/png")
+            _clean_picture(garbage, "image/png")
         assert exc.value.context["reason"] in {"malformed_image", "decode_failed"}
 
     def test_only_the_declared_format_is_decoded(self) -> None:
@@ -613,9 +864,9 @@ class TestMalformedImage:
 
         gif = BytesIO()
         _PILImage.new("P", (8, 8)).save(gif, format="GIF")
-        assert _maybe_downscale(gif.getvalue(), "image/gif") == gif.getvalue()
+        assert _clean_picture(gif.getvalue(), "image/gif") == gif.getvalue()
         with pytest.raises(PersonaError) as exc:
-            _maybe_downscale(gif.getvalue(), "image/png")
+            _clean_picture(gif.getvalue(), "image/png")
         assert exc.value.context["reason"] == "malformed_image"
 
 

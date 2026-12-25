@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from sqlalchemy import RowMapping
 
 __all__ = [
+    "as_utc",
     "decision_values",
     "proposal_values",
     "row_to_decision",
@@ -35,7 +36,7 @@ __all__ = [
 ]
 
 
-def _utc(value: datetime) -> datetime:
+def as_utc(value: datetime) -> datetime:
     """Re-attach UTC to a stored instant that came back naive (community SQLite)."""
     return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
 
@@ -53,6 +54,7 @@ def proposal_values(proposal: ActionProposal) -> dict[str, Any]:
         "description": proposal.description,
         "status": proposal.status.value,
         "created_at": proposal.created_at,
+        "payload_version": proposal.version,
     }
 
 
@@ -70,7 +72,8 @@ def row_to_proposal(row: RowMapping) -> ActionProposal:
         status=ProposalStatus(row["status"]),
         # Storage is UTC; the community SQLite engine hands instants back naive (the task
         # serde has the same guard). Postgres values are already aware and pass through.
-        created_at=_utc(row["created_at"]),
+        created_at=as_utc(row["created_at"]),
+        version=row["payload_version"],
     )
 
 
@@ -100,5 +103,5 @@ def row_to_decision(row: RowMapping) -> ApprovalDecision:
         verbatim_reply=row["verbatim_reply"],
         channel=row["channel"],
         edited_arguments=edited if edited is not None else None,
-        decided_at=row["decided_at"],
+        decided_at=as_utc(row["decided_at"]),
     )

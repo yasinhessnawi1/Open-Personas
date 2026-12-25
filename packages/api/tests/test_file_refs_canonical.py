@@ -287,10 +287,12 @@ def test_the_staged_document_mirror_never_registers(world: _World) -> None:
         persona_id=world.pid,
         documents=documents,
     )
-    assert (world.workspace / world.owner / world.pid / "uploads" / "notes.txt").is_file()
+    assert (
+        world.workspace / world.owner / world.pid / "uploads" / world.conv / "notes.txt"
+    ).is_file()
     rows_before = world.rows()
 
-    r = _resolve(world, "uploads/notes.txt")
+    r = _resolve(world, f"uploads/{world.conv}/notes.txt")
 
     assert r.status_code == 422
     assert r.json()["error"] == "staged_copy"

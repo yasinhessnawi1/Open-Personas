@@ -60,7 +60,7 @@ def test_migration_upgrade_creates_everything(database_url: str) -> None:
         # Spec 30 (migration 009): bring-your-own MCP.
         "user_mcp_servers",
         "persona_mcp_assignments",
-        # Spec FV0 (migration 076): a persona's files and their versions.
+        # Spec FV0 (migration 079): a persona's files and their versions.
         "files",
         "file_versions",
         "alembic_version",

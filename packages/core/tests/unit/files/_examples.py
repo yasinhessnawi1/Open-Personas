@@ -263,9 +263,7 @@ _PARSED = ParseResult(
 )
 
 JOBS: dict[type, Any] = {
-    jobs.ParseJob: jobs.ParseJob(
-        job_id=JOB, path=f"{ROOT}job/in.pdf", render_dir=f"{ROOT}job/pages", dpi=150
-    ),
+    jobs.ParseJob: jobs.ParseJob(job_id=JOB, path=f"{ROOT}job/in.pdf"),
     jobs.InspectJob: jobs.InspectJob(
         job_id=JOB, path=f"{ROOT}job/in.xlsx", kind="xlsx", window=windows.CellWindow(sheet="Q3")
     ),
@@ -280,9 +278,7 @@ JOBS: dict[type, Any] = {
 }
 
 REPLIES: dict[type, Any] = {
-    jobs.ParseReply: jobs.ParseReply(
-        job_id=JOB, parse_result=_PARSED, page_images=(f"{ROOT}job/pages/page-0001.png",)
-    ),
+    jobs.ParseReply: jobs.ParseReply(job_id=JOB, parse_result=_PARSED),
     jobs.InspectReply: jobs.InspectReply(job_id=JOB, read=READS[reads.XlsxRead]),
     jobs.RenderReply: jobs.RenderReply(job_id=JOB, rendered=RENDERED, leaving=True),
     jobs.EditReply: jobs.EditReply(

@@ -33,8 +33,11 @@ convention. Owned surface — api-free.
 from __future__ import annotations
 
 import contextlib
+from collections.abc import Callable  # noqa: TC003 - in a class body
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
+from persona.delivery import DeliveryOutcome
 from persona.logging import get_logger, redact_secrets
 from persona.schema.origination import PersonaIdentityTag
 from pydantic import BaseModel, ConfigDict, Field
@@ -58,8 +61,10 @@ from persona_connectors.domain.system_replies import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping, Sequence
+    from collections.abc import Awaitable, Mapping, Sequence
     from contextlib import AbstractAsyncContextManager
+
+    from persona.delivery import DeliveryResult
 
     from persona_connectors.domain.conversation_model import ConversationStateStore
     from persona_connectors.domain.normalise import NormalisedInbound
@@ -68,6 +73,7 @@ if TYPE_CHECKING:
 __all__ = [
     "FlowCommands",
     "FlowTransport",
+    "NotedReply",
     "SharedInboundFlow",
     "TurnRequest",
 ]
@@ -84,6 +90,24 @@ class TurnRequest(BaseModel):
     conversation_id: str
     persona_id: str
     text: str
+    #: When the message came. A yes counts only for a question that was delivered before.
+    received_at: datetime | None = None
+
+
+class NotedReply(str):
+    """A reply whose sender wants to know when it is out.
+
+    ``sent`` is called once after the send: ``True`` when the platform has taken the reply,
+    ``False`` when it has not or that is not known.
+    """
+
+    __slots__ = ("sent",)
+    sent: Callable[[bool], None]
+
+    def __new__(cls, text: str, sent: Callable[[bool], None]) -> NotedReply:
+        reply = super().__new__(cls, text)
+        reply.sent = sent
+        return reply
 
 
 class FlowCommands(BaseModel):
@@ -122,8 +146,11 @@ class FlowTransport(Protocol):
         """Send a plain-text system reply (the bot speaking — no persona tag)."""
         ...
 
-    async def send_persona(self, outbound: NormalisedOutbound) -> None:
-        """Send a rendered persona reply (the connector lowers the name tag + splits)."""
+    async def send_persona(self, outbound: NormalisedOutbound) -> DeliveryResult | None:
+        """Send a rendered persona reply (the connector lowers the name tag + splits).
+
+        Reports what the platform said, or ``None`` where that is not known.
+        """
         ...
 
     def typing(self, conversation_key: str) -> AbstractAsyncContextManager[None]:
@@ -200,6 +227,11 @@ class SharedInboundFlow:
         parse; anything else (no tag / unknown / ambiguous) falls back to parsing the
         body. ``None`` (every non-email adapter) is byte-for-byte today's routing.
         """
+        # The earlier of the two clocks. Ours is when the message reached this runner; the
+        # platform's can be off, so alone it could make a reply look later than it was. But a
+        # message also waits at the platform while a turn runs here, and only its own time tells
+        # that it was written before the question. If they differ, the persona asks once more.
+        received_at = min(inbound.received_at, datetime.now(UTC))
         platform = inbound.platform
         chat = inbound.conversation_key
 
@@ -297,11 +329,17 @@ class SharedInboundFlow:
                         conversation_id=foreground.conversation_id,
                         persona_id=decision.persona_id,
                         text=inbound.text,
+                        received_at=received_at,
                     )
                 )
-            await transport.send_persona(
-                NormalisedOutbound(persona=tag, text=reply, conversation_key=chat)
-            )
+            delivery: DeliveryResult | None = None
+            try:
+                delivery = await transport.send_persona(
+                    NormalisedOutbound(persona=tag, text=reply, conversation_key=chat)
+                )
+            finally:
+                if isinstance(reply, NotedReply):
+                    _note_sent(reply, delivery)
         except Exception as exc:  # noqa: BLE001 — a turn fault must never kill the platform loop
             _log.error(
                 "turn failed (platform={platform} persona={persona_id} "
@@ -337,6 +375,18 @@ class SharedInboundFlow:
                 )
             except Exception:  # noqa: BLE001 — emission is additive; never fail the delivered turn
                 _log.warning("connector.message_received emit failed", platform=platform)
+
+
+def _note_sent(reply: NotedReply, delivery: DeliveryResult | None) -> None:
+    """Tell the sender of the reply what became of it.
+
+    The reply is out by now, so a failure here is logged and nothing more.
+    """
+    taken = delivery is not None and delivery.outcome is DeliveryOutcome.DELIVERED
+    try:
+        reply.sent(taken)
+    except Exception as exc:  # noqa: BLE001 - the reply went out; never an apology after it
+        _log.warning("noting a sent reply failed: {error}", error=type(exc).__name__)
 
 
 def _failure_text(exc: Exception) -> str:

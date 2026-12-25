@@ -238,6 +238,26 @@ def test_a_reply_at_the_cap_is_saved_and_runs_nothing(
     assert head.progress_conclusions[0] == "found the landlord's account details"
 
 
+def test_a_reply_at_the_cap_is_saved_when_no_worker_runs_too(
+    engine: Engine, client: TestClient, enqueued: list[str], chain: _Chain
+) -> None:
+    """Nothing would be queued at the cap, so a missing worker is no reason to refuse it."""
+    store = _waiting_on_a_question(engine, chain, spent=_CAP)
+    asked: list[str] = []
+
+    def _no_worker() -> str:
+        asked.append("asked")
+        return "Background work can't run right now."
+
+    client.app.state.task_leg_gate = _no_worker  # type: ignore[attr-defined]
+
+    assert _reply(client, "Use the joint account.") == (200, True, REPLY_SAVED_AT_THE_CAP_NOTE)
+
+    assert "Use the joint account." in chain[-1].progress_conclusions[-1]
+    assert _shape(store) == (TaskState.ACTIVE, None, True)
+    assert (asked, enqueued) == ([], [])
+
+
 def test_raise_cap_carries_the_saved_reply_on_from_its_head(
     engine: Engine, client: TestClient, enqueued: list[str], chain: _Chain
 ) -> None:
@@ -318,6 +338,7 @@ class _Approvals:
         expected: ProposalStatus | frozenset[ProposalStatus],
         new: ProposalStatus,
         now: datetime,  # noqa: ARG002
+        version: int | None = None,  # noqa: ARG002
     ) -> ActionProposal | None:
         allowed = expected if isinstance(expected, frozenset) else frozenset({expected})
         if self.proposal.status not in allowed:
@@ -429,7 +450,8 @@ async def test_an_approval_on_a_runnable_task_still_resumes_at_once(
     note = await _decide(engine, executor, InboxDecision.APPROVE)
 
     assert (executor.calls, note, enqueued) == (1, "", ["task:t1:after:1 user_reply"])
-    assert _shape(store) == (TaskState.WAITING, WaitKind.ON_USER, False)
+    # R9-417: the answer arrived, so the task stopped waiting for it before the action ran.
+    assert _shape(store) == (TaskState.ACTIVE, None, False)
 
 
 def test_the_reply_notes_are_human_and_carry_no_dashes() -> None:

@@ -68,6 +68,7 @@ async def test_executor_build_failure_returns_failed_summary_never_raises() -> N
     executor = ToolboxActionExecutor(_bad_build)
     result = await executor.execute("send_email", _ARGS)  # must not raise
     assert result.summary.startswith("Execution failed:")
+    assert result.failed
     assert "toolbox build blew up" in result.summary
     assert result.artifacts == ()
 
@@ -81,6 +82,7 @@ async def test_executor_dispatch_exception_returns_failed_summary_never_raises()
     executor = _executor_over(_boom, allow=["boom"])
     result = await executor.execute("boom", {})  # dispatch raises → caught, no propagation
     assert result.summary.startswith("Execution failed:")
+    assert result.failed
 
 
 async def test_executor_tool_error_result_is_a_failed_summary() -> None:
@@ -91,6 +93,7 @@ async def test_executor_tool_error_result_is_a_failed_summary() -> None:
     executor = _executor_over(_soft, allow=["soft_fail"])
     result = await executor.execute("soft_fail", {})
     assert result.summary == "Execution failed: quota exceeded"
+    assert result.failed
 
 
 async def test_a_tool_that_persisted_a_file_carries_its_artifacts_out() -> None:
@@ -134,4 +137,5 @@ async def test_a_failed_tool_carries_no_artifacts() -> None:
     executor = _executor_over(_half, allow=["half_write"])
     result = await executor.execute("half_write", {})
     assert result.summary.startswith("Execution failed:")
+    assert result.failed
     assert result.artifacts == ()

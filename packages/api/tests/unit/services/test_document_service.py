@@ -1,7 +1,7 @@
 """Unit tests for ``persona_api.services.document_service`` (spec 14 T13).
 
 Covers the workspace+sidecar layout, the upload → parse → ingest pipeline,
-the vision-handoff-required 422 path (no orphans), per-document removal,
+scanned PDFs (no orphans), per-document removal,
 the cascade-helper for T19, and the criterion-#11 workspace-layout
 assertion (Refinement #3: workspace path matches resolve_sandbox_path
 semantics; Spec 12 runtime NOT required).
@@ -10,6 +10,7 @@ semantics; Spec 12 runtime NOT required).
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -36,7 +37,7 @@ from persona_api.services.document_service import (
     remove_all_for_conversation,
     remove_document,
 )
-from persona_api.storage import LocalFileStorage
+from persona_api.storage import LocalFileStorage, StorageObject
 
 if TYPE_CHECKING:
     from persona.schema.chunks import PersonaChunk
@@ -183,6 +184,9 @@ class TestUploadSmallDoc:
         )
         assert len(refs) == 1
         assert refs[0].format == "txt"
+        # An api of an earlier version refuses a field it does not know, even an empty one.
+        [sidecar] = sandbox_root.rglob("*.meta.json")
+        assert None not in json.loads(sidecar.read_bytes()).values()
 
     def test_upload_registers_conversation_artifact(
         self, sandbox_root: Path, document_store: DocumentStore
@@ -248,6 +252,68 @@ class TestUploadLargeDoc:
         assert len(chunks) >= 1
 
 
+class TestAWriteThatFails:
+    @pytest.mark.parametrize(
+        ("inject_threshold", "ending"),
+        [
+            ("100", ".txt"),
+            ("100", ".meta.json"),
+            ("100000", ".txt.text.json"),  # the text
+            ("100000", ".meta.json"),
+        ],
+    )
+    def test_nothing_of_the_document_stays(
+        self,
+        inject_threshold: str,
+        ending: str,
+        sandbox_root: Path,
+        document_store: DocumentStore,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("PERSONA_DOC_INJECT_THRESHOLD", inject_threshold)
+
+        class _Full(LocalFileStorage):
+            def put(self, key: str, data: bytes, **kwargs: Any) -> None:  # noqa: ANN401
+                if key.endswith(ending):
+                    raise OSError("no space left")
+                super().put(key, data, **kwargs)
+
+        with pytest.raises(OSError, match="no space left"):
+            upload(
+                file_storage=_Full(sandbox_root),
+                owner_id="owner",
+                persona_id="astrid",
+                conversation_id="conv1",
+                file_bytes=("Paragraph content. " * 200).encode("utf-8"),
+                filename="report.txt",
+                document_store=document_store,
+            )
+
+        assert document_store.get_all("conv1") == []
+        assert [p for p in sandbox_root.rglob("*") if p.is_file()] == []
+
+    def test_the_first_error_is_raised_when_the_clean_up_fails_too(
+        self, sandbox_root: Path, document_store: DocumentStore
+    ) -> None:
+        class _Gone(LocalFileStorage):
+            def put(self, key: str, data: bytes, **_kwargs: Any) -> None:  # noqa: ANN401, ARG002
+                raise OSError("no space left")
+
+            def list(self, prefix: str) -> list[StorageObject]:  # noqa: ARG002
+                raise OSError("gone")
+
+        with pytest.raises(OSError, match="no space left"):
+            upload(
+                file_storage=_Gone(sandbox_root),
+                owner_id="owner",
+                persona_id="astrid",
+                conversation_id="conv1",
+                file_bytes=b"The lease runs for twelve months.",
+                filename="memo.txt",
+                document_store=document_store,
+            )
+
+
 class TestUploadUnsupportedFormat:
     def test_unsupported_extension_raises_and_does_not_write(
         self, sandbox_root: Path, document_store: DocumentStore
@@ -286,104 +352,91 @@ class TestUploadCorruptFile:
                 filename="memo.txt",
                 document_store=document_store,
             )
-        # The orphan workspace file from the failed parse was cleaned up.
-        refs = list_for_conversation(
-            file_storage=LocalFileStorage(sandbox_root),
-            owner_id="owner",
-            persona_id="astrid",
-            conversation_id="conv1",
-        )
-        assert refs == []
+        # Nothing of a document that cannot be read is stored.
+        assert [p for p in sandbox_root.rglob("*") if p.is_file()] == []
 
 
-class TestVisionHandoffPath:
-    """T21 — scanned PDFs succeed via rasterisation + ImageContent.
+class TestScannedPages:
+    """There is no text in a scan, so nobody may take it for a document that was read."""
 
-    The T13 interim contract (raise VisionHandoffRequiredError → 422) is
-    GONE. T21's wiring: rasterise each page via pypdfium2 + Pillow, persist
-    page PNGs under the workspace, return a DocumentRef carrying
-    ImageContent references for the runtime's vision-tier routing
-    (Spec 13 D-13-X-pdf-contract).
-    """
-
-    def test_scanned_pdf_returns_vision_handoff_strategy(
+    def test_a_scan_is_refused_and_nothing_of_it_is_stored(
         self, sandbox_root: Path, document_store: DocumentStore
     ) -> None:
-        scanned = FIXTURE_DIR / "scanned-like.pdf"
+        with pytest.raises(CorruptDocumentError) as info:
+            upload(
+                file_storage=LocalFileStorage(sandbox_root),
+                owner_id="owner",
+                persona_id="astrid",
+                conversation_id="conv1",
+                file_bytes=(FIXTURE_DIR / "scanned-like.pdf").read_bytes(),
+                filename="scan.pdf",
+                document_store=document_store,
+            )
+
+        assert info.value.context["reason"] == "scan"
+        assert [p for p in sandbox_root.rglob("*") if p.is_file()] == []
+
+    def test_scans_among_other_pages_are_named_to_the_person_and_the_persona(
+        self, sandbox_root: Path, document_store: DocumentStore
+    ) -> None:
+        storage = LocalFileStorage(sandbox_root)
         ref = upload(
-            file_storage=LocalFileStorage(sandbox_root),
+            file_storage=storage,
             owner_id="owner",
             persona_id="astrid",
             conversation_id="conv1",
-            file_bytes=scanned.read_bytes(),
-            filename="scan.pdf",
+            file_bytes=(FIXTURE_DIR / "partly-scanned.pdf").read_bytes(),
+            filename="lease.pdf",
             document_store=document_store,
         )
-        assert ref.strategy == IngestStrategy.VISION_HANDOFF
-        assert ref.format == "pdf"
+        where = {"owner_id": "owner", "persona_id": "astrid", "conversation_id": "conv1"}
+        [listed] = list_for_conversation(file_storage=storage, **where)
+        context = asyncio.run(
+            build_document_context(
+                file_storage=storage,
+                user_message="what does it say?",
+                document_store=document_store,
+                parser=_RefusingParser(),
+                **where,
+            )
+        )
 
-    def test_scanned_pdf_populates_image_content(
+        assert ref.pages_without_text == listed.pages_without_text == "2, 4-5"
+        assert context.attached_documents[0].pages_without_text == "2, 4-5"
+        assert "twelve months" in context.whole_inject_docs[0].full_text
+
+    def test_a_scan_from_an_earlier_version_is_listed_and_can_be_removed(
         self, sandbox_root: Path, document_store: DocumentStore
     ) -> None:
-        scanned = FIXTURE_DIR / "scanned-like.pdf"
-        ref = upload(
-            file_storage=LocalFileStorage(sandbox_root),
-            owner_id="owner",
-            persona_id="astrid",
-            conversation_id="conv1",
-            file_bytes=scanned.read_bytes(),
-            filename="scan.pdf",
-            document_store=document_store,
-        )
-        # The fixture has 3 pages.
-        assert len(ref.images) == 3
-        for image in ref.images:
-            assert image.media_type == "image/png"
-            assert image.type == "image"
-            # The workspace_path follows the Spec 03 sandbox layout.
-            assert "documents/" in image.workspace_path
-            assert image.workspace_path.endswith(".png")
+        storage = LocalFileStorage(sandbox_root)
+        where = {"owner_id": "owner", "persona_id": "astrid", "conversation_id": "conv1"}
+        key = f"owner/astrid/conversations/conv1/{DOCUMENT_DIR_NAME}/scan-1a2b3c4d"
+        page = {"type": "image", "workspace_path": f"{key}.page-0001.png"}
+        sidecar = {
+            "doc_ref": "scan-1a2b3c4d",
+            "filename": "scan.pdf",
+            "title": "scan.pdf",
+            "format": "pdf",
+            "workspace_path": f"{key}.pdf",
+            "strategy": "vision_handoff",
+            "token_count": 0,
+            "page_count": 1,
+            "images": [{**page, "media_type": "image/png"}],
+        }
+        storage.put(f"{key}.pdf", b"%PDF")
+        storage.put(f"{key}.page-0001.png", b"picture")
+        storage.put(f"{key}.pdf.meta.json", json.dumps(sidecar).encode())
 
-    def test_rasterised_pages_persisted_to_workspace(
-        self, sandbox_root: Path, document_store: DocumentStore
-    ) -> None:
-        scanned = FIXTURE_DIR / "scanned-like.pdf"
-        ref = upload(
-            file_storage=LocalFileStorage(sandbox_root),
-            owner_id="owner",
-            persona_id="astrid",
-            conversation_id="conv1",
-            file_bytes=scanned.read_bytes(),
-            filename="scan.pdf",
-            document_store=document_store,
-        )
-        for image in ref.images:
-            absolute = sandbox_root / image.workspace_path
-            assert absolute.exists(), f"rasterised page missing at {absolute}"
-            # PNG magic bytes.
-            assert absolute.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+        [listed] = list_for_conversation(file_storage=storage, **where)
+        assert listed.filename == "scan.pdf"
 
-    def test_scanned_pdf_listed_in_attached_documents(
-        self, sandbox_root: Path, document_store: DocumentStore
-    ) -> None:
-        scanned = FIXTURE_DIR / "scanned-like.pdf"
-        upload(
-            file_storage=LocalFileStorage(sandbox_root),
-            owner_id="owner",
-            persona_id="astrid",
-            conversation_id="conv1",
-            file_bytes=scanned.read_bytes(),
-            filename="scan.pdf",
+        remove_document(
+            file_storage=storage,
+            doc_ref=listed.doc_ref,
             document_store=document_store,
+            **where,
         )
-        refs = list_for_conversation(
-            file_storage=LocalFileStorage(sandbox_root),
-            owner_id="owner",
-            persona_id="astrid",
-            conversation_id="conv1",
-        )
-        assert len(refs) == 1
-        assert refs[0].strategy == IngestStrategy.VISION_HANDOFF
+        assert [p for p in sandbox_root.rglob("*") if p.is_file()] == []
 
 
 class TestListForConversation:
@@ -485,7 +538,7 @@ class _RefusingParser:
     """A parser port that records each call and refuses it, as a busy pool would."""
 
     def __init__(self, error: Exception | None = None) -> None:
-        self.calls: list[tuple[str, str, Path | None]] = []
+        self.calls: list[tuple[str, str]] = []
         self.error = error or CorruptDocumentError(
             "busy", context={"reason": "wait_expired", "format": "txt"}
         )
@@ -494,11 +547,10 @@ class _RefusingParser:
         self,
         path: Path,  # noqa: ARG002 (the refusal does not read it)
         *,
-        render_dir: Path | None,
         owner_id: str,
         purpose: str,
     ) -> Any:  # noqa: ANN401
-        self.calls.append((owner_id, purpose, render_dir))
+        self.calls.append((owner_id, purpose))
         raise self.error
 
 
@@ -529,8 +581,6 @@ def _legacy_doc(sandbox_root: Path, document_store: DocumentStore) -> DocumentRe
     payload = ref.model_dump(mode="json")
     for field in ("text_stored", "index_state", "chunks_indexed"):
         payload.pop(field)
-    import json  # noqa: PLC0415
-
     meta.write_text(json.dumps(payload), encoding="utf-8")
     return DocumentRef.model_validate(payload)
 
@@ -554,8 +604,6 @@ class TestExtractedTextSidecar:
     def test_a_whole_inject_upload_stores_its_text(
         self, sandbox_root: Path, document_store: DocumentStore
     ) -> None:
-        import json  # noqa: PLC0415
-
         ref = _small_doc(sandbox_root, document_store)
         assert ref.strategy == IngestStrategy.WHOLE_INJECT
         sidecar = _documents_dir(sandbox_root) / f"{ref.doc_ref}.txt.text.json"
@@ -605,7 +653,7 @@ class TestExtractedTextSidecar:
             _text_for(sandbox_root, ref, parser)
         # A re-parse, by the owner, with no rendering: exempt from the upload limit and
         # waiting only briefly for a busy pool.
-        assert parser.calls == [("owner", "reparse", None)]
+        assert parser.calls == [("owner", "reparse")]
         assert caught.value.context["reason"] == "wait_expired"
         assert "twelve months" in _text_for(sandbox_root, ref, ThreadDocumentParser())
 
@@ -621,6 +669,28 @@ class TestExtractedTextSidecar:
         refusing = _RefusingParser()  # a busy pool no longer matters
         assert _text_for(sandbox_root, ref, refusing) == "The lease runs for twelve months."
         assert refusing.calls == []
+
+    def test_a_document_of_the_version_before_keeps_reading_its_text(
+        self, sandbox_root: Path, document_store: DocumentStore
+    ) -> None:
+        """It stored a small document's text as ``.text.f5.json``, with no ``text_stored``."""
+        ref = _legacy_doc(sandbox_root, document_store)
+        former = _documents_dir(sandbox_root) / f"{ref.doc_ref}.txt.text.f5.json"
+        former.write_text(json.dumps({"text": "stored by the version before"}), encoding="utf-8")
+        parser = _RefusingParser()
+
+        assert _text_for(sandbox_root, ref, parser) == "stored by the version before"
+        assert parser.calls == []
+
+        remove_document(
+            file_storage=LocalFileStorage(sandbox_root),
+            owner_id="owner",
+            persona_id="astrid",
+            conversation_id="conv1",
+            doc_ref=ref.doc_ref,
+            document_store=document_store,
+        )
+        assert [p for p in sandbox_root.rglob("*") if p.is_file()] == []
 
     def test_a_document_deleted_while_its_text_is_saved_keeps_no_text(
         self, sandbox_root: Path, document_store: DocumentStore
@@ -641,8 +711,6 @@ class TestExtractedTextSidecar:
     def test_a_first_version_text_sidecar_still_reads(
         self, sandbox_root: Path, document_store: DocumentStore
     ) -> None:
-        import json  # noqa: PLC0415
-
         ref = _small_doc(sandbox_root, document_store)
         (_documents_dir(sandbox_root) / f"{ref.doc_ref}.txt.text.json").write_text(
             json.dumps({"version": 1, "full_text": "stored by version one"}), encoding="utf-8"
@@ -807,13 +875,7 @@ class TestRemoveDocument:
             doc_ref=ref.doc_ref,
             document_store=document_store,
         )
-        refs = list_for_conversation(
-            file_storage=LocalFileStorage(sandbox_root),
-            owner_id="owner",
-            persona_id="astrid",
-            conversation_id="conv1",
-        )
-        assert refs == []
+        assert [p for p in sandbox_root.rglob("*") if p.is_file()] == []
 
     def test_removes_document_store_chunks(
         self, sandbox_root: Path, document_store: DocumentStore, monkeypatch: pytest.MonkeyPatch
@@ -838,6 +900,29 @@ class TestRemoveDocument:
             document_store=document_store,
         )
         assert document_store.get_all("conv1") == []
+
+    def test_a_failure_in_the_store_leaves_the_document_for_another_try(
+        self, sandbox_root: Path, document_store: DocumentStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        scope = {
+            "file_storage": LocalFileStorage(sandbox_root),
+            "owner_id": "owner",
+            "persona_id": "astrid",
+            "conversation_id": "conv1",
+        }
+        ref = upload(**scope, file_bytes=b"text", filename="a.txt", document_store=document_store)
+
+        def _down(*_a: Any) -> None:  # noqa: ANN401
+            raise ConnectionError("the store is down")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(document_store, "delete_document", _down)
+            with pytest.raises(ConnectionError):
+                remove_document(**scope, doc_ref=ref.doc_ref, document_store=document_store)
+        assert [r.doc_ref for r in list_for_conversation(**scope)] == [ref.doc_ref]
+
+        remove_document(**scope, doc_ref=ref.doc_ref, document_store=document_store)
+        assert list_for_conversation(**scope) == []
 
     def test_idempotent_on_unknown_ref(
         self, sandbox_root: Path, document_store: DocumentStore
@@ -990,7 +1075,7 @@ class TestCsa2DispatcherCompatibility:
             # D-FV0-31: the parse happens through the DocumentParser port before the
             # store step, and its result arrives here. No document store: an upload
             # embeds nothing, the background index does (third security review).
-            "parsed",
+            "parse_result",
             # Fourth review finding 1: the caller may refuse a document that would wait
             # for the index, before anything is stored.
             "admit_retrieval",
@@ -998,97 +1083,6 @@ class TestCsa2DispatcherCompatibility:
             "registrar",
         }
         assert set(sig.parameters) == expected
-
-
-class TestPageImagesAreReadAsUntrusted:
-    """F5: a page image the worker wrote is read without following links, as a PNG."""
-
-    _PNG = b"\x89PNG\r\n\x1a\n"
-
-    def _read(self, page: Path) -> bytes:
-        from persona_api.services.document_service import _read_page_image  # noqa: PLC0415
-
-        return _read_page_image(page)
-
-    def test_a_genuine_page_is_read(self, tmp_path: Path) -> None:
-        page = tmp_path / "page-0001.png"
-        page.write_bytes(self._PNG + b"data")
-        assert self._read(page) == self._PNG + b"data"
-
-    def test_a_symlink_to_a_secret_is_refused(self, tmp_path: Path) -> None:
-        secret = tmp_path / "secret.txt"
-        secret.write_bytes(self._PNG + b"the api's secret")
-        page = tmp_path / "pages" / "page-0001.png"
-        page.parent.mkdir()
-        page.symlink_to(secret)
-        with pytest.raises(CorruptDocumentError) as caught:
-            self._read(page)
-        assert caught.value.context["limit"] == "page_image"
-
-    def test_a_hard_link_to_another_file_is_refused(self, tmp_path: Path) -> None:
-        import os  # noqa: PLC0415
-
-        secret = tmp_path / "secret.png"
-        secret.write_bytes(self._PNG + b"the api's secret")
-        page = tmp_path / "page-0001.png"
-        os.link(secret, page)
-        with pytest.raises(CorruptDocumentError):
-            self._read(page)
-
-    def test_a_page_that_is_not_a_png_is_refused(self, tmp_path: Path) -> None:
-        page = tmp_path / "page-0001.png"
-        page.write_bytes(b"GIF89a" + b"\0" * 64)
-        with pytest.raises(CorruptDocumentError):
-            self._read(page)
-
-    def test_a_page_over_the_size_cap_is_refused_and_one_at_it_is_read(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from persona_api.services import document_service  # noqa: PLC0415
-
-        monkeypatch.setattr(document_service, "MAX_PAGE_IMAGE_BYTES", 64)
-        at = tmp_path / "page-0001.png"
-        at.write_bytes(self._PNG + b"x" * (64 - len(self._PNG)))
-        assert len(self._read(at)) == 64
-        over = tmp_path / "page-0002.png"
-        over.write_bytes(self._PNG + b"x" * (65 - len(self._PNG)))
-        with pytest.raises(CorruptDocumentError):
-            self._read(over)
-
-    def test_a_directory_in_place_of_a_page_is_refused(self, tmp_path: Path) -> None:
-        page = tmp_path / "page-0001.png"
-        page.mkdir()
-        with pytest.raises(CorruptDocumentError):
-            self._read(page)
-
-    def test_one_refused_page_stores_none_of_them(self, tmp_path: Path) -> None:
-        from persona_api.services.document_service import _persist_page_images  # noqa: PLC0415
-
-        good = tmp_path / "page-0001.png"
-        good.write_bytes(self._PNG + b"ok")
-        bad = tmp_path / "page-0002.png"
-        bad.write_bytes(b"not a png")
-        stored: list[str] = []
-
-        class _Storage:
-            def put(
-                self,
-                key: str,
-                _data: bytes,
-                *,
-                content_type: str | None = None,  # noqa: ARG002
-            ) -> str:
-                stored.append(key)
-                return key
-
-        with pytest.raises(CorruptDocumentError):
-            _persist_page_images(
-                file_storage=_Storage(),  # type: ignore[arg-type]
-                base_key="o/p/conversations/c/documents",
-                doc_ref="d",
-                page_images=(good, bad),
-            )
-        assert stored == []
 
 
 def _upload_named(
@@ -1257,8 +1251,6 @@ class TestEveryFileIsFoundByItsExactName:
 
 def _legacy_doc_from(sandbox_root: Path, ref: DocumentRef) -> DocumentRef:
     """``ref`` made into an older document: no text sidecar, no new fields in its meta."""
-    import json  # noqa: PLC0415
-
     documents = _documents_dir(sandbox_root)
     original = ref.workspace_path.rsplit("/", 1)[-1]
     (documents / f"{original}.text.json").unlink()
@@ -1322,8 +1314,6 @@ class TestTheStoredTextKeepsTheSections:
     def test_sections_and_their_places_are_stored_and_blank_ones_dropped(
         self, sandbox_root: Path
     ) -> None:
-        import json  # noqa: PLC0415
-
         from persona.documents.chunker import DocumentSection  # noqa: PLC0415
         from persona_api.services.document_service import _store_text  # noqa: PLC0415
 

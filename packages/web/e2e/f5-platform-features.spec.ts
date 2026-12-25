@@ -212,6 +212,32 @@ test.describe("F5 platform features — 5 journeys (🟦 operator-passed)", () =
     expect(del.status()).toBe(204);
   });
 
+  test.describe("on a phone, where nothing hovers (R9-433)", () => {
+    test.use({
+      viewport: { width: 390, height: 844 },
+      isMobile: true,
+      hasTouch: true,
+    });
+
+    test("a conversation is deleted with ordinary taps", async ({ page }) => {
+      const { id, token } = await seedPersona(page);
+      await seedConversation(page, id, token);
+
+      await page.goto("/conversations");
+      const menus = page.locator("[data-slot='conversation-row-menu']");
+      await expect(menus.first()).toHaveCSS("opacity", "1");
+      const before = await menus.count();
+
+      await menus.first().tap();
+      await page.getByRole("menuitem", { name: "Delete" }).tap();
+      await page
+        .locator("[data-slot='delete-conversation-dialog']")
+        .getByRole("button", { name: "Delete" })
+        .tap();
+      await expect(menus).toHaveCount(before - 1);
+    });
+  });
+
   test("J4 — artifact view route loads + empty-state", async ({ page }) => {
     const { id } = await seedPersona(page);
     await page.goto(`/personas/${id}/files`);

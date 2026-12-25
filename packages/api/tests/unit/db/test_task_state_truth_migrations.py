@@ -36,7 +36,7 @@ def _ddl_positions(body: str) -> list[int]:
         "057_runs_stop_reason.py",
         "058_jobs_live_task_leg_index.py",
         # D-FV0-31: the serial-type claim's index takes the same care.
-        "074_jobs_inflight_by_type.py",
+        "077_jobs_inflight_by_type.py",
     ],
 )
 @pytest.mark.parametrize("direction", ["upgrade", "downgrade"])

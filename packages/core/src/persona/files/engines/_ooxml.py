@@ -22,8 +22,8 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote
 from xml.etree import ElementTree
 
-from persona.documents.archive_guard import is_encrypted_office_file
 from persona.documents.errors import CorruptDocumentError
+from persona.files.archive_guard import is_encrypted_office_file
 from persona.files.errors import FileEditWouldDamageError, UnsupportedFileOperationError
 
 if TYPE_CHECKING:

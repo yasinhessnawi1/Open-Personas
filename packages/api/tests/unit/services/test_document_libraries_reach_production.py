@@ -1,7 +1,7 @@
 """Every library the document path imports reaches the production api install (D-FV0-06).
 
-The defect this guards: the parsers lazy-import pypdf, python-docx, openpyxl and
-pypdfium2, and the api image is built with ``uv sync --no-dev``. The libraries lived only
+The defect this guards: the parsers lazy-import pypdf, python-docx and
+openpyxl, and the api image is built with ``uv sync --no-dev``. The libraries lived only
 in the workspace dev group, so the tests (which run with dev dependencies) were green
 while every pdf, docx and xlsx upload in production answered 503.
 
@@ -96,7 +96,6 @@ def test_the_documents_extra_names_the_parser_libraries() -> None:
         "python-docx",
         "python-pptx",
         "pypdf",
-        "pypdfium2",
     }
 
 
@@ -106,7 +105,7 @@ def test_every_library_the_document_path_imports_reaches_production() -> None:
         assert source.is_file(), source
         modules |= _third_party_modules(source)
     # The discovery must see the libraries this test exists for, or it proves nothing.
-    assert {"pypdf", "docx", "openpyxl", "pypdfium2", "pptx", "lxml"} <= modules, modules
+    assert {"pypdf", "docx", "openpyxl", "pptx", "lxml"} <= modules, modules
 
     providers = packages_distributions()
     production = _production_distributions()

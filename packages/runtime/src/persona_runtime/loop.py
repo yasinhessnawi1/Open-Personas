@@ -13,9 +13,10 @@ The decisions that shape this file:
   ``boundary > compacted_up_to`` math), pre-computes the summary by awaiting the
   small tier, then hands ``manage()`` a sync no-op assembler that returns the
   pre-computed string. Never ``asyncio.run()`` inside that callable.
-- **D-05-11 (one round counter):** tool re-prompts and ``use_skill`` re-prompts
-  share one ``max_tool_rounds`` budget. At the cap, append a system nudge and do
-  one final tool-free generation.
+- **D-05-11 (one round counter):** ``max_tool_rounds`` bounds the re-prompts of a
+  turn. A round that only loads skill text is left out of it (Spec S4), at most
+  ``_FREE_SKILL_ROUNDS`` times a turn; further ones count like any other. At the
+  cap, append a system nudge and do one final tool-free generation.
 - **D-05-12 (episodic write-back):** the write is the LAST step, after the
   generation loop and before the final yield. Because ``turn`` is an async
   generator, a consumer that stops iterating early (or an exception mid-stream)
@@ -35,9 +36,9 @@ import json
 import os
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict
+from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict, TypeVar, cast
 
 from persona.audit import AuditAction
 from persona.autonomy import policy_for, resolve_autonomy
@@ -61,13 +62,18 @@ from persona.skills import (
 )
 from persona.skills.composition import AdmissionResult, SkillCompositionState
 from persona.tools import format_tool_result
+from persona.tools.builtin.schedule_write import SCHEDULE_BOOK_ONCE_TOOL_NAME
 
 from persona_runtime.activity import dispatch_with_activity
 from persona_runtime.agentic.events import RunEvent
 from persona_runtime.ambiguity import DetectionContext, detect_ambiguity, should_ask
 from persona_runtime.cost import PricedRound, compute_turn_cost, price_rounds
 from persona_runtime.emotional import ConvertMode, FeelingTagConverter, convert_text
-from persona_runtime.errors import ScheduleParseError
+from persona_runtime.errors import (
+    ScheduleCountOnChangeError,
+    ScheduleParseError,
+    ScheduleTimePassedError,
+)
 from persona_runtime.graph_window import set_recent_window_from_messages
 from persona_runtime.initiative.verbs import (
     InitiativeVerb,
@@ -108,6 +114,7 @@ from persona_runtime.schedule_claim import (
 )
 from persona_runtime.side_calls import priced_round as _side_priced_round
 from persona_runtime.side_calls import side_call_scope
+from persona_runtime.skill_sections import find_section, read_skill_section
 from persona_runtime.task_origination import (
     Clause,
     ContractDraft,
@@ -125,10 +132,13 @@ from persona_runtime.task_origination import (
     render_echo,
     steering_reply,
 )
-from persona_runtime.task_origination.reschedule_flow import assemble_reschedule_echo
+from persona_runtime.task_origination.reschedule_flow import (
+    assemble_reschedule_echo,
+    change_has_passed,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Sequence
 
     from persona.audit import AuditLogger
     from persona.backends import ChatBackend, StreamChunk, TokenUsage
@@ -139,7 +149,7 @@ if TYPE_CHECKING:
     from persona.schema.content import MessageContent
     from persona.schema.conversation import Conversation
     from persona.schema.persona import Persona
-    from persona.schema.skills import SkillSpec
+    from persona.schema.skills import SkillSection, SkillSpec
     from persona.skills import SkillConsentPort, SkillInjector, SkillScanner
     from persona.stores.protocol import MemoryStore
     from persona.tasks import TaskStateReader
@@ -174,10 +184,19 @@ __all__ = ["ConversationLoop"]
 
 _logger = get_logger("runtime.loop")
 
+_T = TypeVar("_T")
+
 _MAX_TOOL_ROUNDS_NUDGE = (
     "You have used the maximum number of tool calls for this turn. "
     "Please provide your response based on the information gathered so far."
 )
+#: Rounds in which the model only calls ``use_skill`` that do not count toward
+#: ``max_tool_rounds`` (Spec S4), so following a skill's advice to read a section does not
+#: cost the search or the file the turn is for. Four is the front page and the three sections
+#: of the largest built-in skill (web_research), read one per round. It is counted by round,
+#: not by what was loaded, so a model that repeats a refused read uses it up and then meets
+#: the normal cap: a turn has at most ``max_tool_rounds`` + 4 rounds with tools.
+_FREE_SKILL_ROUNDS = 4
 _SUMMARISE_INSTRUCTION = (
     "Summarise the following conversation excerpt into a short paragraph, "
     "preserving names, facts, and decisions. Be concise."
@@ -188,15 +207,23 @@ _SUMMARISE_INSTRUCTION = (
 _NO_VISIBLE_TEXT_MARKER = "(No response was generated for this turn.)"
 
 
-def _backend_max_tokens(backend: ChatBackend) -> int:
+def _backend_max_tokens(backend: ChatBackend, *, section_tokens: int = 0) -> int:
     """Best-effort context budget for the prompt builder.
 
     The ``ChatBackend`` Protocol does not expose ``max_tokens`` (it's on the
     backend's ``BackendConfig``), so we read it opportunistically and fall back
     to a safe default. The prompt builder treats this as the whole-prompt window.
+
+    ``section_tokens`` is what the skill sections read this turn take up (Spec S4). It comes
+    on top of the default: the builder never drops skill text, so inside that limit every
+    section would push the memory and the earlier messages out. The skill budget
+    (``SKILL_TOTAL_TOKEN_BUDGET``) bounds it. A window a backend states is a real one and
+    is not raised.
     """
     value = getattr(backend, "max_tokens", None)
-    return value if isinstance(value, int) and value > 0 else DEFAULT_PROMPT_TOKENS
+    if isinstance(value, int) and value > 0:
+        return value
+    return DEFAULT_PROMPT_TOKENS + section_tokens
 
 
 _ROUTING_SUMMARY_AXES: tuple[str, ...] = ("cost", "quality", "latency")
@@ -355,9 +382,25 @@ _STEER_FAILED_TEXT = "I couldn't change that task just now. Try again from its t
 #: Reschedule acknowledgements (Spec A8, T6). The actual retime/rerule happens api-side off the
 #: emitted event, through the CAS-guarded door; this is the immediate honest ack.
 _RESCHEDULE_APPLIED_TEXT = "Done. I've moved it. The next run is at the new time."
+_RESCHEDULE_PASSED_TEXT = (
+    "That time has already passed, so nothing has changed. Ask me again with a later time."
+)
+_RESCHEDULE_COUNT_TEXT = (
+    "I can't limit a task that is already set up to a number of runs, so nothing has changed. "
+    "Ask me again with an end date instead."
+)
 _RESCHEDULE_DECLINE_TEXT = (
     "I couldn't set that cadence reliably. Want to try a fixed daily or weekly time instead?"
 )
+
+
+def _reschedule_refusal(exc: ScheduleParseError) -> str:
+    """What to say about a change that cannot be made: what is wrong, and what to ask instead."""
+    if isinstance(exc, ScheduleTimePassedError):
+        return _RESCHEDULE_PASSED_TEXT
+    if isinstance(exc, ScheduleCountOnChangeError):
+        return _RESCHEDULE_COUNT_TEXT
+    return _RESCHEDULE_DECLINE_TEXT
 
 
 def _pending_cancel_task_id(conversation: Conversation) -> str | None:
@@ -531,6 +574,19 @@ class _RoundOutcome:
     #: The backend that served this round (R9-223), from the round's own chunks;
     #: ``None`` from a bare backend, which is its own served identity.
     served: ServedCall | None = None
+    #: The tool calls as they stream in, names and arguments (TC0: output of a stopped call).
+    call_text: str = ""
+    #: OpenRouter's id of the call, to ask what it cost if it is stopped (TC0).
+    generation_id: str | None = None
+
+
+@dataclass(frozen=True)
+class _OpenCall:
+    """The answer call being streamed right now, so a stopped turn can be priced (TC0)."""
+
+    backend: ChatBackend
+    prompt: list[ConversationMessage]
+    outcome: _RoundOutcome
 
 
 @dataclass(frozen=True)
@@ -606,7 +662,7 @@ class ConversationLoop:
         task_reader_provider: Callable[[], TaskStateReader | None] | None = None,
         task_steering_port_provider: Callable[[], TaskSteeringPort | None] | None = None,
         reschedule_interpreter: RescheduleInterpreter | None = None,
-        timezone_provider: Callable[[], str] | None = None,
+        schedule_timezone_provider: Callable[[str], str] | None = None,
         quiet_hours_provider: Callable[[], QuietHours | None] | None = None,
         initiative_verb_interpreter: InitiativeVerbInterpreter | None = None,
         initiative_pending_provider: Callable[[], str | None] | None = None,
@@ -648,7 +704,10 @@ class ConversationLoop:
         # asks), re-echo the FULL new clause in the user's tz (+ a quiet-hours warn), and a clean
         # confirm emits ``task_rescheduled`` for the worker to apply through the CAS door.
         self._reschedule_interpreter = reschedule_interpreter
-        self._timezone_provider = timezone_provider
+        # R9-422: asked with the task's id, because the answer can be the zone that task's own
+        # schedule was made in (a user with no saved zone). The re-echo names it and the confirm
+        # carries it, so what was said is what is booked. ``None`` (not wired) reads times in UTC.
+        self._schedule_timezone_provider = schedule_timezone_provider
         self._quiet_hours_provider = quiet_hours_provider
         # Spec A5 (T10): the initiative-verb family on the same steering seam. Both ``None`` →
         # the gate is inert (additive). The pending provider is a LEDGER read bound to
@@ -768,6 +827,10 @@ class ConversationLoop:
         # in place; reset at every turn start.
         self._turn_side_rounds: tuple[PricedRound, ...] = ()
         self._turn_compaction_rounds: tuple[PricedRound, ...] = ()
+        # TC0: the turn's finished answer rounds and the call that is open now, on the loop
+        # because a stop can end the turn at any await. Reset at every turn start.
+        self._turn_answer_rounds: list[PricedRound] = []
+        self._open_call: _OpenCall | None = None
         # R9-317: True once the turn starts its answer rounds. From then on the turn
         # reaches write-back, which prices everything, so a side call (a tool's model
         # call) no longer re-prices the provisional figure. Reset at every turn start.
@@ -886,6 +949,8 @@ class ConversationLoop:
         self._last_turn_served = False
         self._turn_side_rounds = ()
         self._turn_compaction_rounds = ()
+        self._turn_answer_rounds = []
+        self._open_call = None
         self._turn_answering = False
 
         # R1 turn-time safety gate (Spec V11, V11-D-5). Classify the user message
@@ -985,7 +1050,7 @@ class ConversationLoop:
         # recorded cost gets the flat floor. A turn that reaches write-back replaces
         # this with the full figure, compaction included. R9-317: each side call below
         # re-prices this figure the same way (:meth:`_side_calls`).
-        self._price_unanswered_turn()
+        self.price_turn_so_far()
 
         # Spec A4 (T9b, criterion 8): steer a LIVE task by saying so. Runs first — "cancel that" /
         # "pause it" is about an existing task, not a new one. Pause/resume apply immediately; a
@@ -1067,17 +1132,17 @@ class ConversationLoop:
             pending_r = _pending_reschedule_event(conversation)
             if pending_r is not None:
                 if is_affirmative_confirmation(user_message):
-                    if on_event is not None:
-                        await on_event(RunEvent.task_rescheduled(**pending_r))  # type: ignore[arg-type]
-                    yield _text_chunk(_RESCHEDULE_APPLIED_TEXT)
                     now_r = datetime.now(UTC)
+                    passed = change_has_passed(pending_r, now=now_r)
+                    ack_r = _RESCHEDULE_PASSED_TEXT if passed else _RESCHEDULE_APPLIED_TEXT
+                    if on_event is not None and not passed:
+                        await on_event(RunEvent.task_rescheduled(**pending_r))  # type: ignore[arg-type]
+                    yield _text_chunk(ack_r)
                     conversation.messages.append(
                         ConversationMessage(role="user", content=user_message, created_at=now_r)
                     )
                     conversation.messages.append(
-                        ConversationMessage(
-                            role="assistant", content=_RESCHEDULE_APPLIED_TEXT, created_at=now_r
-                        )
+                        ConversationMessage(role="assistant", content=ack_r, created_at=now_r)
                     )
                     yield _final_chunk(None)
                     return
@@ -1111,7 +1176,11 @@ class ConversationLoop:
                         resolution.kind is RescheduleResolutionKind.RESOLVED
                         and resolution.intent is not None
                     ):
-                        tz = self._timezone_provider() if self._timezone_provider else "UTC"
+                        tz = (
+                            self._schedule_timezone_provider(resolution.intent.task_id)
+                            if self._schedule_timezone_provider
+                            else "UTC"
+                        )
                         quiet = self._quiet_hours_provider() if self._quiet_hours_provider else None
                         goal = next(
                             (s.goal for s in summaries if s.task_id == resolution.intent.task_id),
@@ -1126,8 +1195,9 @@ class ConversationLoop:
                                 quiet_hours=quiet,
                                 now=now_re,
                             )
-                        except ScheduleParseError:
-                            yield _text_chunk(_RESCHEDULE_DECLINE_TEXT)
+                        except ScheduleParseError as exc:
+                            decline = _reschedule_refusal(exc)
+                            yield _text_chunk(decline)
                             conversation.messages.append(
                                 ConversationMessage(
                                     role="user", content=user_message, created_at=now_re
@@ -1136,7 +1206,7 @@ class ConversationLoop:
                             conversation.messages.append(
                                 ConversationMessage(
                                     role="assistant",
-                                    content=_RESCHEDULE_DECLINE_TEXT,
+                                    content=decline,
                                     created_at=now_re,
                                 )
                             )
@@ -1401,7 +1471,13 @@ class ConversationLoop:
         # asked the turn ends here (the answer arrives as the next user turn);
         # when a signal is suppressed/gated a stated-assumption nudge is seeded
         # into the prompt (D-21-18); when nothing fires the turn is unchanged.
-        proactive = await self._decide_proactive_question(conversation, user_message, persona_id)
+        # R9-404: a person in distress is never met with a canned question. The model answers,
+        # with the care directive below.
+        proactive = (
+            await self._decide_proactive_question(conversation, user_message, persona_id)
+            if safety_verdict.action is InterceptAction.NONE
+            else None
+        )
         if proactive is not None and proactive.question is not None:
             q = proactive.question
             if on_event is not None:
@@ -1475,12 +1551,15 @@ class ConversationLoop:
         if decision.model_fallback_reason == "preferred_model":
             backend = self._front_preferred_backend(backend, decision.model)
         max_tokens = _backend_max_tokens(backend)
+        # S4: the prompt tokens of the sections read this turn, their guard included.
+        section_tokens = 0
 
         # Mutable per-turn state for the generation sub-loop. ``tool_messages``
         # accumulates the tool-result / system messages appended across rounds;
         # the base prompt is rebuilt each round (to pick up newly injected skill
         # content) and these are appended after it.
         rounds = 0
+        skill_rounds = 0
         skill_used: str | None = None
         matched_skill_content: str | None = None
         # Spec 24 (D-24-4): per-turn skill-composition chain (depth cap + cycle
@@ -1489,6 +1568,8 @@ class ConversationLoop:
         # Spec 24 (D-24-10): full per-skill activation records for the TurnLog.
         skills_invoked: list[SkillInvocation] = []
         tool_call_count = 0
+        # R9-407: the booking tool put something on the calendar this turn.
+        booked = False
         # Spec 27 T12: the mcp:<server>:<tool> names dispatched this turn.
         mcp_invocations: list[str] = []
         # Spec 25 T22 (§2.4): ORed across the turn's tool dispatches from each
@@ -1506,7 +1587,7 @@ class ConversationLoop:
         # R9-246: the same rounds, each with the model that served it, so each is
         # priced at its own model (``price_rounds``). Appended exactly where
         # ``round_usages`` is, so the priced rounds are the rounds the tokens count.
-        priced_rounds: list[PricedRound] = []
+        priced_rounds = self._turn_answer_rounds
         # R9-317: the answer rounds start here; write-back prices the side calls from now.
         self._turn_answering = True
         # R9-223: the served identity of the last round that ran, from that round's own
@@ -1596,7 +1677,10 @@ class ConversationLoop:
                 round_usages.append(round_usage)
                 priced_rounds.append(_priced_round(backend, round_usage, outcome.served))
 
-            at_cap = rounds >= self._max_tool_rounds
+            free_round = skill_rounds < _FREE_SKILL_ROUNDS and all(
+                call.name == "use_skill" for call in round_calls
+            )
+            at_cap = rounds >= self._max_tool_rounds and not free_round
             if round_calls and not at_cap:
                 # The round's pre-tool narration (e.g. "Astrid is searching…")
                 # already streamed delta-by-delta above (architecture §7.2).
@@ -1622,12 +1706,18 @@ class ConversationLoop:
                         )
                     )
                 # Dispatch each call; feed results back; intercept use_skill.
+                # What ``use_skill`` has to tell the model waits until every result of
+                # the round is in: a native provider rejects the request (400) when a
+                # system message stands between two tool results (as in the agentic loop).
+                skill_messages: list[ConversationMessage] = []
                 for call in round_calls:
                     # R9-317: a tool that calls a model (``text_summarize``) is priced
                     # with the turn, through the side-call scope around its dispatch.
                     with self._side_calls():
                         result = await self._dispatch(call, on_event=on_event)
                     tool_call_count += 1
+                    if call.name == SCHEDULE_BOOK_ONCE_TOOL_NAME and not result.is_error:
+                        booked = True
                     # Spec 27 T12: record MCP tool invocations for TurnLog telemetry.
                     if call.name.startswith("mcp:"):
                         mcp_invocations.append(call.name)
@@ -1663,23 +1753,47 @@ class ConversationLoop:
                     ):
                         spec = self._skills_by_name[name]
                         params = result.data.get("parameters")
-                        composed = await self._compose_skill(
-                            spec,
-                            composition,
-                            matched_skill_content,
-                            params if isinstance(params, dict) else None,
-                        )
-                        if composed.message is not None:
-                            tool_messages.append(self._system_message(composed.message))
-                        if composed.content is not None:
-                            matched_skill_content = composed.content
-                            skill_used = skill_used or name
-                        if composed.record is not None:
-                            skills_invoked.append(composed.record)
+                        section = result.data.get("section")
+                        # S4: a section belongs to an active skill, so reading one from a
+                        # skill that is not active yet activates it first.
+                        if section is None or name not in composition.chain:
+                            composed = await self._compose_skill(
+                                spec,
+                                composition,
+                                matched_skill_content,
+                                params if isinstance(params, dict) else None,
+                            )
+                            if composed.message is not None:
+                                skill_messages.append(self._system_message(composed.message))
+                            if composed.content is not None:
+                                matched_skill_content = composed.content
+                                skill_used = skill_used or name
+                            if composed.record is not None:
+                                skills_invoked.append(composed.record)
+                        if section is not None and name in composition.chain:
+                            composed = self._compose_section(
+                                spec, str(section), composition, matched_skill_content
+                            )
+                            if composed.message is not None:
+                                skill_messages.append(self._system_message(composed.message))
+                            if composed.content is not None:
+                                section_tokens += count_tokens(composed.content) - count_tokens(
+                                    matched_skill_content or ""
+                                )
+                                max_tokens = _backend_max_tokens(
+                                    backend, section_tokens=section_tokens
+                                )
+                                matched_skill_content = composed.content
+                            if composed.record is not None:
+                                skills_invoked.append(composed.record)
+                tool_messages.extend(skill_messages)
                 # One round = one re-prompt-after-dispatch (D-05-11), regardless
                 # of how many tool calls this round contained. The counter bounds
                 # re-generations, not individual dispatches.
-                rounds += 1
+                if free_round:
+                    skill_rounds += 1
+                else:
+                    rounds += 1
                 continue
 
             if round_calls and at_cap:
@@ -1890,14 +2004,14 @@ class ConversationLoop:
 
         # Spec A10 (A10-D-4): the confabulation safety net. Reaching this seam proves no
         # ``task_originated`` fired this turn (every creating branch early-returns before
-        # generation, and no chat tool can create a schedule) — the PRIMARY gate is that
-        # structural grounding. The detector only spots the claimed∧¬created mismatch: the
-        # model's free text voicing a new-schedule success it cannot have performed. On a
-        # hit, the LOOP appends the deterministic honest correction — streamed AND folded
-        # into ``assistant_text`` BEFORE write-back, so the persisted message, episodic
-        # write, and the synthesis tail all see the corrected text (the graph can never
-        # mint a confabulated "I scheduled it" fact from this turn).
-        claim_signal = detect_schedule_claim(assistant_text)
+        # generation), and ``booked`` says whether the one chat tool that can schedule did
+        # (R9-407). The PRIMARY gate is that structural grounding. The detector only spots
+        # the claimed∧¬created mismatch: the model's free text voicing a new-schedule success
+        # it cannot have performed. On a hit, the LOOP appends the deterministic honest
+        # correction, streamed AND folded into ``assistant_text`` BEFORE write-back, so the
+        # persisted message, episodic write, and the synthesis tail all see the corrected text
+        # (the graph can never mint a confabulated "I scheduled it" fact from this turn).
+        claim_signal = None if booked else detect_schedule_claim(assistant_text)
         if claim_signal is not None:
             correction = render_schedule_correction()
             yield _text_chunk(f"\n\n{correction}")
@@ -2056,6 +2170,9 @@ class ConversationLoop:
         synchronous database work, so it runs off the event loop; the copied context carries
         the request's owner scope with it. Without a port the verb is emitted for the host to
         apply after the turn and the reply is the plain acknowledgement, as before.
+
+        TC0: a stop that lands during that work comes too late. The task changes anyway, so
+        the turn goes on to the reply that says so, instead of ending with no trace of it.
         """
         ack = _STEER_PAUSED_TEXT if intent.verb is SteeringVerb.PAUSE else _STEER_RESUMED_TEXT
         port = (
@@ -2070,7 +2187,9 @@ class ConversationLoop:
                 )
             return ack
         try:
-            outcome = await asyncio.to_thread(port.steer, intent.verb, intent.task_id)
+            outcome = await _finish_despite_cancel(
+                asyncio.to_thread(port.steer, intent.verb, intent.task_id)
+            )
         except Exception as exc:  # noqa: BLE001 - a steering miss must not fail the turn
             _logger.warning("task steering failed in the turn: {err}", err=str(exc))
             return _STEER_FAILED_TEXT
@@ -2177,7 +2296,13 @@ class ConversationLoop:
     def _system_message(text: str) -> ConversationMessage:
         return ConversationMessage(role="system", content=text, created_at=datetime.now(UTC))
 
-    def _emit_skill_audit(self, spec: SkillSpec, action: AuditAction, consent_state: str) -> None:
+    def _emit_skill_audit(
+        self,
+        spec: SkillSpec,
+        action: AuditAction,
+        consent_state: str,
+        section: SkillSection | None = None,
+    ) -> None:
         """Emit exactly one skill AuditEvent (S1-D-7); ``None`` sink ⇒ no-op.
 
         Best-effort + inert: a failing audit sink must never perturb the
@@ -2193,6 +2318,7 @@ class ConversationLoop:
                     action=action,
                     consent_state=consent_state,
                     timestamp=datetime.now(UTC),
+                    section=section,
                 )
             )
         except Exception:  # noqa: BLE001 — audit must never break the turn
@@ -2273,6 +2399,42 @@ class ConversationLoop:
         )
         return _ComposedSkill(merged, None, record)
 
+    def _compose_section(
+        self,
+        spec: SkillSpec,
+        name: str,
+        state: SkillCompositionState,
+        current_content: str | None,
+    ) -> _ComposedSkill:
+        """Read one section of an active skill under the same gate, guard and audit (Spec S4)."""
+        section = find_section(spec, name)
+        if not self._consent_ok(spec):
+            self._emit_skill_audit(spec, AuditAction.SKILL_REFUSED, "refused_no_consent", section)
+            return _ComposedSkill(
+                None,
+                f"Section '{name}' was not loaded: skill '{spec.name}' has not been approved "
+                "for this persona.",
+                None,
+            )
+        read = read_skill_section(
+            spec,
+            name,
+            injector=self._injector,
+            state=state,
+            is_loaded=lambda text: text in (current_content or ""),
+        )
+        if read.refusal is not None:
+            self._emit_skill_audit(spec, AuditAction.SKILL_REFUSED, read.refusal, section)
+        if read.content is None:
+            return _ComposedSkill(None, read.message, None)
+        guarded = subordinate(read.content, trust=spec.trust, nonce=self._nonce_source())
+        self._emit_skill_audit(
+            spec, AuditAction.SKILL_INJECTED, injection_consent_state(spec.trust), section
+        )
+        merged = guarded if current_content is None else f"{current_content}\n\n{guarded}"
+        record = SkillInvocation(name=spec.name, content_tokens=read.tokens, section=name)
+        return _ComposedSkill(merged, None, record)
+
     def _retrieve(
         self,
         persona_id: str,
@@ -2322,21 +2484,81 @@ class ConversationLoop:
                 if scope.rounds:
                     self._turn_side_rounds = (*self._turn_side_rounds, *scope.rounds)
                     if not self._turn_answering:
-                        self._price_unanswered_turn()
+                        self.price_turn_so_far()
 
-    def _price_unanswered_turn(self) -> None:
-        """Price what the turn has spent before any answer round (R9-299, R9-317).
+    def price_turn_so_far(self) -> None:
+        """Price what the turn has used up to now, for a turn that writes no TurnLog.
 
-        The compaction summary and the side calls so far. A gate that ends the turn here
-        writes no TurnLog, so this is the figure the chat worker charges, under its floor
-        rule ``max(floor, ceil(cost))``. Nothing spent leaves the figure unset (the flat
-        floor, as before). Write-back replaces it with the full figure.
+        A gate ends such a turn before any answer round (R9-299, R9-317): it used the
+        compaction summary and the side calls. A person's stop can end it anywhere (TC0): it
+        also used its finished answer rounds and the call the stop cut off
+        (:meth:`_stopped_call_round`). This is the figure the chat worker charges, under its
+        floor rule ``max(floor, ceil(cost))``. Nothing used leaves the figure unset: the flat
+        floor for a gate's turn, no charge for a stopped one. Write-back replaces it with the
+        full figure.
         """
-        rounds = (*self._turn_compaction_rounds, *self._turn_side_rounds)
+        rounds = [
+            *self._turn_compaction_rounds,
+            *self._turn_answer_rounds,
+            *self._turn_side_rounds,
+        ]
+        stopped_call = self._stopped_call_round()
+        if stopped_call is not None:
+            rounds.append(stopped_call)
         if rounds:
             self._last_turn_cost_cents, self._last_turn_cost_basis = price_rounds(
                 rounds, source=self._cost_source, surface="chat"
             )
+
+    @property
+    def stopped_call_cost_unknown(self) -> bool:
+        """Whether OpenRouter can still say what the call a stop cut off cost (TC0)."""
+        call = self._open_call
+        return (
+            call is not None
+            and call.outcome.usage is None
+            and call.outcome.generation_id is not None
+        )
+
+    async def ask_stopped_call_cost(self) -> None:
+        """Ask OpenRouter once for the real cost of the call a stop cut off (TC0).
+
+        An answer replaces the estimate in :meth:`price_turn_so_far`; without one the
+        estimate stays and the question can be asked again. A call that wrote no text and
+        cost nothing used nothing, so it is dropped.
+        """
+        call = self._open_call
+        if call is None or not self.stopped_call_cost_unknown:
+            return
+        outcome = call.outcome
+        cost = await _stopped_call_cost_usd(call.backend, outcome)
+        if cost is None:
+            return
+        if cost > 0 or outcome.text:
+            outcome.usage = _estimated_usage(call).model_copy(update={"cost_usd": cost})
+        else:
+            self._open_call = None
+
+    def _stopped_call_round(self) -> PricedRound | None:
+        """The answer call a stop cut off, as a round to price; ``None`` if it does not count.
+
+        A provider reports usage at the end of its stream, which never comes here. OpenRouter
+        can be asked for the cost afterwards (:meth:`ask_stopped_call_cost`). Until it
+        answers, and for every other provider, the tokens are estimated (:func:`_estimated_usage`).
+        An estimated call counts once it has written text, or a tool call after an earlier
+        call finished: with nothing written and no call finished, only what a provider really
+        reported is charged.
+        """
+        call = self._open_call
+        if call is None:
+            return None
+        outcome = call.outcome
+        if outcome.usage is not None:  # reported at the end of the stream, or when asked
+            return _priced_round(call.backend, outcome.usage, outcome.served)
+        if not outcome.text and not (outcome.call_text and self._turn_answer_rounds):
+            return None
+        usage = _estimated_usage(call)
+        return replace(_priced_round(call.backend, usage, outcome.served), estimated=True)
 
     async def _manage_history(
         self, conversation: Conversation
@@ -2484,6 +2706,7 @@ class ConversationLoop:
         puts on the TurnLog row, so the bill and the telemetry row always agree. ``None``
         when the current/last turn wrote no TurnLog (reset at turn start —
         e.g. the R1 safety bypass) ⇒ the worker charges the flat floor.
+        A stopped turn's figure is set by :meth:`price_turn_so_far` (TC0).
         Read-only (CQS); the ``budget_snapshot`` loop-owned-state precedent.
         """
         return self._last_turn_cost_cents
@@ -2686,7 +2909,10 @@ class ConversationLoop:
         :class:`EmptyCompletionError`, by the R9-033 write-back guard, so it stays a
         retryable error. That guard is what makes an empty first round fail; no
         separate check is kept here.
+
+        TC0: the call is open from here until its stream ends. A stop leaves it open.
         """
+        self._open_call = _OpenCall(backend, prompt_messages, outcome)
         try:
             async for delta in self._stream_round(backend, prompt_messages, outcome):
                 yield delta
@@ -2699,6 +2925,7 @@ class ConversationLoop:
                 provider=exc.context.get("provider", backend.provider_name),
                 model=exc.context.get("model", backend.model_name),
             )
+        self._open_call = None
 
     async def _stream_round(
         self,
@@ -2732,6 +2959,8 @@ class ConversationLoop:
         async for chunk in backend.chat_stream(prompt_messages, tools=self._toolbox.get_specs()):
             if outcome.served is None and chunk.served is not None:
                 outcome.served = chunk.served
+            if chunk.generation_id is not None:
+                outcome.generation_id = chunk.generation_id
             if chunk.delta:
                 if not first_token_recorded and self._latency_tracker is not None:
                     first_token_ms = (time.perf_counter() - t_start) * 1000.0
@@ -2763,6 +2992,7 @@ class ConversationLoop:
                     args_json[delta.call_id] = ""
                 names[delta.call_id] += delta.name_delta
                 args_json[delta.call_id] += delta.arguments_delta
+                outcome.call_text += delta.name_delta + delta.arguments_delta
         outcome.calls = [self._build_call(cid, names[cid], args_json[cid]) for cid in order]
 
     async def _dispatch(
@@ -3147,6 +3377,65 @@ def _round_tokens(rounds: Sequence[PricedRound]) -> tuple[int, int]:
     prompt = sum(r.prompt_tokens for r in rounds) + failed_prompt
     completion = sum(r.completion_tokens for r in rounds) + failed_completion
     return prompt, completion
+
+
+async def _finish_despite_cancel(work: Coroutine[Any, Any, _T]) -> _T:
+    """Wait for ``work`` to its end; a cancel that arrives meanwhile is dropped (TC0)."""
+    task = asyncio.ensure_future(work)
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is not None:
+                current.uncancel()
+        except Exception:  # noqa: BLE001 - raised to the caller by ``result`` below
+            break
+    return task.result()
+
+
+async def _stopped_call_cost_usd(backend: ChatBackend, outcome: _RoundOutcome) -> float | None:
+    """Ask the backend that served the stopped call what it cost (TC0)."""
+    members = backend.backends if isinstance(backend, MultiModelChatBackend) else (backend,)
+    served = outcome.served
+    for member in members:
+        if served is not None and (member.provider_name, member.model_name) != (
+            served.provider,
+            served.model,
+        ):
+            continue
+        ask = getattr(member, "stopped_call_cost_usd", None)
+        if ask is not None and outcome.generation_id is not None:
+            return cast("float | None", await ask(outcome.generation_id))
+    return None
+
+
+def _estimated_usage(call: _OpenCall) -> TokenUsage:
+    """The tokens of a stopped call, from its prompt and what it had written (TC0).
+
+    Kept low, because a stopped answer must never cost more than the finished one: images
+    and tool descriptions are left out (see also :func:`_estimated_tokens`).
+    """
+    from persona.backends import TokenUsage
+
+    outcome = call.outcome
+    prompt = _estimated_tokens(
+        "\n".join(m.content for m in call.prompt if isinstance(m.content, str))
+    )
+    written = _estimated_tokens(outcome.reasoning_text + outcome.text + outcome.call_text)
+    return TokenUsage(
+        prompt_tokens=prompt, completion_tokens=written, total_tokens=prompt + written
+    )
+
+
+def _estimated_tokens(text: str) -> int:
+    """A token count for ``text`` that stays below what a provider would report (TC0).
+
+    Three quarters of the ``cl100k_base`` count, and at most one token per six characters:
+    ``cl100k_base`` splits scripts such as Arabic or Hindi into far more tokens than newer
+    models do.
+    """
+    return min(count_tokens(text) * 3 // 4, len(text) // 6)
 
 
 def _priced_round(

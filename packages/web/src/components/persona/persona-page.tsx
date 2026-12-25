@@ -4,9 +4,10 @@ import { Copy, MessageSquare, Mic, Phone, Play, Trash2 } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useFormatter, useTranslations } from "next-intl";
-import { useCallback, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { startChat, startVoice } from "@/app/actions";
 import {
+  type NewTaskAction,
   NewTaskDialog,
   type NewTaskPersona,
 } from "@/components/activity/new-task-dialog";
@@ -25,8 +26,15 @@ import {
 } from "@/components/personas/persona-form";
 import { useConfirm } from "@/components/providers/confirm-provider";
 import { useNotify } from "@/components/providers/notification-provider";
+import {
+  type PersonaShareState,
+  ShareSection,
+} from "@/components/sharing/share-section";
+import { useSharedDeleteWarning } from "@/components/sharing/use-shared-delete-warning";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
+import { unwrap } from "@/lib/api";
+import { isAnswerLost } from "@/lib/api/lost-answer";
 import { useApi } from "@/lib/api/use-api";
 import {
   chosenHologram,
@@ -81,6 +89,7 @@ export function PersonaPage({
   newTaskAction,
   initialVersion = null,
   hologramPending = false,
+  share,
 }: {
   personaId: string;
   initialDoc: PersonaDoc;
@@ -98,13 +107,15 @@ export function PersonaPage({
   memoryCount: number;
   createdAt: string | null;
   initialArtifacts: ArtifactListResponse;
-  newTaskAction: (formData: FormData) => void | Promise<void>;
+  newTaskAction: NewTaskAction;
   /** R9-359: the YAML and `updated_at` this page loaded. Each save sends the
    * stamp of the version it edits, so a save over a change made elsewhere
    * (a tool allowed in chat, a new voice) is refused, not applied. */
   initialVersion?: SaveBase | null;
   /** HG0: a hologram is being made for this persona right now. */
   hologramPending?: boolean;
+  /** Its sharing; `null` could not be loaded, `undefined` there is no sharing here. */
+  share?: PersonaShareState | null;
 }) {
   const t = useTranslations("personaPage");
   // next-intl's formatter is pinned to the active locale on both server + client,
@@ -115,10 +126,13 @@ export function PersonaPage({
   const api = useApi();
   const confirm = useConfirm();
   const { notify } = useNotify();
+  const sharedDeleteWarning = useSharedDeleteWarning();
 
   const [identity, setIdentity] = useState(() => readIdentity(initialDoc));
   const [status, setStatus] = useState<SaveStatus>("saved");
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [retrySave, setRetrySave] = useState<(() => void) | null>(null);
+  const statusRef = useRef<HTMLOutputElement>(null);
   const [busy, setBusy] = useState(false);
   const [filesOpen, setFilesOpen] = useState(false);
   // One saver for the page's life: it carries the version from save to save.
@@ -160,10 +174,14 @@ export function PersonaPage({
     [api, personaId, savePersonaVersioned],
   );
 
-  const onSaveStatus = useCallback((s: SaveStatus, error?: string) => {
-    setStatus(s);
-    setSaveError(error ?? null);
-  }, []);
+  const onSaveStatus = useCallback(
+    (s: SaveStatus, error?: string, retry?: () => void) => {
+      setStatus(s);
+      setSaveError(error ?? null);
+      setRetrySave(() => retry ?? null);
+    },
+    [],
+  );
 
   const dialogPersona: NewTaskPersona = {
     id: personaId,
@@ -179,46 +197,57 @@ export function PersonaPage({
     });
     if (!ok) return;
     setBusy(true);
+    let sent = false;
     try {
       const detail = await api.GET("/v1/personas/{persona_id}", {
         params: { path: { persona_id: personaId } },
       });
       const yaml = detail.data?.yaml;
       if (!yaml) throw new Error("no yaml");
-      const created = await api.POST("/v1/personas", {
-        body: {
-          yaml: renameInIdentity(yaml, `${identity.name} (copy)`),
-          avatar_url: null,
-        },
+      const copy = renameInIdentity(yaml, `${identity.name} (copy)`);
+      sent = true;
+      const created = await unwrap(
+        await api.POST("/v1/personas", {
+          body: { yaml: copy, avatar_url: null },
+        }),
+      );
+      notify({
+        level: "info",
+        title: t("duplicated", { name: identity.name }),
       });
-      const newId = created.data?.id;
-      if (newId) {
-        notify({
-          level: "info",
-          title: t("duplicated", { name: identity.name }),
-        });
-        router.push(`/personas/${newId}`);
-      } else throw new Error("create failed");
-    } catch {
-      notify({ level: "error", title: t("duplicateFailed") });
+      router.push(`/personas/${created.id}`);
+    } catch (e) {
+      // Without an answer the copy may be there, so "try again" could make a second one.
+      const unknown = sent && isAnswerLost(e);
+      notify({
+        level: "error",
+        title: t(unknown ? "duplicateUnknown" : "duplicateFailed"),
+      });
     } finally {
       setBusy(false);
     }
   }
 
   async function destroy() {
+    setBusy(true);
+    const warning = await sharedDeleteWarning(personaId);
     const ok = await confirm({
       title: t("deleteTitle", { name: identity.name }),
-      description: t("deleteBody", { name: identity.name }),
+      description:
+        `${t("deleteBody", { name: identity.name })} ${warning}`.trim(),
       confirmLabel: t("delete"),
       tone: "danger",
     });
-    if (!ok) return;
-    setBusy(true);
+    if (!ok) {
+      setBusy(false);
+      return;
+    }
     try {
-      await api.DELETE("/v1/personas/{persona_id}", {
+      const answer = await api.DELETE("/v1/personas/{persona_id}", {
         params: { path: { persona_id: personaId } },
       });
+      // A 404: deleted in another tab, so there is no page to stay on either.
+      if (answer.response.status !== 404) await unwrap(answer);
       router.push("/personas");
     } catch {
       notify({ level: "error", title: t("deleteFailed") });
@@ -232,17 +261,22 @@ export function PersonaPage({
       style={personaIdentityStyle({ id: personaId })}
       data-slot="persona-page"
     >
-      {/* sticky bar: back + the always-visible autosave status (kit) */}
-      <div className="sticky top-0 z-10 -mx-4 flex items-center gap-3 border-border border-b bg-background/90 px-4 py-2.5 backdrop-blur sm:-mx-6 sm:px-6">
+      {/* sticky bar: back + the always-visible autosave status (kit). Always tall
+          enough for the "Try again" button and a message of two lines, so a
+          failed save does not move the page. */}
+      <div className="sticky top-0 z-10 -mx-4 flex min-h-10.5 items-center gap-3 border-border border-b bg-background/90 px-4 py-1.5 backdrop-blur sm:-mx-6 sm:px-6">
         <Link
           href="/personas"
-          className="text-sm text-muted-foreground hover:text-foreground"
+          className="shrink-0 whitespace-nowrap text-sm text-muted-foreground hover:text-foreground"
         >
           ‹ {t("back")}
         </Link>
-        <span
+        {/* <output> is a polite live region, so each change is announced. */}
+        <output
+          ref={statusRef}
+          tabIndex={-1}
           className={cn(
-            "type-caption normal-case tracking-normal ml-auto flex items-center gap-1.5",
+            "type-caption normal-case tracking-normal ml-auto flex items-center gap-1.5 outline-none",
             status === "error" ? "text-destructive" : "text-muted-foreground",
           )}
           data-slot="save-status"
@@ -251,7 +285,7 @@ export function PersonaPage({
           <span
             aria-hidden="true"
             className={cn(
-              "size-1.5 rounded-full",
+              "size-1.5 shrink-0 rounded-full",
               status === "saved" && "bg-emerald-500",
               status === "saving" && "bg-amber-500",
               status === "error" && "bg-destructive",
@@ -262,7 +296,21 @@ export function PersonaPage({
             : status === "error"
               ? (saveError ?? t("saveFailed"))
               : t("saved")}
-        </span>
+        </output>
+        {retrySave ? (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              // The button goes away: focus stays here, not at the page's top.
+              statusRef.current?.focus();
+              retrySave();
+            }}
+          >
+            {t("retrySave")}
+          </Button>
+        ) : null}
       </div>
 
       {/* hero: hologram + live name/role + the three doors (kit) */}
@@ -450,6 +498,14 @@ export function PersonaPage({
               </Button>
             </div>
           </section>
+
+          {share === undefined ? null : (
+            <ShareSection
+              personaId={personaId}
+              personaName={identity.name}
+              initial={share}
+            />
+          )}
 
           <section className="rounded-xl border border-destructive/30 bg-destructive/5 p-4">
             <h3 className="type-caption mb-2 text-destructive">

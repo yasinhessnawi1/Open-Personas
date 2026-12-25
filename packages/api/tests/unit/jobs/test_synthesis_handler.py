@@ -47,6 +47,14 @@ class _FakeContext:
     def job_id(self) -> str:
         return "job-1"
 
+    @property
+    def idempotency_key(self) -> str:
+        return synthesis_idempotency_key(_payload())
+
+    @property
+    def priority(self) -> int:
+        return 0
+
     @contextlib.contextmanager
     def connection(self) -> Iterator[object]:
         yield object()
@@ -288,3 +296,34 @@ async def test_a_conversation_deleted_during_the_model_call_is_not_advanced() ->
     assert len(runner.calls) == 1
     assert (repo.reads, repo.checks) == (1, 1), "a cheap check, not a second transcript read"
     assert repo.advanced == []
+
+
+class _ConnectionsRepo(_FakeRepo):
+    """Keeps the connections the last look and the marker write were given."""
+
+    def __init__(self, data: InteractionData) -> None:
+        super().__init__(data)
+        self.looked_on: list[object] = []
+        self.marked_on: list[object] = []
+
+    def exists(self, conn: object, *, owner_id: str, payload: SynthesisJobPayload) -> bool:
+        self.looked_on.append(conn)
+        return True
+
+    def advance(
+        self, conn: object, *, owner_id: str, payload: SynthesisJobPayload, high_water_mark: int
+    ) -> None:
+        self.marked_on.append(conn)
+
+
+@pytest.mark.asyncio
+async def test_the_last_look_and_the_marker_share_one_transaction() -> None:
+    """The look locks the conversation, and only for as long as its transaction lives."""
+    repo = _ConnectionsRepo(_data(0))
+
+    await SynthesisHandler(runner=_FakeRunner(), repository=repo).handle(  # type: ignore[arg-type]
+        _payload(), _FakeContext()
+    )
+
+    assert len(repo.marked_on) == 1
+    assert repo.looked_on == repo.marked_on

@@ -27,7 +27,12 @@ from persona_api.schemas import (
     MCPServerTestResult,
     UpdateMCPServerRequest,
 )
-from persona_api.services import adoption_service, audit_service, mcp_status_service
+from persona_api.services import (
+    adoption_service,
+    audit_service,
+    mcp_status_service,
+    persona_service,
+)
 
 router = APIRouter(prefix="/v1", tags=["mcp"])
 
@@ -236,11 +241,11 @@ async def list_persona_mcp_servers(
     _user: AuthenticatedUser = Depends(get_current_user),
 ) -> list[MCPServerDetail]:
     """List the BYO MCP servers assigned to a persona (RLS-scoped)."""
+    rls_engine = request.app.state.rls_engine
+    persona_service.get_persona(rls_engine=rls_engine, persona_id=persona_id)  # 404 if not owned
     return [
         MCPServerDetail(**d)
-        for d in mcp_store.list_servers_for_persona(
-            rls_engine=request.app.state.rls_engine, persona_id=persona_id
-        )
+        for d in mcp_store.list_servers_for_persona(rls_engine=rls_engine, persona_id=persona_id)
     ]
 
 
@@ -259,10 +264,12 @@ async def list_persona_mcp_connections(
     One RLS-scoped read path (``persona_app``); no secret. Image-runtime servers report
     through their per-tenant runtime state; remote/BYO servers report connected (unaffected).
     """
+    rls_engine = request.app.state.rls_engine
+    persona_service.get_persona(rls_engine=rls_engine, persona_id=persona_id)  # 404 if not owned
     return [
         MCPConnectionStatus(server_name=c.server_name, connected=c.connected, reason=c.reason)
         for c in mcp_status_service.persona_mcp_connection_status(
-            rls_engine=request.app.state.rls_engine,
+            rls_engine=rls_engine,
             owner_id=user.id,
             persona_id=persona_id,
         )
@@ -343,13 +350,15 @@ async def unassign_mcp_server(
     user: AuthenticatedUser = Depends(get_current_user),
 ) -> None:
     """Remove a persona↔server assignment (idempotent; RLS-scoped)."""
+    rls_engine = request.app.state.rls_engine
+    persona_service.get_persona(rls_engine=rls_engine, persona_id=persona_id)  # 404 if not owned
     mcp_store.unassign_from_persona(
-        rls_engine=request.app.state.rls_engine,
+        rls_engine=rls_engine,
         persona_id=persona_id,
         server_id=server_id,
     )
     audit_service.record(
-        engine=request.app.state.rls_engine,
+        engine=rls_engine,
         user_id=user.id,
         action="mcp.server_unassign",
         target=f"{persona_id}:{server_id}",

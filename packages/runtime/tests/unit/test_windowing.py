@@ -40,6 +40,22 @@ def test_high_water_mark_is_the_total_message_count() -> None:
     assert w.high_water_mark == len(_MSGS)
 
 
+def test_a_piece_ends_where_its_last_message_does() -> None:
+    first = build_window(
+        messages=_MSGS,
+        compacted_summary="",
+        synthesised_up_to=0,
+        interaction_kind=InteractionKind.CONVERSATION,
+        interaction_id="conv-1",
+        persona_id="p1",
+        max_messages=2,
+    )
+    assert first is not None
+    assert first.high_water_mark == 2
+    assert "I'm a nurse" in first.input.content
+    assert "vegetarian" not in first.input.content  # the next piece reads it
+
+
 def test_only_the_tail_past_the_marker_is_in_the_grounding_transcript() -> None:
     w = _window(2)  # only the 3rd message is new
     assert w is not None

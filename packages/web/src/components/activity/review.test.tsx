@@ -7,7 +7,13 @@
  * - **Under a minute** — an over-cap section shows an honest "+N more", not a wall.
  * - **Truthful state** — an empty digest reads "a quiet night"; A7 provenance renders when present.
  */
-import { act, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { NextIntlClientProvider } from "next-intl";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -278,6 +284,40 @@ describe("attention actions (Spec W1, T7)", () => {
     expect(tasks.pickupTask).toHaveBeenCalledWith("test-token", "task_7");
     await waitFor(() => expect(api.fetchReview).toHaveBeenCalled());
   });
+
+  it.each(["waiting", "stuck"] as const)(
+    "a refused answer never moves to the next %s task of the same persona",
+    async (kind) => {
+      const task = (id: string, title: string) =>
+        item({ title, ref: { kind: "task", id }, actions: ["reply"] });
+      const contract = task("task_contract", "Who gets the contract?");
+      const list = (items: (typeof contract)[]) =>
+        digest({ sections: [{ kind, items, overflow: 0 }] });
+      api.fetchReview
+        .mockResolvedValue(list([contract]))
+        .mockResolvedValueOnce(
+          list([task("task_dentist", "Which dentist?"), contract]),
+        );
+      tasks.replyToTask.mockResolvedValue({
+        changed: false,
+        note: "This task has already finished.",
+      });
+      renderReview();
+      await screen.findByText("Which dentist?");
+
+      fireEvent.click(screen.getAllByRole("button", { name: "Reply" })[0]);
+      fireEvent.change(screen.getByRole("textbox"), {
+        target: { value: "Dr Berg, on Tuesday" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+
+      await waitFor(() =>
+        expect(screen.queryByText("Which dentist?")).toBeNull(),
+      );
+      expect(screen.getByText("Who gets the contract?")).toBeInTheDocument();
+      expect(screen.queryByRole("textbox")).toBeNull();
+    },
+  );
 
   it("keeps an approval line as a link into the inbox, where the proposal is visible", async () => {
     api.fetchReview.mockResolvedValue(

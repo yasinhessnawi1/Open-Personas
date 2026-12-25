@@ -18,7 +18,9 @@ upload-on-the-API-boundary contract.
         {doc_ref}.{ext}.index.json a retrieval document's index progress, written by the
                                   background index job (D-FV0-31): state, chunks
                                   stored, and where the job resumes
-        {doc_ref}.page-NNNN.png   a scanned PDF's rendered pages
+        {doc_ref}.{ext}.text.f5.json, {doc_ref}.page-NNNN.png
+                                  what earlier versions stored: a small document's text,
+                                  and pictures of a scan's pages. Read, and removed.
 
 Every file of a document is found by its exact name, built from the document's
 ``.meta.json`` (``workspace_path``) or matched by an exact pattern, never by a
@@ -56,15 +58,11 @@ gated on Spec 13's T11) dispatches by content-type to either
 documents are conversation-scoped, images are persona-scoped per Spec 13
 §7 — but the dispatcher boundary is uniform.
 
-**Scanned PDFs (T21, Spec 13's PDF contract):** when
-:class:`~persona.documents.ingest.IngestStrategy.VISION_HANDOFF_REQUIRED`
-fires (``parse_result.needs_vision_handoff=True``, so there is no text to
-extract), this service rasterises the pages, persists each page PNG through
-the storage backend, and returns a :class:`DocumentRef` whose ``images``
-carry them as :class:`~persona.schema.content.ImageContent` references with
-``strategy=VISION_HANDOFF``. The upload succeeds; the conversation message
-carries the page images so the router sends the turn to a vision-capable
-tier. The interim exception this path used to raise no longer exists.
+**Scanned PDFs** are refused: there is no text in them, and nothing of them is
+stored. A PDF where only some pages are scans is stored like any other, and
+``pages_without_text`` names those pages, to the person and to the persona. An
+earlier version stored a scan with a picture of each page beside it
+(``{doc_ref}.page-NNNN.png``): it is still listed, and removed with its pictures.
 """
 
 from __future__ import annotations
@@ -79,21 +77,25 @@ import uuid
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal
 
-from persona.documents.chunker import DocumentSection, iter_document_chunks
-from persona.documents.errors import CorruptDocumentError
+from persona.documents.chunker import iter_document_chunks
 from persona.documents.ingest import MAX_DOCUMENT_CHUNKS, IngestStrategy, decide_strategy
 from persona.documents.parsers import (
     FLAG_PARTIAL_EXTRACTION,
     FLAG_ROW_CAP_TRUNCATED,
     SUPPORTED_EXTENSIONS,
 )
-from persona.errors import PersonaError
+from persona.errors import PersonaError, SandboxViolationError
 from persona.logging import get_logger
-from persona.schema.content import ImageContent
-from persona.tools._sandbox import require_path_segment
+from persona.schema.documents import DocumentSection
+from persona.tools._sandbox import (
+    delete_regular_file_nofollow,
+    is_regular_file_nofollow,
+    read_nofollow_bytes,
+    require_path_segment,
+    resolve_sandbox_path,
+)
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from persona_api.document_worker.untrusted import MAX_PAGE_IMAGE_BYTES
 from persona_api.errors import DocumentReadError
 from persona_api.services.artifact_metadata import (
     DOCUMENT_INDEX_SIDECAR_SUFFIX,
@@ -104,12 +106,11 @@ from persona_api.services.artifact_metadata import (
     utcnow,
 )
 from persona_api.services.artifact_storage import write_sidecar
-from persona_api.services.document_parsing import DocumentParser, ParsedDocument
 from persona_api.services.image_service import MAX_UPLOAD_BYTES
-from persona_api.workspace_paths import persona_key, persona_prefix
+from persona_api.workspace_paths import persona_key, persona_prefix, persona_root
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterator, Sequence
 
     from persona.documents.parsers import ParseResult
     from persona.stores.document_store import DocumentStore
@@ -117,6 +118,7 @@ if TYPE_CHECKING:
     from sqlalchemy import Engine
 
     from persona_api.services.document_index import DocumentIndexScheduler
+    from persona_api.services.document_parsing import DocumentParser
     from persona_api.services.file_registry import FileRegistrar
     from persona_api.storage import FileStorage
 
@@ -129,11 +131,13 @@ __all__ = [
     "build_document_context",
     "conversation_documents_prefix",
     "get_document_text",
+    "is_staged_copy",
     "list_for_conversation",
     "remove_all_for_conversation",
-    "remove_staged_copies",
-    "staged_copies",
     "remove_document",
+    "staged_copies",
+    "staged_document_path",
+    "staged_documents_folder",
     "upload",
     "upload_name",
 ]
@@ -162,6 +166,10 @@ class DocumentTooLargeError(PersonaError):
 UNREADABLE_DOCUMENT_SENTENCE: str = (
     "The attached document {title} could not be read this turn, so its text is not included here."
 )
+
+#: Where the version before the background index kept the text of a small document (R9-401),
+#: as ``{"text": ...}``. Still read, and removed with its document.
+_FORMER_TEXT_SUFFIX: str = f".text{SIDECAR_SUFFIX}"
 
 #: Version of the extracted-text sidecar's JSON shape. Version 2 keeps the parser's
 #: sections (text plus page, section and sheet), which the index needs; version 1 kept
@@ -220,7 +228,9 @@ class DocumentRef(BaseModel):
     sections + the synopsis.
     """
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    # ``ignore``: a stored sidecar can have a field that is gone (``images``), or, after a
+    # rollback, one that this version does not know.
+    model_config = ConfigDict(frozen=True, extra="ignore")
 
     doc_ref: str
     """Stable identifier within the conversation; URL-safe, no ``::``."""
@@ -249,10 +259,8 @@ class DocumentRef(BaseModel):
     strategy: IngestStrategy
     """The ingestion path taken. ``WHOLE_INJECT`` means T14 reads the
     full text; ``RETRIEVAL`` means T15 queries the
-    :class:`DocumentStore`; ``VISION_HANDOFF`` means the pages were
-    rasterised and are carried on :attr:`images`. A persisted ref never
-    reads ``VISION_HANDOFF_REQUIRED``: :func:`upload` completes the handoff
-    and records the outcome."""
+    :class:`DocumentStore`; ``VISION_HANDOFF`` is a scan that an earlier
+    version stored, of which there is no text."""
 
     token_count: int = Field(ge=0)
     """cl100k_base estimate of the full document text."""
@@ -260,22 +268,15 @@ class DocumentRef(BaseModel):
     page_count: int | None = None
     """For PDF/docx — total pages."""
 
+    pages_without_text: str | None = None
+    """For PDF: the pages with little or no text, scans and pictures, as
+    ``2, 5-7``. What is on them is not known."""
+
     sheet_names: tuple[str, ...] | None = None
     """For xlsx — sheet names in workbook order."""
 
     size_bytes: int | None = None
     """Original file size."""
-
-    images: tuple[ImageContent, ...] = ()
-    """T21 — scanned-PDF rasterised pages as
-    :class:`persona.schema.content.ImageContent` references. Empty for
-    text-extracted documents; populated when ``strategy ==
-    VISION_HANDOFF`` (a scanned PDF whose pages were rasterised and
-    routed through Spec 13's vision-capable backends per D-13-X-pdf-contract).
-    The conversation message that references this document carries these
-    images in its ``content: list[MessageContent]`` so the router's
-    vision pre-filter (Spec 13 T09) routes the turn to a vision-capable
-    tier."""
 
     text_stored: bool = False
     """``True`` when the upload stored the extracted text beside the document (a
@@ -286,9 +287,9 @@ class DocumentRef(BaseModel):
     (third security review, finding 12)."""
 
     text_partial: bool = False
-    """``True`` when the parse kept only part of the document's text: the four-million
-    character budget cut it, a spreadsheet passed its row cap, or a part could not be read
-    (third security review, finding 3). The turn says so, and so does the web chip."""
+    """``True`` when the parse kept only part of the document's text: a spreadsheet passed
+    its row cap, or a part could not be read (third security review, finding 3). The turn
+    says so, and so does the web chip."""
 
     index_state: IndexState
     """How far the document's chunk index has got (:data:`IndexState`). A ``.meta.json``
@@ -331,6 +332,14 @@ class DocumentRef(BaseModel):
             state = "pending" if generated else "ready" if retrieval else "not_needed"
             data = {**data, "index_state": state}
         return data
+
+    def to_sidecar(self) -> bytes:
+        """This reference as its ``.meta.json`` holds it.
+
+        A field without a value is left out: an api of an earlier version does not list a
+        document with a field it does not know, and it can run again after a rollback.
+        """
+        return self.model_dump_json(exclude_none=True).encode("utf-8")
 
 
 #: Parse flags that mean only part of the document's text was kept.
@@ -453,20 +462,18 @@ def upload(
     conversation_id: str,
     file_bytes: bytes,
     filename: str,
-    parsed: ParsedDocument,
+    parse_result: ParseResult,
     admit_retrieval: Callable[[], None] | None = None,
     registrar: FileRegistrar | None = None,
 ) -> DocumentRef:
     """Store an upload that has already been parsed. Returns the reference.
 
-    The parse itself happened elsewhere, through the :class:`DocumentParser` port
-    (:func:`persona_api.services.document_parsing.parse_untrusted_document`), so this
+    The parse itself happened elsewhere, through the :class:`DocumentParser` port, so this
     function never reads the untrusted bytes as a document. It decides how the text is
-    used and persists the original, the extracted text, the page images of a scanned
-    PDF and the sidecars, all through the storage backend, and only after the parse
-    succeeded. A retrieval document is NOT indexed here: it is stored ``pending`` and
-    the caller schedules the background index job (D-FV0-31, third security review:
-    embedding inside the request had no bound).
+    used and persists the original, the extracted text and the sidecars, all through the
+    storage backend, and only after the parse succeeded. A retrieval document is NOT
+    indexed here: it is stored ``pending`` and the caller schedules the background index job
+    (D-FV0-31, third security review: embedding inside the request had no bound).
 
     Args:
         file_storage: The storage backend.
@@ -475,7 +482,7 @@ def upload(
         conversation_id: The conversation scope for the document attachment.
         file_bytes: The raw uploaded bytes (persisted as the original).
         filename: The uploaded filename (no path components).
-        parsed: What the parse of these bytes returned.
+        parse_result: What the parse of these bytes returned.
         admit_retrieval: Called before anything is stored when the document will be
             indexed (retrieval); it raises to refuse the upload (the owner's index
             backlog is full, fourth review finding 1).
@@ -486,16 +493,17 @@ def upload(
             the document, so a listed document always has its file.
 
     Returns:
-        :class:`DocumentRef` with the strategy and metadata. A scanned PDF returns like
-        any other document: its pages are carried on ``images`` with
-        ``strategy=VISION_HANDOFF`` (Spec 13's PDF contract).
+        :class:`DocumentRef` with the strategy and metadata.
 
     Raises:
         DocumentTooLargeError, UnsupportedFormatError: As :func:`validate_upload`.
+        DocumentTooLongError: The document holds more than is read of one document.
+            Nothing of it is stored.
+
+    When it cannot be stored, the part that was stored is removed and the error is raised.
     """
     extension = validate_upload(file_bytes=file_bytes, filename=filename)
     filename = upload_name(filename) or filename  # validated: it has a name
-    parse_result = parsed.parse_result
 
     doc_ref = _make_doc_ref(filename)
     prefix = conversation_documents_prefix(owner_id, persona_id, conversation_id)
@@ -506,19 +514,6 @@ def upload(
     if ingest_result.strategy == IngestStrategy.RETRIEVAL and admit_retrieval is not None:
         admit_retrieval()
 
-    images: tuple[ImageContent, ...] = ()
-    if ingest_result.strategy == IngestStrategy.VISION_HANDOFF_REQUIRED:
-        # T21 vision handoff: persist the rendered pages through the backend and carry
-        # them as ImageContent references (Spec 13 option (c): workspace_path only).
-        images = _persist_page_images(
-            file_storage=file_storage,
-            base_key=conversation_documents_prefix(owner_id, persona_id, conversation_id),
-            doc_ref=doc_ref,
-            page_images=parsed.page_images,
-        )
-        ingest_result = ingest_result.model_copy(update={"strategy": IngestStrategy.VISION_HANDOFF})
-
-    stores_text = ingest_result.strategy in (IngestStrategy.WHOLE_INJECT, IngestStrategy.RETRIEVAL)
     if ingest_result.strategy == IngestStrategy.RETRIEVAL:
         index_state: IndexState = "pending"
         chunks_indexed: int | None = 0
@@ -533,51 +528,60 @@ def upload(
         strategy=ingest_result.strategy,
         token_count=ingest_result.token_count,
         page_count=parse_result.page_count,
+        pages_without_text=parse_result.pages_without_text,
         sheet_names=parse_result.sheet_names,
         size_bytes=parse_result.size_bytes,
-        images=images,
-        text_stored=stores_text,
+        text_stored=True,
         text_partial=bool(_PARTIAL_FLAGS.intersection(parse_result.flags)),
         index_state=index_state,
         chunks_indexed=chunks_indexed,
     )
 
-    # R5-D-4: durable writes through the backend (local byte-identical / S3 object),
-    # AFTER a successful parse so a bad upload never persists.
-    file_storage.put(key, file_bytes)
-    if stores_text:
+    try:
+        # R5-D-4: durable writes through the backend (local byte-identical / S3 object),
+        # AFTER a successful parse so a bad upload never persists.
+        file_storage.put(key, file_bytes)
         # D-FV0-31: keep the text the worker extracted, so every later turn (and the
         # index) reads it instead of parsing the untrusted original again. Written
         # before the ``.meta.json`` that lists the document, so a listed document has
         # its text.
         _store_text(file_storage, key, parse_result.sections)
-    if registrar is not None:
-        registrar.register_new(
-            file_bytes,
-            name=_safe_filename(filename),
-            origin="uploaded",
-            source="user",
-            actor=owner_id,
-            conversation_id=conversation_id,
-            document_ref=doc_ref,
+        if registrar is not None:
+            registrar.register_new(
+                file_bytes,
+                name=_safe_filename(filename),
+                origin="uploaded",
+                source="user",
+                actor=owner_id,
+                conversation_id=conversation_id,
+                document_ref=doc_ref,
+            )
+        # The ``.meta.json`` DocumentRef sidecar: a SIBLING object (list works on S3).
+        file_storage.put(f"{key}{SPEC_14_SIDECAR_SUFFIX}", ref.to_sidecar())
+        # Spec 35: ALSO register the upload as a conversation ARTIFACT via the distinct
+        # ``.f5.json`` sidecar so it surfaces in the unified Files viewer; routed as a
+        # sibling object through the SAME backend.
+        write_sidecar(
+            file_storage,
+            key,
+            WorkspaceArtifactMetadata(
+                source="upload",
+                type="doc",
+                producing_spec="14",
+                conversation_id=conversation_id,
+                created_at=utcnow(),
+                original_name=_safe_filename(filename),
+            ),
         )
-    # The ``.meta.json`` DocumentRef sidecar — a SIBLING object (list works on S3).
-    file_storage.put(f"{key}{SPEC_14_SIDECAR_SUFFIX}", ref.model_dump_json().encode("utf-8"))
-    # Spec 35: ALSO register the upload as a conversation ARTIFACT via the distinct
-    # ``.f5.json`` sidecar so it surfaces in the unified Files viewer; routed as a
-    # sibling object through the SAME backend.
-    write_sidecar(
-        file_storage,
-        key,
-        WorkspaceArtifactMetadata(
-            source="upload",
-            type="doc",
-            producing_spec="14",
-            conversation_id=conversation_id,
-            created_at=utcnow(),
-            original_name=_safe_filename(filename),
-        ),
-    )
+    except Exception:
+        # Part of it can be stored by now, and no list shows it.
+        try:
+            if registrar is not None:
+                registrar.forget_document(conversation_id, doc_ref)
+            _delete_meta_first(file_storage, _document_keys(file_storage, prefix, doc_ref))
+        except Exception:  # noqa: BLE001 - the first error is the one to raise
+            _log.exception("a document that was not stored left something behind", ref=doc_ref)
+        raise
 
     _log.info(
         "document uploaded persona={} conv={} ref={} strategy={} tokens={}",
@@ -608,11 +612,10 @@ def rewrite_after_edit(  # noqa: PLR0913 - the document, and the version that re
     """Make an edited document's directory its new head's (Spec FV0 T11, re-plan 2(a), 2(c)).
 
     In this order, all through the storage backend: the working copy; the extracted text
-    the worker re-extracted (``.text.json``); the scanned pages, removed (U4: an edit
-    invalidates them, so they are never shown stale; the document reads as scanned
-    pages that cannot be seen here); the index, restarted (the older versions' chunks
-    deleted, and the progress ``pending`` for this version, or removed when the document
-    is now whole); then the ``.meta.json``, with ``file_id``, ``file_version``, the
+    the worker re-extracted (``.text.json``); what an earlier version stored of the old
+    text and pages, removed (U4: an edit makes them stale); the index, restarted (the older
+    versions' chunks deleted, and the progress ``pending`` for this version, or removed when
+    the document is now whole); then the ``.meta.json``, with ``file_id``, ``file_version``, the
     strategy decided again from the new text, and the parts the new text makes. The
     caller holds the document's index fence and checks after this that the file still
     exists (the resurrection guard).
@@ -639,7 +642,6 @@ def rewrite_after_edit(  # noqa: PLR0913 - the document, and the version that re
     written = [key]
     file_storage.put(key, file_bytes, content_type=media_type)
     update: dict[str, Any] = {
-        "images": (),
         "file_id": file_id,
         "file_version": file_version,
         "size_bytes": len(file_bytes),
@@ -650,18 +652,14 @@ def rewrite_after_edit(  # noqa: PLR0913 - the document, and the version that re
         update["text_stored"] = False
     else:
         ingest = decide_strategy(parse_result, doc_ref=doc_ref)
-        strategy = (
-            IngestStrategy.VISION_HANDOFF
-            if ingest.strategy == IngestStrategy.VISION_HANDOFF_REQUIRED
-            else ingest.strategy
-        )
-        retrieval = strategy == IngestStrategy.RETRIEVAL
+        retrieval = ingest.strategy == IngestStrategy.RETRIEVAL
         update |= {
-            "strategy": strategy,
+            "strategy": ingest.strategy,
             "token_count": ingest.token_count,
             "page_count": parse_result.page_count,
+            "pages_without_text": parse_result.pages_without_text,
             "sheet_names": parse_result.sheet_names,
-            "text_stored": strategy in (IngestStrategy.WHOLE_INJECT, IngestStrategy.RETRIEVAL),
+            "text_stored": True,
             "text_partial": bool(_PARTIAL_FLAGS.intersection(parse_result.flags)),
             "index_state": "pending" if retrieval else "not_needed",
             "chunks_indexed": 0 if retrieval else None,
@@ -674,6 +672,7 @@ def rewrite_after_edit(  # noqa: PLR0913 - the document, and the version that re
         written.append(text_key)
     else:
         file_storage.delete(text_key)
+    file_storage.delete(f"{key}{_FORMER_TEXT_SUFFIX}")
     prefix = conversation_documents_prefix(owner_id, persona_id, conversation_id)
     page = re.compile(re.escape(doc_ref) + r"\.page-\d{4}\.png")
     for obj in list(file_storage.list(prefix)):
@@ -692,7 +691,7 @@ def rewrite_after_edit(  # noqa: PLR0913 - the document, and the version that re
     else:
         file_storage.delete(progress_key)
     meta_key = f"{key}{SPEC_14_SIDECAR_SUFFIX}"
-    file_storage.put(meta_key, new.model_dump_json().encode("utf-8"))
+    file_storage.put(meta_key, new.to_sidecar())
     written.append(meta_key)
     return new, written
 
@@ -797,12 +796,85 @@ def write_index_progress(
     )
 
 
-def staged_document_names(*, file_storage: FileStorage, owner_id: str, persona_id: str) -> set[str]:
-    """The names a turn stages documents under, ``uploads/<filename>``, for every
-    conversation of the persona (``chat_service._resolve_turn_documents``): read from the
-    documents' ``.meta.json``. The staged copy is never a file (D-FV0-02)."""
+def staged_documents_folder(conversation_id: str) -> str:
+    """The persona-relative folder one conversation's documents are staged in for the file tools.
+
+    One folder per conversation, so two conversations with the same file name do not
+    share a copy, and each copy can be removed with its own document.
+    """
+    return f"uploads/{require_path_segment(conversation_id, what='conversation id')}"
+
+
+def staged_document_path(conversation_id: str, filename: str) -> str | None:
+    """Where a document named ``filename`` is staged, or ``None`` if the name is no name.
+
+    Staging (chat_service) and removal both ask here. The stored name is reduced to its
+    last part again: a document recorded before uploads did that can still carry a path.
+    """
+    name = upload_name(filename)
+    return None if name is None else f"{staged_documents_folder(conversation_id)}/{name}"
+
+
+def staged_copies(
+    *, file_storage: FileStorage, owner_id: str, persona_id: str, conversation_id: str
+) -> dict[str, str]:
+    """Where each attached document of a conversation is staged, and the ``doc_ref`` it is of.
+
+    Of two documents with the same name the later one has the copy, as in staging. Empty for
+    a ``conversation_id`` that cannot be one (it can come from a folder the persona made).
+    """
+    copies: dict[str, str] = {}
+    try:
+        for ref in list_for_conversation(
+            file_storage=file_storage,
+            owner_id=owner_id,
+            persona_id=persona_id,
+            conversation_id=conversation_id,
+        ):
+            path = staged_document_path(conversation_id, ref.filename)
+            if path is not None:
+                copies[path] = ref.doc_ref
+    except SandboxViolationError:
+        return {}
+    return copies
+
+
+def is_staged_copy(*, file_storage: FileStorage, owner_id: str, persona_id: str, ref: str) -> bool:
+    """Whether the persona-relative ``ref`` is a document's copy, staged for the file tools.
+
+    A copy is never a file of its own (D-FV0-02): it is rewritten each turn. Besides the
+    place a turn stages to now, ``uploads/<name>`` counts, where earlier versions staged:
+    there only a file with exactly the bytes of a document of that name, and without an
+    ``.f5.json``, is one (as in :func:`_older_copy`).
+    """
+    parts = PurePosixPath(ref).parts
+    if not parts or parts[0] != "uploads":
+        return False
+    if len(parts) == 3:  # noqa: PLR2004 - uploads/<conversation>/<name>
+        return ref in staged_copies(
+            file_storage=file_storage,
+            owner_id=owner_id,
+            persona_id=persona_id,
+            conversation_id=parts[1],
+        )
+    key = persona_key(owner_id, persona_id, ref)
+    if len(parts) != 2 or file_storage.exists(f"{key}{SIDECAR_SUFFIX}"):  # noqa: PLR2004
+        return False
+    data: bytes | None = None
+    for original_key, document in _persona_documents(file_storage, owner_id, persona_id):
+        if upload_name(document.filename) != parts[1]:
+            continue
+        data = file_storage.get(key) if data is None else data
+        if file_storage.exists(original_key) and file_storage.get(original_key) == data:
+            return True
+    return False
+
+
+def _persona_documents(
+    file_storage: FileStorage, owner_id: str, persona_id: str
+) -> Iterator[tuple[str, DocumentRef]]:
+    """Every document of every conversation of the persona, with its original's key."""
     prefix = persona_prefix(owner_id, persona_id) + "conversations/"
-    names: set[str] = set()
     for obj in file_storage.list(prefix):
         parts = obj.key[len(prefix) :].split("/")
         if len(parts) != 3 or parts[1] != DOCUMENT_DIR_NAME:  # noqa: PLR2004
@@ -813,94 +885,7 @@ def staged_document_names(*, file_storage: FileStorage, owner_id: str, persona_i
             ref = DocumentRef.model_validate_json(file_storage.get(obj.key).decode("utf-8"))
         except Exception:  # noqa: BLE001 - an unreadable .meta.json lists nothing
             continue
-        name = upload_name(ref.filename)  # the name the turn stages it under
-        if name is not None:
-            names.add(name)
-    return names
-
-
-def staged_copies(  # noqa: PLR0913 - the scope, and the document or the conversation
-    *,
-    file_storage: FileStorage,
-    rls_engine: Engine | None,
-    owner_id: str,
-    persona_id: str,
-    conversation_id: str,
-    doc_ref: str | None = None,
-) -> dict[str, set[str]]:
-    """Before a document (``doc_ref``) or every document of a conversation is deleted:
-    each name its copy is staged under for the tools (``uploads/<filename>``), with every
-    content hash the copy could hold, its working copy's and each version's (Review B
-    second pass, C-5). :func:`remove_staged_copies` takes this after the delete."""
-    from persona_api.services.file_version_store import (  # noqa: PLC0415 - no import cycle
-        PostgresFileVersionStore,
-    )
-
-    names: dict[str, str] = {}
-    copies: dict[str, set[str]] = {}
-    for ref in list_for_conversation(
-        file_storage=file_storage,
-        owner_id=owner_id,
-        persona_id=persona_id,
-        conversation_id=conversation_id,
-    ):
-        if doc_ref is not None and ref.doc_ref != doc_ref:
-            continue
-        staged = upload_name(ref.filename)  # the name the turn stages it under
-        if staged is None:
-            continue
-        names[ref.doc_ref] = staged
-        hashes = copies.setdefault(staged, set())
-        data = read_document_bytes(
-            file_storage=file_storage,
-            owner_id=owner_id,
-            persona_id=persona_id,
-            conversation_id=conversation_id,
-            ref=ref,
-        )
-        if data is not None:
-            hashes.add(_content_hash(data))
-    if rls_engine is not None:
-        store = PostgresFileVersionStore(rls_engine, owner_id)
-        for file_id in store.document_files(conversation_id, doc_ref):
-            name = names.get(store.get_file(file_id).document_ref or "")
-            if name is not None:
-                copies[name].update(v.content_hash for v in store.versions(file_id))
-    return copies
-
-
-def remove_staged_copies(
-    *, file_storage: FileStorage, owner_id: str, persona_id: str, copies: dict[str, set[str]]
-) -> list[str]:
-    """After the delete: remove each staged copy that no remaining document is staged
-    under and that holds bytes the deleted document had, so a deleted document never
-    comes back through it (Review B second pass, C-5). A file of the persona's own at
-    that name, with other bytes, stays. Returns the refs removed."""
-    from persona.files.paths import NonCanonicalRefError, canonical_ref  # noqa: PLC0415
-
-    remaining = staged_document_names(
-        file_storage=file_storage, owner_id=owner_id, persona_id=persona_id
-    )
-    removed: list[str] = []
-    for name, hashes in sorted(copies.items()):
-        if name in remaining or not hashes:
-            continue
-        ref = f"uploads/{name}"
-        try:
-            canonical_ref(ref)
-        except NonCanonicalRefError:
-            continue
-        if ref.count("/") != 1:
-            continue
-        key = persona_key(owner_id, persona_id, ref)
-        try:
-            data = file_storage.get(key)
-        except Exception:  # noqa: BLE001 - no copy there (never staged, or already gone)
-            continue
-        if _content_hash(data) in hashes:
-            file_storage.delete(key)
-            removed.append(ref)
-    return removed
+        yield obj.key[: -len(SPEC_14_SIDECAR_SUFFIX)], ref
 
 
 def _content_hash(data: bytes) -> str:
@@ -1072,6 +1057,7 @@ async def build_document_context(
                 title=ref.title,
                 format=ref.format,
                 page_count=ref.page_count,
+                pages_without_text=ref.pages_without_text,
                 sheet_names=ref.sheet_names,
                 size_bytes=ref.size_bytes,
                 note=document_note(ref),
@@ -1134,6 +1120,7 @@ async def build_document_context(
         whole_inject_docs=tuple(whole_inject),
         retrieved_chunks=tuple(retrieved),
         attached_documents=tuple(descriptors),
+        files_folder=staged_documents_folder(conversation_id),
     )
 
 
@@ -1191,7 +1178,7 @@ async def get_document_text(
         path = Path(scratch) / f"document{Path(name).suffix.lower()}"
         await asyncio.to_thread(path.write_bytes, data)
         try:
-            parsed = await parser.parse(path, render_dir=None, owner_id=owner_id, purpose="reparse")
+            parsed = await parser.parse(path, owner_id=owner_id, purpose="reparse")
         except Exception as exc:  # noqa: BLE001 (every failure becomes a stated gap)
             reason = (exc.context.get("reason") if isinstance(exc, PersonaError) else None) or type(
                 exc
@@ -1202,9 +1189,9 @@ async def get_document_text(
         _backfill_text,
         file_storage=file_storage,
         original_key=f"{prefix}/{name}",
-        sections=parsed.parse_result.sections,
+        sections=parsed.sections,
     )
-    return parsed.parse_result.full_text
+    return parsed.full_text
 
 
 def _store_text(
@@ -1239,8 +1226,9 @@ def _backfill_text(
 def _stored_full_text(payload: object) -> str | None:
     """The joined text of a text sidecar's payload; ``None`` when it is not one.
 
-    Version 2 holds sections, joined as :attr:`ParseResult.full_text` joins them;
-    version 1 held the joined text itself.
+    Version 2 holds sections, joined as :attr:`ParseResult.full_text` joins them; version 1
+    held the joined text itself, and so does what an earlier version stored
+    (:data:`_FORMER_TEXT_SUFFIX`).
     """
     if not isinstance(payload, dict):
         return None
@@ -1254,7 +1242,7 @@ def _stored_full_text(payload: object) -> str | None:
             if text.strip():
                 texts.append(text)
         return "\n\n".join(texts)
-    text = payload.get("full_text")
+    text = payload.get("full_text", payload.get("text"))
     return text if isinstance(text, str) else None
 
 
@@ -1273,9 +1261,9 @@ def _original_name(ref: DocumentRef) -> str | None:
 def _document_file_names(doc_ref: str) -> re.Pattern[str]:
     """Every name a document's files can have, exactly, and no other document's.
 
-    The original ``{doc_ref}.<ext>``, its ``.meta.json``, ``.f5.json``, ``.text.json`` and
-    ``.index.json`` sidecars, and its ``{doc_ref}.page-NNNN.png`` pages (finding 9: a name
-    that merely contains ``.page-`` is not a page).
+    The original ``{doc_ref}.<ext>``, its ``.meta.json``, ``.f5.json``, ``.text.json``,
+    ``.text.f5.json`` and ``.index.json`` sidecars, and its ``{doc_ref}.page-NNNN.png``
+    pages (finding 9: a name that merely contains ``.page-`` is not a page).
 
     For a ``doc_ref`` of :func:`is_doc_ref_shape`, no other document's name matches.
     Another document's ref ``d`` also ends in ``-`` and eight hex digits. If ``d``
@@ -1291,6 +1279,7 @@ def _document_file_names(doc_ref: str) -> re.Pattern[str]:
             SPEC_14_SIDECAR_SUFFIX,
             SIDECAR_SUFFIX,
             DOCUMENT_TEXT_SIDECAR_SUFFIX,
+            _FORMER_TEXT_SUFFIX,
             DOCUMENT_INDEX_SIDECAR_SUFFIX,
         )
     )
@@ -1314,13 +1303,11 @@ def _load_document_text(
     names = {obj.key.rsplit("/", 1)[-1] for obj in file_storage.list(prefix)}
     if original is None or original not in names:
         return None, None
-    if f"{original}{DOCUMENT_TEXT_SIDECAR_SUFFIX}" in names:
+    for suffix in (DOCUMENT_TEXT_SIDECAR_SUFFIX, _FORMER_TEXT_SUFFIX):
+        if f"{original}{suffix}" not in names:
+            continue
         try:
-            payload = json.loads(
-                file_storage.get(f"{prefix}/{original}{DOCUMENT_TEXT_SIDECAR_SUFFIX}").decode(
-                    "utf-8"
-                )
-            )
+            payload = json.loads(file_storage.get(f"{prefix}/{original}{suffix}").decode("utf-8"))
         except (OSError, ValueError):
             payload = None
         text = _stored_full_text(payload)
@@ -1373,7 +1360,7 @@ def read_document_bytes(
         return None
 
 
-def remove_document(
+def remove_document(  # noqa: PLR0913 - the document, and every place it is kept in
     *,
     file_storage: FileStorage,
     owner_id: str,
@@ -1381,12 +1368,17 @@ def remove_document(
     conversation_id: str,
     doc_ref: str,
     document_store: DocumentStore,
+    workspace_root: Path | None = None,
+    rls_engine: Engine | None = None,
 ) -> None:
-    """Remove a single document — workspace files + DocumentStore chunks.
+    """Remove a single document: the tools' copy, its chunks, its file and its objects.
 
-    Idempotent: removing a non-existent ref is a no-op. Only this document's files go:
+    Idempotent: removing a non-existent ref is a no-op. Only this document's objects go:
     each is matched by its exact name (:func:`_document_file_names`), never by a
     ``{doc_ref}.`` prefix, which another upload's name could share (finding 8).
+
+    What can fail goes first, so that a failed delete leaves the document listed, to be
+    deleted again: the tools' copies, then the chunks.
 
     Args:
         file_storage: The storage backend.
@@ -1394,9 +1386,16 @@ def remove_document(
         persona_id: Persona scope.
         conversation_id: Conversation scope.
         doc_ref: Document reference to remove.
-        document_store: The conversation-scoped store — its chunks for
-            this ``doc_ref`` are removed via the 4-component
-            chunk-ID prefix-match (D-14-X-document-chunk-id).
+        document_store: The conversation-scoped store: its chunks for this ``doc_ref`` are
+            removed via the 4-component chunk-ID prefix-match (D-14-X-document-chunk-id).
+        workspace_root: Where the file tools' copy was staged. ``None`` only where no
+            file tools run (CLI, tests), so there is no copy.
+        rls_engine: The document's file and all its versions go too (Spec FV0 T9b), before
+            its objects: an edit that lands meanwhile then finds its file gone and removes
+            what it wrote. ``None`` where the caller has done that, or there are no files.
+
+    Raises:
+        OSError: a copy could not be removed. Nothing else is gone then.
     """
     prefix = conversation_documents_prefix(owner_id, persona_id, conversation_id)
     if not is_doc_ref_shape(doc_ref):
@@ -1404,23 +1403,31 @@ def remove_document(
         # document's file (``x.txt.meta`` names ``x.txt.meta.json``).
         document_store.delete_document(conversation_id, doc_ref)
         return
-    names = _document_file_names(doc_ref)
-
-    def _matching() -> list[str]:
-        keys = []
-        for obj in file_storage.list(prefix):
-            relative = obj.key[len(prefix) + 1 :] if obj.key.startswith(f"{prefix}/") else ""
-            if names.fullmatch(relative):
-                keys.append(obj.key)
-        return keys
-
-    _delete_meta_first(file_storage, _matching())
+    _remove_staged_copies(
+        file_storage=file_storage,
+        workspace_root=workspace_root,
+        rls_engine=rls_engine,
+        owner_id=owner_id,
+        persona_id=persona_id,
+        conversation_id=conversation_id,
+        doc_ref=doc_ref,
+    )
     document_store.delete_document(conversation_id, doc_ref)
-    # Fourth review finding 9: an index slice that wrote its ``.index.json`` after the
-    # listing above, but checked for the ``.meta.json`` before it went, leaves that file
-    # behind; a second pass, after the ``.meta.json`` is gone, takes it. A slice that
-    # writes after that sees the document gone and removes its own file.
-    for key in _matching():
+    _delete_files(
+        file_storage=file_storage,
+        rls_engine=rls_engine,
+        owner_id=owner_id,
+        persona_id=persona_id,
+        conversation_id=conversation_id,
+        doc_ref=doc_ref,
+    )
+    _delete_meta_first(file_storage, _document_keys(file_storage, prefix, doc_ref))
+    # An index slice that ran meanwhile checked for the ``.meta.json`` before it went. The
+    # chunks it wrote go now, and so does the ``.index.json`` it wrote after the listing
+    # above (fourth review finding 9). A slice that writes after this sees the document
+    # gone and removes its own.
+    document_store.delete_document(conversation_id, doc_ref)
+    for key in _document_keys(file_storage, prefix, doc_ref):
         file_storage.delete(key)
 
 
@@ -1431,23 +1438,77 @@ def remove_all_for_conversation(
     persona_id: str,
     conversation_id: str,
     document_store: DocumentStore,
+    workspace_root: Path | None = None,
+    rls_engine: Engine | None = None,
 ) -> None:
-    """Cascade-delete helper — removes every document for a conversation.
+    """Cascade-delete helper: removes every document for a conversation.
 
     **T19 reuses this helper** when a conversation is deleted (per
-    D-14-X-cascade-coordination — co-landing with Spec 13's T12 in one
+    D-14-X-cascade-coordination: co-landing with Spec 13's T12 in one
     DELETE-handler refactor). Removes the entire
     ``persona_{id}/conversations/{conv}/documents/`` sub-tree from the
     workspace AND wipes the :class:`DocumentStore` chunks for the
-    conversation.
+    conversation, the documents' files, and the copies staged for the file tools
+    (``workspace_root`` and ``rls_engine``, and the order, as in :func:`remove_document`).
 
     Idempotent: removing an empty / non-existent set is a no-op.
     """
+    _remove_staged_copies(
+        file_storage=file_storage,
+        workspace_root=workspace_root,
+        rls_engine=rls_engine,
+        owner_id=owner_id,
+        persona_id=persona_id,
+        conversation_id=conversation_id,
+    )
+    document_store.delete(conversation_id)
+    _delete_files(
+        file_storage=file_storage,
+        rls_engine=rls_engine,
+        owner_id=owner_id,
+        persona_id=persona_id,
+        conversation_id=conversation_id,
+    )
     prefix = conversation_documents_prefix(owner_id, persona_id, conversation_id)
     _delete_meta_first(file_storage, [obj.key for obj in file_storage.list(prefix)])
-    document_store.delete(conversation_id)
-    for obj in file_storage.list(prefix):  # the second pass, as in remove_document
+    document_store.delete(conversation_id)  # the second pass, as in remove_document
+    for obj in file_storage.list(prefix):
         file_storage.delete(obj.key)
+
+
+def _document_keys(file_storage: FileStorage, prefix: str, doc_ref: str) -> list[str]:
+    """The keys of everything stored of one document under ``prefix``, by exact name."""
+    names = _document_file_names(doc_ref)
+    keys = []
+    for obj in file_storage.list(prefix):
+        relative = obj.key[len(prefix) + 1 :] if obj.key.startswith(f"{prefix}/") else ""
+        if names.fullmatch(relative):
+            keys.append(obj.key)
+    return keys
+
+
+def _delete_files(
+    *,
+    file_storage: FileStorage,
+    rls_engine: Engine | None,
+    owner_id: str,
+    persona_id: str,
+    conversation_id: str,
+    doc_ref: str | None = None,
+) -> None:
+    """Delete the files of the conversation's documents (or of one), every version."""
+    if rls_engine is None:
+        return
+    from persona_api.services import file_lifecycle  # noqa: PLC0415 - no import cycle
+
+    file_lifecycle.delete_document_files(
+        rls_engine=rls_engine,
+        file_storage=file_storage,
+        owner_id=owner_id,
+        persona_id=persona_id,
+        conversation_id=conversation_id,
+        doc_ref=doc_ref,
+    )
 
 
 def _delete_meta_first(file_storage: FileStorage, keys: list[str]) -> None:
@@ -1460,64 +1521,110 @@ def _delete_meta_first(file_storage: FileStorage, keys: list[str]) -> None:
         file_storage.delete(key)
 
 
-def _persist_page_images(
+def _remove_staged_copies(
     *,
     file_storage: FileStorage,
-    base_key: str,
-    doc_ref: str,
-    page_images: tuple[Path, ...],
-) -> tuple[ImageContent, ...]:
-    """Persist rendered page PNGs as ``{doc_ref}.page-NNNN.png`` beside the document.
+    workspace_root: Path | None,
+    rls_engine: Engine | None,
+    owner_id: str,
+    persona_id: str,
+    conversation_id: str,
+    doc_ref: str | None = None,
+) -> None:
+    """Delete the file tools' copies of a conversation's documents (or of ``doc_ref`` only).
 
-    The page number comes from the rendered file's name (``page-NNNN.png``), so a page
-    the renderer skipped leaves a gap rather than renumbering the rest. Every page is
-    read and checked (:func:`_read_page_image`) before any is stored, so a refused page
-    leaves nothing behind.
-    """
-    pages = [(page.stem.rsplit("-", 1)[-1], _read_page_image(page)) for page in page_images]
-    images: list[ImageContent] = []
-    for number, data in pages:
-        page_key = f"{base_key}/{doc_ref}.page-{number}.png"
-        # R5-D-4: persist through the backend (local byte-identical / S3 object).
-        file_storage.put(page_key, data, content_type="image/png")
-        images.append(ImageContent(workspace_path=page_key, media_type="image/png"))
-    return tuple(images)
-
-
-#: The first bytes of every PNG file.
-_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-
-
-def _read_page_image(page: Path) -> bytes:
-    """A page image the worker wrote, read as the api distrusts it (F5, second review).
-
-    The worker is untrusted once it has parsed a hostile file. Its page image is opened
-    without following a link in any path component, must be a regular file with exactly
-    one name (no hard link to a file the api's user can read), at most
-    :data:`MAX_PAGE_IMAGE_BYTES` (checked on the open descriptor), and must start with
-    the PNG signature.
+    Only the exact paths staging writes are deleted, never the folder: the persona can
+    keep its own files beside them. The copy an earlier version staged is deleted too
+    (:func:`_older_copy`). Runs BEFORE the documents are removed, because their
+    sidecars hold the names, so a failure here can be retried.
 
     Raises:
-        CorruptDocumentError: The page fails any of those checks.
+        OSError: a copy could not be removed.
     """
-    from persona.sandbox._produced_io import read_produced_file  # noqa: PLC0415
-    from persona.sandbox.errors import SandboxError  # noqa: PLC0415
+    if workspace_root is None:
+        return
+    root = persona_root(workspace_root, owner_id, persona_id)
+    for ref in list_for_conversation(
+        file_storage=file_storage,
+        owner_id=owner_id,
+        persona_id=persona_id,
+        conversation_id=conversation_id,
+    ):
+        path = staged_document_path(conversation_id, ref.filename)
+        if path is None or (doc_ref is not None and ref.doc_ref != doc_ref):
+            continue
+        try:
+            target = resolve_sandbox_path(root, path)
+        except SandboxViolationError:
+            continue  # a name the staging refused too, so there is no copy
+        _delete_copy(target, root=root)
+        original = read_document_bytes(
+            file_storage=file_storage,
+            owner_id=owner_id,
+            persona_id=persona_id,
+            conversation_id=conversation_id,
+            ref=ref,
+        )
+        # An edited document's copy can be of any version it had.
+        known = {_content_hash(original)} if original is not None else set()
+        known |= _version_hashes(rls_engine, owner_id, conversation_id, ref.doc_ref)
+        older = _older_copy(root, ref.filename, known)
+        if older is not None:
+            _delete_copy(older, root=root)
 
+
+def _older_copy(root: Path, filename: str, known: set[str]) -> Path | None:
+    """The copy of a document at ``uploads/<name>``, where earlier versions staged it.
+
+    All conversations shared that folder, and the person's and the persona's files are in it
+    too. So only a file with exactly the document's bytes (``known`` has their hashes) is the
+    copy, and only without an
+    ``.f5.json`` sidecar: staging wrote none, and a file listed as somebody's own has one.
+    """
+    name = upload_name(filename)
+    if name is None or not known:
+        return None
     try:
-        data = read_produced_file(
-            page.parent, page.name, session_id="document-render", cap_bytes=MAX_PAGE_IMAGE_BYTES
-        )
-    except (SandboxError, OSError) as exc:
-        msg = "a rendered page could not be read safely"
-        raise CorruptDocumentError(
-            msg, context={"format": "pdf", "reason": "parse_limit", "limit": "page_image"}
-        ) from exc
-    if not data.startswith(_PNG_SIGNATURE):
-        msg = "a rendered page is not a PNG image"
-        raise CorruptDocumentError(
-            msg, context={"format": "pdf", "reason": "parse_limit", "limit": "page_image"}
-        )
-    return data
+        target = resolve_sandbox_path(root, f"uploads/{name}")
+        sidecar = resolve_sandbox_path(root, f"uploads/{name}{SIDECAR_SUFFIX}")
+    except SandboxViolationError:
+        return None
+    # A link in the sidecar's place counts as none: the file list does not read one either.
+    if is_regular_file_nofollow(sidecar, root=root):
+        return None
+    if not is_regular_file_nofollow(target, root=root):
+        return None
+    return target if _content_hash(read_nofollow_bytes(target, root=root)) in known else None
+
+
+def _version_hashes(
+    rls_engine: Engine | None, owner_id: str, conversation_id: str, doc_ref: str
+) -> set[str]:
+    """The content hash of every version of the document's file."""
+    if rls_engine is None:
+        return set()
+    from persona_api.services.file_version_store import (  # noqa: PLC0415 - no import cycle
+        PostgresFileVersionStore,
+    )
+
+    store = PostgresFileVersionStore(rls_engine, owner_id)
+    return {
+        version.content_hash
+        for file_id in store.document_files(conversation_id, doc_ref)
+        for version in store.versions(file_id)
+    }
+
+
+def _delete_copy(target: Path, *, root: Path) -> None:
+    """Delete one copy, or raise ``OSError`` if the file is still there.
+
+    On Windows a file that is open in another program is not deleted, and that is reported
+    by the return value only.
+    """
+    if delete_regular_file_nofollow(target, root=root):
+        return
+    if is_regular_file_nofollow(target, root=root):
+        raise PermissionError("the file tools' copy could not be removed")
 
 
 # ----- helpers (private) -----------------------------------------------------
@@ -1561,10 +1668,10 @@ def upload_name(filename: str) -> str | None:
 
     Only the last part of what the client sent is kept, with either slash as a separator, so
     ``../../conversations/c2/documents/x.md`` is ``x.md``: the name is staged at
-    ``uploads/<name>`` (chat_service), where a path would land somewhere else inside the
-    persona's folder. Control characters are stripped, and a name longer than 120 characters
-    is shortened in its stem, so it keeps its extension (the format check reads it). Empty,
-    ``.`` and ``..`` are not names.
+    ``uploads/<conversation>/<name>`` (:func:`staged_document_path`), where a path would land
+    somewhere else inside the persona's folder. Control characters are stripped, and a name
+    longer than 120 characters is shortened in its stem, so it keeps its extension (the
+    format check reads it). Empty, ``.`` and ``..`` are not names.
     """
     last = filename.replace("\\", "/").rsplit("/", 1)[-1]
     cleaned = _strip_control(last)

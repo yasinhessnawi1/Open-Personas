@@ -84,7 +84,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar
 from persona.documents.chunker import ChunkCursor, iter_document_chunks
 from persona.documents.ingest import MAX_DOCUMENT_CHUNKS, IngestStrategy
 from persona.errors import (
-    JobDeferredError,
+    JobPostponedError,
     MemoryOwnerMissingError,
     PermanentJobError,
     PersonaError,
@@ -1042,7 +1042,7 @@ _BACKLOG_REMOVE_SQL = text(
 
 
 class PostgresIndexBacklog:
-    """The backlog in ``document_index_backlog`` (migration 075), in the owner's RLS scope."""
+    """The backlog in ``document_index_backlog`` (migration 078), in the owner's RLS scope."""
 
     def __init__(self, engine: Engine) -> None:
         self._engine = engine
@@ -1649,8 +1649,10 @@ class DocumentIndexHandler:
             # A lane pause, not this owner's failure: the same turn, later, at the same
             # attempt (fifth review F1).
             msg = "the document indexer is paused"
-            raise JobDeferredError(
-                msg, delay_seconds=INDEXER_PAUSE_SECONDS, context=dict(exc.context)
+            raise JobPostponedError(
+                msg,
+                until=datetime.now(UTC) + timedelta(seconds=INDEXER_PAUSE_SECONDS),
+                context=dict(exc.context),
             ) from exc
         except Exception as exc:
             if attempt >= max_attempts:

@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 from fastapi import APIRouter, Depends, HTTPException, Request
 from persona.errors import ScheduleNotFoundError, TaskNotFoundError
 from persona.logging import get_logger
-from persona.tasks import TaskState, format_micros, is_terminal
+from persona.tasks import TaskKind, TaskState, format_micros, is_terminal
 from persona.tasks.reader import IntrospectionStatus, project_task_state, summarise_task
 from persona.tasks.reports import (
     build_cancellation_summary,
@@ -35,9 +35,12 @@ from persona_api.approvals.budget import (
 from persona_api.auth import AuthenticatedUser, get_current_user
 from persona_api.db.engine import rls_connection
 from persona_api.db.models import audit_log as audit_log_t
+from persona_api.db.models import schedules as schedules_t
 from persona_api.db.models import task_checkpoints as checkpoints_t
+from persona_api.db.models import users as users_t
 from persona_api.errors import WorkBriefTooLongError
 from persona_api.jobs.queue import JobQueue
+from persona_api.routes._runtime_guard import task_leg_gate
 from persona_api.schedules.store import ScheduleStore
 from persona_api.schemas.requests import BudgetExtendRequest, TaskReplyRequest
 from persona_api.schemas.responses import (
@@ -61,8 +64,9 @@ from persona_api.services import (
     run_service,
     task_control_service,
 )
+from persona_api.services.background_limit import waiting_text
 from persona_api.tasks.continuation import TaskContinuation
-from persona_api.tasks.live_legs import has_starting_leg
+from persona_api.tasks.live_legs import has_starting_leg, held_leg_until
 from persona_api.tasks.reader import APITaskStateReader
 from persona_api.tasks.store import CheckpointStore, TaskStore
 from persona_api.textline import DETAIL_BUDGET, full_text, one_line
@@ -150,14 +154,46 @@ def _clean_list(values: Iterable[str]) -> list[str]:
     return [_clean(v) for v in values]
 
 
+def _shown_kinds(engine: Engine, owner_id: str, tasks: Iterable[Task]) -> dict[str, str]:
+    """The kind each task is shown with: with a schedule, whether that repeats (R9-094).
+
+    A task keeps the kind it was made with, but the person can edit its schedule: a booking for
+    one time changed to every day is no longer a one-off. In ONE query, like the stuck causes.
+    """
+    tasks = list(tasks)
+    schedule_ids = [t.schedule_id for t in tasks if t.schedule_id is not None]
+    repeats: dict[str, bool] = {}
+    if schedule_ids:
+        with rls_connection(engine, owner_id) as conn:
+            rows = conn.execute(
+                select(schedules_t.c.id, schedules_t.c.recurrence).where(
+                    schedules_t.c.owner_id == owner_id, schedules_t.c.id.in_(schedule_ids)
+                )
+            ).all()
+        repeats = {r.id: r.recurrence is not None for r in rows}
+    return {
+        t.id: (
+            (TaskKind.STANDING if repeats[t.schedule_id] else TaskKind.AD_HOC)
+            if t.schedule_id in repeats
+            else t.kind
+        ).value
+        for t in tasks
+    }
+
+
 def _summary(
-    task: Task, budget: BudgetEnforcer, owner_id: str, *, stuck_cause: str | None = None
+    task: Task,
+    budget: BudgetEnforcer,
+    owner_id: str,
+    *,
+    kind: str,
+    stuck_cause: str | None = None,
 ) -> TaskSummaryOut:
     return TaskSummaryOut(
         task_id=task.id,
         persona_id=task.persona_id,
         goal=task.contract.goal,
-        kind=task.kind.value,
+        kind=kind,
         status=summarise_task(task).status.value,
         paused=task.paused,
         spent_micros=task.ledger.total_micros,
@@ -187,6 +223,20 @@ def _stuck_causes(engine: Engine, owner_id: str, task_ids: list[str]) -> dict[st
             .order_by(checkpoints_t.c.task_id, checkpoints_t.c.checkpoint_seq.desc())
         ).all()
     return {r.task_id: r.cause for r in rows}
+
+
+def _waits_for_the_month(engine: Engine, owner_id: str, task: Task, *, now: datetime) -> str | None:
+    """The sentence for a task whose next step waits for the next month's share (R9-094)."""
+    if task.state is not TaskState.WAITING:
+        return None
+    until = held_leg_until(engine, owner_id, task.id, now=now)
+    if until is None:
+        return None
+    with rls_connection(engine, owner_id) as conn:
+        timezone = conn.execute(
+            select(users_t.c.timezone).where(users_t.c.id == owner_id)
+        ).scalar_one_or_none()
+    return waiting_text(until, timezone=timezone)
 
 
 def _schedule_cadence(
@@ -255,7 +305,10 @@ async def list_tasks(
     # the stuck subset carries a cause at list level (A6-D-5) — derived in ONE query, not N.
     stuck_ids = [t.id for t in tasks if summarise_task(t).status in _STUCK_STATUSES]
     causes = _stuck_causes(engine, user.id, stuck_ids)
-    return [_summary(t, budget, user.id, stuck_cause=causes.get(t.id)) for t in tasks]
+    kinds = _shown_kinds(engine, user.id, tasks)
+    return [
+        _summary(t, budget, user.id, kind=kinds[t.id], stuck_cause=causes.get(t.id)) for t in tasks
+    ]
 
 
 @router.get("/{task_id}", response_model=TaskDetailOut)
@@ -285,7 +338,7 @@ async def get_task(
         persona_id=task.persona_id,
         goal=contract.goal,
         scope=contract.scope,
-        kind=task.kind.value,
+        kind=_shown_kinds(engine, user.id, [task])[task.id],
         status=view.status.value,
         paused=task.paused,
         grants=[
@@ -318,7 +371,8 @@ async def get_task(
         progress=_clean_list(view.progress),
         next_step=_clean(view.next_step),
         open_questions=_clean_list(view.open_questions),
-        wait_reason=_clean_opt(view.wait_reason),
+        wait_reason=_waits_for_the_month(engine, user.id, task, now=now)
+        or _clean_opt(view.wait_reason),
         report=_report(task, checkpoint, now),
         checkpoints=[
             TaskCheckpointOut(
@@ -416,7 +470,9 @@ async def resume_task(
     # Spec W1 (R9-146, D-W1-30): the ONE resume every door shares. It clears the overlay AND
     # puts the next leg back on the worker from the salvaged head; the chat verb rides the
     # same function through ``TaskControlMutator``.
-    outcome = task_control_service.resume_task(engine, user.id, task, now=datetime.now(UTC))
+    outcome = task_control_service.resume_task(
+        engine, user.id, task, now=datetime.now(UTC), worker_gate=task_leg_gate(request)
+    )
     return _command_result(
         store.get(user.id, task_id),
         changed=outcome.changed,
@@ -470,7 +526,9 @@ async def pickup_task(
         task = store.get(user.id, task_id)
     except TaskNotFoundError as exc:
         raise HTTPException(status_code=404, detail="task not found") from exc
-    outcome = task_control_service.pickup_task(engine, user.id, task, now=datetime.now(UTC))
+    outcome = task_control_service.pickup_task(
+        engine, user.id, task, now=datetime.now(UTC), worker_gate=task_leg_gate(request)
+    )
     if outcome.changed:
         audit_service.record(engine=engine, user_id=user.id, action="task.pickup", target=task_id)
     return _command_result(
@@ -505,7 +563,12 @@ async def reply_to_task(
             context={"max_chars": str(MAX_REPLY_CHARS), "chars": str(len(reply))},
         )
     outcome = task_control_service.reply_to_task(
-        engine, user.id, task, reply, now=datetime.now(UTC)
+        engine,
+        user.id,
+        task,
+        reply,
+        now=datetime.now(UTC),
+        worker_gate=task_leg_gate(request),
     )
     if outcome.changed:
         audit_service.record(engine=engine, user_id=user.id, action="task.reply", target=task_id)
@@ -533,7 +596,9 @@ async def retry_task(
         task = store.get(user.id, task_id)
     except TaskNotFoundError as exc:
         raise HTTPException(status_code=404, detail="task not found") from exc
-    outcome = task_control_service.retry_task(engine, user.id, task, now=datetime.now(UTC))
+    outcome = task_control_service.retry_task(
+        engine, user.id, task, now=datetime.now(UTC), worker_gate=task_leg_gate(request)
+    )
     if outcome.successor is not None:
         audit_service.record(
             engine=engine, user_id=user.id, action="task.retry", target=outcome.successor.id
