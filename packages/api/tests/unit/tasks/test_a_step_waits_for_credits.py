@@ -18,6 +18,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from _community_ids import ids_by_default
 from persona.errors import CreditsExhaustedError
 from persona.jobs import JobRegistry, JobState
 from persona.schedules import (
@@ -72,34 +73,11 @@ _NOW = timedelta(minutes=1)  # what is due already
 _LATER = timedelta(minutes=6)  # past the five minutes a step waits
 
 
-def _ids_by_default(engine: Engine, *tables: str) -> None:
-    """Postgres gives these rows an id itself. The same here, so the real writes can run."""
-    with engine.begin() as conn:
-        for table in tables:
-            made_by = (
-                conn.exec_driver_sql(
-                    "SELECT sql FROM sqlite_master WHERE tbl_name = ? AND sql IS NOT NULL"
-                    " ORDER BY type DESC",  # the table, then its indexes
-                    (table,),
-                )
-                .scalars()
-                .all()
-            )
-            conn.exec_driver_sql(f"DROP TABLE {table}")
-            for sql in made_by:
-                conn.exec_driver_sql(
-                    sql.replace(
-                        "\tid TEXT NOT NULL",
-                        "\tid TEXT DEFAULT (lower(hex(randomblob(16)))) NOT NULL",
-                    )
-                )
-
-
 @pytest.fixture
 def engine(tmp_path: Path) -> Iterator[Engine]:
     eng = make_community_engine(tmp_path / "dry.db")
     create_community_schema(eng)
-    _ids_by_default(eng, "jobs", "notifications")
+    ids_by_default(eng, "jobs", "notifications")
     ensure_owner(eng, owner_id=_OWNER, email="d@example.com")
     with eng.begin() as conn:
         conn.execute(

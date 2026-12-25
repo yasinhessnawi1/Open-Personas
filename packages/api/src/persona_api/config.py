@@ -280,6 +280,12 @@ class APIConfig(BaseSettings):
     billing_stripe_enabled: bool = Field(
         default=False, validation_alias="PERSONA_BILLING_STRIPE_ENABLED"
     )
+    # R9-094: background work (routines, memory, event watches, a persona that speaks first)
+    # may use half of a month's credits, then it pauses until the next month. Off by default
+    # until it is tested, and only in the cloud edition: self-hosted has no credits to limit.
+    background_limit_enabled: bool = Field(
+        default=False, validation_alias="PERSONA_BACKGROUND_LIMIT_ENABLED"
+    )
     stripe_secret_key: str = Field(default="", validation_alias="PERSONA_STRIPE_SECRET_KEY")
     stripe_webhook_secret: str = Field(default="", validation_alias="PERSONA_STRIPE_WEBHOOK_SECRET")
     # R9-284 T9 (D-R9-284-account-erase): how long an erased account's paid billing rows are

@@ -24,10 +24,19 @@ from persona_api.editions.owner_resolver import (
 )
 
 if TYPE_CHECKING:
+    from sqlalchemy import Engine
+
     from persona_api.billing import StripeGateway
     from persona_api.config import APIConfig
+    from persona_api.realtime.channel import UserEventChannel
+    from persona_api.services.background_limit import MayStart
 
-__all__ = ["build_credits_policy", "build_owner_resolver", "build_stripe_gateway"]
+__all__ = [
+    "build_background_gate",
+    "build_credits_policy",
+    "build_owner_resolver",
+    "build_stripe_gateway",
+]
 
 _log = get_logger("api.editions.factory")
 
@@ -51,6 +60,25 @@ def build_credits_policy(config: APIConfig) -> CreditsPolicy:
     if config.edition is Edition.cloud:
         return MeteredCreditsPolicy(daily_cap=config.credits_max_per_day)
     return UnlimitedCreditsPolicy()
+
+
+def build_background_gate(
+    config: APIConfig, *, rls_engine: Engine, event_channel: UserEventChannel | None = None
+) -> MayStart:
+    """What every start of background work asks first (R9-094).
+
+    The limit exists in the cloud edition with ``PERSONA_BACKGROUND_LIMIT_ENABLED`` on.
+    Anywhere else the answer is always yes, and nothing is read or written for it.
+    """
+    # Here and not above: the services import the credits policy of this package.
+    from persona_api.services.background_limit import (  # noqa: PLC0415
+        BackgroundGate,
+        always_open,
+    )
+
+    if config.edition is Edition.cloud and config.background_limit_enabled:
+        return BackgroundGate(rls_engine, event_channel=event_channel).may_start
+    return always_open
 
 
 def build_stripe_gateway(config: APIConfig) -> StripeGateway | None:
