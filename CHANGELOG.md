@@ -22,6 +22,7 @@ Per-spec entries are added by the close-out phase of each spec.
   does (or call it, and write the batch it returns in one operation).
 
 ### Added
+- **A Privacy Policy and Terms of Service for the hosted service.** `/legal/privacy` and `/legal/terms` render the two documents from one content module each (`packages/web/src/content/legal/`). The sign-up line already pointed at those paths and now lands on real pages; the account menu links both in the cloud edition. `MAINTAINING.md` next to the text lists the code and decisions each section depends on, and `pnpm check:copy` gates the text like the message catalogue. A fact only the owner can give stays a visible `[[OWNER: ...]]` placeholder until supplied.
 - **A persona has a 3D hologram, made from who it is.** A new persona gets its own figure, designed
   from its identity: a lighthouse for a lighthouse keeper, an owl for a night tutor. Make another at
   any time, or pick a person, a robot, an oak or a star. It is drawn live on your device in the
