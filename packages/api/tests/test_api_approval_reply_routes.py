@@ -10,6 +10,7 @@ model are stand-ins.
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
@@ -32,6 +33,7 @@ from persona_api.approvals import ApprovalStore, ExecutedAction
 from persona_api.config import Edition
 from persona_api.db.models import approval_proposals as proposals_t
 from persona_api.jobs.queue import JobQueue
+from persona_api.services import origination_adapters
 from persona_api.services.approval_resolution_service import ApprovalResolutionService
 from sqlalchemy import update
 
@@ -229,21 +231,29 @@ def test_an_ordinary_message_after_the_second_question_is_no_refusal(
     assert _record(chat, proposal_id) == (ProposalStatus.PENDING, ["no, wait"])
 
 
-def test_a_yes_answers_the_question_asked_last(
-    chat: Chat, persona_id: str, action: _Action
-) -> None:
-    """Two tasks of one chat wait for a yes."""
-    first = ask_approval(chat, persona_id, do="Send the invoice to Ola")
-    second = ask_approval(chat, persona_id)
-
-    chat.send("yes")
-
-    assert len(action.done) == 1
-    assert _record(chat, first) == (ProposalStatus.PENDING, [])
-    assert _record(chat, second) == (ProposalStatus.CONSUMED, ["yes"])
-
-
 # -- which one was asked -----------------------------------------------------------------
+
+
+_WHICH_ONE = "I can't tell which one you mean"
+
+
+@pytest.mark.parametrize("reply", ["yes", "no", "yes, tomorrow"])
+@pytest.mark.parametrize("newer", ["Send the invoice to Ola", "Send the email to Kari"])
+def test_with_two_open_questions_a_yes_or_no_does_nothing_and_the_persona_asks(
+    chat: Chat, persona_id: str, action: _Action, newer: str, reply: str
+) -> None:
+    """The newest question saved need not be the one the person has read."""
+    waiting = [ask_approval(chat, persona_id), ask_approval(chat, persona_id, do=newer)]
+
+    answer = said(chat.send(reply))
+
+    assert _WHICH_ONE in answer
+    assert "send the email to Kari" in answer
+    assert newer[0].lower() + newer[1:] in answer
+    assert "Approvals page" in answer
+    assert chat.shown()[2:] == [("user", reply), ("assistant", answer)]
+    assert action.done == []
+    assert [_record(chat, p) for p in waiting] == [(ProposalStatus.PENDING, [])] * 2
 
 
 @pytest.mark.parametrize(
@@ -254,35 +264,40 @@ def test_a_yes_answers_the_question_asked_last(
         ("Send the email to Kari", "Send the email to Kari"),
     ],
 )
-def test_a_yes_to_a_reminder_runs_the_action_it_reminds_of(
+def test_a_yes_to_a_reminder_of_the_older_question_does_nothing_either(
     chat: Chat, persona_id: str, action: _Action, older: str, newer: str
 ) -> None:
-    """Two questions can begin with the same words, or be the same."""
     first = ask_approval(chat, persona_id, do=older)
     second = ask_approval(chat, persona_id, do=newer)
     store = ApprovalStore(chat.state.rls_engine)
-    reminded = store.get_proposal(_owner(chat, first), first)
-    asyncio.run(approval_notifier(chat).remind(reminded))
+    asyncio.run(approval_notifier(chat).remind(store.get_proposal(_owner(chat, first), first)))
+
+    assert _WHICH_ONE in said(chat.send("yes"))
+
+    assert action.done == []
+    assert [_record(chat, p) for p in (first, second)] == [(ProposalStatus.PENDING, [])] * 2
+
+
+def test_when_the_other_one_is_answered_elsewhere_a_yes_to_the_reminder_counts(
+    chat: Chat, persona_id: str, action: _Action
+) -> None:
+    first = ask_approval(chat, persona_id, do="Run `pay` with amount=10")
+    second = ask_approval(chat, persona_id, do="Run `pay` with amount=100")
+    store = ApprovalStore(chat.state.rls_engine)
+    owner_id = _owner(chat, first)
+    store.transition_proposal(
+        owner_id,
+        second,
+        expected=ProposalStatus.PENDING,
+        new=ProposalStatus.DENIED,
+        now=datetime.now(UTC),
+    )
+    asyncio.run(approval_notifier(chat).remind(store.get_proposal(owner_id, first)))
 
     chat.send("yes")
 
     assert len(action.done) == 1
     assert _record(chat, first) == (ProposalStatus.CONSUMED, ["yes"])
-    assert _record(chat, second) == (ProposalStatus.PENDING, [])
-
-
-def test_a_yes_to_the_second_question_is_about_the_same_action(
-    chat: Chat, persona_id: str, action: _Action
-) -> None:
-    first = ask_approval(chat, persona_id)
-    second = ask_approval(chat, persona_id)
-    assert said(chat.send("no, wait")) == _ASKED_AGAIN
-
-    chat.send("yes")
-
-    assert len(action.done) == 1
-    assert _record(chat, first) == (ProposalStatus.PENDING, [])
-    assert _record(chat, second) == (ProposalStatus.CONSUMED, ["no, wait", "yes"])
 
 
 def test_a_reply_that_begins_like_the_question_is_not_the_question(
@@ -325,19 +340,19 @@ def test_a_yes_to_a_question_without_an_id_is_asked_once_more(
     assert _record(chat, proposal_id) == (ProposalStatus.CONSUMED, ["yes"])
 
 
-def test_when_two_questions_cannot_be_told_apart_nothing_is_done(
-    chat: Chat, persona_id: str, action: _Action
+def test_a_question_and_its_id_are_saved_together_or_not_at_all(
+    chat: Chat, persona_id: str, action: _Action, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    waiting = [ask_approval(chat, persona_id), ask_approval(chat, persona_id)]
-    _forget_the_messages(chat)
+    def _fails(*_a: object) -> None:
+        raise RuntimeError("the database is away")
 
-    answer = said(chat.send("yes"))
+    monkeypatch.setattr(origination_adapters, "remember_asked_in", _fails)
 
-    assert "I can't tell which one you mean" in answer
-    assert answer.count("send the email to Kari") == 2
-    assert "Approvals page" in answer
+    with pytest.raises(RuntimeError):
+        ask_approval(chat, persona_id)
+
+    assert chat.shown() == []
     assert action.done == []
-    assert [_record(chat, p) for p in waiting] == [(ProposalStatus.PENDING, [])] * 2
 
 
 # -- a yes in more words -----------------------------------------------------------------

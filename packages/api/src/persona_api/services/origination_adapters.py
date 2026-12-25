@@ -44,7 +44,7 @@ from persona.stores.episodic import EpisodicStore
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
-from persona_api.approvals.store import ApprovalStore
+from persona_api.approvals.store import ApprovalStore, remember_asked_in
 from persona_api.db.models import personas as personas_t
 from persona_api.services.origination import OriginationRecorder
 from persona_api.services.origination_delivery import build_origination_router
@@ -57,7 +57,7 @@ if TYPE_CHECKING:
     from persona.schedules import Schedule
     from persona.stores.backend import Backend
     from persona.tasks import Task
-    from sqlalchemy import Engine
+    from sqlalchemy import Connection, Engine
 
     from persona_api.approvals.cadence import MessagePriority
     from persona_api.approvals.failure import FailureAccount
@@ -96,7 +96,7 @@ async def _originate_on_conversation(
     now: datetime,
     sessions: LiveSessionRegistry | None = None,
     channels: ChannelDeliverers | None = None,
-    on_saved: Callable[[str, str], None] | None = None,
+    on_saved: Callable[[Connection, str, str], None] | None = None,
 ) -> None:
     """Originate one persona message on ``conversation_id`` via the real C0 composition.
 
@@ -114,7 +114,7 @@ async def _originate_on_conversation(
     ``channels`` carries the connector channels the composition root bound. ``None`` is web only,
     which is the pre-R9-120 behaviour and stays the behaviour of any root that binds nothing.
 
-    ``on_saved`` is told the conversation the message was saved in, and its id.
+    ``on_saved`` writes in the message's own transaction (see :class:`OriginationRecorder`).
     """
     recorder = OriginationRecorder(
         rls_engine=engine, episodic_store=episodic, edition=edition, on_saved=on_saved
@@ -327,12 +327,12 @@ def reads_like_question(text: str, proposal: ActionProposal) -> bool:
 
 
 def render_which_one(proposals: Sequence[ActionProposal]) -> str:
-    """What the persona says to a yes or no that could be about any of these."""
+    """What the persona says to a yes or no while each of these waits for one."""
     waiting = "; ".join(_what_to_do(proposal) for proposal in proposals)
     return (
-        "I can't tell which one you mean, so I haven't done anything yet. "
-        f"I'm waiting for a yes or no on these: {waiting}. "
-        "You can answer each one on the Approvals page."
+        "More than one thing is waiting for a yes or no, and I can't tell which one you mean, "
+        f"so I haven't done anything yet: {waiting}. "
+        "Please answer each one on the Approvals page."
     )
 
 
@@ -427,7 +427,7 @@ class OriginatorApprovalNotifier:
             conversation_id=conversation_id or "",
             now=datetime.now(UTC),
             channels=self._channels,
-            on_saved=partial(approvals.remember_asked_in, proposal.owner_id, proposal.proposal_id),
+            on_saved=partial(remember_asked_in, proposal.proposal_id),
         )
 
 

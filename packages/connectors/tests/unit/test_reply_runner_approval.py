@@ -30,6 +30,7 @@ from persona.tools import ActionCategory
 from persona_api.approvals import ApprovalStore, ExecutedAction
 from persona_api.config import APIConfig, Edition
 from persona_api.db.community import create_community_schema, ensure_owner, make_community_engine
+from persona_api.db.models import connector_conversations as connector_conversations_t
 from persona_api.db.models import conversations as conversations_t
 from persona_api.db.models import messages as messages_t
 from persona_api.db.models import personas as personas_t
@@ -229,6 +230,91 @@ def test_an_action_that_failed_is_not_called_done(runtime: _Runtime, say: Any) -
 
     assert say("yes") == "I tried, but it didn't work."
     assert len(runtime.sent) == 1
+
+
+def _add_kai(engine: Engine) -> None:
+    """A second persona. It has its own conversation, and the person sees one chat."""
+    with engine.begin() as conn:
+        conn.execute(insert(personas_t).values(id="p_kai", owner_id=_OWNER, yaml="name: Kai"))
+        conn.execute(
+            insert(conversations_t).values(id="c_kai", owner_id=_OWNER, persona_id="p_kai")
+        )
+        for persona_id, conversation_id in ((_PERSONA, _CHAT), ("p_kai", "c_kai")):
+            conn.execute(
+                insert(connector_conversations_t).values(
+                    id=f"cc_{conversation_id}",
+                    owner_id=_OWNER,
+                    platform="telegram",
+                    channel_key="42",
+                    persona_id=persona_id,
+                    conversation_id=conversation_id,
+                )
+            )
+
+
+def test_another_persona_waiting_in_the_same_chat_makes_a_yes_unsure(
+    engine: Engine,
+    runtime: _Runtime,
+    say: Any,  # noqa: ANN401
+) -> None:
+    _add_kai(engine)
+    now = datetime.now(UTC)
+    TaskStore(engine).create(
+        Task(
+            id="t2",
+            owner_id=_OWNER,
+            persona_id="p_kai",
+            contract=Contract(goal="pay", bounds=ContractBounds(total_budget_micros=50_000)),
+            conversation_id="c_kai",
+            state=TaskState.WAITING,
+            wait_kind=WaitKind.ON_USER,
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    ApprovalStore(engine).create_proposal(
+        ActionProposal(
+            proposal_id="p2",
+            owner_id=_OWNER,
+            task_id="t2",
+            persona_id="p_kai",
+            categories=frozenset({ActionCategory.COMMUNICATE_AS_USER}),
+            tool_name="send_email",
+            arguments={"to": "ola@example.com"},
+            description="Send the invoice to Ola",
+            created_at=now,
+        )
+    )
+
+    answer = say("yes")
+
+    assert "send the email to Kari" in answer
+    assert "send the invoice to Ola" in answer
+    assert runtime.sent == []
+    assert _status(engine) is ProposalStatus.PENDING
+
+
+def test_a_yes_after_another_persona_spoke_in_the_same_chat_is_about_that(
+    engine: Engine,
+    runtime: _Runtime,
+    say: Any,  # noqa: ANN401
+) -> None:
+    _add_kai(engine)
+    with engine.begin() as conn:
+        conn.execute(
+            insert(messages_t).values(
+                id="m_kai",
+                conversation_id="c_kai",
+                role="assistant",
+                content="Shall I look for a cheaper flight?",
+                originated=True,
+                created_at=datetime.now(UTC),
+            )
+        )
+
+    assert say("yes") == "Tomato soup."
+    assert runtime.sent == []
+    assert _status(engine) is ProposalStatus.PENDING
 
 
 def test_a_no_refuses_it(engine: Engine, runtime: _Runtime, say: Any) -> None:  # noqa: ANN401

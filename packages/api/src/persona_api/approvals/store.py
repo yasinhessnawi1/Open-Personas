@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Any
 from persona.approvals import ActionProposal, ApprovalDecision, ProposalStatus
 from persona.errors import ApprovalNotFoundError
 from persona.logging import get_logger
-from sqlalchemy import func, insert, select, update
+from sqlalchemy import func, insert, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from persona_api.approvals.serde import (
@@ -42,6 +42,7 @@ from persona_api.approvals.serde import (
 from persona_api.db.engine import rls_connection
 from persona_api.db.models import approval_decisions as decisions_t
 from persona_api.db.models import approval_proposals as proposals_t
+from persona_api.db.models import connector_conversations as connector_conversations_t
 from persona_api.db.models import conversations as conversations_t
 from persona_api.db.models import tasks as tasks_t
 from persona_api.services import audit_service
@@ -50,14 +51,47 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from datetime import datetime
 
-    from sqlalchemy import Engine
+    from sqlalchemy import ColumnElement, Connection, Engine
 
-__all__ = ["ApprovalStore"]
+__all__ = ["ApprovalStore", "on_the_same_screen", "remember_asked_in"]
 
 _log = get_logger("api.approvals.store")
 
 #: The partial-unique index that enforces one pending proposal per task (criterion 4).
 _ONE_PENDING_CONSTRAINT = "uq_one_pending_proposal_per_task"
+
+
+def remember_asked_in(
+    proposal_id: str, conn: Connection, conversation_id: str, message_id: str
+) -> None:
+    """Note where the question was asked last: that is the message an answer stands under.
+
+    On the connection that saves the message, which is the owner's (RLS).
+    """
+    conn.execute(
+        update(proposals_t)
+        .where(proposals_t.c.id == proposal_id)
+        .values(asked_in_conversation_id=conversation_id, asked_in_message_id=message_id)
+    )
+
+
+def on_the_same_screen(column: ColumnElement[str], conversation_id: str) -> ColumnElement[bool]:
+    """Whether ``column`` is this conversation, or one the person reads in the same chat.
+
+    One chat of a chat app holds a conversation for each persona, all on one screen.
+    """
+    here, beside = connector_conversations_t.alias(), connector_conversations_t.alias()
+    conversations = (
+        select(beside.c.conversation_id)
+        .join(
+            here,
+            (beside.c.owner_id == here.c.owner_id)
+            & (beside.c.platform == here.c.platform)
+            & (beside.c.channel_key == here.c.channel_key),
+        )
+        .where(here.c.conversation_id == conversation_id)
+    )
+    return or_(column == conversation_id, column.in_(conversations))
 
 
 class ApprovalStore:
@@ -180,7 +214,7 @@ class ApprovalStore:
     def list_pending_for_conversation(
         self, owner_id: str, conversation_id: str
     ) -> list[ActionProposal]:
-        """The pending proposals that can be answered in this conversation, newest first.
+        """The pending proposals the person sees in this chat, newest first.
 
         The A6 chat-twin reader. A proposal belongs to the conversation its question was asked in
         (R9-406), or, for one asked before that was remembered, to its task's. The task is parked
@@ -189,16 +223,14 @@ class ApprovalStore:
         through both tables. No schema invariant forbids >1 task per conversation, so there can be
         several: which one a reply is about is for the caller to say (R9-405).
         """
+        asked_in = func.coalesce(proposals_t.c.asked_in_conversation_id, tasks_t.c.conversation_id)
         with rls_connection(self._engine, owner_id) as conn:
             rows = (
                 conn.execute(
                     select(proposals_t)
                     .select_from(proposals_t.join(tasks_t, proposals_t.c.task_id == tasks_t.c.id))
                     .where(
-                        func.coalesce(
-                            proposals_t.c.asked_in_conversation_id, tasks_t.c.conversation_id
-                        )
-                        == conversation_id,
+                        on_the_same_screen(asked_in, conversation_id),
                         proposals_t.c.status == ProposalStatus.PENDING.value,
                         tasks_t.c.state == "waiting",
                         tasks_t.c.wait_kind == "on_user",
@@ -272,17 +304,6 @@ class ApprovalStore:
             {"task_id": proposal.task_id, "status": proposal.status.value},
         )
         return proposal
-
-    def remember_asked_in(
-        self, owner_id: str, proposal_id: str, conversation_id: str, message_id: str
-    ) -> None:
-        """Note where the question was asked last: that is the message an answer stands under."""
-        with rls_connection(self._engine, owner_id) as conn:
-            conn.execute(
-                update(proposals_t)
-                .where(proposals_t.c.id == proposal_id)
-                .values(asked_in_conversation_id=conversation_id, asked_in_message_id=message_id)
-            )
 
     def transition_proposal(
         self,
