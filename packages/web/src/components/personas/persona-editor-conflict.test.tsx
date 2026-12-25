@@ -857,6 +857,45 @@ describe("a save that ends while the user typed (R9-359)", () => {
     });
   });
 
+  it("a retry while the raw YAML is invalid says why nothing is sent, and mending it saves", async () => {
+    const server = standIn();
+    server.fail(1);
+    const view = renderEditor();
+    view.type("name", "Astrid One");
+    await waitFor(
+      () =>
+        expect(view.onSaveStatus).toHaveBeenLastCalledWith(
+          "error",
+          copy.saveFailed,
+          expect.any(Function),
+        ),
+      LONG,
+    );
+    const retry = view.onSaveStatus.mock.lastCall?.[2] as () => void;
+    fireEvent.click(view.getByRole("button", { name: copy.editRawYaml }));
+    const area = (await view.findByLabelText(
+      "raw yaml",
+      {},
+      LONG,
+    )) as HTMLTextAreaElement;
+    const valid = area.value;
+    fireEvent.change(area, { target: { value: `${valid}\n: [` } });
+
+    act(() => retry());
+
+    expect(view.onSaveStatus).toHaveBeenLastCalledWith(
+      "error",
+      "Not saved. Fix the raw YAML first.",
+    );
+    expect(server.bodies).toHaveLength(1);
+    fireEvent.change(area, { target: { value: valid } });
+    await waitFor(
+      () => expect(view.onSaveStatus).toHaveBeenLastCalledWith("saved"),
+      LONG,
+    );
+    expect(server.stored()).toMatchObject({ identity: { name: "Astrid One" } });
+  });
+
   it("B. a valid name typed during a save refused for an empty name is sent, and the old error goes", async () => {
     const server = standIn({ validate: true });
     const release = server.hold(1);

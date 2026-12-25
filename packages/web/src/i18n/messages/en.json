@@ -882,6 +882,7 @@
     "conflictKeepEditing": "Keep editing",
     "conflictStatus": "Not saved: this persona was changed somewhere else",
     "emptyLineStatus": "Not saved. Fill in the empty line.",
+    "yamlInvalidStatus": "Not saved. Fix the raw YAML first.",
     "capabilitiesTitle": "Capabilities",
     "capabilityCount": "{count} of ~10 capabilities selected",
     "capabilityCapHint": "Around 10 keeps the persona focused and accurate.",

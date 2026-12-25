@@ -434,7 +434,9 @@ export function usePersonaSaveFlight(opts: {
   requestRef.current = requestSave;
   // R9-367: the same save again, without waiting for an edit.
   retryRef.current = () => {
-    if (docs.errorRef.current) return;
+    // Nothing is sent while the raw YAML does not parse; mending it saves by itself.
+    if (docs.errorRef.current)
+      return live.current.onSaveStatus?.("error", t("yamlInvalidStatus"));
     const seq = editSeq.current;
     live.current.onSaveStatus?.("saving");
     void requestSave().then((o) => {
