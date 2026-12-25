@@ -248,8 +248,8 @@ To use any right, write to [[OWNER: privacy contact email]]. We answer within on
       body: `We use only what the app needs to work:
 
 - **Sign-in cookies** set by Clerk to keep you signed in and to protect your account.
-- **A language cookie** that remembers the language you picked.
-- **Browser storage** on your device that remembers display choices (theme, sidebar, how a file is shown), your recent searches in the command menu, and your most recent notifications so they show without a reload. It stays in your browser, and clearing the site's data in your browser removes it.
+- **A language cookie** that remembers the language you picked, for one year.
+- **Browser storage** on your device that remembers display choices (theme, sidebar, how a file is shown, whether a hologram is shown), the last five places you opened from the command menu, notices you closed or already saw, and your most recent notifications so they show without a reload. It stays in your browser, and clearing the site's data in your browser removes it.
 
 We do not use advertising or analytics cookies or scripts, in the app or on our website at openpersonas.si, and we do not track you across other websites.`,
     },
