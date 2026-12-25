@@ -400,7 +400,7 @@ class TestWhatStaysInFiles:
         made = asyncio.run(self._make(storage, persona_id, self._PNG + b"1", "image/png"))
         note = asyncio.run(self._make(storage, persona_id, b"# Plan", "text/markdown"))
         asyncio.run(self._turn_into_file(workspace_root, persona_id))
-        document_service.upload(
+        upload(
             file_storage=storage,
             owner_id="u1",
             persona_id=persona_id,

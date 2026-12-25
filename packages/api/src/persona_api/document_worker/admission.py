@@ -10,9 +10,10 @@ nothing bounded the uploads. This service bounds the owner:
   an upload is admitted until its parse has finished in the worker AND its store has
   finished in the api, cancellation included. A second upload waits for it, and past the
   wait answers 429 ``upload_in_progress``.
-- **Waiting is in turn, and bounded.** People attach several files at once, so an upload
-  waits up to :data:`TURN_WAIT_SECONDS` for the owner's others, first come first served,
-  and at most :data:`MAX_WAITING_PER_OWNER` of one owner wait at a time.
+- **Waiting is in turn, and bounded.** Pictures are sent side by side, and documents
+  from two tabs too, so an upload waits up to :data:`TURN_WAIT_SECONDS` for the owner's
+  others, first come first served, and at most :data:`MAX_WAITING_PER_OWNER` of one
+  owner wait at a time.
 - **A worker-time budget.** Every job charges its owner the CPU seconds it used in the
   worker (wall seconds where the platform cannot say; see the pool).
   Past :data:`WORKER_SECONDS_BUDGET` within the last :data:`BUDGET_WINDOW_SECONDS`, the

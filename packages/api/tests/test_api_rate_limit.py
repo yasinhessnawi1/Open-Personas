@@ -284,4 +284,5 @@ def test_freezing_an_apps_limiter_keeps_its_store_and_limits() -> None:
     limiter.check("u", "messages")
     with pytest.raises(RateLimitExceededError):
         limiter.check("u", "messages")
-    assert store.incr("u", "messages", FROZEN_AT.replace(second=0)) == 3  # the same store
+    window = FROZEN_AT.replace(second=0)
+    assert store.take("u", "messages", window, limit=9, left_ms=0) == 2  # the same store

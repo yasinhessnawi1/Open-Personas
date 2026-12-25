@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 import _document_upload
 import pytest
+from _document_upload import upload
 from _rate_limit import frozen_rate_limiter
 from fastapi.testclient import TestClient
 from persona.stores.document_store import DocumentStore
@@ -219,7 +220,7 @@ class TestDeleteDocument:
         self, client: TestClient, sandbox_root: Path, document_store: DocumentStore
     ) -> None:
         client.app.state.workspace_root = sandbox_root  # type: ignore[attr-defined]
-        ref = document_service.upload(
+        ref = upload(
             file_storage=LocalFileStorage(sandbox_root),
             owner_id="u1",
             persona_id="astrid",

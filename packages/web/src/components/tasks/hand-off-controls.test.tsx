@@ -178,10 +178,8 @@ describe("the task hand-off dialog", () => {
     await pickPersona();
     fireEvent.change(attachButton(), { target: { files: [aFile("big.pdf")] } });
 
-    await waitFor(() =>
-      expect(
-        screen.getByTitle(/big\.pdf is over the 20\.0 MB upload limit/),
-      ).toBeInTheDocument(),
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "big.pdf is over the 20.0 MB upload limit",
     );
   });
 

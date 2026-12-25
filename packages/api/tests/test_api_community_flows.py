@@ -226,19 +226,19 @@ def test_a_pdf_a_word_and_an_excel_file_reach_the_next_turn(
     app = _community_app(
         tmp_path, monkeypatch, embedder, provider="deepseek", model="deepseek-chat"
     )
-    real_build = document_service.build_document_context
+    real_read = document_service._load_document_text
     on_the_event_loop: list[bool] = []
 
-    def _build(**kwargs: Any) -> DocumentContext:  # noqa: ANN401
+    def _read(**kwargs: Any) -> Any:  # noqa: ANN401
         try:
             asyncio.get_running_loop()
         except RuntimeError:
             on_the_event_loop.append(False)
         else:
             on_the_event_loop.append(True)
-        return real_build(**kwargs)
+        return real_read(**kwargs)
 
-    monkeypatch.setattr(document_service, "build_document_context", _build)
+    monkeypatch.setattr(document_service, "_load_document_text", _read)
     loop = _DocumentLoop()
     with TestClient(app) as client:
 
@@ -264,7 +264,7 @@ def test_a_pdf_a_word_and_an_excel_file_reach_the_next_turn(
     assert "twelve months" in texts["sample-text.pdf"]
     assert "Tenancy Memo" in texts["sample.docx"]
     assert "month | revenue | cost" in texts["sample.xlsx"]
-    assert on_the_event_loop == [False]
+    assert on_the_event_loop == [False] * 3
 
 
 # ----- write path: keyless authoring should be a clean 503 (T3 deliverable) ---

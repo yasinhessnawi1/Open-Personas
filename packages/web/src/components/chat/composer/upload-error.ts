@@ -45,8 +45,6 @@ const SENTENCE: Record<string, string> = {
   parser_unavailable: "busy",
   upload_in_progress: "busy",
   uploads_arriving: "busy",
-  parse_cooldown: "busy",
-  parse_budget_exhausted: "busy",
   index_backlog_full: "waiting_for_index",
 };
 

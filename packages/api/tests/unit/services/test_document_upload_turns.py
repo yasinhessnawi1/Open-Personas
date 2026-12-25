@@ -1,6 +1,7 @@
 """One owner's uploads wait for each other, in turn and within bounds (R9-401 with FV0).
 
-People attach several files at once, and the browser sends them together.
+The web app sends documents one after another and pictures side by side, but two tabs or
+another client can send several of anything at once.
 """
 
 from __future__ import annotations

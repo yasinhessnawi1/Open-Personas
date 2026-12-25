@@ -30,7 +30,7 @@ from sqlalchemy.schema import CreateTable
 if TYPE_CHECKING:
     from sqlalchemy.engine import Engine
 
-_MIGRATION = Path(__file__).resolve().parents[3] / "alembic" / "versions" / "079_file_versions.py"
+_MIGRATION = Path(__file__).resolve().parents[3] / "alembic" / "versions" / "080_file_versions.py"
 OWNER = "owner_1"
 
 
@@ -143,7 +143,7 @@ def test_the_migration_creates_these_tables_and_owns_their_rls() -> None:
         for alias in node.names
     }
     assert imported == {"files", "file_versions"}
-    assert 'down_revision = "078_document_index_backlog"' in source
+    assert 'down_revision = "079_document_index_backlog"' in source
     assert "_RLS_PREDICATE = \"owner_id = current_setting('app.current_user_id', true)\"" in source
     from persona_api.db.rls import _POLICIES  # noqa: PLC0415
 
