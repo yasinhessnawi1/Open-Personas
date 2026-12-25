@@ -195,6 +195,7 @@ export function reduceChatEvent(
       budget: ev.data.budget,
       // An approval answered in chat whose task waits: say why (D-ORCH-11-18-d (2)).
       ...(held ? { approvalHeld: held } : {}),
+      ...(ev.data.message_id ? { savedId: ev.data.message_id } : {}),
     };
   }
   return a;

@@ -156,6 +156,12 @@ export function useChat(
   const noteTurnId = useCallback((response: Response) => {
     turnMessageId.current = response.headers.get("X-Turn-Message-Id");
   }, []);
+  // R9-405: what the page shows now. `send` tells the server the last message of the persona
+  // on it, so a yes counts only for a question this page has shown.
+  const shownRef = useRef<ChatMessageView[]>(initial);
+  useEffect(() => {
+    shownRef.current = messages;
+  }, [messages]);
   // Latest `reattach`, so `send`'s 409 path + the mount effect call it without a
   // dependency cycle / re-running on every `streaming` toggle.
   const reattachRef = useRef<(opts?: ReattachOptions) => Promise<void>>(
@@ -251,6 +257,9 @@ export function useChat(
       setError(false);
       setTurnError(null);
       lastUserMessage.current = content;
+      const lastShown = shownRef.current
+        .filter((m) => m.role === "assistant")
+        .at(-1);
       const userId = crypto.randomUUID();
       const asstId = crypto.randomUUID();
       setMessages((m) => [
@@ -290,10 +299,16 @@ export function useChat(
         // F3 (T06) — store-by-reference: omit `images` entirely (NOT `[]`) when
         // empty (the server's min_length=1 validator rejects an empty list). The
         // body carries ONLY workspace_path + media_type, never base64 bytes.
-        const requestBody: { content: string; images?: ImageRef[] } = {
+        const requestBody: {
+          content: string;
+          images?: ImageRef[];
+          last_message_id?: string;
+        } = {
           content,
         };
         if (attachedImages.length > 0) requestBody.images = attachedImages;
+        if (lastShown)
+          requestBody.last_message_id = lastShown.savedId ?? lastShown.id;
         for await (const raw of consumeSSE(
           `${API}/v1/conversations/${conversationId}/messages`,
           {

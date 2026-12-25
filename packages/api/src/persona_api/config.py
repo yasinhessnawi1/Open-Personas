@@ -615,7 +615,8 @@ class APIConfig(BaseSettings):
     # The fixed, pre-registered HTTPS callback base — the OAuth redirect_uri is
     # ``{base}/v1/mcp/oauth/callback`` and is validated EXACTLY (never taken from the
     # form/user). MUST be the https origin registered at each provider (R8-D-6). Empty
-    # → OAuth initiate fails closed (no redirect can be built).
+    # → OAuth initiate fails closed (no redirect can be built). It is the web app's address,
+    # so the link to the Approvals page in a mail starts with it too.
     mcp_oauth_redirect_base_url: str = Field(
         default="", validation_alias="PERSONA_MCP_OAUTH_REDIRECT_BASE_URL"
     )

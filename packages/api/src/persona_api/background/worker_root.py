@@ -1034,6 +1034,8 @@ def _register_task_leg_tenant(
     token budget. .env.example documented all four as "injected by the worker composition" since
     Spec A2 and this is the composition that finally does it, so an operator can bound a leg.
     """
+    from persona_api.services.origination_adapters import approvals_page_url
+
     task_store = TaskStore(rls_engine)
     # Findings F+K: every checkpoint store on the leg path enforces the CONFIGURED core budget.
     # The continuation's is the one that actually writes (``CheckpointStore.append`` runs the
@@ -1095,6 +1097,7 @@ def _register_task_leg_tenant(
         audit_root=audit_root,
         audit_logger=audit_logger,
         channels=channels,
+        approvals_url=approvals_page_url(config),
     )
     on_task_stuck = _build_task_stuck_hook(
         rls_engine=rls_engine,
@@ -1291,6 +1294,7 @@ def _build_approval_announce_hook(
     audit_root: Path,
     audit_logger: AuditLogger | None,
     channels: ChannelDeliverers | None,
+    approvals_url: str = "",
 ) -> Callable[[str, str], Awaitable[None]] | None:
     """The A3 notify-on-park hook — proactively voice a freshly-parked approval's "may I do X?".
 
@@ -1318,6 +1322,7 @@ def _build_approval_announce_hook(
         edition=edition,  # type: ignore[arg-type]  # Edition; typed object (import cycle)
         tasks=TaskStore(rls_engine),
         channels=channels,
+        approvals_url=approvals_url,
     )
     approvals = ApprovalStore(rls_engine)
 
@@ -1827,7 +1832,10 @@ def start_in_process_worker(
             ApprovalSweepRunner,
         )
         from persona_api.schedules.leadership import SchedulerLeader
-        from persona_api.services.origination_adapters import OriginatorApprovalNotifier
+        from persona_api.services.origination_adapters import (
+            OriginatorApprovalNotifier,
+            approvals_page_url,
+        )
 
         sweeper = ApprovalSweeper(
             dispatch_engine=dispatch_engine,
@@ -1847,6 +1855,8 @@ def start_in_process_worker(
                 ),
                 edition=config.edition,
                 tasks=TaskStore(worker_rls_engine),
+                channels=channels,
+                approvals_url=approvals_page_url(config),
             )
         return ApprovalSweepRunner(
             sweeper=sweeper,

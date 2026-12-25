@@ -47,6 +47,7 @@ def _to_out(proposal: ActionProposal, *, edited: bool) -> ApprovalOut:
         expires_at=proposal.created_at + EXPIRE_AFTER_DEFAULT,
         status=proposal.status.value,
         edited=edited,
+        version=proposal.version,
     )
 
 
@@ -138,6 +139,7 @@ async def decide_approval(
         verbatim_reply=body.note or body.decision,
         channel="web",
         now=datetime.now(UTC),
+        version=body.version,
     )
     # Read the DURABLE post-state for the honest reflection — never the pushed/cached outcome.
     status = store.get_proposal(user.id, proposal_id).status

@@ -34,6 +34,11 @@ const ASKED_AGAIN: CardResolution = {
   note: "reconfirm",
 };
 
+/** Whether nothing ran and the action now has a version that this page has not shown. */
+function showsNewVersion({ outcome, note }: ApprovalDecisionResult): boolean {
+  return note === "changed" || (outcome === "modify" && note === "reconfirm");
+}
+
 /** Whether the arguments that were sent are the ones of this version of the action. */
 function isUnchanged(
   approval: ApprovalOut,
@@ -159,8 +164,9 @@ export function ApprovalsInbox({
         result = await decideApproval(await getToken(), proposalId, req);
         reads.current.changes += 1;
         const { outcome, status, note } = result;
-        // A material modify stays pending + revises the payload — refetch to show the new args.
-        if (outcome === "modify" && note === "reconfirm") {
+        // A material modify stays pending + revises the payload, and so did an edit made in
+        // another tab (R9-405): refetch to show the new args before anyone says yes to them.
+        if (showsNewVersion(result)) {
           setResolutions((r) => ({
             ...r,
             [proposalId]: { outcome, status, note },
@@ -188,7 +194,7 @@ export function ApprovalsInbox({
         if (result === null) arrived = await settleLostAnswer(proposalId, req);
         else {
           // The change is stored, but the card still shows the version before it.
-          if (result.note === "reconfirm")
+          if (showsNewVersion(result))
             setUnread((u) => ({ ...u, [proposalId]: true }));
           await load();
         }
@@ -246,7 +252,9 @@ export function ApprovalsInbox({
       resolution={resolutions[approval.proposal_id] ?? null}
       busy={busy[approval.proposal_id] ?? false}
       unread={unread[approval.proposal_id] ?? false}
-      onDecide={(req) => onDecide(approval, req)}
+      onDecide={(req) =>
+        onDecide(approval, { ...req, version: approval.version })
+      }
     />
   );
 

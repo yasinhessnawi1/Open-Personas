@@ -566,6 +566,49 @@ Per-spec entries are added by the close-out phase of each spec.
   stored persona cannot be read while combining, the page tries again by itself instead of
   showing the conflict message, and an edit undone before it was saved shows as saved. No
   migration, and nothing you pay changes.
+- **A person in a crisis always gets the help text (R9-403).** A clear crisis message is now
+  answered before anything else can turn it down: an empty balance, the message limit, a
+  waiting approval, a reply that is still being written, or a server without a model. The same
+  holds for Retry and Edit. The answer is saved in the chat and never costs anything. The text
+  itself is unchanged.
+- **Words like "delete everything" or "send money" no longer stop an ordinary question
+  (R9-404).** "How do I send money to Pakistan?" now gets an answer from the persona instead of
+  a set question about how to proceed. Only an order to the persona is still checked first, and
+  a person who sounds in distress gets the persona's own careful answer. A "kms" that
+  clearly means kilometres or AWS KMS no longer brings up the crisis help text.
+- **Only a clear answer to the question decides an approval in chat (R9-405).** When a persona
+  asks for a yes, only a plain yes that stands alone runs the action, such as "yes", "go ahead",
+  "ja" or "ja, gjør det". "ok", "yes, tomorrow" or a yes with a signature under it is asked once
+  more. Before, "ok thanks" about something else could carry out the action, and two ordinary
+  questions could refuse it; ordinary messages now leave the approval open. The question must be
+  the last thing you were shown in that chat. When more than one approval is open, in any chat,
+  a yes or no in a chat does nothing: the persona names them, and you answer on the Approvals
+  page. A yes counts on the web, Telegram, Discord and Slack; in a chat app the question must also
+  have been delivered before your yes, with no other reply sent after it. By email, SMS and
+  WhatsApp nothing is approved: the question starts with a link to the Approvals page, and a yes
+  to anything else there is an ordinary message. The persona's "Just to be sure" now shows at once
+  instead of after a reload, and on SQLite the answer to it no longer fails. A client of the API
+  sends `last_message_id` with a message, the last message of the persona it shows; without it a
+  yes is asked again.
+- **A yes runs the action you saw, not one that was edited meanwhile (R9-405).** With the
+  Approvals page open in two tabs, a yes in one could run what the other had just changed. Now
+  nothing runs, and you see the new version and decide again. In the API an approval has a
+  `version`; send it back with the decision once the action has been edited.
+- **The reminder for a waiting approval reaches your chat app (R9-406).** After a day it was
+  saved in the chat on the web, but never sent to Telegram or another connected app. A chat
+  with a question that still waits is no longer closed after 30 quiet minutes, so a later yes
+  is about that question.
+- **You can answer an approval in the chat it was asked in (R9-406).** A task from the calendar
+  or the New task dialog asks in a new chat, and a yes there did nothing. It now counts, also
+  after a reminder. A yes or no works in Telegram, Discord and Slack too, and
+  every question names the Approvals page as the other place to answer. When the action fails,
+  the reply in a chat app says so. Migration `074_approval_asked_in` adds four columns. A
+  self-hosted SQLite database adds them by itself. The link uses the web address in
+  `PERSONA_MCP_OAUTH_REDIRECT_BASE_URL`; without it the message names the page.
+- **A persona no longer denies a booking it just made (R9-407).** After putting something on
+  your calendar it could add "I haven't actually created a schedule just now" to the same
+  message. That correction now appears only when nothing was booked. In Norwegian it also no
+  longer follows ordinary replies about documents and lists.
 - **An approval you give while background work is not running now says the task will carry
   on later (R9-358).** A yes to a pending approval, in the web chat or on the approvals
   page, carries out the action and queues the task's next step. With no background worker

@@ -130,6 +130,8 @@ def _billing_shape(kwargs: dict[str, Any]) -> dict[str, Any]:
 class _FakeRuntimeFactory:
     """The heavy api ``RuntimeFactory`` is the deploy seam; the runner only needs the seam."""
 
+    crisis_encoder = None
+
     async def build_conversation_loop(self, persona_id: str) -> object:
         raise AssertionError(f"no turn is run in these tests (persona_id={persona_id})")
 

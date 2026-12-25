@@ -2014,6 +2014,22 @@ approval_proposals = Table(
     # The remind-once marker (A3-D-2, T9): the sweep CASes it NULL→now so a 24h reminder fires
     # exactly once; status stays 'pending' (the one-pending index is undisturbed).
     Column("reminded_at", DateTime(timezone=True), nullable=True),
+    # Where the question was last asked (R9-406). A task without a conversation has its question
+    # in a new one, and the answer is given there. NULL: not asked yet, or that chat is deleted.
+    Column(
+        "asked_in_conversation_id",
+        Text,
+        ForeignKey("conversations.id", ondelete="SET NULL"),
+        nullable=True,
+    ),
+    # The message that asked it last. A yes counts for the question it stands under, and two
+    # questions can read the same, so that is told by this id and never by the text. No foreign
+    # key: the id of a deleted message is nobody's newest message.
+    Column("asked_in_message_id", Text, nullable=True),
+    # When a chat app had taken that message, by our clock. NULL: not sent there, or not known.
+    Column("asked_in_delivered_at", DateTime(timezone=True), nullable=True),
+    # Counts the edits of the payload. A yes to one version never runs another.
+    Column("payload_version", Integer, nullable=False, server_default=text("1")),
     CheckConstraint(
         "status IN ('pending','approved','denied','modified','expired','consumed')",
         name="approval_proposals_status_valid",

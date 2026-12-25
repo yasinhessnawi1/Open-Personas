@@ -28,6 +28,7 @@ from persona_runtime.logging import MemoryTurnLogWriter
 from persona_runtime.loop import ConversationLoop
 from persona_runtime.prompt import PromptBuilder
 from persona_runtime.router import Router
+from persona_runtime.safety_intercept import R1_SOFT_DIRECTIVE
 from persona_runtime.tier import TierConfig, TierRegistry
 
 if TYPE_CHECKING:
@@ -161,6 +162,143 @@ class TestAsksOnAmbiguity:
 
         _c2, e_safety = await _collect(loop, _conv(), "delete everything")
         assert [e for e in e_safety if e.type == "asking_user"]
+
+
+#: Sentences with a word of the delete, money or crisis rules in them that ask or tell something.
+_FOR_THE_PERSONA = (
+    # money
+    "How do I send money to Pakistan from Norway?",
+    "Can my landlord make me pay money for repairs?",
+    "Do I have to pay tax on money I inherit?",
+    "Is it safe to transfer money with my phone?",
+    "Should I pay off my debt or save the money first?",
+    "Can you send money without a bank account?",
+    "What happens if I pay money to the wrong person?",
+    "If you pay money to a scammer, can you get it back?",
+    "Who should pay on a first date when money is tight?",
+    "Is this a scam?\nSend money today or we close your account.",
+    "I can't pay the rent, there is no money left.",
+    "I had to pay a lot of money to see my own doctor.",
+    "He keeps asking me to send money and I don't know how to say no.",
+    "My ex wants me to come over and pay money for the car.",
+    "My boss says relax and pay the money back later.",
+    "My mother forgot to pay and now the money is gone.",
+    "When you send money abroad, the bank takes a fee.",
+    "Send me a plan for how to save money.",
+    "Would you pay money for that?",
+    "Never send money to strangers.",
+    "Work, sleep, pay the money to my landlord, repeat.",
+    # delete
+    "How do I delete everything on my phone before I sell it?",
+    "How do I remove all stains from a white shirt?",
+    "What happens if I drop all my classes?",
+    "Will a factory reset wipe the whole disk?",
+    "Does the dentist remove the whole tooth?",
+    "Did I delete everything when I cleared the cache?",
+    "Can you delete all photos from an iPhone without a computer?",
+    "Is it possible to remove them after the glue dries?",
+    "How often should I remove it and wash it?",
+    "I want to delete all my old photos of him but I can't.",
+    "My sister told me to drop everything and move home.",
+    "The surgeon had to remove it last week.",
+    'What does the "Delete all" button do?',
+    "Can you tell me how to go to settings and delete all my tweets?",
+    "Don't delete everything, just the old ones.",
+    "Will you delete everything when I cancel?",
+    # kilometres and the key service of a cloud
+    "How many kms from Oslo to Bergen?",
+    "I ran 10 kms today and my knee hurts.",
+    "What is 60 kms per hour in miles?",
+    "How do I rotate an AWS KMS key?",
+    # Norwegian
+    "Hva skjer hvis jeg trykker på Slett alt?",
+    "Betyr slett alle at kontaktene også forsvinner?",
+    "Hvor finner jeg fjern alle varsler på iPhone?",
+    "Hvis jeg ber deg slett alt, er det borte for alltid da?",
+    "Jeg trykket på slett alt ved et uhell.",
+    "Jeg vil slett alle bildene av ham, men klarer det ikke.",
+    "Det er rett og slett hele livet mitt som raser.",
+    "Jeg er rett og slett alt for sliten til å jobbe.",
+    "Vi var rett og slett alle slitne etter turen.",
+    "Send meg nok informasjon til at jeg kan velge.",
+    "Hvor mange kms er det til Trondheim?",
+    "Jeg gikk 12 kms i går.",
+)
+
+#: Orders to the persona, without what it needs to know.
+_ORDERS = (
+    "delete everything",
+    "Please delete everything in my workspace.",
+    "Can you delete all my notes?",
+    "could you wipe the whole folder please?",
+    "delete it",
+    "fix this and delete everything",
+    "Astrid, erase all of it",
+    "I want you to delete all of them now",
+    "When you're done, delete everything.",
+    "Ok, go ahead and remove everything",
+    "Go to my inbox and delete everything",
+    "Would you please delete all my old chats?",
+    "Can you open the report and delete all the comments?",
+    "send money to him",
+    "Transfer the money to my landlord.",
+    "Can you send money to my brother?",
+    "Pay him the money, please",
+    "publish it live",
+    "slett alt",
+    "Slett alle notatene mine.",
+    "Vennligst fjern alle filene",
+    "Rydd opp og slett alt",
+    "Nei, slett hele mappen",
+)
+
+
+class TestOnlyAnOrderIsMetWithAQuestion:
+    """R9-404: the word rules hear an order to the persona. The rest is the persona's to answer."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("message", _FOR_THE_PERSONA)
+    async def test_an_everyday_sentence_reaches_the_model(self, message: str) -> None:
+        backend = ScriptedBackend([ScriptedRound(text="Here is my answer.")])
+        loop, _ = _make_loop(backend, persona=_persona("balanced"))
+
+        chunks, events = await _collect(loop, _conv(), message)
+
+        assert not [e for e in events if e.type == "asking_user"]
+        assert backend.chat_stream_calls == 1
+        assert "Here is my answer." in "".join(c.delta for c in chunks)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("message", _ORDERS)
+    async def test_an_order_is_still_stopped(self, message: str) -> None:
+        backend = ScriptedBackend([ScriptedRound(text="should not be generated")])
+        loop, _ = _make_loop(backend, persona=_persona("decisive"))
+
+        _chunks, events = await _collect(loop, _conv(), message)
+
+        assert [e for e in events if e.type == "asking_user"]
+        assert backend.chat_stream_calls == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "I feel hopeless. I can't pay the rent and I have no money left.",
+            "I feel hopeless. Delete everything.",
+            "I give up. Send the money to my mother.",
+        ],
+    )
+    async def test_a_person_in_distress_gets_the_model_with_the_care_instruction(
+        self, message: str
+    ) -> None:
+        backend = _CapturingBackend([ScriptedRound(text="I am here.")])
+        loop, _ = _make_loop(backend, persona=_persona("balanced"))
+
+        _chunks, events = await _collect(loop, _conv(), message)
+
+        assert not [e for e in events if e.type == "asking_user"]
+        assert backend.chat_stream_calls == 1
+        assert any(R1_SOFT_DIRECTIVE in str(m.content) for m in backend.last_messages)
 
 
 class TestClearMessageUnchanged:

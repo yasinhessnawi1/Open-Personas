@@ -57,10 +57,10 @@ class ToolboxActionExecutor:
             result = await toolbox.dispatch(ToolCall(name=tool_name, args=dict(arguments)))
         except Exception as exc:  # noqa: BLE001 — resilience boundary: a reply must never 500
             _log.warning("approval action execution failed", tool_name=tool_name, error=str(exc))
-            return ExecutedAction(summary=f"Execution failed: {exc}")
+            return ExecutedAction(summary=f"Execution failed: {exc}", failed=True)
         if result.is_error:
             # A failed tool may still have written a partial file; a pointer to one would
             # tell the next leg the work landed. The summary is the whole truth here.
             _log.info("approval action tool returned an error", tool_name=tool_name)
-            return ExecutedAction(summary=f"Execution failed: {result.content}")
+            return ExecutedAction(summary=f"Execution failed: {result.content}", failed=True)
         return ExecutedAction(summary=result.content, artifacts=result.artifacts)
