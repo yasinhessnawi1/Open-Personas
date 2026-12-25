@@ -104,12 +104,19 @@ describe("MessageActionBar", () => {
   });
 
   describe("role gating", () => {
-    it("user role: only the copy button renders (no retry, no edit, no read-aloud) when onEdit isn't wired", () => {
-      renderBar({ messageRole: "user", onRetry: () => {}, personaId: "p1" });
+    it("user role: only the copy button renders (no retry, no edit, no read-aloud) when neither is wired", () => {
+      renderBar({ messageRole: "user", personaId: "p1" });
       expect(screen.getByRole("button", { name: "Copy message" })).toBeTruthy();
       expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
       expect(screen.queryByRole("button", { name: "Edit message" })).toBeNull();
       expect(screen.queryByRole("button", { name: "Read aloud" })).toBeNull();
+    });
+
+    it("user role: a message that could not be sent has a Retry (R9-429)", () => {
+      const onRetry = vi.fn();
+      renderBar({ messageRole: "user", onRetry, personaId: "p1" });
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+      expect(onRetry).toHaveBeenCalledOnce();
     });
 
     it("persona role: no edit affordance even when onEdit is (nonsensically) wired", () => {

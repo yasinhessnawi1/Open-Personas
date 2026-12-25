@@ -1,6 +1,7 @@
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { persistedToView } from "@/lib/chat/reduce-chat-event";
+import { isOwnId } from "@/lib/chat/unsent";
 import { type AttachedDoc, type ImageRef, useChat } from "./use-chat";
 
 /**
@@ -336,7 +337,10 @@ describe("useChat: a message that could not be sent", () => {
       await sending;
     });
     expect(words()).toEqual([...FIRST, "typed", "answer to typed"]);
-    expect(chat.current.messages).toHaveLength(4);
+    // Still the page's own rows: the look left them alone.
+    for (const m of chat.current.messages.slice(-2)) {
+      expect(isOwnId(m.id)).toBe(true);
+    }
   });
 
   it("is not taken off the screen by an older read of the conversation", async () => {
