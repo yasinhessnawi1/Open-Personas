@@ -1728,16 +1728,12 @@ class ConversationLoop:
         # system message and user message too.
         cache_layout: CacheFriendlyLayout | None = None
         closing_content: str | list[MessageContent] = user_message
-        closing_directive: str | None = None
-        closing_name: str | None = None
         if self._cache_friendly_prompt:
             cache_layout = CacheFriendlyLayout(
                 nonce=self._nonce_source(),
                 session_id=opaque_session_id(conversation.conversation_id),
             )
             closing_content = user_prompt_content
-            closing_directive = safety_directive
-            closing_name = user_name
             # What the layout itself takes up is no room lost to memories and messages.
             section_tokens = cache_layout.own_tokens
             max_tokens = _backend_max_tokens(
@@ -1961,8 +1957,8 @@ class ConversationLoop:
                         matched_skill_content=matched_skill_content,
                         document_context=document_context,
                         graph_surfacing_guidance=self._graph_surfacing_guidance,
-                        safety_directive=closing_directive,
-                        user_name=closing_name,
+                        safety_directive=safety_directive,
+                        user_name=user_name,
                         cache_layout=cache_layout,
                     ),
                     *tool_messages,
@@ -2033,8 +2029,8 @@ class ConversationLoop:
                         matched_skill_content=matched_skill_content,
                         document_context=document_context,
                         graph_surfacing_guidance=self._graph_surfacing_guidance,
-                        safety_directive=closing_directive,
-                        user_name=closing_name,
+                        safety_directive=safety_directive,
+                        user_name=user_name,
                         cache_layout=cache_layout,
                     ),
                     *tool_messages,
