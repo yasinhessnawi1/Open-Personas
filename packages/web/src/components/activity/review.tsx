@@ -539,7 +539,8 @@ function Section({
       {section.kind === "waiting" ? (
         section.items.map((item, i) => (
           <WaitingCard
-            key={`${i}-${item.persona_id}`}
+            // By task: a reply being typed must not move to the next card.
+            key={item.ref?.id ?? `${i}-${item.persona_id}`}
             item={item}
             name={name(item.persona_id)}
             t={t}
@@ -549,7 +550,7 @@ function Section({
       ) : section.kind === "stuck" ? (
         section.items.map((item, i) => (
           <StuckCard
-            key={`${i}-${item.persona_id}`}
+            key={item.ref?.id ?? `${i}-${item.persona_id}`}
             item={item}
             name={name(item.persona_id)}
             t={t}

@@ -20,13 +20,14 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import pytest
-from persona.tasks import TRANSIENT_RETRY_AFTER, Contract, ScheduledFire, Task
+from persona.tasks import TRANSIENT_RETRY_AFTER, Contract, ScheduledFire, Task, TaskState
 from persona_api.approvals.kill_switch import KillSwitchStore
 from persona_api.db.community import (
     create_community_schema,
     ensure_owner,
     make_community_engine,
 )
+from persona_api.db.models import audit_log as audit_log_t
 from persona_api.db.models import jobs as jobs_t
 from persona_api.db.models import personas as personas_t
 from persona_api.db.models import tasks as tasks_t
@@ -34,7 +35,11 @@ from persona_api.jobs.queue import JobQueue
 from persona_api.tasks import TaskLegPayload, TaskStore
 from persona_api.tasks.continuation import TaskContinuation
 from persona_api.tasks.dead_leg_sweep import DeadLegSweeper
-from persona_api.tasks.handler import TASK_LEG_JOB_TYPE, task_leg_idempotency_key
+from persona_api.tasks.handler import (
+    TASK_LEG_JOB_TYPE,
+    TaskLegHandler,
+    task_leg_idempotency_key,
+)
 from persona_api.tasks.revival_sweep import RevivalSweeper
 from persona_api.tasks.store import CheckpointStore
 from sqlalchemy import insert, update
@@ -238,3 +243,112 @@ async def test_a_head_that_moved_after_the_park_still_loses_the_dead_leg(
 
     assert await _sweeper(engine).run_once(now=_NOW) == 0
     assert enqueued == []
+
+
+# --- R9-294: a later stuck park with no dead job behind it -------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_park_with_no_dead_job_is_not_revived_for_an_older_dead_leg(
+    engine: Engine, enqueued: list[str]
+) -> None:
+    """A leg dies transiently and parks; the user picks it up; that leg fails for good and
+    parks at the same head. The first dead leg is not why the task waits now, so the sweep
+    must not run the failing leg again."""
+    _persona(engine)
+    _active_task_at_head(engine, None)
+    _dead_leg(engine, _key(None))
+    assert await _dead_leg_sweeper(engine).run_once(now=_NOW) == 1
+    with engine.begin() as conn:  # SQLite stamps whole seconds; the first park is older
+        conn.execute(update(audit_log_t).values(created_at=_NOW - timedelta(days=1)))
+
+    store = TaskStore(engine)
+    store.resume(_OWNER, _TASK, now=_NOW)  # the leg the user's Pick up queued
+    continuation = TaskContinuation(task_store=store, queue=JobQueue(engine))
+    handler = TaskLegHandler(
+        task_store=store,
+        checkpoint_store=CheckpointStore(engine),
+        runner_builder=None,  # type: ignore[arg-type]
+        continuation=continuation,
+    )
+    cause = "the checkpoint is over its token budget"
+    await handler._park_stuck(_OWNER, store.get(_OWNER, _TASK), cause=cause, now=_NOW)
+    assert store.get(_OWNER, _TASK).state is TaskState.WAITING
+    _set(engine, updated_at=_NOW - TRANSIENT_RETRY_AFTER - timedelta(minutes=1))
+
+    assert await _sweeper(engine).run_once(now=_NOW) == 0
+    assert enqueued == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("newer", ["queued", "running", "succeeded"])
+async def test_a_picked_up_task_is_not_parked_again_for_its_old_dead_leg(
+    engine: Engine, newer: str
+) -> None:
+    """The dead job stays in the table for a day and the sweep looks every two minutes. A tick
+    while the picked-up leg ran parked the task again, so that leg could not finish it and the
+    whole of its work ran once more."""
+    _persona(engine)
+    _active_task_at_head(engine, None)
+    _dead_leg(engine, _key(None))
+    assert await _dead_leg_sweeper(engine).run_once(now=_NOW) == 1
+    _dead_leg(engine, _key(None, retry=1))  # the leg Pick up queued
+    later = _NOW + timedelta(minutes=5)
+    with engine.begin() as conn:
+        conn.execute(
+            update(jobs_t)
+            .where(jobs_t.c.idempotency_key == _key(None, retry=1))
+            .values(state=newer, last_error=None, created_at=later)
+        )
+    store = TaskStore(engine)
+    store.resume(_OWNER, _TASK, now=later)
+
+    assert await _dead_leg_sweeper(engine).run_once(now=later) == 0
+    assert store.get(_OWNER, _TASK).state is TaskState.ACTIVE
+    assert store.complete(_OWNER, _TASK, now=later).state is TaskState.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_a_picked_up_leg_that_dies_too_parks_the_task_once_more(engine: Engine) -> None:
+    _persona(engine)
+    _active_task_at_head(engine, None)
+    _dead_leg(engine, _key(None))
+    assert await _dead_leg_sweeper(engine).run_once(now=_NOW) == 1
+    _dead_leg(engine, _key(None, retry=1))
+    with engine.begin() as conn:
+        conn.execute(
+            update(jobs_t)
+            .where(jobs_t.c.idempotency_key == _key(None, retry=1))
+            .values(created_at=_NOW + timedelta(minutes=5))
+        )
+    store = TaskStore(engine)
+    store.resume(_OWNER, _TASK, now=_NOW)
+
+    assert await _dead_leg_sweeper(engine).run_once(now=_NOW) == 1
+    assert store.get(_OWNER, _TASK).state is TaskState.WAITING
+
+
+@pytest.mark.asyncio
+async def test_a_dead_leg_after_a_park_with_no_dead_job_is_revived(
+    engine: Engine, enqueued: list[str]
+) -> None:
+    """The other order: a leg fails for good and parks, the user picks the task up, and that
+    leg dies in an outage at the same head. Only the latest park counts, so it is revived."""
+    _persona(engine)
+    _active_task_at_head(engine, None)
+    store = TaskStore(engine)
+    handler = TaskLegHandler(
+        task_store=store,
+        checkpoint_store=CheckpointStore(engine),
+        runner_builder=None,  # type: ignore[arg-type]
+        continuation=TaskContinuation(task_store=store, queue=JobQueue(engine)),
+    )
+    cause = "the checkpoint is over its token budget"
+    await handler._park_stuck(_OWNER, store.get(_OWNER, _TASK), cause=cause, now=_NOW)
+    with engine.begin() as conn:  # SQLite stamps whole seconds; the first park is older
+        conn.execute(update(audit_log_t).values(created_at=_NOW - timedelta(days=1)))
+    store.resume(_OWNER, _TASK, now=_NOW)
+    _dead_leg(engine, _key(None))
+
+    assert await _park_then_age_then_sweep(engine) == 1
+    assert enqueued == [_key(None, retry=1)]

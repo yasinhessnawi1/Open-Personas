@@ -27,6 +27,8 @@ if TYPE_CHECKING:
     from persona.backends import ChatBackend
     from persona_runtime.tier import TierRegistry
 
+    from persona_api.services.worker_gate import WorkerGate
+
 _NOT_CONFIGURED = "model backend is not configured"
 
 
@@ -59,6 +61,15 @@ def require_runtime_wired(request: Request, attr: str) -> None:
     """
     if getattr(request.app.state, attr, None) is None:
         raise ModelBackendUnavailableError(_NOT_CONFIGURED, context={"reason": "no_runtime"})
+
+
+def task_leg_gate(request: Request) -> WorkerGate | None:
+    """The check a task route asks right before it queues a leg (R9-363), built in ``app.py``.
+
+    ``None`` when the app wired none: the leg is queued without asking.
+    """
+    gate: WorkerGate | None = getattr(request.app.state, "task_leg_gate", None)
+    return gate
 
 
 def require_plan_model_backend(request: Request, tier: str) -> tuple[ChatBackend, bool]:

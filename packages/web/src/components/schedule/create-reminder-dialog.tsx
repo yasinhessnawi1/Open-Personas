@@ -30,6 +30,7 @@ import {
 } from "@/components/tasks/hand-off-attachments";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { backgroundWorkRefusal } from "@/lib/api/background-work";
 import {
   createSchedule,
   previewCreate,
@@ -159,8 +160,8 @@ export function CreateReminderDialog({
         attachments: files.refs,
       });
       await onCreated();
-    } catch {
-      setError(t("createFailed"));
+    } catch (e) {
+      setError(backgroundWorkRefusal(e) ?? t("createFailed"));
       setBusy(false);
     }
   }

@@ -17,7 +17,6 @@ const FAKE_DOC = {
   page_count: 5,
   sheet_names: null,
   size_bytes: 20_000,
-  images: [],
 };
 
 const FAKE_DOC_2 = {

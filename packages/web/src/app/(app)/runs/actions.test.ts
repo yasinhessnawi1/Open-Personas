@@ -75,6 +75,18 @@ describe("startTask", () => {
     });
   });
 
+  it("hands back the API's sentence when no worker is running (R9-363)", async () => {
+    post.mockResolvedValue({
+      error: {
+        error: "background_work_unavailable",
+        detail: "Background work can't run right now.",
+      },
+    });
+    const said = await startTask(form({ persona_id: "kai", task: "carry on" }));
+    expect(said).toBe("Background work can't run right now.");
+    expect(redirect).not.toHaveBeenCalled();
+  });
+
   it("ignores entries with no ref", async () => {
     post.mockResolvedValue({ task_id: "t4" });
     await startTask(

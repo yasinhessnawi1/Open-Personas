@@ -555,6 +555,7 @@
     "handledBody": "What you decided, and what the record says happened.",
     "loadFailed": "Couldn't load your approvals. Try again in a moment.",
     "decideFailed": "That didn't go through. Try again in a moment.",
+    "decideUnknown": "Couldn't tell whether that went through. Reload the page to check.",
     "reflection": {
       "approved": "Approved.",
       "approvedWithEdits": "Approved with your edits.",
@@ -568,7 +569,8 @@
       "heldWhilePaused": "The task is paused, so it carries on from here when you resume it.",
       "heldAtTheCap": "The task has used its budget, so it carries on from here when you raise the cap with Raise cap on the task page.",
       "holdFailed": "The task could not be set to carry on by itself. Pick it up from the task page when you want it to continue.",
-      "heldNoWorker": "The action is done, and the task will carry on once background work is running again."
+      "heldNoWorker": "The action is done, and the task will carry on once background work is running again.",
+      "declinedNoWorker": "Your answer is saved, and the task will carry on once background work is running again."
     },
     "valueNone": "Not set"
   },
@@ -1014,7 +1016,9 @@
         "openConversationFirst": "Open a conversation to attach documents.",
         "feedback": {
           "imageAttached": "Image attached to this message",
+          "documentWaiting": "{filename} is waiting for the files before it.",
           "documentUploading": "Uploading {filename}…",
+          "documentReading": "Still reading {filename}. Long documents take a while.",
           "documentAttached": "{filename} added to this conversation"
         },
         "remove": "Remove attachment",
@@ -1023,10 +1027,23 @@
         "folderRejected": "Folder drops aren't supported. Drop the files themselves."
       },
       "validation": {
-        "empty_file": "{filename} is empty.",
-        "oversize": "{filename} is over the {limit} upload limit.",
+        "empty_file": "{filename} is empty. Check that it was saved, then attach it again.",
+        "oversize": "{filename} is over the {limit} upload limit. Attach a smaller copy, or split it into several files.",
         "per_message_image_cap": "You can attach at most {cap} images per message.",
-        "unsupported_format": "{filename} isn't a format we can read. Attach an image, or a PDF, docx, xlsx, csv, txt, md, or code file."
+        "unsupported_format": "{filename} isn't a format we can read. Attach an image, or a PDF, docx, xlsx, csv, txt, md, or code file.",
+        "no_text": "There is no text in {filename}. Attach a file with text in it.",
+        "scan": "{filename} is a scan, so there is no text in it to read. Attach a version with text, or pictures of the pages you need.",
+        "damaged": "{filename} can't be read. It may be damaged. Open it on your device, save a new copy, and attach that.",
+        "password": "{filename} has a password. Save a copy without one, and attach that.",
+        "password_or_old_format": "{filename} has a password or an old Office format. Save it as docx or xlsx without a password, and attach that.",
+        "cell_too_long": "{filename} has a cell that is too long to read. A quotation mark that is never closed can cause that. Correct the table, and attach the new copy.",
+        "too_long": "{filename} is more than we can read in one document. Split it into smaller files, and attach each one.",
+        "picture_unreadable": "{filename} can't be read as a picture. Save it again as PNG or JPEG, and attach that.",
+        "picture_too_large": "{filename} has too many pixels. Save a smaller copy, and attach that.",
+        "not_installed": "This server can't read {filename}, because the software for that format isn't installed on it. Save the text as txt, md or csv, and attach that.",
+        "busy": "{filename} was not read, because other documents are being read right now. Attach it again in a minute.",
+        "connection_lost": "The connection was lost before {filename} was uploaded. Check your connection, then try again.",
+        "failed": "{filename} couldn't be uploaded. Try again in a minute."
       },
       "upload": {
         "uploading": "Uploading {filename}…",
@@ -1037,7 +1054,7 @@
       "documents": {
         "panelTitle": "Documents in this conversation",
         "panelEmpty": "No documents attached yet",
-        "scannedCue": "Read as scanned pages",
+        "pagesWithoutText": "Pages with little or no text: {pages}",
         "removeConfirmation": "Remove {filename}?"
       }
     },
@@ -1357,6 +1374,12 @@
       "firedNoSubject": "{persona} ran your reminder.",
       "executor_missing": "A reminder was paused because its persona is no longer available",
       "taskPaused": "A reminder was paused because its schedule was removed"
+    },
+    "event_trigger": {
+      "dropped": "Something your persona watches for happened, but it couldn't act: your daily credit limit was reached. It can act again the next day."
+    },
+    "credits": {
+      "paused": "Reminders and tasks are paused: you're out of credits. Add credits and they carry on by themselves."
     },
     "autoTopup": {
       "requiresAction": "Your bank needs to approve the top-up. Add credits once and your card is confirmed.",

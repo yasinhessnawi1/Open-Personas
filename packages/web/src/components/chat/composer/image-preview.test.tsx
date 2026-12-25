@@ -3,7 +3,7 @@ import { NextIntlClientProvider } from "next-intl";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import en from "@/i18n/messages/en.json";
 import type { ImageAttachment } from "./attach-state";
-import { ComposerImagePreview } from "./image-preview";
+import { ComposerImageChip, ComposerImagePreview } from "./image-preview";
 
 function renderWithIntl(ui: React.ReactNode) {
   return render(
@@ -122,5 +122,33 @@ describe("<ComposerImagePreview>", () => {
     );
     const removeBtn = screen.getByLabelText(en.chat.composer.attach.remove);
     expect(removeBtn).toBeDefined();
+  });
+});
+
+describe("<ComposerImageChip>", () => {
+  it("keeps the remove button outside the text that grows with the file name", () => {
+    const onRemove = vi.fn();
+    const detail = `${"a".repeat(80)}.jpg can't be read as a picture.`;
+    renderWithIntl(
+      <ComposerImageChip
+        attachment={attachment("error", { detail })}
+        onRemove={onRemove}
+      />,
+    );
+
+    // jsdom has no layout: these classes are what keeps a long word inside the card.
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).toBe(detail);
+    expect(alert.className).toContain("wrap-anywhere");
+    expect(alert.className).not.toContain("type-caption");
+    const growing = alert.parentElement as HTMLElement;
+    expect(growing.className).toContain("min-w-0");
+    expect(growing.className).toContain("flex-col");
+
+    const remove = screen.getByLabelText(en.chat.composer.attach.remove);
+    expect(growing.contains(remove)).toBe(false);
+    expect(remove.className).toContain("shrink-0");
+    fireEvent.click(remove);
+    expect(onRemove).toHaveBeenCalledWith("i1");
   });
 });
