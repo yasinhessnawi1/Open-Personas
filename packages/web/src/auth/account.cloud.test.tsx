@@ -41,7 +41,7 @@ describe("useAccount (cloud) sign out", () => {
     expect(clerkSignOut).toHaveBeenCalled();
   });
 
-  it("R9-435: leaves nothing of the account in the browser's storage", () => {
+  it("R9-435: leaves nothing of the account in the browser's storage", async () => {
     window.localStorage.setItem(accountKey("user_a", "notifications"), "[]");
     window.sessionStorage.setItem(accountKey("user_a", "draft"), "a diary");
     window.localStorage.setItem("theme", "dark");
@@ -52,7 +52,7 @@ describe("useAccount (cloud) sign out", () => {
     });
 
     const { result } = renderHook(() => useAccount());
-    result.current.signOut?.();
+    await result.current.signOut?.();
 
     expect(clerkSignOut).toHaveBeenCalledOnce();
     window.localStorage.clear();
