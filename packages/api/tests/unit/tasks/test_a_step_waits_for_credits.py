@@ -71,6 +71,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from persona_api.editions.credits_policy import CreditsPolicy
+    from persona_api.services.background_limit import HeldUntil
     from sqlalchemy import Engine
 
 _OWNER = "user_dry"
@@ -147,7 +148,12 @@ class _Runner:
 class _House:
     """One owner's background work, wired the way the worker wires it."""
 
-    def __init__(self, engine: Engine, policy: CreditsPolicy | None = None) -> None:
+    def __init__(
+        self,
+        engine: Engine,
+        policy: CreditsPolicy | None = None,
+        held_until: HeldUntil | None = None,
+    ) -> None:
         self.stops = KillSwitchStore(engine)
         self.engine = engine
         self.tasks = TaskStore(engine)
@@ -184,6 +190,7 @@ class _House:
                 schedule_store=self.schedules, rls_engine=engine, event_channel=channel
             ).on_leg_settled,
             event_channel=channel,
+            held_until=held_until,
         )
         self._executor = JobExecutor(
             queue=self.queue, registry=registry, rls_engine=engine, worker_id="w1"

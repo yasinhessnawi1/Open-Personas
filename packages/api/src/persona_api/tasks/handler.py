@@ -61,7 +61,6 @@ from persona.tasks import (
     Revived,
     ScheduledFire,
     SpendKind,
-    TaskKind,
     TaskState,
     UserReply,
     WaitKind,
@@ -87,12 +86,10 @@ from persona_runtime.legs import (
     render_milestone_summary,
 )
 
-from persona_api.schedules.store import ScheduleStore
 from persona_api.services import run_record
 from persona_api.services.background_limit import (
     BACKGROUND_STEP_REASON,
     STEP_REASON,
-    is_background_step,
 )
 from persona_api.services.llm_usage_collector import collect_llm_usage
 from persona_api.services.user_facing_errors import owner_on_free_plan, user_facing_error_message
@@ -122,6 +119,7 @@ if TYPE_CHECKING:
     from persona_api.editions.credits_policy import CreditsPolicy
     from persona_api.jobs.queue import JobQueue
     from persona_api.realtime.channel import UserEventChannel
+    from persona_api.services.background_limit import HeldUntil
     from persona_api.services.llm_usage_collector import LLMUsageSink
     from persona_api.tasks.continuation import TaskContinuation
     from persona_api.tasks.store import CheckpointStore, TaskStore
@@ -724,6 +722,7 @@ class TaskLegHandler:
         drain: LegDrainSignal | None = None,
         tell_unrecorded_approvals: Callable[[str, str, datetime], bool] | None = None,
         event_channel: UserEventChannel | None = None,
+        held_until: HeldUntil | None = None,
     ) -> None:
         self._tasks = task_store
         self._checkpoints = checkpoint_store
@@ -816,33 +815,23 @@ class TaskLegHandler:
         # R9-420: whether a due step may start now, and telling the owner when it has to wait.
         self._start = (
             StepStart(
-                credits_policy=credits_policy, rls_engine=rls_engine, event_channel=event_channel
+                credits_policy=credits_policy,
+                rls_engine=rls_engine,
+                event_channel=event_channel,
+                held_until=held_until,
             )
             if credits_policy is not None and rls_engine is not None
             else None
         )
-        # Whether a task repeats is read off its schedule, which an edit changes.
-        self._schedules = ScheduleStore(rls_engine) if rls_engine is not None else None
 
     def _billing_enabled(self) -> bool:
         return self._credits_policy is not None and self._rls_engine is not None
 
     def _ledger_reason(self, task: Task, trigger: ResumeTrigger) -> str:
-        """Which ledger reason this step is booked under: asked for, or background work.
-
-        A schedule that cannot be read never costs the charge: the step is then booked by
-        the kind the task was made with.
-        """
-        try:
-            background = is_background_step(task, trigger, schedules=self._schedules)
-        except Exception as exc:  # noqa: BLE001 - naming the charge must not lose it
-            _log.warning(
-                "could not tell whether a step is background work task_id={tid}: {err}",
-                tid=task.id,
-                err=str(exc),
-            )
-            background = task.kind is TaskKind.STANDING
-        return BACKGROUND_STEP_REASON if background else STEP_REASON
+        """Which ledger reason this step is booked under: asked for, or background work."""
+        if self._start is not None and self._start.is_background(task, trigger):
+            return BACKGROUND_STEP_REASON
+        return STEP_REASON
 
     async def _bill_leg(
         self, owner: str, task: Task, trigger: ResumeTrigger, seq: int, cost: _LegCost
@@ -984,13 +973,18 @@ class TaskLegHandler:
         # key): the task stays as it is and this same job comes back later, so a one-time task
         # is not lost and no step runs twice.
         if self._start is not None:
-            wait = self._start.wait(owner, now=now)
+            wait = self._start.wait(task, payload.trigger, context, now=now)
             if wait is not None:
                 self._start.tell(owner, wait)
+                # R9-094: this one waits for weeks, so the task stops saying that it is worked
+                # on. Before the job goes back: a crash in between ends in this same place.
+                if wait.for_the_month and task.state == TaskState.ACTIVE:
+                    self._tasks.begin_wait(owner, task.id, WaitKind.UNTIL_TIME, now=now)
                 raise JobPostponedError(
                     wait.reason,
                     until=wait.until,
                     gives_way_to=USER_REPLY_KIND,
+                    priority=wait.priority,
                     context={"task_id": task.id},
                 )
         # The job firing IS the trigger arriving: resume a waiting task (one resume point).
@@ -1635,6 +1629,7 @@ def register_task_leg_handler(
     drain: LegDrainSignal | None = None,
     tell_unrecorded_approvals: Callable[[str, str, datetime], bool] | None = None,
     event_channel: UserEventChannel | None = None,
+    held_until: HeldUntil | None = None,
 ) -> None:
     """Register the ``task_leg`` handler (A0's task tenant) with its declared idempotency."""
     registry.register(
@@ -1667,6 +1662,7 @@ def register_task_leg_handler(
                 drain=drain,
                 tell_unrecorded_approvals=tell_unrecorded_approvals,
                 event_channel=event_channel,
+                held_until=held_until,
             ),
             idempotency_key=task_leg_idempotency_key,
             retry=TASK_LEG_RETRY_POLICY,

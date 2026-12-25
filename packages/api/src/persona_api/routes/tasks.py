@@ -37,6 +37,7 @@ from persona_api.db.engine import rls_connection
 from persona_api.db.models import audit_log as audit_log_t
 from persona_api.db.models import schedules as schedules_t
 from persona_api.db.models import task_checkpoints as checkpoints_t
+from persona_api.db.models import users as users_t
 from persona_api.errors import WorkBriefTooLongError
 from persona_api.jobs.queue import JobQueue
 from persona_api.routes._runtime_guard import task_leg_gate
@@ -63,8 +64,9 @@ from persona_api.services import (
     run_service,
     task_control_service,
 )
+from persona_api.services.background_limit import waiting_text
 from persona_api.tasks.continuation import TaskContinuation
-from persona_api.tasks.live_legs import has_starting_leg
+from persona_api.tasks.live_legs import has_starting_leg, held_leg_until
 from persona_api.tasks.reader import APITaskStateReader
 from persona_api.tasks.store import CheckpointStore, TaskStore
 from persona_api.textline import DETAIL_BUDGET, full_text, one_line
@@ -223,6 +225,20 @@ def _stuck_causes(engine: Engine, owner_id: str, task_ids: list[str]) -> dict[st
     return {r.task_id: r.cause for r in rows}
 
 
+def _waits_for_the_month(engine: Engine, owner_id: str, task: Task, *, now: datetime) -> str | None:
+    """The sentence for a task whose next step waits for the next month's share (R9-094)."""
+    if task.state is not TaskState.WAITING:
+        return None
+    until = held_leg_until(engine, owner_id, task.id, now=now)
+    if until is None:
+        return None
+    with rls_connection(engine, owner_id) as conn:
+        timezone = conn.execute(
+            select(users_t.c.timezone).where(users_t.c.id == owner_id)
+        ).scalar_one_or_none()
+    return waiting_text(until, timezone=timezone)
+
+
 def _schedule_cadence(
     engine: Engine, owner_id: str, schedule_id: str | None
 ) -> ScheduleCadenceOut | None:
@@ -355,7 +371,8 @@ async def get_task(
         progress=_clean_list(view.progress),
         next_step=_clean(view.next_step),
         open_questions=_clean_list(view.open_questions),
-        wait_reason=_clean_opt(view.wait_reason),
+        wait_reason=_waits_for_the_month(engine, user.id, task, now=now)
+        or _clean_opt(view.wait_reason),
         report=_report(task, checkpoint, now),
         checkpoints=[
             TaskCheckpointOut(

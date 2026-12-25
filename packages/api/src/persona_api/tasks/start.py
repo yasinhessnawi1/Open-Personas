@@ -1,6 +1,7 @@
 """Whether a step of background work may start now, and what happens when it may not (R9-420).
 
-A step that is due can still have to wait: the owner is out of credits. Waiting is neither
+A step that is due can still have to wait: the owner is out of credits, or background work used
+its share of the month's credits (R9-094). Waiting is neither
 skipping nor failing. The step's own job stays in the queue and is tried again, so a routine
 carries on after a top-up without anyone pressing anything, and a one-time task is not lost.
 
@@ -18,11 +19,15 @@ from typing import TYPE_CHECKING, Final
 
 from persona.errors import CreditsExhaustedError
 from persona.logging import get_logger
+from persona.tasks import TaskKind
 from sqlalchemy import select
 
 from persona_api.db.engine import rls_connection
 from persona_api.db.models import credit_transactions as credit_transactions_t
 from persona_api.db.models import credits as credits_t
+from persona_api.jobs.queue import HELD_PRIORITY
+from persona_api.schedules.store import ScheduleStore
+from persona_api.services.background_limit import is_background_step
 from persona_api.services.notifications_service import (
     create_notification,
     publish_notification_created,
@@ -31,10 +36,13 @@ from persona_api.services.notifications_service import (
 if TYPE_CHECKING:
     from datetime import datetime
 
+    from persona.jobs import JobContext
+    from persona.tasks import ResumeTrigger, Task
     from sqlalchemy import Engine
 
     from persona_api.editions.credits_policy import CreditsPolicy
     from persona_api.realtime.channel import UserEventChannel
+    from persona_api.services.background_limit import HeldUntil
 
 __all__ = ["CREDITS_RECHECK", "PAUSE_RECHECK", "StepStart", "StepWait"]
 
@@ -60,14 +68,21 @@ class StepWait:
     Attributes:
         until: When it is tried again.
         reason: Why, in a few plain words, for the log and the job row.
-        message_key: What the bell tells the person.
+        message_key: What the bell tells the person. ``None``: they have been told already.
         spell: Names this stretch of waiting: the bell tells the person once per name.
+        priority: The step's place in the queue from now on. ``None`` keeps the one it has.
     """
 
     until: datetime
     reason: str
-    message_key: str
-    spell: str
+    message_key: str | None = None
+    spell: str = ""
+    priority: int | None = None
+
+    @property
+    def for_the_month(self) -> bool:
+        """Whether it waits for the next month's share, and not for a few minutes."""
+        return self.priority == HELD_PRIORITY
 
 
 class StepStart:
@@ -79,13 +94,20 @@ class StepStart:
         credits_policy: CreditsPolicy,
         rls_engine: Engine,
         event_channel: UserEventChannel | None = None,
+        held_until: HeldUntil | None = None,
     ) -> None:
+        """``held_until`` is the limit for background work; ``None`` where there is none."""
+        self._held_until = held_until
+        self._schedules = ScheduleStore(rls_engine)
         self._credits_policy = credits_policy
         self._engine = rls_engine
         self._event_channel = event_channel
 
-    def wait(self, owner_id: str, *, now: datetime) -> StepWait | None:
-        """Why this owner's due step cannot start now, or ``None`` when it can."""
+    def wait(
+        self, task: Task, trigger: ResumeTrigger, context: JobContext, *, now: datetime
+    ) -> StepWait | None:
+        """Why this due step cannot start now, or ``None`` when it can."""
+        owner_id = context.owner_id
         # R9-108: no credits, no step. Community's policy never refuses.
         try:
             self._credits_policy.require_credits(rls_engine=self._engine, user_id=owner_id)
@@ -96,10 +118,43 @@ class StepStart:
                 message_key="notifications.credits.paused",
                 spell=self._dry_spell(owner_id),
             )
-        return None
+        # R9-094: a step nobody asked for waits once this month's share for such work is used.
+        # One that waited already goes on, whatever the new month has used by then.
+        if (
+            self._held_until is None
+            or context.priority == HELD_PRIORITY
+            or not self.is_background(task, trigger)
+        ):
+            return None
+        until = self._held_until(owner_id, task.id)
+        if until is None:
+            return None
+        return StepWait(
+            until=until,
+            reason="background work used its credits for this month",
+            priority=HELD_PRIORITY,
+        )
+
+    def is_background(self, task: Task, trigger: ResumeTrigger) -> bool:
+        """Whether nobody asked for this step. Never raises.
+
+        Whether a task repeats is read off its schedule, which an edit changes. When that
+        cannot be read, the kind the task was made with decides.
+        """
+        try:
+            return is_background_step(task, trigger, schedules=self._schedules)
+        except Exception as exc:  # noqa: BLE001 - neither the step nor its charge may be lost
+            _log.warning(
+                "could not tell whether a step is background work task_id={tid}: {err}",
+                tid=task.id,
+                err=str(exc),
+            )
+            return task.kind is TaskKind.STANDING
 
     def tell(self, owner_id: str, wait: StepWait) -> None:
         """Say it in the bell, once per spell. Never raises: the step waits either way."""
+        if wait.message_key is None:
+            return
         try:
             with rls_connection(self._engine, owner_id) as conn:
                 is_new = create_notification(
