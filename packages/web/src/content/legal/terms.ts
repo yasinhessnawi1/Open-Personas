@@ -10,8 +10,8 @@ import type { LegalDocument } from "./types";
  */
 export const TERMS_OF_SERVICE: LegalDocument = {
   title: "Terms of Service",
-  version: "1.0.0",
-  lastUpdated: "2026-12-23",
+  version: "1.1.0",
+  lastUpdated: "2026-12-25",
   intro: `These terms are the agreement between you and Hessnawi Solutions ("we", "us") for using Open Personas, the hosted service at openpersonas.si. Please read them with the [Privacy Policy](/legal/privacy), which explains what we do with your data.
 
 If you run the open source Open Personas software on your own machine, these terms do not apply to that install. The software license that comes with the code does.`,
