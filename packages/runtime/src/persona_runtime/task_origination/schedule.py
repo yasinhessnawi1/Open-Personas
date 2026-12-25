@@ -179,13 +179,21 @@ def parse_recurrence(rrule: str, timezone: str, *, phrase: str = "") -> ParsedSc
     )
 
 
-def parse_one_time(at: datetime, timezone: str, *, phrase: str = "") -> ParsedSchedule:
+#: Goes with a moment the user named that is not ahead, so "right away" is never agreed to unaware.
+_PASSED_NOTE = "The time I understood has already passed. If you meant a later one, tell me when."
+
+
+def parse_one_time(
+    at: datetime, timezone: str, *, phrase: str = "", now: datetime | None = None
+) -> ParsedSchedule:
     """Validate a one-time future instant into a :class:`ParsedSchedule`.
 
     Args:
         at: The single tz-aware instant the task fires at.
         timezone: The IANA timezone the human-terms rendering localizes to.
         phrase: The original user phrase, carried into the error context.
+        now: Given for a moment the user named. One that is not after it carries a note saying
+            that it has passed (R9-425).
 
     Returns:
         The parsed, human-rendered one-time schedule.
@@ -203,4 +211,5 @@ def parse_one_time(at: datetime, timezone: str, *, phrase: str = "") -> ParsedSc
         one_time_at=at,
         timezone=timezone,
         human_terms=render_human_terms(one_time_at=at, timezone=timezone, zone=zone),
+        cadence_note=_PASSED_NOTE if now is not None and at <= now else "",
     )

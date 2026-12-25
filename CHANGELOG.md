@@ -469,6 +469,15 @@ Per-spec entries are added by the close-out phase of each spec.
   sets it up. If the check itself fails, the work goes ahead as before. The check runs only
   when a turn is about to hand work over, never on an ordinary message, and nothing you pay
   changes.
+- **A task you agree to without naming a time now runs (R9-425).** The persona offered to run
+  it once, you said yes, it said the task was set up, and nothing ever ran: the moment it
+  had written down was the minute of the question, already past. The same happened when the
+  rhythm you asked for could not be set, and when the time you named passed before your yes.
+  Such a task now starts right after your yes, and the plan says "once, as soon as you say
+  yes" instead of a time that has gone. When the time you named had already passed, the plan
+  says that too. The persona is also given your current date and time when it writes the
+  plan, so "tomorrow at 9" is the right day. A task you agreed to before this update does
+  not start by itself: ask for it again.
 - **When nothing can run a task you ask for on a voice call, the persona tells you right away
   (R9-347).** Voice used to queue the task and say it was being set up, even when no
   background worker was running to carry it out, so it waited in the queue for ever. Every
