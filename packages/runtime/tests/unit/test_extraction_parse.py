@@ -119,7 +119,18 @@ def test_a_sentence_saying_there_is_nothing_is_an_empty_answer(reply: str) -> No
         "No facts. The user is a nurse.",
         "Nothing makes the user happier than sailing.",
         "No sugar, the user is diabetic.",
+        "No prior coding knowledge.",
+        # A refusal read nothing: taken for "nothing there", its facts are never learned.
         "I can't help with that.",
+        "I cannot extract any personal information.",
+        "Sorry, I can't extract any personal information.",
+        "I can't identify any information.",
+        "I can't find any facts.",
+        "I could not extract any information.",
+        "I did not extract any information.",
+        "I'm unable to extract any information.",
+        "I am unable to find any facts.",
+        "I won't extract any facts.",
         "not json at all",
     ],
 )

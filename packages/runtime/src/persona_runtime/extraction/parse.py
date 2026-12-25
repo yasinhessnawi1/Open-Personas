@@ -38,17 +38,24 @@ __all__ = ["ParsedExtraction", "parse_candidates", "parse_extraction"]
 
 _logger = get_logger("extraction.parse")
 
+#: What there is none of, with at most two words saying it would be worth keeping.
+_KEEPABLE = (
+    r"(?:(?:durable|lasting|memorable|extractable|candidate) ){0,2}"
+    r"(?:candidates?|facts?|knowledge|information)"
+)
+
 #: The whole reply is one short sentence saying there is nothing to extract (R9-357). Narrow
 #: on purpose: a reply it does not know is retried, a wrong match would lose a window for good.
-#: So no colon, comma or second sentence may follow, where a fact could stand.
+#: So no colon, comma or second sentence may follow, where a fact could stand; only words
+#: about remembering may stand before the noun ("no prior coding knowledge" is a fact); and
+#: nothing a refusal could say matches: "can't", "unable to", "won't", "could not extract".
 _NOTHING = re.compile(
     r"(?:sorry,? )?"
     r"(?:none|nothing"
     r"|(?:there (?:is|are|was|were) |i (?:found|see) )?"
-    r"(?:nothing|no (?:\w+ ){0,3}(?:candidates?|facts?|knowledge|information))"
+    rf"(?:nothing|no {_KEEPABLE})"
     r"(?: (?:to extract|to remember|to record|found|here))?"
-    r"|i (?:could not|couldn't|did not|didn't|cannot|can't) (?:find|identify|extract) "
-    r"(?:any|anything)(?: (?:\w+ ){0,3}(?:candidates?|facts?|knowledge|information))?"
+    rf"|i (?:could not|couldn't|did not|didn't) find (?:anything|any {_KEEPABLE})"
     r")[.!]?",
     re.IGNORECASE,
 )
