@@ -583,7 +583,14 @@ class JobQueue:
             return int(conn.execute(hot).scalar_one()) + int(conn.execute(cold).scalar_one())
 
     def retire_queued(
-        self, *, owner_id: str, job_type: str, task_id: str, keep_trigger_kind: str, reason: str
+        self,
+        *,
+        owner_id: str,
+        job_type: str,
+        task_id: str,
+        keep_trigger_kind: str,
+        reason: str,
+        idempotency_key: str | None = None,
     ) -> int:
         """Retire this task's still-QUEUED jobs, except one trigger kind's; return how many.
 
@@ -591,6 +598,8 @@ class JobQueue:
         ends in, so :meth:`count_spent_attempts` counts it and a later enqueue at its key is
         suffixed past it rather than absorbed by it. ``WHERE state = 'queued'`` is the whole
         guard: a job a worker has already claimed is left to its own handler.
+
+        ``idempotency_key`` limits it to the jobs at that key or its ``:retry:N`` successors.
         """
         stmt = (
             update(jobs)
@@ -603,6 +612,11 @@ class JobQueue:
             )
             .values(state=JobState.SUCCEEDED.value, last_error=reason)
         )
+        if idempotency_key is not None:
+            stmt = stmt.where(
+                (jobs.c.idempotency_key == idempotency_key)
+                | jobs.c.idempotency_key.like(f"{idempotency_key}:retry:%")
+            )
         with rls_connection(self._engine, owner_id) as conn:
             return int(conn.execute(stmt).rowcount or 0)
 

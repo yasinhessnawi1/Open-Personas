@@ -357,17 +357,21 @@ class TaskContinuation:
         )
         if isinstance(trigger, UserReply):
             # Again, now that the answer's step is there: one a worker held at the first look
-            # may have gone back to waiting since, and it did not find this step yet.
-            self._retire_what_the_answer_replaces(owner_id, task_id)
+            # may have gone back to waiting since, and it did not find this step yet. Only at
+            # this head: the answer's step can already have run, and what it queued stays.
+            self._retire_what_the_answer_replaces(owner_id, task_id, at=base)
         _log.info("task resume enqueued", task_id=task_id, trigger=trigger.kind, retry=retry)
 
-    def _retire_what_the_answer_replaces(self, owner_id: str, task_id: str) -> None:
+    def _retire_what_the_answer_replaces(
+        self, owner_id: str, task_id: str, *, at: str | None = None
+    ) -> None:
         self._queue.retire_queued(
             owner_id=owner_id,
             job_type=TASK_LEG_JOB_TYPE,
             task_id=task_id,
             keep_trigger_kind=USER_REPLY_KIND,
             reason="retired: the user answered before this step ran",
+            idempotency_key=at,
         )
 
     # --- failure (A0 dead-letter → waiting(on_user)) + cancellation ---------

@@ -28,7 +28,14 @@ from persona.schedules import (
     fire_idempotency_key,
     fire_payload,
 )
-from persona.tasks import Contract, ContractBounds, Revived, TaskState, WaitKind
+from persona.tasks import (
+    Contract,
+    ContractBounds,
+    Revived,
+    ScheduledFire,
+    TaskState,
+    WaitKind,
+)
 from persona_api.approvals.kill_switch import KillSwitchStore
 from persona_api.db.community import create_community_schema, ensure_owner, make_community_engine
 from persona_api.db.engine import aware_utc
@@ -585,6 +592,42 @@ async def test_an_answer_given_while_a_worker_holds_the_step_leaves_one_step(
         await house._executor.execute(step)
 
     assert [s["payload"]["trigger"]["kind"] for s in house.waiting_steps()] == ["user_reply"]
+
+
+@pytest.mark.asyncio
+async def test_an_answer_does_not_retire_what_its_own_step_queued(
+    house: _House, engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The process that queued the answer stalls. Its step runs meanwhile, and leaves a step
+    for tomorrow behind: the second look must not take that one for an older step."""
+    task_id, _ = house.remind()
+    _ask(house, task_id)
+    tomorrow = datetime.now(UTC) + timedelta(days=1)
+    enqueue = JobQueue.enqueue
+
+    def _runs_at_once(self: JobQueue, **kwargs: Any) -> object:  # noqa: ANN401
+        queued = enqueue(self, **kwargs)
+        follow_up = TaskLegPayload(
+            task_id=task_id,
+            predecessor_seq=0,
+            trigger=ScheduledFire(schedule_id=f"self:{task_id}", fire_time=tomorrow),
+        )
+        enqueue(
+            self,
+            type=TASK_LEG_JOB_TYPE,
+            owner_id=_OWNER,
+            payload=follow_up.model_dump(mode="json"),
+            idempotency_key=f"task:{task_id}:after:0",
+            scheduled_at=tomorrow,
+        )
+        return queued
+
+    monkeypatch.setattr(JobQueue, "enqueue", _runs_at_once)
+    task = house.tasks.get(_OWNER, task_id)
+    reply_to_task(engine, _OWNER, task, "Two glasses, please.", now=datetime.now(UTC))
+
+    kinds = {step["payload"]["trigger"]["kind"] for step in house.waiting_steps()}
+    assert kinds == {"user_reply", "scheduled_fire"}
 
 
 # --- a pause while a step waits ---------------------------------------------------------------
