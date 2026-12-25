@@ -75,6 +75,14 @@ from persona_runtime.errors import (
     ScheduleTimePassedError,
 )
 from persona_runtime.graph_window import set_recent_window_from_messages
+from persona_runtime.held_decision import (
+    ask_again,
+    decision_waits,
+    hold_decision,
+    hold_suggestion,
+    is_held,
+    still_hold_suggestion,
+)
 from persona_runtime.initiative.verbs import (
     InitiativeVerb,
     InitiativeVerbInterpreter,
@@ -841,6 +849,7 @@ class ConversationLoop:
         # TC0: the turn's finished answer rounds and the call that is open now, on the loop
         # because a stop can end the turn at any await. Reset at every turn start.
         self._turn_answer_rounds: list[PricedRound] = []
+        self._held_if_unfinished: dict[str, str] = {}
         self._open_call: _OpenCall | None = None
         # R9-317: True once the turn starts its answer rounds. From then on the turn
         # reaches write-back, which prices everything, so a side call (a tool's model
@@ -969,6 +978,7 @@ class ConversationLoop:
         self._turn_side_rounds = ()
         self._turn_compaction_rounds = ()
         self._turn_answer_rounds = []
+        self._held_if_unfinished = {}
         self._open_call = None
         self._turn_answering = False
 
@@ -985,6 +995,22 @@ class ConversationLoop:
             locale=self._persona.identity.language_default,
             encoder=self._crisis_encoder,
         )
+        # In distress (the words say so) the model answers, with the care directive below. No gate
+        # below may answer instead or read the message as a yes or no, and a decision that is
+        # waiting goes on waiting (``held``). When only the encoder is worried, the message may
+        # well be a plain "no" or "stop": it counts as the answer or command it is, but a gate
+        # that found nothing certain leaves it to the model (``careful``). So does a reply to a
+        # careful answer that held something. None of these gets an offer afterwards.
+        in_distress = safety_verdict.in_distress
+        after_care = is_held(conversation)
+        worried = safety_verdict.action is not InterceptAction.NONE
+        careful = after_care or worried
+        held: dict[str, str] = {}
+        if in_distress:
+            held = hold_decision(conversation, suggestion_waits=self._suggestion_waits())
+        elif careful and self._suggestion_waits():
+            held = hold_suggestion() if worried else still_hold_suggestion(conversation)
+        self._held_if_unfinished = held
         if safety_verdict.action is InterceptAction.HARD and safety_verdict.completion is not None:
             completion_text = safety_verdict.completion.chat_text
             yield _text_chunk(completion_text)
@@ -993,7 +1019,12 @@ class ConversationLoop:
                 ConversationMessage(role="user", content=user_message, created_at=now_hard)
             )
             conversation.messages.append(
-                ConversationMessage(role="assistant", content=completion_text, created_at=now_hard)
+                ConversationMessage(
+                    role="assistant",
+                    content=completion_text,
+                    created_at=now_hard,
+                    metadata=held,
+                )
             )
             # Persist to episodic so history + recall reflect the exchange. No
             # TurnLog: no model ran, so there is no usage/tier telemetry to record.
@@ -1090,10 +1121,33 @@ class ConversationLoop:
         # re-prices this figure the same way (:meth:`_side_calls`).
         self.price_turn_so_far()
 
+        # A yes after a careful answer may be about that answer, so a decision held over it is
+        # asked once more instead of approved. Any other reply is about the careful answer.
+        if after_care and is_affirmative_confirmation(user_message):
+            again = ask_again(conversation, suggestion_waits=self._suggestion_waits())
+            if again is not None:
+                question, waiting = again
+                yield _text_chunk(question)
+                now_h = datetime.now(UTC)
+                conversation.messages.append(
+                    ConversationMessage(role="user", content=user_message, created_at=now_h)
+                )
+                conversation.messages.append(
+                    ConversationMessage(
+                        role="assistant", content=question, created_at=now_h, metadata=waiting
+                    )
+                )
+                yield _final_chunk(None)
+                return
+
         # Spec A4 (T9b, criterion 8): steer a LIVE task by saying so. Runs first — "cancel that" /
         # "pause it" is about an existing task, not a new one. Pause/resume apply immediately; a
         # cancel asks a consequence-aware confirmation, so a misheard cancel never kills a task.
-        if self._steering_interpreter is not None and self._task_reader_provider is not None:
+        if (
+            not in_distress
+            and self._steering_interpreter is not None
+            and self._task_reader_provider is not None
+        ):
             pending_cancel = _pending_cancel_task_id(conversation)
             if pending_cancel is not None:
                 if is_affirmative_confirmation(user_message):
@@ -1166,7 +1220,11 @@ class ConversationLoop:
         # steering seam. A pending re-echo + a clean confirm emits ``task_rescheduled``; otherwise a
         # reschedule cue resolves the target (honest — ambiguous lists + asks) and re-echoes the
         # FULL new clause in the user's tz (+ a quiet-hours warn) for confirmation.
-        if self._reschedule_interpreter is not None and self._task_reader_provider is not None:
+        if (
+            not in_distress
+            and self._reschedule_interpreter is not None
+            and self._task_reader_provider is not None
+        ):
             pending_r = _pending_reschedule_event(conversation)
             if pending_r is not None:
                 if is_affirmative_confirmation(user_message):
@@ -1277,7 +1335,13 @@ class ConversationLoop:
         # initiative proposal is a confirmation, not a dial instruction); then the cue-gated
         # conservative dial interpreter. Falls through unchanged on ambiguity — the dial
         # never moves and nothing confirms on a guess.
-        if self._initiative_pending_provider is not None:
+        # A yes or no to a question the persona has just asked is about that question.
+        if (
+            not in_distress
+            and not after_care
+            and not decision_waits(conversation)
+            and self._initiative_pending_provider is not None
+        ):
             resolved = resolve_initiative_pending(user_message, self._initiative_pending_provider())
             if resolved is not None:
                 verb, notice_id = resolved
@@ -1316,7 +1380,11 @@ class ConversationLoop:
                 )
                 yield _final_chunk(None)
                 return
-        if self._initiative_verb_interpreter is not None and detect_initiative_cue(user_message):
+        if (
+            not in_distress
+            and self._initiative_verb_interpreter is not None
+            and detect_initiative_cue(user_message)
+        ):
             with self._side_calls():
                 dial_verb = await self._initiative_verb_interpreter.interpret(user_message)
             if dial_verb is not None:
@@ -1339,8 +1407,8 @@ class ConversationLoop:
         # confirm reply to a pending proposal must be read as a confirmation, not re-analysed
         # for ambiguity. The gate is inert unless a recognizer is wired (additive). It owns the
         # turn when it fires (echo / ask-once / confirm) and otherwise falls through unchanged.
-        if self._standing_recognizer is not None:
-            pending = _pending_contract_draft(conversation)
+        if not in_distress and self._standing_recognizer is not None:
+            pending = None if after_care else _pending_contract_draft(conversation)
             if pending is not None:
                 refusal = (
                     await self._background_work_refusal()
@@ -1432,7 +1500,7 @@ class ConversationLoop:
                 # model turn here is the confabulation door (R4-C1-20). The clarify re-carries
                 # the proposal + the ask-once marker; a SECOND miss releases to ordinary chat
                 # (the user has moved on — no trap).
-                if not _pending_clarify_asked(conversation):
+                if not (careful or _pending_clarify_asked(conversation)):
                     clarify = _render_pending_clarify(pending)
                     yield _text_chunk(clarify)
                     now_cl = datetime.now(UTC)
@@ -1452,8 +1520,8 @@ class ConversationLoop:
                     )
                     yield _final_chunk(None)
                     return
-                # The one clarify is spent → abandon the proposal and fall through to
-                # ordinary chat.
+                # The one clarify is spent, or the person needs an answer and not that question
+                # → abandon the proposal and fall through to ordinary chat.
             else:
                 with self._side_calls():
                     contract = await self._standing_recognizer.recognize(
@@ -1476,7 +1544,11 @@ class ConversationLoop:
                     )
                     yield _final_chunk(None)
                     return
-                if contract.kind is RecognitionKind.ASK_ONCE and contract.question is not None:
+                if (
+                    contract.kind is RecognitionKind.ASK_ONCE
+                    and contract.question is not None
+                    and not careful
+                ):
                     cq = contract.question
                     if on_event is not None:
                         await on_event(
@@ -1513,7 +1585,7 @@ class ConversationLoop:
         # with the care directive below.
         proactive = (
             await self._decide_proactive_question(conversation, user_message, persona_id)
-            if safety_verdict.action is InterceptAction.NONE
+            if not careful
             else None
         )
         if proactive is not None and proactive.question is not None:
@@ -2042,8 +2114,8 @@ class ConversationLoop:
         # can't do something a known-tool-catalog tool would enable AND the
         # persona's allow-list lacks that tool, we offer one-tap consent via a
         # Spec-21 ProactiveQuestion (emitted below, after write-back). The
-        # pre-generation Spec 21 hook is untouched. One offer per turn.
-        gap_signal = detect_tool_gap(assistant_text, self._toolbox.names())
+        # pre-generation Spec 21 hook is untouched. One offer per turn, none in distress.
+        gap_signal = detect_tool_gap(assistant_text, self._toolbox.names()) if not careful else None
         tool_gap_detected = [gap_signal.tool_name] if gap_signal is not None else []
 
         # Spec 27 T11 (D-27-7): runtime MCP-gap detection — the MCP-layer mirror
@@ -2052,7 +2124,9 @@ class ConversationLoop:
         # it can't do something a catalog MCP server would enable AND the persona
         # has no mcp:<server>: tool, we offer one-tap consent (emitted below).
         mcp_gap_signal = (
-            detect_mcp_gap(assistant_text, self._toolbox.names()) if gap_signal is None else None
+            detect_mcp_gap(assistant_text, self._toolbox.names())
+            if gap_signal is None and not careful
+            else None
         )
         mcp_unavailable_requested = (
             [mcp_gap_signal.server_name] if mcp_gap_signal is not None else []
@@ -2069,7 +2143,7 @@ class ConversationLoop:
         # (the graph can never mint a confabulated "I scheduled it" fact from this turn).
         claim_signal = None if booked else detect_schedule_claim(assistant_text)
         if claim_signal is not None:
-            correction = render_schedule_correction()
+            correction = render_schedule_correction(offer=not careful)
             yield _text_chunk(f"\n\n{correction}")
             assistant_text = f"{assistant_text}\n\n{correction}"
             _logger.info(
@@ -2128,7 +2202,12 @@ class ConversationLoop:
             ConversationMessage(role="user", content=user_prompt_content, created_at=now)
         )
         conversation.messages.append(
-            ConversationMessage(role="assistant", content=assistant_text, created_at=now)
+            ConversationMessage(
+                role="assistant",
+                content=assistant_text,
+                created_at=now,
+                metadata=held,
+            )
         )
 
         # Spec 26 T10: surface the tool-gap consent offer as a follow-up to the
@@ -2834,6 +2913,21 @@ class ConversationLoop:
         proportional billing only ever rides a PRICED record. Read-only.
         """
         return self._last_turn_cost_basis
+
+    def _suggestion_waits(self) -> bool:
+        """Whether a suggestion of the persona is open in its ledger."""
+        pending = self._initiative_pending_provider
+        return pending is not None and pending() is not None
+
+    @property
+    def held_if_unfinished(self) -> dict[str, str]:
+        """The decision the current turn holds, for a caller that saves it unfinished.
+
+        A turn that ends well puts it on its answer. One that failed or was stopped has no answer
+        in the conversation, and the row the caller saves for it is then the persona's last
+        message: without this a waiting decision would be lost with it. Empty on most turns.
+        """
+        return self._held_if_unfinished
 
     @property
     def last_turn_served(self) -> bool:

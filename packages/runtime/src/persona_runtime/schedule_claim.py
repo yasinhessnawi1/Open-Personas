@@ -158,15 +158,21 @@ def detect_schedule_claim(model_output: str) -> ScheduleClaimSignal | None:
     return None
 
 
-def render_schedule_correction() -> str:
+def render_schedule_correction(*, offer: bool = True) -> str:
     """The deterministic, honest, ACTIONABLE correction (version 1.0).
 
     Appended by the LOOP (never requested from the model) when a claim fired in the
     ¬created state. Names both real doors: the calendar's direct create surface and the
     explicit confirm flow — honest about what did NOT happen, concrete about what to do.
+
+    ``offer=False`` says only what did not happen: a person in distress must not wait for a
+    reminder that does not exist, and must not be asked to plan one either.
     """
+    fact = "To be clear: I haven't actually created a schedule just now."
+    if not offer:
+        return fact
     return (
-        "To be clear: I haven't actually created a schedule just now. "
+        f"{fact} "
         "You can set one up yourself from your calendar (Schedule → New reminder), "
         "or tell me exactly what to schedule and when, and I'll set it up once you confirm."
     )

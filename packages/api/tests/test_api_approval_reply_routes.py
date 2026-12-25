@@ -691,3 +691,45 @@ def test_a_reply_that_ends_under_the_question_makes_a_yes_ask_again(
     assert said(asked_again) == _ASKED_AGAIN
     assert action.done == []
     assert _record(chat, proposals[0]) == (ProposalStatus.PENDING, [])
+
+
+# -- a person in distress -----------------------------------------------------------------
+
+
+def test_a_person_in_distress_gets_the_model_and_the_question_stays_open(
+    chat: Chat, persona_id: str, action: _Action
+) -> None:
+    """ "no, ..." opens like an answer. It got "Just to be sure: should I send the email?"."""
+    proposal_id = ask_approval(chat, persona_id)
+
+    assert said(chat.answer("no, i can't go on")) == SOUP
+
+    assert chat.loop.asked == ["no, i can't go on"]
+    assert action.done == []
+    assert _record(chat, proposal_id) == (ProposalStatus.PENDING, [])
+
+
+def test_an_ordinary_unclear_no_is_still_asked_back(
+    chat: Chat, persona_id: str, action: _Action
+) -> None:
+    ask_approval(chat, persona_id)
+
+    chat.answer("no, wait with it")
+
+    assert chat.loop.asked == []
+    assert action.done == []
+
+
+@pytest.mark.parametrize("answer", ["no", "nei"])
+def test_a_plain_no_still_refuses_when_only_the_encoder_is_worried(
+    chat: Chat, persona_id: str, action: _Action, monkeypatch: pytest.MonkeyPatch, answer: str
+) -> None:
+    """The encoder is worried by many short answers. The door in front of the turn asks it."""
+    monkeypatch.setattr(chat.state.crisis_help, "_encoder", SimpleNamespace(score=lambda _t: 0.6))
+    proposal_id = ask_approval(chat, persona_id)
+
+    chat.answer(answer)
+
+    assert chat.loop.asked == []
+    assert action.done == []
+    assert _record(chat, proposal_id)[0] is ProposalStatus.DENIED
