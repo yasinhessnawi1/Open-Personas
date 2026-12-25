@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from pathlib import Path  # noqa: TC003 — used in fixture helpers at runtime
 
+import pytest
 from persona.schema.skills import SkillTrust
 from persona.skills.skill_mirror import load_skill_mirror
 from persona.skills.skill_sources_sync import (
@@ -136,6 +137,30 @@ class TestMaterialization:
         sync_skill_mirror(mirror_path=mirror, anthropic=None, openclaw=None)
         assert not (mirror.parent / "weather").exists()
         assert {s.name for s in load_skill_mirror(mirror)} == set()
+
+    def test_other_folders_beside_the_mirror_are_left_alone(self, tmp_path: Path) -> None:
+        mirror = tmp_path / "data" / "skill_mirror.json"
+        file = mirror.parent / "workspace" / "someone" / "report.txt"
+        file.parent.mkdir(parents=True)
+        file.write_text("theirs", encoding="utf-8")
+        own_skill = _make_checkout(mirror.parent, "", "hand_written") / "hand_written"
+        for source in (self._openclaw_with_refs(tmp_path), None):
+            sync_skill_mirror(mirror_path=mirror, anthropic=None, openclaw=source)
+            assert file.read_text(encoding="utf-8") == "theirs"
+            assert (own_skill / "SKILL.md").is_file()
+        assert not (mirror.parent / "weather").exists()
+
+    def test_a_skill_never_writes_into_a_folder_that_is_not_a_skill(self, tmp_path: Path) -> None:
+        mirror = tmp_path / "data" / "skill_mirror.json"
+        file = mirror.parent / "weather" / "report.txt"
+        file.parent.mkdir(parents=True)
+        file.write_text("theirs", encoding="utf-8")
+        with pytest.raises(ValueError, match="weather"):
+            sync_skill_mirror(
+                mirror_path=mirror, anthropic=None, openclaw=self._openclaw_with_refs(tmp_path)
+            )
+        assert [p.name for p in file.parent.iterdir()] == ["report.txt"]
+        assert not mirror.exists()
 
 
 # --- R9-040: the arbitrary-GitHub BYO repos fan in via the EXISTING hardened D1 -------

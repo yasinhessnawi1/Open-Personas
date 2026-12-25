@@ -159,6 +159,44 @@ def test_a_voice_set_while_the_editor_saves_stays_remembered(
     }
 
 
+def test_a_new_conversation_does_not_wait_for_a_save(
+    migrated_engine: Engine, app_engine: Engine
+) -> None:
+    """R9-364: the save's lock lets the persona's children in; ``FOR UPDATE`` held them up."""
+    token = current_user_id.set(_OWNER)
+    try:
+        with app_engine.begin() as saving, migrated_engine.begin() as other:
+            assert persona_service.lock_persona_row(saving, _PERSONA) is not None
+            other.execute(text("SET LOCAL lock_timeout = '2s'"))
+            other.execute(
+                text(
+                    "INSERT INTO conversations (id, owner_id, persona_id) "
+                    "VALUES ('conv_during_save', :u, :p)"
+                ),
+                {"u": _OWNER, "p": _PERSONA},
+            )
+    finally:
+        current_user_id.reset(token)
+
+
+@pytest.mark.parametrize("wanted", ["FOR NO KEY UPDATE", "FOR UPDATE"])
+def test_another_writer_and_a_delete_still_wait_for_a_save(
+    migrated_engine: Engine, app_engine: Engine, wanted: str
+) -> None:
+    """The first is what every YAML writer takes, the second what a delete or an erasure does."""
+    token = current_user_id.set(_OWNER)
+    try:
+        with app_engine.begin() as saving, migrated_engine.connect() as other:
+            assert persona_service.lock_persona_row(saving, _PERSONA) is not None
+            with pytest.raises(OperationalError, match="could not obtain lock"):
+                other.execute(
+                    text(f"SELECT id FROM personas WHERE id = :p {wanted} NOWAIT"),  # noqa: S608
+                    {"p": _PERSONA},
+                )
+    finally:
+        current_user_id.reset(token)
+
+
 def test_another_owner_cannot_save_the_persona(migrated_engine: Engine, app_engine: Engine) -> None:
     """Row level security still scopes the locked read: the stranger finds no persona."""
     with pytest.raises(PersonaNotFoundError):

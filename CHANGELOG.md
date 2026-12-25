@@ -51,7 +51,7 @@ Per-spec entries are added by the close-out phase of each spec.
   `PERSONA_API_AVATAR_GENERATION_ENABLED=false`, new personas keep their default mark, asking
   for a new portrait says it is off, and nobody is charged for one. Uploaded avatars and the
   "Create an image" tool keep working. On by default; off on the hosted service.
-- **A page on claude.ai can talk as your persona.** Open Persona can be added to Claude as a
+- **A page on claude.ai can talk as your persona.** Open Personas can be added to Claude as a
   custom connector. You sign in with your own account, the page gets the persona's instructions
   with what it remembers, Claude answers on your own plan, and the turn is saved to the
   persona's memory. Preparing and saving a turn uses no credits and calls no model on our side.
@@ -329,8 +329,14 @@ Per-spec entries are added by the close-out phase of each spec.
 ### Fixed
 - **Five more models on OpenRouter use tools directly** instead of writing the call as text:
   GLM 5.3 and its Flash version, both DeepSeek V4 models, and Qwen3 30B (R9-389).
+- **Switching on the skill sync cannot remove other data.** The server setup pointed the skill
+  mirror at the data folder itself, and the sync's clean-up would have removed every folder in it.
+  The mirror has a folder of its own now, and the sync removes only skills it brought itself. It
+  is off by default, so nothing was lost.
 - **A long persona name stays inside its Message button** on the persona page; it ends in dots
   instead of running over the edge.
+- **A message with a very long run of spaces is read in one pass.** Three patterns (a clear yes, a
+  clear no, and "stop suggesting things") tried every way to split the spaces.
 - **One slow free model no longer holds up a chat reply.** On the free plan, a model that has
   not started its reply after 20 seconds is passed over for the next one; the last one may take
   its time. Paid plans, and work that does not stream such as agent runs, are unchanged. Four free models on OpenRouter now use tools directly instead
@@ -355,6 +361,16 @@ Per-spec entries are added by the close-out phase of each spec.
   `open-persona-alert@.service` by re-running `provision.sh`, or by copying it to
   `/etc/systemd/system` and running `systemctl daemon-reload`; until then `bin/preflight.sh`
   warns, and the old unit still records and sends its alerts, without a reason.
+- **The server's packages are up to date with their published security fixes.** Starlette,
+  python-multipart, Pillow, pypdf, cryptography, certifi, aiohttp, urllib3, the MCP SDK and
+  others move to a fixed version, and an uploaded picture is only offered to the decoder for its
+  own type. **Upgrading:** rebuild your images, or run `uv sync`.
+- **A customer deleted by hand in the Stripe dashboard can buy again (R9-453).** The account kept
+  the deleted customer's id, so every checkout and the billing portal answered with an error, for
+  good. When Stripe says that the customer was deleted, the account now gets a new one and goes
+  to the free plan, since Stripe ended the old subscription with the customer.
+  Credits paid for before that are still granted when Stripe reports the payment late; a
+  payment that cannot be matched to its buyer for certain is an ERROR in the log.
 - **An erased persona's tool audit no longer comes back when one of its avatar jobs ends late
   (R9-383).** A persona erased while its avatar was being generated got one tool audit line
   back after the erasure, recreating `{persona}.tools.jsonl` in the audit root for good (or a
@@ -499,10 +515,13 @@ Per-spec entries are added by the close-out phase of each spec.
   the server stops while an approved action runs, the task carries on by itself, and its
   next step is first told that the action may have been done. The approvals page asks
   what was recorded before it says that an answer didn't go through.
+  once background work is running again. If the check fails, nothing extra is said. An
+  ordinary message asks nothing, and nothing you pay changes.
 - **The task page says so when background work is not running (R9-363).** Starting a task,
-  answering its question, Resume, Pick up and Retry used to look done while no worker was
-  there to carry them out. Now nothing changes and you are told right away, with your text
-  still in its box. An approval you decline is kept, and you are told the task carries on once
+  answering its question, Resume, Pick up and Retry used to look done while no worker was there
+  to carry them out. Now nothing changes and you are told right away, with your text still in
+  its box, and an answer you are typing on the Activity page never moves to another task when
+  the list changes. An approval you decline is kept, and you are told the task carries on once
   background work is running again.
 - **In the web chat and on Telegram and the other connected channels, the persona tells you
   right away when background work cannot run (R9-353).** It used to confirm a task, book a
@@ -585,6 +604,14 @@ Per-spec entries are added by the close-out phase of each spec.
   Only a query that answered in time counts as taken in time in that share.
   `PERSONA_VOICE_GRAPH_QUERY_WORKERS` takes its default from the runtime pool's own, so the
   documented and the actual default cannot drift apart.
+- **A fact or view you remove from a persona is no longer recalled (R9-390).** Saving a persona
+  added and changed facts but never took the removed ones out of its memory, so they kept coming
+  back in its answers. Now, after a save, only the facts and views in the persona's text are
+  recalled. Nothing is deleted: a removed fact keeps its history, and works again if you put it
+  back. What the persona learned itself is never touched. Existing personas are put right the
+  next time they are saved. **For a custom memory transport:** `supersedes` may now name a
+  version as its own replacement, which retires it, and may name a retired version, which brings
+  it back; `persona.stores.versioning.can_be_superseded` is the rule.
 - **A model call is one request to the provider, not up to three (R9-336).** The chat
   backends and the OpenAI, OpenRouter and NVIDIA image backends built their `openai` and
   `anthropic` SDK clients with the SDK's default of two automatic retries, so a failing
@@ -680,6 +707,13 @@ Per-spec entries are added by the close-out phase of each spec.
   moved, so a forget that landed in between was undone and the deleted text came back. A
   forget that renumbered the versions left a gap the history then refused to read. The write
   now lands only if what it read is still there (R9-271).
+- **A message, document or web page with a mark like `<|endoftext|>` in it no longer ends the
+  chat (R9-475).** Counting the length of such a text failed, so every later answer in that chat
+  failed too. It is now counted as the ordinary text it is.
+- **The rate limit holds across the turn of a minute (R9-362).** Requests were counted per clock
+  minute, so a burst just before and just after the turn reached twice the limit. A used up
+  limit now comes back evenly over the next minute instead of all at once, and a refused request
+  is not counted. The limits themselves, the headers and the settings are unchanged.
 - **A memory summary or a gist written from something you forget during its model call no
   longer appears.** Both are written by a model call that takes seconds, and a forget inside
   it could leave a summary of what was forgotten in the prompt, in recall and in the episodic
@@ -701,6 +735,10 @@ Per-spec entries are added by the close-out phase of each spec.
   voice on a separate host the api's dictation proxy goes through that edge, so the
   dictation route (`/v1/stt`) now allows 12 MB. Every other voice route stays at 1 MB,
   because a large unauthenticated body would stall the voice service while it is read.
+- **Deleting a conversation while it is being summarised for memory leaves nothing behind
+  (R9-352).** In a window of a few milliseconds the background job could still store its progress
+  mark (the conversation's id and a message count, no content) after the delete, where it stayed
+  until the account was erased. The delete now waits for that write and removes it.
 - **Forgetting something now also forgets the summary written from it.** A persona
   keeps a short summary of what it knows about you, rebuilt in the background from
   its memories. When you deleted a conversation and asked it to forget, the
@@ -720,6 +758,11 @@ Per-spec entries are added by the close-out phase of each spec.
   versions in the order they were saved. If an update finds one, it stops before
   changing anything and names the command; on the community edition it names a
   command that works without the app running.
+- **Learning from a conversation asks the model again only when it has to (R9-357).** An answer
+  in words that there is nothing to remember was taken for a broken one and asked twice more,
+  each time using a request of the free models' daily limit. And facts the model sent under the
+  wrong name were taken for "nothing to remember" and lost; now it is asked again. What a
+  conversation costs you does not change: it is charged once, as before.
 - **Rolling a memory back follows the same rules as changing it.** A rollback skipped
   the checks every other change goes through, so a persona could undo a fact without
   the confidence and reason a change of its own needs.

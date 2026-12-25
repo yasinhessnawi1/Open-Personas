@@ -21,15 +21,18 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from persona.tasks import Contract, Task, TaskState, WaitKind
+from persona_api.app import create_app
 from persona_api.auth import AuthenticatedUser, get_current_user
+from persona_api.config import APIConfig, Edition
 from persona_api.db.community import create_community_schema, ensure_owner, make_community_engine
 from persona_api.db.models import personas as personas_t
 from persona_api.errors import register_exception_handlers
 from persona_api.middleware.rls_context import current_user_id
 from persona_api.routes import runs as runs_route
 from persona_api.routes import tasks as tasks_route
-from persona_api.services import task_control_service, work_dispatch_service
+from persona_api.services import persona_service, task_control_service, work_dispatch_service
 from persona_api.services.task_steering_service import ControlSteeringPort
+from persona_api.services.worker_gate import TASK_LEG_WORK, no_live_worker_refusal
 from persona_api.tasks.handler import TASK_LEG_JOB_TYPE
 from persona_api.tasks.store import TaskStore
 from persona_runtime.task_origination import SteeringOutcome, SteeringVerb
@@ -39,6 +42,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
 
+    from persona.stores.embedder import Embedder
     from sqlalchemy import Engine
 
 _NOW = datetime(2026, 12, 12, 9, 0, tzinfo=UTC)
@@ -371,11 +375,25 @@ def test_a_new_task_with_a_live_worker_is_created(engine: Engine, queue: _Record
     assert _legs(queue) == 1
 
 
-def test_the_api_root_wires_the_routes_gate() -> None:
-    """The lifespan is too heavy to boot here, so this reads its one assignment."""
-    from pathlib import Path
+def test_the_started_app_gives_the_task_routes_their_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, embedder: Embedder
+) -> None:
+    """Without a gate the routes queue without a word, so a lost wiring would be silent."""
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("APP_DATABASE_URL", raising=False)
+    monkeypatch.setattr(persona_service, "default_embedder", lambda *_a, **_k: embedder)
+    app = create_app(
+        APIConfig(
+            edition=Edition.community,
+            community_db_path=tmp_path / "community.db",
+            community_memory_path=tmp_path / "chroma",
+            workspace_root=tmp_path / "work",
+            audit_root=str(tmp_path / "audit"),
+        )
+    )
 
-    import persona_api
-
-    source = (Path(persona_api.__file__).parent / "app.py").read_text(encoding="utf-8")
-    assert "app.state.task_leg_gate = (\n        worker_gate(rls_engine, TASK_LEG_WORK)" in source
+    with TestClient(app):
+        gate = app.state.task_leg_gate
+        assert gate is not None
+        assert gate.func is no_live_worker_refusal
+        assert gate.args == (app.state.rls_engine, TASK_LEG_WORK)
