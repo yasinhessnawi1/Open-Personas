@@ -149,7 +149,8 @@ export function waitingMessages(
       accepted = [];
     }
     if (m.role !== "user") continue;
-    const unsent = m.unsent ?? (m.sending && { maybeSaved: m.content });
+    const unsent: Unsent | undefined =
+      m.unsent ?? (m.sending ? { maybeSaved: m.content } : undefined);
     if (!unsent) {
       accepted.push(m.content);
       continue;

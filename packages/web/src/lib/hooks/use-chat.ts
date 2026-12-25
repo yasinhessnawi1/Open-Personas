@@ -240,7 +240,7 @@ export function useChat(
               ((prevMsg.events?.length ?? 0) > 0 ||
                 (prevMsg.tools?.length ?? 0) > 0)
             ) {
-              return prevMsg;
+              return { ...prevMsg, brokeOff: undefined };
             }
           }
           return persistedToView(m);
@@ -420,7 +420,9 @@ export function useChat(
    * completion) — the MOST common regenerate click (right after a reply just
    * finished streaming) would otherwise target an id the server has never
    * heard of. `savedTailTarget` finds the reply that was clicked in the saved
-   * conversation, and nothing is sent when it is no longer the last one.
+   * conversation, and nothing is sent when it is no longer the last one. Nor when
+   * the answer broke off here and the server has all of it, or still writes it
+   * (R9-429): that one is shown, and only the next press asks for another.
    *
    * Streams the SAME frame shapes as `send()` via the identical
    * `applyTurnFrame` reducer, replacing the target bubble'S content IN PLACE
@@ -437,7 +439,11 @@ export function useChat(
       if (ctrl.signal.aborted) return;
       const target =
         fresh && savedTailTarget(fresh, shown, assistantMessageId, "assistant");
-      if (!target) {
+      const status = target?.streaming_status;
+      const unread =
+        shown.find((m) => m.id === assistantMessageId)?.brokeOff &&
+        (status === "complete" || status === "running");
+      if (!target || unread) {
         end(ctrl);
         // Renewed already, or another tab went on: the reload shows that, and an
         // answer that still runs is followed.
@@ -674,6 +680,11 @@ export function useChat(
 
   const reattach = useCallback(
     async (opts?: ReattachOptions) => {
+      const reply = opts?.reply;
+      if (reply)
+        setMessages((m) =>
+          m.map((msg) => (msg.id === reply ? { ...msg, brokeOff: true } : msg)),
+        );
       // P3-D-5b: guard on the ref (not the `streaming` state closure) so a reattach
       // invoked from `send`'s disconnect catch, right after `setStreaming(false)`,
       // before the re-render, sees the current value instead of a stale `true`.
@@ -709,7 +720,6 @@ export function useChat(
       const asstId = active.message_id;
       // R9-442: the answer that broke off goes on in its own bubble, from the text
       // it already shows.
-      const reply = opts?.reply;
       if (reply && !messagesRef.current.some((m) => m.id === asstId))
         setMessages((m) =>
           m.map((msg) => (msg.id === reply ? { ...msg, id: asstId } : msg)),
@@ -804,6 +814,20 @@ export function useChat(
       abortRef.current = null;
     };
   }, [conversationId]);
+
+  // R9-429: a look that found no network is made again once there is one, for an
+  // answer that broke off and for a message that may have arrived.
+  useEffect(() => {
+    const onOnline = () => {
+      const shown = messagesRef.current;
+      const reply = shown.find((m) => m.brokeOff)?.id;
+      const about = shown.find((m) => m.unsent?.maybeSaved !== undefined)?.id;
+      if (reply || about)
+        void reattachRef.current({ reply, about }).catch(() => {});
+    };
+    window.addEventListener("online", onOnline);
+    return () => window.removeEventListener("online", onOnline);
+  }, []);
 
   /**
    * R9-429: send an unsent message again, with its pictures and documents.

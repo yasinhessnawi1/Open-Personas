@@ -25,7 +25,8 @@ interface Row {
 
 /**
  * What becomes of a request: answered, never there, there but its answer lost,
- * its answer broken off halfway for good, failed before its first word, begun
+ * its answer broken off halfway for good, broken off by a network that stays away
+ * while the server finishes the answer, failed before its first word, begun
  * without any text so far, still without a sign of an answer, or refused with a
  * status.
  */
@@ -35,6 +36,7 @@ type Fate =
   | "answer lost"
   | "broken off"
   | "broken off, still running"
+  | "broken off, no network"
   | "no word"
   | "begun"
   | "on its way"
@@ -121,6 +123,7 @@ function ask(what: string, run: () => string): Response | Promise<Response> {
       saved = saved.map((m, i) =>
         i === saved.length - 1 ? { ...m, streaming_status: "interrupted" } : m,
       );
+    else if (fate === "broken off, no network") offline = true;
     // The last text the server saved is older than what is on screen.
     else
       running = {
@@ -458,6 +461,65 @@ describe("useChat: a message that arrived although its answer was lost", () => {
     await retry();
     expect(asked).toEqual(["send typed"]);
     expect(words()).toEqual([...FIRST, "typed", "answer to typed"]);
+  });
+});
+
+describe("useChat: an answer that broke off here and is whole on the server", () => {
+  /** Lose the network halfway through an answer, and get it back. */
+  async function breakOff(how: "send" | "retry" | "edit") {
+    const page = await openChat();
+    fates = ["broken off, no network"];
+    if (how === "send") await page.send("typed");
+    else if (how === "retry") await page.retry();
+    else await page.edit("typed");
+    expect(page.words().at(-1)).toBe("half");
+    expect(page.chat.current.error).toBe(true);
+    offline = false;
+    return page;
+  }
+
+  it.each(["send", "retry", "edit"] as const)(
+    "(%s) is shown on Retry, and only the next Retry asks for another",
+    async (how) => {
+      const { chat, words, retry } = await breakOff(how);
+      expect(asked).toHaveLength(1);
+      const whole = saved.map((m) => m.content);
+
+      await retry();
+      expect(asked).toHaveLength(1);
+      expect(words()).toEqual(whole);
+      expect(chat.current.error).toBe(false);
+
+      await retry();
+      expect(asked).toHaveLength(2);
+      expect(words().at(-1)).toBe("new answer");
+    },
+  );
+
+  it("is shown by itself once there is a network again", async () => {
+    const { chat, words } = await breakOff("send");
+    act(() => {
+      window.dispatchEvent(new Event("online"));
+    });
+    await waitFor(() =>
+      expect(words()).toEqual([...FIRST, "typed", "answer to typed"]),
+    );
+    expect(chat.current.error).toBe(false);
+    expect(asked).toEqual(["send typed"]);
+  });
+
+  it("finds a message that arrived without an answer then too", async () => {
+    const { words, last, send } = await openChat();
+    fates = ["unreachable"];
+    await send("typed");
+    expect(last().question.unsent).toBeTruthy();
+    save("typed");
+    act(() => {
+      window.dispatchEvent(new Event("online"));
+    });
+    await waitFor(() =>
+      expect(words()).toEqual([...FIRST, "typed", "answer to typed"]),
+    );
   });
 });
 

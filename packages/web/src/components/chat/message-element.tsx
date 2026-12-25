@@ -161,6 +161,8 @@ export interface MessageElementView {
   streamingStatus?: string;
   /** R9-429: set on both rows of a message that could not be sent, until it is. */
   unsent?: Unsent;
+  /** R9-429: the stream of this answer broke off; the server may have all of it. */
+  brokeOff?: boolean;
   /** R9-432: set on a question until the first frame of its answer. */
   sending?: boolean;
   tools?: ToolEntry[];
