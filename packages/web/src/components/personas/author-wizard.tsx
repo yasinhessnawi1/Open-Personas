@@ -472,7 +472,9 @@ export function AuthorWizard({
         {/* Drafter-path errors only; quick-edit errors render in the card. */}
         {error && !doc ? (
           <p
-            className="type-ui text-destructive"
+            ref={focusNotice}
+            tabIndex={-1}
+            className="type-ui text-destructive outline-none"
             role="alert"
             data-slot="author-wizard-error"
           >

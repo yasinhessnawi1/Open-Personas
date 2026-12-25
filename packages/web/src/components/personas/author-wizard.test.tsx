@@ -451,6 +451,16 @@ describe("AuthorWizard: a refused draft says why (R9-430)", () => {
     describeAndGenerate(container);
     await findByText(messages.author.authorLost);
   });
+
+  it("goes to the reason after a failed draft (R9-432)", async () => {
+    author.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    const { container, findByRole } = renderWizard();
+    describeAndGenerate(container);
+    // The button that was pressed was gone while it drafted, so the focus was lost.
+    const reason = await findByRole("alert");
+    expect(reason.textContent).toBe(messages.author.authorLost);
+    expect(document.activeElement).toBe(reason);
+  });
 });
 
 describe("AuthorWizard: what was typed is not lost (R9-432)", () => {
