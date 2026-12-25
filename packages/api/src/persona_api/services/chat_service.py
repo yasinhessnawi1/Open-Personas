@@ -386,16 +386,11 @@ def list_conversations(*, rls_engine: Engine, limit: int, offset: int) -> list[d
     # within each conversation and keep only rank 1. ``created_at`` ties are
     # broken by ``id`` so the pick is deterministic.
     #
-    # R9-025 leg C: excludes SUPERSEDED rows up front (``superseded_at IS NULL``)
-    # — belt-and-braces defensive correctness. A regenerate/edit's replacement row
-    # always carries a LATER ``created_at`` than the row it superseded, so rank-1
-    # naturally lands on the replacement even without this filter in the steady
-    # state; the filter only matters for the narrow transient window between the
-    # supersede UPDATE committing and the replacement INSERT committing (they are
-    # two separate statements, not one transaction, in ``regenerate_turn`` /
-    # ``edit_and_rerun_turn``) — without it, a preview fetched in that exact
-    # instant would show the now-hidden old reply instead of falling back to the
-    # still-visible preceding message.
+    # R9-025 leg C: leaves out SUPERSEDED rows (``superseded_at IS NULL``). The old
+    # rows and the turn that replaces them change in one transaction (``open_turn``),
+    # so the newest row is usually the one in force anyway. Not after a Retry or an
+    # Edit that failed without a word (R9-429): its hidden rows are newer than the old
+    # answer that came back, and without this filter the preview would be empty.
     ranked = (
         select(
             messages_t.c.conversation_id.label("conversation_id"),
