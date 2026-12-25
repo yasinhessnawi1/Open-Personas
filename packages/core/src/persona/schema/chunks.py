@@ -30,6 +30,7 @@ __all__ = [
     "ChunkProvenance",
     "PersonaChunk",
     "WriteSource",
+    "authored_chunk_id",
     "make_chunk_id",
     "mint_chunk_id",
     "verify_content_hash",
@@ -208,6 +209,17 @@ def version_chunk_id(
     return f"{persona_id}::{store_kind}::{logical_id}::v{version:04d}::{digest}"
 
 
+def authored_chunk_id(persona_id: str, store_kind: str, content_hash: str, attempt: int = 0) -> str:
+    """The id of a fact or view added to a persona that already has some (R9-390).
+
+    Named by content, so two identical saves make one row and two different ones make two.
+    ``attempt`` separates a new entry from an older chain that began with the same content and
+    has moved on since.
+    """
+    suffix = f"::{attempt}" if attempt else ""
+    return f"{persona_id}::{store_kind}::{content_hash[:_VERSION_ID_HASH_CHARS]}{suffix}"
+
+
 def _ensure_utc(value: datetime) -> datetime:
     """Reject naive datetimes; pass tz-aware datetimes through.
 
@@ -239,7 +251,8 @@ class ChunkProvenance(BaseModel):
             values (D-01-8).
         version: Monotonic per ``logical_id`` starting at 1.
         superseded_by: The ``id`` of the version that supersedes this one,
-            or ``None`` if this is the current version of its logical chain.
+            or ``None`` if this is the current version of its logical chain. Its own
+            ``id`` when the chain was retired: nothing replaced it and nothing is current.
         written_at: UTC timestamp of the write. Naive datetimes are rejected.
         written_by: User id, ``"system"``, or a model+tier identifier
             (e.g., ``"frontier:claude-sonnet-4-6"``) for persona_self writes.

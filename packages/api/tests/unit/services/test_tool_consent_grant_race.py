@@ -3,9 +3,9 @@
 A tool grant read the persona's YAML in one transaction and wrote it back in another, so a
 second writer that committed in between was overwritten: a second grant was lost (the user is
 asked again), and a revoke of another tool came back. The grant now reads and writes in one
-transaction holding the persona row's lock (``FOR NO KEY UPDATE`` on Postgres, ``BEGIN
-IMMEDIATE`` on SQLite), and ``set_voice``, the other read-modify-write of the same column,
-takes the same lock.
+transaction holding the persona row's lock (``FOR UPDATE`` on Postgres, ``BEGIN IMMEDIATE`` on
+SQLite, the budget gate's mechanism), and ``set_voice``, the other read-modify-write of the
+same column, takes the same lock.
 
 These run on the community SQLite with each writer in its own thread and engine. The
 assertions are on the durable YAML, never on timing: a slow thread can only make a test pass
@@ -283,12 +283,11 @@ class _Recording:
 
 @pytest.mark.parametrize("only_complete", [True, False])
 def test_on_postgres_the_read_takes_the_row_lock(only_complete: bool) -> None:  # noqa: FBT001
-    """SQLite takes its lock with ``BEGIN IMMEDIATE``; Postgres needs one on the read.
+    """SQLite takes its lock with ``BEGIN IMMEDIATE``; Postgres locks the row on the read.
 
     The SQLite tests above cannot see the Postgres half, so it is pinned here (the two
-    connection race on Postgres is the integration test). ``FOR NO KEY UPDATE`` exactly
-    (R9-364): ``FOR SHARE`` or less lets a second writer read the same old document, and
-    ``FOR UPDATE`` makes every new conversation, task and run of the persona wait for a save.
+    connection race on Postgres is the integration test). ``FOR NO KEY UPDATE`` and no more:
+    ``FOR UPDATE`` also held up every new conversation, task and run of the persona (R9-364).
     """
     conn = _Recording()
     found = persona_service.lock_persona_yaml(

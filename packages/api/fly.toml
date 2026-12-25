@@ -148,7 +148,7 @@ kill_timeout = "30s"
   # external skill mirror — co-located here rather than left unset so a skill
   # mirror sync (once enabled) persists too, instead of silently writing to
   # the bundled/ephemeral path.
-  PERSONA_SKILL_MIRROR_PATH = "/var/lib/persona/skill-mirror"
+  PERSONA_SKILL_MIRROR_PATH = "/var/lib/persona/skill-mirror/skill_mirror.json"
 
   # -- Spec N7 (D-N7-4/§4.3) — MCP mechanism recipes, commented, operator opt-in --
   #

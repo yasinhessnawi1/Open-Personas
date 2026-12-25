@@ -56,7 +56,7 @@ dev = [
     # import-graph level; these are direct test-environment deps so
     # pytest can exercise the actual parsers, not just simulated-missing
     # paths).
-    "pypdf>=6.0,<7",
+    "pypdf>=7.4,<8",
     "pypdfium2>=5.0,<6",
     "python-docx>=1.1,<2",
     "openpyxl>=3.1,<4",
