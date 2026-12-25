@@ -94,7 +94,7 @@ from persona_runtime.questions import QuestionRegistry
 from persona_runtime.routing import served_identity, tier_for
 from persona_runtime.safety_intercept import InterceptAction, classify_user_message
 from persona_runtime.side_calls import side_call_scope
-from persona_runtime.skill_sections import find_section, read_skill_section
+from persona_runtime.skill_sections import LoadedSkillText, find_section, read_skill_section
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -355,6 +355,8 @@ class AgenticLoop:
         # Spec 24 (D-24-4): per-run skill-composition chain; re-created at each
         # run() entry (declared here so the attribute is always present).
         self._composition = SkillCompositionState(budget=self._injector.TOKEN_BUDGET)
+        # S4: the skill texts counted in ``_composition``, to release what a compaction drops.
+        self._loaded_skill_texts: list[LoadedSkillText] = []
 
     async def run(
         self,
@@ -428,6 +430,7 @@ class AgenticLoop:
         # Spec 24 (D-24-4): per-run skill-composition chain (depth cap + cycle
         # detection + shared budget). Reset each run, like deferred_input_files.
         self._composition = SkillCompositionState(budget=self._injector.TOKEN_BUDGET)
+        self._loaded_skill_texts = []
         # Spec 21 T07: per-run proactive-question state. Cap is autonomy-scaled
         # (D-21-5: cautious 5 / balanced 3 / decisive 1); resolved from the
         # self_facts learning chain overlay (D-21-8/11). Questions consume a
@@ -637,6 +640,7 @@ class AgenticLoop:
                     # describe this context. What survived IS the recent tail, so treat it as
                     # one step: nothing of it is prunable until the run moves on.
                     context = compacted
+                    self._release_dropped_skill_texts(context)
                     step_message_counts = [max(0, len(context) - 1)]
                 context, prune_note = await self._maybe_prune(
                     context,
@@ -1387,7 +1391,8 @@ class AgenticLoop:
         content = (
             await self._injector.inject(spec) if self._composition.depth == 1 else spec.content
         )
-        self._composition.record_injected(count_tokens(content))
+        tokens = count_tokens(content)
+        self._composition.record_injected(tokens)
         self.deferred_input_files.extend(collect_skill_supplements(spec))
         # Spec S1 (S1-D-2, the headline hole-closer): the agentic loop appends
         # activated-skill content as a SYSTEM-role message — which would hand raw
@@ -1401,7 +1406,9 @@ class AgenticLoop:
         self._emit_skill_audit(
             spec, AuditAction.SKILL_INJECTED, injection_consent_state(spec.trust)
         )
-        context.append(self._system(f"Activated skill '{name}'.\n\n{guarded}"))
+        message = f"Activated skill '{name}'.\n\n{guarded}"
+        context.append(self._system(message))
+        self._loaded_skill_texts.append(LoadedSkillText(message, name, tokens, is_section=False))
 
     def _inject_section(
         self, spec: SkillSpec, name: str, context: list[ConversationMessage]
@@ -1435,6 +1442,24 @@ class AgenticLoop:
             spec, AuditAction.SKILL_INJECTED, injection_consent_state(spec.trust), section
         )
         context.append(self._system(guarded))
+        self._loaded_skill_texts.append(
+            LoadedSkillText(guarded, spec.name, read.tokens, is_section=True)
+        )
+
+    def _release_dropped_skill_texts(self, context: list[ConversationMessage]) -> None:
+        """Give back the budget of skill text that a compaction took out of ``context``.
+
+        The summary keeps none of it word for word, so the model may load it again (Spec S4).
+        """
+        present = {m.content for m in context if isinstance(m.content, str)}
+        for text in self._loaded_skill_texts:
+            if text.message in present:
+                continue
+            if text.is_section:
+                self._composition.release_section(tokens=text.tokens)
+            else:
+                self._composition.release(text.skill, tokens=text.tokens)
+        self._loaded_skill_texts = [t for t in self._loaded_skill_texts if t.message in present]
 
     # ----- dispatch + error recovery (§5.1/§5.2) ---------------------------
 

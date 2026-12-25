@@ -69,9 +69,14 @@ class _Run:
         messages: list[ConversationMessage],
         audit: MemoryAuditLogger,
         writer: MemoryTurnLogWriter,
+        *,
         model_calls: int = 0,
+        skill_tokens_left: int = 0,
+        summaries: int = 0,
     ) -> None:
         self.model_calls = model_calls
+        self.skill_tokens_left = skill_tokens_left
+        self.summaries = summaries
         self.messages = messages
         self.prompt = "\n".join(str(m.content) for m in messages)
         self.events = [e for e in audit.events if e.store == "skill"]
@@ -146,7 +151,13 @@ async def _chat(skills: list[SkillSpec], calls: list[_Args], consent: object = N
     return await _turn(skills, rounds, consent)
 
 
-async def _agentic(skills: list[SkillSpec], calls: list[_Args], consent: object = None) -> _Run:
+async def _agentic(
+    skills: list[SkillSpec],
+    calls: list[_Args],
+    consent: object = None,
+    *,
+    compaction_budget_tokens: int | None = None,
+) -> _Run:
     usage = TokenUsage(prompt_tokens=1, completion_tokens=1, total_tokens=2)
 
     def response(content: str, tool_calls: list[ToolCall]) -> ChatResponse:
@@ -170,9 +181,22 @@ async def _agentic(skills: list[SkillSpec], calls: list[_Args], consent: object 
         ],
     )
     audit = MemoryAuditLogger()
-    loop = AgenticLoop(**_common(backend, skills, consent, audit))  # type: ignore[arg-type]
+    common = _common(backend, skills, consent, audit)
+    summariser = ScriptedBackend([])  # answers every request with "SUMMARY"
+    common["tier_registry"]._cache["small"] = summariser  # type: ignore[attr-defined]  # noqa: SLF001
+    loop = AgenticLoop(
+        **common,  # type: ignore[arg-type]
+        force_frontier_tier=True,
+        compaction_budget_tokens=compaction_budget_tokens,
+    )
     await loop.run("research X")
-    return _Run(backend.chat_contexts[-1], audit, MemoryTurnLogWriter())
+    return _Run(
+        backend.chat_contexts[-1],
+        audit,
+        MemoryTurnLogWriter(),
+        skill_tokens_left=loop._composition.total_remaining(),  # noqa: SLF001
+        summaries=summariser.chat_calls,
+    )
 
 
 _LOOPS = pytest.mark.parametrize("run", [_chat, _agentic])
@@ -348,6 +372,31 @@ async def test_the_total_budget_binds_and_the_model_is_told(run: _Runner, tmp_pa
     assert "Section 's3' of skill 'sk' was not loaded" in out.prompt
     assert f"of the {SKILL_TOTAL_TOKEN_BUDGET} for skills are left" in out.prompt
     assert sum(count_tokens(bodies[s]) for s in loaded) <= SKILL_TOTAL_TOKEN_BUDGET
+
+
+@pytest.mark.asyncio
+async def test_skill_text_that_a_summary_dropped_can_be_loaded_again(tmp_path: Path) -> None:
+    """A long run counts the skill text the model has, not all it ever had."""
+    bodies = {f"s{i}": f"BODY{i} " + "word " * 1200 for i in range(4)}
+    spec = _skill(tmp_path, bodies)
+    page = {"skill_name": "sk"}
+    twice = [page, *({**page, "section": s} for s in bodies)] * 2
+    out = await _agentic([spec], twice, _Consent(_hash(spec)), compaction_budget_tokens=5000)
+
+    assert out.summaries >= 2
+    assert "SUMMARY" in out.prompt
+    assert "was not loaded" not in out.prompt
+    assert "was not activated" not in out.prompt
+    injected = [e for e in out.events if e.action is AuditAction.SKILL_INJECTED]
+    read = [e.metadata["section"] for e in injected if "section" in e.metadata]
+    assert read == [*bodies, *bodies], "every section, both times"
+
+    loaded = [m for m in out.messages if "BODY" in str(m.content)]
+    dropped = [s for s, body in bodies.items() if body not in out.prompt]
+    assert loaded
+    assert dropped
+    in_context = SKILL_TOTAL_TOKEN_BUDGET - out.skill_tokens_left
+    assert len(loaded) * 1200 < in_context < len(loaded) * 1200 + 200
 
 
 @_LOOPS

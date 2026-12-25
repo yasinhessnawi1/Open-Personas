@@ -932,6 +932,9 @@ Per-spec entries are added by the close-out phase of each spec.
   model asked for several things at once and one of them was a skill that was already loaded
   or did not fit, the note about it was sent between the tool results, and some providers
   refused the whole request. The note now comes after all of them.
+- **In a long task, a persona can load a skill again after its text was summarised away.** It
+  was told to continue with instructions it no longer had. Skill text that a summary removes
+  now gives its share of the skill budget back.
 - **A long skill is summarised once instead of cut on every turn.** The built in
   web research skill had been losing a third of itself on every use, and the part
   it lost was its whole rubric for judging sources; an imported skill on a real

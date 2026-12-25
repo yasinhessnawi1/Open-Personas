@@ -105,6 +105,24 @@ def test_a_refused_section_costs_nothing() -> None:
     assert s.total_remaining() == SKILL_TOTAL_TOKEN_BUDGET
 
 
+def test_what_left_the_context_gives_its_tokens_back_and_may_return() -> None:
+    s = _state()
+    s.admit("a", content_tokens=700)
+    s.record_injected(700)
+    s.admit("b", content_tokens=500)
+    s.record_injected(500)
+    s.admit_section(content_tokens=1000)
+    s.admit_section(content_tokens=300)
+
+    s.release_section(tokens=1000)
+    s.release("a", tokens=700)
+    assert s.chain == ("b",)
+    assert s.total_remaining() == SKILL_TOTAL_TOKEN_BUDGET - 800
+    assert s.admit("a", content_tokens=700) is AdmissionResult.ADMITTED
+    with pytest.raises(SkillCycleError):
+        s.admit("b", content_tokens=500)
+
+
 def test_remaining_never_negative() -> None:
     s = _state(budget=50)
     s.admit("a", content_tokens=999)

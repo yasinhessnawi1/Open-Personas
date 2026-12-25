@@ -21,7 +21,9 @@ Discipline (D-24-4 + D-24-X-budget-exhaustion-policy):
 * **Total budget** (Spec S4, T4): front pages share the budget above, and pages plus
   the sections read share ``SKILL_TOTAL_TOKEN_BUDGET``. What is already loaded
   stays; the request that does not fit is refused whole, and the caller tells the
-  model so.
+  model so. In a long run a summary can drop loaded text from the context; the
+  caller then releases it, so the budget counts what the model has, and it may be
+  loaded again.
 
 The state object is created once per turn (conversation) or per run (agentic)
 and consulted at each ``use_skill`` activation.
@@ -157,3 +159,12 @@ class SkillCompositionState:
         """Debit the shared budget by the tokens actually injected for the
         most recently admitted skill."""
         self._used += tokens
+
+    def release(self, name: str, *, tokens: int) -> None:
+        """Take a front page that left the context off the chain and give its tokens back."""
+        self._chain.remove(name)
+        self._used -= tokens
+
+    def release_section(self, *, tokens: int) -> None:
+        """Give back the tokens of a section that left the context."""
+        self._section_tokens -= tokens

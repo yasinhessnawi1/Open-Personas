@@ -21,7 +21,20 @@ if TYPE_CHECKING:
     from persona.skills import SkillInjector
     from persona.skills.composition import SkillCompositionState
 
-__all__ = ["SectionRead", "find_section", "read_skill_section"]
+__all__ = ["LoadedSkillText", "SectionRead", "find_section", "read_skill_section"]
+
+
+class LoadedSkillText(NamedTuple):
+    """A front page or a section that a long run put in its context, and what it was debited.
+
+    ``message`` is the whole message that carries it. Its nonce makes it unique, so the text
+    is in the context exactly as long as the message is.
+    """
+
+    message: str
+    skill: str
+    tokens: int
+    is_section: bool
 
 
 class SectionRead(NamedTuple):
@@ -53,8 +66,8 @@ def read_skill_section(
     """Read section ``name`` of ``spec`` and debit it from the total skill budget.
 
     ``is_loaded`` says whether a text is in the prompt now. The loops ask the prompt rather
-    than remember, because a long run's compaction can drop a section, and it may then be
-    read again.
+    than remember, because a long run's compaction can drop a section. The run then gives its
+    tokens back to ``state``, and it may be read again.
     """
     try:
         content = f"Section {name} of skill {spec.name}:\n\n{injector.inject_section(spec, name)}"
