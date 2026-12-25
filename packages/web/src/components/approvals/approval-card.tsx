@@ -75,6 +75,9 @@ interface ApprovalCardProps {
   personaName: string;
   resolution: CardResolution | null;
   busy: boolean;
+  /** Its last answer got lost and the record could not be read, so this may be an old
+   * version: the card says so and takes no answer. */
+  unread?: boolean;
   onDecide: (req: ApprovalDecisionRequest) => void;
 }
 
@@ -129,6 +132,7 @@ export function ApprovalCard({
   personaName,
   resolution,
   busy,
+  unread = false,
   onDecide,
 }: ApprovalCardProps) {
   const t = useTranslations("approvals");
@@ -241,6 +245,10 @@ export function ApprovalCard({
           </p>
         ) : null}
 
+        {unread && !resolved ? (
+          <p className="text-sm text-muted-foreground">{t("decideUnknown")}</p>
+        ) : null}
+
         {/* see-then-grant: the proposal + actions are gated behind expand — you cannot approve
             without first seeing the exact recorded payload (the informed-consent grammar). */}
         {!resolved ? (
@@ -307,12 +315,12 @@ export function ApprovalCard({
                 <div className="flex flex-wrap gap-2">
                   {modifying ? (
                     <>
-                      <Button disabled={busy} onClick={submitModify}>
+                      <Button disabled={busy || unread} onClick={submitModify}>
                         {t("submitChange")}
                       </Button>
                       <Button
                         variant="ghost"
-                        disabled={busy}
+                        disabled={busy || unread}
                         onClick={() => setModifying(false)}
                       >
                         {t("cancel")}
@@ -321,21 +329,21 @@ export function ApprovalCard({
                   ) : (
                     <>
                       <Button
-                        disabled={busy}
+                        disabled={busy || unread}
                         onClick={() => onDecide({ decision: "approve" })}
                       >
                         {t("approve")}
                       </Button>
                       <Button
                         variant="outline"
-                        disabled={busy}
+                        disabled={busy || unread}
                         onClick={startModify}
                       >
                         {t("modify")}
                       </Button>
                       <Button
                         variant="ghost"
-                        disabled={busy}
+                        disabled={busy || unread}
                         onClick={() => onDecide({ decision: "deny" })}
                       >
                         {t("deny")}

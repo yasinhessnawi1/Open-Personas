@@ -535,7 +535,9 @@ Per-spec entries are added by the close-out phase of each spec.
 - **An approval says what happens when you change it first (R9-431).** The button was called
   "Save & re-confirm", but an email or post with only new wording went out at once. It is now
   called "Approve with my changes", with a line that says which changes you confirm once more,
-  and the card says "Approved with your edits." when your version went out.
+  and the card says "Approved with your edits." when your version went out. When the answer
+  to a change got lost, the card kept the old recipient beside an Approve that ran the new
+  one. It now shows the version that is stored, and takes no answer while it cannot read it.
 - **After a payment the billing page no longer says that credits are on the way when they are
   already there (R9-436).** It compares your balance with the one from before the payment, and
   a reload starts clean instead of waiting again. The switch for automatic top-ups always

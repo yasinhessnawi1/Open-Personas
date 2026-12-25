@@ -5,8 +5,19 @@
  * a proposal the moment it is answered, so "Approved with your edits" lived exactly as long as
  * the tab that showed it. These tests load the component cold, with only what the server would
  * hand it, and ask what it says.
+ *
+ * R9-417: an answer whose request failed. The connection can drop after the action ran, so
+ * the inbox asks the record before it says that anything did not go through.
+ *
+ * R9-431: nor may a card show the old recipient beside an Approve that runs the new one.
  */
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { NextIntlClientProvider } from "next-intl";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -21,17 +32,25 @@ const api = vi.hoisted(() => ({
   decideApproval: vi.fn(),
   getApproval: vi.fn(),
 }));
-
-// One of each for every render, as the real hooks give: the inbox loads again on a new one.
-const { auth, toasts } = vi.hoisted(() => ({
-  auth: { getToken: () => Promise.resolve("test-token") },
-  toasts: { info: vi.fn(), success: vi.fn(), error: vi.fn() },
+// One of each for the whole test: the list is read again whenever either of them changes.
+const auth = vi.hoisted(() => ({
+  getToken: () => Promise.resolve("test-token"),
+}));
+const taskSignal = vi.hoisted(() => ({ fire: () => {} }));
+const toast = vi.hoisted(() => ({
+  info: vi.fn(),
+  success: vi.fn(),
+  error: vi.fn(),
 }));
 
 vi.mock("@/auth", () => ({ useAuth: () => auth }));
 vi.mock("@/lib/api/approvals-client", () => api);
-vi.mock("@/components/patterns/toast", () => ({ useToast: () => toasts }));
-vi.mock("@/lib/task-signal", () => ({ useTaskSignal: () => {} }));
+vi.mock("@/components/patterns/toast", () => ({ useToast: () => toast }));
+vi.mock("@/lib/task-signal", () => ({
+  useTaskSignal: (reload: () => void) => {
+    taskSignal.fire = reload;
+  },
+}));
 
 function approval(over: Partial<ApprovalOut> = {}): ApprovalOut {
   return {
@@ -63,7 +82,8 @@ describe("ApprovalsInbox", () => {
     api.fetchApprovals.mockReset();
     api.fetchHandledApprovals.mockReset();
     api.decideApproval.mockReset();
-    toasts.error.mockReset();
+    api.getApproval.mockReset();
+    toast.error.mockReset();
   });
 
   it("shows what the record says about an edited approval on a fresh load", async () => {
@@ -108,20 +128,95 @@ describe("ApprovalsInbox", () => {
     expect(screen.queryByText("Recently handled")).toBeNull();
   });
 
-  /** Open the one request, reword it and send it off. */
-  async function approveReworded() {
-    api.fetchApprovals.mockResolvedValue([
-      approval({ arguments: { to: "bjorn@example.com", body: "Hi" } }),
-    ]);
-    api.fetchHandledApprovals.mockResolvedValueOnce([]);
+  /** One approval is waiting and the person presses Approve. */
+  async function approveTheOneThatWaits() {
+    api.fetchApprovals.mockResolvedValue([approval()]);
+    api.fetchHandledApprovals.mockResolvedValue([]);
+    renderInbox();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Review the request" }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+  }
+
+  it("says Approved when the answer got lost but the record has it", async () => {
+    api.decideApproval.mockRejectedValue(new Error("the connection dropped"));
+    api.getApproval.mockResolvedValue(approval({ status: "consumed" }));
+
+    await approveTheOneThatWaits();
+
+    expect(await screen.findByText("Approved.")).toBeTruthy();
+    expect(
+      screen.queryByRole("button", { name: "Review the request" }),
+    ).toBeNull();
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it("says it didn't go through only when the record still waits", async () => {
+    api.decideApproval.mockRejectedValue(new Error("the server was down"));
+    api.getApproval.mockResolvedValue(approval());
+
+    await approveTheOneThatWaits();
+
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+        "That didn't go through. Try again in a moment.",
+      ),
+    );
+    expect(screen.getByRole("button", { name: "Approve" })).toBeTruthy();
+  });
+
+  it("says it cannot tell when the record cannot be read either", async () => {
+    api.decideApproval.mockRejectedValue(new Error("the connection dropped"));
+    api.getApproval.mockRejectedValue(new Error("and it stayed down"));
+
+    await approveTheOneThatWaits();
+
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+        "Couldn't tell whether that went through. Reload the page to check.",
+      ),
+    );
+  });
+
+  it("never calls an answer that arrived a failed one", async () => {
+    api.decideApproval.mockImplementation(async () => {
+      // Everything the page reads after the answer fails.
+      api.fetchApprovals.mockRejectedValue(new Error("down"));
+      api.fetchHandledApprovals.mockRejectedValue(new Error("down"));
+      return {
+        outcome: "approve",
+        executed: true,
+        note: "",
+        status: "consumed",
+      };
+    });
+
+    await approveTheOneThatWaits();
+
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+        "Couldn't load your approvals. Try again in a moment.",
+      ),
+    );
+  });
+
+  /** Open the one request, change it and send it off. */
+  async function approveChanged(from: string, to: string) {
+    const waiting = { to: "bjorn@example.com", body: "Hi" };
+    api.fetchApprovals.mockResolvedValue([approval({ arguments: waiting })]);
+    api.fetchHandledApprovals.mockResolvedValue([]);
     renderInbox();
     fireEvent.click(await screen.findByText("Review the request"));
     fireEvent.click(screen.getByText("Change"));
-    fireEvent.change(screen.getByDisplayValue("Hi"), {
-      target: { value: "Dear landlord" },
-    });
+    fireEvent.change(screen.getByDisplayValue(from), { target: { value: to } });
     fireEvent.click(screen.getByText("Approve with my changes"));
   }
+  /** What the record holds after the recipient was changed. */
+  const TO_KARI = approval({
+    arguments: { to: "kari@example.com", body: "Hi" },
+    edited: true,
+  });
 
   it("says that a reworded action went out with the edits (R9-431)", async () => {
     // What the server answers when only the wording changed: it ran, there and then.
@@ -131,19 +226,13 @@ describe("ApprovalsInbox", () => {
       note: "",
       status: "consumed",
     });
-    // The next page load is not needed for the sentence, so a failed read changes nothing.
-    api.fetchHandledApprovals.mockRejectedValue(new Error("offline"));
-    await approveReworded();
+    await approveChanged("Hi", "Dear landlord");
 
     expect(await screen.findByText("Approved with your edits.")).toBeTruthy();
     expect(api.decideApproval).toHaveBeenCalledWith("test-token", "p1", {
       decision: "modify",
       edited_arguments: { to: "bjorn@example.com", body: "Dear landlord" },
     });
-    await waitFor(() =>
-      expect(api.fetchHandledApprovals).toHaveBeenCalledTimes(2),
-    );
-    expect(toasts.error).not.toHaveBeenCalled();
   });
 
   it("does not claim the edits when another answer was first (R9-431)", async () => {
@@ -153,10 +242,63 @@ describe("ApprovalsInbox", () => {
       note: "race_lost",
       status: "consumed",
     });
-    api.fetchHandledApprovals.mockResolvedValue([]);
-    await approveReworded();
+    await approveChanged("Hi", "Dear landlord");
 
     expect(await screen.findByText("Approved.")).toBeTruthy();
     expect(screen.queryByText("Approved with your edits.")).toBeNull();
+  });
+
+  it("shows the changed recipient when the answer to the change got lost (R9-431)", async () => {
+    api.decideApproval.mockRejectedValue(new Error("the connection dropped"));
+    api.getApproval.mockResolvedValue(TO_KARI);
+    await approveChanged("bjorn@example.com", "kari@example.com");
+
+    expect(
+      await screen.findByText("Updated. Please confirm the change again."),
+    ).toBeTruthy();
+    expect(document.body.textContent).not.toContain("bjorn@example.com");
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it("shows the changed recipient when it could not be read at first (R9-431)", async () => {
+    api.decideApproval.mockImplementation(async () => {
+      api.fetchApprovals.mockResolvedValue([TO_KARI]);
+      return {
+        outcome: "modify",
+        executed: false,
+        note: "reconfirm",
+        status: "pending",
+      };
+    });
+    api.getApproval.mockRejectedValue(new Error("down"));
+    await approveChanged("bjorn@example.com", "kari@example.com");
+
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("kari@example.com"),
+    );
+    expect(document.body.textContent).not.toContain("bjorn@example.com");
+    expect(
+      screen.getByText("Updated. Please confirm the change again."),
+    ).toBeTruthy();
+  });
+
+  it("takes no answer while the record cannot be read, until a read works (R9-431)", async () => {
+    api.decideApproval.mockRejectedValue(new Error("the connection dropped"));
+    api.getApproval.mockRejectedValue(new Error("and it stayed down"));
+    await approveTheOneThatWaits();
+
+    expect(
+      await screen.findByText(
+        "Couldn't tell whether that went through. Reload the page to check.",
+      ),
+    ).toBeTruthy();
+    await waitFor(() => expect(api.getApproval).toHaveBeenCalledOnce());
+    for (const name of ["Approve", "Change", "Deny"])
+      expect(screen.getByRole("button", { name })).toBeDisabled();
+
+    api.fetchApprovals.mockResolvedValue([TO_KARI]);
+    await act(async () => taskSignal.fire());
+    expect(document.body.textContent).toContain("kari@example.com");
+    expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
   });
 });

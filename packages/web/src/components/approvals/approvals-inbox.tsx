@@ -11,6 +11,7 @@ import { SkeletonBlock } from "@/components/patterns/loading";
 import { useToast } from "@/components/patterns/toast";
 import {
   type ApprovalDecisionRequest,
+  type ApprovalDecisionResult,
   type ApprovalOut,
   decideApproval,
   fetchApprovals,
@@ -24,6 +25,25 @@ import { ApprovalCard, type CardResolution } from "./approval-card";
 /** persona_id → display name (from the server-fetched persona list; falls back to the id). */
 export type PersonaNames = Record<string, string>;
 
+/** The card's state after a change that has to be confirmed once more. */
+const ASKED_AGAIN: CardResolution = {
+  outcome: "modify",
+  status: "pending",
+  note: "reconfirm",
+};
+
+/** Whether the edit that was just sent is the version the record holds now. */
+function holdsEdit(
+  recorded: ApprovalOut,
+  { edited_arguments: sent }: ApprovalDecisionRequest,
+): boolean {
+  if (!sent || !recorded.edited) return false;
+  return Object.entries(sent).every(
+    ([key, value]) =>
+      JSON.stringify(recorded.arguments[key]) === JSON.stringify(value),
+  );
+}
+
 export function ApprovalsInbox({
   personaNames,
 }: {
@@ -35,9 +55,11 @@ export function ApprovalsInbox({
   const [approvals, setApprovals] = useState<ApprovalOut[] | null>(null);
   const [handled, setHandled] = useState<ApprovalOut[]>([]);
   const [resolutions, setResolutions] = useState<
-    Record<string, CardResolution>
+    Record<string, CardResolution | null>
   >({});
   const [busy, setBusy] = useState<Record<string, boolean>>({});
+  // The approvals whose answer got lost and whose record could not be read since.
+  const [unread, setUnread] = useState<Record<string, boolean>>({});
 
   const load = useCallback(async () => {
     try {
@@ -48,6 +70,7 @@ export function ApprovalsInbox({
       ]);
       setApprovals(pending);
       setHandled(recent);
+      setUnread({});
     } catch {
       setApprovals([]);
       toast.error(t("loadFailed"));
@@ -61,53 +84,73 @@ export function ApprovalsInbox({
   // W8: a task parking on the user (an approval) refetches the durable pending list (A6-R-4).
   useTaskSignal(() => void load());
 
+  // R9-417: a failed request says nothing about the action, because the connection can
+  // drop after it ran. The record knows, so it is asked before the person is told anything.
+  // R9-431: it may hold the edit that was just sent, waiting for the second yes. When it
+  // cannot be read, the card may show an old version, so it takes no answer until a read works.
+  const settleLostAnswer = useCallback(
+    async (proposalId: string, req: ApprovalDecisionRequest) => {
+      try {
+        const recorded = await getApproval(await getToken(), proposalId);
+        setUnread((u) => ({ ...u, [proposalId]: false }));
+        setApprovals((list) =>
+          (list ?? []).map((a) =>
+            a.proposal_id === proposalId ? recorded : a,
+          ),
+        );
+        if (recorded.status !== "pending") {
+          setResolutions((r) => ({ ...r, [proposalId]: null }));
+        } else if (holdsEdit(recorded, req)) {
+          setResolutions((r) => ({ ...r, [proposalId]: ASKED_AGAIN }));
+        } else {
+          toast.error(t("decideFailed"));
+        }
+      } catch {
+        setUnread((u) => ({ ...u, [proposalId]: true }));
+        toast.error(t("decideUnknown"));
+      }
+    },
+    [getToken, toast, t],
+  );
+
   const onDecide = useCallback(
     async (proposalId: string, req: ApprovalDecisionRequest) => {
       setBusy((b) => ({ ...b, [proposalId]: true }));
+      let result: ApprovalDecisionResult | null = null;
       try {
-        const result = await decideApproval(await getToken(), proposalId, req);
+        result = await decideApproval(await getToken(), proposalId, req);
+        const { outcome, status, note } = result;
         // A material modify stays pending + revises the payload — refetch to show the new args.
-        if (result.outcome === "modify" && result.note === "reconfirm") {
+        if (outcome === "modify" && note === "reconfirm") {
+          setResolutions((r) => ({
+            ...r,
+            [proposalId]: { outcome, status, note },
+          }));
           const revised = await getApproval(await getToken(), proposalId);
           setApprovals((list) =>
             (list ?? []).map((a) =>
               a.proposal_id === proposalId ? revised : a,
             ),
           );
-          setResolutions((r) => ({
-            ...r,
-            [proposalId]: {
-              outcome: "modify",
-              status: result.status,
-              note: result.note,
-            },
-          }));
         } else {
           // approve / deny / already-handled — reflect the DURABLE outcome (A6-D-3), never error.
+          const edited = req.decision === "modify" && result.executed;
           setResolutions((r) => ({
             ...r,
-            [proposalId]: {
-              outcome: result.outcome,
-              status: result.status,
-              note: result.note,
-              edited: req.decision === "modify" && result.executed,
-            },
+            [proposalId]: { outcome, status, note, edited },
           }));
           // Re-read the handled half so the same sentence survives the next page load. This
-          // is the durable record catching up with the card that is already showing it, so a
-          // failed read is not a failed decision and says nothing.
-          void getToken()
-            .then(fetchHandledApprovals)
-            .then(setHandled)
-            .catch(() => undefined);
+          // is the durable record catching up with the card that is already showing it.
+          setHandled(await fetchHandledApprovals(await getToken()));
         }
       } catch {
-        toast.error(t("decideFailed"));
+        // An answer that arrived stands. Only what the page reads after it failed then.
+        await (result === null ? settleLostAnswer(proposalId, req) : load());
       } finally {
         setBusy((b) => ({ ...b, [proposalId]: false }));
       }
     },
-    [getToken, toast, t],
+    [getToken, load, settleLostAnswer],
   );
 
   if (approvals === null) {
@@ -131,6 +174,7 @@ export function ApprovalsInbox({
       personaName={personaNames[approval.persona_id] ?? approval.persona_id}
       resolution={resolutions[approval.proposal_id] ?? null}
       busy={busy[approval.proposal_id] ?? false}
+      unread={unread[approval.proposal_id] ?? false}
       onDecide={(req) => onDecide(approval.proposal_id, req)}
     />
   );

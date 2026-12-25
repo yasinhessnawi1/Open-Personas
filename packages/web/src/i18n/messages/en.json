@@ -556,6 +556,7 @@
     "handledBody": "What you decided, and what the record says happened.",
     "loadFailed": "Couldn't load your approvals. Try again in a moment.",
     "decideFailed": "That didn't go through. Try again in a moment.",
+    "decideUnknown": "Couldn't tell whether that went through. Reload the page to check.",
     "reflection": {
       "approved": "Approved.",
       "approvedWithEdits": "Approved with your edits.",
