@@ -54,6 +54,7 @@ import { Textarea } from "@/components/ui/textarea";
 import type { ActivityView } from "@/lib/activity";
 import type { OutputContent } from "@/lib/api/output-content";
 import type { HeldNoteKey } from "@/lib/approvals/held-note";
+import { CHAT_STOP_ENABLED } from "@/lib/chat/stop-switch";
 import { stripToolCallMarkup } from "@/lib/chat/strip-tool-call-markup";
 import { operationFor, projectToolResult } from "@/lib/normalisers/_classify";
 import { personaIdentityStyle } from "@/lib/persona-identity";
@@ -528,6 +529,11 @@ function PersonaMessage({
   const thinkingLabel = t("thinking", { name: persona.name });
 
   const hasEvents = message.events && message.events.length > 0;
+  // TC0: the person stopped this answer.
+  const stopped =
+    CHAT_STOP_ENABLED &&
+    !message.streaming &&
+    message.streamingStatus === "cancelled";
 
   // F4 T12: per-message lightbox state. Tracks the workspace_path the
   // user clicked "view larger" on; closes via ESC / backdrop / close
@@ -565,6 +571,7 @@ function PersonaMessage({
             <InterleavedContent
               events={message.events ?? []}
               streaming={!!message.streaming}
+              stopped={stopped}
               working={!!message.working}
               thinkingLabel={thinkingLabel}
               personaName={persona.name}
@@ -598,6 +605,17 @@ function PersonaMessage({
           ) : null}
           {message.approvalHeld ? (
             <ApprovalHeldNote held={message.approvalHeld} />
+          ) : null}
+          {stopped ? (
+            <p
+              className="text-sm text-muted-foreground"
+              data-slot="message-stopped"
+            >
+              {/* A tool may have acted before the stop; never imply otherwise. */}
+              {message.events?.some((e) => e.kind === "tool_call")
+                ? t("stop.labelAfterTool")
+                : t("stop.label")}
+            </p>
           ) : null}
         </div>
 
@@ -773,6 +791,7 @@ function StackedContent({
 function InterleavedContent({
   events,
   streaming,
+  stopped = false,
   working = false,
   thinkingLabel,
   personaName,
@@ -781,6 +800,8 @@ function InterleavedContent({
 }: {
   events: readonly MessageEvent[];
   streaming: boolean;
+  /** TC0: the turn was stopped, so a tool with no result is no longer running. */
+  stopped?: boolean;
   /** Model is generating this round (thinking event); shows a working pulse. */
   working?: boolean;
   thinkingLabel: string;
@@ -889,7 +910,8 @@ function InterleavedContent({
           args: ev.args,
           result: result?.content,
           isError: result?.isError,
-          pending: !result,
+          pending: !result && !stopped,
+          stopped: !result && stopped,
           // Spec 30 T01 (D-30-1): prefer the call's kind; fall back to the
           // matched result's (both carry it when the runtime resolved it).
           kind: ev.toolKind ?? result?.toolKind,
@@ -912,7 +934,8 @@ function InterleavedContent({
         // shared <WorkingState> via the dispatcher. Unrecognized tools
         // (web_search, file_*) contribute nothing — they already surface via
         // the ToolCallCard.
-        const outputs = projectToolEvents(ev.toolName, result);
+        const outputs =
+          !result && stopped ? [] : projectToolEvents(ev.toolName, result);
         for (const o of outputs) {
           out.push(
             <OutputDispatcher
@@ -939,7 +962,7 @@ function InterleavedContent({
     flushText(`text-${textIdx++}`, isLive);
 
     return { items: out, pendingToolName: pending, isLiveText: isLive };
-  }, [events, streaming, personaId, onViewLarger]);
+  }, [events, streaming, stopped, personaId, onViewLarger]);
 
   // Activity indicator state machine:
   //   - empty + streaming  → thinking

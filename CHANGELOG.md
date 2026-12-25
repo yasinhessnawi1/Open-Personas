@@ -71,6 +71,11 @@ Per-spec entries are added by the close-out phase of each spec.
   your account deletes all of them. Settings shows the same explanation and your answer,
   and changes it in one click either way. Telegram and the other connected channels never
   wait on it. Hosted service only; the community edition does not ask.
+- **You can stop an answer while it is being written. Off by default.** Send becomes Stop while an
+  answer streams. The text so far is kept and marked "Stopped", also after a refresh. Stopping does
+  not undo what a tool already did, and the answer says so; the persona is told which tools
+  finished, so it does not do the same thing again. To turn it on, build the web app with
+  `NEXT_PUBLIC_CHAT_STOP_ENABLED=true`.
 - **Voice runs on Linux arm64 and builds as a linux/arm64 image.** A community edition on a
   Raspberry Pi 5, an Ampere or a Graviton host can now install voice with `uv sync` or
   `pip install persona-voice`. The voice activity detector is the same Silero v5.1 model,
@@ -249,6 +254,15 @@ Per-spec entries are added by the close-out phase of each spec.
   before it used any tokens, such as a refused or timed-out request, still costs
   nothing. This applies to chat, voice, agentic runs, task steps, persona drafting
   and background work.
+- **An answer you stop is charged for the part that was used.** Until now
+  `POST /v1/conversations/{conversation_id}/active-turn/cancel` charged nothing. It now makes one
+  charge at the normal price: what the finished model calls reported, plus the call that was cut
+  off. A provider sends its numbers only at the end, so OpenRouter is asked for that call's real
+  cost a moment later; if it does not say, and for every other provider, the charge is an
+  estimate, kept low. The request also takes an optional `message_id`, the new
+  `X-Turn-Message-Id` header of the chat stream, and then stops only that answer. An answer
+  stopped before anything was written and before any model call finished is free, and so is one
+  that ends because its conversation is deleted.
 - **A clone on Linux now installs the CPU build of PyTorch.** `uv sync` used to pull
   PyTorch's CUDA build on Linux, about 2.3 GB of NVIDIA libraries on x86 and ARM
   alike, though production never had a GPU and the api image now has to build on a
@@ -790,6 +804,16 @@ Per-spec entries are added by the close-out phase of each spec.
   rides the existing `stream_events` column (served as `events`). When the conversation
   itself was deleted mid-stream there is no reply left to read, so that case still cannot
   show the notice. Nothing about what a turn is charged changes.
+- **An answer cancelled before its first word no longer puts an empty message in the next prompt.**
+  The model reads a short note that the reply was stopped instead, because a provider may refuse
+  an empty assistant message. Every other conversation builds the same prompt as before.
+- **Cancelling a chat turn that has just completed no longer drops the task it agreed to create.**
+  `POST /v1/conversations/{conversation_id}/active-turn/cancel` answers 404 once the answer is
+  saved and charged, and the turn's last steps run to the end.
+- **Cancelling a chat turn in its first moment no longer locks the conversation.** The turn ended
+  before it could clean up, so every later message was refused until the server restarted. A
+  cancel while a task is being paused or resumed now lets the reply say what happened, and two
+  tabs open on the same answer both see it end.
 - **A voice graph query that fails after its turn dropped it still says why (R9-324).** On a
   voice call the graph query runs beside the turn's store read and is dropped if it is not
   ready in time. A query already running when it was dropped, and that then failed, was

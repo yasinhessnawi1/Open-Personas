@@ -33,6 +33,8 @@ export interface ToolEntry {
   result?: string;
   isError?: boolean;
   pending: boolean;
+  /** TC0: the turn was stopped before this tool reported back. */
+  stopped?: boolean;
   /**
    * Spec 30 T01 (D-30-1): the call's source — `builtin` / `skill` /
    * `mcp:builtin` / `mcp:optional`. Drives the source badge (T03). Absent on
@@ -78,7 +80,9 @@ export function ToolCallCard({ entry }: { entry: ToolEntry }) {
         <span className="truncate">
           {entry.pending
             ? t("toolUsingNow", { tool: entry.toolName })
-            : t("toolUsing", { tool: entry.toolName })}
+            : entry.stopped
+              ? t("stop.tool", { tool: entry.toolName })
+              : t("toolUsing", { tool: entry.toolName })}
         </span>
         {badge ? (
           <span

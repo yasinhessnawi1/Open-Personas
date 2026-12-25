@@ -19,11 +19,15 @@ Rules pinned here (D-ORCH-11-18-h):
   names its provider and model;
 * D-ORCH-11-18-s (reverses D1 of D-ORCH-11-18-h): a failed try that reported
   provider tokens IS charged, at the model that made it, inside the same single
-  rounding and single ceil; a failed try that reported no tokens costs nothing.
+  rounding and single ceil; a failed try that reported no tokens costs nothing;
+* TC0: an estimated round (a call stopped before it reported its usage) is priced like
+  any other, except at OpenRouter, where a finished call is charged its real cost: there
+  only OpenRouter's catalog counts, at half its price and with the input as cached.
 """
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 
 import pytest
@@ -331,3 +335,47 @@ def test_a_failed_try_is_charged_even_when_no_model_served_the_round() -> None:
         pytest.approx(0.3),
         "estimate_static",
     )
+
+
+class _CatalogToo(_Source):
+    """The source of the api: it can also be asked for the OpenRouter catalog alone."""
+
+    def resolve_catalog(self, model_id: str) -> ModelMetadata | None:
+        return {
+            # Also in ``_STATIC``, at the provider's own, higher price.
+            "anthropic/claude-sonnet-4-6": _rate(0.20, 1.00).model_copy(
+                update={"cost_cached_input_per_1k_tokens": 0.02}
+            ),
+            **_CATALOG,
+        }.get(model_id)
+
+
+def _stopped(provider: str, model: str) -> PricedRound:
+    return replace(_round(provider, model, 10_000, 1000), estimated=True)
+
+
+@pytest.mark.parametrize(
+    ("stopped", "expected"),
+    [
+        # A direct provider: the same table and the same rate as a finished call.
+        (_stopped("anthropic", "claude-sonnet-4-6"), (4.5, "estimate_static")),
+        # OpenRouter: half its own price, the input taken as cached (10 x 0.02 + 1.00).
+        (_stopped("openrouter", "anthropic/claude-sonnet-4-6"), (0.6, "estimate_catalog")),
+        # No price for cached input: half the list price (10 x 0.05 + 0.2).
+        (_stopped("openrouter", "z-ai/glm-4.6"), (0.35, "estimate_catalog")),
+        # In the static table only: not what OpenRouter would have charged.
+        (_stopped("openrouter", "vendor/tiny"), (0.0, "unpriced")),
+    ],
+    ids=["direct", "openrouter-cached", "openrouter-list", "openrouter-unknown"],
+)
+def test_a_stopped_calls_estimate_is_priced_by_who_served_it(
+    stopped: PricedRound, expected: tuple[float, str]
+) -> None:
+    cents, basis = price_rounds([stopped], source=_CatalogToo())
+    assert (pytest.approx(cents), basis) == expected
+
+
+def test_without_a_catalog_an_openrouter_estimate_adds_nothing() -> None:
+    stopped = _stopped("openrouter", "z-ai/glm-4.6")
+    assert price_rounds([stopped], source=_SRC) == (0.0, "unpriced")
+    assert price_rounds([stopped]) == (0.0, "unpriced")

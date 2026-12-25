@@ -41,6 +41,12 @@ export type AttachedDoc = {
   pages_without_text?: string | null;
 };
 
+// TC0: a stop answered 404 is asked again while the stream is still open (see `stop`).
+const STOP_RETRY_MS = 500;
+const STOP_ATTEMPTS = 30;
+// TC0: how long an accepted stop waits for the stream to end before it stops listening.
+const STOP_END_MS = 5000;
+
 type Patch = (fn: (a: ChatMessageView) => ChatMessageView) => void;
 
 /** How a reattach behaves when it finds no live turn. */
@@ -137,6 +143,19 @@ export function useChat(
   // update hasn't re-rendered yet, so a guard on the `streaming` state closure
   // would still read `true` and bail. The ref is set imperatively at those seams.
   const streamingRef = useRef(false);
+  // TC0: a stop is in progress, from the press until the saved turn is shown.
+  // The ref lets a second press in the same tick see it.
+  const [stopping, setStopping] = useState(false);
+  const stoppingRef = useRef(false);
+  // Resolves a stop's wait for the stream to end.
+  const onStreamEnd = useRef<(() => void) | null>(null);
+  // TC0: the server's id of the message the latest turn writes, so a stop that
+  // arrives late cannot end the next answer. Until a new turn's stream opens this is
+  // the previous turn's id, which the server answers with a 404, and `stop` asks again.
+  const turnMessageId = useRef<string | null>(null);
+  const noteTurnId = useCallback((response: Response) => {
+    turnMessageId.current = response.headers.get("X-Turn-Message-Id");
+  }, []);
   // Latest `reattach`, so `send`'s 409 path + the mount effect call it without a
   // dependency cycle / re-running on every `streaming` toggle.
   const reattachRef = useRef<(opts?: ReattachOptions) => Promise<void>>(
@@ -151,6 +170,7 @@ export function useChat(
   const { registerChat, unregisterChat } = useActiveWork();
   useEffect(() => {
     streamingRef.current = streaming;
+    if (!streaming) onStreamEnd.current?.();
     if (streaming) registerChat({ conversationId, personaId });
     else unregisterChat(conversationId);
   }, [streaming, conversationId, personaId, registerChat, unregisterChat]);
@@ -285,6 +305,7 @@ export function useChat(
             body: JSON.stringify(requestBody),
             signal: ctrl.signal,
           },
+          noteTurnId,
         )) {
           opened = true;
           const failure = applyTurnFrame(raw, patch);
@@ -331,7 +352,7 @@ export function useChat(
         if (abortRef.current === ctrl) abortRef.current = null;
       }
     },
-    [conversationId, streaming, token],
+    [conversationId, streaming, token, noteTurnId],
   );
 
   /**
@@ -410,6 +431,7 @@ export function useChat(
             headers: { Authorization: `Bearer ${jwt}` },
             signal: ctrl.signal,
           },
+          noteTurnId,
         )) {
           opened = true;
           const failure = applyTurnFrame(raw, patch);
@@ -445,7 +467,7 @@ export function useChat(
         if (abortRef.current === ctrl) abortRef.current = null;
       }
     },
-    [conversationId, streaming, token, reload],
+    [conversationId, streaming, token, reload, noteTurnId],
   );
 
   /**
@@ -554,6 +576,7 @@ export function useChat(
             body: JSON.stringify({ content: trimmed }),
             signal: ctrl.signal,
           },
+          noteTurnId,
         )) {
           opened = true;
           const failure = applyTurnFrame(raw, patch);
@@ -586,8 +609,80 @@ export function useChat(
         if (abortRef.current === ctrl) abortRef.current = null;
       }
     },
-    [conversationId, streaming, token, reload],
+    [conversationId, streaming, token, reload, noteTurnId],
   );
+
+  /**
+   * TC0: stop the streaming answer. The server keeps the text so far and marks
+   * the turn `cancelled`; the stream then just ends, so the saved conversation
+   * is reloaded to show how the turn really ended (it may have completed first).
+   *
+   * A 404 means no turn is running: it has just ended, or it has not started
+   * yet (Stop pressed while the message is still being sent). The stream tells
+   * them apart, so the request is repeated while the stream stays open.
+   *
+   * An accepted stop whose stream does not end (a second tab can take its last
+   * frames, or the connection hangs) stops listening after a few seconds, shows the
+   * saved conversation, and follows the turn again if it is still running.
+   *
+   * Resolves `false` when the answer could not be stopped and still runs.
+   */
+  const stop = useCallback(async (): Promise<boolean> => {
+    // Each turn has its own controller; leaving the page aborts it.
+    const turn = abortRef.current;
+    if (!turn || !streamingRef.current || stoppingRef.current) return true;
+    const running = () => abortRef.current === turn && streamingRef.current;
+    stoppingRef.current = true;
+    setStopping(true);
+    let gaveUp = false;
+    try {
+      const client = createApiClient(token);
+      for (let attempt = 1; running(); attempt += 1) {
+        const status = await client
+          .POST("/v1/conversations/{conversation_id}/active-turn/cancel", {
+            params: {
+              path: { conversation_id: conversationId },
+              query: { message_id: turnMessageId.current ?? undefined },
+            },
+          })
+          .then(
+            (r) => r.response.status,
+            () => 0, // the request itself failed
+          );
+        if (status === 202 || !running()) break;
+        if (status !== 404 || attempt === STOP_ATTEMPTS) return false;
+        await new Promise((resolve) => setTimeout(resolve, STOP_RETRY_MS));
+      }
+      if (running()) {
+        await new Promise<void>((resolve) => {
+          onStreamEnd.current = resolve;
+          setTimeout(resolve, STOP_END_MS);
+        });
+      }
+      gaveUp = running() && !turn.signal.aborted;
+      if (gaveUp) {
+        turn.abort();
+        abortRef.current = null;
+        streamingRef.current = false;
+        setStreaming(false);
+        // Also when the reload below fails: the answer must not look alive.
+        setMessages((m) =>
+          m.map((msg) =>
+            msg.streaming ? { ...msg, streaming: false, working: false } : msg,
+          ),
+        );
+      }
+      if (gaveUp || !turn.signal.aborted) await reload().catch(() => {});
+      if (gaveUp) void reattachRef.current().catch(() => {});
+      return true;
+    } finally {
+      onStreamEnd.current = null;
+      if (gaveUp || !turn.signal.aborted) {
+        stoppingRef.current = false;
+        setStopping(false);
+      }
+    }
+  }, [conversationId, token, reload]);
 
   // Spec P1 — reattach to a live turn on mount/return. Detect via
   // `GET …/active-turn` (404 ⇒ nothing live), mark the assistant turn streaming,
@@ -634,6 +729,7 @@ export function useChat(
       }
       if (!active) return;
       const asstId = active.message_id;
+      turnMessageId.current = asstId;
 
       setStreaming(true);
       streamingRef.current = true;
@@ -723,6 +819,9 @@ export function useChat(
     return () => {
       abortRef.current?.abort();
       abortRef.current = null;
+      onStreamEnd.current = null;
+      stoppingRef.current = false;
+      setStopping(false);
     };
   }, [conversationId]);
 
@@ -775,6 +874,8 @@ export function useChat(
   return {
     messages,
     streaming,
+    stopping,
+    stop,
     error: error || savedFailure !== null,
     turnError: turnError ?? savedFailure,
     send,
