@@ -480,6 +480,10 @@ Per-spec entries are added by the close-out phase of each spec.
   after a failure, a check that runs every two minutes could stop the task again while its
   new attempt was running, and the finished work then ran a second time. A failure that a
   newer attempt came after no longer counts.
+- **The Activity page shows the question a task waits on, not an older failure.** After a
+  failed attempt, a task that then asked you something was shown as stuck for a day, with
+  the old error and no Reply button. It now shows the question. A failure is shown only
+  while it is the reason that the task stands still.
 - **An approved action runs once, however long its result is (R9-417).** What a tool
   answered went whole into the task's notes, which hold a limited amount. An answer of a
   few thousand words did not fit, so nothing recorded that the action had run: the
