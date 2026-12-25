@@ -943,7 +943,11 @@ describe("useChat: Retry and Edit on a turn that was saved", () => {
       });
       expect(chat.current.streaming).toBe(true);
 
+      const reads = vi.mocked(globalThis.fetch).mock.calls.map(([r]) => r);
+      const read = reads.at(-1) as Request;
+      expect(read.signal.aborted).toBe(false);
       await act(async () => limit.abort(new Error("too late")));
+      expect(read.signal.aborted).toBe(true);
       timeout.mockRestore();
       expect(last().question.content).toBe("typed");
       expect(last().question.unsent).toBeTruthy();
@@ -973,6 +977,72 @@ describe("useChat: Retry and Edit on a turn that was saved", () => {
       expect(words()).toEqual(["best", "answer to best"]);
     },
   );
+
+  describe("an answered Edit that was not read back, with newer words under it", () => {
+    async function openBoth() {
+      const page = await openChat();
+      fates = ["broken off, no network"];
+      await page.edit("better");
+      await page.edit("best");
+      expect(page.words()).toEqual(["better", "half", "best", ""]);
+      const [question, answer] = page.chat.current.messages;
+      return { ...page, question, answer };
+    }
+
+    it("shows the whole answer on Retry, and sends nothing", async () => {
+      const { chat, words, retry, answer } = await openBoth();
+      await retry(answer.id);
+      expect(words()).toEqual(["better", "half", "best", ""]);
+      expect(chat.current.error).toBe(true);
+
+      offline = false;
+      await retry(answer.id);
+      expect(asked).toEqual(["edit u1 better"]);
+      expect(words()).toEqual(["better", "answer to better", "best", ""]);
+      await retry();
+      expect(asked).toEqual(["edit u1 better", "edit u2 best"]);
+    });
+
+    it("sends nothing on Retry when the server has undone that Edit", async () => {
+      const { words, edit, retry, chat } = await openChat();
+      fates = ["ended by a restart"];
+      await edit("better");
+      await edit("best");
+      offline = false;
+      await retry(chat.current.messages[1].id);
+      expect(asked).toEqual(["edit u1 better"]);
+      expect(words()).toEqual([...FIRST, "best", ""]);
+    });
+
+    it("keeps both wordings on another Edit", async () => {
+      const { words, edit, question, leave } = await openBoth();
+      await edit("third", question.id);
+      const all = ["better", "half", "best", "", "third", ""];
+      expect(words()).toEqual(all);
+      const kept = keptWaiting("conv_1").map((m) => m.content);
+      expect(kept).toEqual(["best", "third"]);
+      leave();
+
+      offline = false;
+      const page = await openChat();
+      expect(page.words()).toEqual([
+        "better",
+        "answer to better",
+        ...all.slice(2),
+      ]);
+      await page.retry();
+      expect(asked).toEqual(["edit u1 better", "edit u2 third"]);
+      expect(page.words()).toEqual(["third", "answer to third", "best", ""]);
+    });
+
+    it("sends the newest words of another Edit once there is a server", async () => {
+      const { words, edit, question } = await openBoth();
+      offline = false;
+      await edit("third", question.id);
+      expect(asked).toEqual(["edit u1 better", "edit u2 third"]);
+      expect(words()).toEqual(["third", "answer to third", "best", ""]);
+    });
+  });
 
   it("keeps the words of an undone Edit when another tab edited the message", async () => {
     const { words, edit, reload } = await openChat();

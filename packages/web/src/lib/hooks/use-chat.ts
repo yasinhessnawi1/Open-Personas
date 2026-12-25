@@ -59,11 +59,14 @@ type Patch = (fn: (a: ChatMessageView) => ChatMessageView) => void;
 /** How long the saved conversation may take, before it counts as not read (R9-429). */
 const READ_MS = 20_000;
 
-/** What `work` gives, unless it takes longer than `ms`. */
-function within<T>(ms: number, work: Promise<T>): Promise<T> {
+/** What `work` gives, unless it takes longer than `ms`. Its signal ends it then. */
+function within<T>(
+  ms: number,
+  work: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
   const limit = AbortSignal.timeout(ms);
   return Promise.race([
-    work,
+    work(limit),
     new Promise<never>((_, reject) => {
       limit.addEventListener("abort", () => reject(limit.reason));
     }),
@@ -283,16 +286,17 @@ export function useChat(
   const reload = useCallback(
     async (opts?: ReloadOptions) => {
       const turn = turnsRef.current;
-      const read = async () => {
+      const read = async (signal: AbortSignal) => {
         const jwt = await token();
         const client = createApiClient(() => Promise.resolve(jwt));
         return unwrap(
           await client.GET("/v1/conversations/{conversation_id}", {
             params: { path: { conversation_id: conversationId } },
+            signal,
           }),
         );
       };
-      const conv = await within(READ_MS, read());
+      const conv = await within(READ_MS, read);
       // A malformed / empty GET that lacks `messages` rejects here, for the caller's
       // `.catch`, and leaves what is on screen alone.
       const incoming = conv.messages;
@@ -962,23 +966,27 @@ export function useChat(
    * The unsent message that a pressed row belongs to. Also an edit whose turn is over
    * but whose end could not be read (R9-429): the server may have undone it, and has
    * the old question then. It becomes an unsent message, which is looked up first.
+   *
+   * Null for a Retry on such an edit that has other words waiting under it: those were
+   * not pressed, so the conversation is only read. An Edit there adds its own.
    */
   const unsentFor = useCallback(
-    (messageId: string): ChatMessageView | undefined => {
+    (messageId: string, words?: string): ChatMessageView | null | undefined => {
       const shown = messagesRef.current;
       const row = shown.findIndex((m) => m.id === messageId);
       const asked = shown[row]?.role === "assistant" ? row - 1 : row;
       const edit = shown[asked]?.sending && asUnsentEdit(shown[asked]);
       if (!edit || streamingRef.current)
         return unsentQuestion(shown, messageId);
-      const already = shown.find((m) => m.id === edit.id);
-      if (already) return already;
+      const others = shown.some((m) => m.id === edit.id);
+      if (others && words === undefined) return null;
+      const question = others ? { ...edit, id: ownId() } : edit;
       setMessages((m) => [
         ...m.slice(0, asked),
-        ...unsentPair(edit),
+        ...unsentPair(question),
         ...m.slice(asked + 2),
       ]);
-      return edit;
+      return question;
     },
     [setMessages],
   );
@@ -988,7 +996,11 @@ export function useChat(
   const press = useCallback(
     async (messageId: string, words?: string) => {
       const before = messagesRef.current;
-      const question = unsentFor(messageId);
+      const question = unsentFor(messageId, words);
+      if (question === null) {
+        await reattachRef.current().catch(() => {});
+        return;
+      }
       if (!question) {
         if (words === undefined) await regenerate(messageId);
         else await editAndRerun(messageId, words);
