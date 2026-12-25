@@ -607,7 +607,8 @@ async def test_redelivery_does_not_double_charge_the_owner(
     assert len(rows) == 1, f"owner must be billed exactly ONCE, not per re-delivery; got {rows}"
     delta, reason, basis, billing_key = rows[0]
     assert delta == -3  # ceil(3.0¢) at markup 1.0
-    assert reason == "task_leg:actual_openrouter"
+    # A standing task on its schedule: work nobody asked for at that moment (R9-094).
+    assert reason == "task_leg_background:actual_openrouter"
     assert basis == "actual_openrouter"
     assert billing_key == "t1:leg:0"  # the checkpoint's identity — the CAS-ridden key
     # The leg genuinely RE-RAN (at-least-once) and A0 metered BOTH executions (forensics)...
