@@ -22,6 +22,7 @@ import { useConfirm } from "@/components/providers/confirm-provider";
 import { useNotify } from "@/components/providers/notification-provider";
 import { AuthedImage } from "@/components/ui/authed-image";
 import { Button } from "@/components/ui/button";
+import { unwrap } from "@/lib/api";
 import { useApi } from "@/lib/api/use-api";
 import { cn } from "@/lib/utils";
 
@@ -224,13 +225,20 @@ export function ArtifactGallery({ personaId, initial }: ArtifactGalleryProps) {
     if (!ok) return;
     setDeleting(item.ref);
     try {
-      await api.DELETE("/v1/personas/{persona_id}/artifacts/{ref}", {
-        params: { path: { persona_id: personaId, ref: item.ref } },
-      });
-      notify({ level: "success", title: tn("deleted", { name }) });
+      const answer = await api.DELETE(
+        "/v1/personas/{persona_id}/artifacts/{ref}",
+        { params: { path: { persona_id: personaId, ref: item.ref } } },
+      );
+      // A 404: deleted in another tab, so it only has to leave this view.
+      if (answer.response.status !== 404) {
+        await unwrap(answer);
+        notify({ level: "success", title: tn("deleted", { name }) });
+      }
       // Reflect immediately (the sheet has no server re-render cycle).
       setRemoved((prev) => new Set(prev).add(item.ref));
       setPreview((p) => (p?.ref === item.ref ? null : p));
+    } catch {
+      notify({ level: "error", title: t("deleteFailed") });
     } finally {
       setDeleting(null);
     }

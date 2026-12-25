@@ -711,6 +711,7 @@
     },
     "close": "Close",
     "downloadFailed": "Couldn't download that file. Try again.",
+    "deleteFailed": "Couldn't delete that file. Try again.",
     "previewLabel": "Preview {name}",
     "metaSize": "Size",
     "metaType": "Type",

@@ -1,7 +1,13 @@
 /** Spec HG0: the persona page shows the record's figure and follows the picker. */
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { NextIntlClientProvider } from "next-intl";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import messages from "@/i18n/messages/en.json";
 import type { PersonaDoc } from "@/lib/persona-draft";
 import type { Arrival } from "@/lib/persona-save-version";
@@ -22,6 +28,9 @@ vi.mock("@/components/hologram/use-make-hologram", () => ({
   },
 }));
 const GET = vi.fn();
+const DELETE = vi.fn();
+const push = vi.fn();
+const notify = vi.fn();
 vi.mock("@/components/personas/persona-editor", () => ({
   PersonaEditor: (props: { onDocChange: typeof onDocChange }) => {
     onDocChange = props.onDocChange;
@@ -32,18 +41,18 @@ vi.mock("@/components/personas/persona-editor", () => ({
 vi.mock("@/components/hologram/persona-hologram", () => ({
   PersonaHologram: ({ label }: { label: string }) => <p>{label}</p>,
 }));
-vi.mock("next/navigation", () => ({ useRouter: () => ({ push: vi.fn() }) }));
+vi.mock("next/navigation", () => ({ useRouter: () => ({ push }) }));
 vi.mock("@/app/actions", () => ({ startChat: vi.fn(), startVoice: vi.fn() }));
 vi.mock("@/lib/persona-actions", () => ({
   savePersonaInline: vi.fn(),
   setConsent: vi.fn(),
 }));
-vi.mock("@/lib/api/use-api", () => ({ useApi: () => ({ GET }) }));
+vi.mock("@/lib/api/use-api", () => ({ useApi: () => ({ GET, DELETE }) }));
 vi.mock("@/components/providers/confirm-provider", () => ({
-  useConfirm: () => vi.fn(),
+  useConfirm: () => async () => true,
 }));
 vi.mock("@/components/providers/notification-provider", () => ({
-  useNotify: () => ({ notify: vi.fn() }),
+  useNotify: () => ({ notify }),
 }));
 vi.mock("@/components/activity/new-task-dialog", () => ({
   NewTaskDialog: () => null,
@@ -122,6 +131,53 @@ describe("PersonaPage save status (R9-367)", () => {
     openPage();
     report("error", "Changed somewhere else");
     expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  });
+});
+
+describe("PersonaPage delete (R9-434)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  const remove = () => {
+    openPage();
+    fireEvent.click(screen.getByRole("button", { name: "Delete persona" }));
+  };
+
+  it.each([
+    ["deleted it", { response: new Response(null, { status: 202 }) }],
+    [
+      "had it deleted from another tab",
+      {
+        error: { error: "persona_not_found" },
+        response: new Response(null, { status: 404 }),
+      },
+    ],
+  ])("goes to the library when the server %s", async (_, answer) => {
+    DELETE.mockResolvedValue(answer);
+    remove();
+    await waitFor(() => expect(push).toHaveBeenCalledWith("/personas"));
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it("stays on the page and says so when the server refuses", async () => {
+    DELETE.mockResolvedValue({
+      error: { error: "rate_limited" },
+      response: new Response(null, { status: 429 }),
+    });
+    remove();
+    await waitFor(() =>
+      expect(notify).toHaveBeenCalledWith({
+        level: "error",
+        title: "Couldn't delete. Try again.",
+      }),
+    );
+    expect(push).not.toHaveBeenCalled();
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Delete persona" }),
+      ).toBeEnabled(),
+    );
   });
 });
 

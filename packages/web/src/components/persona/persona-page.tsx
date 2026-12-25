@@ -28,6 +28,7 @@ import { useConfirm } from "@/components/providers/confirm-provider";
 import { useNotify } from "@/components/providers/notification-provider";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
+import { unwrap } from "@/lib/api";
 import { useApi } from "@/lib/api/use-api";
 import {
   chosenHologram,
@@ -223,9 +224,11 @@ export function PersonaPage({
     if (!ok) return;
     setBusy(true);
     try {
-      await api.DELETE("/v1/personas/{persona_id}", {
+      const answer = await api.DELETE("/v1/personas/{persona_id}", {
         params: { path: { persona_id: personaId } },
       });
+      // A 404: deleted in another tab, so there is no page to stay on either.
+      if (answer.response.status !== 404) await unwrap(answer);
       router.push("/personas");
     } catch {
       notify({ level: "error", title: t("deleteFailed") });

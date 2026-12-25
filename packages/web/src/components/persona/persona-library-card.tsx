@@ -25,6 +25,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { ActiveCallIndicator } from "@/components/voice/active-call-indicator";
+import { unwrap } from "@/lib/api";
 import { useApi } from "@/lib/api/use-api";
 import { useSidebarRefresh } from "@/lib/hooks/use-sidebar-refresh";
 import { renameInIdentity } from "@/lib/persona";
@@ -71,6 +72,7 @@ export function PersonaLibraryCard({ persona }: PersonaLibraryCardProps) {
   const t = useTranslations("personas");
   const tc = useTranslations("confirm");
   const tn = useTranslations("notifications");
+  const tp = useTranslations("personaPage");
   const confirm = useConfirm();
   const { notify } = useNotify();
   const router = useRouter();
@@ -128,17 +130,17 @@ export function PersonaLibraryCard({ persona }: PersonaLibraryCardProps) {
       // " (copy)", and POST as a new persona per D-F5-4 (definition-only:
       // identity / self_facts / worldview / constraints / tools / skills
       // carry; persona_id resets server-side; memory + conversations fresh).
-      const original = await api.GET("/v1/personas/{persona_id}", {
-        params: { path: { persona_id: persona.id } },
-      });
-      if (!original.data) return;
-      const newYaml = renameInIdentity(
-        original.data.yaml,
-        `${persona.name} (copy)`,
+      const original = await unwrap(
+        await api.GET("/v1/personas/{persona_id}", {
+          params: { path: { persona_id: persona.id } },
+        }),
       );
-      await api.POST("/v1/personas", {
-        body: { yaml: newYaml, avatar_url: null },
-      });
+      const newYaml = renameInIdentity(original.yaml, `${persona.name} (copy)`);
+      await unwrap(
+        await api.POST("/v1/personas", {
+          body: { yaml: newYaml, avatar_url: null },
+        }),
+      );
       notify({
         level: "success",
         title: tn("duplicated", { name: persona.name }),
@@ -146,6 +148,8 @@ export function PersonaLibraryCard({ persona }: PersonaLibraryCardProps) {
       // R9-012: the shared sidebar-refresh seam — the PERSONAS rail + badges
       // re-resolve server-side (soft refresh; client state preserved).
       refreshSidebar();
+    } catch {
+      notify({ level: "error", title: tp("duplicateFailed") });
     } finally {
       setBusy(false);
     }
@@ -162,14 +166,20 @@ export function PersonaLibraryCard({ persona }: PersonaLibraryCardProps) {
     if (!ok) return;
     setBusy(true);
     try {
-      await api.DELETE("/v1/personas/{persona_id}", {
+      const answer = await api.DELETE("/v1/personas/{persona_id}", {
         params: { path: { persona_id: persona.id } },
       });
-      notify({
-        level: "success",
-        title: tn("deleted", { name: persona.name }),
-      });
+      // A 404: deleted in another tab. The refresh shows the list as it is now.
+      if (answer.response.status !== 404) {
+        await unwrap(answer);
+        notify({
+          level: "success",
+          title: tn("deleted", { name: persona.name }),
+        });
+      }
       refreshSidebar(); // R9-012: shared sidebar-refresh seam
+    } catch {
+      notify({ level: "error", title: tp("deleteFailed") });
     } finally {
       setBusy(false);
     }
