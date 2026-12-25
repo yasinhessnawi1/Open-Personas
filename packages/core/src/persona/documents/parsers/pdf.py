@@ -1,6 +1,6 @@
 """PDF parser — text-extraction path only (spec 14 T10).
 
-Uses ``pypdf>=6.0,<7`` (D-14-2; R-14-1 lean: BSD-3, 0 transitives). Gated
+Uses ``pypdf>=7.4,<8`` (D-14-2; R-14-1 lean: BSD-3, 0 transitives). Gated
 behind the ``[documents]`` extra (D-14-X-documents-extra); lazy-imported
 inside :func:`parse_pdf` so the package imports cleanly without the extra.
 

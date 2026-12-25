@@ -50,13 +50,9 @@ dev = [
     # ``tz`` surface A1 uses, so ``mypy --strict`` on persona-core type-checks
     # the recurrence code rather than ``ignore_missing_imports`` it.
     "types-python-dateutil>=2.9,<3",
-    # Spec 14 parser libraries — needed for Phase 5 test runs even though
-    # D-14-X-documents-extra is "deferred v0.2" (the lazy-import +
-    # MissingDependencyError discipline is the structural defence at the
-    # import-graph level; these are direct test-environment deps so
-    # pytest can exercise the actual parsers, not just simulated-missing
-    # paths).
-    "pypdf>=6.0,<7",
+    # Spec 14 parser libraries, as in persona-core's `documents` extra: the
+    # tests use them directly to build and inspect files.
+    "pypdf>=7.4,<8",
     "pypdfium2>=5.0,<6",
     "python-docx>=1.1,<2",
     "openpyxl>=3.1,<4",

@@ -2920,7 +2920,7 @@ dependencies = [
     { name = "cryptography" },
     { name = "e2b-code-interpreter" },
     { name = "fastapi" },
-    { name = "persona-core", extra = ["postgres"] },
+    { name = "persona-core", extra = ["documents", "postgres"] },
     { name = "persona-runtime" },
     { name = "pillow" },
     { name = "pixeltable-pgserver" },
@@ -2935,7 +2935,7 @@ requires-dist = [
     { name = "cryptography", specifier = ">=43,<49" },
     { name = "e2b-code-interpreter", specifier = ">=1.0,<2" },
     { name = "fastapi", specifier = ">=0.111,<1" },
-    { name = "persona-core", extras = ["postgres"], editable = "packages/core" },
+    { name = "persona-core", extras = ["documents", "postgres"], editable = "packages/core" },
     { name = "persona-runtime", editable = "packages/runtime" },
     { name = "pillow", specifier = ">=11,<12" },
     { name = "pixeltable-pgserver", specifier = "==0.5.1" },
@@ -3001,6 +3001,12 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+documents = [
+    { name = "openpyxl" },
+    { name = "pypdf" },
+    { name = "pypdfium2" },
+    { name = "python-docx" },
+]
 local = [
     { name = "accelerate" },
     { name = "bitsandbytes" },
@@ -3037,12 +3043,16 @@ requires-dist = [
     { name = "loguru", specifier = ">=0.7,<1" },
     { name = "mcp", specifier = ">=1.0,<2" },
     { name = "openai", specifier = ">=1.30,<2" },
+    { name = "openpyxl", marker = "extra == 'documents'", specifier = ">=3.1,<4" },
     { name = "pgvector", marker = "extra == 'postgres'", specifier = ">=0.3,<1" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'postgres'", specifier = ">=3.1,<4" },
     { name = "pydantic", specifier = ">=2.7,<3" },
     { name = "pydantic-settings", specifier = ">=2.3,<3" },
-    { name = "pypdf", marker = "extra == 'test'", specifier = ">=6.0,<7" },
+    { name = "pypdf", marker = "extra == 'documents'", specifier = ">=7.4,<8" },
+    { name = "pypdf", marker = "extra == 'test'", specifier = ">=7.4,<8" },
+    { name = "pypdfium2", marker = "extra == 'documents'", specifier = ">=5.0,<6" },
     { name = "python-dateutil", specifier = ">=2.9,<3" },
+    { name = "python-docx", marker = "extra == 'documents'", specifier = ">=1.1,<2" },
     { name = "python-jose", extras = ["cryptography"], specifier = ">=3.3,<4" },
     { name = "pyyaml", specifier = ">=6.0,<7" },
     { name = "regex", specifier = ">=2024.0,<2027" },
@@ -3059,7 +3069,7 @@ requires-dist = [
     { name = "typer", specifier = ">=0.12,<1" },
     { name = "tzdata", specifier = ">=2024.1" },
 ]
-provides-extras = ["local", "postgres", "turbovec", "sandbox", "test"]
+provides-extras = ["local", "postgres", "turbovec", "sandbox", "documents", "test"]
 
 [[package]]
 name = "persona-runtime"
@@ -3155,7 +3165,7 @@ dev = [
     { name = "mypy", specifier = ">=1.10,<2" },
     { name = "openpyxl", specifier = ">=3.1,<4" },
     { name = "pre-commit", specifier = ">=3.7,<5" },
-    { name = "pypdf", specifier = ">=6.0,<7" },
+    { name = "pypdf", specifier = ">=7.4,<8" },
     { name = "pypdfium2", specifier = ">=5.0,<6" },
     { name = "pytest", specifier = ">=8.2,<9" },
     { name = "pytest-asyncio", specifier = ">=0.23,<1" },
@@ -3880,11 +3890,11 @@ crypto = [
 
 [[package]]
 name = "pypdf"
-version = "6.13.0"
+version = "7.4.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/70/79/9fd087fbff8300e5c2a9b2bd0200b75c6ef8c1f9a7a2cfe3df0659aa4025/pypdf-6.13.0.tar.gz", hash = "sha256:558683ec9daf6b91c280c322c84c32f5cc216afd3eaa3a37de5ae88ae0c3b787", size = 6476995, upload-time = "2026-06-05T10:12:05.568Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/5e/89/98266e12558e369c07befa926722c66d96b5316754a96e257229ba05a860/pypdf-7.4.0.tar.gz", hash = "sha256:dc7965d25055a11ede1fc1ea5c2a737505c46eb747f702f45b2c696eeaa524ec", size = 7294846, upload-time = "2026-12-14T15:14:10.134Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/9d/70/16942ec95d32187d8679ce8419cee2d5c0dbe90fa3ac1b307daea4c86da9/pypdf-6.13.0-py3-none-any.whl", hash = "sha256:de1294ae49d6956edb4e5c41527fb9e8716ddd2b120f2185c68aab784d4ffe60", size = 345958, upload-time = "2026-06-05T10:12:03.453Z" },
+    { url = "https://files.pythonhosted.org/packages/71/66/ee656e10e45e7b452921a1dacf4a76878c89885fea815f96b1b55e07ec1a/pypdf-7.4.0-py3-none-any.whl", hash = "sha256:3a424a03c8eb7fee05a7224b74db97f117b2fadb1627bfdee0cf5b27561492e9", size = 439721, upload-time = "2026-12-14T15:14:08.246Z" },
 ]
 
 [[package]]
