@@ -318,4 +318,59 @@ describe("ApprovalsInbox", () => {
       screen.getByRole("button", { name: "Approve with my changes" }),
     ).toBeEnabled();
   });
+
+  it("keeps the other requests when reading them again fails (R9-431)", async () => {
+    api.fetchApprovals.mockResolvedValue([
+      approval(),
+      approval({ proposal_id: "p2" }),
+    ]);
+    api.fetchHandledApprovals.mockResolvedValue([]);
+    api.decideApproval.mockImplementation(async () => {
+      api.fetchApprovals.mockRejectedValue(new Error("down"));
+      api.fetchHandledApprovals.mockRejectedValue(new Error("down"));
+      return {
+        outcome: "approve",
+        executed: true,
+        note: "",
+        status: "consumed",
+      };
+    });
+    renderInbox();
+    const [first] = await screen.findAllByText("Review the request");
+    fireEvent.click(first);
+    fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        "Couldn't load your approvals. Try again in a moment.",
+      ),
+    );
+    expect(screen.getByText("Approved.")).toBeTruthy();
+    // The one that was not opened still waits.
+    expect(screen.getByText("Review the request")).toBeTruthy();
+  });
+
+  it("does not offer the old recipient when the changed one cannot be read (R9-431)", async () => {
+    api.decideApproval.mockImplementation(async () => {
+      api.fetchApprovals.mockRejectedValue(new Error("down"));
+      return {
+        outcome: "modify",
+        executed: false,
+        note: "reconfirm",
+        status: "pending",
+      };
+    });
+    api.getApproval.mockRejectedValue(new Error("down"));
+    await approveChanged("bjorn@example.com", "kari@example.com");
+
+    await waitFor(() => expect(toast.error).toHaveBeenCalledOnce());
+    expect(
+      await screen.findByRole("button", { name: "Approve" }),
+    ).toBeDisabled();
+
+    api.fetchApprovals.mockResolvedValue([TO_KARI]);
+    await act(async () => taskSignal.fire());
+    expect(document.body.textContent).toContain("kari@example.com");
+    expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
+  });
 });

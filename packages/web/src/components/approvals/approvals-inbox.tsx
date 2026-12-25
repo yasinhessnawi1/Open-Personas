@@ -72,7 +72,8 @@ export function ApprovalsInbox({
       setHandled(recent);
       setUnread({});
     } catch {
-      setApprovals([]);
+      // What is on screen stays. Only a first load that failed has nothing to show.
+      setApprovals((list) => list ?? []);
       toast.error(t("loadFailed"));
     }
   }, [getToken, toast, t]);
@@ -152,7 +153,12 @@ export function ApprovalsInbox({
       } catch {
         // An answer that arrived stands. Only what the page reads after it failed then.
         if (result === null) arrived = await settleLostAnswer(proposalId, req);
-        else await load();
+        else {
+          // The change is stored, but the card still shows the version before it.
+          if (result.note === "reconfirm")
+            setUnread((u) => ({ ...u, [proposalId]: true }));
+          await load();
+        }
       } finally {
         setBusy((b) => ({ ...b, [proposalId]: false }));
       }
