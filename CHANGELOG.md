@@ -449,12 +449,13 @@ Per-spec entries are added by the close-out phase of each spec.
   queued, so a worker that comes back picks it up. Afterwards the same record the other
   checks read (`worker_job_types`) is asked, and when no worker that runs task steps was seen
   in the last five minutes you are also told the action is done and the task will carry on
-  once background work is running again. If the check fails, nothing extra is said. A
-  declined approval and an ordinary message ask nothing, and nothing you pay changes.
+  once background work is running again. If the check fails, nothing extra is said. An
+  ordinary message asks nothing, and nothing you pay changes.
 - **The task page says so when background work is not running (R9-363).** Starting a task,
-  answering its question, Resume, Pick up and Retry used to look done while no worker was
-  there to carry them out. Now nothing changes and you are told right away, with your text
-  still in its box. An approval you decline is kept, and you are told the task carries on once
+  answering its question, Resume, Pick up and Retry used to look done while no worker was there
+  to carry them out. Now nothing changes and you are told right away, with your text still in
+  its box, and an answer you are typing on the Activity page never moves to another task when
+  the list changes. An approval you decline is kept, and you are told the task carries on once
   background work is running again.
 - **In the web chat and on Telegram and the other connected channels, the persona tells you
   right away when background work cannot run (R9-353).** It used to confirm a task, book a

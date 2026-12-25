@@ -278,3 +278,29 @@ async def test_a_park_with_no_dead_job_is_not_revived_for_an_older_dead_leg(
 
     assert await _sweeper(engine).run_once(now=_NOW) == 0
     assert enqueued == []
+
+
+@pytest.mark.asyncio
+async def test_a_dead_leg_after_a_park_with_no_dead_job_is_revived(
+    engine: Engine, enqueued: list[str]
+) -> None:
+    """The other order: a leg fails for good and parks, the user picks the task up, and that
+    leg dies in an outage at the same head. Only the latest park counts, so it is revived."""
+    _persona(engine)
+    _active_task_at_head(engine, None)
+    store = TaskStore(engine)
+    handler = TaskLegHandler(
+        task_store=store,
+        checkpoint_store=CheckpointStore(engine),
+        runner_builder=None,  # type: ignore[arg-type]
+        continuation=TaskContinuation(task_store=store, queue=JobQueue(engine)),
+    )
+    cause = "the checkpoint is over its token budget"
+    await handler._park_stuck(_OWNER, store.get(_OWNER, _TASK), cause=cause, now=_NOW)
+    with engine.begin() as conn:  # SQLite stamps whole seconds; the first park is older
+        conn.execute(update(audit_log_t).values(created_at=_NOW - timedelta(days=1)))
+    store.resume(_OWNER, _TASK, now=_NOW)
+    _dead_leg(engine, _key(None))
+
+    assert await _park_then_age_then_sweep(engine) == 1
+    assert enqueued == [_key(None, retry=1)]
