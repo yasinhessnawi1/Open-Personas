@@ -18,7 +18,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-__all__ = ["SkillProvenance", "SkillSpec", "SkillTrust"]
+__all__ = ["SkillProvenance", "SkillSection", "SkillSpec", "SkillTrust"]
 
 
 class SkillTrust(StrEnum):
@@ -62,8 +62,10 @@ class SkillProvenance(BaseModel):
             for external skills.
         source_uri: Repo/catalog URL where applicable; ``None`` for built-ins.
         source_ref: Repo commit / catalog version where available.
-        content_hash: SHA-256 of the ``SKILL.md`` body. The version handle
-            consent binds to.
+        content_hash: SHA-256 of the ``SKILL.md`` body, or, for a skill with
+            sections, of the body and every section together
+            (:func:`persona.skills.sections.skill_content_hash`). The version
+            handle consent binds to.
         signature: Reserved for a future signed-skill story; carried but not
             verified in S1.
     """
@@ -75,6 +77,28 @@ class SkillProvenance(BaseModel):
     source_ref: str | None = None
     content_hash: str | None = None
     signature: str | None = None
+
+
+class SkillSection(BaseModel):
+    """One readable file of a skill: ``<skill>/sections/<name>.md`` (Spec S4).
+
+    A record of the file, never its body. ``name`` is the only handle a model has on it,
+    and its pattern admits no path syntax, so a spec cannot name a file elsewhere.
+
+    Attributes:
+        name: The file name without ``.md``.
+        size_bytes: The size of the text, as UTF-8.
+        token_count: ``cl100k_base`` tokens of the text.
+        sha256: SHA-256 of the text. It is part of the skill's ``content_hash``, and a
+            read is refused when the file no longer matches it.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    name: str = Field(pattern=r"\A[a-z0-9][a-z0-9_-]{0,63}\z")
+    size_bytes: int = Field(ge=0)
+    token_count: int = Field(ge=0)
+    sha256: str = Field(pattern=r"\A[0-9a-f]{64}\z")
 
 
 class SkillSpec(BaseModel):
@@ -120,6 +144,8 @@ class SkillSpec(BaseModel):
             repo/commit/content-hash/signature. ``None`` when constructed
             outside a scan. The ``content_hash`` is the re-consent trigger
             (S1-D-6). Added in spec S1.
+        sections: The skill's detail files, readable on demand (Spec S4). Empty
+            for a skill that is only its ``SKILL.md``.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -147,3 +173,4 @@ class SkillSpec(BaseModel):
     # S1-D-3); defaults keep every prior caller valid (no-regression).
     trust: SkillTrust = SkillTrust.BUILTIN
     provenance: SkillProvenance | None = None
+    sections: tuple[SkillSection, ...] = ()

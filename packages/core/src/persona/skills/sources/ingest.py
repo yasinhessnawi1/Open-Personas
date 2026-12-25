@@ -21,7 +21,6 @@ stays byte-identical and auditable.
 
 from __future__ import annotations
 
-import hashlib
 from typing import TYPE_CHECKING
 
 from pydantic import ValidationError
@@ -31,7 +30,9 @@ from persona.logging import get_logger
 from persona.schema.skills import SkillProvenance, SkillSpec, SkillTrust
 from persona.skills._frontmatter import parse_skill_markdown
 from persona.skills._tokens import count_tokens
+from persona.skills.budget_check import warn_if_sections_do_not_fit
 from persona.skills.injector import skill_budget
+from persona.skills.sections import list_sections, skill_content_hash
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -55,7 +56,7 @@ def ingest_external_skill(
     Reuses the scanner's parse + validation; the ``trust`` and ``provenance``
     are **source-assigned** (the caller — a per-source adapter — passes the tier
     it owns), never read from the front matter (S2-D-3). ``content_hash`` is the
-    real sha256 of the parsed body, the re-consent handle (S1-D-5).
+    real hash of the parsed body and sections, the re-consent handle (S1-D-5).
 
     Args:
         skill_md: Path to the external skill's ``SKILL.md`` file.
@@ -86,6 +87,7 @@ def ingest_external_skill(
         declared = str(meta.get("name", name))
         if set(declared) & set("/\\:\0") or not declared.strip(" ."):
             raise SkillManifestError("skill name is a path", context={"path": str(skill_md)})
+        sections = list_sections(skill_md.parent)
         spec = SkillSpec(
             name=meta.get("name", name),
             description=meta["description"],
@@ -102,15 +104,16 @@ def ingest_external_skill(
             # S2-D-3: trust + provenance are SOURCE-assigned. We DELIBERATELY do
             # not read ``trust`` / ``source`` / ``provenance`` from ``meta`` /
             # ``md`` (author-controlled front matter) — a hostile skill cannot
-            # self-declare a higher trust. ``content_hash`` is the real sha256 of
-            # the parsed body (S1-D-5), never a front-matter-supplied value.
+            # self-declare a higher trust. ``content_hash`` is the real hash of
+            # the parsed body and the sections (S1-D-5, S4 T2), never a front-matter-supplied value.
             trust=trust,
             provenance=SkillProvenance(
                 source=source,
                 source_uri=source_uri,
                 source_ref=source_ref,
-                content_hash=hashlib.sha256(body.encode("utf-8")).hexdigest(),
+                content_hash=skill_content_hash(body, sections),
             ),
+            sections=sections,
         )
     except SkillManifestError as e:
         _logger.warning(
@@ -168,6 +171,7 @@ def ingest_external_skill(
             budget=budget,
             source=source,
         )
+    warn_if_sections_do_not_fit(spec)
 
     return spec
 

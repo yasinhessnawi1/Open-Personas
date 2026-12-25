@@ -10,6 +10,8 @@ External skills use the Agent-Skills optional dirs ``scripts/`` (executable), ``
   ``supplements/*.md`` — so ``persona.skills.use_skill_tool.collect_skill_supplements`` (which
   scans ``<path>/supplements/*.md`` into the Spec-16 ``SandboxFile`` transport) covers them
   byte-unchanged;
+- ``sections/*.md`` (Spec S4) are copied as they are, exactly the files the ingest recorded and
+  hashed, so a skill's readable files travel with it under one consent hash;
 - ``scripts/`` and every non-``.md`` (executable/binary asset) are **DROPPED** — never written
   to the mirror (staging untrusted executables is the widening the steer forbade; the boundary
   stays text-``.md``-only).
@@ -26,6 +28,7 @@ import shutil
 from typing import TYPE_CHECKING
 
 from persona.logging import get_logger
+from persona.skills.sections import SECTIONS_DIR, list_sections
 from persona.skills.sources.discovery import discover_skill_mds
 
 if TYPE_CHECKING:
@@ -42,7 +45,8 @@ _TEXT_SUPPLEMENT_DIRS = ("references", "supplements")
 def normalize_skill_into_mirror(source_dir: Path, dest_dir: Path) -> list[str]:
     """Materialize ``source_dir`` into the mirror at ``dest_dir`` (text-``.md``-only).
 
-    Writes ``SKILL.md`` + ``supplements/*.md`` (from ``references/`` + ``supplements/``) and
+    Writes ``SKILL.md``, ``supplements/*.md`` (from ``references/`` + ``supplements/``) and
+    ``sections/*.md``, and
     **drops** ``scripts/`` + every non-``.md`` file. The runtime's ``collect_skill_supplements``
     then covers the normalized ``supplements/`` unchanged.
 
@@ -75,9 +79,21 @@ def normalize_skill_into_mirror(source_dir: Path, dest_dir: Path) -> list[str]:
             else:
                 dropped.append(f"{sub}/{entry.name}")
 
+    source_sections = source_dir / SECTIONS_DIR
+    if source_sections.is_dir():
+        readable = {f"{s.name}.md" for s in list_sections(source_dir)}
+        for entry in sorted(source_sections.iterdir()):
+            if entry.name in readable:
+                (dest_dir / SECTIONS_DIR).mkdir(exist_ok=True)
+                shutil.copyfile(entry, dest_dir / SECTIONS_DIR / entry.name)
+            else:
+                dropped.append(f"{SECTIONS_DIR}/{entry.name}")
+
     # scripts/ (executable code) + any other non-text top-level content: DROPPED.
     for entry in sorted(source_dir.iterdir()):
-        if entry.name == "SKILL.md" or (entry.is_dir() and entry.name in _TEXT_SUPPLEMENT_DIRS):
+        if entry.name == "SKILL.md" or (
+            entry.is_dir() and entry.name in (*_TEXT_SUPPLEMENT_DIRS, SECTIONS_DIR)
+        ):
             continue
         if entry.name.lower() in {"skill.md", "skills.md"}:  # legacy manifest already copied
             continue

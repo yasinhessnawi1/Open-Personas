@@ -18,6 +18,11 @@ Discipline (D-24-4 + D-24-X-budget-exhaustion-policy):
   fits the **remaining** budget; if it does not, the whole skill is skipped
   (never truncated) and ``budget_exceeded`` is set — the turn still proceeds.
 
+* **Total budget** (Spec S4, T4): front pages share the budget above, and pages plus
+  the sections read share ``SKILL_TOTAL_TOKEN_BUDGET``. What is already loaded
+  stays; the request that does not fit is refused whole, and the caller tells the
+  model so.
+
 The state object is created once per turn (conversation) or per run (agentic)
 and consulted at each ``use_skill`` activation.
 """
@@ -30,6 +35,7 @@ from persona.errors import SkillCompositionDepthError, SkillCycleError
 
 __all__ = [
     "MAX_SKILL_COMPOSITION_DEPTH",
+    "SKILL_TOTAL_TOKEN_BUDGET",
     "AdmissionResult",
     "SkillCompositionState",
 ]
@@ -37,6 +43,12 @@ __all__ = [
 #: Maximum skills in one composition chain (D-24-4). Centrally defined so the
 #: cap is tunable in one place even though it is fixed for v0.2.
 MAX_SKILL_COMPOSITION_DEPTH = 3
+
+
+#: Everything skills may put in one turn or run (Spec S4, T4): the front pages, which keep
+#: their own shared budget, plus the sections read. Room for a full front page and two full
+#: sections.
+SKILL_TOTAL_TOKEN_BUDGET = 6000
 
 
 class AdmissionResult(Enum):
@@ -67,6 +79,7 @@ class SkillCompositionState:
         self._max_depth = max_depth
         self._chain: list[str] = []
         self._used = 0
+        self._section_tokens = 0
         self.budget_exceeded = False
 
     @property
@@ -80,8 +93,20 @@ class SkillCompositionState:
         return len(self._chain)
 
     def remaining(self) -> int:
-        """Tokens left in the shared budget."""
-        return max(0, self._budget - self._used)
+        """Tokens a composed skill's front page may still use."""
+        return min(max(0, self._budget - self._used), self.total_remaining())
+
+    def total_remaining(self) -> int:
+        """Tokens left of the total for front pages and sections together."""
+        return max(0, SKILL_TOTAL_TOKEN_BUDGET - self._used - self._section_tokens)
+
+    def admit_section(self, *, content_tokens: int) -> AdmissionResult:
+        """Debit a section if it fits the total whole; otherwise refuse it, uncounted."""
+        if content_tokens > self.total_remaining():
+            self.budget_exceeded = True
+            return AdmissionResult.SKIPPED_BUDGET
+        self._section_tokens += content_tokens
+        return AdmissionResult.ADMITTED
 
     def admit(self, name: str, *, content_tokens: int) -> AdmissionResult:
         """Decide whether ``name`` may be activated now; record it if so.
