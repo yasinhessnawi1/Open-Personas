@@ -25,6 +25,7 @@ let savedStatus: string;
 let reloads: number;
 let streams: ReadableStreamDefaultController<Uint8Array>[];
 let live: boolean;
+let turnId: string | null;
 const original = globalThis.fetch;
 
 function endStream(): void {
@@ -38,10 +39,11 @@ beforeEach(() => {
   reloads = 0;
   streams = [];
   live = false;
+  turnId = null;
   globalThis.fetch = vi.fn(
     async (url: string | URL | Request, init?: RequestInit) => {
       const u = url instanceof Request ? url.url : url.toString();
-      if (u.endsWith("/active-turn/cancel")) {
+      if (u.startsWith(CANCEL)) {
         cancels.push({
           url: u,
           method: url instanceof Request ? url.method : (init?.method ?? "GET"),
@@ -88,7 +90,13 @@ beforeEach(() => {
             );
           },
         }),
-        { status: 200, headers: { "Content-Type": "text/event-stream" } },
+        {
+          status: 200,
+          headers: {
+            "Content-Type": "text/event-stream",
+            ...(turnId ? { "X-Turn-Message-Id": turnId } : {}),
+          },
+        },
       );
     },
   ) as unknown as typeof fetch;
@@ -133,7 +141,9 @@ describe("useChat.stop", () => {
       await act(async () => {
         stopped = result.current.stop();
       });
-      expect(cancels).toEqual([{ url: CANCEL, method: "POST" }]);
+      // A reattached turn's id is known without the header.
+      const id = start === "reattach" ? "?message_id=m1" : "";
+      expect(cancels).toEqual([{ url: `${CANCEL}${id}`, method: "POST" }]);
       // The answer is still ending: nothing is reloaded under a live stream.
       expect(result.current.stopping).toBe(true);
       expect(result.current.streaming).toBe(true);
@@ -154,6 +164,58 @@ describe("useChat.stop", () => {
       });
     },
   );
+
+  it.each<Start>(["send", "regenerate", "edit"])(
+    "names the answer it stops (%s), so a late stop cannot end the next one",
+    async (start) => {
+      turnId = "msg_7";
+      const { result } = await streamingTurn(start);
+      let stopped: Promise<boolean> | undefined;
+      await act(async () => {
+        stopped = result.current.stop();
+      });
+      await waitFor(() => expect(cancels).toHaveLength(1));
+      await act(async () => endStream());
+      await act(async () => {
+        await stopped;
+      });
+      expect(cancels[0].url).toBe(`${CANCEL}?message_id=msg_7`);
+    },
+  );
+
+  it("shows the saved answer when the stopped stream never ends", async () => {
+    const { result } = await streamingTurn();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      let stopped: Promise<boolean> | undefined;
+      await act(async () => {
+        stopped = result.current.stop();
+      });
+      // The accepted stop has started its own wait.
+      while (vi.getTimerCount() === 0) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4900);
+      });
+      expect(result.current.stopping).toBe(true);
+      expect(reloads).toBe(0);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(200);
+        expect(await stopped).toBe(true);
+      });
+      expect(reloads).toBeGreaterThan(0);
+      expect(result.current.streaming).toBe(false);
+      expect(result.current.stopping).toBe(false);
+      expect(result.current.messages.at(-1)).toMatchObject({
+        id: "m1",
+        streamingStatus: "cancelled",
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it("on a 404 because the answer just ended, shows how it was saved", async () => {
     savedStatus = "complete";

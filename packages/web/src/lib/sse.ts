@@ -48,10 +48,12 @@ function parseFrame(frame: string): RawSSEEvent | null {
  * {@link ApiError} if the response is not OK (e.g. 429 before streaming starts),
  * carrying the structured body + rate-limit headers. Aborting `init.signal`
  * stops the stream (the generator throws AbortError — catch it at the call site).
+ * `onOpen` sees the accepted response before the first frame, for its headers.
  */
 export async function* consumeSSE(
   url: string,
   init: RequestInit = {},
+  onOpen?: (response: Response) => void,
 ): AsyncGenerator<RawSSEEvent> {
   const response = await fetch(url, {
     ...init,
@@ -72,6 +74,7 @@ export async function* consumeSSE(
     );
   }
 
+  onOpen?.(response);
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";

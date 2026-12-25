@@ -44,6 +44,8 @@ export type AttachedDoc = {
 // TC0: a stop answered 404 is asked again while the stream is still open (see `stop`).
 const STOP_RETRY_MS = 500;
 const STOP_ATTEMPTS = 30;
+// TC0: how long an accepted stop waits for the stream to end before it stops listening.
+const STOP_END_MS = 5000;
 
 type Patch = (fn: (a: ChatMessageView) => ChatMessageView) => void;
 
@@ -147,6 +149,13 @@ export function useChat(
   const stoppingRef = useRef(false);
   // Resolves a stop's wait for the stream to end.
   const onStreamEnd = useRef<(() => void) | null>(null);
+  // TC0: the server's id of the message the latest turn writes, so a stop that
+  // arrives late cannot end the next answer. Until a new turn's stream opens this is
+  // the previous turn's id, which the server answers with a 404, and `stop` asks again.
+  const turnMessageId = useRef<string | null>(null);
+  const noteTurnId = useCallback((response: Response) => {
+    turnMessageId.current = response.headers.get("X-Turn-Message-Id");
+  }, []);
   // Latest `reattach`, so `send`'s 409 path + the mount effect call it without a
   // dependency cycle / re-running on every `streaming` toggle.
   const reattachRef = useRef<(opts?: ReattachOptions) => Promise<void>>(
@@ -296,6 +305,7 @@ export function useChat(
             body: JSON.stringify(requestBody),
             signal: ctrl.signal,
           },
+          noteTurnId,
         )) {
           opened = true;
           const failure = applyTurnFrame(raw, patch);
@@ -342,7 +352,7 @@ export function useChat(
         if (abortRef.current === ctrl) abortRef.current = null;
       }
     },
-    [conversationId, streaming, token],
+    [conversationId, streaming, token, noteTurnId],
   );
 
   /**
@@ -421,6 +431,7 @@ export function useChat(
             headers: { Authorization: `Bearer ${jwt}` },
             signal: ctrl.signal,
           },
+          noteTurnId,
         )) {
           opened = true;
           const failure = applyTurnFrame(raw, patch);
@@ -456,7 +467,7 @@ export function useChat(
         if (abortRef.current === ctrl) abortRef.current = null;
       }
     },
-    [conversationId, streaming, token, reload],
+    [conversationId, streaming, token, reload, noteTurnId],
   );
 
   /**
@@ -565,6 +576,7 @@ export function useChat(
             body: JSON.stringify({ content: trimmed }),
             signal: ctrl.signal,
           },
+          noteTurnId,
         )) {
           opened = true;
           const failure = applyTurnFrame(raw, patch);
@@ -597,7 +609,7 @@ export function useChat(
         if (abortRef.current === ctrl) abortRef.current = null;
       }
     },
-    [conversationId, streaming, token, reload],
+    [conversationId, streaming, token, reload, noteTurnId],
   );
 
   /**
@@ -609,6 +621,10 @@ export function useChat(
    * yet (Stop pressed while the message is still being sent). The stream tells
    * them apart, so the request is repeated while the stream stays open.
    *
+   * An accepted stop whose stream does not end (a second tab can take its last
+   * frames, or the connection hangs) stops listening after a few seconds, shows the
+   * saved conversation, and follows the turn again if it is still running.
+   *
    * Resolves `false` when the answer could not be stopped and still runs.
    */
   const stop = useCallback(async (): Promise<boolean> => {
@@ -618,12 +634,16 @@ export function useChat(
     const running = () => abortRef.current === turn && streamingRef.current;
     stoppingRef.current = true;
     setStopping(true);
+    let gaveUp = false;
     try {
       const client = createApiClient(token);
       for (let attempt = 1; running(); attempt += 1) {
         const status = await client
           .POST("/v1/conversations/{conversation_id}/active-turn/cancel", {
-            params: { path: { conversation_id: conversationId } },
+            params: {
+              path: { conversation_id: conversationId },
+              query: { message_id: turnMessageId.current ?? undefined },
+            },
           })
           .then(
             (r) => r.response.status,
@@ -636,13 +656,22 @@ export function useChat(
       if (running()) {
         await new Promise<void>((resolve) => {
           onStreamEnd.current = resolve;
+          setTimeout(resolve, STOP_END_MS);
         });
       }
-      if (!turn.signal.aborted) await reload().catch(() => {});
+      gaveUp = running() && !turn.signal.aborted;
+      if (gaveUp) {
+        turn.abort();
+        abortRef.current = null;
+        streamingRef.current = false;
+        setStreaming(false);
+      }
+      if (gaveUp || !turn.signal.aborted) await reload().catch(() => {});
+      if (gaveUp) void reattachRef.current().catch(() => {});
       return true;
     } finally {
       onStreamEnd.current = null;
-      if (!turn.signal.aborted) {
+      if (gaveUp || !turn.signal.aborted) {
         stoppingRef.current = false;
         setStopping(false);
       }
@@ -694,6 +723,7 @@ export function useChat(
       }
       if (!active) return;
       const asstId = active.message_id;
+      turnMessageId.current = asstId;
 
       setStreaming(true);
       streamingRef.current = true;
