@@ -15,6 +15,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -33,7 +34,7 @@ from persona_api.mcp import server as mcp_server
 from persona_api.middleware.rate_limit import InMemoryRateLimitStore, RateLimiter
 from persona_api.middleware.rls_context import current_user_id, make_rls_engine
 from persona_api.sensitive_data import CURRENT_SENSITIVE_DATA_VERSION
-from persona_api.services import account_erasure, erasure_start, shared_turns
+from persona_api.services import account_erasure, erasure_start, memory_service, shared_turns
 from persona_api.services import shared_persona_service as service
 from persona_api.services.erasure_service import PersonaEraseDeps, erase_persona
 from persona_api.services.runtime_factory import RuntimeFactory
@@ -601,6 +602,47 @@ def test_the_end_is_at_once_and_the_words_stay_the_members(
     assert bens["isError"] is (how == "stopped")
 
 
+class _Concept:
+    """A knowledge graph with one concept: the words of the turn."""
+
+    def __init__(self, content: str) -> None:
+        self._content = content
+
+    def get_node(self, _owner_id: str, _node_id: str) -> Any:  # noqa: ANN401
+        return SimpleNamespace(content=self._content)
+
+    def delete_node(self, _owner_id: str, _node_id: str) -> bool:
+        return True
+
+
+@pytest.mark.parametrize("ended", [False, True], ids=["active", "ended"])
+def test_a_concept_forgotten_everywhere_leaves_the_copy_too(
+    world: World, marked: dict[str, tuple[str, str]], ended: bool
+) -> None:
+    copy, marker = marked[ANN]
+    if ended:
+        world.remove("Ann")
+    [said] = [t for k, t in world.chunks(copy) if k == "episodic" and f"{marker} said" in t]
+    where: dict[str, Any] = {
+        "graph_store": _Concept(said),
+        "memory_backend": PostgresBackend(engine=world.rls, embedder=world.embedder),
+        "audit_logger": MemoryAuditLogger(),
+        "rls_engine": world.rls,
+        "owner_id": ANN,
+        "node_id": "n1",
+    }
+    token = current_user_id.set(ANN)
+    try:
+        offered = memory_service.forget_preview(**where, floor=0.99)
+        assert [(c.persona_id, c.text) for c in offered] == [(copy, said)]
+        memory_service.forget(**where, episodic=[(c.persona_id, c.chunk_id) for c in offered])
+    finally:
+        current_user_id.reset(token)
+    assert not [t for k, t in world.chunks(copy) if k == "episodic"], "the turn with its facts"
+    bens, bens_marker = marked[BEN]
+    assert [t for _, t in world.chunks(bens) if f"{bens_marker} said" in t]
+
+
 def test_coming_back_brings_the_old_words_back(world: World) -> None:
     copy = world.copies[ANN]
     world.save(ANN, copy, "BEFORE")
@@ -895,6 +937,28 @@ def test_an_account_erasure_leaves_no_trace_of_sharing(
 
 
 # --- the switch and the question ------------------------------------------------------------
+
+
+def test_with_sharing_off_the_ways_out_are_still_there(world: World) -> None:
+    """Nobody can join or talk; a member reads, deletes and leaves; the owner ends it."""
+    assert world.save(ANN, world.copies[ANN], "KEPT")["isError"] is False
+    app: Any = world.api.app
+    app.state.shared_personas = False
+    share = f"/v1/personas/{SOURCE}/share"
+    assert world.http(OWNER, "POST", f"{share}/invites").status_code == 404  # noqa: PLR2004
+
+    copy = world.copies[ANN]
+    [mine] = world.http(ANN, "GET", "/v1/shared-personas").json()
+    assert (mine["id"], mine["active"], mine["paused"]) == (copy, True, True)
+    assert "KEPT said" in world.http(ANN, "GET", f"/v1/memory/episodic?persona_id={copy}").text
+    left = world.http(ANN, "DELETE", f"/v1/shared-personas/{copy}/membership")
+    assert left.status_code == 204, left.text  # noqa: PLR2004
+
+    seen = world.http(OWNER, "GET", share).json()
+    assert seen["paused"] is True
+    assert [m["name"] for m in seen["share"]["members"]] == ["Ben"]
+    assert world.http(OWNER, "DELETE", share).status_code == 204  # noqa: PLR2004
+    assert world.http(OWNER, "GET", share).status_code == 404  # noqa: PLR2004
 
 
 def test_with_sharing_off_a_copy_is_not_there(world: World) -> None:

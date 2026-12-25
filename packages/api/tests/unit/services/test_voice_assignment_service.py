@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import sys
 from collections.abc import Awaitable, Callable, Iterator
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -18,7 +20,11 @@ import pytest
 from loguru import logger as _loguru_logger
 from persona.schema.conversation import ConversationMessage
 from persona.schema.persona import Persona, PersonaIdentity
+from persona_api.services import shared_persona_service
 from persona_api.services import voice_assignment_service as vas
+
+sys.path.insert(0, str(Path(__file__).parent))
+from _shared_seed import MEMBER, MEMBERS_OWN, OWNER, PERSONA, make_engine  # noqa: E402
 
 
 def _option(
@@ -683,6 +689,38 @@ class TestReconcileVoiceAssignments:
             "provider": "elevenlabs",
             "voice_id": "el1",
         }
+
+    def test_a_members_copy_of_a_shared_persona_is_left_out(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Real rows: two ordinary personas and a copy. A copy has no voice to pick."""
+        engine = make_engine(tmp_path)
+        shared_persona_service.start_sharing(
+            engine, owner_id=OWNER, persona_id=PERSONA, owner_name="Ada"
+        )
+        invite = shared_persona_service.create_invite(engine, owner_id=OWNER, persona_id=PERSONA)
+        shared_persona_service.accept_invite(
+            engine, token=invite.token, user_id=MEMBER, member_name="Bo"
+        )
+        monkeypatch.setattr(
+            vas, "_fetch_catalogue", _aret(("elevenlabs", [_option("el1", "feminine")]))
+        )
+        given: list[object] = []
+        monkeypatch.setattr(
+            vas.persona_service, "set_voice", lambda **k: given.append(k["persona_id"])
+        )
+        counts = asyncio.run(
+            vas.reconcile_voice_assignments(
+                config=_reconcile_config(voice_tts_provider="elevenlabs"),
+                registry=SimpleNamespace(get=lambda _t: _FakeBackend("el1")),
+                free_tier_registry=None,
+                sweep_engine=engine,
+                rls_engine=engine,
+            )
+        )
+        engine.dispose()
+        assert counts["scanned"] == 2  # noqa: PLR2004
+        assert sorted(map(str, given)) == [PERSONA, MEMBERS_OWN]
 
     def test_already_matching_persona_is_skipped_without_a_catalogue_fetch(
         self, monkeypatch: pytest.MonkeyPatch

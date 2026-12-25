@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import uuid
+from datetime import UTC, datetime, timedelta
 from itertools import count
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -126,6 +127,24 @@ def test_open_invites_are_capped(engine: Engine, monkeypatch: pytest.MonkeyPatch
     _invite(engine)
     with pytest.raises(ShareLimitError):
         service.create_invite(engine, owner_id=OWNER, persona_id=PERSONA)
+    run(engine, "UPDATE persona_share_invites SET expires_at = '2020-01-01 00:00:00.000000'")
+    assert _share(engine).invites == [], "an expired one is not open"
+    made = service.create_invite(engine, owner_id=OWNER, persona_id=PERSONA)
+    assert [open_one.id for open_one in _share(engine).invites] == [made.id]
+
+
+def test_an_invite_works_for_seven_days(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
+    made_at = datetime(2026, 1, 1, tzinfo=UTC)
+    monkeypatch.setattr(service, "_now", lambda: made_at)
+    service.start_sharing(engine, owner_id=OWNER, persona_id=PERSONA, owner_name="Ada")
+    invite = service.create_invite(engine, owner_id=OWNER, persona_id=PERSONA)
+    assert invite.expires_at == made_at + timedelta(days=7)
+    last = made_at + timedelta(days=7, seconds=-1)
+    monkeypatch.setattr(service, "_now", lambda: last)
+    service.look_at_invite(engine, token=invite.token, user_id=MEMBER)
+    monkeypatch.setattr(service, "_now", lambda: last + timedelta(seconds=1))
+    with pytest.raises(InviteInvalidError):
+        service.look_at_invite(engine, token=invite.token, user_id=MEMBER)
 
 
 def test_each_list_is_by_time_and_then_by_id(

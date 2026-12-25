@@ -5308,7 +5308,7 @@
       "get": {
         "tags": ["shared-personas"],
         "summary": "Get Share",
-        "description": "Whether this persona is shared, who joined and which invites are open.",
+        "description": "Whether this persona is shared, who joined and which invites are open.\n\nWhile sharing is switched off, a persona that is not shared is a 404: there is nothing to offer.",
         "operationId": "get_share_v1_personas__persona_id__share_get",
         "parameters": [
           {
@@ -9886,12 +9886,28 @@
                 "type": "null"
               }
             ]
+          },
+          "paused": {
+            "type": "boolean",
+            "title": "Paused",
+            "default": false
+          },
+          "connector_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Connector Url"
           }
         },
         "type": "object",
         "required": ["share"],
         "title": "PersonaShareState",
-        "description": "Whether a persona is shared, and with whom."
+        "description": "Whether a persona is shared, and with whom.\n\n``paused``: sharing is switched off here. Nobody can join or talk to it, and ending it works.\n``connector_url`` is what the people who join add in Claude; ``None`` while it is switched off."
       },
       "PersonaSpecialitySummary": {
         "properties": {
@@ -10911,12 +10927,17 @@
               }
             ],
             "title": "Joined At"
+          },
+          "paused": {
+            "type": "boolean",
+            "title": "Paused",
+            "default": false
           }
         },
         "type": "object",
         "required": ["id", "name", "role", "active", "shared_by", "joined_at"],
         "title": "SharedPersonaOut",
-        "description": "A persona somebody shared with this person. An ended one still holds their memories."
+        "description": "A persona somebody shared with this person. An ended one still holds their memories.\n\n``paused``: sharing is switched off here, so an active one cannot be talked to for now."
       },
       "SpecialitySummary": {
         "properties": {

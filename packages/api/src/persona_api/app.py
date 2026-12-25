@@ -1414,5 +1414,5 @@ def _register_routers(app: FastAPI) -> None:
     app.include_router(tasks.router)  # spec A6: the tasks read surface (list / detail / audit)
     app.include_router(models.router)  # spec M1: model catalog — curated shortlist + browse-all
     app.include_router(voice.router)  # R9-025a: tts/stt proxy — read-aloud + mic dictation
-    app.include_router(shared_personas.router)  # shared personas (404 when off)
+    app.include_router(shared_personas.router)  # shared personas (no way in when off)
     app.include_router(billing.router)  # spec M4: Stripe billing (gated dark; 404 when off)

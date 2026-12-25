@@ -2833,6 +2833,8 @@ export interface paths {
     /**
      * Get Share
      * @description Whether this persona is shared, who joined and which invites are open.
+     *
+     *     While sharing is switched off, a persona that is not shared is a 404: there is nothing to offer.
      */
     get: operations["get_share_v1_personas__persona_id__share_get"];
     /**
@@ -5713,9 +5715,19 @@ export interface components {
     /**
      * PersonaShareState
      * @description Whether a persona is shared, and with whom.
+     *
+     *     ``paused``: sharing is switched off here. Nobody can join or talk to it, and ending it works.
+     *     ``connector_url`` is what the people who join add in Claude; ``None`` while it is switched off.
      */
     PersonaShareState: {
       share: components["schemas"]["PersonaShare"] | null;
+      /**
+       * Paused
+       * @default false
+       */
+      paused: boolean;
+      /** Connector Url */
+      connector_url?: string | null;
     };
     /**
      * PersonaSpecialitySummary
@@ -6241,6 +6253,8 @@ export interface components {
     /**
      * SharedPersonaOut
      * @description A persona somebody shared with this person. An ended one still holds their memories.
+     *
+     *     ``paused``: sharing is switched off here, so an active one cannot be talked to for now.
      */
     SharedPersonaOut: {
       /** Id */
@@ -6255,6 +6269,11 @@ export interface components {
       shared_by: string | null;
       /** Joined At */
       joined_at: string | null;
+      /**
+       * Paused
+       * @default false
+       */
+      paused: boolean;
     };
     /**
      * SpecialitySummary
