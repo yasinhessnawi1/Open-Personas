@@ -43,6 +43,7 @@ from persona_api.jobs.queue import JobQueue
 from persona_api.services import task_control_service
 from persona_api.services.worker_gate import (
     APPROVAL_DONE_NO_LIVE_WORKER,
+    DECLINE_KEPT_NO_LIVE_WORKER,
     queued_leg_gate,
 )
 from persona_api.tasks.continuation import TaskContinuation
@@ -349,26 +350,43 @@ async def test_a_gate_that_raises_never_turns_a_carried_out_approval_into_an_err
 
 
 @pytest.mark.asyncio
-async def test_a_declined_approval_never_asks_the_gate(engine: Engine, enqueued: list[str]) -> None:
+async def test_a_declined_approval_with_no_worker_is_kept_and_says_the_task_waits(
+    engine: Engine, enqueued: list[str]
+) -> None:
+    """R9-363: the decline is recorded and its leg queued as before; the note never says an
+    action was done, because none was."""
     _waiting_on_an_approval(engine)
     executor, gate = _Executor(), _Gate(answer=APPROVAL_DONE_NO_LIVE_WORKER)
 
     outcome = await _answer_in_chat(engine, executor, gate, "no")
 
-    assert (executor.calls, outcome.note, gate.calls) == (0, "", 0)
+    assert (executor.calls, outcome.resumed, gate.calls) == (0, True, 1)
+    assert outcome.note == DECLINE_KEPT_NO_LIVE_WORKER
     assert enqueued == _QUEUED  # the denial resumes the leg as before
 
 
 @pytest.mark.asyncio
-async def test_an_approval_whose_leg_is_held_never_asks_the_gate(
+async def test_a_declined_approval_with_a_live_worker_adds_no_note(
     engine: Engine, enqueued: list[str]
+) -> None:
+    _waiting_on_an_approval(engine)
+
+    outcome = await _answer_in_chat(engine, _Executor(), _Gate(answer=None), "no")
+
+    assert (outcome.resumed, outcome.note, enqueued) == (True, "", _QUEUED)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("decision", "ran"), [(InboxDecision.APPROVE, 1), (InboxDecision.DENY, 0)])
+async def test_an_answer_whose_leg_is_held_never_asks_the_gate(
+    engine: Engine, enqueued: list[str], decision: InboxDecision, ran: int
 ) -> None:
     """No leg queued (the task is paused), so there is nothing for a worker to pick up yet."""
     store = _waiting_on_an_approval(engine)
     task_control_service.pause_task(engine, _OWNER, store.get(_OWNER, "t1"), now=_NOW)
     executor, gate = _Executor(), _Gate(answer=APPROVAL_DONE_NO_LIVE_WORKER)
 
-    outcome = await _decide_in_inbox(engine, executor, gate, InboxDecision.APPROVE)
+    outcome = await _decide_in_inbox(engine, executor, gate, decision)
 
-    assert (executor.calls, outcome.note, enqueued) == (1, APPROVAL_HELD_WHILE_PAUSED, [])
+    assert (executor.calls, outcome.note, enqueued) == (ran, APPROVAL_HELD_WHILE_PAUSED, [])
     assert gate.calls == 0

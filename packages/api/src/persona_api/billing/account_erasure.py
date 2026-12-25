@@ -176,8 +176,10 @@ def cancel_if_erased(
         if _already_done(exc):
             return False
         raise
-    metadata = getattr(customer, "metadata", None) or {}
-    erasure_id = str(metadata.get("user_id") or "")
+    # Attributes, not ``.get``: the SDK's objects are not dicts and raise on it. A Customer
+    # deleted at Stripe has no metadata at all.
+    metadata = getattr(customer, "metadata", None)
+    erasure_id = str(getattr(metadata, "user_id", None) or "")
     if not erasure_id.startswith(ERASED_PREFIX):
         return False
     # Review L-2: read it first; an ended one (our own cancel's later events) is left alone.

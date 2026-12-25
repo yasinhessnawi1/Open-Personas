@@ -21,6 +21,7 @@ from loguru import logger
 from persona.errors import BackgroundWorkUnavailableError
 from persona.jobs.worker_presence import (
     APPROVAL_DONE_NO_LIVE_WORKER_NOTE,
+    DECLINE_KEPT_NO_LIVE_WORKER_NOTE,
     NO_LIVE_WORKER_NOTE,
     PRESENCE_FRESHNESS_SECONDS,
     SEEN_RECENTLY_SQL,
@@ -28,6 +29,7 @@ from persona.jobs.worker_presence import (
 )
 from persona_api.services.worker_gate import (
     APPROVAL_DONE_NO_LIVE_WORKER,
+    DECLINE_KEPT_NO_LIVE_WORKER,
     SCHEDULED_TASK_WORK,
     TASK_LEG_WORK,
     no_live_worker_refusal,
@@ -189,7 +191,7 @@ def test_an_approval_with_no_worker_on_record_gets_the_note_and_one_warning(
     assert {a["window_seconds"] for a in engine.asked} == {PRESENCE_FRESHNESS_SECONDS}
     assert len(warnings) == 1
     assert TASK_LEG_JOB_TYPE in warnings[0]
-    assert "queues nothing" not in warnings[0], "the leg was queued; the log must not deny it"
+    assert "nothing is queued" not in warnings[0], "the leg was queued; the log must not deny it"
 
 
 def test_an_approval_with_a_live_worker_adds_no_note(warnings: list[str]) -> None:
@@ -216,6 +218,7 @@ def test_the_approval_gate_asks_only_when_called() -> None:
 
 def test_the_note_is_a_code_apart_from_the_web_s_other_held_notes() -> None:
     assert APPROVAL_DONE_NO_LIVE_WORKER == "held_no_worker"
+    assert DECLINE_KEPT_NO_LIVE_WORKER == "declined_no_worker"
     assert APPROVAL_DONE_NO_LIVE_WORKER not in {
         APPROVAL_HELD_WHILE_PAUSED,
         APPROVAL_HELD_AT_THE_CAP,
@@ -234,7 +237,9 @@ def test_the_web_shows_the_sentence_kept_beside_the_other_outage_wording() -> No
     catalogue = json.loads(
         (repo / "packages/web/src/i18n/messages/en.json").read_text(encoding="utf-8")
     )
-    assert catalogue["approvals"]["held"]["heldNoWorker"] == APPROVAL_DONE_NO_LIVE_WORKER_NOTE
+    held = catalogue["approvals"]["held"]
+    assert held["heldNoWorker"] == APPROVAL_DONE_NO_LIVE_WORKER_NOTE
+    assert held["declinedNoWorker"] == DECLINE_KEPT_NO_LIVE_WORKER_NOTE
     assert chr(0x2014) not in APPROVAL_DONE_NO_LIVE_WORKER_NOTE
     assert chr(0x2013) not in APPROVAL_DONE_NO_LIVE_WORKER_NOTE
     assert "done" in APPROVAL_DONE_NO_LIVE_WORKER_NOTE

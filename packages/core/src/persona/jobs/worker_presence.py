@@ -39,6 +39,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "APPROVAL_DONE_NO_LIVE_WORKER_NOTE",
+    "DECLINE_KEPT_NO_LIVE_WORKER_NOTE",
     "NO_LIVE_WORKER_NOTE",
     "PRESENCE_FRESHNESS_SECONDS",
     "PRESENCE_REFRESH_SECONDS",
@@ -101,6 +102,12 @@ SQLITE_NO_WORKER_NOTE = (
 #: catalogue (``approvals.held.heldNoWorker``), whose copy is this sentence word for word.
 APPROVAL_DONE_NO_LIVE_WORKER_NOTE = (
     "The action is done, and the task will carry on once background work is running again."
+)
+
+#: The same for an action the user declined (R9-363): nothing was done, and the leg that adapts
+#: to the answer waits for a worker (``approvals.held.declinedNoWorker``, word for word).
+DECLINE_KEPT_NO_LIVE_WORKER_NOTE = (
+    "Your answer is saved, and the task will carry on once background work is running again."
 )
 
 #: What voice's fail-soft narration asks the persona to say when a delegated task could not be

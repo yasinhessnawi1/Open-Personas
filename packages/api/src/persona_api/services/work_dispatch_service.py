@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
-from persona.errors import PersonaNotFoundError
+from persona.errors import BackgroundWorkUnavailableError, PersonaNotFoundError
 from persona.logging import get_logger
 from persona.tasks import Contract, ContractAttachment, Task, TaskKind, UserDispatch
 from sqlalchemy import select
@@ -31,7 +31,7 @@ from sqlalchemy import select
 from persona_api.db.models import persona_complete
 from persona_api.db.models import personas as personas_t
 from persona_api.errors import WorkBriefTooLongError
-from persona_api.tasks.handler import enqueue_task_leg
+from persona_api.tasks.handler import TASK_LEG_JOB_TYPE, enqueue_task_leg
 from persona_api.tasks.store import TaskStore
 
 if TYPE_CHECKING:
@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     from sqlalchemy import Engine
 
     from persona_api.jobs.queue import JobQueue
+    from persona_api.services.worker_gate import WorkerGate
 
 __all__ = [
     "BRIEF_TOO_LONG_MESSAGE",
@@ -131,6 +132,7 @@ def dispatch_ad_hoc(
     brief: str,
     attachments: Sequence[ContractAttachment] = (),
     now: datetime | None = None,
+    worker_gate: WorkerGate | None = None,
 ) -> AdHocDispatch:
     """Create an ad hoc task for ``brief``, start it, and enqueue its first leg.
 
@@ -143,12 +145,15 @@ def dispatch_ad_hoc(
         attachments: Files the user handed over with the ask (issue #16). They ride the
             contract, so every leg of the task is told where to read them.
         now: Injected clock (tests); defaults to the current UTC instant.
+        worker_gate: R9-363. Asked before anything is written; when no live worker would run
+            the first leg, nothing is created and the refusal is raised. ``None`` asks nothing.
 
     Returns:
         The :class:`AdHocDispatch` confirmation (a command returning its ids, CQS).
 
     Raises:
         WorkBriefTooLongError: The brief exceeds :data:`MAX_BRIEF_CHARS`.
+        BackgroundWorkUnavailableError: ``worker_gate`` found no live worker for the leg.
         PersonaNotFoundError: The persona is not the caller's.
     """
     text = brief.strip()
@@ -157,6 +162,9 @@ def dispatch_ad_hoc(
             BRIEF_TOO_LONG_MESSAGE,
             context={"max_chars": str(MAX_BRIEF_CHARS), "chars": str(len(text))},
         )
+    refusal = worker_gate() if worker_gate is not None else None
+    if refusal is not None:
+        raise BackgroundWorkUnavailableError(refusal, context={"job_types": TASK_LEG_JOB_TYPE})
     at = now if now is not None else datetime.now(UTC)
     task_id = f"task_{uuid.uuid4().hex}"
     started = dispatch_task(
