@@ -51,7 +51,7 @@ Per-spec entries are added by the close-out phase of each spec.
   `PERSONA_API_AVATAR_GENERATION_ENABLED=false`, new personas keep their default mark, asking
   for a new portrait says it is off, and nobody is charged for one. Uploaded avatars and the
   "Create an image" tool keep working. On by default; off on the hosted service.
-- **A page on claude.ai can talk as your persona.** Open Persona can be added to Claude as a
+- **A page on claude.ai can talk as your persona.** Open Personas can be added to Claude as a
   custom connector. You sign in with your own account, the page gets the persona's instructions
   with what it remembers, Claude answers on your own plan, and the turn is saved to the
   persona's memory. Preparing and saving a turn uses no credits and calls no model on our side.
@@ -329,10 +329,16 @@ Per-spec entries are added by the close-out phase of each spec.
 ### Fixed
 - **Five more models on OpenRouter use tools directly** instead of writing the call as text:
   GLM 5.3 and its Flash version, both DeepSeek V4 models, and Qwen3 30B (R9-389).
+- **Switching on the skill sync cannot remove other data.** The server setup pointed the skill
+  mirror at the data folder itself, and the sync's clean-up would have removed every folder in it.
+  The mirror has a folder of its own now, and the sync removes only skills it brought itself. It
+  is off by default, so nothing was lost.
 - **A long persona name stays inside its Message button** on the persona page; it ends in dots
   instead of running over the edge.
 - **The same turn saved twice in the same moment from Claude is stored once, without an error.**
   One of the two calls could answer "Something went wrong on our side" although the turn was saved.
+- **A message with a very long run of spaces is read in one pass.** Three patterns (a clear yes, a
+  clear no, and "stop suggesting things") tried every way to split the spaces.
 - **One slow free model no longer holds up a chat reply.** On the free plan, a model that has
   not started its reply after 20 seconds is passed over for the next one; the last one may take
   its time. Paid plans, and work that does not stream such as agent runs, are unchanged. Four free models on OpenRouter now use tools directly instead
@@ -357,6 +363,10 @@ Per-spec entries are added by the close-out phase of each spec.
   `open-persona-alert@.service` by re-running `provision.sh`, or by copying it to
   `/etc/systemd/system` and running `systemctl daemon-reload`; until then `bin/preflight.sh`
   warns, and the old unit still records and sends its alerts, without a reason.
+- **The server's packages are up to date with their published security fixes.** Starlette,
+  python-multipart, Pillow, pypdf, cryptography, certifi, aiohttp, urllib3, the MCP SDK and
+  others move to a fixed version, and an uploaded picture is only offered to the decoder for its
+  own type. **Upgrading:** rebuild your images, or run `uv sync`.
 - **An erased persona's tool audit no longer comes back when one of its avatar jobs ends late
   (R9-383).** A persona erased while its avatar was being generated got one tool audit line
   back after the erasure, recreating `{persona}.tools.jsonl` in the audit root for good (or a
@@ -534,6 +544,14 @@ Per-spec entries are added by the close-out phase of each spec.
   Only a query that answered in time counts as taken in time in that share.
   `PERSONA_VOICE_GRAPH_QUERY_WORKERS` takes its default from the runtime pool's own, so the
   documented and the actual default cannot drift apart.
+- **A fact or view you remove from a persona is no longer recalled (R9-390).** Saving a persona
+  added and changed facts but never took the removed ones out of its memory, so they kept coming
+  back in its answers. Now, after a save, only the facts and views in the persona's text are
+  recalled. Nothing is deleted: a removed fact keeps its history, and works again if you put it
+  back. What the persona learned itself is never touched. Existing personas are put right the
+  next time they are saved. **For a custom memory transport:** `supersedes` may now name a
+  version as its own replacement, which retires it, and may name a retired version, which brings
+  it back; `persona.stores.versioning.can_be_superseded` is the rule.
 - **A model call is one request to the provider, not up to three (R9-336).** The chat
   backends and the OpenAI, OpenRouter and NVIDIA image backends built their `openai` and
   `anthropic` SDK clients with the SDK's default of two automatic retries, so a failing
