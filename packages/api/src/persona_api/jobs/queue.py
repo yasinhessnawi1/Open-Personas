@@ -29,7 +29,7 @@ The jobs-table RLS still governs tenant-facing reads (A6) and the enqueue check.
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 from persona.jobs import JobState
 from pydantic import BaseModel, ConfigDict
@@ -42,7 +42,22 @@ from persona_api.db.models import jobs, jobs_archive
 if TYPE_CHECKING:
     from sqlalchemy import Connection, Engine, RowMapping
 
-__all__ = ["JobQueue", "JobRecord", "enqueue_on", "upkeep_queue", "worker_can_take_jobs"]
+__all__ = [
+    "HELD_PRIORITY",
+    "JobQueue",
+    "JobRecord",
+    "enqueue_on",
+    "upkeep_queue",
+    "worker_can_take_jobs",
+]
+
+#: The place in the queue of background work that waits, or waited, for the next month because
+#: this one's share is used up (R9-094). It is behind everything a person asked for. It is also
+#: the mark such a job keeps through every retry: a job that has it never waits a second time.
+HELD_PRIORITY: Final = -1
+
+#: How far apart the held jobs of one person start when they are released early.
+_RELEASED_APART: Final = timedelta(seconds=20)
 
 
 def worker_can_take_jobs(engine: Engine) -> bool:
@@ -467,12 +482,14 @@ class JobQueue:
         reason: str,
         until: datetime,
         gives_way_to: str | None = None,
+        priority: int | None = None,
     ) -> bool:
         """Return a job whose work could not start to ``queued``, due at ``until`` (R9-420).
 
         Unlike :meth:`retry` nothing was tried, so the attempt this claim counted is given
         back: however often a job waits, its retries and the crash-loop cap stay whole.
-        ``reason`` lands in ``last_error``. Owner-checked.
+        ``reason`` lands in ``last_error``. ``priority`` gives the job a new place in the
+        queue; ``None`` keeps it. Owner-checked.
 
         ``gives_way_to`` names the trigger kind that replaces this job. One queued while the
         worker held this job could not retire it (:meth:`retire_queued` leaves a held job
@@ -493,6 +510,7 @@ class JobQueue:
                 scheduled_at=until,
                 lease_expires_at=None,
                 locked_by=None,
+                **({} if priority is None else {"priority": priority}),
             )
         )
         with self._engine.begin() as conn:
@@ -500,6 +518,65 @@ class JobQueue:
         if postponed and gives_way_to is not None:
             self._retire_beside(job_id, trigger_kind=gives_way_to)
         return postponed
+
+    def hold(
+        self,
+        *,
+        type: str,  # noqa: A002 - mirrors the durable ``jobs.type`` column name.
+        owner_id: str,
+        payload: dict[str, Any],
+        idempotency_key: str,
+        until: datetime,
+    ) -> JobRecord | None:
+        """Queue background work that has to wait until ``until`` (R9-094).
+
+        Two calls with the same key leave one job, like any enqueue. A job that ended under
+        this key does not absorb the new one, or the work it stands for would be lost.
+        """
+        spent = self.count_spent_attempts(owner_id=owner_id, idempotency_key=idempotency_key)
+        return self.enqueue(
+            type=type,
+            owner_id=owner_id,
+            payload=payload,
+            idempotency_key=f"{idempotency_key}:retry:{spent}" if spent else idempotency_key,
+            priority=HELD_PRIORITY,
+            scheduled_at=until,
+        )
+
+    def release_held(
+        self, owner_id: str, *, now: datetime | None = None, due_after: datetime | None = None
+    ) -> int:
+        """Start this owner's held work now, a few seconds apart; return how many jobs (R9-094).
+
+        ``due_after`` leaves alone what comes due by then anyway. One that a worker takes
+        meanwhile is left to it, and none is made to wait longer than it had to.
+        """
+        now = _utcnow(now)
+        held = (
+            select(jobs.c.id, jobs.c.scheduled_at)
+            .where(
+                jobs.c.owner_id == owner_id,
+                jobs.c.state == JobState.QUEUED.value,
+                jobs.c.priority == HELD_PRIORITY,
+                jobs.c.scheduled_at > (due_after or now),
+            )
+            .order_by(jobs.c.scheduled_at, jobs.c.id)
+        )
+        released = 0
+        with rls_connection(self._engine, owner_id) as conn:
+            for place, row in enumerate(conn.execute(held).all()):
+                due = now + place * _RELEASED_APART
+                stmt = (
+                    update(jobs)
+                    .where(
+                        jobs.c.id == row.id,
+                        jobs.c.state == JobState.QUEUED.value,
+                        jobs.c.scheduled_at > due,
+                    )
+                    .values(scheduled_at=due)
+                )
+                released += conn.execute(stmt).rowcount
+        return released
 
     def _retire_beside(self, job_id: str, *, trigger_kind: str) -> None:
         """Retire a queued job when one of ``trigger_kind`` does the work of the same task.

@@ -73,6 +73,7 @@ class _FakeQueue:
         reason: str,
         until: datetime,
         gives_way_to: str | None,  # noqa: ARG002
+        priority: int | None,  # noqa: ARG002
     ) -> bool:
         assert "out of credits" in reason
         self.postponed.append(until)

@@ -42,12 +42,16 @@ class WorkerJobContext:
         job_id: str,
         job_type: str,
         attempt: int = 1,
+        idempotency_key: str = "",
+        priority: int = 0,
     ) -> None:
         self._owner_id = owner_id
         self._rls_engine = rls_engine
         self._job_id = job_id
         self._job_type = job_type
         self._attempt = attempt
+        self._idempotency_key = idempotency_key
+        self._priority = priority
 
     @property
     def owner_id(self) -> str:
@@ -61,6 +65,16 @@ class WorkerJobContext:
     def attempt(self) -> int:
         """This run's number, the claim count the queue keeps (R9-254)."""
         return self._attempt
+
+    @property
+    def idempotency_key(self) -> str:
+        """The key this job was queued under (R9-094)."""
+        return self._idempotency_key
+
+    @property
+    def priority(self) -> int:
+        """This job's place in the queue (R9-094)."""
+        return self._priority
 
     def connection(self) -> AbstractContextManager[Connection]:
         """Yield an owner-scoped ``persona_app`` connection (transaction-scoped GUC)."""
