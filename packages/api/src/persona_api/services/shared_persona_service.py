@@ -361,7 +361,9 @@ def list_shared_with(engine: Engine, *, user_id: str) -> list[SharedPersona]:
     """Every copy this person has, the ended ones too: those still hold what they told it.
 
     The name and role are the owner's of this moment. The copy's own text is as old as the
-    member's last turn, and something the owner has taken out since must not show here.
+    member's last turn, and something the owner has taken out since must not show here. Row
+    security hides the owner's row from a member, so this needs the platform engine; of that row
+    only the name and the role leave this function.
     """
     source = personas.alias("source")
     joined = and_(_members.copy_id == personas.c.id, _members.member_id == personas.c.owner_id)
@@ -462,7 +464,8 @@ def _close_share(conn: Connection, *, owner_id: str, persona_id: str) -> int | N
 def _end_memberships(conn: Connection, which: ColumnElement[bool]) -> int:
     """Delete these member rows and empty their copies. Waits for a turn that holds one.
 
-    The name that stays is the owner's of this moment, not the one the copy last took over.
+    The name that stays is the owner's of this moment, not the one the copy last took over. The
+    owner's row is there to read it from: the foreign keys keep it until no member row is left.
     """
     rows = conn.execute(
         select(_members.id, _members.copy_id, _members.share_id)

@@ -483,6 +483,29 @@ def test_the_same_share_id_for_everyone_and_an_id_of_their_own(world: World) -> 
     assert {u: p["id"] for u, p in found.items()} == {OWNER: SOURCE, **world.copies}
 
 
+def test_a_new_name_is_listed_before_the_next_turn(world: World) -> None:
+    """Row security hides the owner's row from a member; the list says its name and role of now."""
+    copy, document = world.copies[ANN], "SELECT yaml FROM personas WHERE id = :p"
+    world.prepare(ANN, copy)
+    world.edit(_document().replace("Astrid", "Alva").replace("guide", "pilot"))
+    assert world.as_app(ANN, document, p=SOURCE) == []
+    [[older]] = world.as_app(ANN, document, p=copy)
+    assert "Astrid" in older
+
+    [listed] = world.http(ANN, "GET", "/v1/shared-personas").json()
+    personas = world.tool(ANN, "list_personas")["structuredContent"]["personas"]
+    [told] = [p for p in personas if "share_id" in p]
+    for shown in (listed, told):
+        assert (shown["id"], shown["name"], shown["role"]) == (copy, "Alva", "pilot")
+        assert "harbour" not in str(shown)
+
+    world.remove("Ann")
+    [listed] = world.http(ANN, "GET", "/v1/shared-personas").json()
+    assert (listed["id"], listed["active"], listed["name"]) == (copy, False, "Alva")
+    [[closed]] = world.sql(document, p=copy)
+    assert "Astrid" not in closed
+
+
 # --- what the app role may not do -----------------------------------------------------------
 
 
@@ -759,6 +782,11 @@ def test_erasing_the_shared_persona_closes_every_copy(
         assert {k for k, _ in world.chunks(copy)} == {"episodic", *_OTHER_KINDS}
         assert [t for _, t in world.chunks(copy) if marker in t]
         assert world.save(user, copy, "AFTER", turn="t2")["isError"] is True
+        # Leaving, or running the step again, with the owner's row gone: nothing left to do.
+        left = world.http(user, "DELETE", f"/v1/shared-personas/{copy}/membership")
+        assert left.status_code == 204, left.text  # noqa: PLR2004
+    again = service.end_sharing_of(world.platform, owner_id=OWNER, persona_id=SOURCE)
+    assert again == {"shares": 0, "copies": 0, "memberships": 0}
 
 
 def test_an_erasure_that_stopped_after_the_claim_finishes(
@@ -789,6 +817,8 @@ def test_a_shared_persona_cannot_be_deleted_past_its_copies(world: World) -> Non
         world.sql("DELETE FROM personas WHERE id = :p", p=SOURCE)
     with pytest.raises(IntegrityError):
         world.sql("DELETE FROM persona_shares")
+    with pytest.raises(IntegrityError, match="persona_share_members"):
+        world.sql("DELETE FROM users WHERE id = :u", u=OWNER)
 
 
 def test_a_member_erasing_their_copy_leaves_nothing(

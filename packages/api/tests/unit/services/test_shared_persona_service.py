@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import sys
+import uuid
+from itertools import count
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -17,6 +19,7 @@ from persona_api.errors import (
 )
 from persona_api.services import persona_service
 from persona_api.services import shared_persona_service as service
+from sqlalchemy.exc import IntegrityError
 
 sys.path.insert(0, str(Path(__file__).parent))
 from _shared_seed import (  # noqa: E402
@@ -123,6 +126,31 @@ def test_open_invites_are_capped(engine: Engine, monkeypatch: pytest.MonkeyPatch
         service.create_invite(engine, owner_id=OWNER, persona_id=PERSONA)
 
 
+def test_each_list_is_by_time_and_then_by_id(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same at every read, also for two of one moment. Here what is made later sorts first."""
+    falling = count(2**127, -1)
+    monkeypatch.setattr(uuid, "uuid4", lambda: uuid.UUID(int=next(falling)))
+    service.start_sharing(engine, owner_id=MEMBER, persona_id=MEMBERS_OWN, owner_name="Bo")
+    second = service.create_invite(engine, owner_id=MEMBER, persona_id=MEMBERS_OWN).token
+    _join(engine)
+    _join(engine, OTHER, "Cy")
+    service.accept_invite(engine, token=second, user_id=OTHER, member_name="Cy")
+    for _ in range(2):
+        service.create_invite(engine, owner_id=OWNER, persona_id=PERSONA)
+    for column, read in (
+        ("persona_share_members SET joined_at", lambda: _share(engine).members),
+        ("persona_share_invites SET created_at", lambda: _share(engine).invites),
+        ("personas SET created_at", lambda: service.list_shared_with(engine, user_id=OTHER)),
+    ):
+        run(engine, f"UPDATE {column} = '2026-01-02 00:00:00.000000'")
+        low, high = (row.id for row in read())
+        assert low < high, column
+        run(engine, f"UPDATE {column} = '2026-01-01 00:00:00.000000' WHERE id = :i", i=high)
+        assert [row.id for row in read()] == [high, low], column
+
+
 # --- the invite -----------------------------------------------------------------------------
 
 
@@ -183,7 +211,7 @@ def test_a_member_does_not_use_up_somebody_elses_invite(engine: Engine) -> None:
     second = service.create_invite(engine, owner_id=OWNER, persona_id=PERSONA).token
     service.accept_invite(engine, token=second, user_id=MEMBER, member_name="Bo")
     service.accept_invite(engine, token=second, user_id=OTHER, member_name="Cy")
-    assert [m.name for m in _share(engine).members] == ["Bo", "Cy"]
+    assert sorted(m.name for m in _share(engine).members) == ["Bo", "Cy"]
 
 
 def test_the_owner_cannot_use_their_own_invite_up(engine: Engine) -> None:
@@ -281,8 +309,8 @@ def test_an_ended_copy_keeps_the_members_words_and_nothing_of_the_owners(
     _rename(engine)  # and nobody talked to it since
     owners = {"owner_id": OWNER, "persona_id": PERSONA}
     if how == "removed":
-        first = _share(engine).members[0]
-        service.remove_member(engine, **owners, membership_id=first.id)
+        [bo] = [m for m in _share(engine).members if m.name == "Bo"]
+        service.remove_member(engine, **owners, membership_id=bo.id)
     elif how == "left":
         service.leave(engine, user_id=MEMBER, copy_id=copy_id)
     elif how == "stopped":
@@ -306,6 +334,28 @@ def test_an_ended_copy_keeps_the_members_words_and_nothing_of_the_owners(
     assert scalar(engine, "SELECT count(*) FROM persona_shares") == (0 if everyone_out else 1)
     if everyone_out:
         assert scalar(engine, "SELECT count(*) FROM persona_share_invites") == 0
+
+
+def test_ending_it_again_finds_nothing_to_do(engine: Engine) -> None:
+    """The owner's persona cannot go before the last copy is closed. After that it may."""
+    copy_id = _join(engine)
+    owners = {"owner_id": OWNER, "persona_id": PERSONA}
+    delete_it = "DELETE FROM personas WHERE id = :p"
+    with pytest.raises(IntegrityError):
+        run(engine, delete_it, p=PERSONA)
+    with pytest.raises(IntegrityError):
+        run(engine, "DELETE FROM users WHERE id = :u", u=OWNER)
+    [member] = _share(engine).members
+    for _ in range(2):
+        service.remove_member(engine, **owners, membership_id=member.id)
+    for _ in range(2):
+        service.stop_sharing(engine, **owners)
+    run(engine, delete_it, p=PERSONA)
+    nothing = {"shares": 0, "copies": 0, "memberships": 0}
+    assert service.end_sharing_of(engine, **owners) == nothing
+    service.leave(engine, user_id=MEMBER, copy_id=copy_id)
+    [mine] = service.list_shared_with(engine, user_id=MEMBER)
+    assert (mine.id, mine.active, mine.name) == (copy_id, False, "Astrid")
 
 
 def test_only_the_member_can_leave(engine: Engine) -> None:
