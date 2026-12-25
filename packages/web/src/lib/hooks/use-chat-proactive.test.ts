@@ -1,4 +1,4 @@
-import { renderHook, waitFor } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useChat } from "./use-chat";
 
@@ -99,6 +99,47 @@ describe("useChat — in-chat proactive rail (spec 30 T05)", () => {
     const asst = result.current.messages.find((m) => m.role === "assistant");
     expect(asst?.proactive?.question).toBe("Enable web_search?");
     expect(asst?.proactive?.proposal?.action).toBe("grant_tool");
+  });
+
+  it("accept after a refresh re-sends the message the question belongs to (R9-441)", async () => {
+    const { captured, restore: r } = installFetch();
+    restore = r;
+    const proposal = {
+      kind: "tool",
+      name: "web_search",
+      action: "grant_tool",
+      provider: "builtin",
+    } as const;
+    const { result } = renderHook(() =>
+      useChat(
+        "conv_1",
+        [
+          { id: "u1", role: "user", content: "an older message" },
+          { id: "a1", role: "assistant", content: "ok" },
+          { id: "u2", role: "user", content: "search for mould law" },
+          { id: "a2", role: "assistant", content: "Enable it?" },
+          // A message the persona sent by itself does not answer it.
+          { id: "a3", role: "assistant", content: "Your task is done." },
+        ],
+        "persona_1",
+      ),
+    );
+
+    await act(async () =>
+      result.current.respondToProactive("a2", "Enable it and retry", {
+        isAccept: true,
+        proposal,
+      }),
+    );
+
+    const posts = captured.filter((c) => c.method === "POST");
+    expect(posts.map((c) => c.url.split("/").at(-1))).toEqual([
+      "tools",
+      "messages",
+    ]);
+    expect(JSON.parse(posts[1].body)).toEqual({
+      content: "search for mould law",
+    });
   });
 
   it("accept → grants the capability then re-sends the prior message", async () => {

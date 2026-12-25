@@ -18,6 +18,7 @@ import { DocumentChip } from "@/components/ui/document-chip";
 import { Textarea } from "@/components/ui/textarea";
 import type { ApiError } from "@/lib/api/client";
 import {
+  isAnswered,
   isLastAssistantMessage,
   isLastUserMessage,
 } from "@/lib/chat/tail-target";
@@ -424,7 +425,9 @@ export function ChatWindow({
                     message={m}
                     persona={persona}
                     prevMessage={i > 0 ? messages[i - 1] : undefined}
-                    onRespondToProactive={respondToProactive}
+                    onRespondToProactive={
+                      isAnswered(messages, i) ? undefined : respondToProactive
+                    }
                     onRetryMessage={
                       // R9-316 / ASK-50: no retry on a delivered-but-unsaved
                       // answer; the user has it, and a retry is charged again.

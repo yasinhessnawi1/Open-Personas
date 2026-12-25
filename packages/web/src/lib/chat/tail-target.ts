@@ -75,3 +75,14 @@ export function savedTailTarget<T extends Message>(
     ? tail
     : undefined;
 }
+
+/**
+ * Whether the person wrote anything after `index` (R9-441). A question the
+ * persona asked there has its answer then, and shows no buttons.
+ */
+export function isAnswered(
+  messages: readonly { role: string }[],
+  index: number,
+): boolean {
+  return messages.slice(index + 1).some((m) => m.role === "user");
+}

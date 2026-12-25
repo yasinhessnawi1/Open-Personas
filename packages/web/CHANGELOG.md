@@ -65,6 +65,9 @@ mirrors only the `persona-web`-touching surface.
   conversation in sessionStorage, with sent messages the server has not accepted
   (`lib/chat/drafts.ts`). `useDebouncedSidebarRefresh` does nothing while the browser is
   offline, and `MeLiveRefresh` refreshes on `online`.
+- **An answered question shows no buttons after a refresh (R9-441)**: a later message of the
+  person decides (`isAnswered`), and "Enable it and retry" sends the message before the
+  question, from the list.
 
 ---
 

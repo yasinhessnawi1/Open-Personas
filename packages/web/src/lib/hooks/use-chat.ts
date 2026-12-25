@@ -155,9 +155,6 @@ export function useChat(
   const [streaming, setStreaming] = useState(false);
   // Cleared when the next turn starts.
   const [failure, setFailure] = useState<Failure | null>(null);
-  // Spec 30 (D-30-2): the last user message, so an in-chat consent accept can
-  // re-send it (surface-and-retry) once the capability is granted.
-  const lastUserMessage = useRef<string>("");
   // Spec P1: the active turn's fetch controller — aborted on unmount so a
   // navigate-away stops the stream WITHOUT cancelling the detached server turn.
   const abortRef = useRef<AbortController | null>(null);
@@ -293,7 +290,6 @@ export function useChat(
       const ctrl = begin();
       if (!ctrl) return;
       setFailure(null);
-      lastUserMessage.current = content;
       const userId = ownId();
       const asstId = ownId();
       setMessages((m) => [
@@ -856,14 +852,23 @@ export function useChat(
   );
 
   // Spec 30 (D-30-2): answer an in-chat proactive question. The enable option
-  // grants the capability then RE-SENDS the prior user message (surface-and-
-  // retry). Every other answer is just the next user message.
+  // grants the capability then RE-SENDS the message the question belongs to
+  // (surface-and-retry), read from the list, so it is there after a refresh too
+  // (R9-441). Every other answer is just the next user message.
   const respondToProactive = useCallback(
     async (
       messageId: string,
       answer: string,
       opts: { isAccept: boolean; proposal?: ProactiveProposal },
     ) => {
+      const shown = messagesRef.current;
+      const asked = shown
+        .slice(
+          0,
+          shown.findIndex((m) => m.id === messageId),
+        )
+        .reverse()
+        .find((m) => m.role === "user");
       setMessages((m) =>
         m.map((msg) =>
           msg.id === messageId ? { ...msg, proactive: undefined } : msg,
@@ -871,7 +876,12 @@ export function useChat(
       );
       if (opts.isAccept && opts.proposal?.action === "grant_tool") {
         await grantCapability(opts.proposal.name);
-        await send(lastUserMessage.current);
+        if (asked)
+          await send(
+            asked.content,
+            asked.images as ImageRef[] | undefined,
+            asked.documents,
+          );
         return;
       }
       await send(answer);

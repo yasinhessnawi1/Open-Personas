@@ -191,3 +191,36 @@ describe("ChatWindow: a message that could not be sent (R9-429)", () => {
     expect(editAndRerun).toHaveBeenCalledWith("own-q", "typed better");
   });
 });
+
+describe("ChatWindow: a question the persona asked (R9-441)", () => {
+  const question: ChatMessageView = {
+    id: "m2",
+    role: "assistant",
+    content: "",
+    proactive: {
+      question: "Enable web search?",
+      options: [{ label: "Enable it and retry", description: "" }],
+      allowFreeForm: false,
+    },
+  };
+  const calm = { error: false, turnError: null };
+
+  it("keeps its buttons while it waits", () => {
+    renderWindow({
+      ...calm,
+      unsent: [
+        question,
+        { id: "m3", role: "assistant", content: "By the way" },
+      ],
+    });
+    expect(screen.getByText("Enable web search?")).toBeTruthy();
+  });
+
+  it("has none once the person wrote on", () => {
+    renderWindow({
+      ...calm,
+      unsent: [question, { id: "u2", role: "user", content: "never mind" }],
+    });
+    expect(screen.queryByText("Enable web search?")).toBeNull();
+  });
+});

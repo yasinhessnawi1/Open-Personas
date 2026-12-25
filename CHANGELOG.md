@@ -536,6 +536,10 @@ Per-spec entries are added by the close-out phase of each spec.
   message was gone. The app now waits until you are online. The text in the message box is
   kept for each conversation in this browser tab until the message is sent, you sign out or
   you delete the conversation. Pictures and documents still have to be attached again.
+- **A question you answered in a chat stays answered (R9-441).** After a refresh the buttons
+  under it were back, and "Enable it and retry" then switched the tool on without asking your
+  question again. The buttons are now gone once you have written on. A question that still
+  waits keeps them, and that button sends the message it belongs to.
 - **A voice graph query that fails after its turn dropped it still says why (R9-324).** On a
   voice call the graph query runs beside the turn's store read and is dropped if it is not
   ready in time. A query already running when it was dropped, and that then failed, was
