@@ -19,7 +19,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from persona.errors import ChainConflictError, ForgottenEvidenceError
-from persona.stores.versioning import link_supersedes
+from persona.stores.versioning import can_be_superseded, link_supersedes
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -85,7 +85,12 @@ def guarded_batch(
         version, new_id = supersedes[prior_id]
         prior = on_disk.get(prior_id)
         prov = prior.provenance if prior is not None else None
-        if prior is None or prov is None or prov.version != version or prov.superseded_by:
+        if (
+            prior is None
+            or prov is None
+            or prov.version != version
+            or not can_be_superseded(prior_id, prov.superseded_by, new_id)
+        ):
             raise ChainConflictError(
                 "the version this write replaces has moved or gone since it was read",
                 context={"persona_id": persona_id, "store": store_kind},
