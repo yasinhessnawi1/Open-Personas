@@ -143,8 +143,8 @@ def test_a_changed_fact_replaces_the_old_one_in_its_own_history(world: _World) -
 def test_a_new_confidence_stays_with_its_own_fact(world: _World) -> None:
     world.save("A", "B")
     chain = _logical(world.current("B"))
-    world.save("A2", SelfFact(fact="B", confidence=0.4), "N")
-    assert _logical(world.current("B")) == chain
+    world.save(SelfFact(fact="B", confidence=0.4), "A2", "N")
+    assert _logical(world.current("B")) == chain, "matched by its words, not by its place"
     assert world.recalled() == ["A2", "B", "N"]
 
 
@@ -281,28 +281,61 @@ def test_an_authored_memory_taken_out_of_the_text_stays_in_episodic(world: _Worl
     assert world.recalled("episodic") == ["we met"]
 
 
-def test_rows_an_older_version_left_behind_are_retired_on_the_next_save(world: _World) -> None:
-    """Rows exactly as every release since the first has written them: position ids, one reason."""
-    world.save("A")
-    old = PersonaChunk(
-        id=make_chunk_id(_PERSONA, "self_facts", 7),
-        text="self_fact: removed long ago",
+# --- rows older releases left behind ------------------------------------------------------
+
+
+def _left_behind(world: _World, text: str, *, position: int, version: int = 1) -> None:
+    """A row exactly as every release since the first has written it: position id, one reason."""
+    row_id = make_chunk_id(_PERSONA, "self_facts", position)
+    row = PersonaChunk(
+        id=row_id,
+        text=f"self_fact: {text}",
         metadata={"confidence": "1.000"},
         created_at=_NOW,
         provenance=ChunkProvenance(
             source=WriteSource.USER,
-            logical_id=make_chunk_id(_PERSONA, "self_facts", 7),
+            logical_id=row_id,
+            version=version,
             written_at=_NOW,
             written_by="some-owner",
             reason="initial persona load",
         ),
     )
     _TableKeyedBackend.upsert(
-        world.backend, persona_id=_PERSONA, store_kind="self_facts", chunks=[old]
+        world.backend, persona_id=_PERSONA, store_kind="self_facts", chunks=[row]
     )
+
+
+def test_rows_an_older_version_left_behind_are_retired_on_the_next_save(world: _World) -> None:
+    world.save("A")
+    _left_behind(world, "removed long ago", position=7)
     assert world.recalled() == ["A", "removed long ago"]
     world.save("A")
     assert world.recalled() == ["A"]
+
+
+@pytest.mark.parametrize("text", [("A2",), ("A3",), ("Z", "A2"), ()])
+def test_a_fact_an_older_version_edited_in_place_follows_the_text(
+    world: _World, text: tuple[str, ...]
+) -> None:
+    """Until September 2026 an edit landed on the row it replaced: only version 2 is stored."""
+    _left_behind(world, "A2", position=0, version=2)
+    world.save(*text)
+    assert world.recalled() == sorted(text)
+
+
+def test_a_line_an_older_version_stored_twice_is_recalled_once(world: _World) -> None:
+    """Lines used to be matched by position: A, B, C saved as B, C left B, C, C."""
+    for position, text in enumerate(("B", "C", "C")):
+        _left_behind(world, text, position=position)
+    assert world.recalled() == ["B", "C", "C"]
+    world.save("B", "C")
+    assert world.recalled() == ["B", "C"]
+
+    rows = dict(world.backend.rows)
+    world.save("B", "C")
+    assert world.backend.rows == rows, "the next save finds nothing left to do"
+    assert world.healthy()
 
 
 # --- two saves at once -------------------------------------------------------------------
