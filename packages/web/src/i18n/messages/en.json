@@ -45,20 +45,11 @@
     "create": "New persona",
     "jumpBackIn": "Jump back in",
     "manageAll": "Manage all personas",
-    "entry": {
-      "chat": "Chat",
-      "call": "Call"
-    },
     "stats": {
       "balance": "Balance",
       "creditsUnlimited": "Unlimited",
       "personas": "Active personas",
       "conversations": "Conversations"
-    },
-    "recent": {
-      "heading": "Recent conversations",
-      "untitled": "Untitled conversation",
-      "unknownPersona": "Unknown persona"
     },
     "onboarding": {
       "kicker": "Get started",
