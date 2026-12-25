@@ -20,7 +20,7 @@
 import { ChevronRight, Info } from "lucide-react";
 import { useSearchParams } from "next/navigation";
 import { useTranslations } from "next-intl";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAuth } from "@/auth";
 import { useConfirm } from "@/components/providers/confirm-provider";
 import { useNotify } from "@/components/providers/notification-provider";
@@ -121,6 +121,7 @@ export function CalendarView({
   // R9-372: `/schedule?new=<persona id>` opens the create dialog for that persona.
   const newFor = useSearchParams().get("new");
   const newForPersona = personas.find((p) => p.id === newFor);
+  const newButtonRef = useRef<HTMLButtonElement>(null);
   const [view, setView] = useState<View>("agenda");
   const createTz = defaultTimezone || DISPLAY_TZ;
 
@@ -239,7 +240,11 @@ export function CalendarView({
       <div className="v-schedule-toolbar">
         {/* Spec A10 (T5): the user's direct create door (A10-D-9 — preview→confirm IS
             the one explicit confirmation; the write path stays A8's ScheduleStore). */}
-        <Button type="button" onClick={() => setCreating(true)}>
+        <Button
+          ref={newButtonRef}
+          type="button"
+          onClick={() => setCreating(true)}
+        >
           {t("newRoutine")}
         </Button>
         <div className="v-schedule-views">
@@ -316,6 +321,7 @@ export function CalendarView({
           key={newForPersona?.id}
           personas={personas}
           lockedPersona={newForPersona}
+          returnFocusTo={newForPersona ? newButtonRef : undefined}
           defaultTimezone={createTz}
           onClose={closeCreate}
           onCreated={async () => {

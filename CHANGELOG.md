@@ -502,8 +502,9 @@ Per-spec entries are added by the close-out phase of each spec.
   not be made; a save that failed because of the connection or the server has a "Try again"
   button, and one refused for an empty line says to fill it in (R9-367). In a chat, a new
   routine shows the persona's own picture (R9-374), a file's created date follows the app's
-  language (R9-375), and the command palette has "New routine for" the persona you picked
-  (R9-372).
+  language (R9-375), and the command palette has "New routine for" the persona you picked. The
+  "New routine" form now takes the keyboard when it opens, closes on Escape and gives the focus
+  back (R9-372).
 - **"The answer above was delivered" survives a refresh and a dropped stream (R9-333).**
   When a web turn streams its whole answer and only saving it fails, the chat says the
   answer was delivered and offers no Retry, because a retry is a new turn and is charged
