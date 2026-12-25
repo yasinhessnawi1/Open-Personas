@@ -222,6 +222,7 @@ def test_the_metadata_names_this_server_and_the_issuer_exactly(client: TestClien
     assert response.status_code == 200  # noqa: PLR2004
     body = response.json()
     assert body["resource"] == _URL
+    assert body["resource_name"] == "Open Personas"
     assert body["authorization_servers"][0] == _ISSUER
 
 
@@ -344,7 +345,7 @@ def test_the_first_handshake_works(client: TestClient) -> None:
             "clientInfo": {"name": "t", "version": "1"},
         },
     )
-    assert response.json()["result"]["serverInfo"]["name"] == "Open Persona"
+    assert response.json()["result"]["serverInfo"]["name"] == "Open Personas"
 
 
 def test_only_save_turn_is_marked_as_writing(client: TestClient) -> None:

@@ -51,7 +51,7 @@ Per-spec entries are added by the close-out phase of each spec.
   `PERSONA_API_AVATAR_GENERATION_ENABLED=false`, new personas keep their default mark, asking
   for a new portrait says it is off, and nobody is charged for one. Uploaded avatars and the
   "Create an image" tool keep working. On by default; off on the hosted service.
-- **A page on claude.ai can talk as your persona.** Open Persona can be added to Claude as a
+- **A page on claude.ai can talk as your persona.** Open Personas can be added to Claude as a
   custom connector. You sign in with your own account, the page gets the persona's instructions
   with what it remembers, Claude answers on your own plan, and the turn is saved to the
   persona's memory. Preparing and saving a turn uses no credits and calls no model on our side.
