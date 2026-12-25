@@ -30,7 +30,7 @@ For any question about your data, or to use any of your rights, write to [[OWNER
 
 **What you create and say.** Everything you put into Open Personas and everything your personas produce for you:
 
-- your personas: their names, descriptions, instructions and settings;
+- your personas: their names, descriptions, instructions and settings, and the design of their hologram (the 3D figure that shows them);
 - your conversations: the messages you write and the replies you get;
 - your personas' memory: facts, events and summaries they keep from your conversations, the links between them, and earlier versions of a memory you corrected. The facts and links are shared between your own personas, never with other users;
 - files you upload and files your personas create. We remove the location and camera data (EXIF) from images you upload;
@@ -73,16 +73,23 @@ We do not sell your data. We do not use it for advertising. We do not use your c
 
 Models are also called for other work the service does for you, and each call gets only the text that work needs:
 
-- building and updating your personas' memory from your conversations;
-- reading text out of files you upload;
+- building and updating your personas' memory from your conversations, and shortening long conversations into summaries;
 - writing and refreshing conversation titles;
-- running your tasks, and preparing the actions you are asked to approve.
+- spotting when you ask for a task, running it, and preparing the actions you are asked to approve;
+- drafting or changing a persona when you ask for it, and suggesting tools for it;
+- designing the hologram of a new persona, or a new hologram when you ask for one, from the persona's name, role, background and look;
+- turning a reply into a file when you ask for it;
+- looking for something a persona could bring up on its own.
 
-- We send all of these requests through **OpenRouter**, which passes them to the company that runs the chosen model (for example Anthropic, Google, OpenAI, DeepSeek, Moonshot, Z.ai, Qwen, NVIDIA or others). Which company serves a turn depends on the model and on availability.
+The text of a document you upload is read out on our own servers, not by a model.
+
+This is true for all of these requests:
+
+- We send them through **OpenRouter**, which passes them to the company that runs the chosen model (for example Anthropic, Google, OpenAI, DeepSeek, Moonshot, Z.ai, Qwen, NVIDIA or others). Which company serves a turn depends on the model and on availability.
 - We do not send your email address or your account id with these requests. The persona's instructions can include the name you gave us, so it can address you by it.
 - **Paid plans.** While you are on a paid plan and its payment is up to date, we ask OpenRouter to send your requests only to companies that, under their own published policies, do not store your prompts or use them for training.
 - **Free plan.** The free plan uses free models offered through OpenRouter. This also applies if you buy a credit pack without a paid plan, and while a paid plan is on hold after a failed payment. The companies that offer free models may keep your prompts and use them to train or improve their models, under their own terms. If that matters to you, do not share anything on the free plan that you would not want them to see, or use a paid plan.
-- **Pictures.** Pictures come from a paid model on every plan, the free plan too. For them we ask OpenRouter for the same thing as on a paid plan.
+- **Pictures and holograms.** These come from paid models on every plan, the free plan too. For them we ask OpenRouter for the same thing as on a paid plan.
 - Each provider handles the data under its own terms. We do not use your content to train models ourselves, and we do not give it to anyone for that purpose.
 
 Memory search runs on our own servers. The models that find relevant memories, and the one that spots signs of a crisis, run on our own servers too, and your text does not leave them for those steps.`,
