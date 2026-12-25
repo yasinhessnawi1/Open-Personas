@@ -29,6 +29,7 @@ import { useNotify } from "@/components/providers/notification-provider";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { unwrap } from "@/lib/api";
+import { isAnswerLost } from "@/lib/api/lost-answer";
 import { useApi } from "@/lib/api/use-api";
 import {
   chosenHologram,
@@ -187,28 +188,32 @@ export function PersonaPage({
     });
     if (!ok) return;
     setBusy(true);
+    let sent = false;
     try {
       const detail = await api.GET("/v1/personas/{persona_id}", {
         params: { path: { persona_id: personaId } },
       });
       const yaml = detail.data?.yaml;
       if (!yaml) throw new Error("no yaml");
-      const created = await api.POST("/v1/personas", {
-        body: {
-          yaml: renameInIdentity(yaml, `${identity.name} (copy)`),
-          avatar_url: null,
-        },
+      const copy = renameInIdentity(yaml, `${identity.name} (copy)`);
+      sent = true;
+      const created = await unwrap(
+        await api.POST("/v1/personas", {
+          body: { yaml: copy, avatar_url: null },
+        }),
+      );
+      notify({
+        level: "info",
+        title: t("duplicated", { name: identity.name }),
       });
-      const newId = created.data?.id;
-      if (newId) {
-        notify({
-          level: "info",
-          title: t("duplicated", { name: identity.name }),
-        });
-        router.push(`/personas/${newId}`);
-      } else throw new Error("create failed");
-    } catch {
-      notify({ level: "error", title: t("duplicateFailed") });
+      router.push(`/personas/${created.id}`);
+    } catch (e) {
+      // Without an answer the copy may be there, so "try again" could make a second one.
+      const unknown = sent && isAnswerLost(e);
+      notify({
+        level: "error",
+        title: t(unknown ? "duplicateUnknown" : "duplicateFailed"),
+      });
     } finally {
       setBusy(false);
     }

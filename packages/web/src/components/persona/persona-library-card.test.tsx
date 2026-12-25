@@ -200,4 +200,26 @@ describe("PersonaLibraryCard: what the server answered (R9-434)", () => {
     ]);
     expect(h.refresh).not.toHaveBeenCalled();
   });
+
+  it.each([
+    ["the connection breaks", () => Promise.reject(new TypeError("no answer"))],
+    ["a proxy gives up waiting", () => Promise.resolve(refused(504))],
+  ])("says the copy may be there when %s", async (_, answer) => {
+    h.get.mockResolvedValue(ok(200, { yaml: "identity:\n  name: Astrid\n" }));
+    h.post.mockImplementation(answer);
+    await choose("Duplicate as template");
+    expect(h.notify.mock.calls).toEqual([
+      [{ level: "error", title: messages.personaPage.duplicateUnknown }],
+    ]);
+    expect(h.refresh).toHaveBeenCalledOnce();
+  });
+
+  it("knows that no copy was made when the original could not be read", async () => {
+    h.get.mockRejectedValue(new TypeError("no answer"));
+    await choose("Duplicate as template");
+    expect(h.notify.mock.calls).toEqual([
+      [{ level: "error", title: "Couldn't duplicate. Try again." }],
+    ]);
+    expect(h.post).not.toHaveBeenCalled();
+  });
 });

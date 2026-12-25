@@ -26,6 +26,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { ActiveCallIndicator } from "@/components/voice/active-call-indicator";
 import { unwrap } from "@/lib/api";
+import { isAnswerLost } from "@/lib/api/lost-answer";
 import { useApi } from "@/lib/api/use-api";
 import { useSidebarRefresh } from "@/lib/hooks/use-sidebar-refresh";
 import { renameInIdentity } from "@/lib/persona";
@@ -125,6 +126,7 @@ export function PersonaLibraryCard({ persona }: PersonaLibraryCardProps) {
     });
     if (!ok) return;
     setBusy(true);
+    let sent = false;
     try {
       // Fetch the original persona's full YAML, mutate identity.name to add
       // " (copy)", and POST as a new persona per D-F5-4 (definition-only:
@@ -136,6 +138,7 @@ export function PersonaLibraryCard({ persona }: PersonaLibraryCardProps) {
         }),
       );
       const newYaml = renameInIdentity(original.yaml, `${persona.name} (copy)`);
+      sent = true;
       await unwrap(
         await api.POST("/v1/personas", {
           body: { yaml: newYaml, avatar_url: null },
@@ -148,8 +151,14 @@ export function PersonaLibraryCard({ persona }: PersonaLibraryCardProps) {
       // R9-012: the shared sidebar-refresh seam — the PERSONAS rail + badges
       // re-resolve server-side (soft refresh; client state preserved).
       refreshSidebar();
-    } catch {
-      notify({ level: "error", title: tp("duplicateFailed") });
+    } catch (e) {
+      // Without an answer the copy may be there, so "try again" could make a second one.
+      const unknown = sent && isAnswerLost(e);
+      notify({
+        level: "error",
+        title: tp(unknown ? "duplicateUnknown" : "duplicateFailed"),
+      });
+      if (unknown) refreshSidebar();
     } finally {
       setBusy(false);
     }

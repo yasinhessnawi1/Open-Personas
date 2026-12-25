@@ -518,8 +518,9 @@ Per-spec entries are added by the close-out phase of each spec.
 - **A delete that was refused is never reported as done (R9-434).** When the server would not
   delete a persona, a file or a remembered moment, or would not duplicate a persona, the app
   said that it had, and the file even left the screen. Now you read that it did not work, and
-  nothing disappears. On the memory page, Delete and Save work again after each delete; they
-  used to stay locked until you left the page.
+  nothing disappears. When no answer came to a duplicate, you read that the copy may be
+  there. On the memory page, Delete and Save work again after each delete; they used to stay
+  locked until you left the page.
 - **The bell never shows another account's notices (R9-435).** Notices such as "Deleted My
   diary" were kept in the browser for whoever used it, so the next person to sign in on a
   shared computer could read up to 30 of them, also after the account was deleted. They are

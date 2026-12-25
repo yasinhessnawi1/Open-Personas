@@ -1853,6 +1853,7 @@
     "duplicateBody": "Copies the definition: identity, worldview, constraints, capabilities. Memory and conversations start fresh.",
     "duplicated": "Duplicated {name}",
     "duplicateFailed": "Couldn't duplicate. Try again.",
+    "duplicateUnknown": "The connection broke, so the copy may have been made. Check your personas before you try again.",
     "files": "Files",
     "dangerZone": "Danger zone",
     "deleteHint": "Deleting removes {name} and all their typed memory, everywhere, by voice and text. This can't be undone.",

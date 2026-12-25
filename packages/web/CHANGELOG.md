@@ -65,8 +65,9 @@ mirrors only the `persona-web`-touching surface.
   The description survives a reload through `useSessionText`, per account and per tab.
 - **A refused delete is not reported as done (R9-434)**: the library card, the persona page,
   the file gallery and the episodic view read the API's answer before they say "deleted",
-  "duplicated" or "forgotten". A 404 means already gone and only brings the view up to date.
-  The memory panel unlocks Delete and Save after each delete.
+  "duplicated" or "forgotten". A copy whose answer got lost may be there, and is said so. A
+  404 means already gone and only brings the view up to date. The memory panel unlocks Delete
+  and Save after each delete.
 - **Controls that wait for the mouse are there without one (R9-433)**: the message bar, the
   conversation menu, the lines of the persona form and the file tiles share one class,
   `reveal-on-hover` (`globals.css`). It hides a control only where there is a mouse, and lets

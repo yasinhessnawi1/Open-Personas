@@ -28,6 +28,7 @@ vi.mock("@/components/hologram/use-make-hologram", () => ({
   },
 }));
 const GET = vi.fn();
+const POST = vi.fn();
 const DELETE = vi.fn();
 const push = vi.fn();
 const notify = vi.fn();
@@ -47,7 +48,7 @@ vi.mock("@/lib/persona-actions", () => ({
   savePersonaInline: vi.fn(),
   setConsent: vi.fn(),
 }));
-vi.mock("@/lib/api/use-api", () => ({ useApi: () => ({ GET, DELETE }) }));
+vi.mock("@/lib/api/use-api", () => ({ useApi: () => ({ GET, POST, DELETE }) }));
 vi.mock("@/components/providers/confirm-provider", () => ({
   useConfirm: () => async () => true,
 }));
@@ -178,6 +179,49 @@ describe("PersonaPage delete (R9-434)", () => {
         screen.getByRole("button", { name: "Delete persona" }),
       ).toBeEnabled(),
     );
+  });
+});
+
+describe("PersonaPage duplicate (R9-434)", () => {
+  const { duplicateFailed, duplicateUnknown } = messages.personaPage;
+  const answer = (status: number, data?: unknown) => ({
+    data,
+    error: data ? undefined : { error: "refused" },
+    response: new Response(null, { status }),
+  });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    GET.mockResolvedValue({ data: { yaml: "identity:\n  name: Old Oak\n" } });
+  });
+
+  it("goes to the copy that was made", async () => {
+    POST.mockResolvedValue(answer(201, { id: "p2" }));
+    openPage();
+    fireEvent.click(screen.getByRole("button", { name: "Duplicate" }));
+    await waitFor(() => expect(push).toHaveBeenCalledWith("/personas/p2"));
+  });
+
+  it.each([
+    ["refused", () => Promise.resolve(answer(429)), duplicateFailed],
+    [
+      "left open by a proxy",
+      () => Promise.resolve(answer(504)),
+      duplicateUnknown,
+    ],
+    [
+      "lost",
+      () => Promise.reject(new TypeError("no answer")),
+      duplicateUnknown,
+    ],
+  ])("says what is known when the copy was %s", async (_, made, title) => {
+    POST.mockImplementation(made);
+    openPage();
+    fireEvent.click(screen.getByRole("button", { name: "Duplicate" }));
+    await waitFor(() =>
+      expect(notify).toHaveBeenCalledExactlyOnceWith({ level: "error", title }),
+    );
+    expect(push).not.toHaveBeenCalled();
   });
 });
 
