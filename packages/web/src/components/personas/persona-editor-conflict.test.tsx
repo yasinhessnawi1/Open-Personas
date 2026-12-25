@@ -1054,6 +1054,37 @@ describe("leaving raw YAML mode (R9-359)", () => {
     expect(server.bodies).toHaveLength(2);
     expect(view.queryByText(copy.conflictTitle)).not.toBeInTheDocument();
   });
+
+  it("while a save is on its way does not bring back a tool switched off elsewhere", async () => {
+    const doc: PersonaDoc = { ...DOC, tools: ["file_read"] };
+    const server = standIn({ doc });
+    const view = renderEditor({}, doc);
+    fireEvent.click(view.getByRole("button", { name: copy.editRawYaml }));
+    const area = await view.findByLabelText("raw yaml", {}, LONG);
+    const typeRaw = (name: string) =>
+      fireEvent.change(area, {
+        target: { value: docToYaml(rename(name)(doc)) },
+      });
+    server.elsewhere(grant("send_email"));
+    typeRaw("Astrid A");
+    await waitFor(() => expect(server.written).toHaveLength(1), LONG);
+    await settle();
+    server.elsewhere((d) => writeStringList(d, "tools", ["file_read"]));
+    const release = server.hold(3);
+    typeRaw("Astrid B");
+    await waitFor(() => expect(server.bodies).toHaveLength(3), LONG);
+
+    fireEvent.click(view.getByRole("button", { name: copy.hideRawYaml }));
+    release();
+
+    await waitFor(() => expect(server.written.length).toBeGreaterThan(1), LONG);
+    await settle();
+    expect(readStringList(server.stored(), "tools")).toEqual(["file_read"]);
+    expect(readIdentity(server.stored()).name).toBe("Astrid B");
+    expect(view.tools()).toBe("file_read");
+    expect(view.name()).toBe("Astrid B");
+    expect(view.queryByText(copy.conflictTitle)).not.toBeInTheDocument();
+  });
 });
 
 describe("a regenerated avatar (R9-359)", () => {

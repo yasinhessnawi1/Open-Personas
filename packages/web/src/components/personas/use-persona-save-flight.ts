@@ -494,7 +494,8 @@ export function usePersonaSaveFlight(opts: {
     showYamlRef.current = !leaving;
     setShowYaml(!leaving);
     const w = waiting.current;
-    if (!leaving || !w || docs.errorRef.current) return;
+    // While a save is on its way its answer puts them there, with what it found.
+    if (!leaving || !w || docs.errorRef.current || flight.current) return;
     const rebased = rebaseOnto(w, docs.docRef.current);
     if (!rebased || rebased.conflicts.length > 0) banner.showConflict(false);
     else takeIn(w, rebased);
