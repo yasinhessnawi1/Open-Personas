@@ -649,6 +649,10 @@ Per-spec entries are added by the close-out phase of each spec.
   moved, so a forget that landed in between was undone and the deleted text came back. A
   forget that renumbered the versions left a gap the history then refused to read. The write
   now lands only if what it read is still there (R9-271).
+- **The rate limit holds across the turn of a minute (R9-362).** Requests were counted per clock
+  minute, so a burst just before and just after the turn reached twice the limit. A used up
+  limit now comes back evenly over the next minute instead of all at once, and a refused request
+  is not counted. The limits themselves, the headers and the settings are unchanged.
 - **A memory summary or a gist written from something you forget during its model call no
   longer appears.** Both are written by a model call that takes seconds, and a forget inside
   it could leave a summary of what was forgotten in the prompt, in recall and in the episodic
