@@ -174,7 +174,7 @@ You can ask us for a copy of the safeguards that apply.`,
 | --- | --- |
 | Your account, personas, conversations, memory, files, schedules and the tools you added | Until you delete them, or delete your account. "Deleting your data" says what can stay longer |
 | Tasks, with their results and your approvals, and your notifications | Until you delete the persona or your account. You can cancel a task, but not delete it on its own |
-| The name of a schedule you deleted or changed, and which suggestions you turned down | Until you delete your account. This stops a persona from doing the same again |
+| The name and timing of a schedule you deleted or changed, and which suggestions you turned down or did not answer | Until you delete your account. We keep this so a persona does not do the same again |
 | The id, phone number or email address you used on a chat app you connected | Until you delete your account, also after you disconnect the app |
 | A memory you tell a persona to forget | Removed when you forget it |
 | Per-turn usage records | Until you delete the conversation, the persona or your account |
