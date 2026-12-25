@@ -34,6 +34,7 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict
 
+from persona.backends.multi_model import ProviderFailure, provider_failure
 from persona.errors import ChainConflictError, ForgottenEvidenceError, SummarizerError
 from persona.graph.models import NodeKind, NodeProvenance
 from persona.graph.protocol import KnowledgeCandidate
@@ -95,8 +96,8 @@ class SkippedWindow(BaseModel):
     window_start: datetime
     member_count: int
     reason: str
-    #: The model call itself failed, so a later pass can still summarise this window.
-    provider_failed: bool = False
+    #: Why the model call failed. ``None``: it did not; what went wrong is in ``reason``.
+    provider_failure: ProviderFailure | None = None
 
 
 class EpisodicConsolidationReport(BaseModel):
@@ -223,8 +224,10 @@ class EpisodicConsolidationEngine:
                         window_start=window[0].created_at,
                         member_count=len(window),
                         reason=f"summarize: {exc}",
-                        # Any other failure is an answer that was no summary.
-                        provider_failed=exc.__cause__ is not None,
+                        # Without a cause it is an answer that was no summary.
+                        provider_failure=(
+                            provider_failure(exc.__cause__) if exc.__cause__ else None
+                        ),
                     )
                 )
                 continue  # per-window isolation — the run continues

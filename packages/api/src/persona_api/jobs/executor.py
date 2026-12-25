@@ -147,6 +147,7 @@ class JobExecutor:
             attempt=record.attempt,
             idempotency_key=record.idempotency_key,
             priority=record.priority,
+            last_error=record.last_error,
         )
 
         # THE CHOKE POINT — bind the job owner's RLS scope for the whole handler

@@ -20,12 +20,13 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
+from persona.backends.multi_model import ProviderFailure, provider_failure
 from persona.jobs import MEDIUM_LEASE, JobPayload, JobState, JobTypeSpec, RetryPolicy
 from persona.logging import get_logger
 from sqlalchemy import select
 
 from persona_api.db.models import personas
-from persona_api.jobs.held import PROVIDER_ERRORS, after_the_outage
+from persona_api.jobs.held import PROVIDER_ERRORS, PROVIDER_RECHECK, wait_for_the_provider
 from persona_api.jobs.queue import HELD_PRIORITY
 from persona_api.services.background_billing import bill_background_llm
 from persona_api.services.llm_usage_collector import collect_llm_usage
@@ -76,6 +77,11 @@ class EpisodicConsolidationJobPayload(JobPayload):
 def episodic_consolidation_idempotency_key(payload: EpisodicConsolidationJobPayload) -> str:
     """``episodic_consolidation:{persona}:{bucket}`` — one run per persona per bucket."""
     return f"episodic_consolidation:{payload.persona_id}:{payload.watermark_bucket}"
+
+
+def _held_prefix(persona_id: str) -> str:
+    """What the keys of a persona's held passes begin with."""
+    return f"{EPISODIC_CONSOLIDATION_JOB_TYPE}:held:{persona_id}:"
 
 
 @runtime_checkable
@@ -142,7 +148,7 @@ class EpisodicConsolidationHandler:
             or context.priority == HELD_PRIORITY  # it waited already
         ):
             return False
-        prefix = f"{EPISODIC_CONSOLIDATION_JOB_TYPE}:held:{payload.persona_id}:"
+        prefix = _held_prefix(payload.persona_id)
         waiting = self._queue.latest(
             owner_id=context.owner_id,
             job_type=EPISODIC_CONSOLIDATION_JOB_TYPE,
@@ -164,11 +170,13 @@ class EpisodicConsolidationHandler:
 
     async def _run(
         self, payload: EpisodicConsolidationJobPayload, context: JobContext
-    ) -> EpisodicConsolidationReport:
-        """The pass itself. A held one that got nothing done in an outage waits (R9-094).
+    ) -> tuple[EpisodicConsolidationReport, bool]:
+        """The pass itself, and whether another held one has to do the rest (R9-094).
 
-        The engine reports a failed model call as a skipped window and goes on. One that wrote
-        some summaries has done its work: the rest is left to the next pass, as always.
+        The engine reports a failed model call as a skipped window and goes on. A held pass that
+        got nothing done in an outage waits. One that wrote some summaries is charged for them
+        and ends, so what is left needs a job, and a charge, of its own. A summary the model
+        refuses is left to a later pass, as always.
         """
         held = context.priority == HELD_PRIORITY
         try:
@@ -176,14 +184,41 @@ class EpisodicConsolidationHandler:
         except PROVIDER_ERRORS as exc:
             if not held:
                 raise
-            raise after_the_outage(
-                EPISODIC_CONSOLIDATION_JOB_TYPE, context, error=type(exc).__name__
-            ) from exc
-        if held and not report.gists_written and any(s.provider_failed for s in report.skipped):
-            raise after_the_outage(
-                EPISODIC_CONSOLIDATION_JOB_TYPE, context, error="every summary failed"
+            wait = wait_for_the_provider(
+                EPISODIC_CONSOLIDATION_JOB_TYPE,
+                context,
+                provider_failure(exc),
+                error=type(exc).__name__,
             )
-        return report
+            if wait is None:
+                raise
+            raise wait from exc
+        failures = {skipped.provider_failure for skipped in report.skipped}
+        later = next(
+            (f for f in (ProviderFailure.OUTAGE, ProviderFailure.UNKNOWN) if f in failures), None
+        )
+        if not held or later is None:
+            return report, False
+        if report.gists_written:
+            return report, True
+        wait = wait_for_the_provider(
+            EPISODIC_CONSOLIDATION_JOB_TYPE, context, later, error="no summary was written"
+        )
+        if wait is not None:
+            raise wait
+        return report, False
+
+    def _hold_the_rest(self, payload: EpisodicConsolidationJobPayload, context: JobContext) -> None:
+        """Queue one held pass for the summaries this one could not write (R9-094)."""
+        if self._queue is None:
+            return
+        self._queue.hold(
+            type=EPISODIC_CONSOLIDATION_JOB_TYPE,
+            owner_id=context.owner_id,
+            payload=payload.model_dump(),
+            idempotency_key=f"{_held_prefix(payload.persona_id)}after:{context.job_id}",
+            until=datetime.now(UTC) + PROVIDER_RECHECK,
+        )
 
     async def handle(self, payload: EpisodicConsolidationJobPayload, context: JobContext) -> None:
         # This job is queued with an idle delay, so a persona deleted soon after a turn always
@@ -202,8 +237,9 @@ class EpisodicConsolidationHandler:
         # merge is to_thread'd inside) — the RLS contextvar the executor bound
         # propagates through both, so every write stays owner-scoped.
         with collect_llm_usage() as usage:
-            report = await self._run(payload, context)
-            if self._core_refresher is not None:
+            report, is_unfinished = await self._run(payload, context)
+            # Once per backlog: an unfinished pass leaves it to the one that does the rest.
+            if self._core_refresher is not None and not is_unfinished:
                 try:
                     # Asked again: the pass above takes minutes and this is another model call.
                     if self._persona_exists(context, payload.persona_id):
@@ -230,6 +266,8 @@ class EpisodicConsolidationHandler:
             cost_source=self._cost_source,
             floor=self._floor,
         )
+        if is_unfinished:
+            self._hold_the_rest(payload, context)
         _logger.info(
             "episodic_consolidation ran",
             owner_id=context.owner_id,

@@ -13,7 +13,14 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 from _community_ids import ids_by_default
-from persona.backends.errors import AllModelsFailedError, ProviderError
+from persona.backends.errors import (
+    AllModelsFailedError,
+    BackendTimeoutError,
+    DegenerateCompletionError,
+    EmptyCompletionError,
+    ProviderError,
+)
+from persona.backends.multi_model import provider_failure
 from persona.jobs import JobRegistry, JobState, SynthesisJobPayload, synthesis_idempotency_key
 from persona_api.db.community import create_community_schema, ensure_owner, make_community_engine
 from persona_api.db.engine import aware_utc
@@ -31,6 +38,7 @@ from persona_api.jobs.handlers.synthesis import (
     InteractionData,
     register_synthesis_handler,
 )
+from persona_api.jobs.held import UNCLEAR_ROUNDS
 from persona_api.jobs.queue import HELD_PRIORITY, JobQueue, JobRecord
 from persona_api.services.llm_usage_collector import UsageCollectingBackend
 from sqlalchemy import delete, insert, select, update
@@ -90,21 +98,26 @@ class _Summaries:
     def __init__(self, model: object) -> None:
         self._model = model
         self.ran = 0
+        self.unwritten = 1
+        self.asked = 0
 
     async def run(self, owner_id: str, persona_id: str) -> Any:  # noqa: ANN401, ARG002
         self.ran += 1
-        failed = False
-        try:
-            await self._model.chat([])  # type: ignore[attr-defined]
-        except ProviderError:  # as the engine does: the window is skipped and reported
-            failed = True
+        windows, failures = self.unwritten, []
+        for _ in range(windows):
+            self.asked += 1
+            try:
+                await self._model.chat([])  # type: ignore[attr-defined]
+                self.unwritten -= 1
+            except ProviderError as exc:  # as the engine does: skipped and reported
+                failures.append(SimpleNamespace(provider_failure=provider_failure(exc)))
         return SimpleNamespace(
-            windows_formed=1,
-            gists_written=0 if failed else 1,
+            windows_formed=windows,
+            gists_written=windows - len(failures),
             candidates_emitted=0,
             chunks_considered=1,
             windows_deferred_open=0,
-            skipped=[SimpleNamespace(provider_failed=True)] if failed else [],
+            skipped=failures,
         )
 
 
@@ -119,6 +132,7 @@ class _Memory:
         self.asked = 0
         model = UsageCollectingBackend(self.model)  # type: ignore[arg-type]
         self.summaries = _Summaries(model)
+        self.refreshed = 0
         registry = JobRegistry()
         wiring: dict[str, Any] = {
             "credits_policy": self.ledger,
@@ -132,10 +146,15 @@ class _Memory:
             repository=self.chat,  # type: ignore[arg-type]
             **wiring,
         )
-        register_episodic_consolidation_handler(registry, engine=self.summaries, **wiring)
+        register_episodic_consolidation_handler(
+            registry, engine=self.summaries, core_refresher=self._refresh, **wiring
+        )
         self._executor = JobExecutor(
             queue=self.queue, registry=registry, rls_engine=engine, worker_id="w1"
         )
+
+    async def _refresh(self, owner_id: str, persona_id: str) -> None:  # noqa: ARG002
+        self.refreshed += 1
 
     def _held_until(self, owner_id: str, work_id: str) -> datetime | None:
         assert (owner_id, work_id) in {(_OWNER, "c1"), (_OWNER, _PERSONA)}
@@ -237,7 +256,8 @@ def _come_due(memory: _Memory) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("error", "read_before"), [(ProviderError("down"), 0), (AllModelsFailedError("all down"), 1)]
+    ("error", "read_before"),
+    [(BackendTimeoutError("down"), 0), (AllModelsFailedError("all down"), 1)],
 )
 async def test_an_outage_of_hours_loses_nothing_and_charges_each_piece_once(
     memory: _Memory, error: Exception, read_before: int
@@ -248,7 +268,7 @@ async def test_an_outage_of_hours_loses_nothing_and_charges_each_piece_once(
     _come_due(memory)
 
     memory.model.fails, memory.model.answers = error, read_before
-    for _ in range(5):  # more often than the type has tries
+    for _ in range(UNCLEAR_ROUNDS + 2):  # an outage is waited for without end
         assert (await memory.work())[-1] is JobState.QUEUED
         (held,) = memory.waiting()
         assert (held.priority, held.attempt) == (HELD_PRIORITY, 0)
@@ -259,6 +279,66 @@ async def test_an_outage_of_hours_loses_nothing_and_charges_each_piece_once(
 
     assert memory.chat.read_up_to == 60
     assert memory.charged() == [f"synthesis:held:c1:{at}" for at in (0, 20, 40)]
+
+
+async def _month_of_chat(memory: _Memory) -> None:
+    memory.chat.messages += [("user", "x"), ("assistant", "y")] * 29
+    memory.turn()
+    await memory.work()
+    _come_due(memory)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        ProviderError("flagged by the content filter", context={"status_code": "400"}),
+        ProviderError("maximum context length", context={"status_code": "400"}),
+        EmptyCompletionError("nothing"),
+        DegenerateCompletionError("the the the"),
+    ],
+    ids=["filter", "too long", "empty", "repetition"],
+)
+async def test_a_piece_the_model_refuses_is_closed_and_the_next_ones_are_read(
+    memory: _Memory, error: Exception
+) -> None:
+    await _month_of_chat(memory)
+    memory.model.fails, memory.model.answers = error, 1  # the second piece
+    for _ in range(2):
+        assert (await memory.work())[-1] is JobState.QUEUED
+        assert memory.chat.read_up_to == 20
+        assert memory.waiting()[0].scheduled_at < datetime.now(UTC) + timedelta(minutes=55)
+        _come_due(memory)
+    # The last of the three tries. The piece after it is read by the same worker.
+    asked = memory.model.answers
+    real_advance = memory.chat.advance
+
+    def _advance(*args: object, **kw: Any) -> None:  # noqa: ANN401
+        memory.model.fails = None
+        real_advance(*args, **kw)
+
+    memory.chat.advance = _advance  # type: ignore[method-assign]
+    assert await memory.work() == [JobState.SUCCEEDED] * 2
+
+    assert asked - memory.model.answers == 2
+    assert memory.chat.read_up_to == 60
+    assert memory.charged() == ["synthesis:held:c1:0", "synthesis:held:c1:40"]
+
+
+@pytest.mark.asyncio
+async def test_an_unclear_failure_is_waited_for_a_day_and_then_closed(memory: _Memory) -> None:
+    memory.turn()
+    await memory.work()
+    memory.model.fails = ProviderError("something broke")
+    for _ in range(UNCLEAR_ROUNDS):
+        _come_due(memory)
+        assert await memory.work() == [JobState.QUEUED]
+        assert memory.waiting()[0].attempt == 0
+        assert memory.chat.read_up_to == 0
+    _come_due(memory)
+
+    assert await memory.work() == [JobState.SUCCEEDED]
+    assert (memory.chat.read_up_to, memory.charged()) == (2, [])
 
 
 @pytest.mark.asyncio
@@ -306,7 +386,7 @@ async def test_the_summaries_wait_out_an_outage(memory: _Memory) -> None:
     memory.idle("1")
     await memory.work()
     _come_due(memory)
-    memory.model.fails = ProviderError("down")
+    memory.model.fails = BackendTimeoutError("down")
     for _ in range(4):
         assert await memory.work() == [JobState.QUEUED]
         _come_due(memory)
@@ -315,6 +395,63 @@ async def test_the_summaries_wait_out_an_outage(memory: _Memory) -> None:
 
     assert await memory.work() == [JobState.SUCCEEDED]
     assert len(memory.charged()) == 1
+
+
+@pytest.mark.asyncio
+async def test_summaries_an_outage_cut_short_are_finished_and_charged_once(
+    memory: _Memory,
+) -> None:
+    memory.summaries.unwritten = 3
+    memory.idle("1")
+    await memory.work()
+    _come_due(memory)
+    with memory.engine.begin() as conn:  # SQLite keeps whole seconds, and this one is weeks old
+        conn.execute(update(jobs_t).values(created_at=datetime.now(UTC) - timedelta(days=9)))
+    memory.model.fails, memory.model.answers = BackendTimeoutError("down"), 1
+    assert await memory.work() == [JobState.SUCCEEDED]  # one of three
+    (rest,) = memory.waiting()
+    assert rest.priority == HELD_PRIORITY
+    assert rest.scheduled_at > datetime.now(UTC) + timedelta(minutes=55)
+    memory.idle("2")  # new activity meanwhile adds no pass beside it
+    await memory.work()
+    assert len(memory.waiting()) == 1
+
+    _come_due(memory)
+    assert await memory.work() == [JobState.QUEUED]
+    memory.model.answers = 1  # and cut short once more
+    _come_due(memory)
+    assert await memory.work() == [JobState.SUCCEEDED]
+    memory.model.fails = None
+    _come_due(memory)
+    assert await memory.work() == [JobState.SUCCEEDED]
+
+    assert (memory.summaries.unwritten, memory.waiting()) == (0, [])
+    assert memory.summaries.asked == 3 + 2 + 2 + 1  # the written one is not asked for again
+    assert len(set(memory.charged())) == len(memory.charged()) == 3
+    assert memory.refreshed == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "rounds"),
+    [
+        (ProviderError("flagged", context={"status_code": "400"}), 0),
+        (ProviderError("something broke"), UNCLEAR_ROUNDS),
+    ],
+    ids=["refused", "unclear"],
+)
+async def test_a_summary_that_cannot_be_written_ends_the_wait(
+    memory: _Memory, error: Exception, rounds: int
+) -> None:
+    memory.idle("1")
+    await memory.work()
+    memory.model.fails = error
+    for _ in range(rounds):
+        _come_due(memory)
+        assert await memory.work() == [JobState.QUEUED]
+    _come_due(memory)
+    assert await memory.work() == [JobState.SUCCEEDED]
+    assert (memory.waiting(), memory.charged()) == ([], [])
 
 
 @pytest.mark.asyncio

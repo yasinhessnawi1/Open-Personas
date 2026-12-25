@@ -38,8 +38,10 @@ job then queues ONE held job for the conversation and ends; while that one waits
 later turns end at once, because it reads whatever is there when it runs. A held job never asks
 the limit again. It reads at most :data:`HELD_PIECE` messages, so that a month of chat does not
 go through one call that keeps eight facts, and queues the next piece itself. Every piece has a
-key of its own, and so a charge of its own. When the provider fails, a held job waits and does not
-use up its tries (``jobs/held.py``). If one dies all the same, the next turn queues another.
+key of its own, and so a charge of its own. In an outage of the provider a held job waits and does
+not use up its tries (``jobs/held.py``). A piece the model refuses is closed like an unreadable
+one, or it would stand in front of the rest for ever. If a job dies all the same, the next turn
+queues another.
 """
 
 from __future__ import annotations
@@ -47,6 +49,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Final, Protocol, runtime_checkable
 
+from persona.backends.multi_model import ProviderFailure, provider_failure
 from persona.errors import JobPostponedError
 from persona.extraction import InteractionKind
 from persona.jobs import (
@@ -67,7 +70,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from persona_api.db.models import conversations, messages, synthesis_markers
-from persona_api.jobs.held import PROVIDER_ERRORS, after_the_outage
+from persona_api.jobs.held import PROVIDER_ERRORS, wait_for_the_provider
 from persona_api.jobs.queue import HELD_PRIORITY
 from persona_api.services.background_billing import (
     bill_background_llm,
@@ -264,14 +267,30 @@ class SynthesisHandler:
                     # is the last run (see the module docstring).
                     unreadable, outcomes = exc, []
                     retry_later = self._retry_later(
-                        exc, context=context, window=window, read_from=data.synthesised_up_to
+                        exc.failure.value,
+                        payload=payload,
+                        context=context,
+                        window=window,
+                        read_from=data.synthesised_up_to,
                     )
                 except PROVIDER_ERRORS as exc:
                     if not held:
                         raise
-                    raise after_the_outage(
-                        SYNTHESIS_JOB_TYPE, context, error=type(exc).__name__
-                    ) from exc
+                    error, failure = type(exc).__name__, provider_failure(exc)
+                    wait = wait_for_the_provider(SYNTHESIS_JOB_TYPE, context, failure, error=error)
+                    if wait is not None:
+                        raise wait from exc
+                    # An unclear failure had its many tries by now, a refusal has the type's few.
+                    if self._retry_later(
+                        error,
+                        payload=payload,
+                        context=context,
+                        window=window,
+                        read_from=data.synthesised_up_to,
+                        is_last=failure is ProviderFailure.UNKNOWN,
+                    ):
+                        raise
+                    outcomes = []
             billable = usage.totals()
 
             # Spec-08 cost visibility. amount_micros is attribution-not-deduct here
@@ -411,11 +430,13 @@ class SynthesisHandler:
 
     def _retry_later(
         self,
-        unreadable: ExtractionOutputError,
+        failure: str,
         *,
+        payload: SynthesisJobPayload,
         context: JobContext,
         window: Window,
         read_from: int,
+        is_last: bool = False,
     ) -> bool:
         """Whether an unreadable window is left for a later run; on the last run, say so.
 
@@ -423,15 +444,15 @@ class SynthesisHandler:
         advances the marker past the window, after one WARNING that carries ids, bounds
         and counts only, never the transcript or the model's reply.
         """
-        if not self._retry.is_exhausted(context.attempt):
+        if not is_last and not self._retry.is_exhausted(context.attempt):
             return True
         _logger.warning(
             "synthesis gave up on a window whose extraction could not be read",
-            interaction_id=unreadable.interaction_id,
+            interaction_id=payload.interaction_id,
             window_from=read_from,
             window_to=window.high_water_mark,
             attempt=context.attempt,
-            failure=unreadable.failure.value,
+            failure=failure,
         )
         return False
 

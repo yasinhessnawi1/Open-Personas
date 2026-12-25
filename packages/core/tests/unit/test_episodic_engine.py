@@ -26,7 +26,8 @@ from typing import Any
 
 import pytest
 from persona.audit import MemoryAuditLogger
-from persona.backends.errors import ProviderError
+from persona.backends.errors import BackendTimeoutError, ProviderError
+from persona.backends.multi_model import ProviderFailure
 from persona.errors import SummarizerError
 from persona.graph.models import NodeKind
 from persona.graph.protocol import UpdateIntent
@@ -330,16 +331,26 @@ def test_a_failing_window_is_skipped_with_reason_and_the_run_continues() -> None
     assert len(raw_rows) == 5  # noqa: PLR2004 — raw chunks untouched (the §0 floor)
 
 
-@pytest.mark.parametrize("the_provider", ["is down", "answers with nothing"])
-def test_the_report_tells_a_failed_call_from_a_useless_answer(the_provider: str) -> None:
+@pytest.mark.parametrize(
+    ("error", "told"),
+    [
+        (BackendTimeoutError("down"), ProviderFailure.OUTAGE),
+        (ProviderError("no", context={"status_code": "422"}), ProviderFailure.REFUSED),
+        (None, None),
+    ],
+    ids=["down", "refuses", "answers with nothing"],
+)
+def test_the_report_tells_why_a_summary_failed(
+    error: Exception | None, told: ProviderFailure | None
+) -> None:
     """R9-094: only the first is worth waiting for. Uses the real summarizer."""
 
     class _Provider:
         provider_name = "p"
 
         async def chat(self, **_: object) -> object:
-            if the_provider == "is down":
-                raise ProviderError("down")
+            if error is not None:
+                raise error
             return SimpleNamespace(content="")
 
     backend = _SpyBackend()
@@ -348,7 +359,7 @@ def test_the_report_tells_a_failed_call_from_a_useless_answer(the_provider: str)
 
     report = asyncio.run(engine.run("u1", "p1", now=_NOW))
 
-    assert [s.provider_failed for s in report.skipped] == [the_provider == "is down"] * 2
+    assert [s.provider_failure for s in report.skipped] == [told] * 2
 
 
 def test_a_merge_failure_keeps_the_gist_and_reports_the_candidate_skip() -> None:

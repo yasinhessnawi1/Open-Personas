@@ -44,6 +44,7 @@ class WorkerJobContext:
         attempt: int = 1,
         idempotency_key: str = "",
         priority: int = 0,
+        last_error: str | None = None,
     ) -> None:
         self._owner_id = owner_id
         self._rls_engine = rls_engine
@@ -52,6 +53,7 @@ class WorkerJobContext:
         self._attempt = attempt
         self._idempotency_key = idempotency_key
         self._priority = priority
+        self._last_error = last_error
 
     @property
     def owner_id(self) -> str:
@@ -65,6 +67,11 @@ class WorkerJobContext:
     def attempt(self) -> int:
         """This run's number, the claim count the queue keeps (R9-254)."""
         return self._attempt
+
+    @property
+    def last_error(self) -> str | None:
+        """What the queue kept of the run before this one (R9-094)."""
+        return self._last_error
 
     @property
     def idempotency_key(self) -> str:

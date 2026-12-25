@@ -80,6 +80,11 @@ class JobContext(Protocol):
         """This job's place in the queue; higher is claimed sooner."""
         ...
 
+    @property
+    def last_error(self) -> str | None:
+        """Why this job is not done yet: its last failure, or what it waited for."""
+        ...
+
     def connection(self) -> AbstractContextManager[Connection]:
         """An owner-scoped DB connection (a transaction with the owner GUC set).
 
