@@ -42,7 +42,16 @@ from persona_api.db.models import jobs, jobs_archive
 if TYPE_CHECKING:
     from sqlalchemy import Connection, Engine, RowMapping
 
-__all__ = ["JobQueue", "JobRecord", "enqueue_on"]
+__all__ = ["JobQueue", "JobRecord", "enqueue_on", "upkeep_queue", "worker_can_take_jobs"]
+
+
+def worker_can_take_jobs(engine: Engine) -> bool:
+    """Whether a worker could ever take a job from this database (R9-469).
+
+    The worker runs on Postgres only (``worker_root.start_in_process_worker`` refuses the rest),
+    so on SQLite, the database a self-hosted install starts with, a queued job waits for ever.
+    """
+    return engine.dialect.name != "sqlite"
 
 
 class JobRecord(BaseModel):
@@ -248,6 +257,11 @@ class JobQueue:
 
     def __init__(self, engine: Engine) -> None:
         self._engine = engine
+
+    @property
+    def can_be_worked(self) -> bool:
+        """Whether a worker could ever take a job from this queue."""
+        return worker_can_take_jobs(self._engine)
 
     def enqueue(
         self,
@@ -602,3 +616,13 @@ class JobQueue:
             return conn.execute(
                 _PURGE_ARCHIVE_SQL, {"older_than": older_than, "limit": limit}
             ).rowcount
+
+
+def upkeep_queue(queue: JobQueue | None) -> JobQueue | None:
+    """The queue for jobs nobody asked for (memory, chat titles), or ``None`` to queue none.
+
+    Where no worker can ever take them (R9-469) they would only pile up, one or more per chat
+    answer. Work a person asks for is refused with a sentence instead
+    (``services.worker_gate``).
+    """
+    return queue if queue is not None and queue.can_be_worked else None

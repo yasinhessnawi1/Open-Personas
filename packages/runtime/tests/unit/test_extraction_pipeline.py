@@ -126,8 +126,15 @@ async def test_unparseable_output_raises_a_typed_error_not_an_empty_result() -> 
     """R9-254: output that cannot be read is a failure the synthesis job retries, not
     "nothing to learn", which would mark the window synthesised for good."""
     with pytest.raises(ExtractionOutputError) as caught:
-        await LlmExtractor(backend=_StubBackend("sorry, nothing to extract")).extract(_input())
+        await LlmExtractor(backend=_StubBackend("The user is a nurse.")).extract(_input())
     assert caught.value.failure is ExtractionFailure.UNPARSEABLE
+
+
+@pytest.mark.asyncio
+async def test_a_reply_saying_there_is_nothing_to_extract_is_not_a_failure() -> None:
+    """R9-357: no retry, so one model call and one free request for this window."""
+    backend = _StubBackend("sorry, nothing to extract")
+    assert await LlmExtractor(backend=backend).extract(_input()) == ()
 
 
 @pytest.mark.asyncio

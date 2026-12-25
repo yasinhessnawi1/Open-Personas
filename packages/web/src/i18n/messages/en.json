@@ -576,7 +576,8 @@
       "heldWhilePaused": "The task is paused, so it carries on from here when you resume it.",
       "heldAtTheCap": "The task has used its budget, so it carries on from here when you raise the cap with Raise cap on the task page.",
       "holdFailed": "The task could not be set to carry on by itself. Pick it up from the task page when you want it to continue.",
-      "heldNoWorker": "The action is done, and the task will carry on once background work is running again."
+      "heldNoWorker": "The action is done, and the task will carry on once background work is running again.",
+      "declinedNoWorker": "Your answer is saved, and the task will carry on once background work is running again."
     },
     "valueNone": "Not set"
   },

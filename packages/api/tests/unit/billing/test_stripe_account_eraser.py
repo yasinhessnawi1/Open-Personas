@@ -179,10 +179,14 @@ class _Customers:
         self.cancelled: list[tuple[str, Any, Any]] = []
 
     def client(self) -> SimpleNamespace:
-        def retrieve(customer_id: str) -> SimpleNamespace:  # noqa: ARG001
+        def retrieve(customer_id: str) -> stripe.Customer:
             if self.metadata is None:
                 raise _gone()
-            return SimpleNamespace(metadata=self.metadata)
+            # The SDK's own object: it is no dict, and a fake that was one hid a ``.get``
+            # that raised on every real Customer.
+            return stripe.Customer.construct_from(
+                {"id": customer_id, "object": "customer", "metadata": self.metadata}, "sk_test_x"
+            )
 
         def cancel(sub_id: str, *, params: Any, options: Any) -> None:  # noqa: ANN401
             self.cancelled.append((sub_id, params, options))
@@ -214,6 +218,20 @@ def test_a_live_or_unknown_customer_is_left_alone(metadata: dict[str, str] | Non
     fake = _Customers(metadata)
 
     assert not cancel_if_erased(fake.client(), customer_id="cus_1", subscription_id="sub_new")
+    assert fake.cancelled == []
+
+
+def test_a_customer_deleted_at_stripe_is_left_alone() -> None:
+    """Stripe answers a deleted Customer with ``deleted: true`` and no metadata at all."""
+    from persona_api.billing.account_erasure import cancel_if_erased  # noqa: PLC0415
+
+    fake = _Customers({"user_id": _ERASURE})
+    client = fake.client()
+    client.customers.retrieve = lambda customer_id: stripe.Customer.construct_from(
+        {"id": customer_id, "object": "customer", "deleted": True}, "sk_test_x"
+    )
+
+    assert not cancel_if_erased(client, customer_id="cus_1", subscription_id="sub_new")
     assert fake.cancelled == []
 
 

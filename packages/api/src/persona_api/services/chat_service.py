@@ -45,6 +45,7 @@ from persona_api.db.models import messages as messages_t
 from persona_api.db.models import persona_complete
 from persona_api.db.models import personas as personas_t
 from persona_api.errors import ConversationNotFoundError
+from persona_api.jobs.queue import upkeep_queue
 from persona_api.services import conversation_memory_forget as memory_forget
 from persona_api.services import document_service, image_service
 from persona_api.services import forget_conversation_graph as forget_graph
@@ -880,9 +881,10 @@ async def start_chat_turn(
         # under its own key, once the edited turn completes.
         on_complete: Callable[[], Awaitable[None]] | None = None
         started: list[ChatTurnHandle] = []
-        if is_first_turn and edited_from is not None and job_queue is not None:
+        title_queue = upkeep_queue(job_queue)
+        if is_first_turn and edited_from is not None and title_queue is not None:
             on_complete = _edit_retitle_hook(
-                job_queue,
+                title_queue,
                 started,
                 owner_id=owner_id,
                 conversation_id=conversation_id,

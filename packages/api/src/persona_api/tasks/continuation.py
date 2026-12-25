@@ -368,6 +368,9 @@ class TaskContinuation:
         ``job_id`` is the dead job parked on. The park records it with the head it parked at
         (R9-219), because a leg that appended its checkpoint and THEN kept failing died keyed
         at the head before its own append, so the revival sweep's key match cannot find it.
+        ``None`` means no job died: the leg itself failed in a way that trying again cannot
+        fix. The park records that too (R9-294), so an older dead job at the same head is not
+        read as this park's cause.
 
         Returns the :class:`StuckReport`, or ``None`` if the task was not active (no-op).
         """
@@ -394,10 +397,9 @@ class TaskContinuation:
         # checkpoint instead of off the job key. That is a change to shipped safety
         # machinery and belongs in its own spec, not in a display fix.
         self._tasks.begin_wait(owner_id, task_id, WaitKind.ON_USER, now=now)
-        if job_id is not None:
-            self._tasks.record_stuck(
-                owner_id, task_id, head=leg_anchor(task.head_checkpoint_seq), job_id=job_id
-            )
+        self._tasks.record_stuck(
+            owner_id, task_id, head=leg_anchor(task.head_checkpoint_seq), job_id=job_id
+        )
         _log.info("task stuck → waiting(on_user)", task_id=task_id, cause=cause)
         self._signal(owner_id, task_id, TaskState.WAITING.value)  # stuck→waiting_on_user — A11 ping
         return report
