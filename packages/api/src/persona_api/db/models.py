@@ -2011,6 +2011,10 @@ approval_proposals = Table(
         ForeignKey("conversations.id", ondelete="SET NULL"),
         nullable=True,
     ),
+    # The message that asked it last. A yes counts for the question it stands under, and two
+    # questions can read the same, so that is told by this id and never by the text. No foreign
+    # key: the id of a deleted message is nobody's newest message.
+    Column("asked_in_message_id", Text, nullable=True),
     CheckConstraint(
         "status IN ('pending','approved','denied','modified','expired','consumed')",
         name="approval_proposals_status_valid",

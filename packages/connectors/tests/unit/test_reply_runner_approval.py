@@ -74,6 +74,8 @@ class _Runtime:
     def __init__(self) -> None:
         self.asked: list[str] = []
         self.sent: list[dict[str, object]] = []
+        self.broken = False
+        self.writes_until: asyncio.Event | None = None
 
     async def build_conversation_loop(self, _persona_id: str) -> _Runtime:
         return self
@@ -82,6 +84,8 @@ class _Runtime:
         self, _conversation: object, user_message: str, *_a: object, **_k: object
     ) -> AsyncIterator[StreamChunk]:
         self.asked.append(user_message)
+        if self.writes_until is not None:
+            await self.writes_until.wait()
         yield StreamChunk(delta="Tomato soup.", is_final=True)
 
     def build_action_executor(self, _persona_id: str) -> _Runtime:
@@ -89,6 +93,8 @@ class _Runtime:
 
     async def execute(self, _tool: str, arguments: dict[str, object]) -> ExecutedAction:
         self.sent.append(dict(arguments))
+        if self.broken:
+            return ExecutedAction(summary="Execution failed: no such mailbox", failed=True)
         return ExecutedAction(summary="sent")
 
 
@@ -109,7 +115,11 @@ def engine(tmp_path: Path) -> Engine:
     ensure_owner(eng, owner_id=_OWNER, email="alice@example.com")
     now = datetime.now(UTC)
     with eng.begin() as conn:
-        conn.execute(insert(personas_t).values(id=_PERSONA, owner_id=_OWNER, yaml="name: Astrid"))
+        conn.execute(
+            insert(personas_t).values(
+                id=_PERSONA, owner_id=_OWNER, yaml="identity:\n  name: Astrid"
+            )
+        )
         conn.execute(insert(conversations_t).values(id=_CHAT, owner_id=_OWNER, persona_id=_PERSONA))
     task = Task(
         id="t1",
@@ -162,12 +172,14 @@ def runtime() -> _Runtime:
 
 
 @pytest.fixture
-def say(engine: Engine, runtime: _Runtime, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:  # noqa: ANN401
+def run_turn(
+    engine: Engine, runtime: _Runtime, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> Any:  # noqa: ANN401
     monkeypatch.setattr(approval_resolution_service, "EpisodicStore", _NoMemory)
     monkeypatch.setattr(JobQueue, "enqueue", lambda *_a, **_k: None)  # Postgres only
     monkeypatch.setattr(approval_resolution_service, "queued_leg_gate", lambda _engine: None)
     config = APIConfig(edition=Edition.community, audit_root=str(tmp_path / "audit"))
-    run_turn = build_reply_runner(
+    return build_reply_runner(
         runtime_factory=runtime,  # type: ignore[arg-type]
         rls_engine=engine,
         owner_scope=_owner_scope,
@@ -177,13 +189,14 @@ def say(engine: Engine, runtime: _Runtime, monkeypatch: pytest.MonkeyPatch, tmp_
         job_queue=None,
     )
 
-    def _say(text: str) -> str:
-        request = TurnRequest(
-            owner_id=_OWNER, conversation_id=_CHAT, persona_id=_PERSONA, text=text
-        )
-        return asyncio.run(run_turn(request))
 
-    return _say
+def _message(text: str) -> TurnRequest:
+    return TurnRequest(owner_id=_OWNER, conversation_id=_CHAT, persona_id=_PERSONA, text=text)
+
+
+@pytest.fixture
+def say(run_turn: Any) -> Any:  # noqa: ANN401
+    return lambda text: asyncio.run(run_turn(_message(text)))
 
 
 def _status(engine: Engine) -> ProposalStatus:
@@ -204,6 +217,18 @@ def test_a_yes_runs_the_action_once(engine: Engine, runtime: _Runtime, say: Any)
 
     assert runtime.sent == [{"to": "kari@example.com"}]
     assert runtime.asked == ["yes"]
+
+
+def test_a_yes_with_the_personas_name_in_front_counts(runtime: _Runtime, say: Any) -> None:  # noqa: ANN401
+    assert say("Astrid, yes") == "OK, I went ahead."
+    assert len(runtime.sent) == 1
+
+
+def test_an_action_that_failed_is_not_called_done(runtime: _Runtime, say: Any) -> None:  # noqa: ANN401
+    runtime.broken = True
+
+    assert say("yes") == "I tried, but it didn't work."
+    assert len(runtime.sent) == 1
 
 
 def test_a_no_refuses_it(engine: Engine, runtime: _Runtime, say: Any) -> None:  # noqa: ANN401

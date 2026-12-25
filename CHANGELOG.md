@@ -455,13 +455,16 @@ Per-spec entries are added by the close-out phase of each spec.
   asks for a yes, the reply counts only right after that question, and only when the whole
   message is a decision. Before, "ok thanks" about something else could carry out the action,
   and two ordinary questions could refuse it. Anything else is now an ordinary message and the
-  approval stays open. When an answer is unclear, the persona's "Just to be sure" shows at once
-  instead of after a reload, and on SQLite the answer to it no longer fails.
+  approval stays open. When more than one approval waits in a chat, a yes counts for the one
+  that was asked last, and if that cannot be told nothing is done and the persona asks. When an
+  answer is unclear, the persona's "Just to be sure" shows at once instead of after a reload,
+  and on SQLite the answer to it no longer fails.
 - **You can answer an approval in the chat it was asked in (R9-406).** A task from the calendar
   or the New task dialog asks in a new chat, and a yes there did nothing. It now counts, also
   after a reminder. A yes or no works in Telegram and the other connected chat apps too, and
-  every question names the Approvals page as the other place to answer. Migration
-  `074_approval_asked_in` adds one empty column. A self-hosted SQLite database adds it by itself.
+  every question names the Approvals page as the other place to answer. When the action fails,
+  the reply in a chat app says so. Migration `074_approval_asked_in` adds two empty
+  columns. A self-hosted SQLite database adds them by itself.
 - **A persona no longer denies a booking it just made (R9-407).** After putting something on
   your calendar it could add "I haven't actually created a schedule just now" to the same
   message. That correction now appears only when nothing was booked. In Norwegian it also no

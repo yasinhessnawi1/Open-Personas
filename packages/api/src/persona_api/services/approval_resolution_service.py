@@ -27,7 +27,10 @@ from persona_api.approvals.resolver import ApprovalResolver, InboxDecision
 from persona_api.approvals.store import ApprovalStore
 from persona_api.jobs.queue import JobQueue
 from persona_api.schedules.store import ScheduleStore
-from persona_api.services.origination_adapters import OriginatorApprovalNotifier
+from persona_api.services.origination_adapters import (
+    OriginatorApprovalNotifier,
+    resolve_persona_tag,
+)
 from persona_api.services.worker_gate import queued_leg_gate
 from persona_api.tasks.continuation import TaskContinuation
 from persona_api.tasks.hold import TaskHold
@@ -88,12 +91,13 @@ class ApprovalResolutionService:
             backend=memory_backend, audit_logger=audit_logger or JSONLAuditLogger(audit_root)
         )
 
-    def build_resolver(self, persona_id: str) -> ApprovalResolver:
+    def build_resolver(self, persona_id: str, *, persona_name: str = "") -> ApprovalResolver:
         """Assemble the resolver for ``persona_id`` with its real production dependencies.
 
         The executor is lazy (the persona's toolbox builds only on an actual APPROVE), so building
         the resolver for a list/deny path is cheap. RLS scope is the caller's (a request binds the
         owner GUC via middleware); every store here is owner-scoped through that engine.
+        ``persona_name`` is for a reply in words, which may address the persona ("Astrid, yes").
         """
         engine = self._engine
         tasks = TaskStore(engine)
@@ -112,7 +116,7 @@ class ApprovalResolutionService:
             # v1: the deterministic NO/EN floor interpreter (approve/deny parity; A6 T-seam
             # decision 1). A model-backed ReplyInterpreter for NL modify-with-edits is a named
             # follow-up — the inbox handles modify via structured edited_arguments.
-            interpreter=LexiconReplyInterpreter(),
+            interpreter=LexiconReplyInterpreter(name=persona_name),
             executor=self._factory.build_action_executor(persona_id),
             notifier=OriginatorApprovalNotifier(
                 rls_engine=engine,
@@ -138,7 +142,10 @@ class ApprovalResolutionService:
         never errors.
         """
         proposal = ApprovalStore(self._engine).get_proposal(owner_id, proposal_id)
-        resolver = self.build_resolver(proposal.persona_id)
+        persona = resolve_persona_tag(self._engine, proposal.persona_id)
+        resolver = self.build_resolver(
+            proposal.persona_id, persona_name=persona.display_name if persona is not None else ""
+        )
         return await resolver.resolve(owner_id, proposal_id, reply, channel, now=now)
 
     async def resolve_structured(

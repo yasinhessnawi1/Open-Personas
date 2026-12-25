@@ -221,6 +221,13 @@ class ApprovalStore:
                 .where(proposals_t.c.id == proposal_id)
             ).scalar()
 
+    def asked_by(self, owner_id: str, message_id: str) -> str | None:
+        """The proposal whose question this message is, whatever its status, or ``None``."""
+        with rls_connection(self._engine, owner_id) as conn:
+            return conn.execute(
+                select(proposals_t.c.id).where(proposals_t.c.asked_in_message_id == message_id)
+            ).scalar()
+
     def list_decisions(self, owner_id: str, proposal_id: str) -> list[ApprovalDecision]:
         """The append-only decisions for a proposal, oldest first (the audit trail)."""
         with rls_connection(self._engine, owner_id) as conn:
@@ -266,13 +273,15 @@ class ApprovalStore:
         )
         return proposal
 
-    def remember_asked_in(self, owner_id: str, proposal_id: str, conversation_id: str) -> None:
-        """Note the conversation the question was asked in, which is where it is answered."""
+    def remember_asked_in(
+        self, owner_id: str, proposal_id: str, conversation_id: str, message_id: str
+    ) -> None:
+        """Note where the question was asked last: that is the message an answer stands under."""
         with rls_connection(self._engine, owner_id) as conn:
             conn.execute(
                 update(proposals_t)
                 .where(proposals_t.c.id == proposal_id)
-                .values(asked_in_conversation_id=conversation_id)
+                .values(asked_in_conversation_id=conversation_id, asked_in_message_id=message_id)
             )
 
     def transition_proposal(

@@ -237,6 +237,17 @@ class NoMemory:
         """An originated message is also remembered. Nothing here looks at memory."""
 
 
+def approval_notifier(chat: Chat) -> OriginatorApprovalNotifier:
+    """The app's own notifier: it asks, reminds and asks again."""
+    engine = chat.state.rls_engine
+    return OriginatorApprovalNotifier(
+        rls_engine=engine,
+        episodic=NoMemory(),  # type: ignore[arg-type]
+        edition=Edition.community,
+        tasks=TaskStore(engine),
+    )
+
+
 def ask_approval(
     chat: Chat, persona_id: str, *, do: str = "Send the email to Kari", linked: bool = True
 ) -> str:
@@ -291,11 +302,5 @@ def ask_approval(
             created_at=now,
         )
     )
-    notifier = OriginatorApprovalNotifier(
-        rls_engine=engine,
-        episodic=NoMemory(),  # type: ignore[arg-type]
-        edition=Edition.community,
-        tasks=tasks,
-    )
-    asyncio.run(notifier.ask(proposal))
+    asyncio.run(approval_notifier(chat).ask(proposal))
     return proposal.proposal_id

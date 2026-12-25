@@ -7,6 +7,10 @@ the answer only when both hold:
 * the question is the newest thing the persona said in that chat, and
 * the whole message is a decision (:func:`persona.approvals.is_decision_cue`).
 
+Which question that is, is told by the id of the message that asked it. Several approvals can wait
+in one chat and their questions can read the same, so the text never decides. When the id does not
+tell (a question from before the ids were kept), nothing is done and the person is asked.
+
 Anything else is an ordinary message. The question stays open, on the Approvals page too, and an
 ordinary message never counts toward a refusal.
 
@@ -20,16 +24,19 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
-from persona.approvals import DecisionType, is_decision_cue
+from persona.approvals import DecisionType, ProposalStatus, is_decision_cue
 from persona.jobs.worker_presence import APPROVAL_DONE_NO_LIVE_WORKER_NOTE
 from sqlalchemy import select
 
+from persona_api.approvals.resolver import ResolutionOutcome
 from persona_api.approvals.store import ApprovalStore
 from persona_api.db.engine import rls_connection
 from persona_api.db.models import messages as messages_t
 from persona_api.services.origination_adapters import (
-    is_approval_question,
+    reads_like_question,
     render_approval_message,
+    render_which_one,
+    resolve_persona_tag,
 )
 from persona_api.services.worker_gate import APPROVAL_DONE_NO_LIVE_WORKER
 from persona_api.tasks.hold import (
@@ -41,10 +48,9 @@ from persona_api.tasks.hold import (
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from persona.approvals import ActionProposal, ProposalStatus
+    from persona.approvals import ActionProposal
     from sqlalchemy import Engine
 
-    from persona_api.approvals.resolver import ResolutionOutcome
     from persona_api.services.approval_resolution_service import ApprovalResolutionService
     from persona_api.services.chat_turn_sink import MessagesTurnSink
 
@@ -74,7 +80,8 @@ class AnsweredApproval:
     Attributes:
         outcome: What the resolver did.
         status: The proposal's stored status afterwards.
-        question: The question asked once more, when the reply was not a plain yes or no.
+        question: What the persona asks back, when the reply was not a plain yes or no, or when it
+            was one and nobody can tell to what.
     """
 
     outcome: ResolutionOutcome
@@ -97,9 +104,25 @@ async def answer_approval(
     open question stays as it is. A reply that is an answer is saved in the chat and goes through
     the same ``resolve(channel="chat")`` as every other surface (one floor, one status CAS).
     """
-    proposal = _question_it_answers(engine, owner_id=owner_id, conversation_id=conversation_id)
-    if proposal is None or not is_decision_cue(reply, question=proposal.description):
+    asked = _asked_last(engine, owner_id=owner_id, conversation_id=conversation_id)
+    if not asked.maybe:
         return None
+    persona = resolve_persona_tag(engine, asked.maybe[0].persona_id)
+    name = persona.display_name if persona is not None else ""
+    if not any(
+        is_decision_cue(reply, question=proposal.description, name=name) for proposal in asked.maybe
+    ):
+        return None
+    if not asked.certain:
+        return _ask_which(
+            engine,
+            sink,
+            asked.maybe,
+            owner_id=owner_id,
+            conversation_id=conversation_id,
+            reply=reply,
+        )
+    [proposal] = asked.maybe
     # Saved so the chat shows it. No assistant row: what the persona says next is the question
     # asked once more, or what the task's next leg has to tell.
     sink.append_user_message(conversation_id=conversation_id, content=reply)
@@ -119,7 +142,9 @@ def answer_in_words(answered: AnsweredApproval) -> str:
     if answered.question is not None:
         return answered.question
     outcome = answered.outcome
-    if outcome.executed:
+    if outcome.failed:
+        said = "I tried, but it didn't work."
+    elif outcome.executed:
         said = "OK, I went ahead."
     elif outcome.outcome is DecisionType.DENY and outcome.note != "race_lost":
         said = "OK, I'll leave it."
@@ -128,16 +153,23 @@ def answer_in_words(answered: AnsweredApproval) -> str:
     return " ".join(filter(None, (said, _WAITS.get(outcome.note))))
 
 
-def _question_it_answers(
-    engine: Engine, *, owner_id: str, conversation_id: str
-) -> ActionProposal | None:
-    """The open approval whose question is the newest thing the persona said in this chat."""
-    pending = ApprovalStore(engine).list_pending_for_conversation(owner_id, conversation_id)
+@dataclass(frozen=True)
+class _Asked:
+    """The open approvals the persona's newest message may have asked for."""
+
+    maybe: list[ActionProposal]
+    certain: bool = False
+
+
+def _asked_last(engine: Engine, *, owner_id: str, conversation_id: str) -> _Asked:
+    """What the newest thing the persona said in this chat asked for, if it was a question."""
+    approvals = ApprovalStore(engine)
+    pending = approvals.list_pending_for_conversation(owner_id, conversation_id)
     if not pending:
-        return None
+        return _Asked([])
     with rls_connection(engine, owner_id) as conn:
         newest = conn.execute(
-            select(messages_t.c.content)
+            select(messages_t.c.id, messages_t.c.content, messages_t.c.originated)
             .where(
                 messages_t.c.conversation_id == conversation_id,
                 messages_t.c.role == "assistant",
@@ -145,6 +177,48 @@ def _question_it_answers(
             )
             .order_by(messages_t.c.created_at.desc(), messages_t.c.id.desc())
             .limit(1)
-        ).scalar()
-    said = str(newest or "")
-    return next((proposal for proposal in pending if is_approval_question(said, proposal)), None)
+        ).first()
+    if newest is None:
+        return _Asked([])
+    asked_id = approvals.asked_by(owner_id, newest.id)
+    for proposal in pending:
+        if proposal.proposal_id == asked_id:
+            return _Asked([proposal], certain=True)
+    # A reply of the model is never the question, however it begins: only a message the persona
+    # sent by itself is.
+    if not newest.originated:
+        return _Asked([])
+    return _Asked(
+        [proposal for proposal in pending if reads_like_question(newest.content, proposal)]
+    )
+
+
+def _ask_which(
+    engine: Engine,
+    sink: MessagesTurnSink,
+    maybe: list[ActionProposal],
+    *,
+    owner_id: str,
+    conversation_id: str,
+    reply: str,
+) -> AnsweredApproval:
+    """Do nothing yet, and ask. With one candidate a yes to this counts; with more, the Approvals
+    page is the place, because their questions read the same here."""
+    only = maybe[0] if len(maybe) == 1 else None
+    question = render_which_one(maybe) if only is None else render_approval_message("clarify", only)
+    message_id = sink.open_turn(
+        conversation_id=conversation_id,
+        user_message=reply,
+        channel=None,
+        images=None,
+        reply=question,
+    )
+    if only is not None:
+        ApprovalStore(engine).remember_asked_in(
+            owner_id, only.proposal_id, conversation_id, message_id
+        )
+    return AnsweredApproval(
+        outcome=ResolutionOutcome(outcome=None, note="which_one"),
+        status=ProposalStatus.PENDING,
+        question=question,
+    )

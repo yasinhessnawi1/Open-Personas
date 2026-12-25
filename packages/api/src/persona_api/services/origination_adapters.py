@@ -73,10 +73,11 @@ __all__ = [
     "OriginatorUpdateSender",
     "ScheduleCreatorAdapter",
     "TaskCreatorAdapter",
-    "is_approval_question",
     "make_persona_tag_resolver",
+    "reads_like_question",
     "render_approval_message",
     "render_failure_account",
+    "render_which_one",
     "resolve_persona_tag",
 ]
 
@@ -95,7 +96,7 @@ async def _originate_on_conversation(
     now: datetime,
     sessions: LiveSessionRegistry | None = None,
     channels: ChannelDeliverers | None = None,
-    on_saved: Callable[[str], None] | None = None,
+    on_saved: Callable[[str, str], None] | None = None,
 ) -> None:
     """Originate one persona message on ``conversation_id`` via the real C0 composition.
 
@@ -113,7 +114,7 @@ async def _originate_on_conversation(
     ``channels`` carries the connector channels the composition root bound. ``None`` is web only,
     which is the pre-R9-120 behaviour and stays the behaviour of any root that binds nothing.
 
-    ``on_saved`` is told which conversation the message was saved in.
+    ``on_saved`` is told the conversation the message was saved in, and its id.
     """
     recorder = OriginationRecorder(
         rls_engine=engine, episodic_store=episodic, edition=edition, on_saved=on_saved
@@ -296,7 +297,7 @@ class OriginatorFailureNotifier:
         )
 
 
-#: How each question of the approval loop begins. ``is_approval_question`` knows it by this, so
+#: How each question of the approval loop begins. ``reads_like_question`` looks at this alone, so
 #: what follows (how to answer) can be reworded while a question is open.
 _APPROVAL_QUESTIONS = {
     "ask": "I'd like to {do}",
@@ -315,10 +316,24 @@ def _what_to_do(proposal: ActionProposal) -> str:
     return (d[0].lower() + d[1:]) if d else f"run {proposal.tool_name}"
 
 
-def is_approval_question(text: str, proposal: ActionProposal) -> bool:
-    """Whether ``text`` is this proposal's question, in any of the ways it is asked."""
+def reads_like_question(text: str, proposal: ActionProposal) -> bool:
+    """Whether ``text`` could be this proposal's question, in any of the ways it is asked.
+
+    A reason to ask again, never to act: another proposal's question can begin with the same
+    words. Which one was asked is told by the message id (``ApprovalStore.asked_by``).
+    """
     do = _what_to_do(proposal)
     return text.startswith(tuple(q.format(do=do) for q in _APPROVAL_QUESTIONS.values()))
+
+
+def render_which_one(proposals: Sequence[ActionProposal]) -> str:
+    """What the persona says to a yes or no that could be about any of these."""
+    waiting = "; ".join(_what_to_do(proposal) for proposal in proposals)
+    return (
+        "I can't tell which one you mean, so I haven't done anything yet. "
+        f"I'm waiting for a yes or no on these: {waiting}. "
+        "You can answer each one on the Approvals page."
+    )
 
 
 def render_approval_message(kind: str, proposal: ActionProposal) -> str:

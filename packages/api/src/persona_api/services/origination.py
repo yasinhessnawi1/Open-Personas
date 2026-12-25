@@ -63,8 +63,8 @@ class OriginationRecorder:
         edition: The open-core edition (Spec 33). On ``cloud`` the owner contextvar
             is bound around the writes so the pool's RLS listener scopes them;
             ``community`` runs a listener-less single-owner engine (no GUC).
-        on_saved: Told the conversation as soon as the message is in it, before memory and
-            delivery, which can fail while the message is already there to answer.
+        on_saved: Told the conversation and the message id as soon as the message is saved,
+            before memory and delivery, which can fail while it is already there to answer.
     """
 
     def __init__(
@@ -73,7 +73,7 @@ class OriginationRecorder:
         rls_engine: Engine,
         episodic_store: EpisodicStore,
         edition: Edition,
-        on_saved: Callable[[str], None] | None = None,
+        on_saved: Callable[[str, str], None] | None = None,
     ) -> None:
         self._engine = rls_engine
         self._episodic = episodic_store
@@ -95,11 +95,11 @@ class OriginationRecorder:
         if self._edition is Edition.cloud:
             reset_token = current_user_id.set(owner_id)
         try:
-            conversation_id = self._persist_message(
+            conversation_id, message_id = self._persist_message(
                 message, owner_id=owner_id, persona_id=persona_id
             )
             if self._on_saved is not None:
-                self._on_saved(conversation_id)
+                self._on_saved(conversation_id, message_id)
             self._write_episodic(persona_id, message, conversation_id)
             return conversation_id
         finally:
@@ -108,13 +108,15 @@ class OriginationRecorder:
 
     def _persist_message(
         self, message: OriginatedMessage, *, owner_id: str, persona_id: str
-    ) -> str:
+    ) -> tuple[str, str]:
         """Ownership-check → resolve/start conversation → insert the row (one txn).
 
         The ownership guard and (when supplied) the conversation guard raise before
         any INSERT, and the whole body is one transaction, so a rejected
-        origination rolls back to zero rows — no half-write.
+        origination rolls back to zero rows, no half-write. Returns the conversation id and
+        the message id.
         """
+        message_id = f"msg_{uuid.uuid4().hex}"
         with self._engine.begin() as conn:
             owns_persona = conn.execute(
                 select(personas_t.c.id).where(
@@ -157,7 +159,7 @@ class OriginationRecorder:
 
             conn.execute(
                 insert(messages_t).values(
-                    id=f"msg_{uuid.uuid4().hex}",
+                    id=message_id,
                     conversation_id=conversation_id,
                     role="assistant",
                     content=message.content,
@@ -165,7 +167,7 @@ class OriginationRecorder:
                     created_at=message.created_at,
                 )
             )
-        return conversation_id
+        return conversation_id, message_id
 
     def _write_episodic(
         self, persona_id: str, message: OriginatedMessage, conversation_id: str

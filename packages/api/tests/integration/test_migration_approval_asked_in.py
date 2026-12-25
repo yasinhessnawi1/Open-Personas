@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, inspect, text
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -37,7 +37,7 @@ def clean_url(database_url: str) -> Iterator[str]:
     _reset()
 
 
-def test_the_column_is_added_with_its_foreign_key(clean_url: str) -> None:
+def test_the_columns_are_added(clean_url: str) -> None:
     config = Config(str(_API_DIR / "alembic.ini"))
     config.set_main_option("script_location", str(_API_DIR / "alembic"))
     config.set_main_option("sqlalchemy.url", clean_url)
@@ -45,9 +45,20 @@ def test_the_column_is_added_with_its_foreign_key(clean_url: str) -> None:
 
     command.downgrade(config, "-1")
     assert _delete_rule(clean_url) is None
+    assert not _has_message_id(clean_url)
     command.upgrade(config, _REVISION)
 
     assert _delete_rule(clean_url) == "n"  # ON DELETE SET NULL
+    assert _has_message_id(clean_url)
+
+
+def _has_message_id(url: str) -> bool:
+    engine = create_engine(url, connect_args={"connect_timeout": 5})
+    try:
+        columns = inspect(engine).get_columns("approval_proposals")
+    finally:
+        engine.dispose()
+    return "asked_in_message_id" in {column["name"] for column in columns}
 
 
 def _delete_rule(url: str) -> str | None:

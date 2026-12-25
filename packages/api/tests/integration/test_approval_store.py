@@ -299,12 +299,15 @@ def test_a_proposal_belongs_to_the_conversation_it_was_asked_in(
     store.create_proposal(_proposal(pid="p1", owner="user_a", task="t1", persona="persona_a"))
     assert store.list_pending_for_conversation("user_a", "c_new") == []
 
-    store.remember_asked_in("user_a", "p1", "c_new")
+    store.remember_asked_in("user_a", "p1", "c_new", "msg_1")
 
     assert store.asked_in("user_a", "p1") == "c_new"
     found = store.list_pending_for_conversation("user_a", "c_new")
     assert [p.proposal_id for p in found] == ["p1"]
     assert store.asked_in("user_b", "p1") is None  # another tenant
+    assert store.asked_by("user_a", "msg_1") == "p1"
+    assert store.asked_by("user_a", "msg_0") is None
+    assert store.asked_by("user_b", "msg_1") is None
 
     with migrated_engine.begin() as conn:
         conn.execute(text("DELETE FROM conversations WHERE id='c_new'"))
