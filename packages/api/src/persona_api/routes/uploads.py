@@ -473,8 +473,8 @@ async def _handle_document_upload(
     # per the close-out discipline. The returned DocumentRef carries the
     # rasterised page images for the runtime's vision-tier routing.
 
-    # The conversation can be deleted while its file is being read, and the delete could not
-    # see files that were not written yet: remove them here, so nothing is left behind.
+    # The conversation can be deleted while its file is being read. The delete removes what is
+    # stored by the time the row is gone; what was stored after that is removed here.
     try:
         chat_service.get_conversation(
             rls_engine=request.app.state.rls_engine,

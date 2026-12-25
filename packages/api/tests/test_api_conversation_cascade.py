@@ -394,7 +394,7 @@ class TestDocumentsGoWhileTheConversationExists:
         resp = client.delete("/v1/conversations/conv_u1", headers=_auth())
 
         assert resp.status_code == 204
-        assert events == ["documents", "row"]
+        assert events[:2] == ["documents", "row"]
 
     def test_a_document_store_failure_leaves_the_conversation_in_place(
         self,
@@ -413,3 +413,59 @@ class TestDocumentsGoWhileTheConversationExists:
             client.delete("/v1/conversations/conv_u1", headers=_auth())
 
         assert "row" not in events
+
+
+class TestAnUploadThatEndsDuringTheDelete:
+    """It stored its document after the documents were removed and before the row was gone, so
+    its own check still found the conversation."""
+
+    @pytest.fixture
+    def _upload_during_the_row_delete(
+        self,
+        client: TestClient,  # noqa: ARG002 - its fixture stubs the row delete replaced here
+        workspace_root: Path,
+        document_store: DocumentStore,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("PERSONA_DOC_INJECT_THRESHOLD", "100")  # so the text is chunked
+
+        def _delete_row(**_kw: Any) -> None:  # noqa: ANN401
+            document_service.upload(
+                file_storage=LocalFileStorage(workspace_root),
+                owner_id="u1",
+                persona_id="astrid",
+                conversation_id="conv_u1",
+                file_bytes=("Paragraph. " * 200).encode(),
+                filename="late.txt",
+                document_store=document_store,
+            )
+            assert document_store.get_all("conv_u1")
+
+        monkeypatch.setattr(chat_service, "delete_conversation", _delete_row)
+
+    @pytest.mark.usefixtures("_upload_during_the_row_delete")
+    def test_leaves_nothing_behind(
+        self, client: TestClient, workspace_root: Path, document_store: DocumentStore
+    ) -> None:
+        assert client.delete("/v1/conversations/conv_u1", headers=_auth()).status_code == 204
+
+        assert [p for p in workspace_root.rglob("*") if p.is_file()] == []
+        assert document_store.get_all("conv_u1") == []
+
+    @pytest.mark.usefixtures("_upload_during_the_row_delete")
+    def test_a_failure_to_remove_it_does_not_fail_a_delete_that_happened(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        real = document_service.remove_all_for_conversation
+        calls: list[str] = []
+
+        def _second_fails(**kwargs: Any) -> None:  # noqa: ANN401
+            calls.append("remove")
+            if len(calls) == 2:
+                raise OSError("the store is unavailable")
+            real(**kwargs)
+
+        monkeypatch.setattr(document_service, "remove_all_for_conversation", _second_fails)
+
+        assert client.delete("/v1/conversations/conv_u1", headers=_auth()).status_code == 204
+        assert len(calls) == 2
