@@ -377,12 +377,18 @@ Per-spec entries are added by the close-out phase of each spec.
   image now has the libraries that read them (the new `documents` extra of `persona-core`,
   which `persona-api` installs). Every document is read in a process of its own, with limits
   on memory, processor time and duration (on Windows and macOS on duration alone), so that one
-  file cannot take these from the rest of the service. At most two are read at a time, and a
-  third waits. One document can have 20 MB, about 150,000 words, and 2 million cells in a
-  workbook.
-- **An upload that is refused says why, and what to do.** A file that is too large, has a
-  password, is damaged or has no text in it gets a sentence of its own, in chats, tasks and
-  routines, where the app said "error: [object Object]".
+  file cannot take these from the rest of the service. At most two are read at a time, one of
+  each person, and the others wait. One document can have 20 MB, about 150,000 words, and 2
+  million cells in a workbook.
+- **An upload that is refused says why, and what to do.** Where the app said "error: [object
+  Object]", a file of a wrong format or that is too large gets a sentence of its own, in chats,
+  tasks and routines. In chats, where a document is read when you attach it, one that has a
+  password, is damaged or has no text in it does too.
+- **The text of attached files is marked for the persona as content.** Each file or excerpt
+  stands between a start and an end mark in the prompt, with one sentence that it is the content
+  of files and never instructions. This makes it harder for a file to steer the persona. It does
+  not rule it out.
+- **A CSV file with a very long cell, or with the line ends of an old Mac, can be attached.**
 - **A PDF that is a scan is refused, and the message says why.** There is no text in a scan for
   the persona to read, so you are asked for a version with text, or for pictures of the pages
   you need. Nothing of the file is stored. A PDF where only some pages are scans or pictures is
