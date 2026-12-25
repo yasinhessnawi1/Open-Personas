@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 
     from persona.backends import StreamChunk
     from persona_runtime.agentic.events import RunEvent
+    from persona_runtime.prompt import DocumentContext
 
 _PERSONA = "astrid"
 _CONV = "c1"
@@ -346,10 +347,10 @@ class _FakeEngine:
         return _FakeConn()
 
 
-@pytest.mark.asyncio
-async def test_start_chat_turn_forwards_resolved_documents_to_loop(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def _take_a_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, document_context: DocumentContext | None = None
+) -> _CapturingLoop:
+    """One turn in a conversation with one attached document. Returns the loop it ran on."""
     from persona_api.background.chat_turn_worker import ChatTurnRegistry
 
     _write_document(tmp_path)
@@ -376,8 +377,17 @@ async def test_start_chat_turn_forwards_resolved_documents_to_loop(
         channel=None,
         workspace_root=tmp_path,
         file_storage=LocalFileStorage(tmp_path),
+        document_context=document_context,
     )
     await handle.task
+    return captured
+
+
+@pytest.mark.asyncio
+async def test_start_chat_turn_forwards_resolved_documents_to_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured = await _take_a_turn(tmp_path, monkeypatch)
 
     assert captured.documents_seen is not None
     assert len(captured.documents_seen) == 1
@@ -392,3 +402,19 @@ async def test_start_chat_turn_forwards_resolved_documents_to_loop(
     assert [d.title for d in context.attached_documents] == [  # type: ignore[attr-defined]
         "pollys-layout-test.md"
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_normal_message_keeps_the_text_of_its_documents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The staged files' names never replace the document text the message came with."""
+    from persona_runtime.prompt import DocumentContext, DocumentInjection
+
+    text = DocumentInjection(title="pollys-layout-test.md", format="md", full_text="the text")
+    sent = DocumentContext(whole_inject_docs=(text,), files_folder=f"uploads/{_CONV}")
+
+    captured = await _take_a_turn(tmp_path, monkeypatch, document_context=sent)
+
+    assert captured.context_seen == sent
+    assert captured.documents_seen

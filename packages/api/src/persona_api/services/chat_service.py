@@ -34,11 +34,13 @@ from persona.errors import PersonaError, PersonaNotFoundError
 from persona.graph.errors import GraphNodeBusyError
 from persona.logging import get_logger
 from persona.schema.conversation import Conversation, ConversationMessage
+from persona.stores.document_store import DOCUMENT_STORE_KIND
 from sqlalchemy import delete, func, insert, over, select
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 from persona_api.db.engine import aware_utc
 from persona_api.db.models import conversations as conversations_t
+from persona_api.db.models import memory_chunks as memory_chunks_t
 from persona_api.db.models import messages as messages_t
 from persona_api.db.models import persona_complete
 from persona_api.db.models import personas as personas_t
@@ -316,7 +318,7 @@ def _delete_row(
     Its synthesis marker goes in the same transaction (R9-303): nothing cascades to it, and
     once the conversation is gone a persona erasure, which finds markers through the
     conversations that are left, never reaches it. It is scoped to the owner the deleted row
-    names.
+    names. So does the text of its documents (:func:`_delete_document_text`).
 
     Returns the graph step's counts and the chunk ids ``record`` captured under the row lock.
     """
@@ -324,6 +326,7 @@ def _delete_row(
         with rls_engine.begin() as conn:
             counts = graph_forget(conn) if graph_forget is not None else {}
             captured = record(conn) if record is not None else []
+            _delete_document_text(conn, conversation_id)
             gone = conn.execute(
                 delete(conversations_t)
                 .where(conversations_t.c.id == conversation_id)
@@ -343,6 +346,27 @@ def _delete_row(
             "the graph is being reorganised", context={"conversation_id": conversation_id}
         ) from exc
     return counts, captured
+
+
+def _delete_document_text(conn: Connection, conversation_id: str) -> None:
+    """The stored text of the conversation's documents, in the row delete's transaction.
+
+    The route removes the documents first, and an upload that ends after that has stored its
+    text again. Once the row is gone the hosted role no longer sees that text, so it goes here.
+    The row is locked first: a write of document text holds it (the memory owner guard,
+    migration 062), so it has either committed by now or is refused when the row is gone.
+    Postgres only: elsewhere the text is in Chroma, where the route removes it after the row.
+    """
+    if conn.dialect.name != "postgresql":
+        return
+    row = select(conversations_t.c.id).where(conversations_t.c.id == conversation_id)
+    conn.execute(row.with_for_update())
+    conn.execute(
+        delete(memory_chunks_t).where(
+            memory_chunks_t.c.persona_id == conversation_id,
+            memory_chunks_t.c.kind == DOCUMENT_STORE_KIND,
+        )
+    )
 
 
 def conversation_exists(engine: Engine, conversation_id: str) -> bool:

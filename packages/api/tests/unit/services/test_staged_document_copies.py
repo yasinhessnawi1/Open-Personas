@@ -9,6 +9,7 @@ the copy and nothing else.
 
 from __future__ import annotations
 
+import sys
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -118,6 +119,55 @@ def test_removing_a_conversation_keeps_files_that_are_not_its_documents(tmp_path
     assert _persona_files(tmp_path) == {"letter.md", "conv_a/notes.md", "conv_b/letter.md"}
 
 
+@pytest.mark.parametrize("whole_conversation", [False, True])
+@pytest.mark.parametrize(
+    ("content", "sidecar", "stays"),
+    [(b"private", False, False), (b"private, edited", False, True), (b"private", True, True)],
+    ids=["the same file", "another file", "a file listed as somebody's own"],
+)
+def test_the_copy_of_an_earlier_version_goes_only_when_it_is_the_document(
+    tmp_path: Path, content: bytes, sidecar: bool, stays: bool, whole_conversation: bool
+) -> None:
+    doc_ref = _attach_and_take_a_turn(tmp_path, "conv_a", "letter.md", b"private")
+    uploads = tmp_path / _OWNER / _PERSONA / "uploads"
+    (uploads / "letter.md").write_bytes(content)
+    (uploads / "unrelated.md").write_bytes(b"private")
+    if sidecar:
+        (uploads / "letter.md.f5.json").write_text("{}")
+
+    scope = {**_scope(tmp_path, "conv_a"), "document_store": _STORE, "workspace_root": tmp_path}
+    if whole_conversation:
+        document_service.remove_all_for_conversation(**scope)
+    else:
+        document_service.remove_document(**scope, doc_ref=doc_ref)
+
+    kept = {"letter.md"} if stays else set()
+    kept |= {"letter.md.f5.json"} if sidecar else set()
+    assert _persona_files(tmp_path) == {"unrelated.md", *kept}
+
+
+@pytest.mark.parametrize("stored_name", ["..", "a:b.md"])
+def test_a_document_with_a_name_that_is_refused_can_still_be_removed(
+    tmp_path: Path, stored_name: str
+) -> None:
+    """A document of an earlier version can carry one (the second is refused on Windows)."""
+    doc_ref = _attach_and_take_a_turn(tmp_path, "conv_a", "letter.md", b"private")
+    (sidecar,) = tmp_path.rglob("*.meta.json")
+    ref = document_service.DocumentRef.model_validate_json(sidecar.read_bytes())
+    sidecar.write_text(ref.model_copy(update={"filename": stored_name}).model_dump_json())
+    _attach_and_take_a_turn(tmp_path, "conv_a", "other.md", b"kept")
+
+    document_service.remove_document(
+        **_scope(tmp_path, "conv_a"),
+        doc_ref=doc_ref,
+        document_store=_STORE,
+        workspace_root=tmp_path,
+    )
+
+    left = document_service.list_for_conversation(**_scope(tmp_path, "conv_a"))
+    assert [document.filename for document in left] == ["other.md"]
+
+
 def test_removing_a_document_that_was_never_staged_is_fine(tmp_path: Path) -> None:
     ref = document_service.upload(
         **_scope(tmp_path, "conv_a"),
@@ -132,3 +182,48 @@ def test_removing_a_document_that_was_never_staged_is_fine(tmp_path: Path) -> No
         workspace_root=tmp_path,
     )
     assert document_service.list_for_conversation(**_scope(tmp_path, "conv_a")) == []
+
+
+@pytest.mark.parametrize("whole_conversation", [False, True])
+def test_a_copy_that_cannot_be_removed_stops_the_delete_before_anything_is_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, whole_conversation: bool
+) -> None:
+    doc_ref = _attach_and_take_a_turn(tmp_path, "conv_a", "letter.md", b"private")
+
+    def _delete() -> None:
+        scope = {**_scope(tmp_path, "conv_a"), "document_store": _STORE, "workspace_root": tmp_path}
+        if whole_conversation:
+            document_service.remove_all_for_conversation(**scope)
+        else:
+            document_service.remove_document(**scope, doc_ref=doc_ref)
+
+    def _files() -> list[Path]:
+        return sorted(p for p in tmp_path.rglob("*") if p.is_file())
+
+    before = _files()
+    with monkeypatch.context() as patch:
+        # What Windows answers for a file that another program has open.
+        patch.setattr(document_service, "delete_regular_file_nofollow", lambda *_a, **_kw: False)
+        with pytest.raises(PermissionError, match="could not be removed"):
+            _delete()
+    assert _files() == before
+
+    _delete()
+    assert _files() == []
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="an open file can be deleted elsewhere")
+def test_a_copy_open_in_another_program_stops_the_delete_on_windows(tmp_path: Path) -> None:
+    doc_ref = _attach_and_take_a_turn(tmp_path, "conv_a", "letter.md", b"private")
+    copy = tmp_path / _OWNER / _PERSONA / "uploads" / "conv_a" / "letter.md"
+
+    with copy.open("rb"), pytest.raises(PermissionError):
+        document_service.remove_document(
+            **_scope(tmp_path, "conv_a"),
+            doc_ref=doc_ref,
+            document_store=_STORE,
+            workspace_root=tmp_path,
+        )
+
+    assert copy.exists()
+    assert len(document_service.list_for_conversation(**_scope(tmp_path, "conv_a"))) == 1
