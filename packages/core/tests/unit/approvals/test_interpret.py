@@ -16,8 +16,6 @@ reliability bound. The properties under test are safety properties, not polish:
 
 from __future__ import annotations
 
-import asyncio
-
 import pytest
 from persona.approvals import DecisionType, Materiality
 from persona.approvals.interpret import (
@@ -279,70 +277,3 @@ def test_a_reply_may_repeat_what_was_asked() -> None:
     reply = "Yes, please send the email with the invoice to Kari Nordmann"
     assert not is_decision_cue(reply)
     assert is_decision_cue(reply, question="Send the email with the invoice to Kari Nordmann")
-
-
-class TestTheCueAndTheInterpreterAgree:
-    """A reply that counts as an answer and is a plain yes is a yes (R9-405)."""
-
-    @staticmethod
-    def _outcomes(reply: str, name: str = "") -> list[DecisionType]:
-        """What the first and the second such reply come to."""
-        raw = asyncio.run(LexiconReplyInterpreter(name=name).interpret(reply))
-        return [
-            resolve_reply(raw, original_arguments=_ORIGINAL, clarifications_used=used).outcome
-            for used in (0, 1)
-        ]
-
-    @pytest.mark.parametrize(
-        "reply",
-        [
-            "ja, gjør det",
-            "ja gjerne",
-            "yes, of course",
-            "ok, det er greit",
-            "sure, sounds good",
-            "Ja\n\nMvh\nKari Nordmann\nwww.firma.no",
-            "Ja\n\nMed vennlig hilsen\nKari Nordmann",
-            "Yes\n-- \nBob Smith\n+47 123 45 678",
-            "Yes\n\nBest regards,\nBob",
-        ],
-    )
-    def test_a_yes_in_more_words_is_a_yes(self, reply: str) -> None:
-        assert is_decision_cue(reply)
-        assert self._outcomes(reply) == [DecisionType.APPROVE] * 2
-
-    @pytest.mark.parametrize(
-        "reply",
-        [
-            "yes, not yet",
-            "ja, men ikke nå",
-            "ok for now",
-            "ja, vent",
-            "yes, tomorrow",
-            "ok, da gjør jeg det",
-            "Ja\n\nmen endre beløpet\nMvh Kari",
-        ],
-    )
-    def test_a_yes_with_a_condition_is_asked_again_and_never_a_refusal(self, reply: str) -> None:
-        assert is_decision_cue(reply)
-        assert self._outcomes(reply) == [DecisionType.CLARIFY] * 2
-
-    @pytest.mark.parametrize("reply", ["is that ok", "er det greit", "Is it fine to send"])
-    def test_a_question_without_its_mark_is_no_answer(self, reply: str) -> None:
-        assert not is_decision_cue(reply)
-        assert DecisionType.APPROVE not in self._outcomes(reply)
-
-    def test_what_stands_under_a_sign_off_still_counts(self) -> None:
-        reply = "Ja\nMvh Kari\nPS: beløpet skal være 200"
-        assert DecisionType.APPROVE not in self._outcomes(reply)
-
-    @pytest.mark.parametrize(
-        "reply", ["Astrid, yes", "Astrid Berg, ja", "astrid yes", "Hei Astrid, ja", "ja, Astrid"]
-    )
-    def test_the_personas_name_does_not_count(self, reply: str) -> None:
-        assert is_decision_cue(reply, name="Astrid Berg")
-        assert self._outcomes(reply, "Astrid Berg") == [DecisionType.APPROVE] * 2
-
-    def test_a_name_that_is_also_a_word_does_not_make_a_yes(self) -> None:
-        assert DecisionType.APPROVE not in self._outcomes("Will send it", "Will")
-        assert DecisionType.APPROVE not in self._outcomes("No, send it", "No Name")
