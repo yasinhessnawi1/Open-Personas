@@ -16,7 +16,6 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 import pytest
-from _rate_limit import frozen
 from fastapi.testclient import TestClient
 from persona.backends import StreamChunk
 from persona.schema.conversation import ConversationMessage
@@ -106,8 +105,9 @@ def client(
         app.state.verify_token = _verify
         app.state.embedder = embedder
         app.state.build_conversation_loop = _build_loop
-        # The app's own Postgres limiter, its window frozen (R9-282).
-        app.state.rate_limiter = frozen(app.state.rate_limiter)
+        # Same Postgres store and limits, but every check reads one instant,
+        # so all four messages count in one window (R9-356).
+        app.state.rate_limiter = app.state.rate_limiter.with_clock(lambda: _HELD)
         # Drop the lifespan-installed TierRegistry so the persona-detail
         # capabilities surface doesn't lazily instantiate a real chat backend
         # (AuthenticationError("missing API key") on CI without ANTHROPIC_API_KEY).
