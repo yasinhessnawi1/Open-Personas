@@ -14,7 +14,7 @@ import {
   Trash2,
   Upload,
 } from "lucide-react";
-import { useTranslations } from "next-intl";
+import { useLocale, useTranslations } from "next-intl";
 import { useEffect, useMemo, useState } from "react";
 import { useAuth } from "@/auth";
 import { SkeletonBlock } from "@/components/patterns/loading";
@@ -528,6 +528,7 @@ function DocMeta({
   error?: boolean;
 }) {
   const t = useTranslations("artifacts");
+  const locale = useLocale();
   const Icon = typeIcon(item);
   const rows: [string, string][] = [
     [t("metaSize"), formatBytes(item.size_bytes)],
@@ -538,7 +539,7 @@ function DocMeta({
   if (item.metadata?.created_at)
     rows.push([
       t("metaCreated"),
-      new Date(item.metadata.created_at).toLocaleString(),
+      new Date(item.metadata.created_at).toLocaleString(locale),
     ]);
   return (
     <div className="flex flex-col items-center gap-4 px-6 py-10">

@@ -14,7 +14,7 @@
 
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { NextIntlClientProvider } from "next-intl";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import enMessages from "@/i18n/messages/en.json";
 // Resolves through the mock below (which spreads `...actual`) — the REAL
 // ScheduleApiError class, so `instanceof` checks in calendar-view.tsx hold.
@@ -36,6 +36,11 @@ const h = vi.hoisted(() => ({
   // re-render (an artifact of the test double, not of production code,
   // where Clerk's real useAuth() returns a stable function).
   getToken: vi.fn(async () => "test-token"),
+  search: "",
+}));
+
+vi.mock("next/navigation", () => ({
+  useSearchParams: () => new URLSearchParams(h.search),
 }));
 
 vi.mock("@/auth", () => ({
@@ -96,6 +101,48 @@ function renderCalendar(personaId?: string) {
     </NextIntlClientProvider>,
   );
 }
+
+describe("CalendarView: the way in from the command palette (R9-372)", () => {
+  const personas = [
+    { id: "mara", name: "Mara" },
+    { id: "astrid", name: "Astrid" },
+  ];
+  const page = () => (
+    <NextIntlClientProvider locale="en" messages={messages}>
+      <CalendarView personas={personas} />
+    </NextIntlClientProvider>
+  );
+  beforeEach(() => {
+    h.fetchOccurrences.mockReset().mockResolvedValue(resultWith("sched-1"));
+  });
+  afterEach(() => {
+    h.search = "";
+    window.history.replaceState(null, "", "/");
+  });
+  const locked = () => document.querySelector('[data-slot="locked-executor"]');
+
+  it("opens the create dialog for the persona in the address, and closes it for good", async () => {
+    h.search = "new=astrid";
+    window.history.replaceState(null, "", "/schedule?new=astrid");
+    const view = render(page());
+    await waitFor(() => expect(locked()).toHaveTextContent("Astrid"));
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(window.location.search).toBe("");
+    h.search = ""; // Next gives the new address to useSearchParams
+    view.rerender(page());
+    expect(locked()).toBeNull();
+  });
+
+  it("only shows the calendar for a persona that is not there", async () => {
+    h.search = "new=gone";
+    render(page());
+    expect(
+      await screen.findByRole("button", { name: "New routine" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+  });
+});
 
 describe("CalendarView — R9-024 persona scoping", () => {
   beforeEach(() => {
