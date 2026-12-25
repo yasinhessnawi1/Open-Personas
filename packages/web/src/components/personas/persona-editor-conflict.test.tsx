@@ -255,6 +255,13 @@ function grant(tool: string) {
     writeStringList(doc, "tools", [...readStringList(doc, "tools"), tool]);
 }
 
+function rename(name: string) {
+  return (doc: PersonaDoc) => ({
+    ...doc,
+    identity: { ...(doc.identity as object), name },
+  });
+}
+
 function renderEditor(
   props: Partial<React.ComponentProps<typeof PersonaEditor>> = {},
   loaded: PersonaDoc = DOC,
@@ -389,20 +396,36 @@ describe("PersonaEditor saves one at a time and follows what was stored (R9-359)
     expect(view.tools()).toBe("");
   });
 
-  it("d. adding a tool while another was granted elsewhere is a conflict: nothing sent, edits kept", async () => {
+  it("d. adding a tool while another was granted elsewhere stores and shows both", async () => {
     const server = standIn();
     server.elsewhere(grant("web_search"));
     const view = renderEditor();
 
     view.type("tools", "datetime");
 
+    await waitFor(() => expect(server.written).toHaveLength(1), LONG);
+    expect(server.stored().tools).toEqual(["datetime", "web_search"]);
+    await waitFor(() => expect(view.tools()).toBe("datetime,web_search"));
+    expect(view.queryByText(copy.conflictTitle)).not.toBeInTheDocument();
+    expect(view.onSaveStatus).toHaveBeenLastCalledWith("saved");
+  });
+
+  it("e. the same field changed on both sides is a conflict: nothing sent, edits kept", async () => {
+    const server = standIn();
+    server.elsewhere(rename("Astrid Elsewhere"));
+    const view = renderEditor();
+
+    view.type("name", "Astrid Here");
+
     expect(
       await view.findByText(copy.conflictTitle, {}, LONG),
     ).toBeInTheDocument();
     expect(server.written).toHaveLength(0);
     expect(server.bodies).toHaveLength(1);
-    expect(view.tools()).toBe("datetime");
-    expect(server.stored().tools).toEqual(["web_search"]);
+    expect(view.name()).toBe("Astrid Here");
+    expect(server.stored()).toMatchObject({
+      identity: { name: "Astrid Elsewhere" },
+    });
     expect(view.onSaveStatus).toHaveBeenLastCalledWith(
       "error",
       copy.conflictStatus,
@@ -527,10 +550,10 @@ describe("the conflict choice (R9-359)", () => {
 
   it("shows plain words that do not make reloading the only way, and takes focus after a press of Save", async () => {
     const server = standIn();
-    server.elsewhere(grant("web_search"));
+    server.elsewhere(rename("Astrid Elsewhere"));
     const view = renderEditor({ autosave: false });
 
-    view.type("tools", "datetime");
+    view.type("name", "Astrid Here");
     fireEvent.click(view.getByRole("button", { name: "Save" }));
     const title = await view.findByText(copy.conflictTitle, {}, LONG);
     const banner = title.closest('[role="alert"]') as HTMLElement;
@@ -543,62 +566,62 @@ describe("the conflict choice (R9-359)", () => {
 
   it("a conflict from an autosave leaves focus in the field being typed in", async () => {
     const server = standIn();
-    server.elsewhere(grant("web_search"));
+    server.elsewhere(rename("Astrid Elsewhere"));
     const view = renderEditor();
-    const tools = view.getByLabelText("tools") as HTMLInputElement;
-    tools.focus();
+    const name = view.getByLabelText("name") as HTMLInputElement;
+    name.focus();
 
-    view.type("tools", "datetime");
+    view.type("name", "Astrid Here");
     const title = await view.findByText(copy.conflictTitle, {}, LONG);
 
     expect(title.closest('[role="alert"]')).not.toBeNull();
     await settle();
-    expect(document.activeElement).toBe(tools);
+    expect(document.activeElement).toBe(name);
   });
 
   it("typing in a field while a pressed Save is in flight keeps focus there when the conflict appears", async () => {
     const server = standIn();
-    server.elsewhere(grant("web_search"));
+    server.elsewhere(rename("Astrid Elsewhere"));
     const release = server.hold(1);
     const view = renderEditor({ autosave: false });
 
-    view.type("tools", "datetime");
+    view.type("name", "Astrid Here");
     fireEvent.click(view.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(server.bodies).toHaveLength(1), LONG);
-    const name = view.getByLabelText("name") as HTMLInputElement;
-    name.focus();
-    view.type("name", "Astrid Typing");
+    const tools = view.getByLabelText("tools") as HTMLInputElement;
+    tools.focus();
+    view.type("tools", "web_search");
     release();
 
     await view.findByText(copy.conflictTitle, {}, LONG);
     await settle();
-    expect(document.activeElement).toBe(name);
+    expect(document.activeElement).toBe(tools);
   });
 
   it("goes away when a later save succeeds", async () => {
     const server = standIn();
-    server.elsewhere(grant("web_search"));
+    server.elsewhere(rename("Astrid Elsewhere"));
     const view = renderEditor();
 
-    view.type("tools", "datetime");
+    view.type("name", "Astrid Here");
     await view.findByText(copy.conflictTitle, {}, LONG);
     // Undoing the clashing change lets the next save through.
-    view.type("tools", "");
+    view.type("name", "Astrid");
 
     await waitFor(() => expect(server.written).toHaveLength(1), LONG);
     await waitFor(() =>
       expect(view.queryByText(copy.conflictTitle)).not.toBeInTheDocument(),
     );
-    expect(view.tools()).toBe("web_search");
+    expect(view.name()).toBe("Astrid Elsewhere");
     expect(view.onSaveStatus).toHaveBeenLastCalledWith("saved");
   });
 
   it("keep editing closes the message and leaves the edits as they are", async () => {
     const server = standIn();
-    server.elsewhere(grant("web_search"));
+    server.elsewhere(rename("Astrid Elsewhere"));
     const view = renderEditor();
 
-    view.type("tools", "datetime");
+    view.type("name", "Astrid Here");
     await view.findByText(copy.conflictTitle, {}, LONG);
     fireEvent.click(
       view.getByRole("button", { name: copy.conflictKeepEditing }),
@@ -607,16 +630,16 @@ describe("the conflict choice (R9-359)", () => {
     await waitFor(() =>
       expect(view.queryByText(copy.conflictTitle)).not.toBeInTheDocument(),
     );
-    expect(view.tools()).toBe("datetime");
+    expect(view.name()).toBe("Astrid Here");
   });
 
   it("reload calls the page's reload", async () => {
     const server = standIn();
-    server.elsewhere(grant("web_search"));
+    server.elsewhere(rename("Astrid Elsewhere"));
     const onReload = vi.fn();
     const view = renderEditor({ onReload });
 
-    view.type("tools", "datetime");
+    view.type("name", "Astrid Here");
     await view.findByText(copy.conflictTitle, {}, LONG);
     fireEvent.click(view.getByRole("button", { name: copy.conflictReload }));
     expect(onReload).toHaveBeenCalledTimes(1);
@@ -700,6 +723,7 @@ describe("a save that ends while the user typed (R9-359)", () => {
     expect(yamlToDoc(server.bodies[1].yaml).tools).toEqual([
       "calc",
       "web_search",
+      "file_read",
     ]);
     expect(server.stored().tools).toEqual(["calc", "web_search", "file_read"]);
     await settle();
@@ -751,19 +775,21 @@ describe("a save that ends while the user typed (R9-359)", () => {
 
   it("C. the undo typed during a save that ends in a conflict is sent and resolves it", async () => {
     const server = standIn();
-    server.elsewhere(grant("web_search"));
+    server.elsewhere(rename("Astrid Elsewhere"));
     const release = server.hold(1);
     const view = renderEditor();
 
-    view.type("tools", "datetime");
+    view.type("name", "Astrid Here");
     await waitFor(() => expect(server.bodies).toHaveLength(1), LONG);
-    view.type("tools", "");
+    view.type("name", "Astrid");
     await settle();
     release();
 
     await waitFor(() => expect(server.written).toHaveLength(1), LONG);
-    expect(server.stored().tools).toEqual(["web_search"]);
-    await waitFor(() => expect(view.tools()).toBe("web_search"), LONG);
+    expect(server.stored()).toMatchObject({
+      identity: { name: "Astrid Elsewhere" },
+    });
+    await waitFor(() => expect(view.name()).toBe("Astrid Elsewhere"), LONG);
     expect(view.queryByText(copy.conflictTitle)).not.toBeInTheDocument();
     await waitFor(() =>
       expect(view.onSaveStatus).toHaveBeenLastCalledWith("saved"),
