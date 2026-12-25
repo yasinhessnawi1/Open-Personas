@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo
 from persona.schedules import RecurrenceRule, Schedule, next_fire_after, quiet_hours_edge
 from persona.schedules.nextfire import localize_to_utc
 
-from persona_runtime.errors import ScheduleTimePassedError
+from persona_runtime.errors import ScheduleCountOnChangeError, ScheduleTimePassedError
 from persona_runtime.task_origination.reschedule import (
     RescheduleIntent,
     render_reschedule_echo,
@@ -63,7 +63,8 @@ def assemble_reschedule_echo(
 
     Raises :class:`~persona_runtime.errors.ScheduleParseError` when the new cadence is not
     representable (the loop declines honestly, the same boundary as create), and
-    :class:`~persona_runtime.errors.ScheduleTimePassedError` when it has no run after ``now``.
+    :class:`~persona_runtime.errors.ScheduleTimePassedError` when it has no run after ``now``, and
+    :class:`~persona_runtime.errors.ScheduleCountOnChangeError` for a number of runs.
     """
     if intent.skip_next:
         echo = f'Skip the next run of "{task_goal}"? The one after is unaffected.'
@@ -71,6 +72,11 @@ def assemble_reschedule_echo(
 
     if intent.recurrence_rrule is not None:
         parsed = parse_recurrence(intent.recurrence_rrule, timezone, phrase=intent.recurrence_rrule)
+        if parsed.recurrence is not None and parsed.recurrence.count is not None:
+            raise ScheduleCountOnChangeError(
+                "a changed schedule cannot be limited to a number of runs",
+                context={"human_terms": parsed.human_terms},
+            )
     else:
         assert intent.one_time_at is not None  # RESOLVED guarantees one change kind
         stated = str(intent.one_time_at)

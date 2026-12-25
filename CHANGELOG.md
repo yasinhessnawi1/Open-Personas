@@ -539,7 +539,11 @@ Per-spec entries are added by the close-out phase of each spec.
   that cannot be stored. The persona now asks you back with the new rhythm, and your yes
   stores it. A rhythm like "every 2 hours on weekdays" or "every 2 hours from 9 to 17"
   keeps its days and hours, for new tasks as well: it used to run around the clock, every
-  day. A limit that cannot be kept, such as "only in summer", is turned down.
+  day. A limit that cannot be kept, such as "only in summer", is turned down. The plan you
+  confirm names every minute it runs at and the true number of runs a day; it could say
+  "every hour" for a task that ran twice an hour. An end such as "until 10 July" is your
+  own day. "Every 2 hours, 5 times" for a task that is already set up is turned down with
+  the advice to name an end date: it was accepted and then never ran.
 - **"The answer above was delivered" survives a refresh and a dropped stream (R9-333).**
   When a web turn streams its whole answer and only saving it fails, the chat says the
   answer was delivered and offers no Retry, because a retry is a new turn and is charged

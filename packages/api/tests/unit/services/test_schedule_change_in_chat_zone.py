@@ -265,8 +265,8 @@ async def test_make_it_every_2_hours_is_asked_back_and_stored(
     assert (hour % 2, minute) == (0, 0)
 
 
-def _move_to_moment(engine: Engine, at: datetime) -> Schedule:
-    """The event of a confirmed move to one moment, as the turn hands it over; what is stored."""
+def _apply(engine: Engine, *, rrule: str | None = None, at: datetime | None = None) -> Schedule:
+    """The event of a confirmed change, as the turn hands it over; what is stored."""
     schedules = ScheduleStore(engine)
     TaskRescheduleService(
         task_reader=TaskStore(engine), schedule_store=schedules, engine=engine
@@ -275,8 +275,8 @@ def _move_to_moment(engine: Engine, at: datetime) -> Schedule:
             "owner_id": _OWNER,
             "task_id": _TASK,
             "timezone": _NEW_YORK,
-            "recurrence_rrule": None,
-            "one_time_at": at.isoformat(),
+            "recurrence_rrule": rrule,
+            "one_time_at": at.isoformat() if at is not None else None,
             "skip_next": False,
         }
     )
@@ -286,15 +286,25 @@ def _move_to_moment(engine: Engine, at: datetime) -> Schedule:
 def test_a_routine_is_not_replaced_by_a_moment_long_past(engine: Engine) -> None:
     before = ScheduleStore(engine).get(_OWNER, _SCHEDULE)
 
-    after = _move_to_moment(engine, datetime.now(UTC) - timedelta(hours=1))
+    after = _apply(engine, at=datetime.now(UTC) - timedelta(hours=1))
 
     assert after.recurrence == before.recurrence
     assert after.one_time_at is None
     assert after.next_fire_at == before.next_fire_at
 
 
+def test_a_number_of_runs_already_used_up_leaves_the_routine_as_it_was(engine: Engine) -> None:
+    # The task is from 1 July 2026, and an edit keeps that start: five runs are long gone.
+    before = ScheduleStore(engine).get(_OWNER, _SCHEDULE)
+
+    after = _apply(engine, rrule="FREQ=DAILY;BYHOUR=0,12;BYMINUTE=0;COUNT=5")
+
+    assert after.recurrence == before.recurrence
+    assert after.next_fire_at == before.next_fire_at
+
+
 def test_a_moment_that_passed_while_the_yes_was_saved_still_runs(engine: Engine) -> None:
-    after = _move_to_moment(engine, datetime.now(UTC) - timedelta(seconds=2))
+    after = _apply(engine, at=datetime.now(UTC) - timedelta(seconds=2))
 
     assert after.recurrence is None
     assert after.next_fire_at is not None

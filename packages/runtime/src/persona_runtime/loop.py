@@ -67,7 +67,11 @@ from persona_runtime.agentic.events import RunEvent
 from persona_runtime.ambiguity import DetectionContext, detect_ambiguity, should_ask
 from persona_runtime.cost import PricedRound, compute_turn_cost, price_rounds
 from persona_runtime.emotional import ConvertMode, FeelingTagConverter, convert_text
-from persona_runtime.errors import ScheduleParseError, ScheduleTimePassedError
+from persona_runtime.errors import (
+    ScheduleCountOnChangeError,
+    ScheduleParseError,
+    ScheduleTimePassedError,
+)
 from persona_runtime.graph_window import set_recent_window_from_messages
 from persona_runtime.initiative.verbs import (
     InitiativeVerb,
@@ -361,9 +365,22 @@ _RESCHEDULE_APPLIED_TEXT = "Done. I've moved it. The next run is at the new time
 _RESCHEDULE_PASSED_TEXT = (
     "That time has already passed, so nothing has changed. Ask me again with a later time."
 )
+_RESCHEDULE_COUNT_TEXT = (
+    "I can't limit a task that is already set up to a number of runs, so nothing has changed. "
+    "Ask me again with an end date instead."
+)
 _RESCHEDULE_DECLINE_TEXT = (
     "I couldn't set that cadence reliably. Want to try a fixed daily or weekly time instead?"
 )
+
+
+def _reschedule_refusal(exc: ScheduleParseError) -> str:
+    """What to say about a change that cannot be made: what is wrong, and what to ask instead."""
+    if isinstance(exc, ScheduleTimePassedError):
+        return _RESCHEDULE_PASSED_TEXT
+    if isinstance(exc, ScheduleCountOnChangeError):
+        return _RESCHEDULE_COUNT_TEXT
+    return _RESCHEDULE_DECLINE_TEXT
 
 
 def _pending_cancel_task_id(conversation: Conversation) -> str | None:
@@ -1140,11 +1157,7 @@ class ConversationLoop:
                                 now=now_re,
                             )
                         except ScheduleParseError as exc:
-                            decline = (
-                                _RESCHEDULE_PASSED_TEXT
-                                if isinstance(exc, ScheduleTimePassedError)
-                                else _RESCHEDULE_DECLINE_TEXT
-                            )
+                            decline = _reschedule_refusal(exc)
                             yield _text_chunk(decline)
                             conversation.messages.append(
                                 ConversationMessage(

@@ -217,6 +217,36 @@ def test_a_rhythm_below_a_day_keeps_the_days_and_hours_it_is_limited_to(
     assert parsed.human_terms == words
 
 
+def test_minutes_off_the_hour_are_all_in_the_words() -> None:
+    parsed = parse_recurrence("FREQ=MINUTELY;INTERVAL=30;BYMINUTE=15,45", "Europe/Oslo")
+    assert parsed.human_terms == (
+        "every hour at 15 and 45 minutes past, around the clock, 48 times a day, your time"
+    )
+
+
+@pytest.mark.parametrize(
+    ("said", "end"),
+    [
+        ("20260710T170000", datetime(2026, 7, 10, 21, 0, tzinfo=UTC)),
+        ("20260710", datetime(2026, 7, 11, 3, 59, 59, tzinfo=UTC)),
+        ("20260710T170000Z", datetime(2026, 7, 10, 17, 0, tzinfo=UTC)),
+    ],
+    ids=["a local time", "a day, to its end", "an instant"],
+)
+def test_an_end_without_a_zone_is_the_persons_own_time(said: str, end: datetime) -> None:
+    # It raised a ValueError nobody caught, and the chat turn failed.
+    parsed = parse_recurrence(f"FREQ=DAILY;BYHOUR=9;UNTIL={said}", "America/New_York")
+    assert parsed.recurrence is not None
+    assert parsed.recurrence.until == end
+    assert parsed.human_terms.endswith("(until 10 July 2026)")
+
+
+@pytest.mark.parametrize("said", ["20261340", "20260710T256000", "friday", "20260710T17"])
+def test_an_end_that_is_no_date_is_declined(said: str) -> None:
+    with pytest.raises(ScheduleParseError):
+        parse_recurrence(f"FREQ=HOURLY;INTERVAL=2;UNTIL={said}", "Europe/Oslo")
+
+
 def test_every_2_hours_on_weekdays_does_not_run_at_the_weekend() -> None:
     rule = parse_recurrence("FREQ=HOURLY;INTERVAL=2;BYDAY=MO,TU,WE,TH,FR", "UTC").recurrence
     friday_evening = datetime(2026, 7, 10, 21, 0, tzinfo=UTC)

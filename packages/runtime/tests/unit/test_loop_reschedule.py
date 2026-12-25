@@ -150,6 +150,21 @@ async def test_a_moment_that_has_passed_is_refused_and_nothing_waits_for_a_yes(
     assert [e for e in events if e.type == "task_rescheduled"] == []
 
 
+async def test_a_number_of_runs_is_refused_for_a_task_that_is_set_up() -> None:
+    # The runs are counted from the day the task was made: they were used up, and none came.
+    loop = _change_loop("FREQ=HOURLY;INTERVAL=2;COUNT=5", _Zones("Europe/Oslo"))
+    conversation = _conversation()
+
+    answer, events = await _turn(loop, conversation, "make it every 2 hours, 5 times")
+
+    assert answer == (
+        "I can't limit a task that is already set up to a number of runs, so nothing has "
+        "changed. Ask me again with an end date instead."
+    )
+    assert "reschedule_proposal" not in conversation.messages[-1].metadata
+    assert [e for e in events if e.type == "task_rescheduled"] == []
+
+
 async def test_a_yes_that_comes_after_the_moment_changes_nothing_and_says_so(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

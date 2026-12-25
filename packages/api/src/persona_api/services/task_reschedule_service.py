@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Protocol
 
 from persona.errors import ScheduleNotFoundError, ScheduleStateError, TaskNotFoundError
 from persona.logging import get_logger
-from persona.schedules import RecurrenceRule
+from persona.schedules import RecurrenceRule, next_fire_after
 
 from persona_api.schedules.reschedule import RescheduleActor, reschedule
 
@@ -113,16 +113,9 @@ class TaskRescheduleService:
             if isinstance(one_time_raw, str)
             else None
         )
-        if one_time is not None and one_time <= now:
-            # Stored as it is, it would have no next run, and a routine would be gone for good. The
-            # turn refuses a moment that has passed at the yes, so a fresh one passed in the
-            # seconds since and runs now, as agreed. An older one leaves the schedule alone.
-            if now - one_time > _YES_TO_SAVED:
-                _logger.warning(
-                    "reschedule to a moment that has passed; the schedule is left as it was",
-                    schedule_id=schedule_id,
-                )
-                return
+        if one_time is not None and timedelta(0) <= now - one_time <= _YES_TO_SAVED:
+            # The turn refuses a moment that has passed at the yes, so this one passed in the
+            # seconds since: it runs now, as agreed.
             one_time = now + timedelta(seconds=1)
         new_schedule: Schedule = current.model_copy(
             update={
@@ -132,6 +125,14 @@ class TaskRescheduleService:
                 "updated_at": now,
             }
         )
+        if next_fire_after(new_schedule, after=now) is None:
+            # Stored, it would never run again, and the routine it replaces would be gone. Counted
+            # from the schedule's own start, which an edit keeps.
+            _logger.warning(
+                "reschedule leaves no run to come; the schedule is left as it was",
+                schedule_id=schedule_id,
+            )
+            return
         reschedule(
             self._schedules,
             self._engine,

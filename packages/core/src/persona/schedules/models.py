@@ -255,14 +255,14 @@ class RecurrenceRule(BaseModel):
             return tuple(int(p) for p in raw.split(",")) if raw else ()
 
         until_raw = fields.get("UNTIL")
-        until = (
-            datetime.strptime(until_raw, "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
-            if until_raw
-            else None
-        )
         count_raw = fields.get("COUNT")
         byday = tuple(p for p in fields["BYDAY"].split(",")) if fields.get("BYDAY") else ()
         try:
+            until = (
+                datetime.strptime(until_raw, "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
+                if until_raw
+                else None
+            )
             return cls(
                 freq=RecurrenceFreq(raw_freq),
                 interval=int(fields.get("INTERVAL", "1")),

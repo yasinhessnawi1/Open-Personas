@@ -21,6 +21,7 @@ from persona.errors import PersonaError
 __all__ = [
     "InvalidQuestionAnswerError",
     "InvalidSubscriptionModeError",
+    "ScheduleCountOnChangeError",
     "ScheduleParseError",
     "ScheduleTimePassedError",
     "TierNotConfiguredError",
@@ -57,6 +58,14 @@ class ScheduleParseError(PersonaError):
     declines plainly and offers an alternative rather than silently approximating a fuzzy
     intent. ``context`` carries the offending phrase and, where known, a suggested
     ``alternative`` the decline message can offer.
+    """
+
+
+class ScheduleCountOnChangeError(ScheduleParseError):
+    """A change asks for a number of runs, which an existing schedule cannot hold.
+
+    A changed schedule keeps its start, so the runs are counted from the day it was made: "every
+    2 hours, 5 times" on a month-old task would be used up already and never run.
     """
 
 

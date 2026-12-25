@@ -14,17 +14,16 @@ and the echo are both pure and testable.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import re
+from datetime import datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from persona.errors import InvalidRecurrenceRuleError
 from persona.schedules import RecurrenceRule, render_human_terms
+from persona.schedules.nextfire import localize_to_utc
 
 from persona_runtime.errors import ScheduleParseError
 from persona_runtime.task_origination.draft import ParsedSchedule
-
-if TYPE_CHECKING:
-    from datetime import datetime
 
 __all__ = [
     "parse_one_time",
@@ -204,6 +203,27 @@ def _normalize_subdaily(rrule: str, *, phrase: str) -> str:
     raise _unrepresentable(rrule, phrase, _HOUR_ALTERNATIVE)
 
 
+#: An end without a zone: a date with a time, or a date alone.
+_LOCAL_UNTIL = re.compile(r"UNTIL=(\d{8})(T\d{6})?(?=;|$)", re.IGNORECASE)
+
+
+def _until_in_utc(rrule: str, zone: ZoneInfo, *, phrase: str) -> str:
+    """Write an end said without a zone as the instant it is in ``zone``.
+
+    A stored end is in UTC. A model often leaves the zone out, and then means the person's own
+    clock, as for every other time here. A date alone includes that whole day.
+    """
+    found = _LOCAL_UNTIL.search(rrule)
+    if found is None:
+        return rrule
+    try:
+        end = datetime.strptime(found[1] + (found[2] or "T235959").upper(), "%Y%m%dT%H%M%S")  # noqa: DTZ007 - localized below
+    except ValueError as exc:
+        raise _unrepresentable(rrule, phrase) from exc
+    stored = f"UNTIL={localize_to_utc(end, zone):%Y%m%dT%H%M%SZ}"
+    return rrule[: found.start()] + stored + rrule[found.end() :]
+
+
 def parse_recurrence(rrule: str, timezone: str, *, phrase: str = "") -> ParsedSchedule:
     """Validate an RFC-5545 RRULE candidate into a :class:`ParsedSchedule`.
 
@@ -219,11 +239,11 @@ def parse_recurrence(rrule: str, timezone: str, *, phrase: str = "") -> ParsedSc
         ScheduleParseError: The candidate is not a representable rule, or the timezone is
             unknown — the persona declines and offers a fixed alternative (parse-honesty).
     """
-    validate_timezone(timezone, phrase=phrase)
+    zone = validate_timezone(timezone, phrase=phrase)
     # R4 (BUG A): a sub-daily candidate ("every 15 minutes" → FREQ=MINUTELY;INTERVAL=15)
     # is normalized to its A1-expressible pinned-DAILY wall-clock grid when the interval
     # divides the clock; a non-divisor declines honestly with the nearest cadences.
-    normalized = _normalize_subdaily(rrule, phrase=phrase)
+    normalized = _until_in_utc(_normalize_subdaily(rrule, phrase=phrase), zone, phrase=phrase)
     try:
         rule = RecurrenceRule.from_rrule_string(normalized)
     except InvalidRecurrenceRuleError as exc:
