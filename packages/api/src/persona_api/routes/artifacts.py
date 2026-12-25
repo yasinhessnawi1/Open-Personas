@@ -17,7 +17,7 @@ alongside the UI delete flow.
 
 from __future__ import annotations
 
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -32,9 +32,10 @@ from persona_api.schemas import (
     ArtifactListResponse,
     ArtifactMetadataView,
 )
-from persona_api.services import persona_service
+from persona_api.services import document_service, persona_service
 from persona_api.services.artifact_metadata import (
     SIDECAR_SUFFIX,
+    SPEC_14_SIDECAR_SUFFIX,
     WorkspaceArtifactMetadata,
     is_any_sidecar,
 )
@@ -191,10 +192,25 @@ async def list_artifacts(
     # Built through the one door for persona keys, ending at the persona's folder.
     strip = persona_prefix(user.id, persona_id)
 
+    # The copy of an attached document that is staged for the file tools is left out: the
+    # document itself is in the list. Read once per conversation.
+    copies: dict[str, dict[str, str]] = {}
     candidates: list[tuple[str, WorkspaceArtifactMetadata | None, int]] = []
     for obj in file_storage.list(strip):
         if is_any_sidecar(Path(obj.key)):
             continue
+        ref = obj.key[len(strip) :] if obj.key.startswith(strip) else obj.key
+        staged_in = _staging_conversation(ref)
+        if staged_in is not None:
+            if staged_in not in copies:
+                copies[staged_in] = document_service.staged_copies(
+                    file_storage=file_storage,
+                    owner_id=user.id,
+                    persona_id=persona_id,
+                    conversation_id=staged_in,
+                )
+            if ref in copies[staged_in]:
+                continue
         try:
             meta = read_sidecar(file_storage, obj.key)
         except PersonaError as exc:  # pragma: no cover — defence-in-depth
@@ -207,7 +223,6 @@ async def list_artifacts(
                 "artifact metadata malformed",
                 context={"reason": "invalid", "ref": obj.key[:120]},
             ) from exc
-        ref = obj.key[len(strip) :] if obj.key.startswith(strip) else obj.key
         candidates.append((ref, meta, obj.size))
 
     filtered = [
@@ -243,6 +258,42 @@ async def list_artifacts(
         offset=offset,
         items=items,
     )
+
+
+def _staging_conversation(ref: str) -> str | None:
+    """The conversation whose documents are staged in the folder of ``ref``, if it is one.
+
+    ``uploads/<id>/<name>``: see :func:`document_service.staged_document_path`.
+    """
+    parts = ref.split("/")
+    return parts[1] if len(parts) == 3 and parts[0] == "uploads" else None
+
+
+def _attached_document(
+    file_storage: FileStorage, *, owner_id: str, persona_id: str, ref: str
+) -> tuple[str, str] | None:
+    """``(conversation_id, doc_ref)`` if ``ref`` is a file of an attached document.
+
+    Either its own, ``conversations/<id>/documents/<doc_ref><ext>`` (its sidecar tells it from
+    any other file in that folder, such as a page image), or the copy staged for the file tools.
+    """
+    staged_in = _staging_conversation(ref)
+    if staged_in is not None:
+        doc_ref = document_service.staged_copies(
+            file_storage=file_storage,
+            owner_id=owner_id,
+            persona_id=persona_id,
+            conversation_id=staged_in,
+        ).get(ref)
+        return None if doc_ref is None else (staged_in, doc_ref)
+    parts = ref.split("/")
+    if len(parts) != 4 or parts[0] != "conversations":
+        return None
+    if parts[2] != document_service.DOCUMENT_DIR_NAME:
+        return None
+    if not file_storage.exists(artifact_key(owner_id, persona_id, ref) + SPEC_14_SIDECAR_SUFFIX):
+        return None
+    return parts[1], PurePosixPath(parts[3]).stem
 
 
 @router.delete(
@@ -286,6 +337,23 @@ async def delete_artifact(
             "artifact not found",
             context={"reason": "not_found", "ref": ref[:120]},
         )
+
+    # An attached document is more than its bytes (text chunks, page images, the file tools'
+    # copy), so it goes through the document removal, also when the copy is what was named:
+    # on its own the copy would be staged again at the next message.
+    document = _attached_document(file_storage, owner_id=user.id, persona_id=persona_id, ref=ref)
+    if document is not None:
+        conversation_id, doc_ref = document
+        document_service.remove_document(
+            file_storage=file_storage,
+            owner_id=user.id,
+            persona_id=persona_id,
+            conversation_id=conversation_id,
+            doc_ref=doc_ref,
+            document_store=request.app.state.build_document_store(),
+            workspace_root=getattr(request.app.state, "workspace_root", None),
+        )
+        return
 
     # Bytes-first per the atomicity invariant (D-F5-X-artifact-delete-shape).
     try:

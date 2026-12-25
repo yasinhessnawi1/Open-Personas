@@ -49,13 +49,7 @@ export function ConversationDocumentList({
           filename={doc.filename}
           format={doc.format}
           sizeBytes={doc.size_bytes ?? null}
-          strategy={
-            // DocumentChip narrows to the 3-public-strategy union (the
-            // `_REQUIRED` variant never persists on a DocumentRef per
-            // exploration.md X-F3-1 — document_service rasterises before
-            // writing the sidecar).
-            doc.strategy as "whole_inject" | "retrieval" | "vision_handoff"
-          }
+          pagesWithoutText={doc.pages_without_text}
           onRemove={onRemove}
         />
       ))}

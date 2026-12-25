@@ -4,43 +4,27 @@ Uses ``pypdf>=7.4,<8`` (D-14-2; R-14-1 lean: BSD-3, 0 transitives). Gated
 behind the ``[documents]`` extra (D-14-X-documents-extra); lazy-imported
 inside :func:`parse_pdf` so the package imports cleanly without the extra.
 
-**This module implements the text-extraction path only.** The scanned-PDF
-→ vision handoff (criterion #7) is T21's substance, sequenced LAST in
-Phase 5 and gated on Spec 13's `ImageContent` + per-provider vision
-serialisers + router pre-filter. At T10 (this task), the no-text-layer
-heuristic is wired and the :attr:`ParseResult.needs_vision_handoff`
-boolean is set so T21's vision-handoff wiring is a clean drop-in. Until
-T21 lands, the document service (T13) reads ``needs_vision_handoff=True``
-and returns a clean *"scanned PDF — vision support not yet wired in this
-build"* error to the user — the Spec 13 fail-loud discipline applied at
-Spec 14's interim state, not silently degraded into empty text.
+**Pages without text** (D-14-2). A scan is a picture of a page, with no text in
+it to read. A page counts as one when it has no text at all, or fewer characters
+than a threshold beside a picture: the stamp of a scanner, a page number, the
+title of a chart. The threshold is 50 characters, and
+``PERSONA_DOC_PDF_NO_TEXT_LAYER_THRESHOLD`` changes it. A few words without a
+picture are a short page, and count as text.
 
-No-text-layer detection (D-14-2):
+- All pages are without text: the PDF is a scan and is refused.
+- Some are: the text of the others is read, and
+  :attr:`~persona.documents.parsers.ParseResult.pages_without_text` names them, so
+  that nobody takes that text for the whole document.
 
-The heuristic is *coverage* — extracted-text characters per page. The lean
-value (conservative, tolerates extraction noise without false-positive
-routing to expensive vision):
+Fail-safe handling, always as a
+:class:`~persona.documents.errors.CorruptDocumentError`:
 
-    extracted_chars / page_count < NO_TEXT_LAYER_THRESHOLD
+- Genuinely-corrupt PDFs (``PyPdfError`` / ``EmptyFileError``).
+- Encrypted PDFs without a passphrase, with ``reason="encrypted"``.
+- PDFs without a page that can be read, with ``reason="unreadable"``.
+- Scans, with ``reason="scan"``.
 
-with ``NO_TEXT_LAYER_THRESHOLD = 50``. A scanned page yields 0–5 chars
-under ``pypdf``; a born-digital page rarely produces under 50 even on
-sparse content. The threshold is overridable via
-``PERSONA_DOC_PDF_NO_TEXT_LAYER_THRESHOLD`` for operators tuning the
-sensitivity.
-
-Fail-safe handling:
-
-- Genuinely-corrupt PDFs (``PyPdfError`` / ``EmptyFileError``) →
-  :class:`~persona.documents.errors.CorruptDocumentError` at the adapter
-  boundary.
-- Encrypted PDFs without a passphrase →
-  :class:`~persona.documents.errors.CorruptDocumentError` with
-  ``reason="encrypted"``.
-- A successfully-opened PDF below the no-text-layer threshold becomes a
-  ``ParseResult`` with empty/minimal sections, ``needs_vision_handoff=True``,
-  and :data:`FLAG_NO_TEXT_LAYER` set. NO exception — the vision path
-  (T21) takes over.
+A ``MemoryError`` is passed on: the file takes too much to read, and is not damaged.
 """
 
 from __future__ import annotations
@@ -48,16 +32,12 @@ from __future__ import annotations
 import os
 from typing import TYPE_CHECKING, Any
 
-from persona.documents.chunker import DocumentSection
 from persona.documents.errors import (
     CorruptDocumentError,
     MissingDependencyError,
 )
-from persona.documents.parsers import (
-    FLAG_NO_TEXT_LAYER,
-    FLAG_PARTIAL_EXTRACTION,
-    ParseResult,
-)
+from persona.documents.parsers import FLAG_PARTIAL_EXTRACTION, ParseResult
+from persona.schema.documents import DocumentSection
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -69,16 +49,20 @@ __all__ = [
     "resolve_no_text_layer_threshold",
 ]
 
-#: Default no-text-layer detection threshold per D-14-2 (chars per page).
+#: The most characters a page has beside a picture and still counts as one without
+#: text (D-14-2).
 DEFAULT_NO_TEXT_LAYER_THRESHOLD: int = 50
 
 #: Operator env override for the threshold.
 NO_TEXT_LAYER_THRESHOLD_ENV_VAR: str = "PERSONA_DOC_PDF_NO_TEXT_LAYER_THRESHOLD"
 
-#: Minimum sensible value (under this, every PDF would route to vision).
+#: Minimum sensible value (then only an empty page counts as one without text).
 _THRESHOLD_MIN: int = 1
 #: Maximum sensible value (above this, we'd false-positive on real text PDFs).
 _THRESHOLD_MAX: int = 5000
+
+#: The most ranges of pages that :attr:`ParseResult.pages_without_text` names.
+MAX_PAGE_RANGES: int = 20
 
 
 def _import_pypdf() -> Any:  # noqa: ANN401
@@ -122,15 +106,14 @@ def parse_pdf(path: Path) -> ParseResult:
     Returns:
         :class:`ParseResult` carrying one :class:`DocumentSection` per page
         (with the page number stamped via :attr:`DocumentSection.page`).
-        :attr:`ParseResult.page_count` is the total page count.
-        :attr:`ParseResult.needs_vision_handoff` is ``True`` when the
-        no-text-layer heuristic fires; T21 reads this to dispatch to the
-        vision path.
+        :attr:`ParseResult.page_count` is the total page count, and
+        :attr:`ParseResult.pages_without_text` says which of them are not
+        in the sections.
 
     Raises:
         MissingDependencyError: ``pypdf`` is not installed.
         CorruptDocumentError: The file isn't a valid PDF, is encrypted
-            without a passphrase, or is otherwise unreadable.
+            without a passphrase, is a scan, or is otherwise unreadable.
     """
     pypdf = _import_pypdf()
     size_bytes = path.stat().st_size
@@ -144,6 +127,8 @@ def parse_pdf(path: Path) -> ParseResult:
 
     try:
         reader = pypdf.PdfReader(str(path))
+    except MemoryError:
+        raise
     except Exception as exc:  # noqa: BLE001 — adapter-boundary catch
         reason = _classify_open_failure(exc)
         raise CorruptDocumentError(
@@ -156,6 +141,8 @@ def parse_pdf(path: Path) -> ParseResult:
         # to-read" PDFs); on failure, surface as encrypted.
         try:
             decrypted_ok = reader.decrypt("") not in (0,)  # 0 = failure
+        except MemoryError:
+            raise
         except Exception:  # noqa: BLE001
             decrypted_ok = False
         if not decrypted_ok:
@@ -168,25 +155,40 @@ def parse_pdf(path: Path) -> ParseResult:
                 },
             )
 
-    sections, total_chars, page_errors = _extract_pages(reader)
-    page_count = len(reader.pages)
+    try:
+        page_count = len(reader.pages)
+    except MemoryError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise CorruptDocumentError(
+            "could not read the pages of the PDF",
+            context={"format": "pdf", "reason": "unreadable", "filename": filename},
+        ) from exc
+    if page_count == 0:
+        raise CorruptDocumentError(
+            "PDF has no pages",
+            context={"format": "pdf", "reason": "no_pages", "filename": filename},
+        )
 
-    threshold = resolve_no_text_layer_threshold()
-    coverage = (total_chars / page_count) if page_count > 0 else 0.0
-    no_text_layer = coverage < threshold
-
-    flags: list[str] = []
-    if no_text_layer:
-        flags.append(FLAG_NO_TEXT_LAYER)
-    if page_errors > 0:
-        flags.append(FLAG_PARTIAL_EXTRACTION)
+    sections, without_text, page_errors = _extract_pages(reader)
+    if page_errors == page_count:
+        raise CorruptDocumentError(
+            "no page of the PDF could be read",
+            context={"format": "pdf", "reason": "unreadable", "filename": filename},
+        )
+    if len(without_text) == page_count:
+        raise CorruptDocumentError(
+            "This PDF is a scan, so there is no text in it to read. Attach a version with "
+            "text, or pictures of the pages you need.",
+            context={"format": "pdf", "reason": "scan", "filename": filename},
+        )
 
     return ParseResult(
         sections=tuple(sections),
-        flags=tuple(flags),
+        flags=(FLAG_PARTIAL_EXTRACTION,) if page_errors > 0 else (),
         page_count=page_count,
         size_bytes=size_bytes,
-        needs_vision_handoff=no_text_layer,
+        pages_without_text=_page_ranges(without_text) or None,
     )
 
 
@@ -200,28 +202,64 @@ def _classify_open_failure(exc: BaseException) -> str:
     return "unknown"
 
 
-def _extract_pages(reader: Any) -> tuple[list[DocumentSection], int, int]:  # noqa: ANN401
+def _storable(text: str) -> str:
+    """``text`` as UTF-8 and Postgres can store it.
+
+    The fonts of a PDF say which characters its glyphs are. They can name NUL, and one half
+    of a character that has two; halves that belong together become their character.
+    """
+    joined = text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+    return joined.replace("\x00", "")
+
+
+def _extract_pages(reader: Any) -> tuple[list[DocumentSection], list[int], int]:  # noqa: ANN401
     """Extract text from each page.
 
-    Returns ``(sections, total_chars, error_count)`` — ``sections`` is one
-    :class:`DocumentSection` per non-empty page; ``total_chars`` is the
-    summed char count across pages for the no-text-layer heuristic;
+    Returns ``(sections, without_text, error_count)``: ``sections`` is one
+    :class:`DocumentSection` per non-empty page; ``without_text`` has the
+    numbers of the pages without text, as the module describes them;
     ``error_count`` is the number of pages that raised during extraction
     (each treated as zero text contribution; not a crash).
     """
+    threshold = resolve_no_text_layer_threshold()
     sections: list[DocumentSection] = []
-    total_chars = 0
+    without_text: list[int] = []
     error_count = 0
 
     for page_index, page in enumerate(reader.pages, start=1):
         try:
             page_text = page.extract_text() or ""
+        except MemoryError:
+            raise
         except Exception:  # noqa: BLE001 — adapter-boundary catch
             page_text = ""
             error_count += 1
-        cleaned = page_text.strip()
-        total_chars += len(cleaned)
+        cleaned = _storable(page_text).strip()
         if cleaned:
             sections.append(DocumentSection(text=cleaned, page=page_index))
+        if not cleaned or (len(cleaned) < threshold and _has_picture(page)):
+            without_text.append(page_index)
 
-    return sections, total_chars, error_count
+    return sections, without_text, error_count
+
+
+def _has_picture(page: Any) -> bool:  # noqa: ANN401
+    """Whether ``page`` has a picture on it, or cannot say. No picture is decoded."""
+    try:
+        return len(page.images) > 0
+    except MemoryError:
+        raise
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _page_ranges(numbers: list[int]) -> str:
+    """``[2, 5, 6, 7]`` as ``2, 5-7``. After :data:`MAX_PAGE_RANGES` it ends in ``...``."""
+    ranges: list[list[int]] = []
+    for number in numbers:
+        if ranges and ranges[-1][-1] == number - 1:
+            ranges[-1][1:] = [number]
+        else:
+            ranges.append([number])
+    shown = ["-".join(map(str, ends)) for ends in ranges[:MAX_PAGE_RANGES]]
+    return ", ".join([*shown, "..."] if len(ranges) > MAX_PAGE_RANGES else shown)

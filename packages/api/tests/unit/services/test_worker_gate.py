@@ -13,16 +13,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import pytest
 from loguru import logger
+from persona.errors import BackgroundWorkUnavailableError
 from persona.jobs.worker_presence import (
     APPROVAL_DONE_NO_LIVE_WORKER_NOTE,
     DECLINE_KEPT_NO_LIVE_WORKER_NOTE,
     NO_LIVE_WORKER_NOTE,
     PRESENCE_FRESHNESS_SECONDS,
     SEEN_RECENTLY_SQL,
+    SQLITE_NO_WORKER_NOTE,
 )
 from persona_api.services.worker_gate import (
     APPROVAL_DONE_NO_LIVE_WORKER,
@@ -32,6 +35,7 @@ from persona_api.services.worker_gate import (
     no_live_worker_refusal,
     queued_leg_gate,
     queued_leg_note,
+    require_worker_database,
     worker_gate,
 )
 from persona_api.tasks.handler import TASK_LEG_JOB_TYPE
@@ -75,6 +79,7 @@ class _Conn:
 
 @dataclass
 class _Engine:
+    dialect: ClassVar[SimpleNamespace] = SimpleNamespace(name="postgresql")
     live: frozenset[str] = frozenset()
     error: Exception | None = None
     asked: list[dict[str, Any]] = field(default_factory=list)
@@ -132,6 +137,45 @@ def test_a_gate_asks_only_when_called() -> None:
     assert engine.asked == []
     assert gate() is None
     assert len(engine.asked) == 1
+
+
+# --- R9-469: SQLite, where no worker can ever run ------------------------------------------
+
+
+class _SqliteEngine:
+    """Has no ``begin``: a query here would fail the test."""
+
+    dialect = SimpleNamespace(name="sqlite")
+
+
+@pytest.mark.parametrize("work", [TASK_LEG_WORK, SCHEDULED_TASK_WORK])
+def test_on_sqlite_every_gate_names_the_database_to_use(
+    work: tuple[str, ...], warnings: list[str]
+) -> None:
+    assert worker_gate(_SqliteEngine(), work)() == SQLITE_NO_WORKER_NOTE  # type: ignore[arg-type]
+    assert warnings == [], "nothing is broken, so nothing to warn the operator about"
+
+
+def test_on_sqlite_an_approval_is_told_that_the_task_waits() -> None:
+    assert queued_leg_note(_SqliteEngine()) == APPROVAL_DONE_NO_LIVE_WORKER  # type: ignore[arg-type]
+
+
+def test_a_route_refuses_on_sqlite_and_never_asks_on_postgres() -> None:
+    with pytest.raises(BackgroundWorkUnavailableError) as refused:
+        require_worker_database(_SqliteEngine(), TASK_LEG_WORK)  # type: ignore[arg-type]
+    assert refused.value.message == SQLITE_NO_WORKER_NOTE
+
+    no_worker = _Engine(live=frozenset())
+    require_worker_database(no_worker, TASK_LEG_WORK)  # type: ignore[arg-type]
+    assert no_worker.asked == []
+
+
+def test_the_sqlite_sentence_says_what_to_do() -> None:
+    assert "Postgres" in SQLITE_NO_WORKER_NOTE
+    assert "PERSONA_COMMUNITY_DB_MODE=auto" in SQLITE_NO_WORKER_NOTE
+    assert "later" not in SQLITE_NO_WORKER_NOTE, "waiting never helps there"
+    assert chr(0x2014) not in SQLITE_NO_WORKER_NOTE
+    assert chr(0x2013) not in SQLITE_NO_WORKER_NOTE
 
 
 # --- R9-358: an approval carried out while no worker runs task legs ------------------------

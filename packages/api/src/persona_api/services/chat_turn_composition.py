@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 from persona.billing import BillingConfig
 
 from persona_api.background.chat_turn_worker import ChatTurnRegistry
+from persona_api.jobs.queue import upkeep_queue
 
 if TYPE_CHECKING:
     from sqlalchemy import Engine
@@ -72,7 +73,8 @@ def build_chat_turn_registry(
         gateway: The Stripe gateway for Pro auto-top-up (``build_stripe_gateway``);
             ``None`` when billing is not active.
         job_queue: The durable queue for the off-critical-path synthesis enqueue
-            at the turn boundary (Spec K2 T8d); ``None`` makes it a no-op.
+            at the turn boundary (Spec K2 T8d); ``None`` makes it a no-op, and so does a
+            queue no worker can take from (SQLite, R9-469).
         origination_service: Worker side of the A4 task-contract flow.
         task_steering_service: Worker side of the A4 steering verbs.
         task_reschedule_service: Worker side of the A8 reschedule verb.
@@ -107,7 +109,7 @@ def build_chat_turn_registry(
         # Spec M3 (T1b): the shared credit formula config (PERSONA_CREDIT_MARKUP,
         # default 1.0 → byte-identical charge; chat carries no per-call infra).
         billing_config=BillingConfig(),
-        job_queue=job_queue,
+        job_queue=upkeep_queue(job_queue),
         origination_service=origination_service,
         task_steering_service=task_steering_service,
         task_reschedule_service=task_reschedule_service,

@@ -56,6 +56,10 @@ mirrors only the `persona-web`-touching surface.
   fails, `ApprovalsInbox` reads the approval again. It shows what the record says, says
   "That didn't go through" only while the approval still waits, and says that it cannot
   tell when the record cannot be read either.
+- **A task or file that cannot start says why (R9-469).** On a self-hosted SQLite install no
+  worker runs background jobs. The New task dialog and Turn into file now show the API's own
+  sentence, and the dialog keeps what you typed. So do the New routine dialog and a task for
+  later (R9-476), and a refused reply to a task stays in its box.
 
 ---
 

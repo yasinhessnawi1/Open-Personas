@@ -205,6 +205,24 @@ describe("CreateReminderDialog", () => {
     expect(retimed.pattern?.minute).toBe(0);
   });
 
+  it.each([
+    ["background_work_unavailable", "Background work needs Postgres."],
+    ["internal_error", messages.schedule.create.createFailed],
+  ])("a create refused with %s says: %s (R9-476)", async (code, shown) => {
+    client.createSchedule.mockRejectedValueOnce(
+      Object.assign(new Error("Background work needs Postgres."), { code }),
+    );
+    const { onCreated } = makeDialog();
+    await fillRequired();
+    fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm" }));
+    expect(await screen.findByText(shown)).toBeInTheDocument();
+    expect(onCreated).not.toHaveBeenCalled();
+    expect(screen.getByLabelText(/what should i do for you/i)).toHaveValue(
+      "send me a morning brief",
+    );
+  });
+
   it("invalidates the preview when the cadence changes (confirm only a fresh echo)", async () => {
     makeDialog();
     await fillRequired();
