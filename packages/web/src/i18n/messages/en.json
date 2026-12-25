@@ -137,6 +137,7 @@
       "actionOpen": "Open {name}",
       "actionEdit": "Edit {name}",
       "actionFiles": "{name}'s files",
+      "actionRoutine": "New routine for {name}",
       "newRoutine": "New routine",
       "footerNavigate": "navigate",
       "footerOpen": "open",

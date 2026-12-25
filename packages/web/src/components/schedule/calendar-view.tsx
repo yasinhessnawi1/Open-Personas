@@ -18,6 +18,7 @@
  */
 
 import { ChevronRight, Info } from "lucide-react";
+import { useSearchParams } from "next/navigation";
 import { useTranslations } from "next-intl";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useAuth } from "@/auth";
@@ -117,6 +118,9 @@ export function CalendarView({
   const [error, setError] = useState<string | null>(null);
   const [editing, setEditing] = useState<Occurrence | null>(null);
   const [creating, setCreating] = useState(false);
+  // R9-372: `/schedule?new=<persona id>` opens the create dialog for that persona.
+  const newFor = useSearchParams().get("new");
+  const newForPersona = personas.find((p) => p.id === newFor);
   const [view, setView] = useState<View>("agenda");
   const createTz = defaultTimezone || DISPLAY_TZ;
 
@@ -147,6 +151,11 @@ export function CalendarView({
   const hist = historyByDay(data.history, DISPLAY_TZ);
   const today = dayKey(from.toISOString(), DISPLAY_TZ);
   const panel = variant === "panel";
+  const closeCreate = () => {
+    setCreating(false);
+    // Next follows this, so the dialog closes and a reload does not reopen it.
+    if (newFor) window.history.replaceState(null, "", "/schedule");
+  };
   const nameOf = (id: string | null) =>
     !panel && id ? (personas.find((p) => p.id === id)?.name ?? null) : null;
 
@@ -302,13 +311,15 @@ export function CalendarView({
         />
       )}
 
-      {creating && (
+      {(creating || newForPersona) && (
         <CreateReminderDialog
+          key={newForPersona?.id}
           personas={personas}
+          lockedPersona={newForPersona}
           defaultTimezone={createTz}
-          onClose={() => setCreating(false)}
+          onClose={closeCreate}
           onCreated={async () => {
-            setCreating(false);
+            closeCreate();
             await load(); // the new occurrence appears immediately — same engine read
             // R9-012: the shared sidebar-refresh seam — the Schedule badge
             // re-resolves server-side (soft refresh; calendar state preserved).
