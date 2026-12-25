@@ -404,6 +404,7 @@ class VoiceModelReplyProducer:
                 )
             yield _Speech(safety_verdict.completion.voice_text, scripted=True)
             return
+        in_distress = safety_verdict.action is not InterceptAction.NONE
 
         # A9 (A9-D-1/D-5/D-7): the voice task-origination gate — placed HERE, strictly AFTER the
         # R1-hard safety bypass (a crisis turn returned above; origination is never consulted —
@@ -422,6 +423,10 @@ class VoiceModelReplyProducer:
             # would spend a paid call and echo the narration back as a new task. It skips the
             # gate and only lapses a pending proposal, then generates as an ordinary turn.
             gate.note_synthetic_turn()
+        elif gate is not None and in_distress:
+            # A person in distress is answered by the model, with the care directive below. Never
+            # by a scheduling question, also not by the one the gate asks when its judge fails.
+            gate.hold_in_distress()
         elif gate is not None:
             # Fail-soft (T10): a gate failure (a keyless/over-budget judge that escapes the
             # recognizer's own ask-once degrade, or any bug) must degrade to TODAY's clean call —
@@ -580,11 +585,11 @@ class VoiceModelReplyProducer:
         # claimed-but-not-created hit, the honest correction is spoken as the stream tail — so it is
         # HEARD, and the unified-memory recorder folds it into episodic on commit (the graph can
         # never mint a confabulated "I scheduled it" fact from a non-delegated voice turn).
-        correction = self._schedule_claim_correction("".join(spoken_out))
+        correction = self._schedule_claim_correction("".join(spoken_out), offer=not in_distress)
         if correction is not None:
             yield _Speech(correction, scripted=True)
 
-    def _schedule_claim_correction(self, reply_text: str) -> str | None:
+    def _schedule_claim_correction(self, reply_text: str, *, offer: bool) -> str | None:
         """The honest correction if this non-delegated reply falsely claims a schedule (A9-D-6).
 
         Reuses A10's ``detect_schedule_claim`` / ``render_schedule_correction`` verbatim (one
@@ -599,7 +604,7 @@ class VoiceModelReplyProducer:
             matched=signal.matched,
             version=SCHEDULE_CLAIM_LEXICON_VERSION,
         )
-        return f"\n\n{render_schedule_correction()}"
+        return f"\n\n{render_schedule_correction(offer=offer)}"
 
     async def _handle_tool_call(
         self,

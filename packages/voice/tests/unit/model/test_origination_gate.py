@@ -309,3 +309,39 @@ async def test_confirm_still_wins_over_amendment_at_the_round_limit() -> None:
     gate.note_spoken_turn_committed(truncated=False)
     confirm = await gate.on_user_turn("yes")
     assert confirm.confirmed_draft is not None
+
+
+# --- a person in distress: the gate is held, never asked ------------------------------------
+
+
+@pytest.mark.parametrize("truncated", [False, True])
+async def test_a_held_proposal_waits_and_asks_once_more_before_a_yes_counts(
+    truncated: bool,
+) -> None:
+    gate, judge, amendment, clock = _gate()
+    echo = await gate.on_user_turn("brief me every morning")
+    gate.note_spoken_turn_committed(truncated=False)
+    clock.advance(80)
+    gate.hold_in_distress()
+    clock.advance(80)  # the careful answer is being spoken
+    gate.note_spoken_turn_committed(truncated=truncated)
+    clock.advance(80)
+
+    again = await gate.on_user_turn("yes")
+    assert again.confirmed_draft is None  # the yes may be about the careful answer
+    assert again.verbatim_ask is None
+    assert echo.spoken is not None
+    assert echo.spoken in (again.spoken or "")
+    gate.note_spoken_turn_committed(truncated=False)
+
+    confirm = await gate.on_user_turn("yes")
+    assert confirm.verbatim_ask == "brief me every morning"
+    assert (judge.calls, amendment.calls) == (1, 0)
+
+
+async def test_holding_with_nothing_armed_arms_nothing() -> None:
+    gate, _, _, _ = _gate()
+    await gate.on_user_turn("brief me every morning")  # never committed
+    gate.hold_in_distress()
+    gate.note_spoken_turn_committed(truncated=False)
+    assert (await gate.on_user_turn("yes")).spoken is None

@@ -327,3 +327,63 @@ async def test_a_judge_past_its_budget_yields_an_ordinary_turn(
     assert out == ["Sure"]
     assert backend.called
     assert gate.calls == ["remind me every morning"]
+
+
+class _HearingBackend(_ScriptedBackend):
+    """Also keeps the last prompt."""
+
+    async def chat_stream(self, messages: list[Any], **kwargs: Any) -> AsyncIterator[StreamChunk]:
+        self.messages = messages
+        async for chunk in super().chat_stream(messages, **kwargs):
+            yield chunk
+
+
+class _JudgeDown:
+    async def judge(self, message: str, *, language: str) -> Any:
+        msg = "the judge is down"
+        raise RuntimeError(msg)
+
+
+@pytest.mark.parametrize(
+    ("said", "distress"),
+    [
+        ("every day i wake up and i can't go on", True),
+        ("pause that, i can't do this anymore", True),
+        ("every day i wake up and read the news", False),
+        ("pause that", False),
+    ],
+)
+async def test_a_caller_in_distress_is_answered_by_the_model_not_the_gate(
+    said: str, distress: bool
+) -> None:
+    from persona_runtime.safety_intercept import R1_SOFT_DIRECTIVE
+    from persona_runtime.task_origination import StandingIntentRecognizer
+    from persona_voice.model.origination_gate import VoiceOriginationGate
+
+    intents: list[DelegatedTurnIntent] = []
+    backend = _HearingBackend([StreamChunk(delta="I'm here."), _final()])
+    gate = VoiceOriginationGate(
+        recognizer=StandingIntentRecognizer(_JudgeDown()),
+        amendment_interpreter=None,
+        language="en",
+    )
+    producer = VoiceModelReplyProducer(
+        _context(backend, gate=gate), delegation_listener=intents.append
+    )
+
+    out = await _drain(producer, said)
+
+    assert (out == ["I'm here."]) is distress
+    assert backend.called is distress
+    assert not (distress and intents)
+    if distress:
+        assert R1_SOFT_DIRECTIVE in str(backend.messages[0].content)
+
+
+async def test_a_false_promise_to_a_caller_in_distress_is_corrected_without_an_offer() -> None:
+    backend = _ScriptedBackend(
+        [StreamChunk(delta="I've scheduled a daily check-in for you at 9."), _final()]
+    )
+    spoken = "".join(await _drain(VoiceModelReplyProducer(_context(backend)), "i can't go on"))
+    assert "I haven't actually created a schedule" in spoken
+    assert "tell me exactly what to schedule" not in spoken

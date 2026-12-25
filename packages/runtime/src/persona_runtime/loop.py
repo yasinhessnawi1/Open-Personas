@@ -75,6 +75,7 @@ from persona_runtime.errors import (
     ScheduleTimePassedError,
 )
 from persona_runtime.graph_window import set_recent_window_from_messages
+from persona_runtime.held_decision import ask_again, hold_decision
 from persona_runtime.initiative.verbs import (
     InitiativeVerb,
     InitiativeVerbInterpreter,
@@ -994,6 +995,10 @@ class ConversationLoop:
             )
             yield _final_chunk(None)
             return
+        # A person in distress is answered by the model, with the care directive below. No gate
+        # below may answer instead or read the message as a yes or no, and nothing is offered
+        # after the answer. A decision that is waiting goes on waiting (``hold_decision``).
+        in_distress = safety_verdict.action is not InterceptAction.NONE
 
         # Image-workspace cascade (Parts 1/2/4): when the turn carries uploaded
         # images, fold them into BOTH destinations up front.
@@ -1060,10 +1065,33 @@ class ConversationLoop:
         # re-prices this figure the same way (:meth:`_side_calls`).
         self.price_turn_so_far()
 
+        # A yes after a careful answer may be about that answer, so a decision held over it is
+        # asked once more instead of approved.
+        if not in_distress and is_affirmative_confirmation(user_message):
+            held = ask_again(conversation)
+            if held is not None:
+                question, waiting = held
+                yield _text_chunk(question)
+                now_h = datetime.now(UTC)
+                conversation.messages.append(
+                    ConversationMessage(role="user", content=user_message, created_at=now_h)
+                )
+                conversation.messages.append(
+                    ConversationMessage(
+                        role="assistant", content=question, created_at=now_h, metadata=waiting
+                    )
+                )
+                yield _final_chunk(None)
+                return
+
         # Spec A4 (T9b, criterion 8): steer a LIVE task by saying so. Runs first — "cancel that" /
         # "pause it" is about an existing task, not a new one. Pause/resume apply immediately; a
         # cancel asks a consequence-aware confirmation, so a misheard cancel never kills a task.
-        if self._steering_interpreter is not None and self._task_reader_provider is not None:
+        if (
+            not in_distress
+            and self._steering_interpreter is not None
+            and self._task_reader_provider is not None
+        ):
             pending_cancel = _pending_cancel_task_id(conversation)
             if pending_cancel is not None:
                 if is_affirmative_confirmation(user_message):
@@ -1136,7 +1164,11 @@ class ConversationLoop:
         # steering seam. A pending re-echo + a clean confirm emits ``task_rescheduled``; otherwise a
         # reschedule cue resolves the target (honest — ambiguous lists + asks) and re-echoes the
         # FULL new clause in the user's tz (+ a quiet-hours warn) for confirmation.
-        if self._reschedule_interpreter is not None and self._task_reader_provider is not None:
+        if (
+            not in_distress
+            and self._reschedule_interpreter is not None
+            and self._task_reader_provider is not None
+        ):
             pending_r = _pending_reschedule_event(conversation)
             if pending_r is not None:
                 if is_affirmative_confirmation(user_message):
@@ -1247,7 +1279,7 @@ class ConversationLoop:
         # initiative proposal is a confirmation, not a dial instruction); then the cue-gated
         # conservative dial interpreter. Falls through unchanged on ambiguity — the dial
         # never moves and nothing confirms on a guess.
-        if self._initiative_pending_provider is not None:
+        if not in_distress and self._initiative_pending_provider is not None:
             resolved = resolve_initiative_pending(user_message, self._initiative_pending_provider())
             if resolved is not None:
                 verb, notice_id = resolved
@@ -1286,7 +1318,11 @@ class ConversationLoop:
                 )
                 yield _final_chunk(None)
                 return
-        if self._initiative_verb_interpreter is not None and detect_initiative_cue(user_message):
+        if (
+            not in_distress
+            and self._initiative_verb_interpreter is not None
+            and detect_initiative_cue(user_message)
+        ):
             with self._side_calls():
                 dial_verb = await self._initiative_verb_interpreter.interpret(user_message)
             if dial_verb is not None:
@@ -1309,7 +1345,7 @@ class ConversationLoop:
         # confirm reply to a pending proposal must be read as a confirmation, not re-analysed
         # for ambiguity. The gate is inert unless a recognizer is wired (additive). It owns the
         # turn when it fires (echo / ask-once / confirm) and otherwise falls through unchanged.
-        if self._standing_recognizer is not None:
+        if not in_distress and self._standing_recognizer is not None:
             pending = _pending_contract_draft(conversation)
             if pending is not None:
                 refusal = (
@@ -1483,7 +1519,7 @@ class ConversationLoop:
         # with the care directive below.
         proactive = (
             await self._decide_proactive_question(conversation, user_message, persona_id)
-            if safety_verdict.action is InterceptAction.NONE
+            if not in_distress
             else None
         )
         if proactive is not None and proactive.question is not None:
@@ -1998,8 +2034,10 @@ class ConversationLoop:
         # can't do something a known-tool-catalog tool would enable AND the
         # persona's allow-list lacks that tool, we offer one-tap consent via a
         # Spec-21 ProactiveQuestion (emitted below, after write-back). The
-        # pre-generation Spec 21 hook is untouched. One offer per turn.
-        gap_signal = detect_tool_gap(assistant_text, self._toolbox.names())
+        # pre-generation Spec 21 hook is untouched. One offer per turn, none in distress.
+        gap_signal = (
+            detect_tool_gap(assistant_text, self._toolbox.names()) if not in_distress else None
+        )
         tool_gap_detected = [gap_signal.tool_name] if gap_signal is not None else []
 
         # Spec 27 T11 (D-27-7): runtime MCP-gap detection — the MCP-layer mirror
@@ -2008,7 +2046,9 @@ class ConversationLoop:
         # it can't do something a catalog MCP server would enable AND the persona
         # has no mcp:<server>: tool, we offer one-tap consent (emitted below).
         mcp_gap_signal = (
-            detect_mcp_gap(assistant_text, self._toolbox.names()) if gap_signal is None else None
+            detect_mcp_gap(assistant_text, self._toolbox.names())
+            if gap_signal is None and not in_distress
+            else None
         )
         mcp_unavailable_requested = (
             [mcp_gap_signal.server_name] if mcp_gap_signal is not None else []
@@ -2025,7 +2065,7 @@ class ConversationLoop:
         # (the graph can never mint a confabulated "I scheduled it" fact from this turn).
         claim_signal = None if booked else detect_schedule_claim(assistant_text)
         if claim_signal is not None:
-            correction = render_schedule_correction()
+            correction = render_schedule_correction(offer=not in_distress)
             yield _text_chunk(f"\n\n{correction}")
             assistant_text = f"{assistant_text}\n\n{correction}"
             _logger.info(
@@ -2084,7 +2124,12 @@ class ConversationLoop:
             ConversationMessage(role="user", content=user_prompt_content, created_at=now)
         )
         conversation.messages.append(
-            ConversationMessage(role="assistant", content=assistant_text, created_at=now)
+            ConversationMessage(
+                role="assistant",
+                content=assistant_text,
+                created_at=now,
+                metadata=hold_decision(conversation) if in_distress else {},
+            )
         )
 
         # Spec 26 T10: surface the tool-gap consent offer as a follow-up to the

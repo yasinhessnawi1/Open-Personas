@@ -153,6 +153,7 @@ class _ArmedProposal:
     verbatim_ask: str
     armed_at: datetime
     amendment_rounds: int = 0
+    held: bool = False
 
 
 @dataclass
@@ -238,6 +239,19 @@ class VoiceOriginationGate:
         self._armed = None
         self._tentative = None
 
+    def hold_in_distress(self) -> None:
+        """A turn of a person in distress: the model answers it, the gate is not asked.
+
+        An armed proposal is neither confirmed nor lost. Its window starts anew, now and once the
+        careful answer has been spoken. The next "yes" may be about that answer, so it hears the
+        echo once more before anything is delegated. No model call.
+        """
+        self._tentative = None
+        armed = self._live_proposal()
+        if armed is not None:
+            armed.armed_at = self._clock()
+            armed.held = True
+
     def note_spoken_turn_committed(self, *, truncated: bool) -> None:
         """Arm (or invalidate) the proposal whose echo was just spoken (A9-D-3 barge rule).
 
@@ -249,6 +263,8 @@ class VoiceOriginationGate:
         tentative = self._tentative
         self._tentative = None
         if tentative is None:
+            if self._armed is not None and self._armed.held:
+                self._armed.armed_at = self._clock()  # the careful answer has just been spoken
             return
         if truncated:
             _logger.info("voice echo barged before completion; proposal not armed (A9-D-3)")
@@ -279,6 +295,15 @@ class VoiceOriginationGate:
         self, transcript: str, armed: _ArmedProposal
     ) -> VoiceOriginationDecision:
         """Handle a turn while a proposal is armed: confirm / amend / redirect / lapse."""
+        if is_affirmative_confirmation(transcript) and armed.held:
+            self._armed = None  # re-armed on commit, like every echo
+            self._tentative = _TentativeProposal(
+                draft=armed.draft,
+                verbatim_ask=armed.verbatim_ask,
+                amendment_rounds=armed.amendment_rounds,
+            )
+            echo = render_echo(armed.draft, EchoMode.VOICE)
+            return VoiceOriginationDecision(spoken=f"Is your yes about this? {echo}")
         if is_affirmative_confirmation(transcript):
             # The one explicit spoken confirmation → hand the VERBATIM ask to the caller to
             # delegate (A9-D-5/D-7). The gate creates/delegates nothing; it clears pending, speaks
