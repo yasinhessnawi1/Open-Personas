@@ -5444,7 +5444,7 @@ export interface components {
      *     The persona-scoped surface adds the server-computed ``consent_state`` — the one
      *     security-authoritative bit the client cannot derive (it needs the consent store +
      *     the current hash). ``not_required`` (builtin/vetted), ``granted`` (consented at the
-     *     current hash), ``stale`` (consented at an old body hash → re-gate, S1-D-5), or
+     *     current hash), ``stale`` (consented at an old hash → re-gate, S1-D-5), or
      *     ``none`` (never/revoked → default-deny). Enablement (the ``skills:`` declaration)
      *     and ``unavailable`` stay client-derived from the edited persona draft.
      */
@@ -5947,7 +5947,7 @@ export interface components {
      * SetSkillConsentRequest
      * @description Record consent for a community/third-party speciality (Spec S3, S3-D-2).
      *
-     *     ``granted``: ``True`` = grant (the skill may inject at its current body hash),
+     *     ``granted``: ``True`` = grant (the skill may inject at its current hash),
      *     ``False`` = revoke. That is the ONLY field a client may send — the
      *     ``content_hash`` consent binds to and the trust ``tier`` are **server-derived**
      *     from the catalog on every request, never accepted from the client (the
@@ -5964,7 +5964,8 @@ export interface components {
      *
      *     The user-facing "Specialities" surface renders skills with their source-assigned
      *     trust tier (S1-D-3 — never self-declared) and binds consent to ``content_hash``
-     *     (S1-D-5: a synced body change → new hash → prior consent is stale → re-gate).
+     *     (S1-D-5: a synced change to the body or a section → new hash → prior consent is
+     *     stale → re-gate).
      *     ``requires_consent`` is the enablement gate (S1-D-4: ``community``/``third_party``
      *     need owner consent before injection; ``builtin``/``vetted`` activate freely).
      */

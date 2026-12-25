@@ -6,8 +6,8 @@ the freshly-ingested ``SkillSpec`` list; this module:
 
 1. loads the EXISTING snapshot (an absent/unreadable one is treated as empty);
 2. diffs **added / updated / removed** over a name-keyed diff, where *updated* keys on the
-   body ``content_hash`` (S1-D-5 — a body change is exactly the re-consent trigger, so it is
-   what counts as an update);
+   ``content_hash`` (S1-D-5: a change to the body or a section is exactly the re-consent
+   trigger, so it is what counts as an update);
 3. writes the new snapshot **atomically** (temp+rename — a failure leaves the last-good
    mirror intact, D-N1-4).
 

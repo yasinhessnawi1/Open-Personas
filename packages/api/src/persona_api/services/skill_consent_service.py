@@ -14,8 +14,8 @@ S1 shipped the ``SkillConsentPort`` protocol + a default-DENY stub
   the history survives; a revoke is a new ``granted = false`` row, never a delete.
 - :func:`consent_state_for` — the per-persona presented state
   (``not_required`` / ``granted`` / ``stale`` / ``none``) the specialities surface
-  renders. ``stale`` = the latest event is a grant, but for an OLD body hash — a
-  synced change re-gates (S1-D-5), never shown as still-consented.
+  renders. ``stale`` = the latest event is a grant, but for an OLD hash: a
+  synced change to the body or a section re-gates (S1-D-5), never shown as still-consented.
 
 Consent binds to the **server-known current** ``content_hash`` (S3-D-2 integrity):
 callers resolve the hash from the catalog server-side; the client never supplies
@@ -49,7 +49,7 @@ __all__ = [
 
 #: The four presented consent states (S3-D-3 / D-4). ``not_required`` = builtin/vetted
 #: (activate freely); ``granted`` = consented at the current hash; ``stale`` = consented
-#: at an old body hash → re-gate (S1-D-5); ``none`` = never/revoked.
+#: at an old hash → re-gate (S1-D-5); ``none`` = never/revoked.
 CONSENT_NOT_REQUIRED = "not_required"
 CONSENT_GRANTED = "granted"
 CONSENT_STALE = "stale"
@@ -71,8 +71,9 @@ class PostgresSkillConsentStore:
         """Whether ``persona_id`` has a live consent for ``skill_name`` at ``content_hash``.
 
         The latest event for the exact ``(persona, skill, hash)`` triple with
-        ``granted = true``. **No row → False** (default-deny). A body change moves the
-        runtime's ``content_hash`` to a value with no matching row → denied → re-gate.
+        ``granted = true``. **No row → False** (default-deny). A change to the
+        body or a section moves the runtime's ``content_hash`` to a value with no matching
+        row → denied → re-gate.
         """
         stmt = (
             select(skill_consents_t.c.granted)
@@ -133,7 +134,7 @@ def consent_state_for(
 
     ``not_required`` for builtin/vetted (activate freely, S1-D-4). Otherwise the
     latest event for ``(persona, skill)`` decides: a grant at the current hash →
-    ``granted``; a grant at an OLD hash → ``stale`` (the body changed since consent,
+    ``granted``; a grant at an OLD hash → ``stale`` (the skill changed since consent,
     S1-D-5 re-gate); no event or a revoke → ``none`` (default-deny).
     """
     if not requires_consent:
