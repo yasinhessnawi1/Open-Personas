@@ -3,7 +3,7 @@
 The companion of ``test_loop_side_call_pricing.py`` for the three interpreters that sit
 behind a live task or a pending proposal: each is wrapped in the loop's side-call scope,
 so its model call is priced with the turn whether the gate it feeds answers the turn
-(the provisional figure, ``_price_unanswered_turn``) or the turn falls through to an
+(the provisional figure, ``price_turn_so_far``) or the turn falls through to an
 ordinary answer (the write-back figure). A model call that answered and was then
 followed by an exception in the interpreter is still priced: the provider billed it.
 

@@ -196,10 +196,17 @@ class OpenRouterModelMetadataResolver:
     @staticmethod
     def _entry_to_metadata(entry: OpenRouterModelEntry) -> ModelMetadata:
         """Map one catalog entry to :class:`ModelMetadata` (neutral quality/latency)."""
+        cached = entry.pricing.input_cache_read
         return ModelMetadata(
             cost_input_per_1k_tokens=float(entry.pricing.prompt) * _USD_PER_TOKEN_TO_CENTS_PER_1K,
             cost_output_per_1k_tokens=(
                 float(entry.pricing.completion) * _USD_PER_TOKEN_TO_CENTS_PER_1K
+            ),
+            # Optional, so a sentinel here means "no such price", not an unusable entry.
+            cost_cached_input_per_1k_tokens=(
+                float(cached) * _USD_PER_TOKEN_TO_CENTS_PER_1K
+                if cached is not None and cached >= 0
+                else None
             ),
             latency_p50_ms=_UNKNOWN_LATENCY_MS,
             quality_benchmark=_UNKNOWN_QUALITY,

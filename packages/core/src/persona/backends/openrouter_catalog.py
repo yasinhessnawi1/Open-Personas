@@ -115,15 +115,17 @@ class OpenRouterPricing(BaseModel):
 
     Values arrive as decimal strings in USD per single token (``"0.000003"``
     = $3/Mtok) and parse to :class:`~decimal.Decimal`. Only ``prompt`` and
-    ``completion`` are guaranteed present; every other pricing key
-    (``image``, ``web_search``, ``input_cache_read``, the docs-listed
-    ``discount`` number, ...) is dropped by ``extra="ignore"``.
+    ``completion`` are guaranteed present. ``input_cache_read`` is the lower price of
+    input the provider had cached; ``None`` when the model has none. Every other pricing
+    key (``image``, ``web_search``, the docs-listed ``discount`` number, ...) is dropped
+    by ``extra="ignore"``.
     """
 
     model_config = ConfigDict(frozen=True, extra="ignore")
 
     prompt: Decimal = Decimal("0")
     completion: Decimal = Decimal("0")
+    input_cache_read: Decimal | None = None
 
 
 class OpenRouterArchitecture(BaseModel):

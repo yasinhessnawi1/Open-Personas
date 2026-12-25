@@ -234,6 +234,8 @@ class PricedRound:
             degenerate completion, which the provider still bills). CHARGED, each at
             the model that made it (D-ORCH-11-18-s); one that reported no tokens costs
             nothing.
+        estimated: The call was stopped before it reported its usage, so its tokens are an
+            estimate, kept low (TC0).
     """
 
     prompt_tokens: int
@@ -242,6 +244,7 @@ class PricedRound:
     provider: str
     model: str
     failed_tries: tuple[BackendAttempt, ...] = ()
+    estimated: bool = False
 
 
 #: How certain each priced basis is, for labelling a turn whose rounds differ (D3):
@@ -320,14 +323,17 @@ def price_rounds(
             bases.append(try_basis)
         if not priced_round.model:
             continue
-        round_cents, basis = compute_turn_cost(
-            provider=priced_round.provider,
-            model=priced_round.model,
-            prompt_tokens=priced_round.prompt_tokens,
-            completion_tokens=priced_round.completion_tokens,
-            actual_cost_usd=priced_round.cost_usd,
-            source=source,
-        )
+        if priced_round.estimated and priced_round.provider == "openrouter":
+            round_cents, basis = _price_stopped_openrouter_call(priced_round, source)
+        else:
+            round_cents, basis = compute_turn_cost(
+                provider=priced_round.provider,
+                model=priced_round.model,
+                prompt_tokens=priced_round.prompt_tokens,
+                completion_tokens=priced_round.completion_tokens,
+                actual_cost_usd=priced_round.cost_usd,
+                source=source,
+            )
         if basis == "unpriced":
             unpriced.append(priced_round)
             continue
@@ -356,6 +362,37 @@ def price_rounds(
             error=attempt.error_class,
         )
     return round(cents, CENTS_ROUND_DECIMALS), least_certain_basis(bases)
+
+
+#: How much of the catalog price a stopped OpenRouter call pays (TC0). The catalog shows one
+#: provider's price, and OpenRouter may send the call to a cheaper one. Checked against every
+#: provider's price for 403 models on 2026-12-25: at the full price a stopped call could cost a
+#: whole credit more than the finished one on at least 8 of them, at half on none.
+_STOPPED_CATALOG_SHARE = 0.5
+
+
+def _price_stopped_openrouter_call(
+    stopped: PricedRound, source: CostSource | None
+) -> tuple[float, CostBasis]:
+    """Price an OpenRouter call that was stopped before it reported its cost (TC0).
+
+    A finished call is charged its real cost: the price of the provider that served it, with
+    a discount for input that provider had cached. A stopped answer must not cost more than
+    that, so only OpenRouter's catalog is read, the input is taken as cached where the model
+    has a price for it, and only :data:`_STOPPED_CATALOG_SHARE` of the sum is charged. A model
+    the catalog does not know is ``unpriced``.
+    """
+    lookup = getattr(source, "resolve_catalog", None)
+    metadata: ModelMetadata | None = lookup(stopped.model) if callable(lookup) else None
+    if metadata is None:
+        return 0.0, "unpriced"
+    input_price = metadata.cost_cached_input_per_1k_tokens
+    if input_price is None:
+        input_price = metadata.cost_input_per_1k_tokens
+    cents = (stopped.prompt_tokens / 1000.0) * input_price + (
+        stopped.completion_tokens / 1000.0
+    ) * metadata.cost_output_per_1k_tokens
+    return round(cents * _STOPPED_CATALOG_SHARE, CENTS_ROUND_DECIMALS), "estimate_catalog"
 
 
 def _price_failed_try(

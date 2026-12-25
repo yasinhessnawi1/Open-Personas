@@ -152,6 +152,22 @@ class TestResolveWithSource:
         assert catalog.fetch_calls == 1  # the router arm may fetch
 
 
+def test_resolve_catalog_reads_the_catalog_alone_and_never_fetches() -> None:
+    """TC0: a model in both tables answers from the catalog, unlike ``resolve_with_source``."""
+    static = _MapResolver({"a/b": _md(0.9)})
+    warm = _NoFetchMapResolver({"a/b": _md(0.5)}, warm=True)
+    cold = _NoFetchMapResolver({"a/b": _md(0.5)}, warm=False)
+
+    hit = ChainedModelMetadataResolver(static=static, openrouter=warm).resolve_catalog("a/b")
+    assert hit is not None
+    assert hit.quality_benchmark == 0.5
+    assert (
+        ChainedModelMetadataResolver(static=static, openrouter=cold).resolve_catalog("a/b") is None
+    )
+    assert ChainedModelMetadataResolver(static=static).resolve_catalog("a/b") is None
+    assert (warm.fetch_calls, cold.fetch_calls) == (0, 0)
+
+
 class _WarmableResolver(_MapResolver):
     """A catalog-shaped resolver that reports whether its index is built."""
 

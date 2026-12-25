@@ -35,7 +35,7 @@ import json
 import os
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict
 
@@ -531,6 +531,17 @@ class _RoundOutcome:
     #: The backend that served this round (R9-223), from the round's own chunks;
     #: ``None`` from a bare backend, which is its own served identity.
     served: ServedCall | None = None
+    #: The tool calls as they stream in, names and arguments (TC0: output of a stopped call).
+    call_text: str = ""
+
+
+@dataclass(frozen=True)
+class _OpenCall:
+    """The answer call being streamed right now, so a stopped turn can be priced (TC0)."""
+
+    backend: ChatBackend
+    prompt: list[ConversationMessage]
+    outcome: _RoundOutcome
 
 
 @dataclass(frozen=True)
@@ -768,6 +779,10 @@ class ConversationLoop:
         # in place; reset at every turn start.
         self._turn_side_rounds: tuple[PricedRound, ...] = ()
         self._turn_compaction_rounds: tuple[PricedRound, ...] = ()
+        # TC0: the turn's finished answer rounds and the call that is open now, on the loop
+        # because a stop can end the turn at any await. Reset at every turn start.
+        self._turn_answer_rounds: list[PricedRound] = []
+        self._open_call: _OpenCall | None = None
         # R9-317: True once the turn starts its answer rounds. From then on the turn
         # reaches write-back, which prices everything, so a side call (a tool's model
         # call) no longer re-prices the provisional figure. Reset at every turn start.
@@ -886,6 +901,8 @@ class ConversationLoop:
         self._last_turn_served = False
         self._turn_side_rounds = ()
         self._turn_compaction_rounds = ()
+        self._turn_answer_rounds = []
+        self._open_call = None
         self._turn_answering = False
 
         # R1 turn-time safety gate (Spec V11, V11-D-5). Classify the user message
@@ -985,7 +1002,7 @@ class ConversationLoop:
         # recorded cost gets the flat floor. A turn that reaches write-back replaces
         # this with the full figure, compaction included. R9-317: each side call below
         # re-prices this figure the same way (:meth:`_side_calls`).
-        self._price_unanswered_turn()
+        self.price_turn_so_far()
 
         # Spec A4 (T9b, criterion 8): steer a LIVE task by saying so. Runs first — "cancel that" /
         # "pause it" is about an existing task, not a new one. Pause/resume apply immediately; a
@@ -1506,7 +1523,7 @@ class ConversationLoop:
         # R9-246: the same rounds, each with the model that served it, so each is
         # priced at its own model (``price_rounds``). Appended exactly where
         # ``round_usages`` is, so the priced rounds are the rounds the tokens count.
-        priced_rounds: list[PricedRound] = []
+        priced_rounds = self._turn_answer_rounds
         # R9-317: the answer rounds start here; write-back prices the side calls from now.
         self._turn_answering = True
         # R9-223: the served identity of the last round that ran, from that round's own
@@ -2322,21 +2339,64 @@ class ConversationLoop:
                 if scope.rounds:
                     self._turn_side_rounds = (*self._turn_side_rounds, *scope.rounds)
                     if not self._turn_answering:
-                        self._price_unanswered_turn()
+                        self.price_turn_so_far()
 
-    def _price_unanswered_turn(self) -> None:
-        """Price what the turn has spent before any answer round (R9-299, R9-317).
+    def price_turn_so_far(self) -> None:
+        """Price what the turn has used up to now, for a turn that writes no TurnLog.
 
-        The compaction summary and the side calls so far. A gate that ends the turn here
-        writes no TurnLog, so this is the figure the chat worker charges, under its floor
-        rule ``max(floor, ceil(cost))``. Nothing spent leaves the figure unset (the flat
-        floor, as before). Write-back replaces it with the full figure.
+        A gate ends such a turn before any answer round (R9-299, R9-317): it used the
+        compaction summary and the side calls. A person's stop can end it anywhere (TC0): it
+        also used its finished answer rounds and the call the stop cut off
+        (:meth:`_stopped_call_round`). This is the figure the chat worker charges, under its
+        floor rule ``max(floor, ceil(cost))``. Nothing used leaves the figure unset: the flat
+        floor for a gate's turn, no charge for a stopped one. Write-back replaces it with the
+        full figure.
         """
-        rounds = (*self._turn_compaction_rounds, *self._turn_side_rounds)
+        rounds = [
+            *self._turn_compaction_rounds,
+            *self._turn_answer_rounds,
+            *self._turn_side_rounds,
+        ]
+        stopped_call = self._stopped_call_round()
+        if stopped_call is not None:
+            rounds.append(stopped_call)
         if rounds:
             self._last_turn_cost_cents, self._last_turn_cost_basis = price_rounds(
                 rounds, source=self._cost_source, surface="chat"
             )
+
+    def _stopped_call_round(self) -> PricedRound | None:
+        """The answer call a stop cut off, as a round to price; ``None`` if it does not count.
+
+        A provider reports usage at the end of its stream, which never comes here, so the
+        tokens are estimated from the prompt and from what the call had written, and kept low:
+        a stopped answer must never cost more than the finished one. Images and tool
+        descriptions are left out. The call counts once it has written text, or a tool call
+        after an earlier call finished: with nothing written and no call finished, only what
+        a provider really reported is charged.
+        """
+        call = self._open_call
+        if call is None:
+            return None
+        outcome = call.outcome
+        if outcome.usage is not None:  # its report came; only the end of the stream did not
+            return _priced_round(call.backend, outcome.usage, outcome.served)
+        if not outcome.text and not (outcome.call_text and self._turn_answer_rounds):
+            return None
+        from persona.backends import TokenUsage
+
+        prompt_tokens = _estimated_tokens(
+            "\n".join(m.content for m in call.prompt if isinstance(m.content, str))
+        )
+        completion_tokens = _estimated_tokens(
+            outcome.reasoning_text + outcome.text + outcome.call_text
+        )
+        usage = TokenUsage(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=prompt_tokens + completion_tokens,
+        )
+        return replace(_priced_round(call.backend, usage, outcome.served), estimated=True)
 
     async def _manage_history(
         self, conversation: Conversation
@@ -2484,6 +2544,7 @@ class ConversationLoop:
         puts on the TurnLog row, so the bill and the telemetry row always agree. ``None``
         when the current/last turn wrote no TurnLog (reset at turn start —
         e.g. the R1 safety bypass) ⇒ the worker charges the flat floor.
+        A stopped turn's figure is set by :meth:`price_turn_so_far` (TC0).
         Read-only (CQS); the ``budget_snapshot`` loop-owned-state precedent.
         """
         return self._last_turn_cost_cents
@@ -2686,7 +2747,10 @@ class ConversationLoop:
         :class:`EmptyCompletionError`, by the R9-033 write-back guard, so it stays a
         retryable error. That guard is what makes an empty first round fail; no
         separate check is kept here.
+
+        TC0: the call is open from here until its stream ends. A stop leaves it open.
         """
+        self._open_call = _OpenCall(backend, prompt_messages, outcome)
         try:
             async for delta in self._stream_round(backend, prompt_messages, outcome):
                 yield delta
@@ -2699,6 +2763,7 @@ class ConversationLoop:
                 provider=exc.context.get("provider", backend.provider_name),
                 model=exc.context.get("model", backend.model_name),
             )
+        self._open_call = None
 
     async def _stream_round(
         self,
@@ -2763,6 +2828,7 @@ class ConversationLoop:
                     args_json[delta.call_id] = ""
                 names[delta.call_id] += delta.name_delta
                 args_json[delta.call_id] += delta.arguments_delta
+                outcome.call_text += delta.name_delta + delta.arguments_delta
         outcome.calls = [self._build_call(cid, names[cid], args_json[cid]) for cid in order]
 
     async def _dispatch(
@@ -3147,6 +3213,16 @@ def _round_tokens(rounds: Sequence[PricedRound]) -> tuple[int, int]:
     prompt = sum(r.prompt_tokens for r in rounds) + failed_prompt
     completion = sum(r.completion_tokens for r in rounds) + failed_completion
     return prompt, completion
+
+
+def _estimated_tokens(text: str) -> int:
+    """A token count for ``text`` that stays below what a provider would report (TC0).
+
+    Three quarters of the ``cl100k_base`` count, and at most one token per six characters:
+    ``cl100k_base`` splits scripts such as Arabic or Hindi into far more tokens than newer
+    models do.
+    """
+    return min(count_tokens(text) * 3 // 4, len(text) // 6)
 
 
 def _priced_round(
