@@ -582,8 +582,16 @@ def build_reply_runner(
         try:
             words, question_id = await answer(request)
         finally:
-            # Before the send, so a crash in between asks again. Also before an apology.
-            forget()
+            # Before the send, so a crash in between asks again. Also before an apology. A failure
+            # must not cost the person the reply: the action may have run, and an apology would
+            # deny it. ``sent`` clears once more.
+            try:
+                forget()
+            except Exception as exc:  # noqa: BLE001 - logged; the reply still goes out
+                _log.warning(
+                    "clearing the open question before a reply failed: {error}",
+                    error=type(exc).__name__,
+                )
         return NotedReply(words, sent)
 
     async def answer(request: TurnRequest) -> tuple[str, str | None]:

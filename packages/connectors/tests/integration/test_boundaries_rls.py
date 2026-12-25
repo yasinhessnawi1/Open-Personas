@@ -180,6 +180,45 @@ def test_idle_sweep_excludes_named_platform_email_thread_survives(
     assert _status(app_engine, platform="email", channel="t-root-1") == "active"  # survives
 
 
+def test_idle_sweep_keeps_a_conversation_whose_question_still_waits(
+    app_engine: Engine, migrated_engine: Engine
+) -> None:
+    """R9-406: a yes after more than half an hour, and the reminder after a day, need the
+    conversation the question was asked in. Once it is answered or expired the sweep ends it."""
+    store = _store(app_engine, migrated_engine)
+    asked = store.foreground(
+        owner_id="user_a", platform="telegram", channel_key="c1", persona_id="pa"
+    )
+    store.foreground(owner_id="user_a", platform="telegram", channel_key="c2", persona_id="pa")
+    with migrated_engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO tasks (id, owner_id, persona_id, contract_json) "
+                "VALUES ('t1', 'user_a', 'pa', CAST('{\"goal\": \"write\"}' AS jsonb))"
+            )
+        )
+        conn.execute(
+            text(
+                "INSERT INTO approval_proposals (id, owner_id, task_id, persona_id, tool_name, "
+                "description, asked_in_conversation_id) "
+                "VALUES ('p1', 'user_a', 't1', 'pa', 'send_email', 'Send it', :c)"
+            ),
+            {"c": asked.conversation_id},
+        )
+    _age(migrated_engine, platform="telegram", channel="c1")
+    _age(migrated_engine, platform="telegram", channel="c2")
+
+    assert store.sweep_idle_conversations(now=datetime.now(UTC), idle_after=_TIMEOUT) == 1
+    assert _status(app_engine, platform="telegram", channel="c1") == "active"
+    assert _active(app_engine, channel="c1") == "pa"
+    assert _status(app_engine, platform="telegram", channel="c2") == "ended"
+
+    with migrated_engine.begin() as conn:
+        conn.execute(text("UPDATE approval_proposals SET status = 'expired' WHERE id = 'p1'"))
+    assert store.sweep_idle_conversations(now=datetime.now(UTC), idle_after=_TIMEOUT) == 1
+    assert _status(app_engine, platform="telegram", channel="c1") == "ended"
+
+
 def test_foreground_after_idle_end_starts_fresh(
     app_engine: Engine, migrated_engine: Engine
 ) -> None:

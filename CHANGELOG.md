@@ -576,7 +576,9 @@ Per-spec entries are added by the close-out phase of each spec.
   nothing runs, and you see the new version and decide again. In the API an approval has a
   `version`; send it back with the decision once the action has been edited.
 - **The reminder for a waiting approval reaches your chat app (R9-406).** After a day it was
-  saved in the chat on the web, but never sent to Telegram or another connected app.
+  saved in the chat on the web, but never sent to Telegram or another connected app. A chat
+  with a question that still waits is no longer closed after 30 quiet minutes, so a later yes
+  is about that question.
 - **You can answer an approval in the chat it was asked in (R9-406).** A task from the calendar
   or the New task dialog asks in a new chat, and a yes there did nothing. It now counts, also
   after a reminder. A yes or no works in Telegram, Discord and Slack too, and

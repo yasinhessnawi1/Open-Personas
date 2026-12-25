@@ -319,6 +319,10 @@ class PostgresConversationStateStore:
         per-persona-per-channel, and clears any channel pointer left pointing at an
         ended slot. Returns the number of conversations ended.
 
+        A conversation in which an approval was asked and still waits is kept (R9-406): ended,
+        it would take neither the answer nor the reminder. The request expires by itself, and
+        the next sweep ends the conversation then.
+
         ``exclude_platforms`` (Spec C5, D-C5-2) lets a platform whose conversation
         boundary is **native** (email — a thread *is* the conversation) opt out of
         the idle sweep, so an idle email thread survives and a reply hours/days
@@ -338,9 +342,13 @@ class PostgresConversationStateStore:
         with self._dispatch.begin() as conn:
             ended = conn.execute(
                 text(
-                    "UPDATE connector_conversations SET status='ended', updated_at=now() "
+                    "UPDATE connector_conversations cc SET status='ended', updated_at=now() "
                     "WHERE status IN ('active','suspended') AND last_activity_at < :cutoff "
-                    "AND platform <> ALL(CAST(:excluded AS text[]))"
+                    "AND platform <> ALL(CAST(:excluded AS text[])) "
+                    # The engine sees every tenant, so the owner is matched here.
+                    "AND NOT EXISTS (SELECT 1 FROM approval_proposals p "
+                    "WHERE p.asked_in_conversation_id = cc.conversation_id "
+                    "AND p.owner_id = cc.owner_id AND p.status = 'pending')"
                 ),
                 {"cutoff": cutoff, "excluded": list(exclude_platforms)},
             ).rowcount

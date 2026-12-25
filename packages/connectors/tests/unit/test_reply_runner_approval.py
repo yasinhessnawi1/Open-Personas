@@ -489,6 +489,30 @@ def test_a_question_that_arrives_while_the_reply_is_being_sent_counts_no_more(
     assert runtime.sent == []
 
 
+def test_a_failed_clearing_does_not_turn_a_done_action_into_an_apology(
+    engine: Engine,
+    runtime: _Runtime,
+    run_turn: Any,  # noqa: ANN401
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str | None] = []
+
+    def _fails_once(_self: ApprovalStore, *_ids: str, keep: str | None) -> None:
+        calls.append(keep)
+        if len(calls) == 1:
+            raise RuntimeError("the database is away")
+
+    monkeypatch.setattr(ApprovalStore, "forget_questions", _fails_once)
+
+    reply = asyncio.run(run_turn(_message("yes")))
+
+    assert reply == "OK, I went ahead."
+    assert len(runtime.sent) == 1
+    assert _status(engine) is ProposalStatus.CONSUMED
+    reply.sent(True)
+    assert calls == [None, None]  # after the send it is cleared once more
+
+
 def test_a_reply_of_another_persona_in_the_same_chat_counts_too(
     engine: Engine,
     runtime: _Runtime,
