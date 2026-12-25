@@ -20,6 +20,7 @@ import pytest
 import stripe
 from loguru import logger as _loguru_logger
 from persona.billing import get_plan
+from persona.billing.plans import entitled_plan_code
 from persona_api.billing import WebhookContext, handlers
 from persona_api.config import APIConfig, Edition
 from persona_api.db.models import subscription as _sub_t
@@ -112,8 +113,7 @@ class _Stripe:
 
     def __init__(self) -> None:
         self.held: dict[str, dict[str, Any]] = {}
-        self.fails = False
-        #: The answers to "list the subscriptions" and "retrieve the customer" when it is gone.
+        #: The answers to "list the subscriptions" (an error) and "retrieve the customer".
         self.list_error: stripe.StripeError | None = None
         self.customer: dict[str, Any] | stripe.StripeError = {"id": "cus_1", "object": "customer"}
         self.calls: list[dict[str, Any]] = []
@@ -130,8 +130,6 @@ class _Stripe:
 
     def _list(self, *, params: dict[str, Any]) -> Any:
         self.calls.append(params)
-        if self.fails:
-            raise stripe.APIConnectionError("stripe is down")
         if self.list_error is not None:
             raise self.list_error
         assert params["customer"] == "cus_1"
@@ -339,7 +337,8 @@ def test_the_end_of_an_old_subscription_keeps_the_one_still_paid_for(world: _Wor
 
 
 def test_the_end_of_the_newer_subscription_falls_back_to_the_older_one(world: _World) -> None:
-    old, new = _sub("sub_old"), _sub("sub_new", price=_PRO, created=2)
+    # Its period began earlier than the stored one: the row must not hold that against it.
+    old, new = _sub("sub_old"), _sub("sub_new", price=_PRO, created=2, start=_START + 86_400)
     world.stripe.hold(old, new)
     world.checkout_completed("sub_new")
     world.stripe.end("sub_new")
@@ -553,6 +552,7 @@ def test_a_subscription_is_the_plan_only_once_its_first_payment_went_through(
     [
         pytest.param({"cancel_at_period_end": True}, True, id="flag"),
         pytest.param({"cancel_at": _START + _MONTH}, True, id="date-of-the-period-end"),
+        pytest.param({"cancel_at": _START + _MONTH // 2}, True, id="date-before-the-period-end"),
         pytest.param({"cancel_at": _START + 2 * _MONTH}, False, id="date-after-a-renewal"),
         pytest.param({}, False, id="renews"),
     ],
@@ -569,18 +569,174 @@ def test_a_cancellation_at_the_period_end_is_stored_however_stripe_says_it(
     assert world.row["cancel_at_period_end"] is ends
 
 
+# --- a customer who has a subscription already ---------------------------------------------
+
+
+@pytest.fixture
+def subscriber(world: _World) -> _World:
+    """The world after a first purchase of Plus."""
+    world.stripe.hold(_sub("sub_1"))
+    world.checkout_completed("sub_1")
+    assert world.state == ("plus", "active", "sub_1")
+    return world
+
+
+def test_a_subscriber_whose_card_fails_loses_the_plan_until_it_is_paid(
+    subscriber: _World,
+) -> None:
+    def _entitled() -> str:
+        return entitled_plan_code(subscriber.row["plan_code"], subscriber.row["status"])
+
+    subscriber.stripe.hold(_sub("sub_1", status="past_due"))
+    subscriber.deliver("invoice.payment_failed", _invoice(subscription="sub_1"))
+    unpaid = (subscriber.state, _entitled())
+    subscriber.stripe.hold(_sub("sub_1"))
+    subscriber.updated(_sub("sub_1"))
+
+    assert unpaid == (("plus", "past_due", "sub_1"), "free")
+    assert (subscriber.state, _entitled()) == (("plus", "active", "sub_1"), "plus")
+
+
+def test_a_renewal_stores_the_new_period(subscriber: _World) -> None:
+    renewed = _sub("sub_1", start=_START + _MONTH)
+    subscriber.stripe.hold(renewed)
+
+    subscriber.updated(renewed)
+
+    assert subscriber.row["current_period_start"] == datetime(2026, 2, 1)  # noqa: DTZ001
+    assert subscriber.row["current_period_end"] == datetime(2026, 3, 4)  # noqa: DTZ001
+
+
+def test_a_subscriber_can_cancel_and_take_it_back(subscriber: _World) -> None:
+    leaving = {**_sub("sub_1"), "cancel_at_period_end": True}
+    subscriber.stripe.hold(leaving)
+    subscriber.updated(leaving)
+    cancelled = subscriber.row["cancel_at_period_end"]
+    subscriber.stripe.hold(_sub("sub_1"))
+
+    subscriber.updated(_sub("sub_1"))
+
+    assert cancelled is True
+    assert subscriber.row["cancel_at_period_end"] is False
+
+
+def test_nothing_is_left_on_the_row_of_a_subscription_that_ended(subscriber: _World) -> None:
+    leaving = {**_sub("sub_1"), "cancel_at_period_end": True}
+    subscriber.stripe.hold(leaving)
+    subscriber.updated(leaving)
+    subscriber.stripe.end("sub_1")
+
+    subscriber.deleted(leaving)
+
+    row = subscriber.row
+    assert subscriber.state == _FREE
+    assert (row["current_period_start"], row["current_period_end"]) == (None, None)
+    assert row["cancel_at_period_end"] is False
+
+
+# --- every status Stripe has ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("status", ["active", "trialing", "past_due", "unpaid", "paused"])
+def test_a_subscription_that_has_begun_is_stored_with_stripes_own_status(
+    world: _World, logged: list[tuple[str, str, dict[str, Any]]], status: str
+) -> None:
+    sub = _sub("sub_1", price=_PRO, status=status)
+    world.stripe.hold(sub)
+
+    world.updated(sub)
+
+    assert world.state == ("pro", status, "sub_1")
+    assert logged == []
+
+
+@pytest.mark.parametrize("status", ["incomplete", "incomplete_expired", "canceled"])
+def test_a_subscription_that_never_began_or_is_over_leaves_the_row_free(
+    world: _World, status: str
+) -> None:
+    sub = _sub("sub_1", price=_PRO, status=status)
+    world.stripe.hold(sub)
+
+    world.updated(sub)
+
+    assert world.state == _FREE
+
+
+def test_a_trial_counts_as_paid_up_beside_a_newer_unpaid_one(world: _World) -> None:
+    world.stripe.hold(
+        _sub("sub_1", status="trialing"), _sub("sub_2", price=_PRO, status="past_due", created=2)
+    )
+
+    world.updated(_sub("sub_1"))
+
+    assert world.state == ("plus", "trialing", "sub_1")
+
+
+def test_an_unfinished_purchase_beside_a_paid_one_changes_nothing(
+    world: _World, logged: list[tuple[str, str, dict[str, Any]]]
+) -> None:
+    world.stripe.hold(_sub("sub_1"), _sub("sub_2", price=_PRO, status="incomplete", created=2))
+
+    world.updated(_sub("sub_2"))
+
+    assert world.state == ("plus", "active", "sub_1")
+    assert logged == [], "nothing is billing twice"
+
+
+def test_an_unpaid_plan_of_ours_wins_over_a_paid_subscription_we_do_not_know(
+    world: _World,
+) -> None:
+    world.stripe.hold(_sub("sub_1", status="past_due"), _sub("sub_2", price=_UNKNOWN, created=2))
+
+    world.updated(_sub("sub_1"))
+
+    assert world.state == ("plus", "past_due", "sub_1")
+
+
+def test_only_the_row_of_the_resolved_user_is_written(world: _World) -> None:
+    """The write names the user itself; in Postgres row level security holds it as well."""
+    with world.engine.begin() as conn:
+        same = conn.execute(select(_sub_t.c.updated_at)).scalar_one()
+        conn.execute(
+            insert(_sub_t).values(
+                user_id="u2", stripe_customer_id="cus_2", updated_at=same.replace(tzinfo=UTC)
+            )
+        )
+    world.stripe.hold(_sub("sub_1"))
+
+    world.updated(_sub("sub_1"))
+
+    with world.engine.begin() as conn:
+        rows = conn.execute(select(_sub_t.c.user_id, _sub_t.c.plan_code)).all()
+    assert {(user, plan) for user, plan in rows} == {("u1", "plus"), ("u2", "free")}
+
+
 # --- failures lead to a retry, never to a lost event ----------------------------------------
 
 
-def test_a_failed_read_raises_and_leaves_the_row_alone(world: _World) -> None:
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(stripe.APIConnectionError("stripe is down"), id="no-connection"),
+        pytest.param(stripe.RateLimitError("slow down"), id="rate-limit"),
+        pytest.param(stripe.AuthenticationError("bad key"), id="key-refused"),
+        pytest.param(
+            stripe.InvalidRequestError("bad", param="x", code="parameter_invalid_empty"),
+            id="bad-request",
+        ),
+    ],
+)
+def test_a_failed_read_raises_and_leaves_the_row_alone(
+    world: _World, error: stripe.StripeError
+) -> None:
     """The error leaves the handler (a 5xx), so Stripe delivers the event again."""
     sub = _sub("sub_1")
     world.stripe.hold(sub)
     world.checkout_completed("sub_1")
     before = world.row
-    world.stripe.fails = True
+    world.stripe.list_error = error
 
-    with pytest.raises(stripe.APIConnectionError):
+    with pytest.raises(type(error)):
         world.deleted(sub)
 
     assert world.row == before
@@ -682,6 +838,8 @@ def test_a_row_that_never_settles_is_left_to_a_retry(world: _World) -> None:
     with pytest.raises(SubscriptionSyncError):
         world.updated(_sub("sub_1"))
 
+    assert len(world.stripe.calls) == 3
+
 
 def test_an_account_erased_while_stripe_is_read_is_not_retried(world: _World) -> None:
     """There is no row to write any more: an error would make Stripe retry it for days."""
@@ -722,6 +880,16 @@ def test_a_paid_subscription_invoice_without_a_plan_is_a_warning(
     }
 
 
+def test_an_invoice_of_a_customer_who_is_not_ours_is_not_a_warning(
+    world: _World, logged: list[tuple[str, str, dict[str, Any]]]
+) -> None:
+    invoice = _invoice(price=_UNKNOWN, subscription="sub_9")
+
+    world.deliver("invoice.paid", {**invoice, "customer": "cus_9"})
+
+    assert logged == []
+
+
 def test_a_one_off_invoice_without_a_plan_is_not_a_warning(
     world: _World, logged: list[tuple[str, str, dict[str, Any]]]
 ) -> None:
@@ -741,7 +909,8 @@ def test_a_subscription_on_an_unknown_price_grants_no_plan_and_is_a_warning(
 
     assert world.state == ("free", "active", "sub_1")
     ((level, _message, extra),) = logged
-    assert (level, extra["subscription_id"], extra["price_id"]) == ("WARNING", "sub_1", _UNKNOWN)
+    assert level == "WARNING"
+    assert extra == {"user_id": "u1", "subscription_id": "sub_1", "price_id": _UNKNOWN}
 
 
 def test_a_price_that_left_the_config_does_not_take_the_plan_away(world: _World) -> None:
@@ -779,9 +948,11 @@ def test_two_live_subscriptions_are_an_error_with_both_ids(
     ((level, message, extra),) = logged
     assert level == "ERROR"
     assert "second subscription" in message
-    assert extra["user_id"] == "u1"
-    assert extra["stored_subscription_id"] == "sub_new"
-    assert extra["other_subscription_ids"] == ["sub_old"]
+    assert extra == {
+        "user_id": "u1",
+        "stored_subscription_id": "sub_new",
+        "other_subscription_ids": ["sub_old"],
+    }
 
 
 def test_an_ordinary_purchase_logs_no_warning(
