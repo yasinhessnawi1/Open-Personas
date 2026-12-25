@@ -660,7 +660,10 @@ def _clean_picture(
             boundary.
     """
     try:
-        with Image.open(BytesIO(file_bytes)) as img:
+        # Only the decoder for the type that was just checked: Pillow otherwise offers the
+        # bytes to every format it knows.
+        pil_format = _PIL_FORMAT_BY_MEDIA_TYPE[media_type]
+        with Image.open(BytesIO(file_bytes), formats=[pil_format]) as img:
             img.load()
             width, height = img.size
             long_edge = max(width, height)
@@ -688,7 +691,6 @@ def _clean_picture(
             # Pillow writes some of ``info`` back on its own (a comment, for one).
             clean.info = {k: v for k, v in img.info.items() if k in _KEPT_INFO}
 
-            pil_format = _PIL_FORMAT_BY_MEDIA_TYPE[media_type]
             save_kwargs: dict[str, object] = {}
             if pil_format in {"JPEG", "WEBP"}:
                 save_kwargs = {"quality": 90, "icc_profile": img.info.get("icc_profile")}

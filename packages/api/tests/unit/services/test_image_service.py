@@ -693,6 +693,16 @@ class TestMalformedImage:
             _clean_picture(garbage, "image/png")
         assert exc.value.context["reason"] in {"malformed_image", "decode_failed"}
 
+    def test_only_the_declared_format_is_decoded(self) -> None:
+        from PIL import Image as _PILImage
+
+        gif = BytesIO()
+        _PILImage.new("P", (8, 8)).save(gif, format="GIF")
+        assert _maybe_downscale(gif.getvalue(), "image/gif") == gif.getvalue()
+        with pytest.raises(PersonaError) as exc:
+            _maybe_downscale(gif.getvalue(), "image/png")
+        assert exc.value.context["reason"] == "malformed_image"
+
 
 class TestRichOutputServeExtensions:
     """Spec 28 — the uploads serve route (reused per D-28-10) resolves the

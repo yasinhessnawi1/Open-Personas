@@ -98,6 +98,18 @@ def test_task_scoped_document_lands_in_the_persona_workspace(
     assert [r["action"] for r in recorded] == ["upload.create"]
 
 
+def test_a_plain_form_has_a_field_limit_too(
+    client: tuple[TestClient, list[dict[str, Any]]],
+) -> None:
+    c, _ = client
+    resp = c.post(
+        f"/v1/personas/{_PERSONA}/uploads",
+        headers=_auth() | {"Content-Type": "application/x-www-form-urlencoded"},
+        content="a=b&" * 2_000,
+    )
+    assert resp.status_code == 400, resp.text
+
+
 def test_chat_document_upload_still_needs_its_conversation(
     client: tuple[TestClient, list[dict[str, Any]]],
 ) -> None:
