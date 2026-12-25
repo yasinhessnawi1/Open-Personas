@@ -369,6 +369,8 @@ Per-spec entries are added by the close-out phase of each spec.
   the deleted customer's id, so every checkout and the billing portal answered with an error, for
   good. When Stripe says that the customer was deleted, the account now gets a new one and goes
   to the free plan, since Stripe ended the old subscription with the customer.
+  Credits paid for before that are still granted when Stripe reports the payment late; a
+  payment that cannot be matched to its buyer for certain is an ERROR in the log.
 - **An erased persona's tool audit no longer comes back when one of its avatar jobs ends late
   (R9-383).** A persona erased while its avatar was being generated got one tool audit line
   back after the erasure, recreating `{persona}.tools.jsonl` in the audit root for good (or a

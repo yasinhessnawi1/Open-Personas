@@ -128,6 +128,10 @@ def resolve_stripe_customer(
     return set_stripe_customer(rls_engine, user_id=user_id, customer_id=customer_id)
 
 
+#: The Stripe customer metadata key naming the deleted customer a new one stands in for.
+REPLACES_KEY = "replaces"
+
+
 def set_replacement_customer(
     rls_engine: Engine,
     *,

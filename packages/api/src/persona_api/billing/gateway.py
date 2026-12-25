@@ -213,13 +213,19 @@ class StripeGateway:
 
         ``replaces`` is the deleted customer this one stands in for (R9-453). It is part of
         the idempotency key: under the plain key Stripe would answer with the deleted
-        customer again for as long as it remembers the first request.
+        customer again for as long as it remembers the first request. It is also kept in the
+        new customer's metadata: a payment that still names the deleted one is matched to its
+        buyer by it (``handlers._buyer_of_a_replaced_customer``).
         """
         # ``email`` is omitted (not passed as None) when absent — Stripe wants it absent,
         # not null. The annotation is a string under ``from __future__ import annotations``
         # (no runtime ``stripe`` import — the SDK stays lazy); mypy reads it via the
         # TYPE_CHECKING import.
         params: stripe.params.CustomerCreateParams = {"metadata": {"user_id": user_id}}
+        if replaces is not None:
+            from persona_api.services.subscription_service import REPLACES_KEY  # noqa: PLC0415
+
+            params["metadata"] = {"user_id": user_id, REPLACES_KEY: replaces}
         if email is not None:
             params["email"] = email
         customer = self._client.customers.create(
