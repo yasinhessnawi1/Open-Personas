@@ -81,6 +81,7 @@ from persona_runtime.held_decision import (
     hold_decision,
     hold_suggestion,
     is_held,
+    still_hold_suggestion,
 )
 from persona_runtime.initiative.verbs import (
     InitiativeVerb,
@@ -1002,12 +1003,13 @@ class ConversationLoop:
         # careful answer that held something. None of these gets an offer afterwards.
         in_distress = safety_verdict.in_distress
         after_care = is_held(conversation)
-        careful = after_care or safety_verdict.action is not InterceptAction.NONE
+        worried = safety_verdict.action is not InterceptAction.NONE
+        careful = after_care or worried
         held: dict[str, str] = {}
         if in_distress:
             held = hold_decision(conversation, suggestion_waits=self._suggestion_waits())
         elif careful and self._suggestion_waits():
-            held = hold_suggestion()
+            held = hold_suggestion() if worried else still_hold_suggestion(conversation)
         self._held_if_unfinished = held
         if safety_verdict.action is InterceptAction.HARD and safety_verdict.completion is not None:
             completion_text = safety_verdict.completion.chat_text
@@ -1122,7 +1124,7 @@ class ConversationLoop:
         # A yes after a careful answer may be about that answer, so a decision held over it is
         # asked once more instead of approved. Any other reply is about the careful answer.
         if after_care and is_affirmative_confirmation(user_message):
-            again = ask_again(conversation)
+            again = ask_again(conversation, suggestion_waits=self._suggestion_waits())
             if again is not None:
                 question, waiting = again
                 yield _text_chunk(question)

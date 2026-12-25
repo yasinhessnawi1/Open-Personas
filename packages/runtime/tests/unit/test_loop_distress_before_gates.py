@@ -573,3 +573,23 @@ async def test_a_reply_to_a_careful_answer_gets_no_question_of_the_clarity_check
     assert asked == []
     await _say("what is a good soup?", parts, conversation)
     assert asked == ["what is a good soup?"]
+
+
+async def test_a_suggestion_does_not_keep_a_chat_careful_for_long() -> None:
+    parts = _with_suggestion({})
+    conversation = _conversation()
+    await _say("tell me about soup", _worried(parts), conversation)
+    for message in ("with carrots?", "and salt?", "thanks, i will cook it"):
+        text, _, events = await _say(message, parts, conversation)
+        assert text == _CAREFUL
+        assert "initiative_verb" not in {e.type for e in events}
+
+    _, _, events = await _say("no", parts, conversation)
+    assert "initiative_verb" in {e.type for e in events}
+
+
+async def test_a_suggestion_settled_elsewhere_is_not_asked_about_again() -> None:
+    conversation = _conversation()
+    await _say(_WAKE_UP, _with_suggestion({}), conversation)
+    text, _, _ = await _say("yes", {"initiative_pending_provider": lambda: None}, conversation)
+    assert text == _CAREFUL

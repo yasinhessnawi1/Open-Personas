@@ -222,9 +222,9 @@ class VoiceOriginationGate:
         self._tentative = None
         armed = self._live_proposal()
         if armed is not None and armed.held and not is_affirmative_confirmation(transcript):
-            # An answer to the careful words, not to the echo: the proposal lapses.
-            self._armed = armed = None
-            only_if_sure = True
+            # An answer to the careful words, not to the echo and not to other work.
+            self._armed = None
+            return VoiceOriginationDecision.ordinary()
         if armed is not None:
             return await self._on_pending_turn(transcript, armed)
         # A9-T7: a spoken STEERING/reschedule ask ("pause that", "cancel it", "move it to 9") rides

@@ -404,3 +404,15 @@ async def test_a_reply_to_the_careful_words_is_no_change_to_the_held_proposal() 
     assert not (await gate.on_user_turn("no, every morning is the worst")).owns_turn
     assert amendment.calls == 0
     assert not (await gate.on_user_turn("yes")).owns_turn  # it lapsed
+
+
+@pytest.mark.parametrize("reply", ["cancel that", "no, stop it", "move it to 9"])
+async def test_a_no_to_the_careful_words_delegates_nothing(reply: str) -> None:
+    gate, *_ = _gate()
+    await gate.on_user_turn("brief me every morning")
+    gate.note_spoken_turn_committed(truncated=False)
+    gate.hold_in_distress()
+    gate.note_spoken_turn_committed(truncated=False)
+
+    assert not (await gate.on_user_turn(reply)).owns_turn
+    assert not (await gate.on_user_turn("yes")).owns_turn  # it lapsed

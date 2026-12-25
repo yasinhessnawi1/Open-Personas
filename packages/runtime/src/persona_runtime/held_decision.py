@@ -10,8 +10,8 @@ reply is about the careful answer: the model answers it, and the decision lapses
 when the person talks about something else.
 
 A suggestion of the persona waits in its own ledger, not on a message, so it does not lapse. There
-the mark alone is held (:func:`hold_suggestion`), for as long as the careful talk goes on, so that
-no yes or no in it decides the suggestion.
+the mark alone is held (:func:`hold_suggestion`), and for a few replies more
+(:func:`still_hold_suggestion`), so that no yes or no in the careful talk decides the suggestion.
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ __all__ = [
     "hold_decision",
     "hold_suggestion",
     "is_held",
+    "still_hold_suggestion",
 ]
 
 #: What a waiting decision is made of. The same names the gates of the loop write.
@@ -42,6 +43,10 @@ _DECISION_KEYS = (
 #: Marks a decision that a message took over from an earlier one, and holds the question that was
 #: asked. It names the decision, never why it was held: the row must not say what a message was.
 HELD_QUESTION_KEY = "held_question"
+
+#: How many replies the mark has outlived that worried nobody, and how many it may.
+_QUIET_REPLIES_KEY = "held_quiet_replies"
+_MAX_QUIET_REPLIES = 2
 
 _IS_IT_ABOUT = "Is your yes about this?\n\n"
 _SUGGESTION_QUESTION = "Shall I go ahead with what I suggested?"
@@ -76,6 +81,17 @@ def hold_suggestion() -> dict[str, str]:
     return {HELD_QUESTION_KEY: _SUGGESTION_QUESTION}
 
 
+def still_hold_suggestion(conversation: Conversation) -> dict[str, str]:
+    """The metadata for the answer to a quiet reply in a careful talk: the mark, or nothing.
+
+    It ends after a few such replies, or an open suggestion would keep a chat careful for days.
+    """
+    quiet = int(_last_said(conversation)[1].get(_QUIET_REPLIES_KEY, "0"))
+    if quiet >= _MAX_QUIET_REPLIES:
+        return {}
+    return {**hold_suggestion(), _QUIET_REPLIES_KEY: str(quiet + 1)}
+
+
 def decision_waits(conversation: Conversation) -> bool:
     """Whether the persona's last message asked for a decision, so a yes or no is about that."""
     metadata = _last_said(conversation)[1]
@@ -87,8 +103,10 @@ def is_held(conversation: Conversation) -> bool:
     return HELD_QUESTION_KEY in _last_said(conversation)[1]
 
 
-def ask_again(conversation: Conversation) -> tuple[str, dict[str, str]] | None:
-    """The question to ask once more and its metadata, or ``None`` when no decision is held.
+def ask_again(
+    conversation: Conversation, *, suggestion_waits: bool
+) -> tuple[str, dict[str, str]] | None:
+    """The question to ask once more and its metadata, or ``None`` when no decision waits.
 
     The metadata has no mark, so a yes to this question approves as it always did.
     """
@@ -97,4 +115,6 @@ def ask_again(conversation: Conversation) -> tuple[str, dict[str, str]] | None:
     if question is None:
         return None
     waiting = {key: metadata[key] for key in _DECISION_KEYS if key in metadata}
+    if not waiting and not suggestion_waits:
+        return None  # the suggestion was settled elsewhere
     return f"{_IS_IT_ABOUT}{question}", waiting
