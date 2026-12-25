@@ -28,7 +28,7 @@ For any question about your data, or to use any of your rights, write to [[OWNER
       heading: "What we collect",
       body: `**What you have to give us.** To have an account: an email address and a password. To buy a plan or a pack: your billing address and payment details. Without them we cannot give you the account or take the payment. Everything else in this list that comes from you is your choice.
 
-**Your account.** Your email address, your password (held by our sign-in provider, Clerk, never by us in readable form), and the first and last name you give us.
+**Your account.** Your email address, your password (held by our sign-in provider, Clerk, never by us in readable form), the first and last name you give us, and your time zone. The web app takes the time zone from your browser once, so that "tomorrow at 9" means 9 where you are; you can change it in Settings.
 
 **What you create and say.** Everything you put into Open Personas and everything your personas produce for you:
 
