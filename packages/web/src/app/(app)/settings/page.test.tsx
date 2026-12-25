@@ -82,13 +82,8 @@ vi.mock("@/components/settings/sensitive-data-consent-card", () => ({
 
 // R9-094: a client card with a suite of its own. The stub shows what the page hands it.
 vi.mock("@/components/settings/background-limit-setting", () => ({
-  BackgroundLimitSetting: (props: {
-    initial: { limit: number | null };
-    timezone: string;
-  }) => (
-    <div data-slot="background-limit-stub">
-      {`${props.initial.limit} in ${props.timezone}`}
-    </div>
+  BackgroundLimitSetting: (props: { initial: { limit: number | null } }) => (
+    <div data-slot="background-limit-stub">{props.initial.limit}</div>
   ),
 }));
 
@@ -387,10 +382,14 @@ describe("usage this month (R9-094)", () => {
     expect(
       document.querySelector('[data-slot="background-limit-stub"]')
         ?.textContent,
-    ).toBe("1000 in UTC");
+    ).toBe("1000");
     expect(
       document.querySelector('[data-slot="settings-usage-background"]'),
     ).toBeNull();
+    // The bell's rows about the limit link to `/settings#usage`.
+    expect(document.getElementById("usage")).toContainElement(
+      document.querySelector('[data-slot="background-limit-stub"]'),
+    );
   });
 
   it("does not speak of a limit where there is none", async () => {

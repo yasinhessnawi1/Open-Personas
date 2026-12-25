@@ -1,7 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useFormatter, useTranslations } from "next-intl";
+import { useTranslations } from "next-intl";
 import { useEffect, useId, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { unwrap } from "@/lib/api/client";
@@ -19,6 +19,11 @@ function isStored(choice: Choice, month: Month): boolean {
     : month.limit_enabled === choice.enabled;
 }
 
+/** The one that was read later. An answer from before a change can arrive after it. */
+function newer(a: Month, b: Month): Month {
+  return Date.parse(a.as_of) >= Date.parse(b.as_of) ? a : b;
+}
+
 /**
  * Settings, Usage: how much background work used of its limit, the button that lets it go on
  * for this month, and the switch for the limit (R9-094).
@@ -26,35 +31,42 @@ function isStored(choice: Choice, month: Month): boolean {
  * Everything shown is what the server says is stored, never what was pressed. While a choice
  * is being saved the old state stays, and a press then does nothing. When an answer got lost
  * the month is read again, since the choice can be stored although nobody told us (R9-436).
+ * A page that was read before the choice was stored never replaces what is stored since.
  *
  * Without a limit (self-hosted, or switched off by the operator) nothing is rendered.
  */
 export function BackgroundLimitSetting({
   initial,
-  timezone,
 }: {
   readonly initial: Month;
-  /** The person's saved zone: the month turns on another day in another zone. */
-  readonly timezone: string;
 }) {
   const t = useTranslations("settings");
-  const format = useFormatter();
   const api = useApi();
   const router = useRouter();
   const labelId = useId();
-  const hintId = useId();
-  const switchRef = useRef<HTMLButtonElement>(null);
+  const continueHintId = useId();
+  const switchHintId = useId();
+  const statusRef = useRef<HTMLParagraphElement>(null);
   const [month, setMonth] = useState(initial);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => setMonth(initial), [initial]);
+  useEffect(() => setMonth((shown) => newer(initial, shown)), [initial]);
 
-  function show(stored: Month): Month {
-    setMonth(stored);
-    // The month turned, or a plan changed, while this page was open: the rest of the card is
-    // about the old one.
-    if (stored.month_start !== month.month_start) router.refresh();
+  function show(choice: Choice, stored: Month): Month {
+    setMonth((shown) => newer(stored, shown));
+    if (!isStored(choice, stored)) {
+      const moved = stored.month_start !== month.month_start;
+      setError(
+        t(
+          choice.continue_month && moved
+            ? "backgroundLimitMonthMoved"
+            : "backgroundLimitFailed",
+        ),
+      );
+    }
+    // Also drops the page the browser kept for Back, which still has the old state.
+    router.refresh();
     return stored;
   }
 
@@ -65,6 +77,7 @@ export function BackgroundLimitSetting({
     setError(null);
     try {
       return show(
+        choice,
         await unwrap(
           await api.PATCH("/v1/me/background-limit", { body: choice }),
         ),
@@ -78,17 +91,20 @@ export function BackgroundLimitSetting({
         setError(t("backgroundLimitUnknown"));
         return null;
       }
-      if (!isStored(choice, stored)) setError(t("backgroundLimitFailed"));
-      return show(stored);
+      return show(choice, stored);
     } finally {
       setBusy(false);
     }
   }
 
   async function continueThisMonth() {
-    const stored = await save({ continue_month: month.month_start });
-    // The button goes away once it worked, and the keyboard must not be left nowhere.
-    if (stored !== null && !stored.paused_until) switchRef.current?.focus();
+    const asked = month.month_start;
+    const stored = await save({ continue_month: asked });
+    // The button goes away once it worked, or stands for another month now. The keyboard goes
+    // to a line that does nothing: Enter held a moment too long must not decide anything more.
+    if (stored && (!stored.paused_until || stored.month_start !== asked)) {
+      statusRef.current?.focus();
+    }
   }
 
   const { limit, background_used: used } = month;
@@ -103,17 +119,15 @@ export function BackgroundLimitSetting({
       aria-busy={busy}
     >
       <div aria-live="polite">
-        <p data-slot="background-limit-month">
-          {t("backgroundLimitMonth", {
-            used: usdFromCredits(used),
-            limit: usdFromCredits(limit),
-            date: format.dateTime(new Date(month.month_end), {
-              month: "long",
-              day: "numeric",
-              timeZone: timezone,
-            }),
-          })}
+        <p ref={statusRef} tabIndex={-1} data-slot="background-limit-month">
+          {on
+            ? t("backgroundLimitMonth", {
+                used: usdFromCredits(used),
+                limit: usdFromCredits(limit),
+              })
+            : t("backgroundLimitMonthOff", { used: usdFromCredits(used) })}
         </p>
+        <p>{t("backgroundLimitWhat")}</p>
         {paused ? (
           <p data-slot="background-limit-paused">
             {t("backgroundLimitPaused")}
@@ -132,24 +146,29 @@ export function BackgroundLimitSetting({
             variant="outline"
             className="aria-disabled:opacity-50"
             aria-disabled={busy}
-            aria-describedby={hintId}
+            aria-describedby={continueHintId}
             onClick={continueThisMonth}
           >
             {t("backgroundLimitContinue")}
           </Button>
-          <span id={hintId} className="type-caption">
+          <span id={continueHintId} className="type-caption">
             {t("backgroundLimitContinueHint")}
           </span>
         </div>
       ) : null}
       <div className="flex items-center justify-between gap-4">
-        <span id={labelId}>{t("backgroundLimitSwitch")}</span>
+        <div>
+          <p id={labelId}>{t("backgroundLimitSwitch")}</p>
+          <p id={switchHintId} className="type-caption">
+            {t("backgroundLimitSwitchHint")}
+          </p>
+        </div>
         <button
-          ref={switchRef}
           type="button"
           role="switch"
           aria-checked={on}
           aria-labelledby={labelId}
+          aria-describedby={switchHintId}
           aria-disabled={busy}
           onClick={() => save({ enabled: !on })}
           className="v-toggle aria-disabled:opacity-50"

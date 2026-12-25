@@ -337,7 +337,7 @@ export default async function SettingsPage() {
                   })}
                 </p>
                 {month.limit !== null && month.limit !== undefined ? (
-                  <BackgroundLimitSetting initial={month} timezone={timezone} />
+                  <BackgroundLimitSetting initial={month} />
                 ) : month.background_used > 0 ? (
                   <p data-slot="settings-usage-background">
                     {t("usageMonthBackground", {

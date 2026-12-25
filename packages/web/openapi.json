@@ -9199,6 +9199,11 @@
       },
       "MonthUsageResponse": {
         "properties": {
+          "as_of": {
+            "type": "string",
+            "format": "date-time",
+            "title": "As Of"
+          },
           "month_start": {
             "type": "string",
             "format": "date-time",
@@ -9269,6 +9274,7 @@
         "additionalProperties": false,
         "type": "object",
         "required": [
+          "as_of",
           "month_start",
           "month_end",
           "month_credits",
@@ -9276,7 +9282,7 @@
           "background_used"
         ],
         "title": "MonthUsageResponse",
-        "description": "The caller's current month: what was spent, by source, and on background work (R9-094).\n\nThe month runs from ``month_start`` up to ``month_end``: the calendar month in UTC on\nFree, the monthly return of the day the paid period began on a plan. ``month_credits`` is\nwhat the plan includes for a month, and ``None`` where nothing is metered (self-hosted).\n``background_used`` is the part of ``spent`` that went to work nobody asked for at that\nmoment: routines, memory, and personas that speak first.\n\n``limit`` is how many credits background work may use in a month before it pauses. It is\n``None`` where there is no such limit (self-hosted, or not switched on by the operator),\nand there is nothing to show or to change then. ``limit_enabled`` is the caller's own\nswitch for it. ``paused_until`` is when the pause ends, and ``None`` while background work\nruns, also when the caller let it go on."
+        "description": "The caller's current month: what was spent, by source, and on background work (R9-094).\n\nThe month runs from ``month_start`` up to ``month_end``: the calendar month in UTC on\nFree, the monthly return of the day the paid period began on a plan. ``month_credits`` is\nwhat the plan includes for a month, and ``None`` where nothing is metered (self-hosted).\n``background_used`` is the part of ``spent`` that went to work nobody asked for at that\nmoment: routines, memory, and personas that speak first.\n\n``limit`` is how many credits background work may use in a month before it pauses. It is\n``None`` where there is no such limit (self-hosted, or not switched on by the operator),\nand there is nothing to show or to change then. ``limit_enabled`` is the caller's own\nswitch for it. ``paused_until`` is when the pause ends, and ``None`` while background work\nruns, also when the caller let it go on.\n\n``as_of`` is when this was read. Of two answers the later one is true: an answer read\nbefore a change can arrive after it."
       },
       "MorningDigest": {
         "properties": {

@@ -142,7 +142,8 @@ mirrors only the `persona-web`-touching surface.
   `task_leg_background` counts as background work. Self-hosted keeps the ledger view.
 - **Usage has the limit for background work (R9-094)**: `BackgroundLimitSetting` shows the
   amount, "Continue this month" while work is paused, and the switch. It shows only what the
-  server has stored, and reads the month again when an answer got lost. Without a limit, which
+  server has stored, and reads the month again when an answer got lost. `as_of` in the answer
+  keeps a page that was read earlier from replacing a saved choice. Without a limit, which
   is the default, the card is as before. The bell's rows about it link to `/settings#usage`.
 - **Usage names days in the person's own time zone (R9-094)**: it uses the zone saved in the
   profile, and UTC when there is none.

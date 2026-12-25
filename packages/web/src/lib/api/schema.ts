@@ -5259,8 +5259,16 @@ export interface components {
      *     and there is nothing to show or to change then. ``limit_enabled`` is the caller's own
      *     switch for it. ``paused_until`` is when the pause ends, and ``None`` while background work
      *     runs, also when the caller let it go on.
+     *
+     *     ``as_of`` is when this was read. Of two answers the later one is true: an answer read
+     *     before a change can arrive after it.
      */
     MonthUsageResponse: {
+      /**
+       * As Of
+       * Format: date-time
+       */
+      as_of: string;
       /**
        * Month Start
        * Format: date-time
