@@ -993,6 +993,11 @@ subscription = Table(
     # each top-up invoice carries both, and the engine refuses an armed row without them.
     Column("auto_topup_consent_at", DateTime(timezone=True)),
     Column("auto_topup_consent_version", Text),
+    # R9-094 (migration 076), the limit for background work: when the person switched it off
+    # (NULL: it is on), and the start of the month they let the work go on in. The next month
+    # has another start, so that answer ends by itself.
+    Column("background_limit_off_at", DateTime(timezone=True)),
+    Column("background_continue_month", DateTime(timezone=True)),
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     # One Stripe subscription id maps to one user (partial-unique — NULL for Free users).
@@ -1024,6 +1029,8 @@ credit_transactions = Table(
     Column("cost_basis", Text),
     Column("billing_key", Text),
     Index("idx_credit_tx_user", "user_id"),
+    # One person's month (R9-094, migration 076), added up before background work starts.
+    Index("idx_credit_tx_user_created", "user_id", "created_at"),
     Index(
         "uq_credit_tx_billing_key",
         "billing_key",
@@ -2335,9 +2342,11 @@ notifications = Table(
         # the cardholder (3DS, or no saved card) and cannot complete without them. Also
         # "reminders and tasks are paused, you are out of credits" (R9-420): both are about
         # credits and open the billing page; ``message_key`` says which one it is.
+        # 'background_limit' = the month's limit for background work (migration 076, R9-094):
+        # the warning before it and the note when the work pauses.
         "kind IN ('run_terminal', 'persona_ready', 'schedule_executor_missing', "
         "'schedule_fired', 'event_trigger_dropped', 'schedule_deleted_task_paused', "
-        "'auto_topup')",
+        "'auto_topup', 'background_limit')",
         name="notifications_kind_check",
     ),
     CheckConstraint(

@@ -218,6 +218,41 @@ def test_deleted_mid_generation_skips_the_ping() -> None:
     assert ctx.metered == []
 
 
+# ----- background work paused for the month (R9-094) ---------------------------
+
+
+async def _never_asked(_excerpt: str) -> str:
+    raise AssertionError("no model call while background work is paused")
+
+
+def _paused_handler(repo: _Repo, policy: _RecordingPolicy, channel: _Channel) -> Any:  # noqa: ANN401
+    return TitleRefreshHandler(
+        generator=_never_asked,
+        repository=repo,
+        event_channel=channel,  # type: ignore[arg-type]
+        credits_policy=policy,  # type: ignore[arg-type]
+        rls_engine=object(),  # type: ignore[arg-type]
+        may_start=lambda owner_id: owner_id != "u1",
+    )
+
+
+def test_a_new_chat_gets_its_first_words_for_free_while_background_work_is_paused() -> None:
+    repo, policy, channel = _Repo(_data(title="")), _RecordingPolicy(), _Channel()
+    ctx = _run(_paused_handler(repo, policy, channel))
+    assert repo.writes == [("conv_1", "question 0")]
+    assert len(channel.published) == 1
+    assert policy.charges == []
+    assert ctx.metered == []
+
+
+def test_a_named_chat_keeps_its_name_while_background_work_is_paused() -> None:
+    repo, policy, channel = _Repo(_data()), _RecordingPolicy(), _Channel()
+    _run(_paused_handler(repo, policy, channel))
+    assert repo.writes == []
+    assert channel.published == []
+    assert policy.charges == []
+
+
 # ----- the excerpt window ------------------------------------------------------
 
 
