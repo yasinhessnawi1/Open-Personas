@@ -508,6 +508,13 @@ Per-spec entries are added by the close-out phase of each spec.
   was dropped: the persona said it was on it, and nothing ran and nothing was charged. The
   worker now sets it up whenever it can run chat turns, whatever the initiative setting.
   Nothing changes when initiative is on.
+- **The bell never shows another account's notices (R9-435).** Notices such as "Deleted My
+  diary" were kept in the browser for whoever used it, so the next person to sign in on a
+  shared computer could read up to 30 of them, also after the account was deleted. They are
+  now kept per account and removed when you sign out. The ones already in your browser are
+  removed once, because nobody can tell whose they are. This is about the web app's own
+  notices; the ones about finished tasks and new personas come from the server and were
+  never shared.
 - **Smaller gaps in the web app are closed.** A tool or skill you add on a persona's page is
   kept together with one added somewhere else, instead of asking you to choose (R9-366). A
   screen reader hears whether the page is saving, saved or not saved, and when a hologram could

@@ -11,7 +11,7 @@
  */
 
 import type { ReactNode } from "react";
-import { EDITION } from "@/auth/server";
+import { auth, EDITION } from "@/auth/server";
 import { HologramsProvider } from "@/components/hologram/holograms-provider";
 import { ToastProvider } from "@/components/patterns/toast";
 import { NameNudge } from "@/components/profile/name-nudge";
@@ -43,7 +43,7 @@ export async function AppShell({
   children: ReactNode;
   className?: string;
 }) {
-  const data = await fetchSidebarData();
+  const [data, { userId }] = await Promise.all([fetchSidebarData(), auth()]);
 
   return (
     // Spec 35 clusters L + M: the global notification (D-35-10/11) + confirm
@@ -66,7 +66,7 @@ export async function AppShell({
     // risking the "never two Rooms" guarantee.
     // HARD GUARD: the call's Room + <audio> + mic live inside CallSessionProvider,
     // never a route. The mini-bar (T2) renders inside it, bound to the session.
-    <NotificationProvider>
+    <NotificationProvider accountId={userId}>
       {/* Spec A11: the persistent user-level live channel (GET /v1/me/events),
           subscribed ONCE. Wraps ServerNotificationsProvider so the bell goes live
           (notification.created → refetch), and the open chat consumes message.delivered.

@@ -55,6 +55,10 @@ mirrors only the `persona-web`-touching surface.
   `RefusalText`), and name too many requests; `startTask` hands its refusal back instead of
   throwing. `(app)/error.tsx` keeps the shell when a page fails. It and `global-error.tsx`
   retry with `unstable_retry`, which asks the server again.
+- **The bell's own notices are kept per account (R9-435)**: `NotificationProvider` takes the
+  signed-in `accountId` from `AppShell` and keeps them under that account's key
+  (`lib/account-storage.ts`); signing out clears everything kept that way. The key all
+  accounts shared is removed on the next visit.
 
 ---
 
