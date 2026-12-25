@@ -76,7 +76,11 @@ from persona_api.approvals import ApprovalStore
 from persona_api.approvals.kill_switch import KillSwitchStore
 from persona_api.approvals.record import UnrecordedApprovals
 from persona_api.db.audit_factory import build_audit_logger, build_tool_audit_logger
-from persona_api.editions.factory import build_credits_policy, build_stripe_gateway
+from persona_api.editions.factory import (
+    build_background_gate,
+    build_credits_policy,
+    build_stripe_gateway,
+)
 from persona_api.errors import CommunityDbError
 from persona_api.initiative.deferred_flush import (
     InitiativeDeferredFlushHandler,
@@ -144,6 +148,7 @@ from persona_api.schedules.store import ScheduleStore
 from persona_api.schedules.tick import build_scheduler_tick
 from persona_api.schedules.tombstones import ScheduleTombstoneStore
 from persona_api.services import chat_service, persona_service
+from persona_api.services.background_limit import paused_or_at_limit
 from persona_api.services.forget_graph import ForgetReleaser
 from persona_api.services.hologram_design_service import hologram_backend
 from persona_api.services.model_tiers import plan_scoped_background_backend
@@ -363,6 +368,12 @@ def build_worker_registry(
         floor=config.agentic_credit_floor,
     )
 
+    # R9-094: whether background work may start for an owner now. Always yes with the flag off
+    # and in the community edition.
+    background_may_start = build_background_gate(
+        config, rls_engine=rls_engine, event_channel=event_channel
+    )
+
     # Title refresh (R9-020): dynamic self-improving conversation titles. The tier NAME
     # is the TITLE tier (P9 ``title`` surface — mid by default,
     # ``PERSONA_API_TITLE_TIER`` overridable; the recognition precedent); which registry
@@ -393,6 +404,7 @@ def build_worker_registry(
         rls_engine=rls_engine,
         cost_source=(runtime_factory.metadata_resolver if runtime_factory is not None else None),
         floor=config.agentic_credit_floor,
+        may_start=background_may_start,
     )
 
     # Turn-into-file (R9-025b): message action -> LLM extraction (mid tier by
@@ -732,6 +744,11 @@ def build_worker_registry(
             # end through the deferred-flush tenant registered just below.
             deferred_flush=QueueDeferredFlushScheduler(JobQueue(rls_engine)),
         )
+        # A persona speaks first only while its owner lets it (A6-D-8) and while their month has
+        # room for background work (R9-094). One check for the scan, the flush and the event door.
+        may_not_speak_first = paused_or_at_limit(
+            kill_switch.is_owner_autonomy_paused, background_may_start
+        )
         register_initiative_scan_handler(
             registry,
             handler=InitiativeScanHandler(
@@ -742,7 +759,7 @@ def build_worker_registry(
                 # releases (or expires) the owner's held batch. Same object as the sink;
                 # a distinct seam because A7's event door gets the sink and not this.
                 held_batch=pipeline,
-                pause_check=kill_switch.is_owner_autonomy_paused,
+                pause_check=may_not_speak_first,
                 # Spec M3 (T5b): owner-billed scan cost, idempotent + fail-soft.
                 credits_policy=build_credits_policy(config),
                 rls_engine=rls_engine,
@@ -762,7 +779,7 @@ def build_worker_registry(
                     n.persona_id for n in initiative_ledger.held_for_owner(owner)
                 },
                 dial_reader=_dial_reader,
-                pause_check=kill_switch.is_owner_autonomy_paused,
+                pause_check=may_not_speak_first,
                 credits_policy=build_credits_policy(config),
                 rls_engine=rls_engine,
                 cost_source=(
@@ -815,7 +832,7 @@ def build_worker_registry(
                     runtime_factory.metadata_resolver if runtime_factory is not None else None
                 ),
                 floor=0,
-                pause_check=kill_switch.is_owner_autonomy_paused,
+                pause_check=may_not_speak_first,
                 dial_reader=_dial_reader,
             )
     # Avatar generation (Spec A0 T9 → completed at R9-013, default path since the
@@ -1783,6 +1800,9 @@ def start_in_process_worker(
             dispatch_engine=dispatch_engine,
             rls_engine=tick_rls_engine,
             autonomy_pause_check=KillSwitchStore(tick_rls_engine).is_owner_autonomy_paused,
+            background_may_start=build_background_gate(
+                config, rls_engine=tick_rls_engine, event_channel=event_channel
+            ),
         )
 
     # N2 catalog auto-sync — additive, leader-gated, on the worker's cross-tenant dispatch

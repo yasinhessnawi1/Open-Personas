@@ -156,6 +156,14 @@ Per-spec entries are added by the close-out phase of each spec.
   the same as a routine in your tasks. For a task with a schedule the label follows the
   schedule, also for bookings you made before this update: change a booking to every day and
   the label goes.
+- **Operators can try the first part of a limit for background work (R9-094). It is off, so
+  nothing changes for anybody.** With `PERSONA_BACKGROUND_LIMIT_ENABLED=true` on the cloud
+  edition, routines, event watches, chat titles and personas that speak first stop once
+  background work used half of a plan's monthly credits, and start again with the next month.
+  A skipped routine keeps its next time, and the calendar says "Skipped, background work was
+  paused". What you ask for yourself goes on. Leave it off for now: memory and tasks that are
+  already under way do not stop yet, and there is no switch for it in Settings. Migration 074
+  adds what it needs to the database.
 - **On a paid plan, a task you hand over on a voice call is now charged for its model
   cost (R9-315). This changes what paid users pay; the free plan is unchanged.** When you
   confirm a spoken request on a call ("book that", "remind me every Monday"), the call
