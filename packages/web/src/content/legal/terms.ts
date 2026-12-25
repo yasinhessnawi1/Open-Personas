@@ -80,9 +80,13 @@ You must also follow the rules of every service you connect (for example the ter
     {
       id: "credits-and-billing",
       heading: "Credits, plans and payment",
-      body: `**Credits.** Open Personas is paid for with credits. Your balance and every price are shown in US dollars on the Billing page. Credits are not money: they cannot be withdrawn, transferred or exchanged for cash.
+      body: `**Credits.** Open Personas is paid for with credits. One credit pays for one US cent of use. Your balance and the prices of plans and packs are shown in US dollars on the Billing page. Credits are not money: they cannot be withdrawn, transferred or exchanged for cash.
 
-**How a call is charged.** Most things a persona does call a language model. Each call is charged at the price of the model that actually served it, for the amount of text it read and wrote. If a call fails and the model still used tokens (for example it returned an empty or broken answer), that attempt is charged too, at the price of the model that made it. A failed attempt that used no tokens costs nothing. Other services have their own price, such as image generation, voice and running code. The usage list in Settings shows what each turn cost.
+**How use is charged.** Most things a persona does call a language model. What a call costs you is worked out from the price of the model that actually served it and the amount of text it read and wrote, and it includes our margin. Amounts are rounded up to a whole credit, and a chat reply costs at least one credit. If a call fails and the model still used tokens (for example it returned an empty or broken answer), that attempt is charged too, in the same way. A failed attempt that used no tokens costs nothing. If you get no answer because every model failed, the turn is free.
+
+**Other use.** Some things have their own price, such as making a picture or running code. Work a persona does in the background uses credits too, such as building its memory, refreshing conversation titles and looking for something to bring up. A persona's hologram and using a persona in Claude cost no credits.
+
+**What you can see.** The usage list in Settings shows how many credits each kind of use took. For each chat turn it also shows the model, the amount of text, and what that model cost us, without our margin.
 
 **Plans.** There is a free plan and paid plans. Each plan gives you an amount of credit to spend every month. That monthly amount refreshes each month and what you do not use does not carry over. The current plans, their prices and their monthly amounts are on the Billing page. A paid plan renews every month until you cancel it. You can have one paid plan at a time. To change plans, manage or cancel your current plan in Manage subscription on the Billing page. Once it has ended, you can choose another plan there.
 
