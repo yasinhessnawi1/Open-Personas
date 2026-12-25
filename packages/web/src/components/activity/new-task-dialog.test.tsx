@@ -117,7 +117,7 @@ describe("NewTaskDialog (R11-B2)", () => {
     );
   });
 
-  async function startNowWith(action: ReturnType<typeof vi.fn>) {
+  async function startNowWith(action: ReturnType<typeof renderDialog>) {
     renderDialog(action);
     fireEvent.click(screen.getByRole("button", { name: /new task/i }));
     await fillGoalAndPersona("Kai");
