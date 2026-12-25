@@ -335,6 +335,8 @@ Per-spec entries are added by the close-out phase of each spec.
   is off by default, so nothing was lost.
 - **A long persona name stays inside its Message button** on the persona page; it ends in dots
   instead of running over the edge.
+- **The same turn saved twice in the same moment from Claude is stored once, without an error.**
+  One of the two calls could answer "Something went wrong on our side" although the turn was saved.
 - **A message with a very long run of spaces is read in one pass.** Three patterns (a clear yes, a
   clear no, and "stop suggesting things") tried every way to split the spaces.
 - **One slow free model no longer holds up a chat reply.** On the free plan, a model that has
