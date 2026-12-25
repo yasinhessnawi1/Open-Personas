@@ -170,10 +170,9 @@ class CrisisHelp:
                 images=images,
                 persist_user_message=retry_of is None,
                 edited_from=edit_of if replaced else None,
+                replaces=tuple(replaced),
                 reply=text,
             )
-            for message_id in replaced:
-                self._sink.supersede_message(message_id=message_id)
         except Exception as exc:  # noqa: BLE001 - the person gets the text whatever happens here
             # The type only: a database error can carry the message in its parameters.
             _log.warning("a reply was given but not saved ({kind})", kind=type(exc).__name__)

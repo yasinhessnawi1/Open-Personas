@@ -31,6 +31,7 @@ from persona.approvals import DecisionType
 from persona.errors import CreditsExhaustedError
 from persona_api.approvals.resolver import ResolutionOutcome
 from persona_api.billing.messages import CREDITS_EXHAUSTED_DETAIL
+from persona_api.db.models import messages as messages_t
 from persona_api.middleware.rate_limit import (
     MESSAGE_CHECK,
     InMemoryRateLimitStore,
@@ -39,6 +40,7 @@ from persona_api.middleware.rate_limit import (
 from persona_api.services.chat_turn_sink import MessagesTurnSink
 from persona_api.services.crisis_help import CrisisHelp
 from persona_runtime.safety_intercept import InterceptAction, safe_completion
+from sqlalchemy import select
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -171,6 +173,24 @@ def test_the_help_text_takes_the_place_of_the_old_reply(chat: Chat, way: str) ->
     assert said(answer) == _HELP
     assert chat.shown() == [("user", _CRISIS), ("assistant", _HELP)]
     assert [m["streaming_status"] for m in chat.messages()] == [None, "complete"]
+
+
+@pytest.mark.parametrize("way", ["retry", "edit"])
+def test_the_old_answer_stays_hidden_in_the_database(chat: Chat, way: str) -> None:
+    """The rows themselves (R9-429). A save that fails here is only logged, so the text the
+    person gets says nothing about it."""
+    _ask(chat, way, _CRISIS)()
+
+    with chat.state.rls_engine.connect() as conn:
+        rows = conn.execute(
+            select(messages_t.c.content, messages_t.c.superseded_at.is_not(None))
+            .where(messages_t.c.conversation_id == chat.conversation_id)
+            .order_by(messages_t.c.created_at)
+        ).all()
+    old = [("hello", True), ("old reply", True), (_CRISIS, False)]
+    if way == "retry":
+        old = [(_CRISIS, False), ("old reply", True)]
+    assert [tuple(row) for row in rows] == [*old, (_HELP, False)]
 
 
 @_ways
