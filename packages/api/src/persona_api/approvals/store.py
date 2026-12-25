@@ -176,20 +176,20 @@ class ApprovalStore:
             ).all()
         return frozenset(str(r[0]) for r in rows)
 
-    def get_pending_for_conversation(
+    def list_pending_for_conversation(
         self, owner_id: str, conversation_id: str
-    ) -> ActionProposal | None:
-        """The pending proposal for a conversation's waiting-on-user task (the A6 chat-twin reader).
+    ) -> list[ActionProposal]:
+        """The pending proposals of a conversation's waiting-on-user tasks, newest first.
 
-        Joins ``approval_proposals`` → ``tasks`` on ``task_id`` and scopes to the task tied to
-        ``conversation_id`` that is parked ``waiting(on_user)`` with a pending proposal (the shape a
-        gated leg leaves). RLS-scoped through both tables. No schema invariant forbids >1 task per
-        conversation, so the most recent proposal wins — the one the user is most plausibly replying
-        to (``state='waiting'`` / ``wait_kind='on_user'`` mirror ``TaskState.WAITING`` /
-        ``WaitKind.ON_USER``).
+        The A6 chat-twin reader. Joins ``approval_proposals`` → ``tasks`` on ``task_id`` and scopes
+        to the tasks tied to ``conversation_id`` that are parked ``waiting(on_user)`` with a pending
+        proposal (the shape a gated leg leaves; ``state='waiting'`` / ``wait_kind='on_user'`` mirror
+        ``TaskState.WAITING`` / ``WaitKind.ON_USER``). RLS-scoped through both tables. No schema
+        invariant forbids >1 task per conversation, so there can be several: which one a reply is
+        about is for the caller to say (R9-405).
         """
         with rls_connection(self._engine, owner_id) as conn:
-            row = (
+            rows = (
                 conn.execute(
                     select(proposals_t)
                     .select_from(proposals_t.join(tasks_t, proposals_t.c.task_id == tasks_t.c.id))
@@ -202,9 +202,9 @@ class ApprovalStore:
                     .order_by(proposals_t.c.created_at.desc())
                 )
                 .mappings()
-                .first()
+                .all()
             )
-        return row_to_proposal(row) if row is not None else None
+        return [row_to_proposal(r) for r in rows]
 
     def list_decisions(self, owner_id: str, proposal_id: str) -> list[ApprovalDecision]:
         """The append-only decisions for a proposal, oldest first (the audit trail)."""

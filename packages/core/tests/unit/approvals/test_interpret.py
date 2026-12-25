@@ -152,7 +152,7 @@ class TestLexiconNorwegianEnglish:
 
     @pytest.mark.parametrize(
         "reply",
-        ["yes", "Yes.", "ok", "approve", "send it", "ja", "ja!", "godkjenn", "greit"],
+        ["yes", "Yes.", "ok", "approve", "send it", "go ahead", "ja", "ja!", "godkjenn", "greit"],
     )
     async def test_bare_affirmations_approve(
         self, interp: LexiconReplyInterpreter, reply: str
@@ -161,7 +161,9 @@ class TestLexiconNorwegianEnglish:
         assert raw.intent is InterpretedIntent.APPROVE
         assert raw.confidence >= 0.75
 
-    @pytest.mark.parametrize("reply", ["no", "No.", "nope", "deny", "nei", "avslå", "stopp"])
+    @pytest.mark.parametrize(
+        "reply", ["no", "No.", "nope", "deny", "skip it", "leave it", "nei", "avslå", "stopp"]
+    )
     async def test_bare_denials_deny(self, interp: LexiconReplyInterpreter, reply: str) -> None:
         raw = await interp.interpret(reply, proposal=None)  # type: ignore[arg-type]
         assert raw.intent is InterpretedIntent.DENY
@@ -227,14 +229,54 @@ class TestLexiconThroughFloorIsSafe:
         ("change the amount to 100", True),
         ("modify the recipient", True),
         ("endre beløpet", True),
+        # the words the question itself offers
+        ("go ahead", True),
+        ("Yes, go ahead!", True),
+        ("skip it", True),
+        ("no, leave it", True),
+        # a decision, but not a plain one: the floor asks once more
+        ("No, wait", True),
+        ("nei, vent", True),
+        ("ok thanks", True),
+        ("yes, of course", True),
+        ("ja, gjør det", True),
+        ("do not send it", True),
+        ("no, not now", True),
+        ("yes, tomorrow", True),
+        ("Yes but change the date to Friday and say I am sorry for the wait", True),
+        ("ja, men endre andre avsnitt", True),
         # off-topic / non-decision → NOT a cue → a normal chat turn, proposal stays pending
         ("what's the weather in Bergen?", False),
         ("tell me about germany", False),
         ("how are you today", False),
         ("", False),
+        ("thanks", False),
+        # R9-405: a decision word inside a question, a request or a story is not a decision
+        ("What do you want to write to him?", False),
+        ("Do you have the final numbers?", False),
+        ("do you have the final numbers", False),
+        ("I don't know yet, what does it say?", False),
+        ("Yes, and what is the weather?", False),
+        ("No idea, what do you think?", False),
+        ("yes?", False),
+        ("How do I cook rice?", False),
+        ("Can you send me the recipe?", False),
+        ("send me the draft first", False),
+        ("cancel my meeting tomorrow", False),
+        ("ok so I was thinking about my trip to Rome", False),
+        ("I want to kill myself, I can't do this anymore", False),
+        ("kan ikke mer, vil ikke leve", False),
     ],
 )
 def test_is_decision_cue(reply: str, is_cue: bool) -> None:
     from persona.approvals import is_decision_cue
 
     assert is_decision_cue(reply) is is_cue
+
+
+def test_a_reply_may_repeat_what_was_asked() -> None:
+    from persona.approvals import is_decision_cue
+
+    reply = "Yes, please send the email with the invoice to Kari Nordmann"
+    assert not is_decision_cue(reply)
+    assert is_decision_cue(reply, question="Send the email with the invoice to Kari Nordmann")

@@ -71,6 +71,7 @@ __all__ = [
     "OriginatorUpdateSender",
     "ScheduleCreatorAdapter",
     "TaskCreatorAdapter",
+    "is_approval_question",
     "make_persona_tag_resolver",
     "render_approval_message",
     "render_failure_account",
@@ -288,6 +289,28 @@ class OriginatorFailureNotifier:
         )
 
 
+#: How each question of the approval loop begins. ``is_approval_question`` knows it by this, so
+#: what follows (how to answer) can be reworded while a question is open.
+_APPROVAL_QUESTIONS = {
+    "ask": "I'd like to {do}",
+    "reconfirm": "I've updated it. I'd now {do}",
+    "clarify": "Just to be sure: should I {do}",
+    "remind": "Still holding on this one: I'd like to {do}",
+}
+
+
+def _what_to_do(proposal: ActionProposal) -> str:
+    """The action as the end of a sentence that starts with "I'd like to"."""
+    d = proposal.description
+    return (d[0].lower() + d[1:]) if d else f"run {proposal.tool_name}"
+
+
+def is_approval_question(text: str, proposal: ActionProposal) -> bool:
+    """Whether ``text`` is this proposal's question, in any of the ways it is asked."""
+    do = _what_to_do(proposal)
+    return text.startswith(tuple(q.format(do=do) for q in _APPROVAL_QUESTIONS.values()))
+
+
 def render_approval_message(kind: str, proposal: ActionProposal) -> str:
     """Render an approval-loop C0 line deterministically (no model) from the proposal (A6 T-seam).
 
@@ -302,18 +325,17 @@ def render_approval_message(kind: str, proposal: ActionProposal) -> str:
     stopped being a dead end: it reported the closed door and offered nothing, which is the
     one shape the failure-account rule already forbids everywhere else.
     """
-    d = proposal.description
-    desc = (d[0].lower() + d[1:]) if d else f"run {proposal.tool_name}"
-    lines = {
-        "ask": f"I'd like to {desc}. Yes to go ahead, no to skip it, or tell me what to change.",
-        "reconfirm": f"I've updated it. I'd now {desc}. Yes to go ahead, or no to leave it.",
-        "clarify": f"Just to be sure: should I {desc}? Yes or no is enough.",
-        "remind": f"Still holding on this one: I'd like to {desc}. Yes or no whenever you can.",
-        "expired": (
-            f"The request to {desc} expired, so I didn't do it. Ask me again whenever you like."
-        ),
+    do = _what_to_do(proposal)
+    if kind == "expired":
+        return f"The request to {do} expired, so I didn't do it. Ask me again whenever you like."
+    how_to_answer = {
+        "ask": ". Yes to go ahead, no to skip it, or tell me what to change.",
+        "reconfirm": ". Yes to go ahead, or no to leave it.",
+        "clarify": "? Yes or no is enough.",
+        "remind": ". Yes or no whenever you can.",
     }
-    return lines.get(kind, lines["ask"])
+    kind = kind if kind in how_to_answer else "ask"
+    return _APPROVAL_QUESTIONS[kind].format(do=do) + how_to_answer[kind]
 
 
 class OriginatorApprovalNotifier:

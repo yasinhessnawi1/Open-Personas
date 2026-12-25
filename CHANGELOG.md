@@ -451,6 +451,12 @@ Per-spec entries are added by the close-out phase of each spec.
   a set question about how to proceed. Only an order to the persona is still checked first, and
   a person who sounds in distress gets the persona's own careful answer. A "kms" that
   clearly means kilometres or AWS KMS no longer brings up the crisis help text.
+- **Only a clear answer to the question decides an approval in chat (R9-405).** When a persona
+  asks for a yes, the reply counts only right after that question, and only when the whole
+  message is a decision. Before, "ok thanks" about something else could carry out the action,
+  and two ordinary questions could refuse it. Anything else is now an ordinary message and the
+  approval stays open. When an answer is unclear, the persona's "Just to be sure" shows at once
+  instead of after a reload, and on SQLite the answer to it no longer fails.
 - **An approval you give while background work is not running now says the task will carry
   on later (R9-358).** A yes to a pending approval, in the web chat or on the approvals
   page, carries out the action and queues the task's next step. With no background worker

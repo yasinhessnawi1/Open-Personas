@@ -137,8 +137,8 @@ def test_list_pending_for_owner_across_tasks_and_rls_scoped(
     assert [p.proposal_id for p in pending] == ["p1", "p2"]
 
 
-def test_get_pending_for_conversation(migrated_engine: Engine, app_engine: Engine) -> None:
-    """The A6 chat-twin reader: the pending proposal on a conversation's waiting(on_user) task."""
+def test_list_pending_for_conversation(migrated_engine: Engine, app_engine: Engine) -> None:
+    """The A6 chat-twin reader: the pending proposals on a conversation's waiting(on_user) tasks."""
     _seed(migrated_engine, "user_a", "persona_a", "t1")
     with migrated_engine.begin() as conn:
         conn.execute(
@@ -152,18 +152,17 @@ def test_get_pending_for_conversation(migrated_engine: Engine, app_engine: Engin
             )
         )
     store = ApprovalStore(app_engine)
-    assert store.get_pending_for_conversation("user_a", "c1") is None  # nothing pending yet
+    assert store.list_pending_for_conversation("user_a", "c1") == []  # nothing pending yet
     store.create_proposal(_proposal(pid="p1", owner="user_a", task="t1", persona="persona_a"))
 
-    found = store.get_pending_for_conversation("user_a", "c1")
-    assert found is not None
-    assert found.proposal_id == "p1"
-    assert store.get_pending_for_conversation("user_a", "c_other") is None  # wrong conversation
+    found = store.list_pending_for_conversation("user_a", "c1")
+    assert [p.proposal_id for p in found] == ["p1"]
+    assert store.list_pending_for_conversation("user_a", "c_other") == []  # wrong conversation
 
     # once the task leaves waiting(on_user), the reader no longer matches (defensive qualifier).
     with migrated_engine.begin() as conn:
         conn.execute(text("UPDATE tasks SET state='active', wait_kind=NULL WHERE id='t1'"))
-    assert store.get_pending_for_conversation("user_a", "c1") is None
+    assert store.list_pending_for_conversation("user_a", "c1") == []
 
 
 # --- one-pending-aware create (idempotent, no raw IntegrityError) -----------

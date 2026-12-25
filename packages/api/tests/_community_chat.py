@@ -201,9 +201,9 @@ class Chat:
     def shown(self) -> list[tuple[object, object]]:
         return [(m["role"], m["content"]) for m in self.messages()]
 
-    def send(self, text: str) -> Response:
+    def send(self, text: str, **more: object) -> Response:
         url = f"/v1/conversations/{self.conversation_id}/messages"
-        return self.client.post(url, json={"content": text})
+        return self.client.post(url, json={"content": text, **more})
 
     def retry(self, reply_id: str) -> Response:
         url = f"/v1/conversations/{self.conversation_id}/messages/{reply_id}/regenerate"

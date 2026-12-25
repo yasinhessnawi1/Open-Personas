@@ -209,6 +209,8 @@ _DENY: frozenset[str] = frozenset(
         "denied",
         "stop",
         "cancel",
+        "skip",
+        "leave",
         "dont",
         "don't",
         # Norwegian
@@ -245,7 +247,21 @@ _HEDGE: frozenset[str] = frozenset(
 )
 #: Politeness / filler words ignored when checking whether a reply is *only* affirm/deny.
 _FILLER: frozenset[str] = frozenset(
-    {"please", "thanks", "thank", "you", "it", "that", "this", "takk", "vær", "så", "snill", "den"}
+    {
+        "please",
+        "thanks",
+        "thank",
+        "you",
+        "it",
+        "that",
+        "this",
+        "ahead",
+        "takk",
+        "vær",
+        "så",
+        "snill",
+        "den",
+    }
 )
 #: Explicit change/edit markers (NO/EN) — a *deliberate* modify signal on a pending approval,
 #: distinct from the softer hedges (but/wait/maybe) so an off-topic aside is not mistaken for a
@@ -253,6 +269,63 @@ _FILLER: frozenset[str] = frozenset(
 _MODIFY_MARKERS: frozenset[str] = frozenset(
     {"change", "modify", "edit", "instead", "endre", "bytt", "rediger", "heller"}
 )
+#: Decision words that also start an ordinary request ("send me the draft", "cancel my
+#: meeting"), so with other words after them they are not an answer.
+_ALSO_REQUESTS: frozenset[str] = frozenset(
+    {
+        "do",
+        "go",
+        "send",
+        "stop",
+        "cancel",
+        "skip",
+        "leave",
+        "dont",
+        "don't",
+        "kjør",
+        "stopp",
+        "avbryt",
+        "ikke",
+    }
+)
+#: Small words that leave a decision a decision: "yes, of course", "no, not now". Used only by
+#: :func:`is_decision_cue`; the floor still finds a reply with one of them unclear.
+_COMPANY: frozenset[str] = frozenset(
+    {
+        "for",
+        "the",
+        "i",
+        "is",
+        "not",
+        "now",
+        "yet",
+        "of",
+        "course",
+        "fine",
+        "good",
+        "great",
+        "perfect",
+        "cool",
+        "that's",
+        "thats",
+        "sounds",
+        "det",
+        "er",
+        "på",
+        "gjør",
+        "bra",
+        "fint",
+        "jeg",
+        "nå",
+        "da",
+        "bare",
+        "gjerne",
+        "klart",
+    }
+)
+#: A reply that opens with yes or no and has at most this many words is about the question
+#: ("yes, tomorrow"). A longer one has moved on to something else.
+_SHORT_ANSWER_WORDS = 5
 
 _AFFIRM_CONFIDENCE = 0.95
 _AMBIGUOUS_CONFIDENCE = 0.2
@@ -264,21 +337,37 @@ def _tokenise(reply: str) -> list[str]:
     return cleaned.split()
 
 
-def is_decision_cue(reply: str) -> bool:
-    """True if a reply reads as a DECISION on a pending approval — affirm, deny, or modify.
+def is_decision_cue(reply: str, *, question: str = "") -> bool:
+    """True if the whole reply is a DECISION on a pending approval: affirm, deny, or modify.
 
     The A6 chat-twin's cue-gate: deterministic (no model), reusing the SAME NO/EN lexicon the floor
     uses, so twin-parity holds (the cue only supplies the "is this a reply to the approval?"
     determination the inbox gets structurally from a click; the resolver's floor then classifies).
 
-    Only a decision-like message is routed to the resolver — anything else runs a normal chat turn
-    and leaves the proposal PENDING (never auto-denied; the cue-gate's strictly-safer failure mode).
-    A deliberate change/edit marker counts (the user is engaging the approval); the floor then
-    governs (clarify / re-confirm — v1's lexicon can't extract NL edits, so a structured edit stays
-    an inbox action).
+    One decision word somewhere in a message is not enough (R9-405): "What do you want to write to
+    him?" has one, and two such messages refused the action. A question is never a decision.
+    Anything that is not one runs a normal chat turn and leaves the proposal PENDING (never
+    auto-denied; the cue-gate's strictly-safer failure mode).
+
+    An answer that is not a plain yes or no counts too ("no, wait", "yes, tomorrow", "change the
+    amount to 100"). The floor then asks once more; v1's lexicon can't extract NL edits, so a
+    structured edit stays an inbox action.
+
+    Args:
+        reply: The user's message.
+        question: What was asked, in words. A reply may repeat it ("yes, send the email to Kari").
     """
+    if "?" in reply:
+        return False
     content = [token for token in _tokenise(reply) if token not in _FILLER]
-    return any(token in _AFFIRM or token in _DENY or token in _MODIFY_MARKERS for token in content)
+    decisions = _AFFIRM | _DENY | _MODIFY_MARKERS
+    if not any(token in decisions for token in content):
+        return False
+    if decisions | _HEDGE | _COMPANY | set(_tokenise(question)) >= set(content):
+        return True
+    return content[0] in decisions - _ALSO_REQUESTS and (
+        len(content) <= _SHORT_ANSWER_WORDS or any(token in _MODIFY_MARKERS for token in content)
+    )
 
 
 class LexiconReplyInterpreter:
