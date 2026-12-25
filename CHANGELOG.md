@@ -374,6 +374,8 @@ Per-spec entries are added by the close-out phase of each spec.
 - **A delete no longer reports success while the file tools' copy is still there.** On Windows a
   copy that another program has open cannot be removed. The delete now fails before anything
   else is gone, so close the file and delete again.
+- **Files lists an attached document once.** The copy made for the persona's file tools was
+  listed beside it under the same name, and deleting that entry left the document in use.
 - **"Permanently delete" in Files deletes all of an attached document.** Its text is no longer
   quoted in the chat it was attached to, and its page images and stored details go with it, as
   when you remove it in the chat itself.

@@ -108,6 +108,7 @@ __all__ = [
     "list_for_conversation",
     "remove_all_for_conversation",
     "remove_document",
+    "staged_copies",
     "staged_document_path",
     "staged_documents_folder",
     "upload",
@@ -722,6 +723,30 @@ def staged_document_path(conversation_id: str, filename: str) -> str | None:
     """
     name = upload_name(filename)
     return None if name is None else f"{staged_documents_folder(conversation_id)}/{name}"
+
+
+def staged_copies(
+    *, file_storage: FileStorage, owner_id: str, persona_id: str, conversation_id: str
+) -> dict[str, str]:
+    """Where each attached document of a conversation is staged, and the ``doc_ref`` it is of.
+
+    Of two documents with the same name the later one has the copy, as in staging. Empty for
+    a ``conversation_id`` that cannot be one (it can come from a folder the persona made).
+    """
+    copies: dict[str, str] = {}
+    try:
+        for ref in list_for_conversation(
+            file_storage=file_storage,
+            owner_id=owner_id,
+            persona_id=persona_id,
+            conversation_id=conversation_id,
+        ):
+            path = staged_document_path(conversation_id, ref.filename)
+            if path is not None:
+                copies[path] = ref.doc_ref
+    except SandboxViolationError:
+        return {}
+    return copies
 
 
 def _remove_staged_copies(
