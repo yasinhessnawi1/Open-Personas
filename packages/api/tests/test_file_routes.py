@@ -230,6 +230,27 @@ def test_the_users_own_edit_of_an_upload_needs_no_grant(world: _World) -> None:
     assert r.status_code == 200, r.text
 
 
+def test_an_edit_that_makes_a_document_too_long_changes_nothing(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An upload of the new text would be refused too, so the document keeps its version."""
+    ref = world.upload("notes.txt", b"a\n", "text/plain")
+    file_id = world.client.get(f"{_base(world)}/resolve", params={"ref": ref}).json()["file"][
+        "file_id"
+    ]
+    stored = {p: p.read_bytes() for p in world.workspace.rglob("*") if p.is_file()}
+    monkeypatch.setattr("persona.documents.ingest.MAX_DOCUMENT_TOKENS", 20)
+
+    r = world.client.post(f"{_base(world)}/{file_id}/edits", json=_append("word " * 100, 1))
+
+    assert r.status_code == 422, r.text
+    assert "document_too_long" in r.text
+    assert {p: p.read_bytes() for p in world.workspace.rglob("*") if p.is_file()} == stored
+    assert [row["head_version"] for row in world.rows()] == [1]
+    small = world.client.post(f"{_base(world)}/{file_id}/edits", json=_append("b\n", 1))
+    assert small.status_code == 200, small.text
+
+
 def test_the_contracts_refusals_answer_with_their_status_sentence_and_reason(
     world: _World,
 ) -> None:
