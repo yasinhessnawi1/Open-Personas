@@ -365,6 +365,10 @@ Per-spec entries are added by the close-out phase of each spec.
   python-multipart, Pillow, pypdf, cryptography, certifi, aiohttp, urllib3, the MCP SDK and
   others move to a fixed version, and an uploaded picture is only offered to the decoder for its
   own type. **Upgrading:** rebuild your images, or run `uv sync`.
+- **A customer deleted by hand in the Stripe dashboard can buy again (R9-453).** The account kept
+  the deleted customer's id, so every checkout and the billing portal answered with an error, for
+  good. When Stripe says that the customer was deleted, the account now gets a new one and goes
+  to the free plan, since Stripe ended the old subscription with the customer.
 - **An erased persona's tool audit no longer comes back when one of its avatar jobs ends late
   (R9-383).** A persona erased while its avatar was being generated got one tool audit line
   back after the erasure, recreating `{persona}.tools.jsonl` in the audit root for good (or a

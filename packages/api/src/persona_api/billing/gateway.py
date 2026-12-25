@@ -29,6 +29,7 @@ __all__ = [
     "OffSessionAuthenticationRequiredError",
     "OffSessionChargeFailedError",
     "StripeGateway",
+    "list_live_subscriptions",
 ]
 
 _log = get_logger("api.billing.gateway")
@@ -101,6 +102,44 @@ def _invoice_payment_intent_id(invoice: Any) -> str | None:  # noqa: ANN401 (a S
     return None
 
 
+def list_live_subscriptions(
+    client: stripe.StripeClient | Any,  # noqa: ANN401
+    *,
+    customer_id: str,
+) -> list[Any]:
+    """The customer's Stripe subscriptions that have not ended.
+
+    Lists every status (``status="all"``) and drops only the ended ones, the same rule the
+    account eraser uses, so ``past_due``, ``unpaid``, ``paused`` and ``incomplete`` all
+    count. A customer that was deleted at Stripe has none left. Any other SDK error
+    propagates.
+    """
+    from persona_api.services.subscription_service import (  # noqa: PLC0415
+        ENDED_SUBSCRIPTION_STATUSES,
+    )
+
+    try:
+        listed = client.subscriptions.list(
+            params={"customer": customer_id, "status": "all", "limit": 100}
+        )
+        return [
+            sub
+            for sub in listed.auto_paging_iter()
+            if sub.status not in ENDED_SUBSCRIPTION_STATUSES
+        ]
+    except Exception as exc:
+        # The code alone proves nothing: a key for the wrong mode gets it for every customer,
+        # and "none left" puts a payer on the free plan. Only Stripe saying "deleted" counts.
+        if _is_resource_missing(exc) and _is_deleted_customer(client, customer_id):
+            return []
+        raise
+
+
+def _is_deleted_customer(client: stripe.StripeClient | Any, customer_id: str) -> bool:  # noqa: ANN401
+    """Whether Stripe itself says the customer was deleted. Any SDK error propagates."""
+    return getattr(client.customers.retrieve(customer_id), "deleted", None) is True
+
+
 class StripeGateway:
     """Holds the Stripe ``StripeClient`` + the publishable / webhook config.
 
@@ -162,13 +201,19 @@ class StripeGateway:
 
     # --- T2b: checkout (subscribe) + customer portal + Stripe Tax --------------
 
-    def create_customer(self, *, user_id: str, email: str | None) -> str:
+    def create_customer(
+        self, *, user_id: str, email: str | None, replaces: str | None = None
+    ) -> str:
         """Create a Stripe customer for ``user_id`` and return its id (Spec M4, T2b).
 
         Idempotent on ``customer:{user_id}`` (Stripe request idempotency) so two
         concurrent first-checkouts never mint duplicate customers — both get the SAME
         customer id. The caller persists it on ``subscription.stripe_customer_id`` and
         reuses it thereafter (create-or-fetch).
+
+        ``replaces`` is the deleted customer this one stands in for (R9-453). It is part of
+        the idempotency key: under the plain key Stripe would answer with the deleted
+        customer again for as long as it remembers the first request.
         """
         # ``email`` is omitted (not passed as None) when absent — Stripe wants it absent,
         # not null. The annotation is a string under ``from __future__ import annotations``
@@ -179,9 +224,22 @@ class StripeGateway:
             params["email"] = email
         customer = self._client.customers.create(
             params=params,
-            options={"idempotency_key": f"customer:{user_id}"},
+            options={
+                "idempotency_key": f"customer:{user_id}"
+                if replaces is None
+                else f"customer:{user_id}:replaces:{replaces}"
+            },
         )
         return customer.id
+
+    def customer_was_deleted(self, *, customer_id: str, error: Exception) -> bool:
+        """Whether ``error`` came from a customer that was deleted at Stripe (R9-453).
+
+        The error alone does not say it: a missing Price, or a key for the wrong mode, gets
+        the same code. So Stripe is asked for the customer, and only its "deleted" counts.
+        Any other error is ``False`` without a call; an SDK error while asking propagates.
+        """
+        return _is_resource_missing(error) and _is_deleted_customer(self._client, customer_id)
 
     def create_subscription_checkout(
         self,
@@ -290,23 +348,10 @@ class StripeGateway:
 
         Stripe, not the stored row, is the authority on whether a subscribe checkout
         would bill alongside an existing subscription: the row lags the webhooks and can
-        go stale. Lists every status (``status="all"``) and drops only the ended ones,
-        the same rule the account eraser uses, so ``past_due``, ``unpaid``, ``paused``
-        and ``incomplete`` all count. Any SDK error propagates; the route turns it into
-        its 502 and opens no checkout.
+        go stale. Any SDK error propagates; the route turns it into its 502 and opens no
+        checkout.
         """
-        from persona_api.services.subscription_service import (  # noqa: PLC0415
-            ENDED_SUBSCRIPTION_STATUSES,
-        )
-
-        listed = self._client.subscriptions.list(
-            params={"customer": customer_id, "status": "all", "limit": 100}
-        )
-        return [
-            sub.id
-            for sub in listed.auto_paging_iter()
-            if sub.status not in ENDED_SUBSCRIPTION_STATUSES
-        ]
+        return [sub.id for sub in list_live_subscriptions(self._client, customer_id=customer_id)]
 
     def create_portal_session(self, *, customer_id: str, return_url: str) -> str:
         """A Stripe billing-portal session; return its url (Spec M4, T2b).
