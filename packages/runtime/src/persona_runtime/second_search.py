@@ -75,8 +75,7 @@ _MAX_SENTENCE_CHARS = 300
 #: How many ``{`` of a reply are tried as the start of the answer.
 _MAX_STARTS = 20
 
-#: The part of the message that stands before the suggested words in the second query. An
-#: embedding model reads only the start of a long text, and the words must be in that start.
+#: The part of the message that stands after the suggestion in the second query.
 _MAX_QUERY_MESSAGE_CHARS = 1000
 
 
@@ -131,8 +130,12 @@ class ModelSecondSearchInterpreter:
 
 
 def build_second_query(message: str, suggestion: SearchSuggestion) -> str:
-    """The text of the second search: the message, the words and the sentence."""
-    parts = (message[:_MAX_QUERY_MESSAGE_CHARS], " ".join(suggestion.words), suggestion.sentence)
+    """The text of the second search: the words, the sentence and then the message.
+
+    An embedding model reads only the start of a long text, and a few hundred characters of
+    some scripts fill it. So the suggestion, which is what is new, stands first.
+    """
+    parts = (" ".join(suggestion.words), suggestion.sentence, message[:_MAX_QUERY_MESSAGE_CHARS])
     return "\n".join(part for part in parts if part)
 
 

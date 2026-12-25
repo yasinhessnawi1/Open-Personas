@@ -316,7 +316,7 @@ class _Words(_MeteredSideModel):  # type: ignore[misc]
         return response.model_copy(update={"content": json.dumps({"words": ["w"], "sentence": ""})})
 
 
-@pytest.mark.parametrize("prior", [0, 4, 14])
+@pytest.mark.parametrize("prior", [0, 4, 6, 14])
 async def test_the_second_search_runs_at_every_length_under_the_same_rules(prior: int) -> None:
     words = _Words()
     chat = _Chat(

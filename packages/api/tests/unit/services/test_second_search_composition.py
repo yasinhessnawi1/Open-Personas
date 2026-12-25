@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 from persona.backends.errors import ProviderError
+from persona_api.jobs.handlers.delegated_turn import DelegatedTurnHandler
 from persona_api.services import runtime_factory
 from persona_api.services.llm_usage_collector import UsageCollectingBackend
 from persona_api.services.runtime_factory import RuntimeFactory
@@ -87,7 +88,10 @@ def test_without_a_key_chat_is_built_without_it(
 
 
 @pytest.mark.asyncio
-async def test_the_chat_loop_is_given_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("spoken", [False, True], ids=["typed chat", "handed over by voice"])
+async def test_typed_chat_is_given_it_and_a_turn_from_voice_is_not(
+    spoken: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The real composition method, with the parts that need a database left out."""
     monkeypatch.setenv(_FLAG, "true")
     given: dict[str, Any] = {}
@@ -105,6 +109,19 @@ async def test_the_chat_loop_is_given_it(tmp_path: Path, monkeypatch: pytest.Mon
     monkeypatch.setattr(factory, "_load_persona", lambda _id: persona)
     monkeypatch.setattr(factory, "_scan_skills", lambda _persona: (object(), []))
     monkeypatch.setattr(factory, "_build_toolbox", _toolbox)
-    await factory.build_conversation_loop("p1")
-
-    assert isinstance(given["second_search_interpreter"], ModelSecondSearchInterpreter)
+    if spoken:
+        # The real handler asks for the loop. What it does with it is not the subject here.
+        handler = DelegatedTurnHandler.__new__(DelegatedTurnHandler)
+        handler._factory = factory
+        monkeypatch.setattr(handler, "_load_conversation", lambda *_: object())
+        await handler._run_turn(
+            SimpleNamespace(conversation_id="c1", persona_id="p1", verbatim_ask="x"),  # type: ignore[arg-type]
+            owner_id="u1",
+            delegation_key="k",
+            billing_key=None,
+            job_id="j",
+        )
+        assert given["second_search_interpreter"] is None
+    else:
+        await factory.build_conversation_loop("p1")
+        assert isinstance(given["second_search_interpreter"], ModelSecondSearchInterpreter)
