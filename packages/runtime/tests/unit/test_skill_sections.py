@@ -20,7 +20,7 @@ from persona.schema.chunks import PersonaChunk
 from persona.schema.conversation import Conversation, ConversationMessage
 from persona.schema.persona import Persona, PersonaIdentity
 from persona.schema.skills import SkillSpec, SkillTrust
-from persona.schema.tools import ToolCall
+from persona.schema.tools import ToolCall, ToolResult
 from persona.skills import (
     BUILTIN_ROOT,
     SkillInjector,
@@ -31,9 +31,10 @@ from persona.skills import (
 from persona.skills.composition import SKILL_TOTAL_TOKEN_BUDGET
 from persona.skills.sources.ingest import ingest_external_skill
 from persona.tools import Toolbox
+from persona.tools.protocol import AsyncTool, tool
 from persona_runtime.agentic.loop import AgenticLoop
 from persona_runtime.logging import MemoryTurnLogWriter
-from persona_runtime.loop import ConversationLoop, _backend_max_tokens
+from persona_runtime.loop import _FREE_SKILL_ROUNDS, ConversationLoop, _backend_max_tokens
 from persona_runtime.prompt import PromptBuilder
 from persona_runtime.router import Router
 from persona_runtime.tier import TierConfig, TierRegistry
@@ -68,7 +69,9 @@ class _Run:
         messages: list[ConversationMessage],
         audit: MemoryAuditLogger,
         writer: MemoryTurnLogWriter,
+        model_calls: int = 0,
     ) -> None:
+        self.model_calls = model_calls
         self.messages = messages
         self.prompt = "\n".join(str(m.content) for m in messages)
         self.events = [e for e in audit.events if e.store == "skill"]
@@ -112,6 +115,7 @@ async def _turn(
     native_tools: bool = False,
     earlier: tuple[ConversationMessage, ...] = (),
     remembered: str | None = None,
+    tools: tuple[AsyncTool, ...] = (),
 ) -> _Run:
     """One chat turn whose model plays ``rounds`` and then answers."""
     backend = ScriptedBackend(
@@ -119,6 +123,7 @@ async def _turn(
     )
     audit, writer = MemoryAuditLogger(), MemoryTurnLogWriter()
     common = _common(backend, skills, consent, audit)
+    common["toolbox"] = Toolbox([make_use_skill_tool(skills), *tools], allow_list=None)
     if remembered is not None:
         fact = PersonaChunk(id="f1", text=remembered, created_at=_NOW)
         common["stores"]["episodic"] = FakeStore(query_results=[fact])  # type: ignore[index]
@@ -133,7 +138,7 @@ async def _turn(
         pass
     messages = backend.last_stream_messages
     assert messages is not None
-    return _Run(messages, audit, writer)
+    return _Run(messages, audit, writer, model_calls=backend.chat_stream_calls)
 
 
 async def _chat(skills: list[SkillSpec], calls: list[_Args], consent: object = None) -> _Run:
@@ -403,6 +408,68 @@ def test_a_window_the_backend_states_is_not_raised_for_sections() -> None:
         max_tokens = 5000
 
     assert _backend_max_tokens(_Stated([]), section_tokens=1000) == 5000
+
+
+# --- the rounds of a turn -----------------------------------------------------
+
+
+def _recording_tools(ran: list[str]) -> tuple[AsyncTool, ...]:
+    def make(name: str) -> AsyncTool:
+        @tool(name=name, description=name)
+        async def run() -> ToolResult:
+            ran.append(name)
+            return ToolResult(tool_name=name, content=f"{name} ok", is_error=False)
+
+        return run
+
+    return tuple(make(name) for name in ("web_search", "web_fetch", "file_write"))
+
+
+@pytest.mark.asyncio
+async def test_a_report_is_still_written_when_the_skill_is_followed_step_by_step() -> None:
+    [spec] = SkillScanner([BUILTIN_ROOT]).scan(["web_research"])
+    page = {"skill_name": "web_research"}
+    steps: list[tuple[str, _Args]] = [
+        ("use_skill", page),
+        ("use_skill", {**page, "section": "scoping"}),
+        ("web_search", {}),
+        ("use_skill", {**page, "section": "sources"}),
+        ("web_fetch", {}),
+        ("web_search", {}),
+        ("web_fetch", {}),
+        ("use_skill", {**page, "section": "writing"}),
+        ("file_write", {}),
+    ]
+    ran: list[str] = []
+    rounds = [ScriptedRound(calls=[step]) for step in steps]
+    out = await _turn([spec], rounds, tools=_recording_tools(ran))
+    assert ran == ["web_search", "web_fetch", "web_search", "web_fetch", "file_write"]
+    assert out.model_calls == len(steps) + 1, "every step, and then the answer"
+
+
+@pytest.mark.parametrize("section", ["rubric", "no_such_section"], ids=["repeated", "refused"])
+@pytest.mark.asyncio
+async def test_a_model_that_only_reads_skill_text_is_stopped(section: str, tmp_path: Path) -> None:
+    spec = _skill(tmp_path, {"rubric": "THE RUBRIC"})
+    read = ("use_skill", {"skill_name": "sk", "section": section})
+    out = await _turn([spec], [ScriptedRound(calls=[read])] * 50, _Consent(_hash(spec)))
+    # Five counted rounds is the default; then the round over the cap and the final answer.
+    assert out.model_calls == _FREE_SKILL_ROUNDS + 5 + 2
+    assert "maximum number of tool calls" in out.prompt
+
+
+@pytest.mark.asyncio
+async def test_a_round_that_also_does_other_work_counts(tmp_path: Path) -> None:
+    spec = _skill(tmp_path, {"rubric": "THE RUBRIC"})
+    both = [("use_skill", {"skill_name": "sk"}), ("web_search", {})]
+    ran: list[str] = []
+    await _turn(
+        [spec],
+        [ScriptedRound(calls=both)] * 50,
+        _Consent(_hash(spec)),
+        tools=_recording_tools(ran),
+    )
+    assert len(ran) == 5
 
 
 # --- several calls in one round ----------------------------------------------

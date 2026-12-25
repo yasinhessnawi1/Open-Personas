@@ -13,9 +13,10 @@ The decisions that shape this file:
   ``boundary > compacted_up_to`` math), pre-computes the summary by awaiting the
   small tier, then hands ``manage()`` a sync no-op assembler that returns the
   pre-computed string. Never ``asyncio.run()`` inside that callable.
-- **D-05-11 (one round counter):** tool re-prompts and ``use_skill`` re-prompts
-  share one ``max_tool_rounds`` budget. At the cap, append a system nudge and do
-  one final tool-free generation.
+- **D-05-11 (one round counter):** ``max_tool_rounds`` bounds the re-prompts of a
+  turn. A round that only loads skill text is left out of it (Spec S4), at most
+  ``_FREE_SKILL_ROUNDS`` times a turn; further ones count like any other. At the
+  cap, append a system nudge and do one final tool-free generation.
 - **D-05-12 (episodic write-back):** the write is the LAST step, after the
   generation loop and before the final yield. Because ``turn`` is an async
   generator, a consumer that stops iterating early (or an exception mid-stream)
@@ -179,6 +180,13 @@ _MAX_TOOL_ROUNDS_NUDGE = (
     "You have used the maximum number of tool calls for this turn. "
     "Please provide your response based on the information gathered so far."
 )
+#: Rounds in which the model only calls ``use_skill`` that do not count toward
+#: ``max_tool_rounds`` (Spec S4), so following a skill's advice to read a section does not
+#: cost the search or the file the turn is for. Four is the front page and the three sections
+#: of the largest built-in skill (web_research), read one per round. It is counted by round,
+#: not by what was loaded, so a model that repeats a refused read uses it up and then meets
+#: the normal cap: a turn has at most ``max_tool_rounds`` + 4 rounds with tools.
+_FREE_SKILL_ROUNDS = 4
 _SUMMARISE_INSTRUCTION = (
     "Summarise the following conversation excerpt into a short paragraph, "
     "preserving names, facts, and decisions. Be concise."
@@ -1492,6 +1500,7 @@ class ConversationLoop:
         # the base prompt is rebuilt each round (to pick up newly injected skill
         # content) and these are appended after it.
         rounds = 0
+        skill_rounds = 0
         skill_used: str | None = None
         matched_skill_content: str | None = None
         # Spec 24 (D-24-4): per-turn skill-composition chain (depth cap + cycle
@@ -1607,7 +1616,10 @@ class ConversationLoop:
                 round_usages.append(round_usage)
                 priced_rounds.append(_priced_round(backend, round_usage, outcome.served))
 
-            at_cap = rounds >= self._max_tool_rounds
+            free_round = skill_rounds < _FREE_SKILL_ROUNDS and all(
+                call.name == "use_skill" for call in round_calls
+            )
+            at_cap = rounds >= self._max_tool_rounds and not free_round
             if round_calls and not at_cap:
                 # The round's pre-tool narration (e.g. "Astrid is searching…")
                 # already streamed delta-by-delta above (architecture §7.2).
@@ -1715,7 +1727,10 @@ class ConversationLoop:
                 # One round = one re-prompt-after-dispatch (D-05-11), regardless
                 # of how many tool calls this round contained. The counter bounds
                 # re-generations, not individual dispatches.
-                rounds += 1
+                if free_round:
+                    skill_rounds += 1
+                else:
+                    rounds += 1
                 continue
 
             if round_calls and at_cap:

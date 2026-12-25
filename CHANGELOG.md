@@ -98,7 +98,9 @@ Per-spec entries are added by the close-out phase of each spec.
   given to the model and lists each section with when to read it; the model reads one by calling
   `use_skill` with `section`, and gets its exact text. The research skill is the first to use
   this: its procedure, its rules and its rubric for judging sources used to be cut to fit, and
-  now all of it reaches the model. Reading a section takes one more model call in that turn. A
+  now all of it reaches the model. Reading a section takes one more model call in that turn. In
+  chat, up to four calls that only load skill text do not count toward the five tool rounds of
+  a turn, so a report asked for as a file is still written. A
   skill's approval covers its sections: if one changes, you are asked again, and a file that is
   not the approved one is never read. Skills without sections are unchanged and need no new
   approval. Front pages and sections together may use 6,000 tokens in a turn; past that the
