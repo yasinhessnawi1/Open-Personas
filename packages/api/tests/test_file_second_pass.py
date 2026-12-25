@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -91,7 +92,10 @@ def test_a_produced_name_that_cleans_to_a_sidecar_is_refused(world: _World, host
     second = _code_execution(world, hostile, data)
 
     assert second.is_error or not second.artifacts
-    assert PROTECTED_PATH_SENTENCE in second.content
+    # Windows refuses a name ending in a dot, a space or a control character earlier.
+    refused_by_name = sys.platform == "win32" and hostile[-1] in ". \x07"
+    said = "its name is not allowed" if refused_by_name else PROTECTED_PATH_SENTENCE
+    assert said in second.content
     assert _at(world, path + ".f5.json").read_bytes() == sidecar
     assert len(world.rows()) == 1
     listing = world.client.get(f"/v1/personas/{world.pid}/artifacts")

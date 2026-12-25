@@ -444,6 +444,7 @@ def test_a_long_run_is_cut_and_a_large_window_stays_bounded() -> None:
         sp(2, "Many paragraphs", *(para(f"p{n}") for n in range(30_000))),
         table(9, *((f"row {n}", "a cell") for n in range(60_000))),
     ],
+    ids=["runs", "paragraphs", "table"],  # the shapes are too long for a Windows test id
 )
 def test_one_shape_too_large_for_a_read_is_shown_in_part(shapes: str) -> None:
     """Small values, very many of them: the structure around each one is counted too."""

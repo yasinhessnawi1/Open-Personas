@@ -42,7 +42,35 @@ if sys.platform.startswith("linux"):
 module_name, _, function_name = target.partition(":")
 function = getattr(importlib.import_module(module_name), function_name)
 
+def peak_working_set_bytes():
+    # Windows has no resource module; the kernel keeps the same peak for the process.
+    import ctypes
+    from ctypes import wintypes
+
+    class Counters(ctypes.Structure):
+        _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD)] + [
+            (name, ctypes.c_size_t)
+            for name in (
+                "PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage",
+                "QuotaPagedPoolUsage", "QuotaPeakNonPagedPoolUsage",
+                "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage",
+            )
+        ]
+
+    counters = Counters()
+    counters.cb = ctypes.sizeof(counters)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    ask = kernel32.K32GetProcessMemoryInfo
+    ask.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
+    ask.restype = wintypes.BOOL
+    if not ask(kernel32.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return counters.PeakWorkingSetSize
+
 def peak_rss_bytes():
+    if sys.platform == "win32":
+        return peak_working_set_bytes()
     try:
         for line in open("/proc/self/status"):
             if line.startswith("VmHWM:"):
