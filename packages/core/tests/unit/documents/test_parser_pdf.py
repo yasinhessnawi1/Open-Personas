@@ -111,6 +111,55 @@ class TestPagesWithoutText:
 
         assert result.pages_without_text == ", ".join([*map(str, range(2, 41, 2)), "..."])
 
+    def test_a_page_whose_pictures_cannot_be_listed_is_named(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def _broken(_page: pypdf.PageObject) -> None:
+            raise KeyError("/XObject")
+
+        monkeypatch.setattr(pypdf.PageObject, "images", property(_broken))
+
+        result = parse_pdf(_pages(tmp_path / "stamp.pdf", [1, 3]))
+
+        assert result.pages_without_text == "2"
+        assert "Thank you." in result.full_text
+
+
+def _too_much(*_args: object) -> None:
+    raise MemoryError
+
+
+class TestTooMuchMemory:
+    @pytest.mark.parametrize(
+        ("owner", "name", "value"),
+        [
+            (pypdf.PdfReader, "__init__", _too_much),
+            (pypdf.PdfReader, "decrypt", _too_much),
+            (pypdf.PdfReader, "pages", property(_too_much)),
+            (pypdf.PageObject, "extract_text", _too_much),
+            (pypdf.PageObject, "images", property(_too_much)),
+        ],
+        ids=["open", "decrypt", "pages", "text", "pictures"],
+    )
+    def test_it_is_no_scan_and_no_damaged_file(
+        self,
+        owner: type,
+        name: str,
+        value: object,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        path = FIXTURE_DIR / "partly-scanned.pdf"
+        if name == "decrypt":
+            writer = pypdf.PdfWriter(clone_from=path)
+            writer.encrypt("secret", algorithm="RC4-128")
+            path = tmp_path / "encrypted.pdf"
+            writer.write(path)
+        monkeypatch.setattr(owner, name, value)
+
+        with pytest.raises(MemoryError):
+            parse_pdf(path)
+
 
 class TestCorruptPdf:
     def test_corrupt_bytes_raise_corrupt_error(self) -> None:

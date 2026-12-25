@@ -23,6 +23,8 @@ Fail-safe handling, always as a
 - Encrypted PDFs without a passphrase, with ``reason="encrypted"``.
 - PDFs without a page that can be read, with ``reason="unreadable"``.
 - Scans, with ``reason="scan"``.
+
+A ``MemoryError`` is passed on: the file takes too much to read, and is not damaged.
 """
 
 from __future__ import annotations
@@ -125,6 +127,8 @@ def parse_pdf(path: Path) -> ParseResult:
 
     try:
         reader = pypdf.PdfReader(str(path))
+    except MemoryError:
+        raise
     except Exception as exc:  # noqa: BLE001 — adapter-boundary catch
         reason = _classify_open_failure(exc)
         raise CorruptDocumentError(
@@ -137,6 +141,8 @@ def parse_pdf(path: Path) -> ParseResult:
         # to-read" PDFs); on failure, surface as encrypted.
         try:
             decrypted_ok = reader.decrypt("") not in (0,)  # 0 = failure
+        except MemoryError:
+            raise
         except Exception:  # noqa: BLE001
             decrypted_ok = False
         if not decrypted_ok:
@@ -151,6 +157,8 @@ def parse_pdf(path: Path) -> ParseResult:
 
     try:
         page_count = len(reader.pages)
+    except MemoryError:
+        raise
     except Exception as exc:  # noqa: BLE001
         raise CorruptDocumentError(
             "could not read the pages of the PDF",
@@ -221,6 +229,8 @@ def _extract_pages(reader: Any) -> tuple[list[DocumentSection], list[int], int]:
     for page_index, page in enumerate(reader.pages, start=1):
         try:
             page_text = page.extract_text() or ""
+        except MemoryError:
+            raise
         except Exception:  # noqa: BLE001 — adapter-boundary catch
             page_text = ""
             error_count += 1
@@ -237,6 +247,8 @@ def _has_picture(page: Any) -> bool:  # noqa: ANN401
     """Whether ``page`` has a picture on it, or cannot say. No picture is decoded."""
     try:
         return len(page.images) > 0
+    except MemoryError:
+        raise
     except Exception:  # noqa: BLE001
         return True
 
