@@ -101,6 +101,7 @@ from persona_api.routes import (
     models,
     personas,
     runs,
+    shared_personas,
     tasks,
     tools,
     uploads,
@@ -1387,15 +1388,21 @@ def create_app(config: APIConfig | None = None) -> FastAPI:
     # T11 runs, T12 me/health, T13 tools). Kept as an explicit include list so
     # the surface is visible in one place.
     _register_routers(app)
+    app.state.shared_personas = shared_personas.check_shared_personas_config(config)
     mount_mcp_server(app, config)
 
     return app
 
 
 def _build_rate_limiter(config: APIConfig, rls_engine: Engine | None) -> RateLimiter:
-    """The §6 limiter, with the limit of the MCP server's ``save_turn``."""
+    """The §6 limiter, with the limits that only this app needs."""
     return build_rate_limiter(
-        config, rls_engine, per_endpoint={SAVE_RATE_LIMIT_KEY: config.rate_limit_messages}
+        config,
+        rls_engine,
+        per_endpoint={
+            SAVE_RATE_LIMIT_KEY: config.rate_limit_messages,
+            shared_personas.INVITE_RATE_LIMIT_KEY: shared_personas.INVITE_RATE_LIMIT,
+        },
     )
 
 
@@ -1423,4 +1430,5 @@ def _register_routers(app: FastAPI) -> None:
     app.include_router(tasks.router)  # spec A6: the tasks read surface (list / detail / audit)
     app.include_router(models.router)  # spec M1: model catalog — curated shortlist + browse-all
     app.include_router(voice.router)  # R9-025a: tts/stt proxy — read-aloud + mic dictation
+    app.include_router(shared_personas.router)  # shared personas (no way in when off)
     app.include_router(billing.router)  # spec M4: Stripe billing (gated dark; 404 when off)

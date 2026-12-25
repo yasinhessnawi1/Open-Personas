@@ -709,7 +709,9 @@ async def reconcile_voice_assignments(
     try:
         with sweep_engine.begin() as conn:
             rows = conn.execute(
-                select(personas_t.c.id, personas_t.c.owner_id, personas_t.c.yaml)
+                select(personas_t.c.id, personas_t.c.owner_id, personas_t.c.yaml).where(
+                    personas_t.c.shared_from.is_(None)  # a member's copy has no voice
+                )
             ).all()
     except Exception as exc:  # noqa: BLE001 — never block/crash boot on a listing failure
         _LOG.warning(

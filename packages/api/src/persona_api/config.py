@@ -517,6 +517,10 @@ class APIConfig(BaseSettings):
     mcp_server_url: str = ""
     mcp_server_issuer: str = ""
     mcp_server_jwks_url: str = ""
+    # Shared personas: an owner lets named people use a persona through the Claude connector,
+    # each with a copy and memories of their own. Hosted only. Off, there is no way in: the ways
+    # out stay for whoever shared or joined before (persona_api.routes.shared_personas).
+    shared_personas_enabled: bool = False
     # R9-081 / R9-120: may a persona SPEAK FIRST on a connector, or only reply there?
     # ON by default, because the capability is the point and a flag that ships off is how
     # sixteen capabilities once ran dark here. It exists because the only other off switch

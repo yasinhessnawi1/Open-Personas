@@ -15,6 +15,7 @@ import { describe, expect, it, vi } from "vitest";
 import { SensitiveDataConsentGate } from "@/components/profile/sensitive-data-consent-gate";
 import { TimezoneSaver } from "@/components/profile/timezone-saver";
 import { NotificationProvider } from "@/components/providers/notification-provider";
+import { InviteForwarder } from "@/components/sharing/invite-forwarder";
 
 const build = vi.hoisted(() => ({ edition: "cloud" as "cloud" | "community" }));
 
@@ -47,6 +48,11 @@ async function shell(): Promise<ReactElement[]> {
 function gates(tree: ReactElement[]): ReactElement[] {
   return tree.filter((el) => el.type === SensitiveDataConsentGate);
 }
+
+it("goes on to a waiting invite from whichever page the sign-in ended on", async () => {
+  const mounted = (await shell()).filter((el) => el.type === InviteForwarder);
+  expect(mounted).toHaveLength(1);
+});
 
 it("tells the bell whose it is, so another account does not get its notices (R9-435)", async () => {
   const bells = (await shell()).filter(
