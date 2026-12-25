@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import threading
 from datetime import datetime  # noqa: TC003 — reinforce() takes a runtime datetime
 from pathlib import Path  # noqa: TC003 — used at runtime by ChromaBackend.__init__
@@ -45,7 +46,7 @@ from persona.stores.chroma_pool import widen_index_pool
 from persona.stores.guarded import check_requires_kinds, guarded_batch
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Iterable, Mapping, Sequence
 
     from persona.stores.embedder import Embedder
 
@@ -488,8 +489,50 @@ class ChromaBackend:
         }
         if where:
             kwargs["where"] = where
-        raw = collection.query(**kwargs)
-        return _materialise_query(raw)
+        found = _materialise_query(collection.query(**kwargs))
+        if len(found) < n_results:
+            found += _skipped_by_the_index(collection, found, embeddings[0], where)
+            found.sort(key=lambda c: c.distance if c.distance is not None else 0.0)
+        return found[:n_results]
+
+
+def _skipped_by_the_index(
+    collection: Any,  # noqa: ANN401 — Chroma's API
+    found: list[PersonaChunk],
+    query: list[float],
+    where: dict[str, Any] | None,
+) -> list[PersonaChunk]:
+    """The matching rows a search that came back short left out, with their distance.
+
+    Chroma's index is approximate and now and then skips a stored row, even among five. A search
+    that found fewer than it was asked for should have found every match, so what is missing can
+    be named exactly and read directly.
+    """
+    seen = {c.id for c in found}
+    stored = collection.get(where=where or None, include=[])["ids"]
+    missing = [i for i in stored if i not in seen]
+    if not missing:
+        return []
+    raw = collection.get(ids=missing, include=["documents", "metadatas", "embeddings"])
+    return [
+        _meta_to_chunk(
+            chunk_id=str(chunk_id),
+            text=str(text or ""),
+            meta=meta or {},
+            distance=_cosine_distance(query, embedding),
+        )
+        for chunk_id, text, meta, embedding in zip(
+            raw["ids"], raw["documents"], raw["metadatas"], raw["embeddings"], strict=True
+        )
+    ]
+
+
+def _cosine_distance(a: Iterable[float], b: Iterable[float]) -> float:
+    """As the collections measure it (``space: cosine``)."""
+    left, right = [float(x) for x in a], [float(x) for x in b]
+    norm = math.hypot(*left) * math.hypot(*right)
+    dot = sum(x * y for x, y in zip(left, right, strict=True))
+    return 1.0 - dot / norm if norm else 1.0
 
 
 # -- materialisation helpers -------------------------------------------------
