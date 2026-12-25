@@ -285,6 +285,8 @@ Per-spec entries are added by the close-out phase of each spec.
   edition, where the main chains serve every user and may hold free models;
   `PERSONA_OPENROUTER_PAID_DENY_DATA_COLLECTION` set to true or false overrides either
   way. See `.env.example`.
+- **A fetched skill cannot be written outside the skill mirror.** A skill whose front matter gives
+  a path as its name (`../../x`) is now skipped with a warning when skills are synced.
 - **`persona.logging.redact_secrets` recognises more credential shapes.** On top
   of Bearer tokens, `sk-` keys (OpenAI, OpenRouter, Anthropic), labelled values
   such as `api_key=` and long opaque runs, it now masks Stripe secret and

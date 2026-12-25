@@ -81,6 +81,11 @@ def ingest_external_skill(
         md = meta.get("metadata")
         if not isinstance(md, dict):
             md = {}
+        # The name becomes the skill's directory in the mirror, and front matter is
+        # author-controlled: a name that is a path would be written outside the mirror.
+        declared = str(meta.get("name", name))
+        if set(declared) & set("/\\:\0") or not declared.strip(" ."):
+            raise SkillManifestError("skill name is a path", context={"path": str(skill_md)})
         spec = SkillSpec(
             name=meta.get("name", name),
             description=meta["description"],
