@@ -853,7 +853,8 @@ def _rasterise_and_persist_pages(
             for page_index in range(page_count):
                 page = pdf[page_index]
                 try:
-                    pil_image = page.render(scale=_page_scale(*page.get_size(), dpi)).to_pil()
+                    width, height = page.get_size()
+                    pil_image = page.render(scale=_page_scale(width, height, dpi)).to_pil()
                     buf = io.BytesIO()
                     pil_image.save(buf, format="PNG")
                     png_bytes = buf.getvalue()
