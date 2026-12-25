@@ -12,12 +12,24 @@
  * whether to wire `onRetryMessage` / `onEditMessage` for each row, or pass
  * `undefined`, by message-action-bar.tsx's existing "omit to hide" contract.
  * use-chat.ts uses the third to find what was pressed in the saved conversation.
+ *
+ * R9-429: an unsent message is not part of the conversation yet, so its rows never
+ * count here. The last saved answer keeps its buttons above them.
  */
 
 import { isOwnId } from "./unsent";
 
 export interface TailMessageLike {
   role: string;
+  unsent?: unknown;
+}
+
+/** What the conversation has after `index`. */
+function sentAfter(
+  messages: readonly TailMessageLike[],
+  index: number,
+): TailMessageLike[] {
+  return messages.slice(index + 1).filter((m) => !m.unsent);
 }
 
 /** True iff `messages[index]` is the conversation's CURRENT last assistant message. */
@@ -25,7 +37,12 @@ export function isLastAssistantMessage(
   messages: readonly TailMessageLike[],
   index: number,
 ): boolean {
-  return messages[index]?.role === "assistant" && index === messages.length - 1;
+  const message = messages[index];
+  return (
+    message?.role === "assistant" &&
+    !message.unsent &&
+    sentAfter(messages, index).length === 0
+  );
 }
 
 /**
@@ -38,12 +55,10 @@ export function isLastUserMessage(
   messages: readonly TailMessageLike[],
   index: number,
 ): boolean {
-  if (messages[index]?.role !== "user") return false;
-  if (index === messages.length - 1) return true;
-  return (
-    index === messages.length - 2 &&
-    messages[messages.length - 1]?.role === "assistant"
-  );
+  const message = messages[index];
+  if (message?.role !== "user" || message.unsent) return false;
+  const [reply, ...more] = sentAfter(messages, index);
+  return !reply || (reply.role === "assistant" && more.length === 0);
 }
 
 interface Message extends TailMessageLike {
@@ -81,8 +96,8 @@ export function savedTailTarget<T extends Message>(
  * persona asked there has its answer then, and shows no buttons.
  */
 export function isAnswered(
-  messages: readonly { role: string }[],
+  messages: readonly TailMessageLike[],
   index: number,
 ): boolean {
-  return messages.slice(index + 1).some((m) => m.role === "user");
+  return sentAfter(messages, index).some((m) => m.role === "user");
 }

@@ -73,9 +73,9 @@ mirrors only the `persona-web`-touching surface.
   pictures and documents. A reload puts it back under the saved messages, unless the saved
   messages show that it arrived after all. `regenerate` and `editAndRerun` run the reply or the
   question that was pressed (`savedTailTarget`), and send nothing when that is no longer the
-  last one; they used to fall back to whatever was. New wording whose turn failed or was
-  stopped without a word is kept as an unsent message under the old one, which the API shows
-  again. A reply whose stream broke off (`brokeOff`) is read again on Retry and on `online`
+  last one; they used to fall back to whatever was. New wording is an unsent message until
+  it is written into the edited row, and again once the API shows the old message in its
+  place, because the turn ended without a word (`stillUnsent`, `editedFrom`). A reply whose stream broke off (`brokeOff`) is read again on Retry and on `online`
   before a new one is asked for.
 - **The chat says why a message was refused (R9-430)**: `useChat` hands over what the request
   threw (`cause`) and whether the conversation was reloaded; `TurnErrorNotice` shows the API's

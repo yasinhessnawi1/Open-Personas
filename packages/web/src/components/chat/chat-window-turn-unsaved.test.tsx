@@ -68,6 +68,8 @@ interface ChatState {
   turnError: TurnError | null;
   /** What could not be sent, under the saved turn. */
   unsent?: ChatMessageView[];
+  /** The saved outcome of the answer. */
+  outcome?: string;
 }
 
 const chatState: ChatState = { error: false, turnError: null };
@@ -78,7 +80,12 @@ vi.mock("@/lib/hooks/use-chat", () => ({
   useChat: () => ({
     messages: [
       { id: "u1", role: "user", content: "hello" },
-      { id: "m1", role: "assistant", content: "the whole answer" },
+      {
+        id: "m1",
+        role: "assistant",
+        content: "the whole answer",
+        turnOutcome: chatState.outcome,
+      },
       ...(chatState.unsent ?? []),
     ],
     streaming: false,
@@ -99,7 +106,7 @@ const UNSAVED_MESSAGE =
   "The answer above was delivered, but it could not be saved to this conversation, so there is no need to send it again.";
 
 function renderWindow(state: ChatState) {
-  Object.assign(chatState, { unsent: undefined }, state);
+  Object.assign(chatState, { unsent: undefined, outcome: undefined }, state);
   return render(
     <NextIntlClientProvider locale="en" messages={messages}>
       <ChatWindow
@@ -157,6 +164,8 @@ describe("ChatWindow: the turn_unsaved error frame", () => {
 });
 
 describe("ChatWindow: a message that could not be sent (R9-429)", () => {
+  beforeEach(() => vi.clearAllMocks());
+
   const unsent = {};
   const failed: ChatState = {
     error: true,
@@ -167,23 +176,32 @@ describe("ChatWindow: a message that could not be sent (R9-429)", () => {
     ],
   };
 
-  it("is marked, and has the only Retry", () => {
+  it("is marked, and has a Retry of its own", () => {
     const { container } = renderWindow(failed);
 
     expect(screen.getByText(messages.chat.unsent)).toBeTruthy();
     // Its empty answer is not shown as a card of its own.
     expect(container.querySelectorAll('[data-role="persona"]')).toHaveLength(1);
-    fireEvent.click(
-      screen.getByRole("button", { name: messages.chat.actions.retry }),
-    );
-    expect(regenerate).toHaveBeenCalledWith("own-q");
+    const retries = screen.getAllByRole("button", {
+      name: messages.chat.actions.retry,
+    });
+    for (const retry of retries) fireEvent.click(retry);
+    expect(regenerate.mock.calls).toEqual([["m1"], ["own-q"]]);
   });
 
-  it("has the only Edit, which hands over the new words", () => {
+  it("brings no Retry back on an answer that was delivered", () => {
+    renderWindow({ ...failed, outcome: "turn_unsaved" });
+    fireEvent.click(retryButton() as HTMLElement);
+    expect(regenerate.mock.calls).toEqual([["own-q"]]);
+  });
+
+  it("has an Edit of its own, which hands over the new words", () => {
     renderWindow(failed);
 
     const { edit, editSave } = messages.chat.actions;
-    fireEvent.click(screen.getByRole("button", { name: edit }));
+    const edits = screen.getAllByRole("button", { name: edit });
+    expect(edits).toHaveLength(2);
+    fireEvent.click(edits[1]);
     fireEvent.change(screen.getByRole("textbox", { name: edit }), {
       target: { value: "typed better" },
     });

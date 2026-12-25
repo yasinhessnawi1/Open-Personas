@@ -172,9 +172,12 @@ export interface MessageElementView {
   /**
    * R9-432: set on a question until the first frame of its answer, and on an edited
    * one until its turn ends: without a word, the server shows the old one again.
-   * `lastShown` is what goes with it (`Unsent`).
+   * `lastShown` is what goes with it (`Unsent`). `pair` is the id the edited words
+   * had as an unsent message, and get again if they come back as one.
    */
-  sending?: { lastShown?: string };
+  sending?: { lastShown?: string; pair?: string };
+  /** R9-429: the saved message this question replaced, when it is an edit. */
+  editedFrom?: string;
   tools?: ToolEntry[];
   /** D-F2-15: ordered event log. When present, MessageElement renders interleaved. */
   events?: MessageEvent[];

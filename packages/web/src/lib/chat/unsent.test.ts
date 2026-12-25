@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ChatMessageView } from "@/components/chat/message-element";
 import { ApiError } from "@/lib/api/client";
+import { persistedToView } from "./reduce-chat-event";
 import {
   lastShownId,
   restoreWaiting,
@@ -16,13 +17,21 @@ import {
  * sent twice. Any other stays.
  */
 
-const question = (id: string, content: string, edited_from?: string) => ({
-  id,
-  role: "user",
-  content,
-  channel: edited_from ? { edited_from } : null,
-});
-const reply = (id: string) => ({ id, role: "assistant", content: "answer" });
+/** Saved rows, read as the page reads them. */
+const question = (id: string, content: string, edited_from?: string) =>
+  persistedToView({
+    id,
+    role: "user",
+    content,
+    channel: edited_from ? { edited_from } : null,
+  });
+const reply = (id: string, streaming_status = "complete") =>
+  persistedToView({
+    id,
+    role: "assistant",
+    content: "answer",
+    streaming_status,
+  });
 
 function pair(id: string, content: string, unsent?: Unsent): ChatMessageView[] {
   return [
@@ -88,6 +97,21 @@ describe("stillUnsent", () => {
     const plain = [question("s1", "Oslo"), reply("s2"), question("s3", "Oslo")];
     expect(words(stillUnsent(shown, plain))).toEqual(["Oslo"]);
     expect(stillUnsent(shown, [question("s4", "Oslo", "s1")])).toEqual([]);
+  });
+
+  it("puts the words of an edit under the message that is there again", () => {
+    const old = [question("s1", "ok"), reply("s2")];
+    const [first, answer] = old;
+    const onItsWay = [{ ...first, content: "better", sending: {} }, answer];
+    const arrived = [question("s3", "better", "s1"), reply("s4", "running")];
+    for (const shown of [onItsWay, arrived]) {
+      const [words, empty] = stillUnsent(shown, old);
+      expect(words).toMatchObject({ role: "user", content: "better" });
+      expect(words.unsent).toEqual({ edits: "s1", maybeSaved: "better" });
+      expect(empty.unsent).toBe(words.unsent);
+      expect(stillUnsent([...old, words, empty], arrived)).toEqual([]);
+      expect(stillUnsent(shown, arrived)).toEqual([]);
+    }
   });
 
   it("lets an edit follow the message it replaces to the server's id", () => {
@@ -157,6 +181,14 @@ describe("restoreWaiting: a page that loads anew (R9-432)", () => {
     const arrived = [question("s3", "better", "s1"), reply("s4")];
     expect(restoreWaiting(view(arrived), keep(back))).toEqual(arrived);
     expect(stillUnsent(back, arrived)).toEqual([]);
+  });
+
+  it("keeps an edit that arrived until its answer has ended", () => {
+    const edited = question("s3", "better", "s1");
+    const running = [edited, reply("s4", "running")];
+    expect(words(restoreWaiting(old, keep(running)))).toEqual(["ok", "better"]);
+    expect(restoreWaiting(running, keep(running))).toEqual(running);
+    expect(keep([edited, reply("s4")])).toEqual([]);
   });
 
   it("knows the first message of a new conversation", () => {

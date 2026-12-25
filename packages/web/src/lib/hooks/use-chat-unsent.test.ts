@@ -26,9 +26,9 @@ interface Row {
 /**
  * What becomes of a request: answered, never there, there but its answer lost,
  * its answer broken off halfway for good, broken off by a network that stays away
- * while the server finishes the answer, failed or stopped before its first word, begun
- * without any text so far, still without a sign of an answer, or refused with a
- * status.
+ * while the server finishes the answer, failed or stopped before its first word (also
+ * by a restart, with no server to ask for a while), begun without any text so far,
+ * still without a sign of an answer, or refused with a status.
  */
 type Fate =
   | "answered"
@@ -39,6 +39,8 @@ type Fate =
   | "broken off, no network"
   | "no word"
   | "stopped"
+  | "ended by a restart"
+  | "cut off by a restart"
   | "begun"
   | "on its way"
   | number;
@@ -63,6 +65,8 @@ let conversationReads: number;
 let heldRead: Promise<void> | null;
 /** Holds back the end of the answer that runs in another tab. */
 let heldTail: Promise<void> | null;
+/** The stream of the answer that runs in another tab breaks. */
+let brokenTail: boolean;
 /** Holds back the first look for a running answer. */
 let heldLook: Promise<void> | null;
 
@@ -100,6 +104,18 @@ function stream(text: string): Response {
   });
 }
 
+/** A stream that breaks after its first frame. */
+function cutOff(frame: string): ReadableStream {
+  let sent = false;
+  return new ReadableStream({
+    pull(c) {
+      if (sent) return c.error(new TypeError("network error"));
+      sent = true;
+      c.enqueue(new TextEncoder().encode(frame));
+    },
+  });
+}
+
 /** Ask for an answer. `run` does what the server does when it takes the request. */
 function ask(what: string, run: () => string): Response | Promise<Response> {
   asked.push(what);
@@ -107,7 +123,12 @@ function ask(what: string, run: () => string): Response | Promise<Response> {
   if (typeof fate === "number") return json({ error: "refused" }, fate);
   if (fate === "unreachable") throw new TypeError("Failed to fetch");
   // The turn ended without a word, so the server gave the old rows back.
-  if (fate === "stopped")
+  if (fate.endsWith("by a restart")) offline = true;
+  if (fate === "cut off by a restart")
+    return new Response(cutOff("event: thinking\ndata: {}\n\n"), {
+      headers: { "Content-Type": "text/event-stream" },
+    });
+  if (fate === "stopped" || fate === "ended by a restart")
     return new Response("", {
       headers: { "Content-Type": "text/event-stream" },
     });
@@ -140,19 +161,10 @@ function ask(what: string, run: () => string): Response | Promise<Response> {
         role: "assistant",
         content: "",
       };
-    let sent = false;
     return new Response(
-      new ReadableStream({
-        pull(c) {
-          if (sent) return c.error(new TypeError("network error"));
-          sent = true;
-          c.enqueue(
-            new TextEncoder().encode(
-              `event: chunk\ndata: ${JSON.stringify({ delta: "half", is_final: false })}\n\n`,
-            ),
-          );
-        },
-      }),
+      cutOff(
+        `event: chunk\ndata: ${JSON.stringify({ delta: "half", is_final: false })}\n\n`,
+      ),
       { headers: { "Content-Type": "text/event-stream" } },
     );
   }
@@ -172,12 +184,17 @@ beforeEach(() => {
   heldRead = null;
   heldLook = null;
   heldTail = null;
+  brokenTail = false;
   globalThis.fetch = vi.fn(
     async (input: string | URL | Request, init?: RequestInit) => {
       if (offline) throw new TypeError("Failed to fetch");
       const url = input instanceof Request ? input.url : input.toString();
       if (url.endsWith("/active-turn/events")) {
         await heldTail;
+        if (brokenTail)
+          return new Response(cutOff("event: thinking\ndata: {}\n\n"), {
+            headers: { "Content-Type": "text/event-stream" },
+          });
         const answer = running;
         running = null;
         saved = saved.map((m) =>
@@ -599,6 +616,73 @@ describe("useChat: a page that loads anew while a message is on its way (R9-432)
     },
   );
 
+  it("keeps the wording of an accepted Edit until its turn has ended", async () => {
+    const before = saved;
+    const first = await openChat();
+    fates = ["on its way"];
+    await act(async () => {
+      void first.chat.current.editAndRerun("u1", "better");
+    });
+    first.leave();
+    // It arrived, and its answer runs without a word so far.
+    saved = saved.map((m) =>
+      m.role === "user"
+        ? m
+        : { ...m, content: "", streaming_status: "running" },
+    );
+    running = saved[1];
+    let finish = () => {};
+    heldTail = new Promise((resolve) => {
+      finish = resolve;
+    });
+
+    const second = await openChat();
+    expect(second.words()).toEqual(["better", ""]);
+    expect(second.chat.current.messages.some((m) => m.unsent)).toBe(false);
+    second.leave();
+
+    const third = await openChat();
+    expect(third.words()).toEqual(["better", ""]);
+    saved = before;
+    await act(async () => finish());
+    expect(third.words()).toEqual([...FIRST, "better", ""]);
+    third.leave();
+
+    const fourth = await openChat();
+    expect(fourth.words()).toEqual([...FIRST, "better", ""]);
+    await fourth.retry();
+    expect(asked).toEqual(["edit u1 better", "edit u1 better"]);
+    expect(fourth.words()).toEqual(["better", "answer to better"]);
+    expect(keptWaiting("conv_1")).toEqual([]);
+  });
+
+  it.each(["an Edit", "a Retry of an Edit"])(
+    "keeps the new words of %s while the conversation is read first",
+    async (what) => {
+      const { chat, words, last, edit, leave } = await openChat();
+      if (what !== "an Edit") {
+        fates = [429];
+        await edit("better");
+        asked = [];
+      }
+      heldRead = new Promise(() => {});
+      await act(async () => {
+        if (what === "an Edit") void chat.current.editAndRerun("u1", "better");
+        else void chat.current.regenerate(last().reply.id);
+      });
+      expect(asked).toEqual([]);
+      expect(words()).toEqual([...FIRST, "better", ""]);
+      leave();
+
+      heldRead = null;
+      const page = await openChat();
+      expect(page.words()).toEqual([...FIRST, "better", ""]);
+      await page.retry();
+      expect(asked).toEqual(["edit u1 better"]);
+      expect(page.words()).toEqual(["better", "answer to better"]);
+    },
+  );
+
   it("counts any first frame of the answer as accepted", async () => {
     const { chat } = await openChat();
     fates = ["begun"];
@@ -749,6 +833,91 @@ describe("useChat: Retry and Edit on a turn that was saved", () => {
 
       await retry();
       expect(words()).toEqual(["second thoughts", "answer to second thoughts"]);
+    },
+  );
+
+  describe.each<Fate>(["ended by a restart", "cut off by a restart"])(
+    "an Edit %s before its first word",
+    (fate) => {
+      async function editAndLoseTheServer() {
+        const page = await openChat();
+        fates = [fate];
+        await page.edit("second thoughts");
+        expect(page.words()).toEqual(["second thoughts", ""]);
+        offline = false;
+        return page;
+      }
+
+      it("has its words under the old answer at the next read", async () => {
+        const { words, reload, retry } = await editAndLoseTheServer();
+        await reload();
+        expect(words()).toEqual([...FIRST, "second thoughts", ""]);
+        await retry();
+        expect(words()).toEqual([
+          "second thoughts",
+          "answer to second thoughts",
+        ]);
+      });
+
+      it.each(["Retry", "Edit"])("is sent again on %s", async (press) => {
+        const { words, retry, edit } = await editAndLoseTheServer();
+        const now = press === "Retry" ? "second thoughts" : "third thoughts";
+        await (press === "Retry" ? retry() : edit(now));
+        expect(asked).toEqual(["edit u1 second thoughts", `edit u1 ${now}`]);
+        expect(words()).toEqual([now, `answer to ${now}`]);
+      });
+
+      it("keeps its words when Retry finds no server either", async () => {
+        const { chat, words, retry } = await editAndLoseTheServer();
+        offline = true;
+        await retry();
+        expect(words()).toEqual(["second thoughts", ""]);
+        expect(chat.current.error).toBe(true);
+        offline = false;
+        await retry();
+        expect(words()).toEqual([
+          "second thoughts",
+          "answer to second thoughts",
+        ]);
+      });
+    },
+  );
+
+  it.each([
+    ["Retry", "can not be read"],
+    ["Retry", "can be read"],
+    ["the network", "can not be read"],
+  ])(
+    "%s shows all of an answer it followed that broke off (the chat %s then)",
+    async (by, then) => {
+      running = save("typed")[1];
+      const whole = saved;
+      saved = saved.map((m) =>
+        m.id === running?.id ? { ...m, streaming_status: "running" } : m,
+      );
+      let breakIt = () => {};
+      heldTail = new Promise((resolve) => {
+        breakIt = resolve;
+      });
+      brokenTail = true;
+      const { chat, words, retry } = await openChat();
+      expect(chat.current.streaming).toBe(true);
+      offline = then === "can not be read";
+      await act(async () => breakIt());
+      expect(chat.current.streaming).toBe(false);
+      expect(chat.current.error).toBe(offline);
+
+      // Meanwhile the server finishes it.
+      offline = false;
+      running = null;
+      saved = whole;
+      if (by === "Retry") await retry();
+      else await act(async () => window.dispatchEvent(new Event("online")));
+      expect(asked).toEqual([]);
+      await waitFor(() =>
+        expect(words()).toEqual([...FIRST, "typed", "answer to typed"]),
+      );
+      expect(chat.current.error).toBe(false);
     },
   );
 

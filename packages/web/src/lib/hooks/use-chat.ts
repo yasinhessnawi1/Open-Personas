@@ -14,10 +14,12 @@ import {
   type TurnError,
 } from "@/lib/chat/turn-error";
 import {
+  asUnsentEdit,
   lastShownId,
   ownId,
   stillUnsent,
   type Unsent,
+  unsentPair,
   unsentQuestion,
   wasRefused,
 } from "@/lib/chat/unsent";
@@ -257,7 +259,7 @@ export function useChat(
         if (opts?.clearTailOutcome && tail?.turnOutcome) {
           views[views.length - 1] = withoutTurnOutcome(tail);
         }
-        return [...views, ...stillUnsent(prev, saved)];
+        return [...views, ...stillUnsent(prev, views)];
       });
     },
     [setMessages],
@@ -458,8 +460,9 @@ export function useChat(
       const target =
         fresh && savedTailTarget(fresh, shown, assistantMessageId, "assistant");
       const status = target?.streaming_status;
+      const pressed = shown.find((m) => m.id === assistantMessageId);
       const unread =
-        shown.find((m) => m.id === assistantMessageId)?.brokeOff &&
+        (pressed?.brokeOff || pressed?.streamingStatus === "running") &&
         (status === "complete" || status === "running");
       if (!target || unread) {
         end(ctrl);
@@ -545,78 +548,85 @@ export function useChat(
    * regenerated reply is.
    *
    * Same `reload()`-first id reconciliation as `regenerate` (see its
-   * docstring). R9-429: the old pair goes back in place when the edit is not
-   * taken, and the new wording is kept under it as an unsent message.
+   * docstring). R9-429: the new wording is on screen as an unsent message (`again`
+   * is the id of one that is there already) until the update that writes it into the
+   * edited row. When the edit is not taken, or its turn ends without a word, the old
+   * pair goes back in place and the wording under it (`stillUnsent`).
    */
   const editAndRerun = useCallback(
-    async (userMessageId: string, newContent: string) => {
+    async (userMessageId: string, newContent: string, again?: string) => {
       const trimmed = newContent.trim();
       if (!trimmed) return;
       const shown = messagesRef.current;
       const ctrl = begin();
       if (!ctrl) return;
       setFailure(null);
-      const keepWording = (unsent: Unsent) =>
-        setMessages((m) => [
-          ...m,
-          { id: ownId(), role: "user", content: trimmed, unsent },
-          { id: ownId(), role: "assistant", content: "", unsent },
-        ]);
-      // An edit whose turn failed or was stopped without a word: the server shows the
-      // old message again, so the new wording goes under it.
-      const keepIfPutBack = (id: string) => {
-        const back = messagesRef.current.find((m) => m.id === id);
-        if (back && back.content !== trimmed) keepWording({ edits: id });
-      };
+      const pair = again ?? ownId();
+      setMessages((m) =>
+        again
+          ? m.map((msg) =>
+              msg.id === pair ? { ...msg, content: trimmed } : msg,
+            )
+          : [
+              ...m,
+              ...unsentPair({
+                id: pair,
+                role: "user",
+                content: trimmed,
+                unsent: { edits: userMessageId },
+              }),
+            ],
+      );
       const fresh = await reload({ clearTailOutcome: true }).catch(() => null);
       if (ctrl.signal.aborted) return;
+      // None when the words had arrived after all.
+      const unsent = messagesRef.current.find((m) => m.id === pair)?.unsent;
       const target =
-        fresh && savedTailTarget(fresh, shown, userMessageId, "user");
-      if (!target) {
+        fresh &&
+        unsent?.edits &&
+        savedTailTarget(fresh, shown, unsent.edits, "user");
+      if (!unsent || !target) {
         end(ctrl);
+        if (!fresh) {
+          setFailure({});
+          return;
+        }
         // Another tab went on: there is nothing left to replace (see regenerate).
-        keepWording(fresh ? {} : { edits: userMessageId });
-        if (fresh) await reattachRef.current().catch(() => {});
-        else setFailure({});
+        const alone: Unsent = {};
+        setMessages((m) =>
+          m.map((msg) =>
+            unsent && msg.unsent === unsent ? { ...msg, unsent: alone } : msg,
+          ),
+        );
+        await reattachRef.current().catch(() => {});
         return;
       }
       const targetId = target.id;
-      const hasTrailingReply = fresh.at(-1)?.role === "assistant";
-      const asstId = hasTrailingReply ? fresh[fresh.length - 1].id : ownId();
+      const oldReply = fresh.at(-1)?.role === "assistant" && fresh.at(-1)?.id;
+      const asstId = oldReply || ownId();
 
-      setMessages((prev) => {
-        const base = prev.map((msg) =>
-          msg.id === targetId ? { ...msg, content: trimmed, sending: {} } : msg,
-        );
-        if (hasTrailingReply) {
-          return base.map((msg) =>
-            msg.id === asstId
-              ? {
-                  ...msg,
-                  content: "",
-                  tools: [],
-                  events: [],
-                  streaming: true,
-                  working: false,
-                  // R9-333: the rerun replaces the reply and its saved outcome.
-                  turnOutcome: undefined,
-                  savedId: null,
-                }
-              : msg,
-          );
-        }
-        return [
-          ...base,
-          {
-            id: asstId,
-            role: "assistant" as const,
-            content: "",
-            tools: [],
-            events: [],
-            streaming: true,
-          },
-        ];
-      });
+      setMessages((prev) =>
+        prev.flatMap((msg) => {
+          if (msg.unsent === unsent || msg.id === oldReply) return [];
+          if (msg.id !== targetId) return [msg];
+          return [
+            { ...msg, content: trimmed, sending: { pair } },
+            {
+              ...prev.find((m) => m.id === oldReply),
+              id: asstId,
+              role: "assistant",
+              content: "",
+              tools: [],
+              events: [],
+              streaming: true,
+              working: false,
+              // R9-333: the rerun replaces the reply and its saved outcome.
+              turnOutcome: undefined,
+              savedId: null,
+            },
+          ];
+        }),
+      );
 
       const patch: Patch = (fn) =>
         setMessages((m) => m.map((msg) => (msg.id === asstId ? fn(msg) : msg)));
@@ -647,24 +657,16 @@ export function useChat(
         patch((a) => ({ ...a, streaming: false, working: false }));
         end(ctrl);
         await reload().catch(() => {});
-        keepIfPutBack(targetId);
       } catch (e) {
         if ((e as Error)?.name === "AbortError") return;
         end(ctrl);
         patch((a) => ({ ...a, streaming: false, working: false }));
-        if (!opened) {
-          showSaved(fresh);
-          keepWording({
-            edits: targetId,
-            maybeSaved: wasRefused(e) ? undefined : trimmed,
-          });
-        }
+        if (!opened) showSaved(fresh);
         setFailure({ cause: e });
         if (!wasRefused(e))
           await reattachRef
             .current(opened ? { reply: asstId } : { about: targetId })
             .catch(() => {});
-        if (opened) keepIfPutBack(targetId);
       } finally {
         if (abortRef.current === ctrl) abortRef.current = null;
       }
@@ -680,10 +682,11 @@ export function useChat(
   // cleared (the answer is all there, and a Retry would charge it again).
   // R9-429: not while the message that failed is still there (`about`): then the
   // tail reply is an older one, and says nothing about it.
+  // False when the conversation could not be read.
   const reconcile = useCallback(
-    async (about?: string) => {
+    async (about?: string): Promise<boolean> => {
       const fresh = await reload().catch(() => null);
-      if (!fresh) return;
+      if (!fresh) return false;
       const notSent = messagesRef.current.some((m) => m.id === about);
       const clean = savedTurnEndedCleanly(fresh.map((m) => persistedToView(m)));
       setFailure((now) => {
@@ -692,6 +695,7 @@ export function useChat(
         if (notSent) return now;
         return clean ? null : { ...now, reloaded: true };
       });
+      return true;
     },
     [reload],
   );
@@ -803,9 +807,15 @@ export function useChat(
       } catch (e) {
         if ((e as Error)?.name === "AbortError") return; // unmount; turn keeps running
         end(ctrl);
-        patch((a) => ({ ...a, streaming: false, working: false }));
+        // R9-429: the server may have all of this answer, so Retry reads it first.
+        patch((a) => ({
+          ...a,
+          streaming: false,
+          working: false,
+          brokeOff: true,
+        }));
         // 404 ⇒ the turn finished between detect and tail; reconcile (now rich).
-        await reconcile(opts?.about);
+        if (!(await reconcile(opts?.about))) setFailure((now) => now ?? {});
       } finally {
         if (abortRef.current === ctrl) abortRef.current = null;
       }
@@ -859,6 +869,10 @@ export function useChat(
   const sendAgain = useCallback(
     async (question: ChatMessageView, words: string) => {
       if (streamingRef.current) return;
+      if (question.unsent?.edits) {
+        await editAndRerun(question.unsent.edits, words, question.id);
+        return;
+      }
       setFailure(null);
       if (question.unsent?.maybeSaved !== undefined) {
         const ctrl = begin();
@@ -884,36 +898,63 @@ export function useChat(
         await reattachRef.current().catch(() => {});
         return;
       }
+      // Its words were changed, and it had arrived as it was.
+      if (unsent.edits) {
+        await editAndRerun(unsent.edits, words, question.id);
+        return;
+      }
       setMessages((m) => m.filter((msg) => msg.unsent !== unsent));
-      if (unsent.edits) await editAndRerun(unsent.edits, words);
-      else
-        await send(
-          words,
-          question.images as ImageRef[] | undefined,
-          question.documents,
-          unsent,
-        );
+      await send(
+        words,
+        question.images as ImageRef[] | undefined,
+        question.documents,
+        unsent,
+      );
     },
     [begin, end, setMessages, reload, send, editAndRerun],
+  );
+
+  /**
+   * The unsent message that a pressed row belongs to. Also an edit whose turn is over
+   * but whose end could not be read (R9-429): the server may have undone it, and has
+   * the old question then. It becomes an unsent message, which is looked up first.
+   */
+  const unsentFor = useCallback(
+    (messageId: string): ChatMessageView | undefined => {
+      const shown = messagesRef.current;
+      const row = shown.findIndex((m) => m.id === messageId);
+      const asked = shown[row]?.role === "assistant" ? row - 1 : row;
+      const edit = shown[asked]?.sending && asUnsentEdit(shown[asked]);
+      if (!edit || streamingRef.current)
+        return unsentQuestion(shown, messageId);
+      setMessages((m) => [
+        ...m.slice(0, asked),
+        ...unsentPair(edit),
+        ...m.slice(asked + 2),
+      ]);
+      return edit;
+    },
+    [setMessages],
   );
 
   // What Retry and Edit do: send an unsent message, or run a saved turn again.
   const retry = useCallback(
     async (messageId: string) => {
-      const question = unsentQuestion(messagesRef.current, messageId);
+      const question = unsentFor(messageId);
       if (question) await sendAgain(question, question.content);
       else await regenerate(messageId);
     },
-    [sendAgain, regenerate],
+    [unsentFor, sendAgain, regenerate],
   );
   const edit = useCallback(
     async (messageId: string, newContent: string) => {
-      const question = unsentQuestion(messagesRef.current, messageId);
       const words = newContent.trim();
-      if (question && words) await sendAgain(question, words);
+      if (!words) return;
+      const question = unsentFor(messageId);
+      if (question) await sendAgain(question, words);
       else await editAndRerun(messageId, words);
     },
-    [sendAgain, editAndRerun],
+    [unsentFor, sendAgain, editAndRerun],
   );
 
   // Spec 30 (D-30-2): grant a capability the runtime offered (the rail's accept
@@ -976,7 +1017,9 @@ export function useChat(
   // conversation (a refresh, or a dropped stream's reconcile) shows as if its
   // `turn_unsaved` frame had arrived. A live frame wins; the next turn moves the
   // tail on, which clears it.
-  const savedFailure = savedTurnError(messages);
+  // R9-429: a message that could not be sent has its own reason, not that one.
+  const savedFailure =
+    failure && !failure.reloaded ? null : savedTurnError(messages);
 
   return {
     messages,

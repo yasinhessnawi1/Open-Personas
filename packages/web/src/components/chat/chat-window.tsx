@@ -22,7 +22,7 @@ import {
   isLastAssistantMessage,
   isLastUserMessage,
 } from "@/lib/chat/tail-target";
-import { turnRetryAllowed } from "@/lib/chat/turn-error";
+import { savedTurnError, turnRetryAllowed } from "@/lib/chat/turn-error";
 import { removeDocument } from "@/lib/document-actions";
 import type { Hologram } from "@/lib/hologram/figure";
 import { useChat } from "@/lib/hooks/use-chat";
@@ -345,7 +345,9 @@ export function ChatWindow({
     }
   }
 
-  const retryAllowed = turnRetryAllowed(turnError);
+  // The saved outcome too, which the failure of an unsent message under it covers.
+  const retryAllowed =
+    turnRetryAllowed(turnError) && turnRetryAllowed(savedTurnError(messages));
 
   const sendBlocked =
     streaming ||

@@ -27,14 +27,6 @@ export interface Unsent {
   lastShown?: string;
 }
 
-/** What is read of a saved message here (the API's `MessageView`). */
-interface SavedMessage {
-  id: string;
-  role: string;
-  content: string;
-  channel?: Record<string, unknown> | null;
-}
-
 const OWN = "own-";
 
 /** An id for a row this page adds itself. The next reload brings the server's. */
@@ -83,6 +75,27 @@ export function unsentQuestion(
   return unsent && shown.find((m) => m.unsent === unsent);
 }
 
+/** Both rows of an unsent message. */
+export function unsentPair(question: ChatMessageView): ChatMessageView[] {
+  const { unsent } = question;
+  return [question, { id: ownId(), role: "assistant", content: "", unsent }];
+}
+
+/**
+ * An edited question as an unsent message under the one it replaced. It has the id of
+ * that one until its turn ends (`sending`), and then its own (`editedFrom`).
+ */
+export function asUnsentEdit(m: ChatMessageView): ChatMessageView | undefined {
+  const edits = m.sending && !isOwnId(m.id) ? m.id : m.editedFrom;
+  if (m.unsent || !edits) return undefined;
+  return {
+    id: m.sending?.pair ?? `${OWN}${m.id}`,
+    role: "user",
+    content: m.content,
+    unsent: { maybeSaved: m.content, edits },
+  };
+}
+
 /**
  * The unsent rows that go back under a fresh copy of the saved conversation.
  *
@@ -92,10 +105,13 @@ export function unsentQuestion(
  * anew is looked for after the message it followed instead (`since`). A pair that
  * arrived is dropped, so it is not sent twice. If its words were changed since, it
  * becomes an edit of the message that arrived.
+ *
+ * The turn of an edit that ends without a word is undone by the server: the message it
+ * replaced is there again. The new words then go under it as an unsent message.
  */
 export function stillUnsent(
   shown: readonly ChatMessageView[],
-  saved: readonly SavedMessage[],
+  saved: readonly ChatMessageView[],
 ): ChatMessageView[] {
   const onScreen = new Set(shown.map((m) => m.id));
   const taken = new Set<string>();
@@ -116,9 +132,7 @@ export function stillUnsent(
     const found = candidates(edits, since)
       .filter(
         (m) =>
-          m.role === "user" &&
-          m.content === words &&
-          m.channel?.edited_from === edits,
+          m.role === "user" && m.content === words && m.editedFrom === edits,
       )
       .slice(edits ? 0 : (since?.same ?? 0))
       .find((m) => !taken.has(m.id));
@@ -146,6 +160,9 @@ export function stillUnsent(
       still.set(unsent, { edits: arrived });
   }
   return shown.flatMap((m) => {
+    const edit = asUnsentEdit(m);
+    const back = edit && saved.find((s) => s.id === edit.unsent?.edits);
+    if (edit && back && back.content !== edit.content) return unsentPair(edit);
     const unsent = m.unsent && still.get(m.unsent);
     return unsent ? [{ ...m, unsent }] : [];
   });
@@ -159,8 +176,8 @@ export type WaitingMessage = Pick<
 
 /**
  * The questions the server has not accepted, as far as this page knows: unsent
- * ones, and one that is on its way. An edit on its way has the id of the message
- * it replaces, and comes back as an unsent one under that message.
+ * ones, and one that is on its way. An edit is on its way until its turn has ended,
+ * and comes back as an unsent one under the message it replaces.
  */
 export function waitingMessages(
   shown: readonly ChatMessageView[],
@@ -168,26 +185,30 @@ export function waitingMessages(
   const waiting: WaitingMessage[] = [];
   let id: string | null = null;
   let accepted: string[] = [];
-  for (const m of shown) {
+  for (const [i, m] of shown.entries()) {
     if (!isOwnId(m.id)) {
       id = m.id;
       accepted = [];
     }
     if (m.role !== "user") continue;
-    const edits = isOwnId(m.id) ? undefined : m.id;
-    const unsent: Unsent | undefined =
-      m.unsent ??
-      (m.sending ? { maybeSaved: m.content, edits, ...m.sending } : undefined);
+    const reply = shown[i + 1];
+    const running = reply?.streaming || reply?.streamingStatus === "running";
+    const edit = m.sending || running ? asUnsentEdit(m) : undefined;
+    const { id: ownRow, unsent } = edit ?? {
+      id: m.id,
+      unsent:
+        m.unsent ?? (m.sending && { maybeSaved: m.content, ...m.sending }),
+    };
     if (!unsent) {
       accepted.push(m.content);
       continue;
     }
     const words = unsent.maybeSaved;
     waiting.push({
-      id: edits ? `${OWN}${edits}` : m.id,
+      id: ownRow,
       content: m.content,
-      images: edits ? undefined : m.images,
-      documents: edits ? undefined : m.documents,
+      images: edit ? undefined : m.images,
+      documents: edit ? undefined : m.documents,
       unsent:
         words === undefined || unsent.since
           ? unsent
@@ -208,9 +229,6 @@ export function restoreWaiting(
   const onScreen = new Set(shown.map((m) => m.id));
   const rows = kept
     .filter((m) => !onScreen.has(m.id))
-    .flatMap((m): ChatMessageView[] => [
-      { ...m, role: "user" },
-      { id: ownId(), role: "assistant", content: "", unsent: m.unsent },
-    ]);
+    .flatMap((m) => unsentPair({ ...m, role: "user" }));
   return [...shown, ...stillUnsent(rows, shown)];
 }

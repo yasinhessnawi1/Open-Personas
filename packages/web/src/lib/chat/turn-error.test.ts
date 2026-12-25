@@ -132,6 +132,15 @@ describe("savedTurnError", () => {
     expect(savedTurnError(conversation(user, reply))).toBeNull();
   });
 
+  it("still reads it with an unsent message under it (R9-429)", () => {
+    const unsent = {};
+    const words: ChatMessageView = { ...user, id: "own-1", unsent };
+    const empty: ChatMessageView = { ...delivered, id: "own-2", unsent };
+    empty.turnOutcome = undefined;
+    const shown = conversation(user, delivered, words, empty);
+    expect(savedTurnError(shown)?.code).toBe(TURN_UNSAVED);
+  });
+
   it("is null once a newer turn follows the delivered reply", () => {
     const next: ChatMessageView = { id: "u2", role: "user", content: "next" };
     const reply: ChatMessageView = { id: "m2", role: "assistant", content: "" };

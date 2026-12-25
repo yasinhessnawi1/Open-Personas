@@ -841,9 +841,10 @@ Per-spec entries are added by the close-out phase of each spec.
   which was charged again. Now the message says "Sending failed", and Retry or Edit sends it
   again with its pictures and documents. It stays under the saved messages when the chat is
   brought up to date. After a connection that broke off, the chat first looks whether the
-  message arrived, so it is not sent twice. It looks again once you are online. When an
-  answer broke off on your screen and the server has all of it, Retry shows that answer
-  instead of charging for a new one.
+  message arrived, so it is not sent twice. It looks again once you are online. The new words
+  of an Edit are kept in the same way, also when a server restart cuts off its answer before
+  the first word. When an answer broke off on your screen and the server has all of it, Retry
+  shows that answer instead of charging for a new one.
 - **The chat says why a message was refused (R9-430).** Without credits, while another answer
   was running, or after too many messages, the chat only said that something had gone wrong
   and that the conversation was reloaded, which it was not. Now you read the reason, and
