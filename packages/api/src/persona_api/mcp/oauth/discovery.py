@@ -17,12 +17,13 @@ Security: every discovered URL is run through the N1/N4 **SSRF gate**
 able to point discovery at an internal/metadata address. All endpoints must be HTTPS.
 DCR registers ONLY our fixed callback (research §3.4: unrestricted DCR redirect_uri =
 code exfiltration). Any failure is fail-closed → :class:`MCPOAuthProviderError`; a server
-that could not be reached or answered 5xx is its subclass
+that could not be reached or cannot serve now (5xx, 429, a redirect) is its subclass
 :class:`~persona_api.errors.MCPOAuthUnavailableError`, so a refresh can keep the tokens.
 """
 
 from __future__ import annotations
 
+import asyncio
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -32,6 +33,7 @@ from persona.errors import MCPUrlNotAllowedError
 from persona.tools.mcp.ssrf import assert_url_allowed
 
 from persona_api.errors import MCPOAuthProviderError, MCPOAuthUnavailableError
+from persona_api.mcp.oauth.flow import is_unavailable
 
 __all__ = ["DiscoveredAS", "discover_authorization_server", "register_client"]
 
@@ -49,14 +51,18 @@ class DiscoveredAS:
     registration_endpoint: str | None
 
 
-def _safe_https(url: str) -> str:
-    """SSRF-gate + https-check a discovered URL before we fetch it. Fail-closed."""
+async def _safe_https(url: str) -> str:
+    """SSRF-gate + https-check a discovered URL before we fetch it. Fail-closed.
+
+    The check looks the name up, which blocks for as long as the DNS server takes, so it runs
+    in a thread: the event loop serves everybody else meanwhile.
+    """
     if not isinstance(url, str) or not url.startswith("https://"):
         raise MCPOAuthProviderError(
             "discovered oauth endpoint is not https", context={"reason": "insecure_endpoint"}
         )
     try:
-        assert_url_allowed(url)
+        await asyncio.to_thread(assert_url_allowed, url)
     except MCPUrlNotAllowedError as exc:
         if exc.context.get("reason") == "unresolvable":
             raise MCPOAuthUnavailableError(
@@ -66,19 +72,27 @@ def _safe_https(url: str) -> str:
         raise MCPOAuthProviderError(
             "discovered oauth endpoint is not allowed", context={"reason": "ssrf_blocked"}
         ) from exc
+    except ValueError as exc:  # what the standard library raises for a broken host or port
+        raise MCPOAuthProviderError(
+            "discovered oauth endpoint is malformed", context={"reason": "malformed_endpoint"}
+        ) from exc
     return url
 
 
 async def _get(http_client: httpx.AsyncClient, url: str) -> httpx.Response:
     """GET a gated URL; a server that is down is :class:`MCPOAuthUnavailableError`."""
     try:
-        resp = await http_client.get(_safe_https(url))
+        resp = await http_client.get(await _safe_https(url))
     except httpx.HTTPError as exc:
         # Type only: the exception text can carry the URL.
         raise MCPOAuthUnavailableError(
             "oauth server unreachable", context={"reason": "discovery_transport"}
         ) from exc
-    if resp.status_code >= 500:
+    except httpx.InvalidURL as exc:
+        raise MCPOAuthProviderError(
+            "discovered oauth endpoint is malformed", context={"reason": "malformed_endpoint"}
+        ) from exc
+    if is_unavailable(resp.status_code):
         raise MCPOAuthUnavailableError(
             "oauth server unavailable", context={"reason": "discovery_server_error"}
         )
@@ -112,7 +126,8 @@ async def discover_authorization_server(
     Raises:
         MCPOAuthProviderError: the server is not OAuth-protected / does not advertise
             the required metadata, or a discovered URL is unsafe.
-        MCPOAuthUnavailableError: a server in the chain is down (unreachable or 5xx).
+        MCPOAuthUnavailableError: a server in the chain is down (unreachable, or it
+            cannot serve now).
     """
     # 1. Probe unauthenticated → expect 401 + WWW-Authenticate(resource_metadata=…).
     probe = await _get(http_client, mcp_url)
@@ -144,10 +159,10 @@ async def discover_authorization_server(
         )
     registration = meta.get("registration_endpoint")
     return DiscoveredAS(
-        authorization_endpoint=_safe_https(authorize),
-        token_endpoint=_safe_https(token),
+        authorization_endpoint=await _safe_https(authorize),
+        token_endpoint=await _safe_https(token),
         registration_endpoint=(
-            _safe_https(registration) if isinstance(registration, str) else None
+            await _safe_https(registration) if isinstance(registration, str) else None
         ),
     )
 
@@ -169,7 +184,7 @@ async def register_client(
         "client_name": "Open Personas",
     }
     try:
-        resp = await http_client.post(_safe_https(registration_endpoint), json=body)
+        resp = await http_client.post(await _safe_https(registration_endpoint), json=body)
     except Exception as exc:  # noqa: BLE001 — any transport error is fail-closed
         raise MCPOAuthProviderError(
             "dynamic client registration failed", context={"reason": "dcr_transport"}
