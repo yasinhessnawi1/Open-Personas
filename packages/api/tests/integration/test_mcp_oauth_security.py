@@ -92,7 +92,7 @@ async def test_no_public_surface_leaks_oauth_tokens(
             },
         )
 
-    monkeypatch.setattr(oauth_service.httpx, "AsyncClient", _mock_client(handler))
+    monkeypatch.setattr(httpx, "AsyncClient", _mock_client(handler))
 
     tok = current_user_id.set("u_leak")
     try:

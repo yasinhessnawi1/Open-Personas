@@ -142,7 +142,7 @@ def _record(row: RowMapping) -> JobRecord:
 # another job of its type is claimed or running, so at most one of that type is in
 # flight across every worker (the document index embeds one slice at a time). It reads
 # the same durable state, so the same brief overlap under simultaneous claims applies.
-# ``idx_jobs_inflight_by_type`` (migration 077) serves the check.
+# ``idx_jobs_inflight_by_type`` (migration 078) serves the check.
 _CLAIM_SQL = text(
     """
     WITH claimed AS (

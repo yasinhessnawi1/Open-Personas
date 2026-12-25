@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING
 import pytest
 from persona.backends import StreamChunk, TokenUsage
 from persona.backends.types import ChatResponse
+from persona.delivery import DeliveryOutcome, DeliveryResult
 from persona.events import EventKind, FireTaskLeg, MessageFilter
 from persona.jobs import JobRegistry
 from persona.schema.chunks import PersonaChunk
@@ -152,8 +153,9 @@ class _FakeTransport:
     async def send_system(self, *, conversation_key: str, text: str) -> None:  # noqa: A002, ARG002
         return
 
-    async def send_persona(self, outbound: object) -> None:
+    async def send_persona(self, outbound: object) -> DeliveryResult:
         self.sent.append(outbound)
+        return DeliveryResult(outcome=DeliveryOutcome.DELIVERED, channel="email")
 
     @contextlib.asynccontextmanager
     async def typing(self, conversation_key: str) -> AsyncIterator[None]:  # noqa: ARG002

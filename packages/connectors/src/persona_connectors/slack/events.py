@@ -22,6 +22,8 @@ from typing import TYPE_CHECKING
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from persona_connectors.domain.isolation import handle_one
+from persona_connectors.slack.inbound import PLATFORM
 from persona_connectors.slack.signing import (
     SLACK_SIGNATURE_HEADER,
     SLACK_TIMESTAMP_HEADER,
@@ -50,7 +52,9 @@ def build_events_app(
     Args:
         signing_secret: The Slack signing secret (``None`` ⇒ every request is rejected —
             fail-closed, D-C3-3).
-        on_event: The inbound-event handler (the flow, wired by composition).
+        on_event: Takes an event and returns without waiting for a turn, because Slack sends it
+            again after three seconds
+            (:meth:`~persona_connectors.domain.chat_queue.ChatQueue.receive`).
         now: A tz-aware UTC clock (injected) — the replay window is measured against it.
     """
     app = FastAPI(title="persona-connectors (slack events)")
@@ -83,9 +87,9 @@ def build_events_app(
         if payload.get("type") == "event_callback":
             event = payload.get("event")
             if isinstance(event, dict):
-                await on_event(event)
-        # Always 200 on an accepted (signed) request — Slack retries on a non-2xx; processing
-        # faults are handled inside the flow, not by failing the endpoint.
+                await handle_one(on_event, event, platform=PLATFORM, ref=payload.get("event_id"))
+        # Always 200 on an accepted (signed) request: Slack sends an event again on a non-2xx.
+        # A fault while one event is handled is logged and stays with it (R9-409).
         return JSONResponse({"ok": True})
 
     return app

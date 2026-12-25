@@ -25,8 +25,8 @@ rather than queueing every job write behind it (set for the session at the start
 
 Numbering: written as 059; FV0 took in main twice, which had that number by then.
 
-Revision ID: 077_jobs_inflight_by_type
-Revises: 076_background_limit
+Revision ID: 078_jobs_inflight_by_type
+Revises: 077_connector_received_emails
 Create Date: 2026-10-05
 """
 
@@ -34,8 +34,8 @@ from __future__ import annotations
 
 from alembic import op
 
-revision = "077_jobs_inflight_by_type"
-down_revision = "076_background_limit"
+revision = "078_jobs_inflight_by_type"
+down_revision = "077_connector_received_emails"
 branch_labels = None
 depends_on = None
 

@@ -69,6 +69,9 @@ describe("surfaceKey", () => {
     const askedFor = {
       agentic_run: "agentic",
       avatar_gen: "image",
+      avatar_gen_pre: "image",
+      avatar_gen_refund: "image",
+      avatar_gen_trueup: "image",
       chat_turn: "chat",
       chat_turn_delegated: "chat",
       file_extract: "files",

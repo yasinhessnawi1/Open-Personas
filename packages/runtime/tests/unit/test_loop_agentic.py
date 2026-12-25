@@ -455,3 +455,18 @@ class TestR1HardBypass:
 
         assert backend.chat_calls >= 1
         assert run.output is not None
+
+
+@pytest.mark.asyncio
+async def test_closing_the_loop_closes_what_its_tools_keep_open() -> None:
+    """R9-408: the tools' connections belong to the work the loop was built for."""
+    loop, *_ = _make_loop([_resp("[FINAL] done")])
+    closed: list[str] = []
+
+    async def close() -> None:
+        closed.append("the connection")
+
+    loop._toolbox.on_close(close)  # noqa: SLF001
+    await loop.aclose()
+    await loop.aclose()
+    assert closed == ["the connection"]

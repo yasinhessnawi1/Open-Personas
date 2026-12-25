@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import asyncio
 import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from persona.jobs import JobRegistry, JobState, JobTypeSpec, RetryPolicy
@@ -33,6 +35,7 @@ from persona_api.jobs.handlers.avatar import (
     avatar_idempotency_key,
     enqueue_avatar_generation,
 )
+from persona_api.jobs.queue import JobRecord
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
 
@@ -120,6 +123,34 @@ def test_duplicate_enqueue_same_persona_is_a_noop(persona: Engine) -> None:
     queue = JobQueue(persona)
     enqueue_avatar_generation(queue, persona_id="p1", owner_id="user_a")
     enqueue_avatar_generation(queue, persona_id="p1", owner_id="user_a")  # same key
+    with persona.begin() as conn:
+        count = conn.execute(text("SELECT count(*) FROM jobs")).scalar_one()
+    assert count == 1
+
+
+def test_two_presses_at_the_same_moment_leave_one_job(persona: Engine) -> None:
+    """R9-400: both read that nothing is being made; the unique key then keeps one of them."""
+    both_have_read = threading.Barrier(2)
+
+    class _ReadTogether(JobQueue):
+        def latest(
+            self, *, owner_id: str, job_type: str, idempotency_key_prefix: str
+        ) -> JobRecord | None:
+            found = super().latest(
+                owner_id=owner_id,
+                job_type=job_type,
+                idempotency_key_prefix=idempotency_key_prefix,
+            )
+            both_have_read.wait(timeout=30)
+            return found
+
+    def _press(token: str) -> None:
+        enqueue_avatar_generation(
+            _ReadTogether(persona), persona_id="p1", owner_id="user_a", regen_token=token
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as presses:
+        list(presses.map(_press, ["t1", "t2"]))
     with persona.begin() as conn:
         count = conn.execute(text("SELECT count(*) FROM jobs")).scalar_one()
     assert count == 1

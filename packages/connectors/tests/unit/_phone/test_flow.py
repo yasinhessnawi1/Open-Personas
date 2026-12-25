@@ -22,12 +22,15 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import pytest
+from persona.delivery import DeliveryOutcome, DeliveryResult
 from persona_connectors._phone.flow import PhoneInboundFlow
 from persona_connectors._phone.linking import PhoneLinkingService
 from persona_connectors.domain.conversation_model import ForegroundResult
 from persona_connectors.domain.flow import SharedInboundFlow, TurnRequest
 from persona_connectors.domain.linking import LinkingService, LinkRecord, LinkToken
 from persona_connectors.domain.resolution import InboundIdentityResolver
+from persona_connectors.domain.system_replies import TURN_FAILED_MESSAGE
+from persona_connectors.errors import TwilioApiError
 from persona_connectors.whatsapp.inbound import (
     InboundNonText,
     InboundText,
@@ -110,8 +113,9 @@ class _FakeTransport:
     async def send_system(self, *, conversation_key: str, text: str) -> None:
         self.system.append((conversation_key, text))
 
-    async def send_persona(self, outbound: NormalisedOutbound) -> None:
+    async def send_persona(self, outbound: NormalisedOutbound) -> DeliveryResult:
         self.personas.append(outbound)
+        return DeliveryResult(outcome=DeliveryOutcome.DELIVERED, channel="whatsapp")
 
     def typing(self, conversation_key: str) -> contextlib.AbstractAsyncContextManager[None]:
         return _no_typing()
@@ -314,3 +318,42 @@ async def test_linked_sender_texting_a_code_shaped_word_converses_not_code_error
     assert len(transport.system) == 1
     assert "Astrid" in transport.system[0][1]
     assert "Kai" in transport.system[0][1]
+
+
+# --- R9-409: the phone channels' own short replies, and a fault around the link ---
+
+
+@pytest.mark.parametrize(
+    "params",
+    [_params("", num_media=1, content_type="image/png"), _params("ABCD2345")],
+    ids=["not text", "code failed"],
+)
+@pytest.mark.asyncio
+async def test_a_refused_short_reply_goes_no_further(params: dict[str, str]) -> None:
+    svc, _ = _service()
+    flow, transport, turn = _flow(linking=svc)
+    tried: list[str] = []
+
+    async def refuse(**message: str) -> None:
+        tried.append(message["text"])
+        raise TwilioApiError("refused", context={"status": "400", "error_code": "21610"})
+
+    transport.send_system = refuse  # type: ignore[method-assign]
+    await flow.handle(params)
+    assert len(tried) == 1
+    assert turn.requests == []
+
+
+@pytest.mark.asyncio
+async def test_a_fault_while_linking_is_answered_with_the_apology() -> None:
+    """The message counts as received, so the person is told to send the code again."""
+    svc, store = _service()
+    flow, transport, turn = _flow(linking=svc)
+
+    def broken(**_identity: str) -> LinkRecord | None:
+        raise RuntimeError("the database is away")
+
+    store.get_active_identity = broken  # type: ignore[method-assign]
+    await flow.handle(_params("ABCD2345"))
+    assert transport.system == [(_SENDER, TURN_FAILED_MESSAGE)]
+    assert turn.requests == []

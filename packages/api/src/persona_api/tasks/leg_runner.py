@@ -39,6 +39,7 @@ from persona_api.sandbox import (
     reset_sandbox_request_context,
     set_sandbox_request_context,
 )
+from persona_api.services.closing import close_quietly
 from persona_api.tasks.gate import LegGate
 
 if TYPE_CHECKING:
@@ -63,7 +64,7 @@ class _DeferredLoopRunner:
         persona_id: str,
         *,
         gate: LegGate | None,
-        task_id: str | None = None,
+        task_id: str,
         scope: SandboxRequestContext | None = None,
     ) -> None:
         self._factory = factory
@@ -94,10 +95,6 @@ class _DeferredLoopRunner:
             # question parks the task instead of being answered on their behalf.
             park_on_question=True,
         )
-        if not self._task_id:
-            return await loop.run(
-                task, on_event=on_event, cancel_token=cancel_token, on_step_usage=on_step_usage
-            )
         # R9-253: a direct write in this leg names its task (initiative's gate judges a task by
         # its own id, so a disclosure here keeps the task and what the leg learned out of the
         # unprompted scan).
@@ -113,6 +110,7 @@ class _DeferredLoopRunner:
             if scope_token is not None:
                 reset_sandbox_request_context(scope_token)
             reset_interaction(interaction_token)
+            await close_quietly(loop)  # R9-408: the leg's connections close with it
 
 
 class RuntimeFactoryLegRunnerBuilder:

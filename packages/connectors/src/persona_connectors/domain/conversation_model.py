@@ -103,13 +103,14 @@ class ForegroundRef(BaseModel):
 
     Attributes:
         persona_id: The channel's currently-active (foregrounded) persona.
-        conversation_id: That persona's live conversation to drive the turn on.
+        conversation_id: That persona's live conversation to drive the turn on, or
+            ``None`` when it was deleted in the web app: the next message starts a new one.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     persona_id: str
-    conversation_id: str
+    conversation_id: str | None
 
 
 class ForegroundResult(BaseModel):

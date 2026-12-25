@@ -34,6 +34,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Generic, Protocol, TypeVar
 
 from persona_connectors._phone.linking import RedeemStatus
+from persona_connectors.domain.isolation import apologise_on_fault, send_notice
 from persona_connectors.errors import IdentityNotLinkedError
 
 if TYPE_CHECKING:
@@ -113,8 +114,27 @@ class PhoneInboundFlow(Generic[_KindT]):
         self._transport = transport
         self._now = now
 
+    def chat_of(self, params: Mapping[str, str]) -> str | None:
+        """The number this message is answered at, or ``None`` when nobody answers it."""
+        outcome = self._classify(params, now=self._now())
+        if isinstance(outcome, self._inbound_non_text_type):
+            non_text: _InboundNonTextLike[_KindT] = outcome  # type: ignore[assignment]
+            return non_text.conversation_key
+        if isinstance(outcome, self._inbound_text_type):
+            text_outcome: _InboundTextLike = outcome  # type: ignore[assignment]
+            return text_outcome.inbound.conversation_key
+        return None
+
+    async def tell(self, params: Mapping[str, str], text: str) -> None:
+        """Send one short line to the number of this message in the bot's own voice."""
+        chat = self.chat_of(params)
+        if chat is not None:
+            await send_notice(
+                self._transport, platform=self._platform, conversation_key=chat, text=text
+            )
+
     async def handle(self, params: Mapping[str, str]) -> None:
-        """Handle one verified Twilio inbound form POST (the app's ``on_inbound`` callback).
+        """Handle one verified Twilio inbound form POST, from the queue of its number.
 
         The params come from the signature-verified webhook (the app rejects-before-act),
         so the classified ``sender_id`` is a trusted identity. Branches: ignore → noop;
@@ -123,14 +143,17 @@ class PhoneInboundFlow(Generic[_KindT]):
         outcome = self._classify(params, now=self._now())
         if isinstance(outcome, self._inbound_non_text_type):
             non_text: _InboundNonTextLike[_KindT] = outcome  # type: ignore[assignment]
-            await self._transport.send_system(
+            await send_notice(
+                self._transport,
+                platform=self._platform,
                 conversation_key=non_text.conversation_key,
                 text=self._decline_message(non_text.kind),
             )
             return
         if isinstance(outcome, self._inbound_text_type):
             text_outcome: _InboundTextLike = outcome  # type: ignore[assignment]
-            await self._handle_text(text_outcome.inbound)
+            async with apologise_on_fault(self._transport, text_outcome.inbound):
+                await self._handle_text(text_outcome.inbound)
         # InboundIgnore (or anything else) → silently skipped, no reply.
 
     async def _handle_text(self, inbound: NormalisedInbound) -> None:
@@ -151,8 +174,11 @@ class PhoneInboundFlow(Generic[_KindT]):
                 text=inbound.text, platform_identity=inbound.sender_id, now=self._now()
             )
             if redeem.status in (RedeemStatus.linked, RedeemStatus.failed):
-                await self._transport.send_system(
-                    conversation_key=inbound.conversation_key, text=redeem.message or ""
+                await send_notice(
+                    self._transport,
+                    platform=self._platform,
+                    conversation_key=inbound.conversation_key,
+                    text=redeem.message or "",
                 )
                 return
 

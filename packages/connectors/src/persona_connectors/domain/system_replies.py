@@ -18,12 +18,15 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
 __all__ = [
+    "ANSWER_NOT_DELIVERED_MESSAGE",
     "DECLINE_MEDIA",
     "DECLINE_UNKNOWN",
     "DECLINE_VOICE",
     "NEW_CONVERSATION_MESSAGE",
     "NO_ACTIVE_TO_RESET_MESSAGE",
     "NO_PERSONAS_MESSAGE",
+    "QUEUE_FULL_MESSAGE",
+    "RESTARTED_MESSAGE",
     "TURN_FAILED_MESSAGE",
     "render_list_and_instructions",
 ]
@@ -42,6 +45,24 @@ NO_PERSONAS_MESSAGE = (
 # ids, or account/billing detail here — this is a fixed, product-voice string, never built
 # from ``str(exc)``, so there is nothing for a provider's own wording to leak into.
 TURN_FAILED_MESSAGE = "Sorry, something went wrong on my end. Please try again in a moment."
+
+# R9-413: the platform did not take a finished answer, or not all of it. The conversation has
+# it in full, and it is already paid for, so this never asks the person to try again.
+ANSWER_NOT_DELIVERED_MESSAGE = (
+    "I couldn't send the whole answer here. The full answer is in your Open Personas web app."
+)
+
+# R9-412: one chat can have only so many messages waiting. Said once, until there is room.
+QUEUE_FULL_MESSAGE = (
+    "I still have a lot of your messages to answer, so I'm not reading new ones yet. "
+    "Please send them again once I've caught up."
+)
+
+# R9-412: the process stopped before the message was answered, and the platform cannot send it
+# a second time.
+RESTARTED_MESSAGE = (
+    "I had to restart before I could answer you. Please send me again what I haven't answered yet."
+)
 
 # The non-text graceful declines (D-C2-6) — platform-NEUTRAL product-voice copy, so
 # every adapter maps its own (platform-specific) non-text *kind* to these shared

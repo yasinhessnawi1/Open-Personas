@@ -19,11 +19,15 @@ the Postmark result. api-free (the thin-adapter ideal, C1-D-1).
 
 from __future__ import annotations
 
+import asyncio
+from email.utils import parseaddr
 from typing import TYPE_CHECKING
 
 from persona.delivery import DeliveryOutcome, DeliveryResult
 
+from persona_connectors.domain.isolation import error_label
 from persona_connectors.domain.normalise import Capabilities, NormalisedOutbound
+from persona_connectors.domain.patience import Patience
 from persona_connectors.email.render import (
     originated_subject,
     render_from,
@@ -34,7 +38,7 @@ from persona_connectors.email.render import (
 from persona_connectors.errors import PostmarkApiError, PostmarkRateLimitError
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
 
     from persona.schema.origination import OriginatedMessage, PersonaIdentityTag
 
@@ -62,6 +66,12 @@ EMAIL_CAPABILITIES = Capabilities(
 )
 
 
+def _mailbox(address: str) -> str:
+    """The bare address in lower case, without a display name and without its ``+tag``."""
+    local, _, domain = parseaddr(address)[1].lower().rpartition("@")
+    return f"{local.partition('+')[0]}@{domain}"
+
+
 class EmailConnector:
     """The email adapter — implements C1's ``Connector`` + C0's ``MessageDeliverer``.
 
@@ -78,12 +88,18 @@ class EmailConnector:
         from_address: str,
         recipient_for: Callable[[str], str | None],
         capabilities: Capabilities = EMAIL_CAPABILITIES,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self.platform = PLATFORM
         self.capabilities = capabilities
         self._client = client
         self._from = from_address
         self._recipient_for = recipient_for
+        self._sleep = sleep
+
+    def is_own_address(self, address: str) -> bool:
+        """Whether ``address`` is the one this service writes from, with any ``+persona`` tag."""
+        return _mailbox(address) == _mailbox(self._from)
 
     async def _send(
         self,
@@ -95,10 +111,14 @@ class EmailConnector:
         in_reply_to: str | None = None,
         references: str | None = None,
     ) -> DeliveryResult:
-        """Render + send one email, mapping the Postmark outcome (never silent)."""
+        """Render + send one email, mapping the Postmark outcome (never silent).
+
+        When Postmark asks to slow down, the email waits and is sent again (:class:`Patience`).
+        """
         headers = thread_headers(references=references, in_reply_to=in_reply_to)
         try:
-            await self._client.send_email(
+            await Patience(sleep=self._sleep).call(
+                self._client.send_email,
                 from_=render_from(persona, address=self._from),
                 to=to,
                 subject=subject,
@@ -111,9 +131,11 @@ class EmailConnector:
                 channel=PLATFORM,
                 detail="postmark rate-limited; retry later",
             )
-        except PostmarkApiError:
+        except PostmarkApiError as exc:
             return DeliveryResult(
-                outcome=DeliveryOutcome.FAILED, channel=PLATFORM, detail="email send rejected"
+                outcome=DeliveryOutcome.FAILED,
+                channel=PLATFORM,
+                detail=f"email send rejected ({error_label(exc)})",
             )
         return DeliveryResult(outcome=DeliveryOutcome.DELIVERED, channel=PLATFORM)
 
@@ -160,30 +182,24 @@ class EmailConnector:
         text: str,
         in_reply_to: str | None = None,
         references: str | None = None,
-    ) -> DeliveryResult:
+    ) -> None:
         """Send a plain system email — the bot speaking, no persona (link-instruction, etc.).
 
         The ``From`` is our product identity (no persona display-name); used by the flow
         transport's ``send_system`` for the link-instruction / no-personas / ``/new`` replies.
+
+        Raises:
+            PostmarkApiError: Postmark refused it. The caller waits, or logs it, as it does
+                for a short reply on every other platform.
         """
         headers = thread_headers(references=references, in_reply_to=in_reply_to)
-        try:
-            await self._client.send_email(
-                from_=render_system_from(self._from),
-                to=to,
-                subject=subject,
-                text_body=text,
-                headers=headers or None,
-            )
-        except PostmarkRateLimitError:
-            return DeliveryResult(
-                outcome=DeliveryOutcome.PENDING, channel=PLATFORM, detail="postmark rate-limited"
-            )
-        except PostmarkApiError:
-            return DeliveryResult(
-                outcome=DeliveryOutcome.FAILED, channel=PLATFORM, detail="system email rejected"
-            )
-        return DeliveryResult(outcome=DeliveryOutcome.DELIVERED, channel=PLATFORM)
+        await self._client.send_email(
+            from_=render_system_from(self._from),
+            to=to,
+            subject=subject,
+            text_body=text,
+            headers=headers or None,
+        )
 
     async def deliver(self, message: OriginatedMessage) -> DeliveryResult:
         """Deliver a C0-originated email — the FREEST channel: no window (criterion 7).

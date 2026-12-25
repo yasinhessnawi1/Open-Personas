@@ -170,7 +170,7 @@ async def test_generic_seam_real_round_trip(
     # Route the service's HTTP through the synthetic AS; neutralise the SSRF DNS gate for
     # the ``*.synthetic.test`` hosts (the gate itself is unit-tested; here it would only
     # try to resolve a non-existent host).
-    monkeypatch.setattr(oauth_service.httpx, "AsyncClient", _client_factory(as_stub.handler))
+    monkeypatch.setattr(httpx, "AsyncClient", _client_factory(as_stub.handler))
     monkeypatch.setattr(oauth_discovery, "assert_url_allowed", lambda _u: None)
 
     tok = current_user_id.set("u_seam")
@@ -248,7 +248,7 @@ async def test_generic_seam_not_protected_fails_closed(
     def handler(_r: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={})  # never issues a 401 → not oauth-protected
 
-    monkeypatch.setattr(oauth_service.httpx, "AsyncClient", _client_factory(handler))
+    monkeypatch.setattr(httpx, "AsyncClient", _client_factory(handler))
     monkeypatch.setattr(oauth_discovery, "assert_url_allowed", lambda _u: None)
     tok = current_user_id.set("u_np")
     try:

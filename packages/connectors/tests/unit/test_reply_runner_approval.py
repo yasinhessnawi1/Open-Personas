@@ -32,6 +32,7 @@ from persona_api.approvals import ApprovalStore, ExecutedAction
 from persona_api.config import APIConfig, Edition
 from persona_api.db.community import create_community_schema, ensure_owner, make_community_engine
 from persona_api.db.models import connector_conversations as connector_conversations_t
+from persona_api.db.models import connector_identities as connector_identities_t
 from persona_api.db.models import conversations as conversations_t
 from persona_api.db.models import messages as messages_t
 from persona_api.db.models import personas as personas_t
@@ -167,6 +168,11 @@ def engine(tmp_path: Path) -> Engine:
             )
         )
         conn.execute(insert(conversations_t).values(id=_CHAT, owner_id=_OWNER, persona_id=_PERSONA))
+        conn.execute(
+            insert(connector_identities_t).values(
+                id="ci_alice", owner_id=_OWNER, platform="telegram", platform_identity="42"
+            )
+        )
     _on_telegram(eng, _PERSONA, _CHAT)
     task = Task(
         id="t1",

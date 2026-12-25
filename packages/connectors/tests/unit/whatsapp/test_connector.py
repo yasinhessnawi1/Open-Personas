@@ -95,6 +95,10 @@ def _scope_recorder(entered: list[str]) -> object:
     return scope
 
 
+async def _no_wait(_seconds: float) -> None:
+    """Stands in for ``asyncio.sleep`` when the platform asks to slow down."""
+
+
 def _connector(
     client: _FakeClient,
     *,
@@ -110,6 +114,7 @@ def _connector(
         owner_scope=_scope_recorder(entered if entered is not None else []),  # type: ignore[arg-type]
         reengagement_template_sid=template_sid,
         is_time_sensitive=(lambda _m: True) if time_sensitive else None,
+        sleep=_no_wait,
     )
 
 

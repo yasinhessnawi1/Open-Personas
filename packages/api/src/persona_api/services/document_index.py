@@ -1042,7 +1042,7 @@ _BACKLOG_REMOVE_SQL = text(
 
 
 class PostgresIndexBacklog:
-    """The backlog in ``document_index_backlog`` (migration 078), in the owner's RLS scope."""
+    """The backlog in ``document_index_backlog`` (migration 079), in the owner's RLS scope."""
 
     def __init__(self, engine: Engine) -> None:
         self._engine = engine

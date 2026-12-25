@@ -13,10 +13,12 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from persona.calls import calls as _calls
+from persona_voice.agent import runner
 from persona_voice.agent.launcher import InProcessAgentLauncher
 from persona_voice.agent.runner import AgentSession
 from persona_voice.billing import VoiceExhaustionCutoff
@@ -203,6 +205,52 @@ async def test_agent_session_teardown_is_best_effort_when_a_step_raises() -> Non
     # Every subsequent teardown step still ran despite loop_stop raising.
     for step in ("loop_stop", "stt_close", "tts_cancel", "mcp_disconnect", "room_disconnect"):
         assert step in calls
+
+
+@pytest.mark.parametrize("ends_with", [RuntimeError, asyncio.CancelledError])
+async def test_a_call_that_cannot_be_set_up_closes_its_tool_connections(
+    monkeypatch: pytest.MonkeyPatch, ends_with: type[BaseException]
+) -> None:
+    """R9-408: the tools are connected early in the assembly. When a later step fails, or the
+    worker is drained meanwhile, there is no session yet that could close them."""
+    calls: list[str] = []
+
+    async def _toolbox(_config: object, _persona: object) -> tuple[object, list[_FakeMcpClient]]:
+        return object(), [_FakeMcpClient(calls), _FakeMcpClient(calls)]
+
+    def _the_next_step(*_a: object) -> object:
+        raise ends_with
+
+    persona = SimpleNamespace(identity=SimpleNamespace(language_default="en"))
+    for name, stand_in in {
+        "StreamingSTTConfig": object,
+        "StreamingTTSConfig": object,
+        "start_embedder_warmup": lambda _embedder: None,
+        "make_session_rls_engine": lambda _url, **_k: object(),
+        "build_voice_audit_sink": lambda **_k: SimpleNamespace(audit_logger=None),
+        "_select_voice_tier_registry": lambda **_k: object(),
+        "_load_persona": lambda *_a: persona,
+        "_build_stores": lambda *_a: {},
+        "_load_user_name": lambda *_a: None,
+        "_load_core_block": lambda *_a: None,
+        "build_default_toolbox": _toolbox,
+        "_origination_gate_backend": _the_next_step,
+    }.items():
+        monkeypatch.setattr(runner, name, stand_in)
+
+    with pytest.raises(ends_with):
+        await runner.run_agent_session(
+            session_id="s1",
+            user_id="u1",
+            persona_id="p1",
+            conversation_id="c1",
+            config=SimpleNamespace(database_url="", graph_memory_enabled=False),  # type: ignore[arg-type]
+            embedder=object(),  # type: ignore[arg-type]
+            tier_registry=object(),  # type: ignore[arg-type]
+            core_config=object(),  # type: ignore[arg-type]
+        )
+
+    assert calls == ["mcp_disconnect", "mcp_disconnect"]
 
 
 async def test_build_agent_session_wires_room_disconnect_to_end() -> None:

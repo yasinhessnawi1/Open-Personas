@@ -31,6 +31,7 @@ import pytest
 from persona_api.config import Edition
 from persona_api.middleware.rls_context import current_user_id
 from persona_api.routes import personas as personas_routes
+from persona_api.services.hologram_design_service import InlineDesigns
 
 _OWNER = "u_async"
 _PERSONA = "persona_async"
@@ -39,7 +40,8 @@ _YAML = "schema_version: '1.0'\nidentity:\n  name: Astrid\n"
 
 def _request(edition: Edition | None) -> SimpleNamespace:
     config = SimpleNamespace(edition=edition) if edition is not None else None
-    return SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(config=config)))
+    state = SimpleNamespace(config=config, inline_avatars=InlineDesigns())
+    return SimpleNamespace(app=SimpleNamespace(state=state))
 
 
 @pytest.fixture(autouse=True)
@@ -168,6 +170,7 @@ def test_create_schedules_background_task_and_returns_before_enrichment(
         embedder=object(),
         audit_root="/tmp/audit",
         config=SimpleNamespace(edition=Edition.cloud),
+        inline_avatars=InlineDesigns(),
     )
     request = SimpleNamespace(app=SimpleNamespace(state=state))
     body = SimpleNamespace(yaml=_YAML, avatar_url=None)

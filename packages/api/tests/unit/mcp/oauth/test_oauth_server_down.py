@@ -162,7 +162,7 @@ def wire(monkeypatch: pytest.MonkeyPatch) -> Callable[..., _Store]:
 
         monkeypatch.setattr(service, "mcp_store", store)
         monkeypatch.setattr(
-            service.httpx,
+            httpx,
             "AsyncClient",
             lambda **_kw: real_client(transport=httpx.MockTransport(route)),
         )
@@ -328,7 +328,7 @@ async def test_starting_a_sign_in_reports_a_down_server_as_a_provider_error(
     wire: Callable[..., _Store],
 ) -> None:
     wire(down=_timeout)
-    async with service.httpx.AsyncClient() as client:
+    async with httpx.AsyncClient() as client:
         with pytest.raises(MCPOAuthProviderError) as caught:
             await discover_authorization_server(
                 http_client=client, mcp_url="https://down.example/mcp"

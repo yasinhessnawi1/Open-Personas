@@ -124,7 +124,7 @@ def seeded(migrated_engine: Engine, embedder: object, tmp_path: Path) -> Seeded:
             user_id=OWNER,
             action="ask",
             target="x",
-            metadata={"verbatim_ask": "what the user typed", "kept": "label"},
+            metadata={"verbatim_ask": "what the user typed", "category": "c", "kept": "label"},
         )
         row(
             conn,

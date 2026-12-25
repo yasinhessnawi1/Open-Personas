@@ -1,7 +1,7 @@
 """Integration tests for :func:`persona_api.imagegen.service.generate` (spec 15 T15; Spec M3 T3a).
 
 These exercise the FULL DB-backed flow against real Postgres 16 + Alembic —
-cap → ceiling pre-deduct → backend → true-up → persist — not the true-up
+cap → ceiling pre-deduct → backend → persist → true-up, not the true-up
 ARITHMETIC (the overage / delta / exact / unpriced branches are proven in
 isolation by ``tests/unit/imagegen/test_image_trueup.py``). What they uniquely
 prove is that the ceiling pre-deduct AND the real-cost true-up BOTH land as real

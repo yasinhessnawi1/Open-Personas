@@ -17,6 +17,7 @@ from persona.delivery import DeliveryOutcome, DeliveryResult
 from persona_connectors.domain.conversation_model import ForegroundRef, ForegroundResult
 from persona_connectors.domain.resolution import ResolvedIdentity, UnlinkedIdentity
 from persona_connectors.domain.system_replies import NEW_CONVERSATION_MESSAGE
+from persona_connectors.errors import SlackApiError
 from persona_connectors.slack.flow import InboundFlow
 
 if TYPE_CHECKING:
@@ -194,3 +195,19 @@ async def test_no_name_continues_active_persona() -> None:
     await flow.handle(_event("how are you?"))
     assert store.foregrounded == ["astrid"]
     assert connector.sent[0].persona.display_name == "Astrid"  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+async def test_a_refused_decline_goes_no_further() -> None:
+    """R9-409: Slack refuses the short reply; it is tried once and nothing breaks."""
+    flow, client, _connector, _store, turn = _flow()
+    tried: list[str] = []
+
+    async def refuse(**message: str) -> dict[str, object]:
+        tried.append(message["text"])
+        raise SlackApiError("refused", context={"error": "is_archived"})
+
+    client.chat_post_message = refuse  # type: ignore[method-assign]
+    await flow.handle({**_event(""), "files": [{"id": "F1"}]})
+    assert len(tried) == 1
+    assert turn.requests == []

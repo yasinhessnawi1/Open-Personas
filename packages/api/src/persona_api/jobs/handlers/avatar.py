@@ -21,7 +21,7 @@ bytes. The rarer kill-between-generate-and-set case re-generates; the generator
 persists at a deterministic per-persona path so the re-gen OVERWRITES rather than
 orphaning, and the ``WHERE avatar_url IS NULL`` compare-and-set sets exactly one
 url even under concurrent re-delivery. A **regeneration** job carries its own
-idempotency key (``avatar:{persona_id}:regen:{request_id}``) and replaces the
+idempotency key (``avatar:{persona_id}:regen:{the job before it}``) and replaces the
 current avatar unconditionally: the marker would otherwise dedupe it into a
 silent no-op, which is exactly what the queued regenerate did before this.
 Avatar generation is non-deterministic, so the gate is "one valid avatar_url, no
@@ -35,9 +35,15 @@ that seam.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable  # noqa: TC003 - pydantic reads the field type
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
-from persona.errors import PersonaError
+from persona.errors import (
+    CreditsExhaustedError,
+    DailySpendCapExceededError,
+    PermanentJobError,
+    PersonaError,
+)
 from persona.jobs import SHORT_LEASE, JobPayload, JobState, JobTypeSpec, RetryPolicy
 from persona.logging import get_logger
 from pydantic import BaseModel, ConfigDict
@@ -67,6 +73,7 @@ __all__ = [
     "avatar_queue_ready",
     "avatar_status_from_job",
     "enqueue_avatar_generation",
+    "latest_avatar_job",
     "register_avatar_handler",
 ]
 
@@ -123,8 +130,8 @@ def avatar_idempotency_key(persona_id: str, *, regen_token: str | None = None) -
     """The avatar job's dedup key (D-A0-X-...).
 
     The create-time key fires exactly once per persona. A regeneration carries a
-    per-request ``regen_token`` so it is never deduped against the create job or
-    an earlier regeneration.
+    ``regen_token``, the id of the job before it, so it is never deduped against the
+    create job or an earlier regeneration, only against one asked for at the same moment.
     """
     if regen_token is None:
         return f"avatar:{persona_id}:create"
@@ -148,39 +155,55 @@ class AvatarGenerationPayload(JobPayload):
     """The avatar job payload.
 
     ``regenerate`` + ``request_id`` distinguish an owner-requested regeneration
-    from the create-time job; both default so rows enqueued before they existed
-    still parse.
+    from the create-time job; ``after`` is the job before it. All default so rows
+    enqueued before they existed still parse.
+
+    ``after`` keys the job and ``request_id`` the charge. They are two because a job's key
+    can come back once the older jobs are archived, and the ledger would take a charge
+    under a key it has seen for a repeat and let the picture go free.
     """
 
     persona_id: str
     regenerate: bool = False
     request_id: str | None = None
+    after: str | None = None
 
     @property
     def regen_token(self) -> str | None:
-        """The per-request token a regeneration keys on; ``None`` for a create job."""
+        """The per-request token a regeneration is charged under; ``None`` for a create job."""
         return self.request_id if self.regenerate else None
 
 
+def _no_payment() -> None:
+    """What a generator without a billing seam has to settle or give back."""
+
+
 class AvatarResult(BaseModel):
-    """The outcome of one avatar generation (the generator's return)."""
+    """The outcome of one avatar generation (the generator's return).
+
+    The owner's credits are still held. The handler calls ``settle`` once the persona points
+    at the picture, or ``release`` when it does not; neither raises.
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     avatar_url: str
     cost_micros: int = 0
     provider: str = ""
+    settle: Callable[[], None] = _no_payment
+    release: Callable[[], None] = _no_payment
 
 
 @runtime_checkable
 class AvatarGenerator(Protocol):
-    """Generates, persists and bills an avatar; returns its url, or ``None`` if declined.
+    """Generates and persists an avatar; returns its url, or ``None`` if declined.
 
     ``None`` is a no-op outcome (no backend configured, content rejected) — NOT a
     failure: the persona simply keeps no avatar. Implementations MUST persist at a
     deterministic per-persona path so a re-delivery's regeneration overwrites
-    rather than orphaning bytes, and MUST charge the owner under ``billing_key``
-    so a redelivery does not double-charge.
+    rather than orphaning bytes, and MUST hold and charge under ``billing_key``
+    so a redelivery does not double-charge. An owner who cannot pay is an error
+    (``CreditsExhaustedError``, ``DailySpendCapExceededError``), before anything is made.
     """
 
     async def generate(
@@ -217,10 +240,12 @@ class AvatarGenerationHandler:
                 yaml_str=row.yaml,
                 billing_key=avatar_billing_key(persona_id, regen_token=payload.regen_token),
             )
-        except Exception:
+        except Exception as exc:
             # A provider error is still audited (R9-383): a persona that went meanwhile must
             # not keep that line. Raised as before, so a live persona's job is retried.
             await self._discard_if_deleted(persona_id, context)
+            if _is_final(exc):
+                raise PermanentJobError(str(exc) or type(exc).__name__) from exc
             raise
         if result is None:
             # Generation declined (no backend / rejected): no avatar, no error. A refusal is
@@ -228,11 +253,6 @@ class AvatarGenerationHandler:
             await self._discard_if_deleted(persona_id, context)
             return
 
-        context.meter(
-            amount_micros=result.cost_micros,
-            kind="model",
-            detail={"provider": result.provider, "surface": "avatar"},
-        )
         # Create: compare-and-set, only if STILL null, so a concurrent re-delivery
         # that also generated cannot overwrite — exactly one avatar_url wins.
         # Regenerate: the owner asked for a new portrait, so the current one is
@@ -243,10 +263,25 @@ class AvatarGenerationHandler:
         stmt = update(personas).where(personas.c.id == persona_id)
         if not payload.regenerate:
             stmt = stmt.where(personas.c.avatar_url.is_(None))
-        with context.connection() as conn:
-            updated = conn.execute(
-                stmt.values(avatar_url=result.avatar_url, avatar_source="generated")
-            ).rowcount
+        try:
+            context.meter(
+                amount_micros=result.cost_micros,
+                kind="model",
+                detail={"provider": result.provider, "surface": "avatar"},
+            )
+            with context.connection() as conn:
+                updated = conn.execute(
+                    stmt.values(avatar_url=result.avatar_url, avatar_source="generated")
+                ).rowcount
+        except BaseException:
+            result.release()
+            raise
+        # Zero rows: the persona went, or already has a picture. This one is shown to nobody,
+        # so nobody pays for it.
+        if updated:
+            result.settle()
+        else:
+            result.release()
         # Spec P6 (D4-d): announce "persona is ready" only when THIS delivery set
         # the avatar (a compare-and-set loser doesn't double-signal; the (owner,
         # kind, ref_id) idempotency key dedups regardless). Best-effort in its OWN
@@ -306,11 +341,22 @@ class AvatarGenerationHandler:
             )
 
 
+def _is_final(exc: Exception) -> bool:
+    """Whether the job must not try again.
+
+    The owner cannot pay for the picture, or it timed out: a timed-out picture may be made and
+    billed to us all the same, so another try can cost and last as much again (R9-388).
+    """
+    if isinstance(exc, (CreditsExhaustedError, DailySpendCapExceededError, TimeoutError)):
+        return True
+    return isinstance(exc, PersonaError) and exc.context.get("reason") == "timeout"
+
+
 def register_avatar_handler(registry: JobRegistry, generator: AvatarGenerator) -> None:
     """Register the avatar handler on ``registry`` with its declared idempotency.
 
     Idempotency mechanism = skip-if-already-set (the ``avatar_url`` marker) for a
-    create job, a per-request key for a regeneration; the proof is the
+    create job, a key of its own for a regeneration; the proof is the
     forced-redelivery test (criterion 2). Short lease (seconds-scale), a small
     retry budget.
     """
@@ -319,12 +365,26 @@ def register_avatar_handler(registry: JobRegistry, generator: AvatarGenerator) -
             type=AVATAR_JOB_TYPE,
             payload_model=AvatarGenerationPayload,
             handler=AvatarGenerationHandler(generator=generator),
-            idempotency_key=lambda p: avatar_idempotency_key(
-                p.persona_id, regen_token=p.regen_token
-            ),
+            idempotency_key=_job_key,
             retry=RetryPolicy(max_attempts=3),
             lease=SHORT_LEASE,
         )
+    )
+
+
+def _job_key(payload: AvatarGenerationPayload) -> str:
+    """The key a job is queued under. A regeneration from before ``after`` keeps its own."""
+    return avatar_idempotency_key(
+        payload.persona_id, regen_token=payload.after or payload.regen_token
+    )
+
+
+def latest_avatar_job(queue: JobQueue, *, owner_id: str, persona_id: str) -> JobRecord | None:
+    """The persona's newest avatar job, the create-time one included."""
+    return queue.latest(
+        owner_id=owner_id,
+        job_type=AVATAR_JOB_TYPE,
+        idempotency_key_prefix=f"avatar:{persona_id}:",
     )
 
 
@@ -335,17 +395,28 @@ def enqueue_avatar_generation(
 
     Without ``regen_token`` this is the create-time job: a duplicate enqueue (same
     persona) is a no-op via the idempotency key, safe to call on every create.
-    With one it is an owner-requested regeneration under its own key. The worker
-    runs it; the avatar appears on a later GET.
+    With one it is an owner-requested regeneration, charged under that token. None is
+    queued while an avatar of this persona is being made (R9-400). The key names the job
+    before it, so two requests at the same moment build the same key and the queue keeps
+    one. The worker runs it; the avatar appears on a later GET.
     """
+    after = None
+    if regen_token is not None:
+        latest = latest_avatar_job(queue, owner_id=owner_id, persona_id=persona_id)
+        if avatar_status_from_job(latest) == "pending":
+            return
+        after = latest.id if latest is not None else "first"
     payload = AvatarGenerationPayload(
-        persona_id=persona_id, regenerate=regen_token is not None, request_id=regen_token
+        persona_id=persona_id,
+        regenerate=regen_token is not None,
+        request_id=regen_token,
+        after=after,
     )
     queue.enqueue(
         type=AVATAR_JOB_TYPE,
         owner_id=owner_id,
         payload=payload.model_dump(exclude_defaults=True),
-        idempotency_key=avatar_idempotency_key(persona_id, regen_token=regen_token),
+        idempotency_key=_job_key(payload),
     )
 
 

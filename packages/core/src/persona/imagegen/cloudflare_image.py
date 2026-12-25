@@ -27,7 +27,11 @@ import httpx
 # NOTE: ``ContentRejectedError`` is intentionally NOT imported/raised — Cloudflare
 # Workers AI exposes no synchronous prompt-moderation status (R-25-6 OQ-R6-4);
 # a moderated prompt surfaces as a generic 400 → ``reason="transient"``.
-from persona.imagegen.errors import ImageGenUnavailableError, ImageProviderError
+from persona.imagegen.errors import (
+    TIMEOUT_STATUSES,
+    ImageGenUnavailableError,
+    ImageProviderError,
+)
 from persona.imagegen.protocol import ImageBackend as _ImageBackendProtocol
 from persona.imagegen.result import GeneratedImage, GenerationResult, ImageGenOptions
 from persona.logging import get_logger
@@ -252,7 +256,7 @@ class CloudflareImageBackend:
                 f"cloudflare rate limit / neuron quota: {message}",
                 context={**ctx, "reason": "rate_limit"},
             )
-        if status == 408:
+        if status in TIMEOUT_STATUSES:
             raise ImageProviderError(
                 f"cloudflare request timeout: {message}",
                 context={**ctx, "reason": "timeout"},

@@ -8,7 +8,7 @@
   job completed; the lease lapses, the job is reclaimed and re-run by the real worker, and
   the store holds no duplicate.
 - The per-owner quota in ``rate_limit_buckets``, and when it resets.
-- Migrations ``077_jobs_inflight_by_type`` and ``078_document_index_backlog``.
+- Migrations ``078_jobs_inflight_by_type`` and ``079_document_index_backlog``.
 """
 
 # ruff: noqa: ANN401, ARG001, ARG002, PLC0415, SLF001 - fixtures, fakes and private seams.
@@ -437,7 +437,7 @@ def test_the_quota_resets_when_its_oldest_bucket_leaves_the_hour(
     assert abs(quota.reset_in("user_a") - max(0.0, expected)) < 5
 
 
-# ----- migration 077 --------------------------------------------------------------------
+# ----- migration 078 --------------------------------------------------------------------
 
 _API_DIR = Path(__file__).resolve().parents[2]
 
@@ -476,7 +476,7 @@ def clean_db(database_url: str) -> Iterator[str]:
     _reset()
 
 
-def test_077_builds_the_index_on_a_deployed_db_and_its_downgrade_drops_only_it(
+def test_078_builds_the_index_on_a_deployed_db_and_its_downgrade_drops_only_it(
     clean_db: str,
 ) -> None:
     cfg = _config(clean_db)
@@ -499,12 +499,12 @@ def test_077_builds_the_index_on_a_deployed_db_and_its_downgrade_drops_only_it(
     assert "WHERE (state = ANY (ARRAY['claimed'::text, 'running'::text]))" in definition
 
 
-# ----- migration 078 --------------------------------------------------------------------
+# ----- migration 079 --------------------------------------------------------------------
 
 
-def test_078_builds_the_backlog_under_rls_and_turns_old_jobs_into_rows(clean_db: str) -> None:
+def test_079_builds_the_backlog_under_rls_and_turns_old_jobs_into_rows(clean_db: str) -> None:
     cfg = _config(clean_db)
-    command.upgrade(cfg, "077_jobs_inflight_by_type")
+    command.upgrade(cfg, "078_jobs_inflight_by_type")
     engine = create_engine(clean_db)
     try:
         with engine.begin() as conn:
@@ -540,7 +540,7 @@ def test_078_builds_the_backlog_under_rls_and_turns_old_jobs_into_rows(clean_db:
                         "s": state,
                     },
                 )
-        command.upgrade(cfg, "078_document_index_backlog")
+        command.upgrade(cfg, "079_document_index_backlog")
         with engine.begin() as conn:
             rows = conn.execute(
                 text("SELECT owner_id, doc_ref FROM document_index_backlog ORDER BY doc_ref")
@@ -561,7 +561,7 @@ def test_078_builds_the_backlog_under_rls_and_turns_old_jobs_into_rows(clean_db:
         assert [r[0] for r in jobs_left] == ["succeeded"]
         assert tuple(rls) == (True, True)
         assert "owner_id" in policy
-        command.downgrade(cfg, "077_jobs_inflight_by_type")
+        command.downgrade(cfg, "078_jobs_inflight_by_type")
         with engine.begin() as conn:
             gone = conn.execute(text("SELECT to_regclass('document_index_backlog')")).scalar()
         assert gone is None

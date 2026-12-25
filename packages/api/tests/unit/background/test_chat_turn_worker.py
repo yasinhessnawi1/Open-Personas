@@ -830,3 +830,29 @@ async def test_a_bind_that_raises_still_frees_the_long_op_slot(
     with contextlib.suppress(ValueError):
         await handle.task
     assert released == [_CONV]
+
+
+@pytest.mark.asyncio
+async def test_a_slow_server_holds_up_neither_the_end_of_the_stream_nor_the_next_message() -> None:
+    """R9-408: the turn's connections are closed after everything a person waits for."""
+    closing = asyncio.Event()
+    server_answered = asyncio.Event()
+
+    class _SlowToClose(_ScriptedLoop):
+        async def aclose(self) -> None:
+            closing.set()
+            await server_answered.wait()
+
+    reg = _registry(_RecordingSink())
+    handle = _start(reg, _SlowToClose(["x"]))
+    assert handle.task is not None
+    await asyncio.wait(
+        {handle.task, asyncio.create_task(closing.wait())},
+        timeout=10,
+        return_when=asyncio.FIRST_COMPLETED,
+    )
+    assert closing.is_set()
+    assert _kinds(_drain(handle)) == ["chunk", "done", None], "the stream is complete"
+    assert reg.get(_CONV) is None, "the next message may start"
+    server_answered.set()
+    await handle.task

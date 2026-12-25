@@ -38,6 +38,10 @@ class _FakeClient:
             raise self.error
 
 
+async def _no_wait(_seconds: float) -> None:
+    """Stands in for ``asyncio.sleep`` when the platform asks to slow down."""
+
+
 def _connector(
     client: _FakeClient, *, recipient: Callable[[str], str | None] | None = None
 ) -> EmailConnector:
@@ -45,6 +49,7 @@ def _connector(
         client=client,  # type: ignore[arg-type]
         from_address="inbound@personas.app",
         recipient_for=recipient if recipient is not None else (lambda _owner: "user@x.com"),
+        sleep=_no_wait,
     )
 
 
@@ -133,3 +138,15 @@ async def test_api_error_maps_to_failed_never_silent() -> None:
         NormalisedOutbound(persona=_ASTRID, text="t", conversation_key="u@x")
     )
     assert result.outcome == DeliveryOutcome.FAILED
+
+
+@pytest.mark.parametrize("error", [PostmarkRateLimitError, PostmarkApiError])
+@pytest.mark.asyncio
+async def test_a_refused_system_email_is_an_error_for_the_caller(
+    error: type[PostmarkApiError],
+) -> None:
+    """As for a short reply on every other platform: the caller waits, or logs the refusal."""
+    with pytest.raises(error):
+        await _connector(_FakeClient(error=error("no"))).send_system_email(
+            to="u@x", subject="Re: Hi", text="t"
+        )

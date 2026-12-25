@@ -75,6 +75,7 @@ from persona_runtime.routing import tier_for
 from persona_api.approvals import ApprovalStore
 from persona_api.approvals.kill_switch import KillSwitchStore
 from persona_api.approvals.record import UnrecordedApprovals
+from persona_api.config import Edition
 from persona_api.db.audit_factory import build_audit_logger, build_tool_audit_logger
 from persona_api.editions.factory import (
     build_background_gate,
@@ -150,6 +151,7 @@ from persona_api.schedules.store import ScheduleStore
 from persona_api.schedules.tick import build_scheduler_tick
 from persona_api.schedules.tombstones import ScheduleTombstoneStore
 from persona_api.services import chat_service, persona_service
+from persona_api.services.avatar_billing import AvatarHoldSweep
 from persona_api.services.background_limit import paused_or_at_limit
 from persona_api.services.forget_graph import ForgetReleaser
 from persona_api.services.hologram_design_service import hologram_backend
@@ -928,7 +930,7 @@ def build_worker_registry(
     # (the half-shipped cutover enqueued into a handler-less worker → the
     # unknown-type poison loop). The generator is the SAME generation + persist +
     # owner-billing implementation the inline hook runs (ImagegenAvatarGenerator
-    # over the build-time entry and the M3 ``bill_avatar_owner`` seam); the
+    # over the build-time entry and the M3 ``AvatarPayment`` seam); the
     # tool-audit sink follows the config-selected backend, same as the route
     # (R5-D-2 worker parity).
     if (
@@ -2116,6 +2118,18 @@ def start_in_process_worker(
         else None
     )
 
+    # A process that died while it made a persona picture leaves credits held. Only the
+    # metered edition holds any.
+    hold_sweep = (
+        AvatarHoldSweep(
+            platform_engine=platform_engine,
+            rls_engine=rls_engine,
+            credits_policy=build_credits_policy(config),
+        )
+        if platform_engine is not None and config.edition is Edition.cloud
+        else None
+    )
+
     def _on_drain() -> None:
         leg_drain.request_drain()
         if erase_sweep is not None:
@@ -2140,7 +2154,7 @@ def start_in_process_worker(
         # row delete and the enqueue, are resumed on the maintenance cadence; the erasure
         # lock makes a resume beside a live run a no-op.
         maintenance_hooks=(
-            *((erase_sweep,) if erase_sweep is not None else ()),
+            *(hook for hook in (erase_sweep, hold_sweep) if hook is not None),
             *_shared_copy_hooks(config, platform_engine),
         ),
     )

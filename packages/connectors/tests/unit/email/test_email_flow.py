@@ -13,23 +13,25 @@ from datetime import UTC, datetime
 import pytest
 from loguru import logger as _loguru
 from persona_connectors._phone.linking import RedeemResult, RedeemStatus
+from persona_connectors._postmark.authentication import SpamTests
 from persona_connectors.domain.normalise import NormalisedInbound
 from persona_connectors.email.flow import EmailInboundFlow
 from persona_connectors.email.inbound import ParsedEmail
 from persona_connectors.errors import IdentityNotLinkedError
 
 _NOW = datetime(2026, 6, 27, 12, 0, tzinfo=UTC)
-_PASS = "mx.postmark.com; dkim=pass; spf=pass; dmarc=pass (p=REJECT)"
-_FAIL = "mx.postmark.com; dkim=fail; spf=softfail; dmarc=fail"
-# Postmark's real signal (no Authentication-Results at all): the aligned DKIM_VALID_AU token.
-_SPAM_TESTS_ALIGNED = "DKIM_SIGNED,DKIM_VALID,DKIM_VALID_AU,SPF_PASS"
-_SPAM_TESTS_UNALIGNED = "DKIM_SIGNED,DKIM_VALID,SPF_PASS"
+# What Postmark's own scan says: with the aligned DKIM_VALID_AU token, and without it.
+_ALIGNED = SpamTests(tokens=frozenset({"DKIM_SIGNED", "DKIM_VALID", "DKIM_VALID_AU", "SPF_PASS"}))
+_NOT_ALIGNED = SpamTests(tokens=frozenset({"DKIM_SIGNED", "DKIM_VALID", "SPF_PASS"}))
 
 
 class _FakeConnector:
     def __init__(self) -> None:
         self.system: list[dict[str, object]] = []
         self.replies: list[dict[str, object]] = []
+
+    def is_own_address(self, address: str) -> bool:
+        return False
 
     async def send_system_email(self, **kwargs: object) -> None:
         self.system.append(kwargs)
@@ -79,8 +81,7 @@ class _FakeLinking:
 def _parsed(
     *,
     text: str,
-    auth: str | None = _PASS,
-    spam_tests: str | None = None,
+    spam_tests: SpamTests = _ALIGNED,
     tag: str | None = "astrid",
     attachments: bool = False,
 ) -> ParsedEmail:
@@ -97,9 +98,8 @@ def _parsed(
         envelope_persona_tag=tag,
         subject="Re: Hi",
         references="<root@x>",
-        authentication_results=auth,
         spam_tests=spam_tests,
-        received_spf=None,
+        received_spf="Pass (sender SPF authorized)",
         has_attachments=attachments,
     )
 
@@ -115,35 +115,36 @@ def _flow(
     )
 
 
+@pytest.mark.parametrize(
+    ("spam_tests", "logged"),
+    [
+        (_NOT_ALIGNED, "line=read spam_tests=DKIM_SIGNED, DKIM_VALID, SPF_PASS"),
+        (SpamTests(problem="absent"), "line=absent spam_tests=<none>"),
+        (SpamTests(problem="repeated"), "line=repeated spam_tests=<none>"),
+        (SpamTests(problem="misplaced"), "line=misplaced spam_tests=<none>"),
+    ],
+)
 @pytest.mark.asyncio
-async def test_b2_fail_gives_zero_access() -> None:
-    """A DMARC-failing From → no reply, no bind, the shared flow never runs (fail-closed)."""
+async def test_b2_fail_gives_zero_access_and_the_log_says_why(
+    spam_tests: SpamTests, logged: str
+) -> None:
+    """An unproven From → no reply, no bind, the shared flow never runs (fail-closed). The log
+    tells a sender that failed from a mail without a line of Postmark's to go by."""
     connector, shared, linking = _FakeConnector(), _FakeShared(), _FakeLinking(linked=True)
-    await _flow(connector, shared, linking).handle(_parsed(text="Astrid, hi", auth=_FAIL))
+    records, sink_id = _capture("WARNING")
+    try:
+        await _flow(connector, shared, linking).handle(
+            _parsed(text="Astrid, hi", spam_tests=spam_tests)
+        )
+    finally:
+        _loguru.remove(sink_id)
     assert connector.system == []
     assert connector.replies == []
     assert shared.calls == []
-
-
-@pytest.mark.asyncio
-async def test_b2_real_postmark_case_no_auth_results_but_aligned_dkim_passes() -> None:
-    """R9-072's actual fix: no Authentication-Results header at all (Postmark's real inbound
-    shape) but X-Spam-Tests carries DKIM_VALID_AU → authentic, the shared flow runs."""
-    connector, shared, linking = _FakeConnector(), _FakeShared(), _FakeLinking(linked=True)
-    parsed = _parsed(text="Astrid, hi", auth=None, spam_tests=_SPAM_TESTS_ALIGNED)
-    await _flow(connector, shared, linking).handle(parsed)
-    assert shared.calls == [("Astrid, hi", "astrid")]
-
-
-@pytest.mark.asyncio
-async def test_b2_unaligned_dkim_without_au_still_gives_zero_access() -> None:
-    """A validly-signed but NOT From:-aligned DKIM (no _AU) → still zero access."""
-    connector, shared, linking = _FakeConnector(), _FakeShared(), _FakeLinking(linked=True)
-    parsed = _parsed(text="Astrid, hi", auth=None, spam_tests=_SPAM_TESTS_UNALIGNED)
-    await _flow(connector, shared, linking).handle(parsed)
-    assert connector.system == []
-    assert connector.replies == []
-    assert shared.calls == []
+    blob = "".join(records)
+    assert logged in blob
+    assert "received_spf=pass" in blob
+    assert "bob@example.com" not in blob
 
 
 @pytest.mark.asyncio

@@ -182,6 +182,43 @@ async def test_start_chat_turn_binds_scope_during_build_and_resets_after(engine:
 
 
 @pytest.mark.asyncio
+async def test_a_turn_that_never_starts_closes_its_connections(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R9-408: they are open once the loop is built. When a later step of the start fails, no
+    turn takes them over, so they are closed there and then."""
+
+    class _WithConnections(_ScriptedLoop):
+        closed = 0
+
+        async def aclose(self) -> None:
+            self.closed += 1
+
+    def refuse(**_kwargs: object) -> object:
+        raise TurnAlreadyActiveError("another turn was faster")
+
+    loop = _WithConnections(["never said"])
+    sink = MessagesTurnSink(engine)
+    registry = ChatTurnRegistry(sink=sink, rls_engine=engine)
+    monkeypatch.setattr(registry, "start", refuse)
+
+    with pytest.raises(TurnAlreadyActiveError):
+        await chat_service.start_chat_turn(
+            long_op_instance="api",
+            rls_engine=engine,
+            sink=sink,
+            registry=registry,
+            loop_builder=_loop_builder(loop),  # type: ignore[arg-type]
+            owner_id=_OWNER,
+            conversation_id=_CONV,
+            user_message="hello",
+            channel=None,
+        )
+
+    assert loop.closed == 1
+
+
+@pytest.mark.asyncio
 async def test_start_persists_user_and_in_progress_assistant_immediately(engine: Engine) -> None:
     # The registry must share the sink that opened the turn, so checkpoint/finalize
     # target the same row. Build them together.

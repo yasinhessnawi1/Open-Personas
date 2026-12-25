@@ -26,6 +26,7 @@ from persona.logging import get_logger
 from persona.schema.tools import ToolCall
 
 from persona_api.approvals.resolver import ExecutedAction
+from persona_api.services.closing import close_in_background
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
@@ -52,12 +53,17 @@ class ToolboxActionExecutor:
         ``"Execution failed: …"`` summary with no artifacts on any build / dispatch failure
         (the resolver records that as a failed outcome and resumes the task).
         """
+        toolbox: Toolbox | None = None
         try:
             toolbox = await self._build_toolbox()
             result = await toolbox.dispatch(ToolCall(name=tool_name, args=dict(arguments)))
         except Exception as exc:  # noqa: BLE001 — resilience boundary: a reply must never 500
             _log.warning("approval action execution failed", tool_name=tool_name, error=str(exc))
             return ExecutedAction(summary=f"Execution failed: {exc}", failed=True)
+        finally:
+            # R9-408: built for this one action. Not waited for: the action is done, and a stop
+            # here would leave it without its record.
+            close_in_background(toolbox)
         if result.is_error:
             # A failed tool may still have written a partial file; a pointer to one would
             # tell the next leg the work landed. The summary is the whole truth here.

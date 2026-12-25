@@ -49,7 +49,7 @@ def _patch_sdk(
     captured: dict[str, Any] = {}
 
     @asynccontextmanager
-    async def fake_transport(_url: str) -> Any:  # noqa: ANN401
+    async def fake_transport(_url: str, **_kwargs: Any) -> Any:  # noqa: ANN401
         if transport_raises is not None:
             raise transport_raises
         # Return (read, write, get_session_id) tuple.
@@ -68,7 +68,7 @@ def _patch_sdk(
         captured["session"] = session
         yield session
 
-    # Patch the import targets inside MCPClient.connect — it does a local
+    # Patch the import targets of the client, which does a local
     # import of `from mcp.client.streamable_http import streamablehttp_client`
     # and `from mcp import ClientSession`, so we patch the names that the
     # SDK exposes at those module paths.
@@ -217,12 +217,11 @@ class TestGracefulModeFailure:
 # Section: R9-042 — a refused connection surfaces as CancelledError, not Exception
 #
 # These deliberately do NOT use `_patch_sdk` (which only ever raises a plain
-# `Exception` from the transport). The real bug is that `mcp.client.streamable_http`
-# opens its transport inside an `anyio.create_task_group()`: when the real TCP
-# connect is refused, anyio cancels the task group's host task too, so the
-# exception observed by `MCPClient._open_session` is a BARE
-# `asyncio.CancelledError` — invisible to `except Exception`. Reproducing that
-# shape needs the REAL SDK transport against a REAL closed/hanging socket.
+# `Exception` from the transport). `mcp.client.streamable_http` opens its transport
+# inside an `anyio.create_task_group()`: when the real TCP connect is refused, anyio
+# cancels the task that opened it too, and the refusal itself only comes out when the
+# transport is left. Showing that needs the REAL SDK transport against a REAL closed
+# socket. The other ways a server can fail are in test_mcp_connection.py.
 
 
 def _unused_tcp_port() -> int:
@@ -291,15 +290,12 @@ class TestCancelledErrorDegrade:
         """The invariant: a genuinely-cancelled OUTER task still raises
         CancelledError — R9-042's fix must never swallow a real cancel.
 
-        Drives the REAL `connect()` code path (the `except asyncio.CancelledError`
-        branch + `_drain_after_cancelled_connect`) without a real socket: the
-        transport's `__aenter__` hangs on an ``asyncio.Event`` that's only ever
-        cleared by an external `task.cancel()` — mirroring a slow-to-connect
-        transport (TLS handshake still in flight) that the CALLER gives up on
-        (shutdown, or a caller's `wait_for` timeout on `connect()` itself).
-        Since the exit stack never entered anything, draining it on the caught
-        CancelledError comes back clean -> no real error underneath -> the fix
-        must re-raise, not degrade.
+        Drives the REAL `connect()` code path without a real socket: the
+        transport's `__aenter__` hangs on an ``asyncio.Event`` that nobody sets,
+        like a transport that is slow to connect (TLS handshake still in flight)
+        and that the CALLER gives up on (shutdown, or a caller's `wait_for`
+        timeout on `connect()` itself). There is no real error underneath, so
+        the cancel must go on, not degrade.
 
         (Deliberately mocked rather than a real hung TCP listener: two
         back-to-back tests each spinning up a real anyio task group against a

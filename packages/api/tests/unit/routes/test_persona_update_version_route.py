@@ -25,6 +25,7 @@ from persona_api.db.community import create_community_schema, ensure_owner, make
 from persona_api.db.models import personas as personas_t
 from persona_api.middleware.rate_limit import InMemoryRateLimitStore, RateLimiter
 from persona_api.services import persona_service
+from persona_api.services.hologram_design_service import InlineDesigns
 from sqlalchemy import select, update
 
 if TYPE_CHECKING:
@@ -93,6 +94,7 @@ def client(engine: Engine, tmp_path: Path) -> TestClient:
     app.state.platform_engine = engine
     app.state.embedder = None
     app.state.audit_root = tmp_path
+    app.state.inline_avatars = InlineDesigns()
     app.state.rate_limiter = RateLimiter(
         InMemoryRateLimitStore(), default_limit=1000, per_endpoint={}
     )

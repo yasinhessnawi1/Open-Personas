@@ -8,7 +8,7 @@ document, or one made for the conversation (Turn-into-file; ruling U3 of 2026-10
 ``files_document_ref_check`` to ``document_ref IS NULL OR conversation_id IS NOT NULL``,
 editing this not yet deployed migration in place).
 
-Split-home (the 009 / 011 / 078 pattern): both tables are declared on the canonical
+Split-home (the 009 / 011 / 079 pattern): both tables are declared on the canonical
 ``persona_api.db.models`` metadata, so on a fresh database ``001_initial``'s
 ``metadata.create_all`` already builds them and the ``checkfirst`` creates below are
 no-ops; on a deployed Postgres they genuinely create them. RLS lives entirely here: ENABLE
@@ -22,8 +22,8 @@ No data is copied: files made before FV0 register lazily (D-FV0-02).
 
 Numbering: written as 061; FV0 took in main twice, which had that number by then.
 
-Revision ID: 079_file_versions
-Revises: 078_document_index_backlog
+Revision ID: 080_file_versions
+Revises: 079_document_index_backlog
 Create Date: 2026-10-22
 """
 
@@ -32,8 +32,8 @@ from __future__ import annotations
 from alembic import op
 from persona_api.db.models import file_versions, files
 
-revision = "079_file_versions"
-down_revision = "078_document_index_backlog"
+revision = "080_file_versions"
+down_revision = "079_document_index_backlog"
 branch_labels = None
 depends_on = None
 

@@ -46,6 +46,7 @@ from persona_api.sandbox import (
     set_sandbox_request_context,
 )
 from persona_api.services import notifications_service, run_record
+from persona_api.services.closing import close_quietly
 from persona_api.services.persona_service import persona_name_from_yaml
 from persona_api.services.synthesis_trigger import enqueue_run_synthesis
 from persona_api.services.user_facing_errors import (
@@ -518,6 +519,7 @@ class RunRegistry:
                 self._release_op_slot(handle)
                 current_user_id.reset(token)
                 await handle.events.put(None)  # end-of-stream sentinel for SSE
+                await close_quietly(loop)  # R9-408: the run's connections close with it
 
     def _release_op_slot(self, handle: RunHandle) -> None:
         if handle.op_token is None:

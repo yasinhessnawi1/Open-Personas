@@ -627,7 +627,7 @@ def _authored_memory(persona: Persona) -> tuple[object, ...]:
 
 def set_avatar_url(
     *, rls_engine: Engine, persona_id: str, avatar_url: str, avatar_source: str = "generated"
-) -> None:
+) -> bool:
     """Set a persona's ``avatar_url`` + provenance presentation fields (Spec 29 D-29-3).
 
     A narrow, RLS-scoped write for the build-time avatar auto-generation hook:
@@ -643,16 +643,20 @@ def set_avatar_url(
     window where the url is set but provenance is NULL. Defaults to ``'generated'``
     because the only caller is the avatar auto-generation hook (the bytes came from
     the image-gen path); the Art. 50 disclosure derives from this stored signal.
+
+    Returns:
+        Whether the persona was still there; the hook charges for the picture only then.
     """
     with rls_engine.begin() as conn:
-        conn.execute(
+        updated = conn.execute(
             update(personas_t)
             .where(personas_t.c.id == persona_id)
             .values(avatar_url=avatar_url, avatar_source=avatar_source)
-        )
+        ).rowcount
     # Spec P6 (D4-d): the persona is now visually complete — announce it (the
     # cross-device "persona is ready" bell). Best-effort; never fails the write.
     notify_persona_ready(rls_engine=rls_engine, persona_id=persona_id)
+    return bool(updated)
 
 
 def _as_utc(stamp: datetime) -> datetime:

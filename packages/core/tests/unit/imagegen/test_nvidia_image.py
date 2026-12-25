@@ -299,6 +299,26 @@ class TestBranchBOpenAICompat:
             await backend.generate("a cat")
         assert exc_info.value.context["reason"] == "timeout"
 
+    @pytest.mark.parametrize(
+        ("status", "reason"),
+        [(408, "timeout"), (504, "timeout"), (524, "timeout"), (502, "transient")],
+    )
+    @pytest.mark.asyncio
+    async def test_a_gateway_that_stopped_waiting_is_a_timeout(
+        self, status: int, reason: str
+    ) -> None:
+        backend = NvidiaImageBackend(_config(model="nvidia/qwen-image"))
+        assert backend._openai_client is not None
+        response = httpx.Response(status, request=httpx.Request("POST", "https://x.test"))
+
+        async def refuse(**_kwargs: Any) -> Any:
+            raise openai.APIStatusError("gone", response=response, body=None)
+
+        backend._openai_client.images.generate = refuse  # type: ignore[method-assign]
+        with pytest.raises(ImageProviderError) as exc_info:
+            await backend.generate("a cat")
+        assert exc_info.value.context["reason"] == reason
+
 
 # ---------------------------------------------------------------------------
 # Branch A — Legacy GenAI
@@ -484,6 +504,26 @@ class TestBranchALegacyGenAI:
         ctx = exc_info.value.context
         assert ctx["reason"] == "credits_expired"
         assert ctx["provider"] == "nvidia"
+
+    @pytest.mark.parametrize(
+        ("status", "reason"),
+        [(408, "timeout"), (504, "timeout"), (524, "timeout"), (502, "transient")],
+    )
+    @pytest.mark.asyncio
+    async def test_a_gateway_that_stopped_waiting_is_a_timeout(
+        self, status: int, reason: str
+    ) -> None:
+        backend = NvidiaImageBackend(_config(model="nvidia/stabilityai/stable-diffusion-xl"))
+        transport = httpx.MockTransport(lambda _request: httpx.Response(status))
+        with (
+            patch(
+                "persona.imagegen.nvidia_image.httpx.AsyncClient",
+                lambda **kw: _REAL_ASYNC_CLIENT(transport=transport, **kw),
+            ),
+            pytest.raises(ImageProviderError) as exc_info,
+        ):
+            await backend.generate("a cat")
+        assert exc_info.value.context["reason"] == reason
 
     @pytest.mark.asyncio
     async def test_402_non_credits_maps_to_transient(self) -> None:

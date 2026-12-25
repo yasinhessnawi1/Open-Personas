@@ -210,7 +210,7 @@ class TestBuildDefaultToolboxBasics:
 
 
 @asynccontextmanager
-async def _fake_transport(_url: str) -> Any:  # noqa: ANN401
+async def _fake_transport(_url: str, **_kw: Any) -> Any:  # noqa: ANN401
     yield (MagicMock(name="read"), MagicMock(name="write"), MagicMock(name="sid"))
 
 
@@ -355,7 +355,7 @@ class TestBuildDefaultToolboxWithMCP:
     ) -> None:
         # Make the transport raise; factory should NOT propagate.
         @asynccontextmanager
-        async def broken_transport(_url: str) -> Any:  # noqa: ANN401
+        async def broken_transport(_url: str, **_kw: Any) -> Any:  # noqa: ANN401
             raise ConnectionError("DNS failed")
             yield  # pragma: no cover
 

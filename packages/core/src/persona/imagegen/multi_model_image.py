@@ -82,8 +82,8 @@ _RETRY_BASE_SLEEP_S: Final[float] = 0.2
 _RETRY_JITTER_FRAC: Final[float] = 0.5
 
 # Spec 15 ``ImageProviderError`` reasons that map to FALLBACK-NO-RETRY
-# per D-20-9 row 4 (the "exhausted / structurally-bad" reasons — retry
-# would re-hit the same wall on the same backend).
+# per D-20-9 row 4 (the "exhausted / structurally-bad" reasons, where a retry
+# would re-hit the same wall on the same backend), and a timeout.
 _FALLBACK_NO_RETRY_REASONS: frozenset[str] = frozenset(
     {
         "quota_exhausted",
@@ -94,6 +94,9 @@ _FALLBACK_NO_RETRY_REASONS: frozenset[str] = frozenset(
         "unsupported_option",
         "non_commercial_license",
         "bad_request",
+        # R9-388: by the time we stop waiting, the provider may have made the image and
+        # billed us for it, and a second try there can cost and last as much again.
+        "timeout",
     }
 )
 
@@ -104,7 +107,6 @@ _FALLBACK_NO_RETRY_REASONS: frozenset[str] = frozenset(
 _RETRY_THEN_FALLBACK_REASONS: frozenset[str] = frozenset(
     {
         "rate_limit",
-        "timeout",
         "transient",
     }
 )
@@ -170,7 +172,7 @@ class MultiModelImageBackend:
       NEVER falls back). A category refusal at provider A is a refusal
       against the prompt, not against provider A's availability —
       laundering across vendors would mask content-policy violations.
-    * :class:`ImageProviderError` with ``reason ∈ {rate_limit, timeout,
+    * :class:`ImageProviderError` with ``reason ∈ {rate_limit,
       transient}`` → **RETRY-THEN-FALLBACK** (N=1 same-model with
       jittered sleep per D-20-10, then advance).
     * :class:`ImageProviderError` with ``reason ∈ {quota_exhausted,
@@ -178,6 +180,9 @@ class MultiModelImageBackend:
       unsupported_model, unsupported_option, non_commercial_license,
       bad_request}`` → **FALLBACK-NO-RETRY** (retrying re-hits the same
       structural wall).
+    * :class:`ImageProviderError` with ``reason="timeout"`` →
+      **FALLBACK-NO-RETRY** (R9-388: the image may already be billed, and
+      the person has waited a whole request timeout for it).
     * :class:`AuthenticationError` /
       :class:`ImageGenUnavailableError` → **FALLBACK-NO-RETRY** with a
       structured WARNING (D-20-12 — explicitly opposite of the
@@ -364,6 +369,13 @@ class MultiModelImageBackend:
                 "attempts": str([asdict(a) for a in attempts]),
                 "final_error_class": final_class,
                 "final_error": final_error,
+                # A model that timed out may have made and billed the image, so whoever would
+                # start the whole chain again has to know (R9-388).
+                **(
+                    {"reason": "timeout"}
+                    if any(a.last_error_reason == "timeout" for a in attempts)
+                    else {}
+                ),
             },
         )
 
@@ -582,7 +594,8 @@ def single_image_chain(backend: ImageBackend, *, tier_name: str | None = None) -
     of one entry, the legacy triplet) would then have no retry at all; behind a
     one-member chain it gets the retries the SDK used to give it: two same-model
     retries with a growing wait, and a Retry-After of up to 10 s waited out (a chain of
-    two or more keeps D-20-10's single retry). A failure that exhausts
+    two or more keeps D-20-10's single retry). A timeout is the exception: it is not
+    tried again (R9-388). A failure that exhausts
     the chain raises the member's own error, as the bare backend did, so the API's
     502 / 503 mapping and the image tool's error result are unchanged.
 

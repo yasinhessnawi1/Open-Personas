@@ -18,19 +18,26 @@ injection, which is what makes this testable at all: no DB, no torch, no live so
 
 from __future__ import annotations
 
+import asyncio
 import pathlib
+import signal
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
 
 import httpx
 import pytest
+import uvicorn
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from loguru import logger as _loguru
 from persona_api.config import APIConfig
 from persona_api.services.origination_delivery import ChannelDeliverers
 from persona_connectors import service
 from persona_connectors.config import ConnectorConfig
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Coroutine
+
     from persona_connectors.service import ConnectorsBundle
 
 _PLATFORM_API_RESPONSES = {
@@ -82,12 +89,10 @@ async def _build(config: ConnectorConfig, http: httpx.AsyncClient) -> Connectors
 
 @pytest.mark.asyncio
 async def test_build_connectors_wires_the_same_runner_set_the_entry_point_gathered() -> None:
-    """The extraction is behaviour preserving: same platforms in, same runners out.
+    """Every configured platform has one runner: what receives its messages, or, where that is
+    the shared HTTP app, the queue that finishes them at a stop (R9-413).
 
-    Pre-extraction ``_amain`` appended ``_supervised("telegram"|"discord"|"slack", …)`` for
-    exactly these transports (Telegram only in longpoll, Slack only in socket mode, Discord
-    always) and NEVER a runner for the phone/email channels, whose inbound arrives over the
-    shared HTTP app. This asserts the whole set at once, so dropping or gaining one fails.
+    This asserts the whole set at once, so dropping or gaining one fails.
     """
     http = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
     config = _config(
@@ -102,11 +107,26 @@ async def test_build_connectors_wires_the_same_runner_set_the_entry_point_gather
     )
     bundle = await _build(config, http)
 
-    assert set(bundle.runners) == {"telegram", "discord", "slack"}
-    # Every configured platform still contributes a deliverer, including the two that
-    # contribute no runner (R9-061: their inbound rides the shared HTTP app).
+    assert set(bundle.runners) == {"telegram", "discord", "slack", "whatsapp", "sms"}
+    # And every configured platform contributes a deliverer.
     assert set(bundle.deliverers) == {"telegram", "discord", "slack", "whatsapp", "sms"}
     assert all(callable(factory) for factory in bundle.runners.values())
+    await http.aclose()
+
+
+@pytest.mark.asyncio
+async def test_email_has_a_runner_that_looks_after_the_mails_it_took() -> None:
+    """R9-415: the webhook confirms a mail before the turn, so somebody has to finish it at a
+    stop and look for it after a start."""
+    http = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+    config = _config(
+        postmark_server_token="pm-token",  # noqa: S106 - test literal
+        email_inbound_address="personas@service.example",
+    )
+    bundle = await _build(config, http)
+
+    assert set(bundle.runners) == {"email"}
+    assert set(bundle.deliverers) == {"email"}
     await http.aclose()
 
 
@@ -242,24 +262,17 @@ def test_run_standalone_verifies_the_rls_role_before_it_composes_anything(
 # --- T2a: a clean stop must READ as a clean stop (no traceback on deploy) ---
 
 
-def test_a_deploy_signal_stops_the_service_without_a_traceback(
+def _serve_with(
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Fly sends SIGINT on deploy; that must not surface as a crash.
+    runner: Callable[[], Coroutine[object, object, None]],
+    *,
+    http_app: FastAPI | None = None,
+) -> list[str]:
+    """Have the real entry point serve ``runner`` as its one platform, without any infra.
 
-    ``kill_signal = "SIGINT"`` raises ``KeyboardInterrupt`` on the main thread. Because it
-    surfaces inside a Task it goes to the EVENT LOOP, not to the awaiting coroutine, so it
-    comes back out of ``asyncio.run`` chained to the runners' ``CancelledError`` and the
-    process exits on a traceback for an ordinary, successful stop.
-
-    This drives the REAL entry point with the REAL signal exception raised out of a real
-    runner, rather than asserting a handler exists. Writing it the other way round is what
-    found the first attempt at this fix: catching ``KeyboardInterrupt`` inside
-    ``run_standalone`` compiles, reads correctly, and never fires. Two things are pinned:
-    ``main()`` returns rather than propagating, and the ``finally`` teardown still ran, so
-    the quiet exit is not quiet because it skipped cleanup.
+    Returns the list that ``"http"`` is put on once the shared client was closed, which is
+    the end of the service's own teardown.
     """
-    from persona_connectors import __main__ as entry
     from persona_connectors.composition import ConnectorComposition
     from persona_connectors.service import ConnectorsBundle
 
@@ -278,22 +291,88 @@ def test_a_deploy_signal_stops_the_service_without_a_traceback(
     monkeypatch.setattr(service, "verify_rls_engine_role", lambda _engine: None)
     monkeypatch.setattr(service.httpx, "AsyncClient", lambda **_k: _RecordingClient())
 
-    async def _runner() -> None:
-        raise KeyboardInterrupt  # what the deploy does to a live transport
-
     async def _fake_build(**_kwargs: object) -> ConnectorsBundle:
         bound = ChannelDeliverers()
         bound.bind({"telegram": object()})  # type: ignore[dict-item]
         return ConnectorsBundle(
             deliverers={"telegram": object()},  # type: ignore[dict-item]
-            runners={"telegram": _runner},
-            http_app=None,
+            runners={"telegram": runner},
+            http_app=http_app,
             idle_sweep=None,
             channels=bound,
         )
 
     monkeypatch.setattr(service, "build_connectors", _fake_build)
+    return closed
+
+
+def test_a_deploy_signal_stops_the_service_without_a_traceback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fly sends SIGINT on deploy; that must not surface as a crash.
+
+    ``kill_signal = "SIGINT"`` raises ``KeyboardInterrupt`` on the main thread. Because it
+    surfaces inside a Task it goes to the EVENT LOOP, not to the awaiting coroutine, so it
+    comes back out of ``asyncio.run`` chained to the runners' ``CancelledError`` and the
+    process exits on a traceback for an ordinary, successful stop.
+
+    This drives the REAL entry point with the REAL signal exception raised out of a real
+    runner, rather than asserting a handler exists. Writing it the other way round is what
+    found the first attempt at this fix: catching ``KeyboardInterrupt`` inside
+    ``run_standalone`` compiles, reads correctly, and never fires. Two things are pinned:
+    ``main()`` returns rather than propagating, and the ``finally`` teardown still ran, so
+    the quiet exit is not quiet because it skipped cleanup.
+    """
+    from persona_connectors import __main__ as entry
+
+    async def _runner() -> None:
+        raise KeyboardInterrupt  # what the deploy does to a live transport
+
+    closed = _serve_with(monkeypatch, _runner)
 
     entry.main()  # must return, not propagate
 
     assert closed == ["http"], "the finally teardown must still run on a signal stop"
+
+
+def test_a_deploy_signal_starts_nothing_again_and_alarms_nobody(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The HTTP server ends a moment BEFORE the rest of the service on a deploy.
+
+    uvicorn takes the signal itself, closes, passes the signal on and returns. A runner that
+    returns is otherwise started again with an ERROR in the log (R9-408), so this drives the
+    real server and the real signal: a deploy must neither restart it nor set off the alert.
+    """
+    from persona_connectors import __main__ as entry
+
+    real_server = uvicorn.Server
+    servers: list[uvicorn.Server] = []
+    platform_starts = 0
+
+    def on_loopback(config: uvicorn.Config) -> uvicorn.Server:
+        config.host, config.port = "127.0.0.1", 0  # any free port, and never the open network
+        servers.append(real_server(config))
+        return servers[-1]
+
+    monkeypatch.setattr(service.uvicorn, "Server", on_loopback)
+
+    async def _runner() -> None:
+        nonlocal platform_starts
+        platform_starts += 1
+        while not (servers and servers[0].started):
+            await asyncio.sleep(0.01)
+        signal.raise_signal(signal.SIGINT)  # what the deploy sends
+        await asyncio.Event().wait()
+
+    closed = _serve_with(monkeypatch, _runner, http_app=FastAPI())
+    errors: list[str] = []
+    sink_id = _loguru.add(lambda line: errors.append(str(line)), level="ERROR")
+    try:
+        entry.main()
+    finally:
+        _loguru.remove(sink_id)
+
+    assert closed == ["http"]
+    assert (len(servers), platform_starts) == (1, 1), "nothing may be started again"
+    assert errors == []

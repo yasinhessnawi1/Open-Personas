@@ -88,24 +88,34 @@ from persona_connectors.composition import (
     build_sms_cost_biller,
 )
 from persona_connectors.config import ConnectorConfig
+from persona_connectors.domain.chat_queue import ChatFlow, ChatQueue
 from persona_connectors.domain.flow import SharedInboundFlow
 from persona_connectors.domain.linking import LinkingService
 from persona_connectors.domain.resolution import InboundIdentityResolver
 from persona_connectors.email.app import build_email_app
 from persona_connectors.email.connector import EmailConnector
 from persona_connectors.email.flow import EmailInboundFlow
+from persona_connectors.email.inbox import EmailInbox
 from persona_connectors.email.linking import EmailLinkingService
 from persona_connectors.errors import (
     AccountErasedTokenError,
     ConnectorError,
     IdentityNotLinkedError,
 )
-from persona_connectors.infra import PostgresConversationStateStore, PostgresLinkStore
+from persona_connectors.infra import (
+    PostgresConversationStateStore,
+    PostgresLinkStore,
+    PostgresReceivedEmailStore,
+)
 from persona_connectors.rls_guard import verify_rls_engine_role
+from persona_connectors.telegram import (
+    PLATFORM as TELEGRAM_PLATFORM,
+)
 from persona_connectors.telegram import (
     InboundFlow as TelegramInboundFlow,
 )
 from persona_connectors.telegram import (
+    ReceivedUpdates,
     TelegramClient,
     TelegramConnector,
     TelegramLinkingService,
@@ -277,6 +287,14 @@ _RESTART_HEALTHY_UPTIME_SECONDS = 120.0
 _RESTART_MAX_CONSECUTIVE_FAILURES = 10
 
 
+def _how_it_ended(runner: asyncio.Task[None]) -> str:
+    """How a runner came to its end, in words for the log."""
+    if runner.cancelled():
+        return "it was cancelled"
+    error = runner.exception()
+    return "it returned" if error is None else f"{type(error).__name__}: {error}"
+
+
 async def _supervised(
     name: str,
     make_runner: Callable[[], Coroutine[object, object, None]],
@@ -284,7 +302,7 @@ async def _supervised(
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     monotonic: Callable[[], float] = time.monotonic,
 ) -> None:
-    """Run one platform's runner; RESTART a crash with backoff (R9-071 contain, R9-073c heal).
+    """Run one platform's runner; RESTART it with backoff (R9-071 contain, R9-073c heal).
 
     ``asyncio.gather(*runners)`` propagates the FIRST exception raised by ANY awaitable it
     is given — without containment, a bug in one platform's runner (observed: a Discord
@@ -299,49 +317,53 @@ async def _supervised(
     not an already-created one) after an exponential backoff, up to
     :data:`_RESTART_MAX_CONSECUTIVE_FAILURES` consecutive failures, after which this
     platform stays down (logged loudly) while every other platform keeps serving.
-    ``asyncio.CancelledError`` (the deploy SIGINT shutdown path) is always re-raised, never
-    swallowed — a clean shutdown must still cancel everything together, exactly as before.
+
+    R9-408: the runner works in a task of its own, so this function outlives it and sees every
+    end, whatever the reason. A runner serves until the shutdown, so one that returned or was
+    cancelled is as lost as one that crashed: it is logged and started again like a crash. A
+    shutdown cancels THIS function: that ends the runner too, is re-raised, never swallowed,
+    and nothing is started again.
     """
+
+    async def run() -> None:
+        await make_runner()
+
     consecutive_failures = 0
     backoff = _RESTART_BACKOFF_INITIAL_SECONDS
     while True:
         started_at = monotonic()
+        runner = asyncio.create_task(run(), name=f"connector-runner:{name}")
         try:
-            await make_runner()
+            await asyncio.wait({runner})
         except asyncio.CancelledError:
+            runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)
             raise
-        except Exception as exc:  # noqa: BLE001 — contain the crash, restart instead of dying
-            if monotonic() - started_at >= _RESTART_HEALTHY_UPTIME_SECONDS:
-                consecutive_failures = 0
-                backoff = _RESTART_BACKOFF_INITIAL_SECONDS
-            consecutive_failures += 1
-            if consecutive_failures > _RESTART_MAX_CONSECUTIVE_FAILURES:
-                _log.error(
-                    "connector runner '{name}' crashed {count} times in a row ({error}) — "
-                    "giving up; this platform stays DOWN for the rest of the process's "
-                    "lifetime, other platforms keep serving",
-                    name=name,
-                    count=consecutive_failures,
-                    error=str(exc),
-                )
-                return
+        if monotonic() - started_at >= _RESTART_HEALTHY_UPTIME_SECONDS:
+            consecutive_failures = 0
+            backoff = _RESTART_BACKOFF_INITIAL_SECONDS
+        consecutive_failures += 1
+        if consecutive_failures > _RESTART_MAX_CONSECUTIVE_FAILURES:
             _log.error(
-                "connector runner '{name}' exited unexpectedly ({error}) — restarting in "
-                "{backoff:.1f}s (attempt {count}/{ceiling}); other platforms keep serving",
+                "connector runner '{name}' ended {count} times in a row ({reason}), giving up: "
+                "this platform stays DOWN for the rest of the process's lifetime, other "
+                "platforms keep serving",
                 name=name,
-                error=str(exc),
-                backoff=backoff,
                 count=consecutive_failures,
-                ceiling=_RESTART_MAX_CONSECUTIVE_FAILURES,
+                reason=_how_it_ended(runner),
             )
-            await sleep(backoff)
-            backoff = min(backoff * _RESTART_BACKOFF_MULTIPLIER, _RESTART_BACKOFF_MAX_SECONDS)
-        else:
-            # Every real runner (long-poll / gateway / socket-mode / the HTTP server) loops
-            # forever until `should_continue()` goes false or it's cancelled, so a normal
-            # RETURN (no exception) means "genuinely done" (e.g. a test double), not a
-            # crash — no restart, no error logged.
             return
+        _log.error(
+            "connector runner '{name}' exited unexpectedly ({reason}), restarting in "
+            "{backoff:.1f}s (attempt {count}/{ceiling}); other platforms keep serving",
+            name=name,
+            reason=_how_it_ended(runner),
+            backoff=backoff,
+            count=consecutive_failures,
+            ceiling=_RESTART_MAX_CONSECUTIVE_FAILURES,
+        )
+        await sleep(backoff)
+        backoff = min(backoff * _RESTART_BACKOFF_MULTIPLIER, _RESTART_BACKOFF_MAX_SECONDS)
 
 
 def _now() -> datetime:
@@ -416,7 +438,7 @@ async def _setup_telegram(
     list_persona_names: Callable[[str], Mapping[str, Sequence[str]]],
     run_turn: Callable[[TurnRequest], Awaitable[str]],
     owner_scope: Callable[[str], contextlib.AbstractContextManager[None]],
-) -> tuple[MessageDeliverer, FastAPI, Callable[[], Coroutine[object, object, None]] | None]:
+) -> tuple[MessageDeliverer, FastAPI, Callable[[], Coroutine[object, object, None]]]:
     """Assemble the Telegram adapter → (deliverer, HTTP app, inbound-transport runner factory).
 
     The HTTP app — the webhook receiver AND the authenticated
@@ -424,7 +446,8 @@ async def _setup_telegram(
     the web front-door calls the link route regardless of which transport receives
     Telegram's own messages. The runner is the long-poll loop in ``longpoll`` mode;
     in ``webhook`` mode inbound delivery IS the HTTP app being served (via
-    ``http_apps`` in ``_amain``), so there is no separate runner (``None``). The runner is
+    ``http_apps`` in ``_amain``), and the runner only sees to it that a stop finishes what the
+    webhook has confirmed. The runner is
     a zero-argument FACTORY (R9-073c), not an already-created coroutine — ``_supervised``
     restarts a crashed platform by calling it again, and a bare ``Coroutine`` can only ever
     be awaited once.
@@ -450,10 +473,13 @@ async def _setup_telegram(
     async def issue_deep_link(owner_id: str) -> str:
         return telegram_linking.issue_deep_link(owner_id=owner_id, now=_now(), ttl=ttl)
 
+    queue = ChatQueue(
+        flow, platform=TELEGRAM_PLATFORM, id_of=lambda update: update.get("update_id")
+    )
     secret = config.telegram_webhook_secret
     app = build_telegram_app(
         webhook_secret=secret,
-        on_update=flow.handle,
+        on_update=queue.receive,
         issue_deep_link=issue_deep_link,
         verify_jwt=_build_connector_verifier(config, http, fence),
         link_ttl=ttl,  # C6-D-8: the issue response's server-authoritative expires_at
@@ -465,13 +491,14 @@ async def _setup_telegram(
             secret_token=secret.get_secret_value() if secret is not None else None,
             allowed_updates=["message"],
         )
-        return connector, app, None
+        return connector, app, queue.run
     await client.delete_webhook()  # ensure no webhook competes with long-poll
     runner = functools.partial(
         run_long_poll,
         client=client,
-        on_update=flow.handle,
+        queue=queue,
         timeout=config.telegram_longpoll_timeout_seconds,
+        received=ReceivedUpdates(),  # one for every start of this runner
     )
     return connector, app, runner
 
@@ -530,7 +557,7 @@ async def _setup_discord(
     )
     gateway = discord_adapter.DiscordGateway(
         token=token,
-        on_event=flow.handle,
+        queue=ChatQueue(flow, platform=discord_adapter.PLATFORM),
         connect=_gateway_connect,
         gateway_url=config.discord_gateway_url,
     )
@@ -587,14 +614,15 @@ async def _setup_slack(
     list_persona_names: Callable[[str], Mapping[str, Sequence[str]]],
     run_turn: Callable[[TurnRequest], Awaitable[str]],
     owner_scope: Callable[[str], contextlib.AbstractContextManager[None]],
-) -> tuple[MessageDeliverer, FastAPI, Callable[[], Coroutine[object, object, None]] | None]:
+) -> tuple[MessageDeliverer, FastAPI, Callable[[], Coroutine[object, object, None]]]:
     """Assemble the Slack adapter → (deliverer, HTTP app, socket-mode runner factory).
 
     The OAuth ``/v1/connectors/slack/link`` issue route + the ``/slack/oauth/callback``
     route are the web front-door's account-linking carrier and are built
     UNCONDITIONALLY (R9-061), independent of the event transport. In ``http`` transport
     mode the signed ``/slack/events`` route is mounted onto the SAME app (served via
-    ``http_apps`` in ``_amain``, no separate runner — ``None``); in ``socket`` mode the
+    ``http_apps`` in ``_amain``; the runner only finishes at a stop what the route has
+    confirmed); in ``socket`` mode the
     events route is never mounted (D-C3-2 — it stays HTTP-transport-only) and the
     runner is the ``socket.run`` BOUND METHOD, not a called coroutine (R9-073c) —
     ``_supervised`` restarts a crashed socket by calling it again.
@@ -672,6 +700,12 @@ async def _setup_slack(
         link_ttl=ttl,  # C6-D-8: the issue response's server-authoritative expires_at
         now=_now,
     )
+    queue = ChatQueue(
+        flow,
+        platform=slack_adapter.PLATFORM,
+        # Slack numbers the messages of one channel by their time.
+        id_of=lambda event: (event.get("channel"), event.get("ts")) if event.get("ts") else None,
+    )
     if config.slack_transport == "socket":
         app_token = config.slack_app_token
         if app_token is None:
@@ -679,19 +713,19 @@ async def _setup_slack(
         socket = slack_adapter.SlackSocketClient(
             app_token=app_token,
             http=http,
-            on_event=flow.handle,
+            queue=queue,
             connect=_socket_connect,
             api_base_url=config.slack_api_base_url,
         )
         return connector, app, socket.run
     events_app = slack_adapter.build_events_app(
-        signing_secret=config.slack_signing_secret, on_event=flow.handle, now=_now
+        signing_secret=config.slack_signing_secret, on_event=queue.receive, now=_now
     )
     # Mount the HTTP-events route onto the SAME app as the OAuth link/callback routes
     # (one platform → one http_apps entry) — no path collision (/slack/events vs
     # /v1/connectors/slack/link + /slack/oauth/callback).
     app.router.routes.extend(events_app.router.routes)
-    return connector, app, None
+    return connector, app, queue.run
 
 
 def _build_twilio_client(config: ConnectorConfig, http: httpx.AsyncClient) -> TwilioClient:
@@ -736,6 +770,13 @@ def _resolve_phone_owner(linking: PhoneLinkingService, phone_number: str) -> str
         return None
 
 
+def _phone_queue(
+    flow: ChatFlow[Mapping[str, str]], *, platform: str
+) -> ChatQueue[Mapping[str, str]]:
+    """The queue behind a phone channel's webhook."""
+    return ChatQueue(flow, platform=platform, id_of=lambda params: params.get("MessageSid"))
+
+
 async def _setup_whatsapp(
     *,
     config: ConnectorConfig,
@@ -749,7 +790,7 @@ async def _setup_whatsapp(
     run_turn: Callable[[TurnRequest], Awaitable[str]],
     owner_scope: Callable[[str], contextlib.AbstractContextManager[None]],
     emit_message_received: Callable[..., None] | None = None,
-) -> tuple[MessageDeliverer, FastAPI]:
+) -> tuple[MessageDeliverer, FastAPI, Callable[[], Coroutine[object, object, None]]]:
     """Assemble the WhatsApp adapter → (deliverer, the Twilio webhook/status/issue app)."""
     connector = whatsapp_adapter.WhatsAppConnector(
         client=twilio_client,
@@ -781,6 +822,7 @@ async def _setup_whatsapp(
         transport=transport,
         now=_now,
     )
+    queue = _phone_queue(flow, platform=whatsapp_adapter.PLATFORM)
 
     async def on_status(params: Mapping[str, str]) -> None:
         # WhatsApp carries no per-segment cost; map the delivery signal for observability.
@@ -797,16 +839,17 @@ async def _setup_whatsapp(
             detail=result.detail,
         )
 
-    return connector, _build_phone_app(
+    app = _build_phone_app(
         config=config,
         http=http,
         fence=fence,
         platform=whatsapp_adapter.PLATFORM,
         destination=config.twilio_whatsapp_from,
         phone_linking=phone_linking,
-        on_inbound=flow.handle,
+        on_inbound=queue.receive,
         on_status=on_status,
     )
+    return connector, app, queue.run
 
 
 async def _setup_sms(
@@ -824,7 +867,7 @@ async def _setup_sms(
     credits_policy: CreditsPolicy | None = None,
     rls_engine: Engine | None = None,
     emit_message_received: Callable[..., None] | None = None,
-) -> tuple[MessageDeliverer, FastAPI]:
+) -> tuple[MessageDeliverer, FastAPI, Callable[[], Coroutine[object, object, None]]]:
     """Assemble the SMS adapter → (deliverer, the Twilio webhook/status/issue app)."""
     connector = sms_adapter.SmsConnector(
         client=twilio_client,
@@ -856,6 +899,7 @@ async def _setup_sms(
         transport=transport,
         now=_now,
     )
+    queue = _phone_queue(flow, platform=sms_adapter.PLATFORM)
 
     # SMS is the one channel where verbosity costs money, and until now it cost it to
     # nobody: the segment count was recorded to a log line and the price it would have
@@ -872,16 +916,17 @@ async def _setup_sms(
         # single-ingestion seam) and charges it to the owner the number is linked to.
         bill_sms_cost(params)
 
-    return connector, _build_phone_app(
+    app = _build_phone_app(
         config=config,
         http=http,
         fence=fence,
         platform=sms_adapter.PLATFORM,
         destination=config.twilio_sms_from,
         phone_linking=phone_linking,
-        on_inbound=flow.handle,
+        on_inbound=queue.receive,
         on_status=on_status,
     )
+    return connector, app, queue.run
 
 
 async def _setup_email(
@@ -896,10 +941,12 @@ async def _setup_email(
     list_persona_names: Callable[[str], Mapping[str, Sequence[str]]],
     run_turn: Callable[[TurnRequest], Awaitable[str]],
     rls_engine: Engine,
+    dispatch_engine: Engine,
     owner_scope: Callable[[str], contextlib.AbstractContextManager[None]],
     emit_message_received: Callable[..., None] | None = None,
-) -> tuple[MessageDeliverer, FastAPI]:
-    """Assemble the email adapter → (deliverer, the Postmark webhook + issue app, Spec C5)."""
+) -> tuple[MessageDeliverer, FastAPI, Callable[[], Coroutine[object, object, None]]]:
+    """Assemble the email adapter (Spec C5): the deliverer, the webhook and issue app, and the
+    runner that looks after the mails that were taken (R9-415)."""
     client = PostmarkClient(
         server_token=token, http=http, api_base_url=config.postmark_api_base_url
     )
@@ -919,6 +966,12 @@ async def _setup_email(
         emit_message_received=emit_message_received,
     )
     flow = EmailInboundFlow(connector=connector, linking=email_linking, shared=shared, now=_now)
+    inbox = EmailInbox(
+        flow=flow,
+        connector=connector,
+        received=PostgresReceivedEmailStore(rls_engine=rls_engine, dispatch_engine=dispatch_engine),
+        now=_now,
+    )
     ttl = timedelta(minutes=config.email_link_token_ttl_minutes)
 
     async def issue_code(owner_id: str) -> str:
@@ -934,7 +987,7 @@ async def _setup_email(
     )
     app = build_email_app(
         webhook_auth=webhook_auth,
-        on_inbound=flow.handle,
+        on_inbound=inbox.receive,
         issue_code=issue_code,
         verify_jwt=_build_connector_verifier(config, http, fence),
         # C6-D-7: the PUBLIC inbound address the reversed flow shows ("email the code to …");
@@ -943,7 +996,7 @@ async def _setup_email(
         link_ttl=ttl,
         now=_now,
     )
-    return connector, app
+    return connector, app, inbox.run
 
 
 def _build_phone_app(
@@ -1016,8 +1069,8 @@ class ConnectorsBundle:
         runners: ``name`` to a zero-argument runner FACTORY (R9-073c). A factory, never an
             already-created coroutine, because :func:`_supervised` restarts a crashed
             platform by calling it again and a bare ``Coroutine`` can only be awaited once.
-            Carries the message-receiving transports only; the HTTP server is the host's
-            business.
+            Carries the message-receiving transports, and for a webhook channel what
+            finishes its confirmed messages at a stop; the HTTP server is the host's business.
         http_app: The single merged ASGI app carrying every configured platform's HTTP
             surface (webhooks, OAuth callbacks, link-issue routes), or ``None`` when no
             platform is configured.
@@ -1186,8 +1239,7 @@ async def build_connectors(
         )
         deliverers["telegram"] = connector
         http_apps["telegram"] = app
-        if runner is not None:
-            runners["telegram"] = runner
+        runners["telegram"] = runner
     if config.discord_bot_token is not None:
         connector, app, runner = await _setup_discord(
             config=config,
@@ -1219,15 +1271,14 @@ async def build_connectors(
         )
         deliverers["slack"] = connector
         http_apps["slack"] = app
-        if runner is not None:
-            runners["slack"] = runner
+        runners["slack"] = runner
 
     # The two Twilio phone channels share ONE client (one account, channel by the From
     # prefix, D-C4-1); built once, only when at least one phone channel is configured.
     if config.twilio_whatsapp_from or config.twilio_sms_from:
         twilio_client = _build_twilio_client(config, http)
         if config.twilio_whatsapp_from:
-            connector, app = await _setup_whatsapp(
+            connector, app, runner = await _setup_whatsapp(
                 config=config,
                 twilio_client=twilio_client,
                 http=http,
@@ -1242,8 +1293,9 @@ async def build_connectors(
             )
             deliverers["whatsapp"] = connector
             http_apps["whatsapp"] = app
+            runners["whatsapp"] = runner
         if config.twilio_sms_from:
-            connector, app = await _setup_sms(
+            connector, app, runner = await _setup_sms(
                 config=config,
                 twilio_client=twilio_client,
                 http=http,
@@ -1260,11 +1312,12 @@ async def build_connectors(
             )
             deliverers["sms"] = connector
             http_apps["sms"] = app
+            runners["sms"] = runner
 
     # Email (Spec C5), enabled when the Postmark token + inbound address are set. The
     # webhook app namespaces its routes by ``/email/…`` (no collision with the phone apps).
     if config.postmark_server_token is not None and config.email_inbound_address:
-        connector, app = await _setup_email(
+        connector, app, runner = await _setup_email(
             config=config,
             token=config.postmark_server_token,
             http=http,
@@ -1275,11 +1328,13 @@ async def build_connectors(
             list_persona_names=list_persona_names,
             run_turn=run_turn,
             rls_engine=rls_engine,
+            dispatch_engine=dispatch_engine,
             owner_scope=composition.owner_scope,
             emit_message_received=emit_message_received,
         )
         deliverers["email"] = connector
         http_apps["email"] = app
+        runners["email"] = runner
 
     # Every configured platform contributes an HTTP app: Telegram (webhook + link),
     # Discord/Slack (OAuth link + callback, + Slack's signed events route in ``http``

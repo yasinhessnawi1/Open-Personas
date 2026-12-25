@@ -245,10 +245,12 @@ export interface paths {
     put?: never;
     /**
      * Regenerate Avatar
-     * @description R11-B6 — user-requested avatar regeneration: the SAME two doors the
+     * @description R11-B6: user-requested avatar regeneration through the SAME two doors the
      *     create path uses (the queue when the worker carries the handler, else the
-     *     inline fail-soft generator). Always async — the client polls the persona
-     *     for the new ``avatar_url``. 404 for a missing/foreign persona.
+     *     inline fail-soft generator). Always async: the client polls the persona
+     *     for the new ``avatar_url``. 404 for a missing/foreign persona, 402 when the
+     *     owner's credits do not cover a picture. While one is being made, another
+     *     request gets the same answer and starts nothing.
      */
     post: operations["regenerate_avatar_v1_personas__persona_id__avatar_regenerate_post"];
     delete?: never;
@@ -417,21 +419,23 @@ export interface paths {
     post?: never;
     /**
      * Delete Conversation
-     * @description Delete a conversation + all its messages + workspace artefacts.
+     * @description Delete a conversation, its messages, its documents and the files made from its messages.
      *
-     *     Cascade reach (T19 + Spec 13 T12 co-landing per D-14-X-cascade-coordination):
+     *     Images stay, uploaded or made, and so do other files the persona made (R9-399). They
+     *     are stored with the persona, not with the conversation, and are in its Files until
+     *     they are deleted there (``DELETE /v1/personas/{persona_id}/artifacts/{ref}``). The
+     *     delete dialog says so.
+     *
+     *     Cascade reach (T19 per D-14-X-cascade-coordination):
      *
      *     1. DB rows (existing): the ``conversations`` row + its ``messages`` /
      *        ``turn_logs`` via FK cascade.
      *     2. **Document workspace + DocumentStore chunks** (T19): every doc
-     *        attached to the conversation, via
+     *        attached to the conversation, and every file made from a message
+     *        ("Turn into file" saves it beside them), via
      *        :func:`document_service.remove_all_for_conversation` — the
      *        cascade-helper T13 introduced specifically for this reuse.
-     *     3. **Image workspace files** (Spec 13 T12): each image referenced by
-     *        the conversation's messages. Spec 13 owns this branch; the two
-     *        cascade extensions coexist additively in this same handler per
-     *        the D-14-X-cascade-coordination locking decision.
-     *     4. **Episodic memory** (Spec K11, T3, D-K11-9) — opt-in via
+     *     3. **Episodic memory** (Spec K11, T3, D-K11-9), opt-in via
      *        ``forget_memory=true``: see :func:`chat_service.delete_conversation`'s
      *        docstring for the exact ∪ content-match cascade. A no-op when the
      *        memory backend isn't composed (community/no-DB edition) — the
@@ -440,7 +444,7 @@ export interface paths {
      *        that runs the forget job, the forget is recorded in the row delete's
      *        transaction and retried until done; without one it runs before the row, so
      *        a failure leaves the conversation for a retry.
-     *     5. **Knowledge-graph facts** (R9-304), with ``forget_memory=true``: in the
+     *     4. **Knowledge-graph facts** (R9-304), with ``forget_memory=true``: in the
      *        row delete's own transaction, before the delete: see
      *        :mod:`persona_api.services.forget_conversation_graph`. Atomic with the
      *        row: a failure (or a 409 while a consolidation holds the graph) leaves
@@ -4879,7 +4883,8 @@ export interface components {
      *     layer work happens; ``count`` is bounded by D-15-3 (``le=2``).
      *
      *     Attributes:
-     *         prompt: The user-supplied text prompt. Required, min length 1.
+     *         prompt: The user-supplied text prompt. Required, at most
+     *             :data:`~persona.imagegen.MAX_PROMPT_CHARS` characters.
      *             The visual_style merge runs at the service layer
      *             (:func:`persona_api.imagegen.service.generate`) so the prompt
      *             here is the raw user input — NOT yet merged.

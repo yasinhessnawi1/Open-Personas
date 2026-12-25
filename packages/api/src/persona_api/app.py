@@ -410,8 +410,10 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Spec 29 D-29-3: the wall-clock bound the create hook applies to
     # build-time avatar generation (env: PERSONA_API_AVATAR_GEN_TIMEOUT_S).
     app.state.avatar_gen_timeout_s = config.avatar_gen_timeout_s
-    # The hologram designs running in this process's request path (one per persona).
+    # The hologram designs and the pictures being made in this process's request path (one
+    # of each per persona).
     app.state.inline_holograms = InlineDesigns()
+    app.state.inline_avatars = InlineDesigns()
     # Rate limiter (§6, D-08-5). Postgres-backed when a non-RLS engine is
     # available; in-memory otherwise. The buckets table is NOT under RLS, so the
     # Postgres store uses a plain (non-listener) engine.
@@ -775,6 +777,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 # R5-D-2: the app-selected audit backend (Postgres when
                 # multi-worker). audit_root stays the JSONL fallback.
                 audit_logger=app.state.audit_logger,
+                tool_audit_logger=app.state.tool_audit_logger,
                 # R5-D-4: the storage backend the chat-path workspace persister
                 # writes produced artifacts through (local/S3).
                 file_storage=app.state.file_storage,
@@ -818,8 +821,6 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 # ``app.state`` at dispatch so the pool composed later in the lifespan is the
                 # one used.
                 file_gateway_builder=partial(_file_gateway_for, app.state),
-                # D-FV0-20: ``file_edit``'s ``ToolAuditEvent(action="edit")``.
-                tool_audit_logger=app.state.tool_audit_logger,
                 # R9-353: a chat door that hands work to the worker first asks whether a live
                 # worker runs it (a failed check lets it queue; on SQLite none ever runs).
                 check_worker_presence=True,

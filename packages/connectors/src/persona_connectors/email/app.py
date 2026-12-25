@@ -6,9 +6,10 @@ FastAPI app for the email channel. Two routes, injected-dependency-only (api-fre
 - ``POST /email/webhook`` — a Postmark inbound-parse POST. **Security (D-C5-5, the B1→B2
   chain):** :func:`guard_inbound` runs **B1** (Basic-Auth, :mod:`_postmark.webhook`) and only
   on success invokes the handler that **parses** the body and dispatches ``on_inbound`` (which
-  runs **B2**, the DMARC verdict, then the flow). A forged / missing-auth POST returns **401
-  and the body is never parsed** — validate-before-parse. Postmark needs a 2xx or it retries;
-  the persona reply is sent out-of-band via the REST client, not in this response.
+  runs **B2**, the check of who sent it, then the flow). A forged / missing-auth POST returns
+  **401 and the body is never parsed**: validate-before-parse. Postmark needs a 2xx or it
+  retries, so this answers as soon as the mail is written down (R9-415); the persona reply is
+  sent later via the REST client. **503** asks Postmark to send a mail again that was not taken.
 - ``POST /v1/connectors/email/link`` — the authenticated issue route. **The owner is the
   verified Clerk JWT ``sub``, NEVER the request body** — a caller can only mint a code bound
   to THEIR account; the code is shown in the web app and emailed back.
@@ -27,7 +28,7 @@ from persona.logging import get_logger
 
 from persona_connectors._postmark.webhook import guard_inbound
 from persona_connectors.email.inbound import missing_inbound_field, parse_inbound_email
-from persona_connectors.errors import AccountErasedTokenError
+from persona_connectors.errors import AccountErasedTokenError, EmailNotTakenError
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -70,7 +71,8 @@ def build_email_app(
     Args:
         webhook_auth: The Basic-Auth credential the Postmark webhook is configured with
             (``None`` ⇒ every inbound request is rejected — fail-closed, B1).
-        on_inbound: The parsed-inbound handler (B2 verdict → OTP redeem / shared flow).
+        on_inbound: Takes a parsed mail and returns without waiting for a turn
+            (:meth:`~persona_connectors.email.inbox.EmailInbox.receive`).
         issue_code: ``owner_id`` → the OTP code to show the user (owner-bound).
         verify_jwt: The Clerk JWT verifier — bearer → :class:`AuthenticatedUser`.
         destination: The shared inbound address (``config.email_inbound_address``) — the
@@ -114,11 +116,14 @@ def build_email_app(
             await on_inbound(parsed)
             return True
 
-        result = await guard_inbound(
-            expected=webhook_auth,
-            authorization=request.headers.get("Authorization"),
-            handle=handle,
-        )
+        try:
+            result = await guard_inbound(
+                expected=webhook_auth,
+                authorization=request.headers.get("Authorization"),
+                handle=handle,
+            )
+        except EmailNotTakenError:
+            return JSONResponse({"detail": "try again later"}, status_code=503)
         if result is None:
             return JSONResponse({"detail": "unauthorized"}, status_code=401)
         return JSONResponse({"status": "ok"}, status_code=200)

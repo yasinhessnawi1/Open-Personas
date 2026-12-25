@@ -47,6 +47,9 @@ from persona.credits import (
     grant_payg_lot_idempotent as _grant_payg_lot_idempotent,
 )
 from persona.credits import (
+    keyed_entries as _keyed_entries,
+)
+from persona.credits import (
     list_turn_usage as _list_turn_usage,
 )
 from persona.credits import (
@@ -258,6 +261,10 @@ class CreditsPolicy(Protocol):
 
     def month_usage(self, *, rls_engine: Engine, user_id: str, now: datetime) -> MonthUsage:
         """What the user spent in their current month, by source (R9-094)."""
+        ...
+
+    def keyed_entries(self, *, rls_engine: Engine, user_id: str, key_prefix: str) -> dict[str, int]:
+        """The user's ledger rows under a billing key prefix, key to delta."""
         ...
 
     def list_usage(
@@ -575,6 +582,9 @@ class MeteredCreditsPolicy:
 
         return month_usage(rls_engine, user_id=user_id, now=now, limited=self._background_limit)
 
+    def keyed_entries(self, *, rls_engine: Engine, user_id: str, key_prefix: str) -> dict[str, int]:
+        return _keyed_entries(rls_engine=rls_engine, user_id=user_id, key_prefix=key_prefix)
+
     def list_usage(
         self, *, rls_engine: Engine, user_id: str, limit: int, offset: int
     ) -> list[dict[str, object]]:
@@ -715,6 +725,9 @@ class UnlimitedCreditsPolicy:
         from persona_api.services.background_limit import unmetered_month  # noqa: PLC0415
 
         return unmetered_month(now=now)
+
+    def keyed_entries(self, *, rls_engine: Engine, user_id: str, key_prefix: str) -> dict[str, int]:
+        return {}
 
     def list_usage(
         self, *, rls_engine: Engine, user_id: str, limit: int, offset: int

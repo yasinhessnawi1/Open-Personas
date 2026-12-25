@@ -913,7 +913,7 @@ rate_limit_buckets = Table(
 # D-FV0-31 (fourth security review finding 1): each owner's retrieval documents waiting
 # for the background index. The index runs one ``document_ingest`` job per OWNER, which
 # walks this list; a document is a row here, never a job of its own, so one owner's many
-# documents cannot fill the serial index lane. RLS-scoped by ``owner_id`` (migration 078).
+# documents cannot fill the serial index lane. RLS-scoped by ``owner_id`` (migration 079).
 document_index_backlog = Table(
     "document_index_backlog",
     metadata,
@@ -925,7 +925,7 @@ document_index_backlog = Table(
     PrimaryKeyConstraint("owner_id", "conversation_id", "doc_ref"),
 )
 
-# Spec FV0 (D-FV0-30, the re-plan's section 3; migration 079): a persona's files and every
+# Spec FV0 (D-FV0-30, the re-plan's section 3; migration 080): a persona's files and every
 # version of each. ``files`` is one row per file, its head version moved only by a
 # compare-and-set on ``head_version`` (D-FV0-19); ``file_versions`` is append-only, one row
 # per version, keyed (file_id, version) so a double head is impossible. A version's bytes
@@ -1876,6 +1876,23 @@ connector_conversations = Table(
     # The idle-timeout sweep (Spec C1 T8): end live slots idle past the cutoff —
     # ``WHERE status IN ('active','suspended') AND last_activity_at < cutoff``.
     Index("idx_connector_conversations_idle", "status", "last_activity_at"),
+)
+
+# One row per email that was taken for an answer (R9-415), written before Postmark is told that
+# it arrived. A second copy of a mail finds its row. ``message_key`` is the sha256 hex of the
+# mail's Message-ID (a sender writes that line, so its length has no limit). While there is no
+# answer the row holds where to write back; both columns are NULL once the mail is finished, so
+# a row that is still open after a restart names a mail that was not answered. No server-side
+# default: the connectors set every value.
+connector_received_emails = Table(
+    "connector_received_emails",
+    metadata,
+    Column("owner_id", Text, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True),
+    Column("message_key", Text, primary_key=True),
+    Column("received_at", DateTime(timezone=True), nullable=False),
+    Column("reply_to", Text),
+    Column("subject", Text),
+    Index("idx_connector_received_emails_received_at", "received_at"),
 )
 
 

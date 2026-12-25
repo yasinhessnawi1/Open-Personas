@@ -975,3 +975,18 @@ class TestAggregateRoundUsage:
         # bug: silently treating the missing round as free).
         assert result.usage.cost_usd is None
         assert result.mixed_actuals_dropped is True
+
+
+@pytest.mark.asyncio
+async def test_closing_the_loop_closes_what_its_tools_keep_open() -> None:
+    """R9-408: the tools' connections belong to the work the loop was built for."""
+    loop, *_ = _make_loop(ScriptedBackend([]))
+    closed: list[str] = []
+
+    async def close() -> None:
+        closed.append("the connection")
+
+    loop._toolbox.on_close(close)  # noqa: SLF001
+    await loop.aclose()
+    await loop.aclose()
+    assert closed == ["the connection"]

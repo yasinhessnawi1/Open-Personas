@@ -31,11 +31,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import yaml
+from persona.errors import CreditsExhaustedError
 from persona.logging import get_logger
 from persona_api.approvals import ApprovalStore
+from persona_api.billing.messages import CREDITS_EXHAUSTED_DETAIL
 from persona_api.config import Edition
 from persona_api.db.community import make_community_engine
 from persona_api.db.engine import create_db_engine
+from persona_api.errors import RateLimitExceededError
 from persona_api.middleware.rate_limit import build_rate_limiter
 from persona_api.middleware.rls_context import current_user_id, make_rls_engine
 from persona_api.services import persona_service
@@ -370,7 +373,7 @@ class _ConversationLocks:
                 self._locks.pop(conversation_id, None)
 
 
-async def _collect_reply(handle: ChatTurnHandle) -> str:
+async def _collect_reply(handle: ChatTurnHandle, *, cancel: Callable[[str], object]) -> str:
     """Drain a detached turn's live tail to its terminal frame and return the text.
 
     The connector's no-streaming counterpart to api's
@@ -384,7 +387,20 @@ async def _collect_reply(handle: ChatTurnHandle) -> str:
     """
     parts: list[str] = []
     while True:
-        item = await handle.events.get()
+        try:
+            item = await handle.events.get()
+        except asyncio.CancelledError:
+            if handle.completed:
+                # Finished, saved and charged, so the message is answered and must not come
+                # again. The flow sees that it was stopped (``cancelling()``).
+                return handle.content
+            # The process is stopping and nobody is left to send this answer. The turn ends with
+            # its reader, so it is not charged: the message comes again after the restart, or the
+            # person is asked to send it again (R9-412).
+            # Through the registry, because a turn that is changing a task lets no bare cancel in
+            # and would go on, answer and charge.
+            cancel(handle.conversation_id)
+            raise
         if item is None:  # end-of-stream sentinel
             break
         kind, payload = item
@@ -411,6 +427,18 @@ async def _collect_reply(handle: ChatTurnHandle) -> str:
                 },
             )
     return "".join(parts)
+
+
+def _refused(request: TurnRequest, sentence: str) -> TurnFailedError:
+    """No turn for this message. ``sentence`` is what the person reads."""
+    return TurnFailedError(
+        "the message was refused before its turn",
+        context={
+            "conversation_id": request.conversation_id,
+            "detail": sentence,
+            "user_facing": "true",
+        },
+    )
 
 
 def build_reply_runner(
@@ -566,6 +594,17 @@ def build_reply_runner(
             approvals_url=approvals_page_url(api_config),
         )
 
+    def refuse_like_the_web(request: TurnRequest) -> None:
+        """The web's checks in front of a turn: the balance and the message limit (R9-410)."""
+        try:
+            credits_policy.require_credits(rls_engine=rls_engine, user_id=request.owner_id)
+            limiter.check(request.owner_id, "messages")
+        except CreditsExhaustedError as exc:
+            raise _refused(request, CREDITS_EXHAUSTED_DETAIL) from exc
+        except RateLimitExceededError as exc:
+            wait = exc.context.get("retry_after", "60")
+            raise _refused(request, f"Too many messages. Try again in {wait} seconds.") from exc
+
     async def run_turn(request: TurnRequest) -> str:
         """One reply. Once it stands in the chat, a yes there is about it (R9-405)."""
         store = ApprovalStore(rls_engine)
@@ -620,6 +659,7 @@ def build_reply_runner(
                 )
                 if answered is not None:
                     return answer_in_words(answered), answered.question_id
+                refuse_like_the_web(request)
                 handle = await start_chat_turn(
                     rls_engine=rls_engine,
                     sink=sink,
@@ -633,6 +673,6 @@ def build_reply_runner(
                 )
             # The worker owns persistence + the owner scope from here; the collector
             # only drains the in-process queue (no DB touch), so it runs unscoped.
-            return await _collect_reply(handle), None
+            return await _collect_reply(handle, cancel=registry.request_cancel), None
 
     return run_turn

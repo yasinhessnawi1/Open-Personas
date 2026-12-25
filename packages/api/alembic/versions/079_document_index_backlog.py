@@ -23,8 +23,8 @@ from the in-process queue, which keeps its backlog in memory).
 
 Numbering: written as 060; FV0 took in main twice, which had that number by then.
 
-Revision ID: 078_document_index_backlog
-Revises: 077_jobs_inflight_by_type
+Revision ID: 079_document_index_backlog
+Revises: 078_jobs_inflight_by_type
 Create Date: 2026-10-10
 """
 
@@ -33,8 +33,8 @@ from __future__ import annotations
 from alembic import op
 from persona_api.db.models import document_index_backlog
 
-revision = "078_document_index_backlog"
-down_revision = "077_jobs_inflight_by_type"
+revision = "079_document_index_backlog"
+down_revision = "078_jobs_inflight_by_type"
 branch_labels = None
 depends_on = None
 

@@ -30,6 +30,7 @@ injected; the inbound gateway transport is the gateway task's concern (a later �
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING
 
 from persona.delivery import DeliveryOutcome, DeliveryResult
@@ -37,7 +38,9 @@ from persona.delivery import DeliveryOutcome, DeliveryResult
 from persona_connectors.discord.client import DISCORD_MAX_MESSAGE_CHARS
 from persona_connectors.discord.inbound import PLATFORM
 from persona_connectors.discord.render import render_outbound
+from persona_connectors.domain.isolation import error_label
 from persona_connectors.domain.normalise import Capabilities, NormalisedOutbound
+from persona_connectors.domain.patience import Patience
 from persona_connectors.errors import (
     DiscordApiError,
     DiscordCannotDeliverError,
@@ -45,7 +48,7 @@ from persona_connectors.errors import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
     from contextlib import AbstractContextManager
 
     from persona.schema.origination import OriginatedMessage
@@ -91,27 +94,35 @@ class DiscordConnector:
         conversation_store: ConversationStateStore,
         owner_scope: Callable[[str], AbstractContextManager[None]],
         capabilities: Capabilities = DISCORD_CAPABILITIES,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self.platform = PLATFORM
         self.capabilities = capabilities
         self._client = client
         self._store = conversation_store
         self._owner_scope = owner_scope
+        self._sleep = sleep
 
     async def send(self, outbound: NormalisedOutbound) -> DeliveryResult:
         """Deliver a reply / originated message to Discord, reporting the outcome.
 
         Lowers the semantic name tag to Markdown bold + splits to ≤2000 code points
         (render), then sends the part(s) to the DM channel
-        (``outbound.conversation_key``). Maps a rate-limit → ``pending`` (retryable),
-        the DM-ability gate (50007 / 50278) → ``failed`` (warm detail), any other
-        rejection → ``failed`` — **never a silent drop** (D-C1-X-platform-rejection);
-        the bot token never reaches the ``detail`` (the client guarantees that).
+        (``outbound.conversation_key``). When Discord asks to slow down, the part waits and
+        is sent again (:class:`Patience`). A slow-down that lasts maps to ``pending``, the
+        DM-ability gate (50007 / 50278) to ``failed`` (warm detail), any other rejection to
+        ``failed``: **never a silent drop** (D-C1-X-platform-rejection). The bot token never
+        reaches the ``detail`` (the client guarantees that).
         """
         parts = render_outbound(outbound.persona, outbound.text)
+        patience = Patience(sleep=self._sleep)
         try:
             for part in parts:
-                await self._client.send_message(channel_id=outbound.conversation_key, content=part)
+                await patience.call(
+                    self._client.send_message,
+                    channel_id=outbound.conversation_key,
+                    content=part,
+                )
         except DiscordRateLimitError:
             return DeliveryResult(
                 outcome=DeliveryOutcome.PENDING,
@@ -122,9 +133,11 @@ class DiscordConnector:
             return DeliveryResult(
                 outcome=DeliveryOutcome.FAILED, channel=PLATFORM, detail=_CANNOT_DM_DETAIL
             )
-        except DiscordApiError:
+        except DiscordApiError as exc:
             return DeliveryResult(
-                outcome=DeliveryOutcome.FAILED, channel=PLATFORM, detail="discord send rejected"
+                outcome=DeliveryOutcome.FAILED,
+                channel=PLATFORM,
+                detail=f"discord send rejected ({error_label(exc)})",
             )
         return DeliveryResult(outcome=DeliveryOutcome.DELIVERED, channel=PLATFORM)
 

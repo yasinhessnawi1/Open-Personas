@@ -16,7 +16,9 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import pytest
+from loguru import logger as _loguru
 from persona.delivery import DeliveryOutcome, DeliveryResult
+from persona_connectors.domain import flow as flow_module
 from persona_connectors.domain.conversation_model import ForegroundRef, ForegroundResult
 from persona_connectors.domain.flow import (
     FlowCommands,
@@ -28,14 +30,16 @@ from persona_connectors.domain.flow import (
 from persona_connectors.domain.normalise import NormalisedInbound, NormalisedOutbound
 from persona_connectors.domain.resolution import ResolvedIdentity, UnlinkedIdentity
 from persona_connectors.domain.system_replies import (
+    ANSWER_NOT_DELIVERED_MESSAGE,
     NEW_CONVERSATION_MESSAGE,
     NO_ACTIVE_TO_RESET_MESSAGE,
     NO_PERSONAS_MESSAGE,
     TURN_FAILED_MESSAGE,
 )
+from persona_connectors.errors import TelegramApiError, TelegramRateLimitError
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Iterator
 
 _NOW = datetime(2026, 6, 27, 12, 0, 0, tzinfo=UTC)
 _CHAT = "chan-1"
@@ -44,19 +48,32 @@ _NAMES = {"astrid": ["Astrid"], "kai": ["Kai"]}
 _TELEGRAM_COMMANDS = FlowCommands(greeting_commands=frozenset({"/start"}))
 
 
+@pytest.fixture
+def warnings_logged() -> Iterator[list[str]]:
+    """Every line at WARNING or above (``persona.logging`` is loguru, so not ``caplog``)."""
+    lines: list[str] = []
+    sink_id = _loguru.add(lambda message: lines.append(str(message)), level="WARNING")
+    try:
+        yield lines
+    finally:
+        _loguru.remove(sink_id)
+
+
 class _FakeTransport:
     """Records the platform I/O the shared flow drives (a FlowTransport)."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, outcome: DeliveryOutcome = DeliveryOutcome.DELIVERED) -> None:
         self.system: list[tuple[str, str]] = []
         self.persona: list[NormalisedOutbound] = []
         self.typed: list[str] = []
+        self._outcome = outcome
 
     async def send_system(self, *, conversation_key: str, text: str) -> None:
         self.system.append((conversation_key, text))
 
-    async def send_persona(self, outbound: NormalisedOutbound) -> None:
+    async def send_persona(self, outbound: NormalisedOutbound) -> DeliveryResult:
         self.persona.append(outbound)
+        return DeliveryResult(outcome=self._outcome, channel="telegram", detail="why not")
 
     @contextlib.asynccontextmanager
     async def typing(self, conversation_key: str) -> AsyncIterator[None]:
@@ -146,6 +163,7 @@ def _flow(
     names: dict[str, list[str]] | None = None,
     turn: _TurnRunner | None = None,
     commands: FlowCommands = _TELEGRAM_COMMANDS,
+    events: list[object] | None = None,
 ) -> tuple[SharedInboundFlow, _FakeTransport, _FakeStore, _TurnRunner]:
     transport = _FakeTransport()
     store = store or _FakeStore()
@@ -158,6 +176,9 @@ def _flow(
         list_persona_names=lambda _owner: resolved_names,
         run_turn=turn,
         commands=commands,
+        emit_message_received=(
+            None if events is None else lambda **event: events.append(event["message_id"])
+        ),
     )
     return flow, transport, store, turn
 
@@ -428,8 +449,8 @@ async def test_turn_failure_reply_never_leaks_provider_or_model_text() -> None:
 
 @pytest.mark.asyncio
 async def test_turn_failure_is_caught_regardless_of_exception_type() -> None:
-    """Not just a provider error — ANY exception while producing/sending the reply (a
-    store fault, a timeout, ...) must be caught the same way. A plain non-PersonaError
+    """Not just a provider error: ANY exception while producing the reply (a store
+    fault, a timeout, ...) must be caught the same way. A plain non-PersonaError
     exception (no ``context``/``redact``-friendly shape) proves the guard doesn't assume
     a particular exception hierarchy."""
     flow, transport, _store, _turn = _flow(
@@ -451,19 +472,191 @@ async def test_turn_cancelled_error_propagates_not_swallowed() -> None:
     assert transport.persona == []
 
 
+# --- R9-409: a short reply the platform refuses, and a fault before the turn ---
+
+
+class _RefusingTransport(_FakeTransport):
+    """The platform refuses every short reply (the person blocked the bot, for example)."""
+
+    async def send_system(self, *, conversation_key: str, text: str) -> None:
+        await super().send_system(conversation_key=conversation_key, text=text)
+        raise TelegramApiError(
+            "telegram API error: Forbidden", context={"method": "sendMessage", "error_code": "403"}
+        )
+
+
+@pytest.mark.parametrize(
+    ("text", "flow_options"),
+    [
+        ("Kai, hello", {"resolver": _FakeResolver(UnlinkedIdentity(instruction="link it"))}),
+        ("hello", {"names": {}}),
+        ("/new", {}),
+        ("/start", {}),
+        ("hello there", {"store": _FakeStore(active=None)}),
+    ],
+    ids=["not linked", "no personas", "new", "greeting", "no persona named"],
+)
+@pytest.mark.asyncio
+async def test_a_refused_short_reply_is_logged_and_goes_no_further(
+    text: str, flow_options: dict[str, object], warnings_logged: list[str]
+) -> None:
+    """Tried once, one warning with the error's class and code, and no error for the caller."""
+    flow, _transport, _store, turn = _flow(**flow_options)  # type: ignore[arg-type]
+    transport = _RefusingTransport()
+
+    await flow.handle_text(_inbound(text), transport=transport)
+
+    assert len(transport.system) == 1
+    assert turn.requests == []
+    assert len(warnings_logged) == 1, warnings_logged
+    assert "TelegramApiError" in warnings_logged[0]
+    assert "error_code=403" in warnings_logged[0]
+    assert transport.system[0][1] not in warnings_logged[0]
+
+
+@pytest.mark.asyncio
+async def test_a_fault_before_the_turn_is_answered_with_the_apology(
+    warnings_logged: list[str],
+) -> None:
+    """The message counts as received, so the person has to be told to send it again. The log
+    names the error's class only: a database error quotes its parameters."""
+
+    class _BrokenResolver:
+        def resolve(self, inbound: object) -> object:
+            raise RuntimeError("could not read [parameters: my private words]")
+
+    flow, transport, _store, turn = _flow(resolver=_BrokenResolver())
+    await flow.handle_text(_inbound("Kai, hello"), transport=transport)
+
+    assert transport.system == [(_CHAT, TURN_FAILED_MESSAGE)]
+    assert turn.requests == []
+    assert any("RuntimeError" in line for line in warnings_logged)
+    assert "my private words" not in "".join(warnings_logged)
+
+
+# --- R9-413: a finished answer that the platform does not take ---
+
+
+@pytest.mark.parametrize("outcome", [DeliveryOutcome.PENDING, DeliveryOutcome.FAILED])
+@pytest.mark.asyncio
+async def test_an_undelivered_answer_is_not_a_failed_turn(
+    outcome: DeliveryOutcome, warnings_logged: list[str]
+) -> None:
+    """The answer is finished, saved and paid for: the person is told where it is and never
+    asked to try again. Nothing reports the message as answered."""
+    events: list[object] = []
+    flow, _transport, _store, turn = _flow(events=events)
+    transport = _FakeTransport(outcome=outcome)
+
+    await flow.handle_text(_inbound("Kai, hello"), transport=transport)
+
+    assert len(turn.requests) == 1
+    assert len(transport.persona) == 1  # the flow itself never sends an answer twice
+    assert transport.system == [(_CHAT, ANSWER_NOT_DELIVERED_MESSAGE)]
+    assert events == []
+    assert len(warnings_logged) == 1, warnings_logged
+    assert f"outcome={outcome.value} detail=why not" in warnings_logged[0]
+    assert "Hello from the persona" not in warnings_logged[0]
+
+
+@pytest.mark.asyncio
+async def test_a_fault_while_sending_the_answer_is_an_undelivered_answer(
+    warnings_logged: list[str],
+) -> None:
+    class _Broken(_FakeTransport):
+        async def send_persona(self, outbound: NormalisedOutbound) -> DeliveryResult:
+            raise RuntimeError(f"could not render {outbound.text}")
+
+    events: list[object] = []
+    flow, _transport, _store, _turn = _flow(events=events)
+    transport = _Broken()
+
+    await flow.handle_text(_inbound("Kai, hello"), transport=transport)
+
+    assert transport.system == [(_CHAT, ANSWER_NOT_DELIVERED_MESSAGE)]
+    assert events == []
+    assert len(warnings_logged) == 1, warnings_logged
+    assert "RuntimeError" in warnings_logged[0]
+    assert "Hello from the persona" not in warnings_logged[0]
+
+
+@pytest.mark.asyncio
+async def test_a_delivered_answer_reports_the_message_as_answered() -> None:
+    events: list[object] = []
+    flow, transport, _store, _turn = _flow(events=events)
+    await flow.handle_text(_inbound("Kai, hello"), transport=transport)
+    assert events == ["9"]
+    assert transport.system == []
+
+
+@pytest.mark.asyncio
+async def test_a_short_reply_waits_when_the_platform_asks_to_slow_down(
+    warnings_logged: list[str],
+) -> None:
+    class _Busy(_FakeTransport):
+        async def send_system(self, *, conversation_key: str, text: str) -> None:
+            await super().send_system(conversation_key=conversation_key, text=text)
+            if len(self.system) == 1:
+                raise TelegramRateLimitError("slow down", retry_after=0)
+
+    flow, _transport, _store, _turn = _flow(names={})
+    transport = _Busy()
+    await flow.handle_text(_inbound("hello"), transport=transport)
+    assert transport.system == [(_CHAT, NO_PERSONAS_MESSAGE)] * 2
+    assert warnings_logged == []
+
+
+# --- a stop when the answer is already there (R9-412) ---
+
+
+class _StoppingTransport(_FakeTransport):
+    """The process stops while the typing signal ends, and the platform is slow by then."""
+
+    async def send_system(self, *, conversation_key: str, text: str) -> None:
+        await super().send_system(conversation_key=conversation_key, text=text)
+        await asyncio.Event().wait()
+
+    @contextlib.asynccontextmanager
+    async def typing(self, conversation_key: str) -> AsyncIterator[None]:
+        yield
+        task = asyncio.current_task()
+        assert task is not None
+        task.cancel()
+        await asyncio.sleep(0)
+
+
+async def _stopped_turn_with_an_answer(_request: TurnRequest) -> str:
+    """The stop reached the turn after it was charged: the runner still returns the answer."""
+    task = asyncio.current_task()
+    assert task is not None
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await asyncio.sleep(0)
+    return "a paid answer"
+
+
+@pytest.mark.parametrize("where", ["in the turn", "after the turn"])
+@pytest.mark.asyncio
+async def test_a_stop_after_the_answer_ends_the_message_normally(
+    where: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No CancelledError for the queue, which would hand the message back; one line, one try."""
+    monkeypatch.setattr(flow_module, "LAST_LINE_SECONDS", 0.01)
+    in_turn = where == "in the turn"
+    flow, plain, _store, _turn = _flow(
+        turn=_stopped_turn_with_an_answer if in_turn else None  # type: ignore[arg-type]
+    )
+    transport = plain if in_turn else _StoppingTransport()
+
+    handled = asyncio.create_task(flow.handle_text(_inbound("Kai, hello"), transport=transport))
+    await asyncio.wait({handled})
+
+    assert not handled.cancelled()
+    assert transport.system == [(_CHAT, ANSWER_NOT_DELIVERED_MESSAGE)]
+    assert transport.persona == []
+
+
 # --- a question that asks for a yes: when was it delivered, and when did the reply come ---
-
-
-class _Taking(_FakeTransport):
-    """A platform that says what became of the message."""
-
-    def __init__(self, outcome: DeliveryOutcome | None) -> None:
-        super().__init__()
-        self._outcome = outcome
-
-    async def send_persona(self, outbound: NormalisedOutbound) -> DeliveryResult | None:
-        await super().send_persona(outbound)
-        return DeliveryResult(outcome=self._outcome) if self._outcome is not None else None
 
 
 @pytest.mark.parametrize(
@@ -472,17 +665,16 @@ class _Taking(_FakeTransport):
         (DeliveryOutcome.DELIVERED, True),
         (DeliveryOutcome.PENDING, False),
         (DeliveryOutcome.FAILED, False),
-        (None, False),
     ],
 )
 @pytest.mark.asyncio
 async def test_the_sender_hears_after_the_send_whether_the_platform_has_the_reply(
-    outcome: DeliveryOutcome | None, taken: bool
+    outcome: DeliveryOutcome, taken: bool
 ) -> None:
     heard: list[tuple[int, bool]] = []
     reply = NotedReply("Should I?", lambda ok: heard.append((len(transport.persona), ok)))
     flow, _transport, _store, _turn = _flow(turn=_TurnRunner(reply=reply))
-    transport = _Taking(outcome)
+    transport = _FakeTransport(outcome=outcome)
 
     await flow.handle_text(_inbound("Kai, hello"), transport=transport)
 
@@ -493,7 +685,7 @@ async def test_the_sender_hears_after_the_send_whether_the_platform_has_the_repl
 @pytest.mark.asyncio
 async def test_a_send_that_breaks_off_is_not_taken() -> None:
     class _Broken(_FakeTransport):
-        async def send_persona(self, outbound: NormalisedOutbound) -> None:
+        async def send_persona(self, outbound: NormalisedOutbound) -> DeliveryResult:
             raise ConnectionError("gone")
 
     heard: list[bool] = []
@@ -503,7 +695,7 @@ async def test_a_send_that_breaks_off_is_not_taken() -> None:
     await flow.handle_text(_inbound("Kai, hello"), transport=transport)
 
     assert heard == [False]
-    assert transport.system == [(_CHAT, TURN_FAILED_MESSAGE)]
+    assert transport.system == [(_CHAT, ANSWER_NOT_DELIVERED_MESSAGE)]
 
 
 @pytest.mark.asyncio
@@ -512,7 +704,7 @@ async def test_no_apology_when_only_the_note_fails() -> None:
         raise RuntimeError("the database is away")
 
     flow, _transport, _store, _turn = _flow(turn=_TurnRunner(reply=NotedReply("?", _fails)))
-    transport = _Taking(DeliveryOutcome.DELIVERED)
+    transport = _FakeTransport()
 
     await flow.handle_text(_inbound("Kai, hello"), transport=transport)
 
@@ -532,3 +724,29 @@ async def test_a_reply_is_as_old_as_the_earlier_of_the_two_clocks_says() -> None
     assert first == _NOW  # it waited at the platform; it was written then
     assert second is not None
     assert second <= datetime.now(UTC)  # the platform's clock is an hour ahead
+
+
+@pytest.mark.parametrize("where", ["before the send", "in the send"])
+@pytest.mark.asyncio
+async def test_a_question_cut_off_by_a_stop_is_not_taken(
+    where: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(flow_module, "LAST_LINE_SECONDS", 0.01)
+
+    class _StoppedInTheSend(_FakeTransport):
+        async def send_persona(self, outbound: NormalisedOutbound) -> DeliveryResult:
+            task = asyncio.current_task()
+            assert task is not None
+            task.cancel()
+            await asyncio.sleep(0)
+            return await super().send_persona(outbound)
+
+    heard: list[bool] = []
+    flow, _transport, _store, _turn = _flow(turn=_TurnRunner(reply=NotedReply("?", heard.append)))
+    transport = _StoppingTransport() if where == "before the send" else _StoppedInTheSend()
+
+    handled = asyncio.create_task(flow.handle_text(_inbound("Kai, hello"), transport=transport))
+    await asyncio.wait({handled})
+
+    assert not handled.cancelled()
+    assert heard == [False]

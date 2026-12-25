@@ -42,9 +42,12 @@ from typing import TYPE_CHECKING
 from persona.logging import get_logger
 
 from persona_connectors.domain.flow import FlowCommands, SharedInboundFlow, TurnRequest
+from persona_connectors.domain.isolation import apologise_on_fault, send_notice
 from persona_connectors.telegram.inbound import (
+    PLATFORM,
     InboundIgnore,
     InboundNonText,
+    InboundText,
     classify_update,
 )
 from persona_connectors.telegram.linking import RedeemStatus
@@ -106,12 +109,14 @@ async def _typing_indicator(client: TelegramClient, chat_id: str) -> AsyncIterat
 
     Sends the action immediately (instant responsiveness) and re-sends every ~4s
     (the status auto-clears at ~5s) until the context exits; the final reply send
-    clears it. The refresh task is always cancelled on exit.
+    clears it. A refused signal is left out: it is only a cue, and the answer it announces
+    must not depend on it (R9-413). The refresh task is always cancelled on exit.
     """
 
     async def _refresh() -> None:
         while True:
-            await client.send_chat_action(chat_id=chat_id, action="typing")
+            with contextlib.suppress(Exception):
+                await client.send_chat_action(chat_id=chat_id, action="typing")
             await asyncio.sleep(_TYPING_REFRESH_SECONDS)
 
     task = asyncio.create_task(_refresh())
@@ -169,7 +174,6 @@ class InboundFlow:
         now: Callable[[], datetime],
     ) -> None:
         self._linking = linking
-        self._client = client
         self._now = now
         self._transport = _TelegramFlowTransport(client=client, connector=connector)
         self._shared = SharedInboundFlow(
@@ -179,6 +183,20 @@ class InboundFlow:
             run_turn=run_turn,
             commands=_TELEGRAM_COMMANDS,
         )
+
+    def chat_of(self, update: dict[str, object]) -> str | None:
+        """The chat an update is answered in, ``None`` when nobody answers it (R9-412)."""
+        outcome = classify_update(update, now=self._now())
+        if isinstance(outcome, InboundIgnore):
+            return None
+        message = outcome.inbound if isinstance(outcome, InboundText) else outcome
+        return message.conversation_key
+
+    async def tell(self, update: dict[str, object], text: str) -> None:
+        """Send one short line to the chat of this update in the bot's own voice."""
+        chat = self.chat_of(update)
+        if chat is not None:
+            await send_notice(self._transport, platform=PLATFORM, conversation_key=chat, text=text)
 
     async def handle(self, update: dict[str, object]) -> None:
         """Handle one raw Telegram ``Update`` (the transport's ``on_update`` callback)."""
@@ -205,16 +223,21 @@ class InboundFlow:
                 kind=outcome.kind.value,
                 chat=outcome.conversation_key,
             )
-            await self._client.send_message(
-                chat_id=outcome.conversation_key, text=decline_message(outcome.kind)
+            sent = await send_notice(
+                self._transport,
+                platform=PLATFORM,
+                conversation_key=outcome.conversation_key,
+                text=decline_message(outcome.kind),
             )
-            _log.info(
-                "telegram update {update_id}: system reply sent (decline) chat={chat}",
-                update_id=update_id,
-                chat=outcome.conversation_key,
-            )
+            if sent:
+                _log.info(
+                    "telegram update {update_id}: system reply sent (decline) chat={chat}",
+                    update_id=update_id,
+                    chat=outcome.conversation_key,
+                )
             return
-        await self._handle_text(outcome.inbound, update_id=update_id)
+        async with apologise_on_fault(self._transport, outcome.inbound):
+            await self._handle_text(outcome.inbound, update_id=update_id)
 
     async def _handle_text(self, inbound: NormalisedInbound, *, update_id: object = None) -> None:
         # AUTH CARRIER (surface-side, the binding WRITE): /start <token> redeems +
@@ -233,15 +256,19 @@ class InboundFlow:
             chat=inbound.conversation_key,
         )
         if redeem.status in (RedeemStatus.linked, RedeemStatus.failed):
-            await self._client.send_message(
-                chat_id=inbound.conversation_key, text=redeem.message or ""
+            sent = await send_notice(
+                self._transport,
+                platform=PLATFORM,
+                conversation_key=inbound.conversation_key,
+                text=redeem.message or "",
             )
-            _log.info(
-                "telegram update {update_id}: system reply sent (redeem={status}) chat={chat}",
-                update_id=update_id,
-                status=redeem.status.value,
-                chat=inbound.conversation_key,
-            )
+            if sent:
+                _log.info(
+                    "telegram update {update_id}: system reply sent (redeem={status}) chat={chat}",
+                    update_id=update_id,
+                    status=redeem.status.value,
+                    chat=inbound.conversation_key,
+                )
             return
 
         # The platform-agnostic sequence (resolve → /new → route → drive → send) is C1's.

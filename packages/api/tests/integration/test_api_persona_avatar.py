@@ -221,9 +221,9 @@ def test_auto_generated_avatar_serves_through_uploads_route(
 def test_auto_avatar_gen_is_owner_billed(
     client: tuple[TestClient, str, Path, Engine],
 ) -> None:
-    # Spec M3 (T3b, D-M3-11): build-time avatar gen flips free → OWNER-billed at
-    # its real image cost — exactly one ledger row, with an image cost_basis and
-    # the per-persona idempotency billing_key.
+    # Spec M3 (T3b, D-M3-11): the owner pays what the picture really cost, with an image
+    # cost_basis. R9-400: an estimate is held before the provider is called, so there are
+    # two rows, both keyed to the persona, and together they are the price.
     c, _uid, _ws, su = client
     detail = _create(c)
     persona_id = detail["id"]
@@ -238,12 +238,15 @@ def test_auto_avatar_gen_is_owner_billed(
             .where(credit_tx_t.c.user_id == _USER)
             .order_by(credit_tx_t.c.created_at)
         ).all()
-    assert len(rows) == 1, f"avatar gen must write exactly one owner ledger row; got {rows}"
-    delta, reason, cost_basis, billing_key = rows[0]
-    assert delta == -3, "ceil(3.0¢) at markup 1.0"
-    assert reason == "avatar_gen:actual_openrouter"
-    assert cost_basis == "actual_openrouter"  # an image basis
-    assert billing_key == f"avatar:{persona_id}"  # idempotent per persona (D-M3-R5)
+    assert [row.billing_key for row in rows] == [
+        f"avatar:{persona_id}:hold:1",
+        f"avatar:{persona_id}:hold:1:close",
+    ]
+    held, closed = rows
+    assert held.reason == "avatar_gen_pre"
+    assert closed.reason in {"avatar_gen:actual_openrouter", "avatar_gen_trueup:actual_openrouter"}
+    assert closed.cost_basis == "actual_openrouter"  # an image basis
+    assert held.delta + closed.delta == -3, "ceil(3.0 cents) at markup 1.0"
 
 
 # ---------------------------------------------------------------------------

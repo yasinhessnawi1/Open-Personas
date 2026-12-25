@@ -23,7 +23,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
-import httpx
 from persona.logging import get_logger
 
 from persona_api.errors import MCPOAuthError, MCPOAuthProviderError, MCPOAuthUnavailableError
@@ -37,6 +36,7 @@ from persona_api.mcp.oauth.flow import (
     refresh_access_token,
 )
 from persona_api.mcp.oauth.providers import OAuthProvider, get_provider
+from persona_api.mcp.oauth.wire import sign_in_client
 
 if TYPE_CHECKING:
     from sqlalchemy import Engine
@@ -64,10 +64,6 @@ class CallbackResult:
 
 _log = get_logger("api.mcp.oauth")
 
-# Back-channel token HTTP timeout (connect + read). Short — a slow provider token
-# endpoint must not hang a persona load; a timeout is a fail-closed oauth error.
-_HTTP_TIMEOUT = httpx.Timeout(10.0)
-
 _MCP_NATIVE = "mcp-native"
 
 # How long a turn waits for the renewal of its connections, all of them together.
@@ -75,6 +71,9 @@ _RENEWAL_WAIT_S = 5.0
 # How long a renewal may go on once no turn waits for it any more. It is not cut off with the
 # turn: a refresh token works once, so the answer to one that was sent must still be stored.
 _RENEWAL_LIMIT_S = 60.0
+# How long the requests of one step of a sign-in may take together (looking the server up,
+# exchanging the code). The user waits for it, and for a renewal the limit above holds too.
+_STEP_LIMIT_S = 60.0
 # How long a server is left alone after its renewal failed.
 _PAUSE_S = 180.0
 
@@ -101,9 +100,7 @@ async def _resolve_provider(
         return get_provider(config, provider_key)
     server_url = str(ctx["url"])
     redirect_uri = callback_redirect_uri(config.mcp_oauth_redirect_base_url)
-    # follow_redirects off: the authorize redirect is the USER's browser hop, never a
-    # server-side follow; discovery + DCR are direct fetches to gated https endpoints.
-    async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT, follow_redirects=False) as client:
+    async with sign_in_client(_STEP_LIMIT_S) as client:
         discovered = await discover_authorization_server(http_client=client, mcp_url=server_url)
         client_id = ctx.get("oauth_client_id")
         if not client_id:
@@ -220,7 +217,7 @@ async def handle_callback(
     provider = await _resolve_provider(rls_engine=rls_engine, config=config, ctx=ctx)
     redirect_uri = callback_redirect_uri(config.mcp_oauth_redirect_base_url)
     resource = ctx["url"] if provider.sends_resource_param else None
-    async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
+    async with sign_in_client(_STEP_LIMIT_S) as client:
         tokens = await exchange_code(
             provider=provider,
             redirect_uri=redirect_uri,
@@ -388,7 +385,7 @@ async def _refresh_one(
     try:
         provider = await _resolve_provider(rls_engine=rls_engine, config=config, ctx=server)
         resource = str(server["url"]) if provider.sends_resource_param else None
-        async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
+        async with sign_in_client(_STEP_LIMIT_S) as client:
             tokens = await refresh_access_token(
                 provider=provider,
                 refresh_token=str(server["refresh_token"]),

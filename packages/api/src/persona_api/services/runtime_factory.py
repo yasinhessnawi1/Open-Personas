@@ -57,6 +57,7 @@ from persona.tools import (
     make_render_diagram_tool,
     make_text_summarize_tool,
 )
+from persona.tools.mcp.client import disconnect_all
 from persona.tools.mcp.mirror import load_mirror_catalog
 from persona_runtime.agentic.loop import AgenticLoop
 from persona_runtime.agentic.pruner import ToolResultPruner
@@ -225,6 +226,10 @@ class RuntimeFactory:
                 and initiative confirms, ``schedule_book_once``, ``task_pickup``, the resume
                 verb) first asks ``worker_job_types`` whether a live worker runs it, and says
                 so plainly when none does. Off (the default): no door asks, as before.
+            tool_audit_logger: Where ``generate_image`` records what it made or refused, as
+                the image route and a persona's picture do, and ``file_edit`` one
+                ``ToolAuditEvent(action="edit")`` per committed edit (D-FV0-20). ``None``: not
+                recorded.
         """
         self._engine = rls_engine
         self._embedder = embedder
@@ -255,6 +260,7 @@ class RuntimeFactory:
         # else JSONL). None ⇒ CLI / legacy callers get the byte-unchanged JSONL
         # default via ``_resolve_audit_logger`` — no behaviour change for them.
         self._audit_logger = audit_logger
+        self._tool_audit_logger = tool_audit_logger
         # R5-D-4: the storage backend the chat-path workspace persister writes
         # produced artifacts through. None ⇒ persistence disabled (CLI / test).
         self._file_storage = file_storage
@@ -320,9 +326,8 @@ class RuntimeFactory:
         # ``file.version`` publisher) and its worker pool. ``None`` (a root with no file model,
         # e.g. the connector service) composes no file tools.
         self._file_gateway_builder = file_gateway_builder
-        # D-FV0-20: ``file_edit``'s one ``ToolAuditEvent(action="edit")`` per committed edit.
-        self._tool_audit_logger = tool_audit_logger
-        # MCP clients accumulated across requests, closed on shutdown.
+        # The MCP clients of the turns, runs, task legs and approved actions of this moment.
+        # Each toolbox closes its own when that work ends (R9-408); shutdown closes the rest.
         self._mcp_clients: list[MCPClient] = []
         # Issue 13: what this process has actually shown each user about their calendar.
         # ``schedule_introspect`` records every entry it lists; ``schedule_remove`` will not
@@ -1152,6 +1157,7 @@ class RuntimeFactory:
             extra.append(
                 make_generate_image_tool(
                     backend=self._image_backend,
+                    audit_logger=self._tool_audit_logger,
                     persona_id=persona.persona_id,
                     persona_visual_style=persona.identity.visual_style,
                     persister=workspace_persister,
@@ -1376,6 +1382,7 @@ class RuntimeFactory:
             toolbox_factory=toolbox_factory,
         )
         self._mcp_clients.extend(mcp_clients)
+        toolbox.on_close(lambda: self._close_mcp_clients(mcp_clients))
         return toolbox
 
     def _mcp_search_catalog(self) -> MCPCatalog | None:
@@ -2372,11 +2379,6 @@ class RuntimeFactory:
         # code_execution tool's drain-and-clear provider closes over the
         # same list the loop will write to.
         deferred_holder: list[SandboxFile] = []
-        toolbox = await self._build_toolbox(
-            persona,
-            scanned,
-            deferred_input_files_holder=deferred_holder,
-        )
         from persona_api.services.worker_gate import SCHEDULED_TASK_WORK
 
         parts = self._recall_parts(persona_id)
@@ -2387,7 +2389,6 @@ class RuntimeFactory:
         loop = ConversationLoop(
             persona=persona,
             stores=parts.stores,
-            toolbox=toolbox,  # type: ignore[arg-type]
             skill_scanner=scanner,
             skill_injector=self._build_skill_injector(),
             scanned_skills=scanned,  # type: ignore[arg-type]
@@ -2480,6 +2481,13 @@ class RuntimeFactory:
             # R9-353: the contract and initiative confirms ask for a live worker before they
             # promise background work; ``None`` when the check is off (confirm as before).
             background_work_gate=self._worker_gate(SCHEDULED_TASK_WORK),
+            # Last: it opens the persona's connections, which the loop closes. Nothing that
+            # could still fail comes after it.
+            toolbox=await self._build_toolbox(  # type: ignore[arg-type]
+                persona,
+                scanned,
+                deferred_input_files_holder=deferred_holder,
+            ),
         )
         # Replace the loop's default-empty deferred_input_files with the
         # SHARED holder (same identity), so the use_skill intercept's
@@ -2513,16 +2521,9 @@ class RuntimeFactory:
         agentic_tier_registry, _ = self._plan_tier_selection()
         _scanner, scanned = self._scan_skills(persona)
         deferred_holder: list[SandboxFile] = []
-        toolbox = await self._build_toolbox(
-            persona,
-            scanned,
-            deferred_input_files_holder=deferred_holder,
-            toolbox_factory=toolbox_factory,
-        )
         loop = AgenticLoop(
             persona=persona,
             stores=self._build_stores(),
-            toolbox=toolbox,  # type: ignore[arg-type]
             skill_injector=self._build_skill_injector(),
             scanned_skills=scanned,  # type: ignore[arg-type]
             prompt_builder=PromptBuilder(),
@@ -2552,6 +2553,13 @@ class RuntimeFactory:
             # window means the conservative 4,096.
             metadata_source=self._metadata_resolver,
             compaction_budget_tokens=self._compaction_budget_tokens(),
+            # Last, as in the conversation loop: it opens the persona's connections.
+            toolbox=await self._build_toolbox(  # type: ignore[arg-type]
+                persona,
+                scanned,
+                deferred_input_files_holder=deferred_holder,
+                toolbox_factory=toolbox_factory,
+            ),
         )
         loop.deferred_input_files = deferred_holder
         return loop
@@ -2628,9 +2636,16 @@ class RuntimeFactory:
     # -- lifecycle ----------------------------------------------------------
 
     async def aclose(self) -> None:
-        """Shutdown: close the tier registry + every MCP client (D-05-4) + reap
+        """Shutdown: close the tier registry + every MCP client still open (D-05-4) + reap
         the built-in MCP server subprocesses (Spec 27 D-27-3)."""
         await self._tier_registry.aclose()
-        for client in self._mcp_clients:
-            await client.disconnect()
+        await self._close_mcp_clients(self._mcp_clients)
         await self._builtin_mcp.aclose()
+
+    async def _close_mcp_clients(self, clients: list[MCPClient]) -> None:
+        """Disconnect ``clients`` and forget them."""
+        closing = list(clients)
+        try:
+            await disconnect_all(closing)
+        finally:
+            self._mcp_clients = [c for c in self._mcp_clients if c not in closing]

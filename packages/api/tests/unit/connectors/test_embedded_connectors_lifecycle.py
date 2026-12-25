@@ -9,7 +9,8 @@ What is pinned:
 
 - OFF is inert, proven STRUCTURALLY (``persona_connectors`` never even imported);
 - ON with no platform configured boots, warns and keeps serving (D-I1-6);
-- a genuinely crashing runner is genuinely restarted by the shipped ``_supervised``;
+- a runner that really ends, whatever way, is really restarted by the shipped
+  ``_supervised``, with an ERROR in the log;
 - a persistently crashing runner is given up on while its siblings keep serving;
 - leaving the context drains every task, BEFORE the runtime factory closes and before the
   engines are disposed (D-I1-8), asserted as a recorded ORDER rather than a comment.
@@ -31,7 +32,7 @@ from persona_api.config import APIConfig, Edition
 from persona_api.services.origination_delivery import ChannelDeliverers
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Awaitable, Callable, Iterator
     from pathlib import Path
 
     from persona.stores.embedder import Embedder
@@ -195,14 +196,42 @@ def _install_fake_bundle(
     monkeypatch.setattr(connector_service, "build_connectors", _fake_build)
 
 
-def test_a_crashed_runner_is_restarted_by_the_shipped_supervisor(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """R9-073c through the REAL lifespan: crash, restart, recover.
+async def _crash() -> None:
+    raise _CrashedError("telegram long-poll blew up")
 
-    The runner raises for real and the production ``_supervised`` observes it. The backoff
+
+async def _be_cancelled() -> None:
+    """Cancelled by something inside the process, while no shutdown is under way (R9-408)."""
+    task = asyncio.current_task()
+    assert task is not None
+    task.cancel()
+    await asyncio.sleep(0)
+
+
+async def _return() -> None:
+    """The receiving loop came to its end by itself."""
+
+
+@pytest.mark.parametrize(
+    ("end", "reason"),
+    [
+        pytest.param(_crash, "telegram long-poll blew up", id="it-crashed"),
+        pytest.param(_be_cancelled, "it was cancelled", id="it-was-cancelled"),
+        pytest.param(_return, "it returned", id="it-returned"),
+    ],
+)
+def test_a_runner_that_ended_is_restarted_by_the_shipped_supervisor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    loguru_warnings: list[str],
+    end: Callable[[], Awaitable[None]],
+    reason: str,
+) -> None:
+    """R9-073c and R9-408 through the REAL lifespan: it ends, it is restarted, it recovers.
+
+    The runner ends for real and the production ``_supervised`` observes it. The backoff
     clock is injected rather than waited on, which removes the WAITING, never the
-    transition: the crash, the restart and the recovery all genuinely happen.
+    transition: the end, the restart and the recovery all genuinely happen.
     """
     attempts: list[int] = []
     recovered = asyncio.Event()
@@ -210,7 +239,8 @@ def test_a_crashed_runner_is_restarted_by_the_shipped_supervisor(
     async def flaky() -> None:
         attempts.append(len(attempts) + 1)
         if len(attempts) == 1:
-            raise _CrashedError("telegram long-poll blew up")
+            await end()
+            return
         recovered.set()
         await asyncio.sleep(3600)  # a real runner serves forever until cancelled
 
@@ -237,7 +267,11 @@ def test_a_crashed_runner_is_restarted_by_the_shipped_supervisor(
             await asyncio.wait_for(recovered.wait(), timeout=5)
 
         client.portal.call(_wait)  # type: ignore[attr-defined]
-        assert attempts == [1, 2], f"expected one crash then one restart, saw {attempts}"
+        assert attempts == [1, 2], f"expected one end then one restart, saw {attempts}"
+    ends = [line for line in loguru_warnings if "'telegram' exited unexpectedly" in line]
+    assert len(ends) == 1, "the operator is told once, and not again by the shutdown"
+    assert "ERROR" in ends[0]
+    assert reason in ends[0]
 
 
 def test_a_persistently_crashing_runner_is_given_up_on_while_siblings_keep_serving(

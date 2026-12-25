@@ -38,7 +38,12 @@ from persona_api.approvals.failure import FailureAccount, FailureKind
 from persona_api.config import APIConfig, Edition
 from persona_api.db.community import create_community_schema, ensure_owner, make_community_engine
 from persona_api.db.models import audit_log as audit_log_t
-from persona_api.db.models import connector_conversations, conversations, personas
+from persona_api.db.models import (
+    connector_conversations,
+    connector_identities,
+    conversations,
+    personas,
+)
 from persona_api.services.origination_delivery import ChannelDeliverers
 from persona_api.services.task_origination_composition import (
     TaskOriginationServices,
@@ -127,6 +132,11 @@ def engine(tmp_path: Path) -> Engine:
                     status="active",
                 )
             )
+        conn.execute(
+            insert(connector_identities).values(
+                id="ci1", platform="telegram", platform_identity="55512340", owner_id=_OWNER
+            )
+        )
     return eng
 
 

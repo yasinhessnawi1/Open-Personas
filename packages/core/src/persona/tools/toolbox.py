@@ -32,7 +32,7 @@ from persona.logging import get_logger
 from persona.tools.kind import ToolKind, resolve_tool_kind
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Awaitable, Callable, Iterable
 
     from persona.schema.tools import ToolCall, ToolResult
     from persona.tools.protocol import AsyncTool
@@ -161,12 +161,28 @@ class Toolbox:
             )
         else:
             self._allow_set = frozenset(allow_list)
+        self._closers: list[Callable[[], Awaitable[None]]] = []
 
         _logger.info(
             "toolbox constructed",
             registered=len(self._tools),
             allowed=len(self._allow_set) if self._allow_set is not None else "all",
         )
+
+    # Section: closing down
+
+    def on_close(self, closer: Callable[[], Awaitable[None]]) -> None:
+        """Have :meth:`aclose` await ``closer``: how what the tools keep open is closed."""
+        self._closers.append(closer)
+
+    async def aclose(self) -> None:
+        """Close what the tools keep open (their connections to MCP servers).
+
+        Whoever built this toolbox for a piece of work awaits it when that work ends, however
+        it ends. Safe to call more than once.
+        """
+        while self._closers:
+            await self._closers.pop()()
 
     # Section: query methods
 

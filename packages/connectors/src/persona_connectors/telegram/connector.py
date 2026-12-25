@@ -29,18 +29,21 @@ concerns (T7).
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING
 
 from persona.delivery import DeliveryOutcome, DeliveryResult
 
+from persona_connectors.domain.isolation import error_label
 from persona_connectors.domain.normalise import Capabilities, NormalisedOutbound
+from persona_connectors.domain.patience import Patience
 from persona_connectors.errors import TelegramApiError, TelegramRateLimitError
 from persona_connectors.telegram.client import TELEGRAM_MAX_MESSAGE_CHARS
 from persona_connectors.telegram.inbound import PLATFORM
 from persona_connectors.telegram.render import PARSE_MODE_HTML, render_outbound
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
     from contextlib import AbstractContextManager
 
     from persona.schema.origination import OriginatedMessage
@@ -83,27 +86,32 @@ class TelegramConnector:
         conversation_store: ConversationStateStore,
         owner_scope: Callable[[str], AbstractContextManager[None]],
         capabilities: Capabilities = TELEGRAM_CAPABILITIES,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self.platform = PLATFORM
         self.capabilities = capabilities
         self._client = client
         self._store = conversation_store
         self._owner_scope = owner_scope
+        self._sleep = sleep
 
     async def send(self, outbound: NormalisedOutbound) -> DeliveryResult:
         """Deliver a reply / originated message to Telegram, reporting the outcome.
 
         Lowers the semantic name tag to HTML bold + splits to ≤4096 UTF-16 units
         (render), then sends the part(s). The name header rides the first part; the
-        reply reference (if any) threads the first part only. Maps Telegram's
-        rate-limit to ``pending`` (retryable) and any other rejection to ``failed``
-        — **never a silent drop** (D-C1-X-platform-rejection); the bot token never
-        reaches the ``detail`` (the client already guarantees it never surfaces).
+        reply reference (if any) threads the first part only. When Telegram asks to slow
+        down, the part waits and is sent again (:class:`Patience`); a slow-down that lasts
+        maps to ``pending`` and any other rejection to ``failed``: **never a silent drop**
+        (D-C1-X-platform-rejection). The bot token never reaches the ``detail`` (the client
+        already guarantees it never surfaces).
         """
         parts = render_outbound(outbound.persona, outbound.text)
+        patience = Patience(sleep=self._sleep)
         try:
             for index, part in enumerate(parts):
-                await self._client.send_message(
+                await patience.call(
+                    self._client.send_message,
                     chat_id=outbound.conversation_key,
                     text=part,
                     parse_mode=PARSE_MODE_HTML,
@@ -115,9 +123,11 @@ class TelegramConnector:
                 channel=PLATFORM,
                 detail="telegram rate-limited; retry later",
             )
-        except TelegramApiError:
+        except TelegramApiError as exc:
             return DeliveryResult(
-                outcome=DeliveryOutcome.FAILED, channel=PLATFORM, detail="telegram send rejected"
+                outcome=DeliveryOutcome.FAILED,
+                channel=PLATFORM,
+                detail=f"telegram send rejected ({error_label(exc)})",
             )
         return DeliveryResult(outcome=DeliveryOutcome.DELIVERED, channel=PLATFORM)
 

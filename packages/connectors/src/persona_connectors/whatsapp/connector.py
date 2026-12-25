@@ -22,6 +22,7 @@ WhatsApp-specific lowering; the from-address is the configured ``twilio_whatsapp
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import TYPE_CHECKING
 
@@ -29,13 +30,15 @@ from persona.delivery import DeliveryOutcome, DeliveryResult
 
 from persona_connectors._twilio.client import TWILIO_MAX_MESSAGE_CHARS
 from persona_connectors._twilio.status import WINDOW_CLOSED_DETAIL, map_delivery
+from persona_connectors.domain.isolation import error_label
 from persona_connectors.domain.normalise import Capabilities, NormalisedOutbound
+from persona_connectors.domain.patience import Patience
 from persona_connectors.errors import TwilioApiError, TwilioRateLimitError
 from persona_connectors.whatsapp.inbound import PLATFORM, WHATSAPP_PREFIX
 from persona_connectors.whatsapp.render import render_outbound
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
     from contextlib import AbstractContextManager
 
     from persona.schema.origination import OriginatedMessage
@@ -96,6 +99,7 @@ class WhatsAppConnector:
         reengagement_template_sid: str = "",
         is_time_sensitive: Callable[[OriginatedMessage], bool] | None = None,
         capabilities: Capabilities = WHATSAPP_CAPABILITIES,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self.platform = PLATFORM
         self.capabilities = capabilities
@@ -106,6 +110,7 @@ class WhatsAppConnector:
         self._store = conversation_store
         self._owner_scope = owner_scope
         self._status_callback = status_callback_url or None
+        self._sleep = sleep
 
     @staticmethod
     def _to_address(conversation_key: str) -> str:
@@ -118,19 +123,25 @@ class WhatsAppConnector:
         """Deliver a reply / in-window originated message to WhatsApp, reporting the outcome.
 
         Renders the `*bold*` name tag + splits to ≤1600 chars (the name header on the
-        first part only), then sends the part(s) over Twilio. Maps a rate-limit to
-        ``pending`` (retryable) and any rejection — an exception OR a create-time
-        ``error_code`` — to ``failed`` (**never a silent drop**; D-C1-X-platform-rejection).
+        first part only), then sends the part(s) over Twilio. When Twilio asks to slow down,
+        the part waits and is sent again (:class:`Patience`). A slow-down that lasts maps to
+        ``pending`` and any rejection (an exception OR a create-time ``error_code``) to
+        ``failed``: **never a silent drop** (D-C1-X-platform-rejection).
         A create-time ``error_code`` is routed through the shared :func:`map_delivery`, so
         an out-of-window code (63016/131047) arriving **synchronously** carries the same
         window-distinct detail as the async status-callback path (T9 single ingestion).
         """
         to = self._to_address(outbound.conversation_key)
         parts = render_outbound(outbound.persona, outbound.text)
+        patience = Patience(sleep=self._sleep)
         try:
             for part in parts:
-                result = await self._client.send_message(
-                    to=to, from_=self._from, body=part, status_callback=self._status_callback
+                result = await patience.call(
+                    self._client.send_message,
+                    to=to,
+                    from_=self._from,
+                    body=part,
+                    status_callback=self._status_callback,
                 )
                 if result.error_code is not None:
                     return map_delivery(
@@ -142,9 +153,11 @@ class WhatsAppConnector:
                 channel=PLATFORM,
                 detail="twilio rate-limited; retry later",
             )
-        except TwilioApiError:
+        except TwilioApiError as exc:
             return DeliveryResult(
-                outcome=DeliveryOutcome.FAILED, channel=PLATFORM, detail="whatsapp send rejected"
+                outcome=DeliveryOutcome.FAILED,
+                channel=PLATFORM,
+                detail=f"whatsapp send rejected ({error_label(exc)})",
             )
         return DeliveryResult(outcome=DeliveryOutcome.DELIVERED, channel=PLATFORM)
 
