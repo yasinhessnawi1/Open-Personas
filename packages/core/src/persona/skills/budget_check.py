@@ -30,17 +30,26 @@ from persona.skills.document_generation.fidelity import (
     is_fidelity_fenced,
     resolve_fidelity_markers,
 )
-from persona.skills.injector import skill_budget
+from persona.skills.injector import SkillInjector, skill_budget
+from persona.skills.sections import mapped_section_names
 
 if TYPE_CHECKING:
     from persona.schema.skills import SkillSpec
 
-__all__ = ["injection_token_count", "over_injection_budget", "warn_if_over_budget"]
+__all__ = [
+    "injection_token_count",
+    "over_injection_budget",
+    "section_problems",
+    "warn_if_over_budget",
+    "warn_if_sections_do_not_fit",
+]
 
 _logger = get_logger("skills.budget_check")
 
 # (skill name, tokens, budget) already reported at WARNING by this process.
 _warned_over_budget: set[tuple[str, int, int]] = set()
+# (skill name, problem) already reported at WARNING by this process.
+_warned_sections: set[tuple[str, str]] = set()
 
 # Both fidelity variants: whichever a deployment resolves to must fit.
 _FIDELITY_VARIANTS = (True, False)
@@ -83,6 +92,36 @@ def warn_if_over_budget(skill: SkillSpec) -> None:
         tokens=tokens,
         budget=budget,
     )
+
+
+def section_problems(skill: SkillSpec) -> list[str]:
+    """What is wrong between a skill's sections and its front page, in plain words (Spec S4).
+
+    Only what can be checked honestly: every map entry has its file, every file has its map
+    entry (a model never asks for one it is not told about), and every section fits. Whether
+    the front page is enough to act on without a read is the author's to judge.
+    """
+    mapped = mapped_section_names(skill.content)
+    present = {s.name for s in skill.sections}
+    return [
+        *(f"the map names '{n}' but there is no such section" for n in mapped if n not in present),
+        *(f"section '{n}' is not in the map" for n in sorted(present - set(mapped))),
+        *(
+            f"section '{s.name}' is {s.token_count} tokens and will be cut at "
+            f"{SkillInjector.TOKEN_BUDGET}"
+            for s in skill.sections
+            if s.token_count > SkillInjector.TOKEN_BUDGET
+        ),
+    ]
+
+
+def warn_if_sections_do_not_fit(skill: SkillSpec) -> None:
+    """Report each :func:`section_problems` entry, at WARNING once per process."""
+    for problem in section_problems(skill):
+        key = (skill.name, problem)
+        log = _logger.debug if key in _warned_sections else _logger.warning
+        _warned_sections.add(key)
+        log("skill sections do not fit the front page", skill=skill.name, problem=problem)
 
 
 @lru_cache(maxsize=_VARIANT_CACHE_SIZE)

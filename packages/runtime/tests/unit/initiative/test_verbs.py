@@ -8,7 +8,8 @@ interpreter is conservative (garbage/error/null ⇒ the dial never moves).
 
 from __future__ import annotations
 
-from typing import Any
+import time
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from persona.backends.types import ChatResponse, TokenUsage
@@ -17,8 +18,12 @@ from persona_runtime.initiative.verbs import (
     ModelInitiativeVerbInterpreter,
     detect_initiative_cue,
     is_clean_decline,
+    is_clean_turn_off,
     resolve_verb_for_pending,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 #: Every unambiguous turn-off the interpreter handles without the model (also pinned to
 #: fire the cue, so none of them can be lost before the interpreter sees it).
@@ -130,6 +135,17 @@ class TestDeclineFloor:
     )
     def test_carrying_instructions_or_other_content_is_not_a_decline(self, reply: str) -> None:
         assert is_clean_decline(reply) is False
+
+
+class TestLongRunsOfSpaces:
+    @pytest.mark.parametrize(
+        ("reads", "text"), [(is_clean_decline, "no"), (is_clean_turn_off, "stop suggesting")]
+    )
+    def test_are_read_once(self, reads: Callable[[str], bool], text: str) -> None:
+        assert reads(text + " . !") is True
+        start = time.perf_counter()
+        assert reads(text + " " * 30_000 + "x") is False
+        assert time.perf_counter() - start < 1  # was 6 seconds
 
 
 class TestPendingResolution:

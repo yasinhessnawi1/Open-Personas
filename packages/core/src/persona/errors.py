@@ -60,6 +60,7 @@ __all__ = [
     "SkillArgumentValidationError",
     "SkillCompositionDepthError",
     "SkillCycleError",
+    "SkillSectionError",
     "SkillManifestError",
     "SkillNameCollisionError",
     "StoreNotFoundError",
@@ -492,6 +493,14 @@ class SkillCycleError(PersonaError):
     diagnosed as a cycle, not a depth overflow. ``context`` carries
     ``{"requested": ..., "chain": "A→B"}``. The runtime intercept catches this
     and informs the model with a system message rather than failing the turn.
+    """
+
+
+class SkillSectionError(PersonaError):
+    """Raised when a skill section cannot be read as the text that was hashed (Spec S4).
+
+    The section is unknown, too large, a link, gone, or changed since the skill was loaded.
+    The runtime catches this and tells the model to continue from the front page.
     """
 
 

@@ -51,7 +51,7 @@ Per-spec entries are added by the close-out phase of each spec.
   `PERSONA_API_AVATAR_GENERATION_ENABLED=false`, new personas keep their default mark, asking
   for a new portrait says it is off, and nobody is charged for one. Uploaded avatars and the
   "Create an image" tool keep working. On by default; off on the hosted service.
-- **A page on claude.ai can talk as your persona.** Open Persona can be added to Claude as a
+- **A page on claude.ai can talk as your persona.** Open Personas can be added to Claude as a
   custom connector. You sign in with your own account, the page gets the persona's instructions
   with what it remembers, Claude answers on your own plan, and the turn is saved to the
   persona's memory. Preparing and saving a turn uses no credits and calls no model on our side.
@@ -93,6 +93,20 @@ Per-spec entries are added by the close-out phase of each spec.
   only, with every channel still working exactly as before. Previously the only
   way to stop it would have been to turn the whole connector off, replies
   included.
+- **A persona can read a skill's detail in full instead of a shortened version (R9-152).** A skill
+  may now keep detail in `sections/<name>.md` beside its `SKILL.md`. The front page is always
+  given to the model and lists each section with when to read it; the model reads one by calling
+  `use_skill` with `section`, and gets its exact text. The research skill is the first to use
+  this: its procedure, its rules and its rubric for judging sources used to be cut to fit, and
+  now all of it reaches the model. Reading a section takes one more model call in that turn. In
+  chat, up to four calls that only load skill text do not count toward the five tool rounds of
+  a turn, so a report asked for as a file is still written. A
+  skill's approval covers its sections: if one changes, you are asked again, and a file that is
+  not the approved one is never read. Skills without sections are unchanged and need no new
+  approval. Front pages and sections together may use 6,000 tokens in a turn; past that the
+  model is told what was not loaded. In chat the sections come on top of the usual size of a
+  prompt, so a turn that reads them costs more, and no earlier message or memory is left out
+  to make room for them.
 - **`persona.logging.looks_like_secret()` is new public API in persona-core
   (MIT).** It answers whether a string contains a recognisable credential, from
   the same list `redact_secrets` masks with. Use it to decide not to print
@@ -285,6 +299,8 @@ Per-spec entries are added by the close-out phase of each spec.
   edition, where the main chains serve every user and may hold free models;
   `PERSONA_OPENROUTER_PAID_DENY_DATA_COLLECTION` set to true or false overrides either
   way. See `.env.example`.
+- **A fetched skill cannot be written outside the skill mirror.** A skill whose front matter gives
+  a path as its name (`../../x`) is now skipped with a warning when skills are synced.
 - **`persona.logging.redact_secrets` recognises more credential shapes.** On top
   of Bearer tokens, `sk-` keys (OpenAI, OpenRouter, Anthropic), labelled values
   such as `api_key=` and long opaque runs, it now masks Stripe secret and
@@ -333,8 +349,14 @@ Per-spec entries are added by the close-out phase of each spec.
   16.4.6, and DOMPurify, Mermaid, Papa Parse, sharp and the packages they need to a fixed
   version. `pnpm add` and `pnpm update` now skip a release younger than a week. **Upgrading:**
   run `pnpm install` and build again.
+- **Switching on the skill sync cannot remove other data.** The server setup pointed the skill
+  mirror at the data folder itself, and the sync's clean-up would have removed every folder in it.
+  The mirror has a folder of its own now, and the sync removes only skills it brought itself. It
+  is off by default, so nothing was lost.
 - **A long persona name stays inside its Message button** on the persona page; it ends in dots
   instead of running over the edge.
+- **A message with a very long run of spaces is read in one pass.** Three patterns (a clear yes, a
+  clear no, and "stop suggesting things") tried every way to split the spaces.
 - **One slow free model no longer holds up a chat reply.** On the free plan, a model that has
   not started its reply after 20 seconds is passed over for the next one; the last one may take
   its time. Paid plans, and work that does not stream such as agent runs, are unchanged. Four free models on OpenRouter now use tools directly instead
@@ -359,6 +381,10 @@ Per-spec entries are added by the close-out phase of each spec.
   `open-persona-alert@.service` by re-running `provision.sh`, or by copying it to
   `/etc/systemd/system` and running `systemctl daemon-reload`; until then `bin/preflight.sh`
   warns, and the old unit still records and sends its alerts, without a reason.
+- **The server's packages are up to date with their published security fixes.** Starlette,
+  python-multipart, Pillow, pypdf, cryptography, certifi, aiohttp, urllib3, the MCP SDK and
+  others move to a fixed version, and an uploaded picture is only offered to the decoder for its
+  own type. **Upgrading:** rebuild your images, or run `uv sync`.
 - **An erased persona's tool audit no longer comes back when one of its avatar jobs ends late
   (R9-383).** A persona erased while its avatar was being generated got one tool audit line
   back after the erasure, recreating `{persona}.tools.jsonl` in the audit root for good (or a
@@ -536,6 +562,14 @@ Per-spec entries are added by the close-out phase of each spec.
   Only a query that answered in time counts as taken in time in that share.
   `PERSONA_VOICE_GRAPH_QUERY_WORKERS` takes its default from the runtime pool's own, so the
   documented and the actual default cannot drift apart.
+- **A fact or view you remove from a persona is no longer recalled (R9-390).** Saving a persona
+  added and changed facts but never took the removed ones out of its memory, so they kept coming
+  back in its answers. Now, after a save, only the facts and views in the persona's text are
+  recalled. Nothing is deleted: a removed fact keeps its history, and works again if you put it
+  back. What the persona learned itself is never touched. Existing personas are put right the
+  next time they are saved. **For a custom memory transport:** `supersedes` may now name a
+  version as its own replacement, which retires it, and may name a retired version, which brings
+  it back; `persona.stores.versioning.can_be_superseded` is the rule.
 - **A model call is one request to the provider, not up to three (R9-336).** The chat
   backends and the OpenAI, OpenRouter and NVIDIA image backends built their `openai` and
   `anthropic` SDK clients with the SDK's default of two automatic retries, so a failing
@@ -916,6 +950,13 @@ Per-spec entries are added by the close-out phase of each spec.
   the newest turn and then grow out from under you as avatars and images loaded. It
   now opens at the bottom before anything paints, stays anchored while late content
   arrives, and never moves you once you have scrolled up to read.
+- **A chat reply no longer fails when a persona asks for a skill it already has.** When a
+  model asked for several things at once and one of them was a skill that was already loaded
+  or did not fit, the note about it was sent between the tool results, and some providers
+  refused the whole request. The note now comes after all of them.
+- **In a long task, a persona can load a skill again after its text was summarised away.** It
+  was told to continue with instructions it no longer had. Skill text that a summary removes
+  now gives its share of the skill budget back.
 - **A long skill is summarised once instead of cut on every turn.** The built in
   web research skill had been losing a third of itself on every use, and the part
   it lost was its whole rubric for judging sources; an imported skill on a real

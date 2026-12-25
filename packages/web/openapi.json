@@ -9378,7 +9378,7 @@
           "consent_state"
         ],
         "title": "PersonaSpecialitySummary",
-        "description": "A speciality plus THIS persona's consent state (Spec S3, S3-D-3).\n\nThe persona-scoped surface adds the server-computed ``consent_state`` \u2014 the one\nsecurity-authoritative bit the client cannot derive (it needs the consent store +\nthe current hash). ``not_required`` (builtin/vetted), ``granted`` (consented at the\ncurrent hash), ``stale`` (consented at an old body hash \u2192 re-gate, S1-D-5), or\n``none`` (never/revoked \u2192 default-deny). Enablement (the ``skills:`` declaration)\nand ``unavailable`` stay client-derived from the edited persona draft."
+        "description": "A speciality plus THIS persona's consent state (Spec S3, S3-D-3).\n\nThe persona-scoped surface adds the server-computed ``consent_state`` \u2014 the one\nsecurity-authoritative bit the client cannot derive (it needs the consent store +\nthe current hash). ``not_required`` (builtin/vetted), ``granted`` (consented at the\ncurrent hash), ``stale`` (consented at an old hash \u2192 re-gate, S1-D-5), or\n``none`` (never/revoked \u2192 default-deny). Enablement (the ``skills:`` declaration)\nand ``unavailable`` stay client-derived from the edited persona draft."
       },
       "PersonaSummary": {
         "properties": {
@@ -10266,7 +10266,7 @@
         "type": "object",
         "required": ["granted"],
         "title": "SetSkillConsentRequest",
-        "description": "Record consent for a community/third-party speciality (Spec S3, S3-D-2).\n\n``granted``: ``True`` = grant (the skill may inject at its current body hash),\n``False`` = revoke. That is the ONLY field a client may send \u2014 the\n``content_hash`` consent binds to and the trust ``tier`` are **server-derived**\nfrom the catalog on every request, never accepted from the client (the\nforge-prevention invariant, S3-D-2). ``extra=\"forbid\"`` (inherited from\n``_Input``) rejects a client that tries to supply either \u2192 422."
+        "description": "Record consent for a community/third-party speciality (Spec S3, S3-D-2).\n\n``granted``: ``True`` = grant (the skill may inject at its current hash),\n``False`` = revoke. That is the ONLY field a client may send \u2014 the\n``content_hash`` consent binds to and the trust ``tier`` are **server-derived**\nfrom the catalog on every request, never accepted from the client (the\nforge-prevention invariant, S3-D-2). ``extra=\"forbid\"`` (inherited from\n``_Input``) rejects a client that tries to supply either \u2192 422."
       },
       "SpecialitySummary": {
         "properties": {
@@ -10346,7 +10346,7 @@
         "type": "object",
         "required": ["name", "description", "trust", "requires_consent"],
         "title": "SpecialitySummary",
-        "description": "A speciality (skill) catalog entry with its trust tier + version handle (Spec S3).\n\nThe user-facing \"Specialities\" surface renders skills with their source-assigned\ntrust tier (S1-D-3 \u2014 never self-declared) and binds consent to ``content_hash``\n(S1-D-5: a synced body change \u2192 new hash \u2192 prior consent is stale \u2192 re-gate).\n``requires_consent`` is the enablement gate (S1-D-4: ``community``/``third_party``\nneed owner consent before injection; ``builtin``/``vetted`` activate freely)."
+        "description": "A speciality (skill) catalog entry with its trust tier + version handle (Spec S3).\n\nThe user-facing \"Specialities\" surface renders skills with their source-assigned\ntrust tier (S1-D-3 \u2014 never self-declared) and binds consent to ``content_hash``\n(S1-D-5: a synced change to the body or a section \u2192 new hash \u2192 prior consent is\nstale \u2192 re-gate).\n``requires_consent`` is the enablement gate (S1-D-4: ``community``/``third_party``\nneed owner consent before injection; ``builtin``/``vetted`` activate freely)."
       },
       "StartRunRequest": {
         "properties": {

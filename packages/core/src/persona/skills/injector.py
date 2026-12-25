@@ -41,6 +41,7 @@ from typing import TYPE_CHECKING, Protocol
 
 from persona.logging import get_logger
 from persona.skills._tokens import count_tokens
+from persona.skills.sections import read_section
 
 if TYPE_CHECKING:
     from persona.schema.skills import SkillSpec
@@ -71,11 +72,11 @@ class SkillSummaryLookup(Protocol):
 def content_hash_of(skill: SkillSpec) -> str:
     """sha256 of the body that would actually be injected: the summary cache key.
 
-    Equals ``skill.provenance.content_hash`` for a freshly scanned or ingested skill. It is
-    recomputed from ``skill.content`` rather than read from provenance because a step after
-    the scan can rewrite the body without touching provenance (the document_generation
-    fidelity resolution does), and a summary must never be served for a body it was not
-    made from.
+    Equals ``skill.provenance.content_hash`` for a freshly scanned or ingested skill without
+    sections; with sections, that hash covers them too (Spec S4). It is recomputed from
+    ``skill.content`` rather than read from provenance because a step after the scan can
+    rewrite the body without touching provenance (the document_generation fidelity
+    resolution does), and a summary must never be served for a body it was not made from.
     """
     return hashlib.sha256(skill.content.encode("utf-8")).hexdigest()
 
@@ -142,6 +143,18 @@ class SkillInjector:
                 return _truncate(summary, budget, skill=skill.name, source="summary")
 
         return _truncate(skill.content, budget, skill=skill.name, source="content")
+
+    def inject_section(self, skill: SkillSpec, name: str) -> str:
+        """Return the text of one section, verbatim when it fits :data:`TOKEN_BUDGET` (Spec S4).
+
+        A longer section is cut with the same marker and WARNING as an over-budget body; the
+        scanner reports it before that. A section is never summarised.
+
+        Raises:
+            SkillSectionError: the section does not exist or is not the file that was hashed.
+        """
+        text = read_section(skill, name)
+        return _truncate(text, self.TOKEN_BUDGET, skill=skill.name, source="section")
 
 
 def skill_budget(skill: SkillSpec) -> int:
