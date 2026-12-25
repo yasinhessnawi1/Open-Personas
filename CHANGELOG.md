@@ -175,9 +175,13 @@ Per-spec entries are added by the close-out phase of each spec.
   edition, routines, event watches, chat titles and personas that speak first stop once
   background work used half of a plan's monthly credits, and start again with the next month.
   A skipped routine keeps its next time, and the calendar says "Skipped, background work was
-  paused". What you ask for yourself goes on. Leave it off for now: memory and tasks that are
-  already under way do not stop yet, and there is no switch for it in Settings. Migration 074
-  adds what it needs to the database.
+  paused". What you ask for yourself goes on. Leave it off for now: there is no switch for it
+  in Settings yet. Migration 074 adds what it needs to the database.
+- **At that limit, memory and the next steps of routines wait and are not lost (R9-094). Also
+  off, with the same setting.** A step that is due waits for the next month and then runs once;
+  the task page says until when. New chat is read into memory then too, in parts of 20 messages,
+  and each part is charged like any other. Waiting work starts between 2 and 9 hours after the
+  month turned, behind everything you ask for. A higher plan starts it within minutes.
 - **On a paid plan, a task you hand over on a voice call is now charged for its model
   cost (R9-315). This changes what paid users pay; the free plan is unchanged.** When you
   confirm a spoken request on a call ("book that", "remind me every Monday"), the call

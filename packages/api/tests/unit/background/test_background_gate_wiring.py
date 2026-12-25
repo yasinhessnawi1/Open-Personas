@@ -18,6 +18,8 @@ from persona_api.config import APIConfig, Edition
 from persona_api.events import EVENT_CANDIDATE_JOB_TYPE, build_event_dispatcher
 from persona_api.initiative.deferred_flush import INITIATIVE_DEFERRED_FLUSH_JOB_TYPE
 from persona_api.initiative.handler import INITIATIVE_SCAN_JOB_TYPE
+from persona_api.jobs.handlers.episodic_consolidation import EPISODIC_CONSOLIDATION_JOB_TYPE
+from persona_api.jobs.handlers.synthesis import SYNTHESIS_JOB_TYPE
 from persona_api.services.background_limit import BackgroundGate, always_open
 from sqlalchemy import create_engine
 
@@ -54,7 +56,9 @@ def engine(monkeypatch: pytest.MonkeyPatch) -> Iterator[Engine]:
     unreachable.dispose()
 
 
-def _registry(engine: Engine, config: APIConfig) -> JobRegistry:
+def _registry(
+    engine: Engine, config: APIConfig, *, memory_backend: object | None = None
+) -> JobRegistry:
     return worker_root.build_worker_registry(
         rls_engine=engine,
         embedder=None,  # type: ignore[arg-type]
@@ -62,6 +66,7 @@ def _registry(engine: Engine, config: APIConfig) -> JobRegistry:
         free_tier_registry=None,
         config=config,
         synthesis_tier="small",
+        memory_backend=memory_backend,  # type: ignore[arg-type]
     )
 
 
@@ -90,6 +95,34 @@ def test_titles_and_event_watches_ask_the_gate_only_with_the_flag_on(engine: Eng
                 assert isinstance(getattr(asked, "__self__", None), BackgroundGate)
             else:
                 assert asked is always_open
+
+
+def test_memory_waits_only_with_the_flag_on(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PERSONA_EPISODIC_ENGINE_ENABLED", "true")
+    for enabled in (True, False):
+        registry = _registry(
+            engine, _config(background_limit_enabled=enabled), memory_backend=object()
+        )
+        for job_type in (SYNTHESIS_JOB_TYPE, EPISODIC_CONSOLIDATION_JOB_TYPE):
+            handler = registry.get(job_type).handler
+            assert handler._queue is not None  # type: ignore[attr-defined]  # noqa: SLF001
+            hold = handler._held_until  # type: ignore[attr-defined]  # noqa: SLF001
+            assert (hold is not None) is enabled
+
+
+def test_the_steps_of_tasks_get_the_limit() -> None:
+    """Their handler needs a whole runtime to build, so its call is read."""
+    tree = ast.parse(inspect.getsource(worker_root))
+    (call,) = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and getattr(node.func, "id", "") == "register_task_leg_handler"
+    ]
+    passed = {kw.arg: ast.unparse(kw.value) for kw in call.keywords}
+    assert passed["held_until"].startswith("build_background_hold(config")
 
 
 def test_the_scheduler_gets_a_gate_on_its_own_engine() -> None:

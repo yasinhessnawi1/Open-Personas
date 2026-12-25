@@ -25,6 +25,8 @@ from persona_api.billing import WebhookContext, handlers
 from persona_api.config import APIConfig, Edition
 from persona_api.db.models import subscription as _sub_t
 from persona_api.errors import SubscriptionSyncError
+from persona_api.jobs.queue import JobQueue
+from persona_api.services.background_limit import CATCH_UP_WITHIN, BackgroundGate
 from sqlalchemy import create_engine, delete, event, insert, select, update
 
 if TYPE_CHECKING:
@@ -185,13 +187,14 @@ class _World:
         #: What the route hands the handlers as the Stripe client.
         self.client: Any = self.stripe
         self.policy = _Policy()
+        self.config = _CONFIG
 
     def deliver(self, event_type: str, obj: dict[str, Any]) -> None:
         context = WebhookContext(
             rls_engine=self.engine,
             admin_engine=self.engine,
             credits_policy=self.policy,  # type: ignore[arg-type]  # the recording double
-            config=_CONFIG,
+            config=self.config,
             stripe_client=self.client,
         )
         handlers.lifecycle_handlers()[event_type](
@@ -422,6 +425,44 @@ def test_a_plan_change_on_the_same_subscription_is_applied(world: _World) -> Non
     world.stripe.hold(changed)
 
     world.updated(changed)
+
+    assert world.state == ("pro", "active", "sub_1")
+
+
+@pytest.mark.parametrize(
+    ("limited", "room_again", "released"), [(True, True, 1), (True, False, 0), (False, True, 0)]
+)
+def test_an_upgrade_starts_the_background_work_that_waited(
+    world: _World,
+    monkeypatch: pytest.MonkeyPatch,
+    limited: bool,
+    room_again: bool,
+    released: int,
+) -> None:
+    """R9-094. What comes due within the hours of a catch-up keeps its time: at a renewal the
+    credits only come with the invoice."""
+    asked: list[tuple[str, timedelta]] = []
+
+    def _release(_self: object, owner: str, *, now: datetime, due_after: datetime) -> int:
+        asked.append((owner, due_after - now))
+        return 1
+
+    until = None if room_again else datetime(2026, 2, 1, tzinfo=UTC)
+    monkeypatch.setattr(BackgroundGate, "held_until", lambda *_: until)
+    monkeypatch.setattr(JobQueue, "release_held", _release)
+    world.config = _CONFIG.model_copy(update={"background_limit_enabled": limited})
+    world.stripe.hold(_sub("sub_1", price=_PRO))
+
+    world.updated(_sub("sub_1"))
+
+    assert asked == [("u1", CATCH_UP_WITHIN)] * released
+
+
+def test_work_that_cannot_be_released_does_not_cost_the_plan(world: _World) -> None:
+    world.config = _CONFIG.model_copy(update={"background_limit_enabled": True})
+    world.stripe.hold(_sub("sub_1", price=_PRO))
+
+    world.updated(_sub("sub_1"))  # there is no jobs table here
 
     assert world.state == ("pro", "active", "sub_1")
 

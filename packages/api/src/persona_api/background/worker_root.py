@@ -78,6 +78,7 @@ from persona_api.approvals.record import UnrecordedApprovals
 from persona_api.db.audit_factory import build_audit_logger, build_tool_audit_logger
 from persona_api.editions.factory import (
     build_background_gate,
+    build_background_hold,
     build_credits_policy,
     build_stripe_gateway,
 )
@@ -325,6 +326,16 @@ def build_worker_registry(
     )
     registry = JobRegistry()
 
+    # R9-094: whether background work may start for an owner now. Always yes with the flag off
+    # and in the community edition. Memory and the steps of tasks are not left out at the
+    # limit but wait, so they ask until when (``None``: there is no limit to ask).
+    background_may_start = build_background_gate(
+        config, rls_engine=rls_engine, event_channel=event_channel
+    )
+    background_held_until = build_background_hold(
+        config, rls_engine=rls_engine, event_channel=event_channel
+    )
+
     # Graph consolidation (Spec K7, K7-D-5) — the durable background pass, enabled by
     # config (default ON in the worker). Wire it BEFORE synthesis so the synthesis-tail
     # trigger can enqueue it. Built-but-inert is the failure class this guards against:
@@ -361,17 +372,13 @@ def build_worker_registry(
         runner=synthesizer,
         repository=PgSynthesisRepository(),
         enqueue_consolidation=enqueue_consolidation,
+        queue=JobQueue(rls_engine),
+        held_until=background_held_until,
         # Spec M3 (T5): owner-billed extractor cost, idempotent + fail-soft.
         credits_policy=build_credits_policy(config),
         rls_engine=rls_engine,
         cost_source=(runtime_factory.metadata_resolver if runtime_factory is not None else None),
         floor=config.agentic_credit_floor,
-    )
-
-    # R9-094: whether background work may start for an owner now. Always yes with the flag off
-    # and in the community edition.
-    background_may_start = build_background_gate(
-        config, rls_engine=rls_engine, event_channel=event_channel
     )
 
     # Title refresh (R9-020): dynamic self-improving conversation titles. The tier NAME
@@ -503,6 +510,8 @@ def build_worker_registry(
             registry,
             engine=episodic_engine,
             core_refresher=core_refresher,
+            queue=JobQueue(rls_engine),
+            held_until=background_held_until,
             # Spec M3 (T5): owner-billed summarizer cost, idempotent + fail-soft.
             credits_policy=build_credits_policy(config),
             rls_engine=rls_engine,
@@ -1201,6 +1210,10 @@ def _register_task_leg_tenant(
         billing_config=BillingConfig(),
         agentic_floor=agentic_floor,
         event_channel=event_channel,
+        # R9-094: a step nobody asked for waits once background work used its share.
+        held_until=build_background_hold(
+            config, rls_engine=rls_engine, event_channel=event_channel
+        ),
     )
     # The A1→A2 bridge: a schedule fire → a task leg at the head-of-fire seq (Spec A4). Without it
     # an origination-created schedule fires a payload the leg handler can't parse (the inert trap).

@@ -28,9 +28,12 @@ from persona.logging import get_logger
 
 from persona_api.billing.account_erasure import cancel_if_erased
 from persona_api.billing.gateway import AUTO_TOPUP_SOURCE, list_live_subscriptions
+from persona_api.editions import build_background_hold
 from persona_api.errors import SubscriptionSyncError
+from persona_api.jobs.queue import JobQueue
 from persona_api.middleware.rls_context import current_user_id
 from persona_api.services import subscription_service
+from persona_api.services.background_limit import CATCH_UP_WITHIN
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -310,6 +313,28 @@ def _sync_subscription(context: WebhookContext, *, user_id: str, customer_id: st
     )
 
 
+def _release_waiting_work(context: WebhookContext, *, user_id: str) -> None:
+    """Start the background work that waited for next month, if there is room again (R9-094).
+
+    An upgrade raises the limit at once. At a renewal the work is due within hours anyway and
+    keeps its time, because the new month's credits only come with the paid invoice. Never
+    raises: the plan is stored, and the work goes on at its own time.
+    """
+    try:
+        held_until = build_background_hold(context.config, rls_engine=context.rls_engine)
+        if held_until is None or held_until(user_id, "") is not None:
+            return
+        now = datetime.now(UTC)
+        released = JobQueue(context.rls_engine).release_held(
+            user_id, now=now, due_after=now + CATCH_UP_WITHIN
+        )
+    except Exception as exc:  # noqa: BLE001 - see above
+        _log.warning("held background work was not released: {err}", err=str(exc), user_id=user_id)
+        return
+    if released:
+        _log.info("held background work goes on", user_id=user_id, jobs=released)
+
+
 def _state_to_store(
     context: WebhookContext,
     live: list[Any],
@@ -383,11 +408,12 @@ def _state_to_store(
 def _apply_sync(context: WebhookContext, container: Any) -> None:  # noqa: ANN401
     """:func:`_sync_subscription` for the event object's customer, scoped to its user."""
     customer_id = str(_field(container, "customer") or "")
-    _apply_scoped(
-        context,
-        container,
-        lambda user_id: _sync_subscription(context, user_id=user_id, customer_id=customer_id),
-    )
+
+    def _sync(user_id: str) -> None:
+        _sync_subscription(context, user_id=user_id, customer_id=customer_id)
+        _release_waiting_work(context, user_id=user_id)
+
+    _apply_scoped(context, container, _sync)
 
 
 def handle_checkout_completed(event: stripe.Event, context: WebhookContext) -> None:
