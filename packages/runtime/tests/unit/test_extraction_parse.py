@@ -10,6 +10,8 @@ candidate with no usable ``evidence_span`` cannot be constructed, so it is dropp
 
 from __future__ import annotations
 
+import json
+
 import pytest
 from persona.extraction import ExtractionCandidate
 from persona.graph.models import LinkType, NodeKind
@@ -282,3 +284,48 @@ def test_relation_missing_target_concept_is_dropped() -> None:
     ]}"""
     rels = parse_candidates(text)[0].proposed_relations
     assert [r.target_concept for r in rels] == ["kept"]
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"error": "I cannot extract any personal information."},
+        {"error": "I cannot extract any personal information.", "candidates": []},
+        {"error": "rate limited", "candidates": None},
+        {"error": True},
+        {"error": {"message": "I can't help with that."}},
+    ],
+)
+def test_an_error_object_is_unreadable(reply: dict[str, object]) -> None:
+    """R9-357: a refusal wrapped in JSON read nothing, so the window is tried again."""
+    assert not parse_extraction(json.dumps(reply)).parsed
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"error": "Nothing to extract."},
+        {"error": "No candidates.", "candidates": []},
+        {"error": None, "candidates": []},
+        {"error": ""},
+    ],
+)
+def test_an_error_that_says_there_is_nothing_is_an_empty_answer(reply: dict[str, object]) -> None:
+    out = parse_extraction(json.dumps(reply))
+
+    assert out.parsed
+    assert out.candidates == ()
+
+
+def test_candidates_beside_an_error_are_kept() -> None:
+    candidate = {
+        "concept_name": "vegetarian diet",
+        "content": "The user is vegetarian.",
+        "node_kind": "preference",
+        "evidence_span": "I'm vegetarian now",
+    }
+
+    out = parse_extraction(json.dumps({"error": "cut short", "candidates": [candidate]}))
+
+    assert out.parsed
+    assert len(out.candidates) == 1

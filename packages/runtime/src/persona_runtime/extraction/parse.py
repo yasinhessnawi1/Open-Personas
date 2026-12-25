@@ -210,6 +210,19 @@ def _holds_something_else(loaded: object) -> bool:
     )
 
 
+def _reports_an_error(loaded: object) -> bool:
+    """Whether the reply is an error object, such as ``{"error": "I cannot ..."}`` (R9-357).
+
+    A refusal in JSON read nothing. Only an error whose text says there is nothing to extract
+    is an answer; an empty ``error`` is none at all.
+    """
+    error = loaded.get("error") if isinstance(loaded, dict) else None
+    if isinstance(error, str):
+        error = error.strip()
+        return bool(error) and _NOTHING.fullmatch(error) is None
+    return bool(error)
+
+
 def parse_extraction(text: str) -> ParsedExtraction:
     """Parse the extractor's JSON output, saying whether it could be read. Never raises.
 
@@ -217,7 +230,7 @@ def parse_extraction(text: str) -> ParsedExtraction:
     Markdown code fences are stripped. Malformed candidates are dropped. Empty or
     non-JSON output is ``parsed=False``, except one sentence saying there is nothing to
     extract. Valid JSON of another shape is a readable answer that held no candidates,
-    unless it carries content somewhere else (``parsed=False``, R9-357).
+    unless it carries content somewhere else or reports an error (``parsed=False``, R9-357).
     """
     body = _strip_code_fences(text)
     if not body:
@@ -235,9 +248,12 @@ def parse_extraction(text: str) -> ParsedExtraction:
         raw_items = loaded
     else:
         raw_items = None
+    candidates = _build_all(raw_items) if isinstance(raw_items, list) else ()
+    if not candidates and _reports_an_error(loaded):
+        return _UNPARSED
     if not isinstance(raw_items, list):
         return ParsedExtraction(parsed=not _holds_something_else(loaded))
-    return ParsedExtraction(parsed=True, candidates=_build_all(raw_items))
+    return ParsedExtraction(parsed=True, candidates=candidates)
 
 
 def parse_candidates(text: str) -> tuple[ExtractionCandidate, ...]:
