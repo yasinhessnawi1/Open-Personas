@@ -247,13 +247,13 @@ def test_background_limit_row_matches_the_frozen_shape() -> None:
     assert set(meta.keys()) == BACKGROUND_LIMIT_METADATA_KEYS
 
 
-@pytest.mark.parametrize("the_step", ["waits in the queue", "is with a worker"])
+@pytest.mark.parametrize("the_step", ["waits in the queue", "is with a worker", "ended"])
 def test_an_event_that_starts_no_step_is_never_logged_as_fired(the_step: str) -> None:
     """R9-094: an earlier step can wait for hours, and the daily summary reads ``fired``."""
     store = _FakeStore([_trigger(FireTaskLeg(task_id="task-1"))], fired=True)
     queue, rec = _FakeQueue(), _Recorder()
     dispatcher = _dispatcher(store, queue, rec, waiting=the_step == "waits in the queue")
-    queue.absorbs = the_step == "is with a worker"
+    queue.absorbs = the_step != "waits in the queue"
 
     (outcome,) = dispatcher.dispatch(_message_event(), now=_NOW)
 
@@ -264,6 +264,7 @@ def test_an_event_that_starts_no_step_is_never_logged_as_fired(the_step: str) ->
     assert act in EVENT_TRIGGER_AUDIT_ACTIONS
     assert meta is not None
     assert set(meta.keys()) == FOLDED_METADATA_KEYS
+    assert meta["reason"] == "the task already had a step in this place"  # true for all three
 
 
 def test_task_missing_and_ungroundable_are_in_the_closed_vocabulary() -> None:

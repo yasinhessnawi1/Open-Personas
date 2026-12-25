@@ -108,7 +108,7 @@ class DispatchDisposition(StrEnum):
     BACKGROUND_LIMIT = "background_limit"  # their background work is paused for the month
     LOOP_REFUSED = "loop_refused"  # the trigger is already in the event's causal chain
     DEPTH_EXCEEDED = "depth_exceeded"  # the chain hit max_chain_depth (distinct-trigger cycle)
-    FOLDED = "folded"  # the task has a step that has not run yet, so this event added none
+    FOLDED = "folded"  # the task already had a step in this place, so this event added none
     TASK_MISSING = "task_missing"  # door-a's task vanished mid-flight (CASCADE race) — benign
     UNGROUNDABLE = "ungroundable"  # door-b had no citable grounding for the event
 
@@ -297,7 +297,8 @@ class EventDispatcher:
             causal_chain=chain,
         )
         # A step can wait for hours (R9-094), and one task never has two: this event then starts
-        # nothing, and the row says so. The queue refuses it when a worker has the step.
+        # nothing, and the row says so. The queue refuses it when a worker has the step, and when
+        # one ended here without getting the task further.
         if self._has_waiting_step(owner, action.task_id) or not enqueue_task_leg(
             self._queue,
             owner_id=owner,
@@ -312,7 +313,7 @@ class EventDispatcher:
                 {
                     "trigger_id": trigger.id,
                     "event_id": event.event_id,
-                    "reason": "an earlier step of the task has not run yet",
+                    "reason": "the task already had a step in this place",
                 },
             )
             return DispatchOutcome(

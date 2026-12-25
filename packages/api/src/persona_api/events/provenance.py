@@ -85,7 +85,7 @@ EVENT_TRIGGER_DEPTH_EXCEEDED: Final = "event_trigger.depth_exceeded"
 EVENT_TRIGGER_TASK_MISSING: Final = "event_trigger.task_missing"
 #: A door-b match had no citable conversation/task grounding (e.g. a link event; A7-D-7).
 EVENT_TRIGGER_UNGROUNDABLE: Final = "event_trigger.ungroundable"
-#: Door a's task has a step that has not run yet, so this event added none (R9-094).
+#: Door a's task already had a step in this place, so this event added none (R9-094).
 EVENT_TRIGGER_FOLDED: Final = "event_trigger.folded"
 
 #: The CLOSED set of audit actions A7 writes. A6 renders these or falls back generically; a NEW
