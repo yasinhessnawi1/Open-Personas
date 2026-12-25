@@ -356,7 +356,9 @@ async def test_start_chat_turn_forwards_resolved_documents_to_loop(
     monkeypatch.setattr(
         chat_service,
         "_load_conversation",
-        lambda _conn, _cid: Conversation(conversation_id=_CONV, persona_id=_PERSONA, messages=[]),
+        lambda _conn, _cid, **_: Conversation(
+            conversation_id=_CONV, persona_id=_PERSONA, messages=[]
+        ),
     )
 
     async def _build_loop(_pid: str) -> _CapturingLoop:
