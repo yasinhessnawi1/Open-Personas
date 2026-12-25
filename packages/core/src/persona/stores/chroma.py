@@ -491,40 +491,51 @@ class ChromaBackend:
             kwargs["where"] = where
         found = _materialise_query(collection.query(**kwargs))
         if len(found) < n_results:
-            found += _skipped_by_the_index(collection, found, embeddings[0], where)
+            found += self._skipped_by_the_index(collection, found, embeddings[0], where)
             found.sort(key=lambda c: c.distance if c.distance is not None else 0.0)
         return found[:n_results]
 
+    def _skipped_by_the_index(
+        self,
+        collection: Any,  # noqa: ANN401 — Chroma's API
+        found: list[PersonaChunk],
+        query: list[float],
+        where: dict[str, Any] | None,
+    ) -> list[PersonaChunk]:
+        """The matching rows a search that came back short left out, with their distance.
 
-def _skipped_by_the_index(
-    collection: Any,  # noqa: ANN401 — Chroma's API
-    found: list[PersonaChunk],
-    query: list[float],
-    where: dict[str, Any] | None,
-) -> list[PersonaChunk]:
-    """The matching rows a search that came back short left out, with their distance.
+        Chroma's index is approximate and now and then skips a stored row, even among five. A
+        search that found fewer than it was asked for should have found every match, so what is
+        missing can be named exactly and read directly.
 
-    Chroma's index is approximate and now and then skips a stored row, even among five. A search
-    that found fewer than it was asked for should have found every match, so what is missing can
-    be named exactly and read directly.
-    """
-    seen = {c.id for c in found}
-    stored = collection.get(where=where or None, include=[])["ids"]
-    missing = [i for i in stored if i not in seen]
-    if not missing:
-        return []
-    raw = collection.get(ids=missing, include=["documents", "metadatas", "embeddings"])
-    return [
-        _meta_to_chunk(
-            chunk_id=str(chunk_id),
-            text=str(text or ""),
-            meta=meta or {},
-            distance=_cosine_distance(query, embedding),
-        )
-        for chunk_id, text, meta, embedding in zip(
-            raw["ids"], raw["documents"], raw["metadatas"], raw["embeddings"], strict=True
-        )
-    ]
+        Another process can have written to the same folder (the connectors run as their own).
+        This one then sees those rows but not their vectors, and Chroma fails the whole read, so
+        the texts are embedded again. That is slower, and right.
+        """
+        from chromadb.errors import InternalError  # noqa: PLC0415 - optional dependency
+
+        seen = {c.id for c in found}
+        stored = collection.get(where=where or None, include=[])["ids"]
+        missing = [i for i in stored if i not in seen]
+        if not missing:
+            return []
+        try:
+            raw = collection.get(ids=missing, include=["documents", "metadatas", "embeddings"])
+            vectors = raw["embeddings"]
+        except InternalError:
+            raw = collection.get(ids=missing, include=["documents", "metadatas"])
+            vectors = self.embedder.encode([str(text or "") for text in raw["documents"]])
+        return [
+            _meta_to_chunk(
+                chunk_id=str(chunk_id),
+                text=str(text or ""),
+                meta=meta or {},
+                distance=_cosine_distance(query, vector),
+            )
+            for chunk_id, text, meta, vector in zip(
+                raw["ids"], raw["documents"], raw["metadatas"], vectors, strict=True
+            )
+        ]
 
 
 def _cosine_distance(a: Iterable[float], b: Iterable[float]) -> float:

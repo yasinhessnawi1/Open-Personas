@@ -6,12 +6,14 @@ real store is used here, with an index that always skips.
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from persona.schema.chunks import PersonaChunk
-from persona.stores.chroma import ChromaBackend
+from persona.schema.chunks import ChunkProvenance, PersonaChunk, WriteSource
+from persona.stores.chroma import ChromaBackend, _cosine_distance
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
@@ -29,9 +31,9 @@ class _Embedder:
 
 
 class _Skipping:
-    """A real collection whose search leaves one row out."""
+    """A real collection whose search leaves rows out."""
 
-    def __init__(self, real: Any, skipped: str) -> None:  # noqa: ANN401
+    def __init__(self, real: Any, *skipped: str) -> None:  # noqa: ANN401
         self._real = real
         self._skipped = skipped
 
@@ -40,7 +42,7 @@ class _Skipping:
 
     def query(self, **kwargs: Any) -> Any:  # noqa: ANN401
         raw = self._real.query(**kwargs)
-        keep = [n for n, i in enumerate(raw["ids"][0]) if i != self._skipped]
+        keep = [n for n, i in enumerate(raw["ids"][0]) if i not in self._skipped]
         fields = ("ids", "documents", "metadatas", "distances")
         return {f: [[raw[f][0][n] for n in keep]] for f in fields}
 
@@ -78,11 +80,78 @@ def test_a_row_the_index_skips_is_found_and_in_its_place(
     assert _search(backend, 10, side="a") == one_side
 
 
+def test_two_skipped_rows_come_back_and_no_more_than_asked(
+    backend: ChromaBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = backend._collection
+    monkeypatch.setattr(backend, "_collection", lambda *a: _Skipping(real(*a), "near", "middle"))
+    assert [i for i, _ in _search(backend, 10)] == ["near", "middle", "far"]
+    assert [i for i, _ in _search(backend, 2)] == ["near", "middle"]
+
+
+def test_a_row_read_directly_is_the_whole_row(
+    backend: ChromaBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The stores above drop a replaced version by what stands here, so it may not get lost.
+    old = PersonaChunk(
+        id="old",
+        text="middle",
+        created_at=datetime.now(UTC),
+        metadata={"side": "c"},
+        provenance=ChunkProvenance(
+            source=WriteSource.PERSONA_SELF,
+            logical_id="fact",
+            version=1,
+            written_at=datetime.now(UTC),
+            superseded_by="new",
+        ),
+    )
+    backend.upsert(persona_id="p", store_kind="episodic", chunks=[old])
+
+    def search() -> list[PersonaChunk]:
+        found = backend.query(persona_id="p", store_kind="episodic", text="q", top_k=10)
+        return [c.model_copy(update={"distance": round(c.distance or 0.0, 5)}) for c in found]
+
+    everything = {c.id: c for c in search()}
+    assert everything["old"].provenance is not None
+    real = backend._collection
+    monkeypatch.setattr(backend, "_collection", lambda *a: _Skipping(real(*a), "old", "near"))
+    assert {c.id: c for c in search()} == everything
+
+
+_OTHER_PROCESS = """
+import sys
+import chromadb
+[made] = chromadb.PersistentClient(path=sys.argv[1]).list_collections()
+now = "2026-01-01T00:00:00+00:00"
+made.upsert(ids=["theirs"], documents=["middle"], embeddings=[[1.0, 1.0]],
+            metadatas=[{"content_hash": "", "created_at": now, "side": "a"}])
+"""
+
+
+def test_rows_another_process_wrote_are_found_and_break_nothing(
+    backend: ChromaBackend, tmp_path: Path
+) -> None:
+    # The connectors can run as their own process on the same folder.
+    before = _search(backend, 10)
+    subprocess.run([sys.executable, "-c", _OTHER_PROCESS, str(tmp_path)], check=True, timeout=120)  # noqa: S603
+    after = _search(backend, 10)
+    assert set(after) == {*before, ("theirs", dict(before)["middle"])}
+    assert [d for _, d in after] == sorted(d for _, d in after)
+
+
 def test_a_full_answer_reads_nothing_more(
     backend: ChromaBackend, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def never(*_: Any) -> None:  # noqa: ANN401
         pytest.fail("the search was already complete")
 
-    monkeypatch.setattr("persona.stores.chroma._skipped_by_the_index", never)
+    monkeypatch.setattr(ChromaBackend, "_skipped_by_the_index", never)
     assert [i for i, _ in _search(backend, 2)] == ["near", "middle"]
+    # Asked for more than one search may bring, the answer is full at that limit.
+    monkeypatch.setattr("persona.stores.chroma.CHROMA_QUERY_BATCH_CAP", 2)
+    assert [i for i, _ in _search(backend, 3)] == ["near", "middle"]
+
+
+def test_a_vector_without_a_direction_is_near_to_nothing() -> None:
+    assert _cosine_distance([0.0, 0.0], [1.0, 0.0]) == 1.0
