@@ -335,6 +335,10 @@ Per-spec entries are added by the close-out phase of each spec.
   is off by default, so nothing was lost.
 - **A long persona name stays inside its Message button** on the persona page; it ends in dots
   instead of running over the edge.
+- **Self-hosted: a search no longer leaves out a stored memory now and then.** The local vector
+  index is approximate and skipped a row in about one of 300 searches, even with only five
+  stored. What a short answer left out is now read directly. A search also works when the
+  connectors, running as their own process, have added or deleted memories in the meantime.
 - **The same turn saved twice in the same moment from Claude is stored once, without an error.**
   One of the two calls could answer "Something went wrong on our side" although the turn was saved.
 - **A message with a very long run of spaces is read in one pass.** Three patterns (a clear yes, a
