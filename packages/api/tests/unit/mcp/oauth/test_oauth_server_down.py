@@ -16,11 +16,16 @@ from persona_api.config import APIConfig
 from persona_api.errors import MCPOAuthProviderError, MCPOAuthUnavailableError
 from persona_api.mcp.oauth import service
 from persona_api.mcp.oauth.discovery import discover_authorization_server
+from pydantic import SecretStr
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-_CONFIG = APIConfig(mcp_oauth_redirect_base_url="https://api.example")
+_CONFIG = APIConfig(
+    mcp_oauth_redirect_base_url="https://api.example",
+    mcp_oauth_github_client_id="cid",
+    mcp_oauth_github_client_secret=SecretStr("not-a-real-secret"),
+)
 
 
 def _server(name: str) -> dict[str, Any]:
@@ -82,6 +87,29 @@ def _metadata_down(request: httpx.Request) -> httpx.Response:
     return _healthy(request) if request.url.path == "/mcp" else _timeout(request)
 
 
+def _too_many_requests(_request: httpx.Request) -> httpx.Response:
+    return httpx.Response(429)
+
+
+def _maintenance_page(_request: httpx.Request) -> httpx.Response:
+    return httpx.Response(302, headers={"Location": "https://status.example/"})
+
+
+def _refused(_request: httpx.Request) -> httpx.Response:
+    return httpx.Response(400, json={"error": "invalid_grant"})
+
+
+def _unauthorized(_request: httpx.Request) -> httpx.Response:
+    return httpx.Response(401, json={"error": "invalid_client"})
+
+
+def _at_the_token_address(
+    answer: Callable[[httpx.Request], httpx.Response],
+) -> Callable[[httpx.Request], httpx.Response]:
+    """A server whose lookup works and whose token address gives ``answer``."""
+    return lambda request: answer(request) if request.method == "POST" else _healthy(request)
+
+
 def _no_longer_protected(_request: httpx.Request) -> httpx.Response:
     return httpx.Response(200)
 
@@ -121,7 +149,20 @@ async def _refresh() -> None:
     )
 
 
-@pytest.mark.parametrize("down", [_timeout, _bad_gateway, _metadata_down])
+@pytest.mark.parametrize(
+    "down",
+    [
+        _timeout,
+        _bad_gateway,
+        _too_many_requests,
+        _maintenance_page,
+        _metadata_down,
+        _at_the_token_address(_timeout),
+        _at_the_token_address(_bad_gateway),
+        _at_the_token_address(_too_many_requests),
+        _at_the_token_address(_maintenance_page),
+    ],
+)
 @pytest.mark.asyncio
 async def test_a_server_that_is_down_keeps_its_tokens_and_the_others_refresh(
     wire: Callable[..., _Store], down: Callable[[httpx.Request], httpx.Response]
@@ -129,6 +170,30 @@ async def test_a_server_that_is_down_keeps_its_tokens_and_the_others_refresh(
     store = wire(down=down, healthy=_healthy)
     await _refresh()
     assert store.cleared == []
+    assert store.rotated == ["healthy"]
+
+
+@pytest.mark.parametrize("down", [_timeout, _bad_gateway, _too_many_requests])
+@pytest.mark.asyncio
+async def test_a_github_outage_keeps_the_tokens(
+    wire: Callable[..., _Store], down: Callable[[httpx.Request], httpx.Response]
+) -> None:
+    """GitHub has no lookup before the token request, so its outage shows there first."""
+    store = wire(github=down)
+    store.servers["github"]["oauth_provider"] = "github"
+    await _refresh()
+    assert store.cleared == []
+
+
+@pytest.mark.parametrize("answer", [_refused, _unauthorized])
+@pytest.mark.asyncio
+async def test_a_refused_refresh_token_still_drops_the_connection(
+    wire: Callable[..., _Store], answer: Callable[[httpx.Request], httpx.Response]
+) -> None:
+    """Also the end of a refresh token that was spent while the server went down (R8-D-5)."""
+    store = wire(refusing=_at_the_token_address(answer), healthy=_healthy)
+    await _refresh()
+    assert store.cleared == ["refusing"]
     assert store.rotated == ["healthy"]
 
 

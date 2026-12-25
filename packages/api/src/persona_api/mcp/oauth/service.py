@@ -241,11 +241,11 @@ async def refresh_persona_oauth_servers(
 
     Runs ahead of ``_build_byo_mcp_clients`` in the runtime factory. For each of the
     persona's enabled oauth servers whose access token is within the refresh leeway
-    and which holds a refresh token, refresh + rotate + persist atomically. A hard
-    failure clears the server's tokens (fail-closed → not connected + reconnect
-    prompt), never a stale/partial write. A sign-in server that is down before the
-    refresh token was sent is no such failure: the tokens stay. Best-effort: one server's
-    failure never blocks the others or the toolbox build.
+    and which holds a refresh token, refresh + rotate + persist atomically. A refusal
+    clears the server's tokens (fail-closed → not connected + reconnect prompt), never a
+    stale/partial write. A sign-in server that is down refuses nothing: the tokens stay,
+    and if the refresh token was spent after all, the next try is refused. Best-effort: one
+    server's failure never blocks the others or the toolbox build.
     """
     servers = mcp_store.oauth_servers_for_persona(
         rls_engine=rls_engine, config=config, persona_id=persona_id
@@ -320,11 +320,12 @@ async def _refresh_one(*, rls_engine: Engine, config: APIConfig, server: dict[st
                 resource=resource,
             )
     except MCPOAuthUnavailableError:
-        # The refresh token was not sent, so it is not spent: keep the tokens and go on.
+        # Nobody refused the refresh token. If it was spent all the same (the answer got
+        # lost), the next try gets a 400 and the tokens are cleared then.
         _log.warning("mcp oauth sign-in server is down; tokens kept, refresh skipped")
         return
     except MCPOAuthError:
-        # Fail-closed: the rotating refresh token is spent + the exchange failed →
+        # Fail-closed: the server refused the refresh token, so it is spent or revoked →
         # drop to not-connected so the user re-authorizes (never a silent stale token).
         _log.warning("mcp oauth refresh failed; dropping server to not-connected")
         mcp_store.clear_oauth_tokens(rls_engine=rls_engine, server_id=server_id)

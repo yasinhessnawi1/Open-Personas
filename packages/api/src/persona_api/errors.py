@@ -519,11 +519,12 @@ class MCPOAuthProviderError(MCPOAuthError):
 
 
 class MCPOAuthUnavailableError(MCPOAuthProviderError):
-    """The sign-in server could not be reached, or answered 5xx, while being looked up.
+    """The sign-in server could not be reached, or cannot serve now (5xx, 429, a redirect).
 
-    It said nothing about the user's connection, and no refresh token was sent, so the
-    stored tokens are still good: a refresh keeps them and tries again later instead of
-    dropping the server to not-connected. Everywhere else it is an ordinary provider error.
+    It said nothing about the user's connection, so a refresh keeps the stored tokens and
+    tries again later instead of dropping the server to not-connected. If the refresh token
+    was spent after all, the next try is refused and the tokens are dropped then. Everywhere
+    else it is an ordinary provider error.
     """
 
 

@@ -17,7 +17,7 @@ Security: every discovered URL is run through the N1/N4 **SSRF gate**
 able to point discovery at an internal/metadata address. All endpoints must be HTTPS.
 DCR registers ONLY our fixed callback (research §3.4: unrestricted DCR redirect_uri =
 code exfiltration). Any failure is fail-closed → :class:`MCPOAuthProviderError`; a server
-that could not be reached or answered 5xx is its subclass
+that could not be reached or cannot serve now (5xx, 429, a redirect) is its subclass
 :class:`~persona_api.errors.MCPOAuthUnavailableError`, so a refresh can keep the tokens.
 """
 
@@ -32,6 +32,7 @@ from persona.errors import MCPUrlNotAllowedError
 from persona.tools.mcp.ssrf import assert_url_allowed
 
 from persona_api.errors import MCPOAuthProviderError, MCPOAuthUnavailableError
+from persona_api.mcp.oauth.flow import is_unavailable
 
 __all__ = ["DiscoveredAS", "discover_authorization_server", "register_client"]
 
@@ -78,7 +79,7 @@ async def _get(http_client: httpx.AsyncClient, url: str) -> httpx.Response:
         raise MCPOAuthUnavailableError(
             "oauth server unreachable", context={"reason": "discovery_transport"}
         ) from exc
-    if resp.status_code >= 500:
+    if is_unavailable(resp.status_code):
         raise MCPOAuthUnavailableError(
             "oauth server unavailable", context={"reason": "discovery_server_error"}
         )
@@ -112,7 +113,8 @@ async def discover_authorization_server(
     Raises:
         MCPOAuthProviderError: the server is not OAuth-protected / does not advertise
             the required metadata, or a discovered URL is unsafe.
-        MCPOAuthUnavailableError: a server in the chain is down (unreachable or 5xx).
+        MCPOAuthUnavailableError: a server in the chain is down (unreachable, or it
+            cannot serve now).
     """
     # 1. Probe unauthenticated → expect 401 + WWW-Authenticate(resource_metadata=…).
     probe = await _get(http_client, mcp_url)
