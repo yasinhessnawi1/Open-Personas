@@ -27,10 +27,11 @@ from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from persona.documents.errors import DocumentTooLongError, UnsupportedFormatError
+
 # Runtime ref required: Pydantic v2 introspects ``sections`` field at validation
 # time so DocumentSection must be importable at runtime, not just for typing.
-from persona.documents.chunker import DocumentSection  # noqa: TC001
-from persona.documents.errors import UnsupportedFormatError
+from persona.schema.documents import DocumentSection  # noqa: TC001
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -42,10 +43,22 @@ __all__ = [
     "FLAG_NO_TEXT_LAYER",
     "FLAG_PARTIAL_EXTRACTION",
     "FLAG_ROW_CAP_TRUNCATED",
+    "MAX_DOCUMENT_CHARS",
+    "MAX_DOCUMENT_SECTIONS",
     "ParseResult",
     "SUPPORTED_EXTENSIONS",
+    "check_text_size",
     "parse_document",
 ]
+
+#: The most text one document may hold. Far more than
+#: :data:`persona.documents.ingest.MAX_DOCUMENT_TOKENS` in any language: it only keeps the
+#: work of a parser bounded until the tokens are counted.
+MAX_DOCUMENT_CHARS: int = 2_000_000
+
+#: The most sections one document may have. Each becomes at least one chunk, and the index
+#: of a chunk has four digits.
+MAX_DOCUMENT_SECTIONS: int = 9_000
 
 #: Flag set when extraction succeeded but produced less than the source
 #: file's apparent content (e.g. a docx with one unreadable table; a PDF
@@ -191,6 +204,8 @@ def parse_document(path: Path) -> ParseResult:
             (e.g. ``.pdf`` without ``[documents]``).
         CorruptDocumentError: The file can't be parsed (corrupt / empty /
             encrypted), per criterion #8.
+        DocumentTooLongError: The file holds more than :data:`MAX_DOCUMENT_CHARS`,
+            :data:`MAX_DOCUMENT_SECTIONS` or a limit of its format.
     """
     extension = path.suffix.lower()
     if extension not in _DISPATCH_TABLE:
@@ -202,8 +217,23 @@ def parse_document(path: Path) -> ParseResult:
             },
         )
     module_name, function_name = _DISPATCH_TABLE[extension]
-    parser_fn = _load_parser(module_name, function_name)
-    return parser_fn(path)
+    result = _load_parser(module_name, function_name)(path)
+    check_text_size(sum(len(s.text) for s in result.sections), sections=len(result.sections))
+    return result
+
+
+def check_text_size(chars: int, *, sections: int = 1) -> None:
+    """Refuse a text that is longer than what is read of one document.
+
+    Raises:
+        DocumentTooLongError: Over :data:`MAX_DOCUMENT_CHARS` or :data:`MAX_DOCUMENT_SECTIONS`.
+    """
+    if chars > MAX_DOCUMENT_CHARS or sections > MAX_DOCUMENT_SECTIONS:
+        raise DocumentTooLongError(
+            "This document holds more text than can be read at once. Split it into smaller "
+            "files and upload each one.",
+            context={"reason": "text"},
+        )
 
 
 def _load_parser(module_name: str, function_name: str) -> Callable[[Path], ParseResult]:

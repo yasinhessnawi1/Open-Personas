@@ -1,10 +1,8 @@
 """Domain exceptions raised by document ingestion (spec 14).
 
-Three leaf subclasses of :class:`persona.errors.PersonaError`, flat under it
-(D-03-1 precedent: introduce an intermediate ``DocumentError`` parent only
-when a fourth subclass lands). All carry the standard
-``context: dict[str, str]`` keyword so log lines + audit events get
-structured data.
+Four leaf subclasses of :class:`DocumentError` (D-03-1 precedent: the parent
+came with the fourth). All carry the standard ``context: dict[str, str]``
+keyword so log lines + audit events get structured data.
 """
 
 from __future__ import annotations
@@ -13,12 +11,18 @@ from persona.errors import PersonaError
 
 __all__ = [
     "CorruptDocumentError",
+    "DocumentError",
+    "DocumentTooLongError",
     "MissingDependencyError",
     "UnsupportedFormatError",
 ]
 
 
-class UnsupportedFormatError(PersonaError):
+class DocumentError(PersonaError):
+    """A document could not be read. Raised only as one of its subclasses."""
+
+
+class UnsupportedFormatError(DocumentError):
     """Raised when an upload's format is not in the supported list.
 
     The supported formats are PDF / docx / xlsx / csv / txt / md / source
@@ -40,7 +44,7 @@ class UnsupportedFormatError(PersonaError):
     """
 
 
-class CorruptDocumentError(PersonaError):
+class CorruptDocumentError(DocumentError):
     """Raised when a supported-format file cannot be parsed at all.
 
     The §6 fail-safe convention is *partial extraction + a flag*, NOT raise —
@@ -69,7 +73,17 @@ class CorruptDocumentError(PersonaError):
     """
 
 
-class MissingDependencyError(PersonaError):
+class DocumentTooLongError(DocumentError):
+    """Raised when a document holds more than is read of one document.
+
+    ``message`` is for the person: it says what to do. ``context["reason"]`` says which
+    limit it was: ``"text"``, ``"cells"`` (of a spreadsheet), ``"unpacked_size"`` (of a docx
+    or xlsx, which are zip files), ``"scanned_pages"`` (with ``pages`` and ``max_pages``) or
+    ``"effort"`` (it took too much time or memory).
+    """
+
+
+class MissingDependencyError(DocumentError):
     """Raised when a parser's underlying library isn't installed.
 
     The parser libraries (``pypdf`` / ``pypdfium2`` / ``python-docx`` /

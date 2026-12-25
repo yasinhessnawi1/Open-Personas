@@ -70,6 +70,7 @@ from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
+from persona.documents.errors import DocumentTooLongError
 from persona.documents.ingest import IngestStrategy, ingest_document
 from persona.documents.parsers import SUPPORTED_EXTENSIONS, parse_document
 from persona.errors import SandboxViolationError
@@ -82,7 +83,7 @@ from persona.tools._sandbox import (
 )
 from pydantic import BaseModel, ConfigDict, Field
 
-from persona_api.errors import DocumentReadError, DocumentTooLongError
+from persona_api.errors import DocumentReadError
 from persona_api.services.artifact_metadata import (
     SIDECAR_SUFFIX,
     WorkspaceArtifactMetadata,
@@ -225,7 +226,8 @@ def upload(
         CorruptDocumentError: Parser couldn't read the file.
         MissingDependencyError: A parser library isn't installed
             (for the ``[documents]`` extra interim state).
-        DocumentTooLongError: A scanned PDF with more than
+        DocumentTooLongError: The document holds more than is read of one
+            document, or it is a scanned PDF with more than
             :data:`MAX_SCANNED_PAGES` pages. Nothing of it is stored.
     """
     # The name is a name, never a path: only its last part is kept (``upload_name``).
@@ -848,7 +850,11 @@ def _rasterise_and_persist_pages(
                 raise DocumentTooLongError(
                     f"This scanned PDF has {page_count} pages. A scanned PDF can have at most "
                     f"{MAX_SCANNED_PAGES}. Split it into smaller files and upload each one.",
-                    context={"pages": str(page_count), "max_pages": str(MAX_SCANNED_PAGES)},
+                    context={
+                        "reason": "scanned_pages",
+                        "pages": str(page_count),
+                        "max_pages": str(MAX_SCANNED_PAGES),
+                    },
                 )
             for page_index in range(page_count):
                 page = pdf[page_index]

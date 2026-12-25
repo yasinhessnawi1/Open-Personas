@@ -50,7 +50,6 @@ __all__ = [
     "ChainHeadsConflictError",
     "CommunitySchemaUpgradeError",
     "DocumentReadError",
-    "DocumentTooLongError",
     "ApprovalPendingError",
     "ConcurrencyCappedError",
     "LegGateMissingTaskError",
@@ -166,10 +165,6 @@ class DocumentReadError(PersonaError):
     and the user, as if it had been read. ``context["reason"]`` is one of
     ``not_found``, ``storage_error`` or ``unreadable``.
     """
-
-
-class DocumentTooLongError(PersonaError):
-    """A scanned PDF has more pages than are rendered; ``message`` is for the person."""
 
 
 class CommunityDbError(PersonaError):

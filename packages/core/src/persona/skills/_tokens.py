@@ -35,9 +35,10 @@ def count_tokens(text: str) -> int:
     effects; thread-safe (the encoder is stateless).
 
     Args:
-        text: The string to tokenise. Empty string returns ``0``.
+        text: The string to tokenise. Empty string returns ``0``. The name of a special
+            token in it, such as ``<|endoftext|>``, is counted as the text it is.
 
     Returns:
         The number of tokens.
     """
-    return len(_ENCODER.encode(text))
+    return len(_ENCODER.encode(text, disallowed_special=()))

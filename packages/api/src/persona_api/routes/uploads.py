@@ -41,6 +41,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Uplo
 from fastapi.responses import Response
 from persona.documents.errors import (
     CorruptDocumentError,
+    DocumentTooLongError,
     MissingDependencyError,
     UnsupportedFormatError,
 )
@@ -48,7 +49,7 @@ from persona.documents.parsers import SUPPORTED_EXTENSIONS
 from persona.errors import PersonaError, PersonaNotFoundError
 
 from persona_api.auth import AuthenticatedUser, get_current_user
-from persona_api.errors import ConversationNotFoundError, DocumentTooLongError
+from persona_api.errors import ConversationNotFoundError
 from persona_api.middleware.rate_limit import rate_limit
 from persona_api.routes._params import PersonaIdPath
 from persona_api.services import (

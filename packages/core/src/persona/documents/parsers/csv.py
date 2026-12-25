@@ -20,13 +20,13 @@ import io
 import os
 from typing import TYPE_CHECKING
 
-from persona.documents.chunker import DocumentSection
 from persona.documents.errors import CorruptDocumentError
 from persona.documents.parsers import (
     FLAG_CORRUPT,
     FLAG_ROW_CAP_TRUNCATED,
     ParseResult,
 )
+from persona.schema.documents import DocumentSection
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -111,6 +111,7 @@ def parse_csv(path: Path) -> ParseResult:
     except UnicodeDecodeError:
         text_strict_failed = True
         text = raw_bytes.decode("utf-8", errors="replace")
+    text = text.replace("\x00", "")  # Postgres cannot store NUL in a text
 
     if not text.strip():
         raise CorruptDocumentError(

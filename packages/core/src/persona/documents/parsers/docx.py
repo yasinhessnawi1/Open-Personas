@@ -37,12 +37,14 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from persona.documents.chunker import DocumentSection
+from persona.documents.archive_guard import check_archive
 from persona.documents.errors import (
     CorruptDocumentError,
+    DocumentError,
     MissingDependencyError,
 )
 from persona.documents.parsers import ParseResult
+from persona.schema.documents import DocumentSection
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -79,8 +81,9 @@ def parse_docx(path: Path) -> ParseResult:
         MissingDependencyError: ``python-docx`` is not installed (the
             ``[documents]`` extra hasn't been opted into).
         CorruptDocumentError: The file isn't a valid docx (caught from
-            ``python-docx``'s ``PackageNotFoundError``) or extraction
-            yielded no text (criterion #8).
+            :mod:`zipfile` or ``python-docx``) or extraction yielded no
+            text (criterion #8).
+        DocumentTooLongError: It unpacks to more than an ordinary docx.
     """
     docx = _import_docx()
     size_bytes = path.stat().st_size
@@ -93,17 +96,21 @@ def parse_docx(path: Path) -> ParseResult:
         )
 
     try:
-        document = docx.Document(str(path))
+        # An open file, not the path: a library that fails halfway keeps the file it opened
+        # itself open, and Windows cannot delete an open file.
+        with path.open("rb") as handle:
+            check_archive(handle, document_format="docx", filename=filename)
+            sections = _extract_sections(docx.Document(handle))
+    except (DocumentError, MemoryError):
+        raise
     except Exception as exc:  # noqa: BLE001 — adapter-boundary catch per §1
         # python-docx raises PackageNotFoundError from a non-stdlib subclass
         # hierarchy; catch broadly and discriminate by the message.
         reason = _classify_open_failure(exc)
         raise CorruptDocumentError(
-            "could not open docx",
+            "could not read docx",
             context={"format": "docx", "reason": reason, "filename": filename},
         ) from exc
-
-    sections = _extract_sections(document)
 
     if not sections or not any(s.text.strip() for s in sections):
         raise CorruptDocumentError(

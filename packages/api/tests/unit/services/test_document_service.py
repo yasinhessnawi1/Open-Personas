@@ -15,11 +15,12 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from persona.documents.errors import (
     CorruptDocumentError,
+    DocumentTooLongError,
     UnsupportedFormatError,
 )
 from persona.documents.ingest import IngestStrategy
 from persona.stores.document_store import DocumentStore
-from persona_api.errors import DocumentReadError, DocumentTooLongError
+from persona_api.errors import DocumentReadError
 from persona_api.services import document_service
 from persona_api.services.document_service import (
     DOCUMENT_DIR_NAME,

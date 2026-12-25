@@ -48,7 +48,6 @@ from __future__ import annotations
 import os
 from typing import TYPE_CHECKING, Any
 
-from persona.documents.chunker import DocumentSection
 from persona.documents.errors import (
     CorruptDocumentError,
     MissingDependencyError,
@@ -58,6 +57,7 @@ from persona.documents.parsers import (
     FLAG_PARTIAL_EXTRACTION,
     ParseResult,
 )
+from persona.schema.documents import DocumentSection
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -200,6 +200,16 @@ def _classify_open_failure(exc: BaseException) -> str:
     return "unknown"
 
 
+def _storable(text: str) -> str:
+    """``text`` as UTF-8 and Postgres can store it.
+
+    The fonts of a PDF say which characters its glyphs are. They can name NUL, and one half
+    of a character that has two; halves that belong together become their character.
+    """
+    joined = text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+    return joined.replace("\x00", "")
+
+
 def _extract_pages(reader: Any) -> tuple[list[DocumentSection], int, int]:  # noqa: ANN401
     """Extract text from each page.
 
@@ -219,7 +229,7 @@ def _extract_pages(reader: Any) -> tuple[list[DocumentSection], int, int]:  # no
         except Exception:  # noqa: BLE001 — adapter-boundary catch
             page_text = ""
             error_count += 1
-        cleaned = page_text.strip()
+        cleaned = _storable(page_text).strip()
         total_chars += len(cleaned)
         if cleaned:
             sections.append(DocumentSection(text=cleaned, page=page_index))

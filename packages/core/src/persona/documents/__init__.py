@@ -16,12 +16,16 @@ from __future__ import annotations
 
 from persona.documents.errors import (
     CorruptDocumentError,
+    DocumentError,
+    DocumentTooLongError,
     MissingDependencyError,
     UnsupportedFormatError,
 )
 
 __all__ = [
     "CorruptDocumentError",
+    "DocumentError",
+    "DocumentTooLongError",
     "MissingDependencyError",
     "UnsupportedFormatError",
 ]
