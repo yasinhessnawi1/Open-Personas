@@ -25,7 +25,7 @@ from persona_runtime.task_origination.reschedule import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
     from datetime import datetime
 
     from persona.backends.protocol import ChatBackend
@@ -35,15 +35,15 @@ __all__ = ["RESCHEDULE_PROMPT_VERSION", "ModelRescheduleInterpreter"]
 
 _logger = get_logger("runtime.task_origination")
 
-RESCHEDULE_PROMPT_VERSION = "a8-reschedule-v1"
+RESCHEDULE_PROMPT_VERSION = "a8-reschedule-v2"
 
 _SYSTEM_PROMPT = """\
 The user is talking to their assistant, which runs one or more STANDING tasks on a schedule. \
 Decide whether this message asks to RESCHEDULE one of those tasks — change when/how often it runs, \
 or skip its next run — and if so, which task and the new cadence.
 
-You are given the user's ACTIVE tasks, each with an id and a short goal. Match the user's words to \
-a task's goal.
+You are given the user's ACTIVE tasks, each with an id, a short goal and the current local time \
+where it runs. Match the user's words to a task's goal.
 
 Rules:
 - Only act when the user clearly wants to retime/rerule a running task ("move the morning brief to \
@@ -53,8 +53,10 @@ ordinary chat is NOT a reschedule — return {"match": "none"}.
 "candidate_ids": ["<id>", "<id>"]} — never guess one.
 - On a single confident match, return {"match": "one", "task_id": "<listed id>", and ONE of:
   "recurrence_rrule": "<RFC-5545 RRULE, e.g. FREQ=WEEKLY;BYDAY=MO;BYHOUR=9;BYMINUTE=0>" for a \
-recurring cadence, OR "one_time_at": "<ISO-8601 instant>" for a one-off, OR "skip_next": true to \
-suppress just the next run}.
+recurring cadence, OR "one_time_at": "<ISO-8601 local datetime, with no offset and no Z>" for a \
+one-off, OR "skip_next": true to suppress just the next run}.
+- Times are local. Count a moment like "tomorrow at 9" from the local time given with the matched \
+task, and take a time with no date as the next one to come.
 - The task_id / candidate_ids MUST be ids from the list. When unsure, return {"match": "none"}.
 
 Reply with ONLY a JSON object, no prose.
@@ -68,8 +70,17 @@ _NOT_FOUND = RescheduleResolution(kind=RescheduleResolutionKind.NOT_FOUND)
 class ModelRescheduleInterpreter:
     """A :class:`RescheduleInterpreter` over a chat backend (mockable; conservative)."""
 
-    def __init__(self, *, backend: ChatBackend) -> None:
+    def __init__(
+        self, *, backend: ChatBackend, timezone_provider: Callable[[str], str] | None = None
+    ) -> None:
+        """Wire the model and the zone a change of one task is read in.
+
+        ``timezone_provider`` takes a task id. It is the one the loop asks for the echo, so the
+        "tomorrow at 9" the model counts and the moment the user is asked about are in one zone.
+        UTC when it is not wired, as in the loop.
+        """
         self._backend = backend
+        self._timezone_provider = timezone_provider
 
     async def interpret(
         self, message: str, active_tasks: Sequence[TaskSummary]
@@ -83,7 +94,10 @@ class ModelRescheduleInterpreter:
             return _NOT_FOUND
         by_id = {t.task_id: t for t in active_tasks}
         now = self._now()
-        listing = "\n".join(f"- id={t.task_id}: {t.goal}" for t in active_tasks)
+        listing = "\n".join(
+            f"- id={t.task_id}: {t.goal} (local time there: {self._local_time(t.task_id, now)})"
+            for t in active_tasks
+        )
         user = f'Active tasks:\n{listing}\n\nUser message:\n"{message}"\n\nReply with the JSON.'
         messages = [
             ConversationMessage(role="system", content=_SYSTEM_PROMPT, created_at=now),
@@ -97,6 +111,19 @@ class ModelRescheduleInterpreter:
         from datetime import UTC, datetime
 
         return datetime.now(UTC)
+
+    def _local_time(self, task_id: str, now: datetime) -> str:
+        """``now`` where ``task_id`` runs, e.g. "Monday 2026-07-06T14:00 Europe/Oslo"."""
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+        name = self._timezone_provider(task_id) if self._timezone_provider else "UTC"
+        try:
+            zone = ZoneInfo(name)
+        except (ZoneInfoNotFoundError, ValueError):
+            # The echo declines an unknown zone; the prompt only needs a time to count from.
+            name, zone = "UTC", ZoneInfo("UTC")
+        local = now.astimezone(zone)
+        return f"{local:%A} {local.replace(tzinfo=None).isoformat(timespec='minutes')} {name}"
 
     def _parse(self, text: str, by_id: dict[str, TaskSummary]) -> RescheduleResolution:
         """Parse conservatively — any doubt resolves to NOT_FOUND; multi-match to AMBIGUOUS."""

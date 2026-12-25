@@ -15,7 +15,7 @@ from persona_api.auth import AuthenticatedUser, get_current_user
 from persona_api.jobs.queue import JobQueue
 from persona_api.middleware.rate_limit import rate_limit
 from persona_api.routes._params import PersonaIdPath
-from persona_api.routes._runtime_guard import require_runtime_wired
+from persona_api.routes._runtime_guard import require_runtime_wired, task_leg_gate
 from persona_api.schemas import (
     RespondToRunRequest,
     RunListResponse,
@@ -28,6 +28,7 @@ from persona_api.services import (
     run_service,
     task_control_service,
     work_dispatch_service,
+    worker_gate,
 )
 from persona_api.tasks.store import TaskStore
 
@@ -61,6 +62,8 @@ async def start_run(
     # clean 503 before a task is created that no leg could ever run (R1-D-2).
     require_runtime_wired(request, "build_agentic_loop")
     engine = request.app.state.rls_engine
+    # R9-469: SQLite has no worker, so the task would stand at "Starting" for ever.
+    worker_gate.require_worker_database(engine, worker_gate.TASK_LEG_WORK)
     dispatched = work_dispatch_service.dispatch_ad_hoc(
         rls_engine=engine,
         queue=JobQueue(engine),
@@ -73,6 +76,7 @@ async def start_run(
             ContractAttachment(ref=a.ref, filename=a.filename, media_type=a.media_type)
             for a in body.attachments
         ],
+        worker_gate=task_leg_gate(request),
     )
     audit_service.record(
         engine=engine,

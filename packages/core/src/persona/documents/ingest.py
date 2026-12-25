@@ -2,7 +2,7 @@
 
 The decision function that bridges the parsers (T06–T11) → the chunker
 (T05) → the DocumentStore (T03). On upload, a document goes through one
-of three paths:
+of two paths:
 
 - **Whole-inject** (small docs, under D-14-1's token threshold). Returns
   the full text for the API service (T13) to attach to the conversation
@@ -15,12 +15,8 @@ of three paths:
   (under ``store_kind="document"``, scope=`conversation_id`); the prompt
   builder retrieves chunks per turn (T15) above-episodic-when-retrieved
   (D-14-5).
-- **Vision-handoff-required** (scanned PDFs — parse_result.needs_vision_handoff).
-  The ingest layer does NOT chunk-and-embed (the document has no text to
-  chunk); the API service (T13) reads the strategy and returns a clean
-  422 *"vision_handoff_required"* response (interim until T21 lands the
-  actual vision handoff per the user's T10 framing note + Spec 13
-  fail-loud discipline).
+
+A scanned PDF never gets here: the parser refuses it, because it has no text.
 
 D-14-1 (the 3000-token threshold) + env override
 ``PERSONA_DOC_INJECT_THRESHOLD`` lets operators tune for tighter contexts
@@ -51,6 +47,7 @@ from persona.documents.chunker import (
     DEFAULT_OVERLAP_TOKENS,
     chunk_document,
 )
+from persona.documents.errors import CorruptDocumentError, DocumentTooLongError
 from persona.skills import count_tokens
 
 if TYPE_CHECKING:
@@ -62,6 +59,7 @@ __all__ = [
     "INJECT_THRESHOLD_ENV_VAR",
     "INJECT_THRESHOLD_MAX",
     "INJECT_THRESHOLD_MIN",
+    "MAX_DOCUMENT_TOKENS",
     "IngestResult",
     "IngestStrategy",
     "ingest_document",
@@ -85,21 +83,20 @@ INJECT_THRESHOLD_MIN: int = 100
 #: window; allow up to half for whole-injection.
 INJECT_THRESHOLD_MAX: int = 32_000
 
+#: The longest document that is ingested, about 150,000 words. Embedding is the slowest part
+#: of an upload and grows with this number, so it bounds the work of one file.
+MAX_DOCUMENT_TOKENS: int = 200_000
+
 
 class IngestStrategy(StrEnum):
     """The ingestion paths a document can take.
 
-    ``VISION_HANDOFF_REQUIRED`` is what :func:`ingest_document` returns when
-    the parser sets ``needs_vision_handoff=True`` — the caller (T13's
-    :func:`persona_api.services.document_service.upload`) detects this and
-    performs the actual rasterisation + ImageContent creation (T21). The
-    caller-side outcome ``VISION_HANDOFF`` records the completed handoff
-    on the persisted :class:`DocumentRef`.
+    ``VISION_HANDOFF`` is no longer taken: it marks a scanned PDF that an earlier
+    version stored, which can still be listed and removed.
     """
 
     WHOLE_INJECT = "whole_inject"
     RETRIEVAL = "retrieval"
-    VISION_HANDOFF_REQUIRED = "vision_handoff_required"
     VISION_HANDOFF = "vision_handoff"
 
 
@@ -113,9 +110,6 @@ class IngestResult(BaseModel):
     - ``RETRIEVAL`` → no further action (chunks already written to
       :class:`~persona.stores.document_store.DocumentStore`); prompt-
       builder T15 queries per turn.
-    - ``VISION_HANDOFF_REQUIRED`` → return 422
-      ``"vision_handoff_required"`` to the user (interim until T21
-      wires the real vision handoff).
 
     :attr:`token_count` is the cl100k_base estimate of the full document
     text. Used for the synopsis (T16) when the parser didn't report a
@@ -190,18 +184,27 @@ def ingest_document(
     Returns:
         :class:`IngestResult` carrying the chosen strategy + outcome data
         for T13 to act on.
-    """
-    # Vision-handoff short-circuit (D-14-1 + the user's T10/T13 framing).
-    # The document has no text to chunk; T13 reads this and returns 422.
-    if parse_result.needs_vision_handoff:
-        return IngestResult(
-            strategy=IngestStrategy.VISION_HANDOFF_REQUIRED,
-            doc_ref=doc_ref,
-            token_count=0,
-        )
 
+    Raises:
+        DocumentTooLongError: More than :data:`MAX_DOCUMENT_TOKENS`. Nothing is written.
+        CorruptDocumentError: The tokenizer cannot read the text. Nothing is written.
+    """
     full_text = parse_result.full_text
-    token_count = count_tokens(full_text) if full_text else 0
+    try:
+        token_count = count_tokens(full_text) if full_text else 0
+    except ValueError as exc:
+        # It gives up on a run of about a million spaces.
+        raise CorruptDocumentError(
+            "the text cannot be split into tokens",
+            context={"format": document_format, "reason": "unreadable", "filename": title},
+        ) from exc
+    if token_count > MAX_DOCUMENT_TOKENS:
+        raise DocumentTooLongError(
+            "This document holds more text than can be read at once: at most about "
+            f"{MAX_DOCUMENT_TOKENS * 3 // 4:,} words. Split it into smaller files and upload "
+            "each one.",
+            context={"reason": "text"},
+        )
 
     if token_count == 0:
         # No usable text — the parsers raise CorruptDocumentError before

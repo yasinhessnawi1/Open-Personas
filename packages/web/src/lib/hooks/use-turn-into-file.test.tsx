@@ -21,7 +21,8 @@ vi.mock("@/lib/turn-into-file", () => ({
 }));
 
 const artifactsGetMock = vi.fn();
-vi.mock("@/lib/api/client", () => ({
+vi.mock("@/lib/api/client", async (importActual) => ({
+  ...(await importActual<typeof import("@/lib/api/client")>()),
   createApiClient: () => ({
     GET: (...args: unknown[]) => artifactsGetMock(...args),
   }),
@@ -37,6 +38,7 @@ const toastFns = vi.hoisted(() => ({
 vi.mock("@/components/patterns/toast", () => ({ toast: toastFns }));
 
 import { NotificationProvider } from "@/components/providers/notification-provider";
+import { ApiError, readRateLimit } from "@/lib/api/client";
 import { useTurnIntoFile } from "./use-turn-into-file";
 
 const messages = {
@@ -209,6 +211,28 @@ describe("useTurnIntoFile — R9-050 persistent loading", () => {
     expect(artifactsGetMock.mock.calls.length).toBe(callsAtFailure);
     expect(toastFns.success).not.toHaveBeenCalled();
     expect(toastFns.warning).not.toHaveBeenCalled();
+  });
+
+  it("shows the API's sentence when no worker can run there (R9-469)", async () => {
+    const sentence = "Background work needs a Postgres database.";
+    turnMessageIntoFileMock.mockRejectedValue(
+      new ApiError(
+        503,
+        { error: "background_work_unavailable", detail: sentence },
+        readRateLimit(new Headers()),
+      ),
+    );
+    artifactsGetMock.mockImplementation(emptyArtifacts);
+
+    const { result } = renderTurnIntoFile();
+    await act(async () => {
+      result.current("msg_1", "auto");
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(toastFns.error).toHaveBeenCalledWith(sentence, {
+      id: toastFns.loading.mock.results[0]?.value,
+    });
   });
 
   it("a double-click on the SAME message+format while one is in flight is a no-op (idempotent, matches the backend's own key)", async () => {

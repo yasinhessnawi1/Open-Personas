@@ -94,10 +94,14 @@ export function AttentionActions({
       const result = await act();
       // The server's own sentence when nothing moved (already finished, autonomy paused, a
       // reply that belongs on an approval): honest beats a silent no-op.
-      if (!result.changed) toast.info(result.note || t("actions.noChange"));
-      else toast.success(t(`actions.done.${verb}`));
-      setComposing(false);
-      setReply("");
+      if (result.changed) {
+        toast.success(t(`actions.done.${verb}`));
+        setComposing(false);
+        setReply("");
+      } else {
+        // A refused reply keeps its box and its text, so it can be sent again (R9-363).
+        toast.info(result.note || t("actions.noChange"));
+      }
       onActed();
       refreshSidebar();
     } catch {

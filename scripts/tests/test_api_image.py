@@ -5,7 +5,8 @@ which also installed persona-voice, which at the time could not build on aarch64
 runs on arm64 now, but the api never imports persona_voice (it reaches voice over HTTP),
 so its image still leaves voice out. ``persona-connectors`` depends on ``persona-api`` (C1-D-1), and
 the api hosts the connector transports in process (the I1 fold), so syncing that one
-package installs exactly the api's closure: connectors, api, runtime and core[postgres].
+package installs exactly the api's closure: connectors, api, runtime and
+core[documents,postgres].
 
 Pinned here: the sync line, that its dependency closure in the lock holds no voice
 package and has an aarch64 wheel (or is pure Python) for every native package, the uv
@@ -98,6 +99,12 @@ def test_the_closure_holds_no_voice_package() -> None:
     installed = closure(_lock(), SYNC_PACKAGE)
     assert {"persona-api", "persona-core", "persona-runtime", "torch"} <= installed
     assert not installed & VOICE_ONLY, sorted(installed & VOICE_ONLY)
+
+
+def test_the_closure_holds_the_libraries_that_read_documents() -> None:
+    """Without them the api answers 503 to every PDF, Word and Excel file."""
+    installed = closure(_lock(), SYNC_PACKAGE)
+    assert {"openpyxl", "pypdf", "python-docx"} <= installed
 
 
 def test_every_native_package_in_the_closure_has_an_arm64_wheel() -> None:

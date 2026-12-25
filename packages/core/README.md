@@ -75,6 +75,7 @@ pip install persona-core[local]          # + torch / transformers for local HF i
 pip install persona-core[postgres]       # + psycopg + pgvector for the Postgres backend
 pip install persona-core[sandbox]        # + docker SDK for the LocalDockerSandbox
 pip install persona-core[turbovec]       # + turbovec for the optional quantized graph index
+pip install persona-core[documents]      # + the parsers for uploaded PDF, Word and Excel files
 ```
 
 Python 3.11 or newer, on Linux, macOS or Windows (the `[sandbox]` extra's local

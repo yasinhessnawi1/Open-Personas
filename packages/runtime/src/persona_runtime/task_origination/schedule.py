@@ -14,17 +14,16 @@ and the echo are both pure and testable.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import re
+from datetime import datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from persona.errors import InvalidRecurrenceRuleError
 from persona.schedules import RecurrenceRule, render_human_terms
+from persona.schedules.nextfire import localize_to_utc
 
 from persona_runtime.errors import ScheduleParseError
 from persona_runtime.task_origination.draft import ParsedSchedule
-
-if TYPE_CHECKING:
-    from datetime import datetime
 
 __all__ = [
     "parse_one_time",
@@ -33,7 +32,7 @@ __all__ = [
 ]
 
 
-def _validate_timezone(timezone: str, *, phrase: str) -> ZoneInfo:
+def validate_timezone(timezone: str, *, phrase: str) -> ZoneInfo:
     """Resolve an IANA timezone, or decline honestly (fail-fast, parse-honesty)."""
     try:
         return ZoneInfo(timezone)
@@ -93,6 +92,59 @@ def _with_bound(fields: dict[str, str], base: str) -> str:
     return ";".join(parts)
 
 
+#: What a sub-daily candidate may carry and still be held. ``BYSECOND`` and ``WKST`` change nothing
+#: here: a run is on the minute, and no stride of weeks is made. ``BYMONTH`` and the rarer parts are
+#: left out, so a rule with one is declined: without it, it would run more often than was asked.
+_SUBDAILY_FIELDS = frozenset(
+    {
+        "FREQ", "INTERVAL", "COUNT", "UNTIL", "WKST",
+        "BYDAY", "BYMONTHDAY", "BYHOUR", "BYMINUTE", "BYSECOND",
+    }
+)  # fmt: skip
+_WEEKDAYS = frozenset({"MO", "TU", "WE", "TH", "FR", "SA", "SU"})
+
+
+def _days_base(fields: dict[str, str], *, rrule: str, phrase: str) -> str:
+    """The rule's days as the start of a pinned rule: every day, some weekdays or some dates."""
+    byday, bymonthday = fields.get("BYDAY"), fields.get("BYMONTHDAY")
+    if byday and bymonthday:
+        raise _unrepresentable(rrule, phrase)
+    if byday:
+        if not {day.strip().upper() for day in byday.split(",")} <= _WEEKDAYS:
+            raise _unrepresentable(rrule, phrase)  # "the first Monday" is no part of a day rhythm
+        return f"FREQ=WEEKLY;BYDAY={byday.upper().replace(' ', '')}"
+    if bymonthday:
+        return f"FREQ=MONTHLY;BYMONTHDAY={bymonthday}"
+    return "FREQ=DAILY"
+
+
+def _marks(given: str | None, *, step: int, size: int, rrule: str, phrase: str) -> list[int]:
+    """The hours of a day (or minutes of an hour) that "every ``step``" means within ``given``.
+
+    Nothing given is the whole clock. A list already ``step`` apart is taken as it is, and a run
+    without gaps ("from 9 to 17") is walked from its first mark. Anything else, also a single
+    mark, does not say which rhythm is meant and is declined.
+    """
+    if not given:
+        return list(range(0, size, step))
+    try:
+        marks = [int(mark) for mark in given.split(",")]
+    except ValueError as exc:
+        raise _unrepresentable(rrule, phrase) from exc
+    first = marks[0]
+    # Counted round the clock, so a night ("from 22 to 3") is a run as well.
+    offsets = [(mark - first) % size for mark in marks]
+    in_step = all(offset % step == 0 for offset in offsets)
+    is_run = sorted(offsets) == list(range(len(offsets)))
+    if len(marks) < 2 or not all(0 <= mark < size for mark in marks) or not (in_step or is_run):
+        raise _unrepresentable(rrule, phrase)
+    return sorted({(first + offset) % size for offset in offsets if offset % step == 0})
+
+
+def _csv(marks: list[int]) -> str:
+    return ",".join(str(mark) for mark in marks)
+
+
 def _normalize_subdaily(rrule: str, *, phrase: str) -> str:
     """Rewrite a sub-daily candidate into the pinned-DAILY wall-clock grid (R4, BUG A).
 
@@ -106,9 +158,10 @@ def _normalize_subdaily(rrule: str, *, phrase: str) -> str:
     constructible, and fired by the minute-level tick. A NON-divisor interval (every 45
     minutes, every 7 hours) cannot align to a fixed wall-clock grid and raises
     :class:`ScheduleParseError` naming the nearest cadences that CAN be held — never a
-    silent fallback (parse-honesty). A given ``BYHOUR`` on a MINUTELY candidate is kept
-    (it faithfully restricts the minute grid to those hours). A candidate whose ``FREQ``
-    is already daily-or-slower is returned unchanged.
+    silent fallback (parse-honesty). The days and hours it is limited to ("on weekdays",
+    "from 9 to 17") are kept, on a weekly or monthly rule where there are days; what cannot
+    be kept is declined, because each extra run is paid. A candidate whose ``FREQ`` is
+    already daily-or-slower is returned unchanged.
     """
     fields = _rrule_fields(rrule, phrase=phrase)
     freq = fields.get("FREQ", "").upper()
@@ -116,29 +169,59 @@ def _normalize_subdaily(rrule: str, *, phrase: str) -> str:
         return rrule
     if freq == "SECONDLY":
         raise _unrepresentable(rrule, phrase, _MINUTE_ALTERNATIVE)
+    if not fields.keys() <= _SUBDAILY_FIELDS:
+        raise _unrepresentable(rrule, phrase)
     interval = _interval_of(fields, rrule=rrule, phrase=phrase)
+    days = _days_base(fields, rrule=rrule, phrase=phrase)
+    byhour, byminute = fields.get("BYHOUR"), fields.get("BYMINUTE")
     if freq == "MINUTELY":
         if interval % 60 == 0:  # whole hours stated in minutes ("every 120 minutes")
             freq, interval = "HOURLY", interval // 60
         elif 60 % interval == 0:
-            hours = fields.get("BYHOUR") or ",".join(str(h) for h in range(24))
-            minutes = ",".join(str(m) for m in range(0, 60, interval))
-            return _with_bound(fields, f"FREQ=DAILY;BYHOUR={hours};BYMINUTE={minutes}")
+            hours = byhour or _csv(list(range(24)))
+            # "BYMINUTE=0" beside an interval names the start of the grid, not one run an hour.
+            given = None if byminute == "0" else byminute
+            minutes = _marks(given, step=interval, size=60, rrule=rrule, phrase=phrase)
+            return _with_bound(fields, f"{days};BYHOUR={hours};BYMINUTE={_csv(minutes)}")
         else:
             raise _unrepresentable(rrule, phrase, _MINUTE_ALTERNATIVE)
     # HOURLY (possibly folded down from a whole-hour MINUTELY above).
     if interval % 24 == 0:  # whole days stated in hours ("every 24/48 hours")
-        base = "FREQ=DAILY" if interval == 24 else f"FREQ=DAILY;INTERVAL={interval // 24}"
-        if fields.get("BYHOUR"):
-            base += f";BYHOUR={fields['BYHOUR']}"
-        if fields.get("BYMINUTE"):
-            base += f";BYMINUTE={fields['BYMINUTE']}"
+        base = days
+        if interval > 24:
+            if days != "FREQ=DAILY":  # "every other day, on weekdays" has no such rule
+                raise _unrepresentable(rrule, phrase)
+            base += f";INTERVAL={interval // 24}"
+        if byhour:
+            base += f";BYHOUR={byhour}"
+        if byminute:
+            base += f";BYMINUTE={byminute}"
         return _with_bound(fields, base)
     if 24 % interval == 0:
-        hours = ",".join(str(h) for h in range(0, 24, interval))
-        minute = fields.get("BYMINUTE") or "0"
-        return _with_bound(fields, f"FREQ=DAILY;BYHOUR={hours};BYMINUTE={minute}")
+        marks = _marks(byhour, step=interval, size=24, rrule=rrule, phrase=phrase)
+        return _with_bound(fields, f"{days};BYHOUR={_csv(marks)};BYMINUTE={byminute or '0'}")
     raise _unrepresentable(rrule, phrase, _HOUR_ALTERNATIVE)
+
+
+#: An end without a zone: a date with a time, or a date alone.
+_LOCAL_UNTIL = re.compile(r"UNTIL=(\d{8})(T\d{6})?(?=;|$)", re.IGNORECASE)
+
+
+def _until_in_utc(rrule: str, zone: ZoneInfo, *, phrase: str) -> str:
+    """Write an end said without a zone as the instant it is in ``zone``.
+
+    A stored end is in UTC. A model often leaves the zone out, and then means the person's own
+    clock, as for every other time here. A date alone includes that whole day.
+    """
+    found = _LOCAL_UNTIL.search(rrule)
+    if found is None:
+        return rrule
+    try:
+        end = datetime.strptime(found[1] + (found[2] or "T235959").upper(), "%Y%m%dT%H%M%S")  # noqa: DTZ007 - localized below
+    except ValueError as exc:
+        raise _unrepresentable(rrule, phrase) from exc
+    stored = f"UNTIL={localize_to_utc(end, zone):%Y%m%dT%H%M%SZ}"
+    return rrule[: found.start()] + stored + rrule[found.end() :]
 
 
 def parse_recurrence(rrule: str, timezone: str, *, phrase: str = "") -> ParsedSchedule:
@@ -156,11 +239,11 @@ def parse_recurrence(rrule: str, timezone: str, *, phrase: str = "") -> ParsedSc
         ScheduleParseError: The candidate is not a representable rule, or the timezone is
             unknown — the persona declines and offers a fixed alternative (parse-honesty).
     """
-    _validate_timezone(timezone, phrase=phrase)
+    zone = validate_timezone(timezone, phrase=phrase)
     # R4 (BUG A): a sub-daily candidate ("every 15 minutes" → FREQ=MINUTELY;INTERVAL=15)
     # is normalized to its A1-expressible pinned-DAILY wall-clock grid when the interval
     # divides the clock; a non-divisor declines honestly with the nearest cadences.
-    normalized = _normalize_subdaily(rrule, phrase=phrase)
+    normalized = _until_in_utc(_normalize_subdaily(rrule, phrase=phrase), zone, phrase=phrase)
     try:
         rule = RecurrenceRule.from_rrule_string(normalized)
     except InvalidRecurrenceRuleError as exc:
@@ -179,13 +262,21 @@ def parse_recurrence(rrule: str, timezone: str, *, phrase: str = "") -> ParsedSc
     )
 
 
-def parse_one_time(at: datetime, timezone: str, *, phrase: str = "") -> ParsedSchedule:
+#: Goes with a moment the user named that is not ahead, so "right away" is never agreed to unaware.
+_PASSED_NOTE = "The time I understood has already passed. If you meant a later one, tell me when."
+
+
+def parse_one_time(
+    at: datetime, timezone: str, *, phrase: str = "", now: datetime | None = None
+) -> ParsedSchedule:
     """Validate a one-time future instant into a :class:`ParsedSchedule`.
 
     Args:
         at: The single tz-aware instant the task fires at.
         timezone: The IANA timezone the human-terms rendering localizes to.
         phrase: The original user phrase, carried into the error context.
+        now: Given for a moment the user named. One that is not after it carries a note saying
+            that it has passed (R9-425).
 
     Returns:
         The parsed, human-rendered one-time schedule.
@@ -198,9 +289,10 @@ def parse_one_time(at: datetime, timezone: str, *, phrase: str = "") -> ParsedSc
             "one-time schedule instant must be tz-aware",
             context={"phrase": phrase},
         )
-    zone = _validate_timezone(timezone, phrase=phrase)
+    zone = validate_timezone(timezone, phrase=phrase)
     return ParsedSchedule(
         one_time_at=at,
         timezone=timezone,
         human_terms=render_human_terms(one_time_at=at, timezone=timezone, zone=zone),
+        cadence_note=_PASSED_NOTE if now is not None and at <= now else "",
     )
