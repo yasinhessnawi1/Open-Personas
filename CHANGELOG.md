@@ -451,6 +451,13 @@ Per-spec entries are added by the close-out phase of each spec.
   in the last five minutes you are also told the action is done and the task will carry on
   once background work is running again. If the check fails, nothing extra is said. A
   declined approval and an ordinary message ask nothing, and nothing you pay changes.
+- **A task or a routine can now read the files you attach to it (R9-426).** A step of a task
+  had no folder, so every attempt to read a file was refused, also for a file attached to
+  that very task. A step now works in its own persona's folder, the one your chats with it
+  use, and reaches no other. Text files are read. For a PDF, a Word or Excel file or a
+  picture the persona is told that nothing was read, in chats too, instead of getting
+  unreadable bytes. Files, diagrams and pictures a step makes are saved in that folder as
+  well. Nothing you pay changes.
 - **In the web chat and on Telegram and the other connected channels, the persona tells you
   right away when background work cannot run (R9-353).** It used to confirm a task, book a
   one-off on your calendar, accept one of its own proposals, or pick up or resume a task
