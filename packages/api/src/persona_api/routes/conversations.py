@@ -268,6 +268,7 @@ async def delete_conversation(
             persona_id=persona_id,
             conversation_id=conversation_id,
             document_store=build_document_store(),
+            workspace_root=getattr(request.app.state, "workspace_root", None),
         )
 
     # R9-311: how the episodic forget is kept from being stranded by a failure. Durable when a

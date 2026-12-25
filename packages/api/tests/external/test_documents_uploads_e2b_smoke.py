@@ -81,14 +81,14 @@ async def test_uploaded_document_readable_in_live_e2b_sandbox(tmp_path: Path) ->
         workspace_root=tmp_path, persona_id=_PERSONA, conversation_id=_CONV
     )
     assert len(staged) == 1
-    assert staged[0].path == f"uploads/{_FILENAME}"
+    assert staged[0].path == f"uploads/{_CONV}/{_FILENAME}"
 
     # 3. Run a REAL code_execution that lists the working dir + reads the doc.
     probe = (
         "import os\n"
         "print('CWD', os.getcwd())\n"
-        "print('UPLOADS', os.listdir('uploads'))\n"
-        "print('BODY', open('uploads/README.md').read())\n"
+        f"print('UPLOADS', os.listdir('uploads/{_CONV}'))\n"
+        f"print('BODY', open('uploads/{_CONV}/README.md').read())\n"
     )
     sandbox = HostedSandbox()
     try:

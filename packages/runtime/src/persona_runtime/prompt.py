@@ -411,6 +411,11 @@ class DocumentContext(BaseModel):
     can reason about coverage ("based on the sections I can see…")
     instead of mistaking retrieved fragments for the whole."""
 
+    files_folder: str = "uploads"
+    """Where the original files are, relative to the persona's working directory. The
+    api stages them in one folder per conversation and names it here; the synopsis tells
+    the model this folder, so it must be the one the files are really in."""
+
 
 class GraphRecency(StrEnum):
     """Coarse age bucket for an injected graph item (K3-D-4).
@@ -1073,11 +1078,11 @@ class PromptBuilder:
         retrieved fragments for the whole.
 
         An access-path hint is appended so the model knows the ORIGINAL
-        uploaded file is on disk at ``uploads/<filename>`` (relative to the
+        uploaded file is on disk at ``<files_folder>/<filename>`` (relative to the
         working directory). The chat path stages each attached document there
         for BOTH ``file_read`` (the host-side scoped root) and
         ``code_execution`` (the sandbox working directory) — so a
-        ``file_read("uploads/<filename>")`` or ``open("uploads/<filename>")``
+        ``file_read`` or ``open`` of that path
         reads the real bytes, not only this synopsis. Without the hint the
         model was told documents *exist* but never where to read them, and the
         ``code_execution`` verification block points it at ``/workspace/out``
@@ -1088,13 +1093,14 @@ class PromptBuilder:
             for doc in document_context.attached_documents
         ]
         synopsis = "Attached documents: " + "; ".join(descriptors)
+        folder = document_context.files_folder
         return (
             synopsis
             + "\nThe original uploaded files are on disk at "
-            + "uploads/<filename> (relative to your working directory). To read "
-            + 'a document\'s actual contents, use file_read("uploads/<filename>") '
-            + 'or, inside code_execution, open("uploads/<filename>"); list '
-            + 'os.listdir("uploads") to see them. Do NOT say you cannot access '
+            + f"{folder}/<filename> (relative to your working directory). To read "
+            + f'a document\'s actual contents, use file_read("{folder}/<filename>") '
+            + f'or, inside code_execution, open("{folder}/<filename>"); list '
+            + f'os.listdir("{folder}") to see them. Do NOT say you cannot access '
             + "an attached file."
         )
 

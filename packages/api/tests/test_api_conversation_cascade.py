@@ -214,6 +214,25 @@ class TestDocumentCascadeOnConversationDelete:
         )
         assert remaining == []
 
+    def test_the_copy_staged_for_the_file_tools_is_removed(
+        self, client: TestClient, workspace_root: Path, document_store: DocumentStore
+    ) -> None:
+        document_service.upload(
+            file_storage=LocalFileStorage(workspace_root),
+            owner_id="u1",
+            persona_id="astrid",
+            conversation_id="conv_u1",
+            file_bytes=b"private",
+            filename="letter.txt",
+            document_store=document_store,
+        )
+        copy = workspace_root / "u1/astrid/uploads/conv_u1/letter.txt"
+        copy.parent.mkdir(parents=True)
+        copy.write_bytes(b"private")
+
+        assert client.delete("/v1/conversations/conv_u1", headers=_auth()).status_code == 204
+        assert not copy.exists()
+
     def test_document_store_chunks_removed(
         self,
         client: TestClient,

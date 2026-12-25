@@ -70,9 +70,14 @@ from typing import TYPE_CHECKING, Any
 
 from persona.documents.ingest import IngestStrategy, ingest_document
 from persona.documents.parsers import SUPPORTED_EXTENSIONS, parse_document
+from persona.errors import SandboxViolationError
 from persona.logging import get_logger
 from persona.schema.content import ImageContent
-from persona.tools._sandbox import require_path_segment
+from persona.tools._sandbox import (
+    delete_regular_file_nofollow,
+    require_path_segment,
+    resolve_sandbox_path,
+)
 from pydantic import BaseModel, ConfigDict, Field
 
 from persona_api.errors import DocumentReadError
@@ -82,7 +87,7 @@ from persona_api.services.artifact_metadata import (
     utcnow,
 )
 from persona_api.services.artifact_storage import write_sidecar
-from persona_api.workspace_paths import persona_key
+from persona_api.workspace_paths import persona_key, persona_root
 
 if TYPE_CHECKING:
     from persona.stores.document_store import DocumentStore
@@ -99,6 +104,8 @@ __all__ = [
     "list_for_conversation",
     "remove_all_for_conversation",
     "remove_document",
+    "staged_document_path",
+    "staged_documents_folder",
     "upload",
     "upload_name",
 ]
@@ -472,6 +479,7 @@ def build_document_context(
         whole_inject_docs=tuple(whole_inject),
         retrieved_chunks=tuple(retrieved),
         attached_documents=tuple(descriptors),
+        files_folder=staged_documents_folder(conversation_id),
     )
 
 
@@ -620,8 +628,9 @@ def remove_document(
     conversation_id: str,
     doc_ref: str,
     document_store: DocumentStore,
+    workspace_root: Path | None = None,
 ) -> None:
-    """Remove a single document — workspace files + DocumentStore chunks.
+    """Remove a single document: workspace files, staged copy, DocumentStore chunks.
 
     Idempotent: removing a non-existent ref is a no-op.
 
@@ -633,7 +642,17 @@ def remove_document(
         document_store: The conversation-scoped store — its chunks for
             this ``doc_ref`` are removed via the 4-component
             chunk-ID prefix-match (D-14-X-document-chunk-id).
+        workspace_root: Where the file tools' copy was staged. ``None`` only where no
+            file tools run (CLI, tests), so there is no copy.
     """
+    _remove_staged_copies(
+        file_storage=file_storage,
+        workspace_root=workspace_root,
+        owner_id=owner_id,
+        persona_id=persona_id,
+        conversation_id=conversation_id,
+        doc_ref=doc_ref,
+    )
     prefix = conversation_documents_prefix(owner_id, persona_id, conversation_id)
     for obj in file_storage.list(prefix):
         name = obj.key.rsplit("/", 1)[-1]
@@ -652,6 +671,7 @@ def remove_all_for_conversation(
     persona_id: str,
     conversation_id: str,
     document_store: DocumentStore,
+    workspace_root: Path | None = None,
 ) -> None:
     """Cascade-delete helper — removes every document for a conversation.
 
@@ -660,14 +680,75 @@ def remove_all_for_conversation(
     DELETE-handler refactor). Removes the entire
     ``persona_{id}/conversations/{conv}/documents/`` sub-tree from the
     workspace AND wipes the :class:`DocumentStore` chunks for the
-    conversation.
+    conversation, and the copies staged for the file tools (``workspace_root``,
+    as in :func:`remove_document`).
 
     Idempotent: removing an empty / non-existent set is a no-op.
     """
+    _remove_staged_copies(
+        file_storage=file_storage,
+        workspace_root=workspace_root,
+        owner_id=owner_id,
+        persona_id=persona_id,
+        conversation_id=conversation_id,
+    )
     prefix = conversation_documents_prefix(owner_id, persona_id, conversation_id)
     for obj in file_storage.list(prefix):
         file_storage.delete(obj.key)
     document_store.delete(conversation_id)
+
+
+def staged_documents_folder(conversation_id: str) -> str:
+    """The persona-relative folder one conversation's documents are staged in for the file tools.
+
+    One folder per conversation, so two conversations with the same file name do not
+    share a copy, and each copy can be removed with its own document.
+    """
+    return f"uploads/{require_path_segment(conversation_id, what='conversation id')}"
+
+
+def staged_document_path(conversation_id: str, filename: str) -> str | None:
+    """Where a document named ``filename`` is staged, or ``None`` if the name is no name.
+
+    Staging (chat_service) and removal both ask here. The stored name is reduced to its
+    last part again: a document recorded before uploads did that can still carry a path.
+    """
+    name = upload_name(filename)
+    return None if name is None else f"{staged_documents_folder(conversation_id)}/{name}"
+
+
+def _remove_staged_copies(
+    *,
+    file_storage: FileStorage,
+    workspace_root: Path | None,
+    owner_id: str,
+    persona_id: str,
+    conversation_id: str,
+    doc_ref: str | None = None,
+) -> None:
+    """Delete the file tools' copies of a conversation's documents (or of ``doc_ref`` only).
+
+    Only the exact paths staging writes are deleted, never the folder: the persona can
+    keep its own files beside them. Runs BEFORE the documents are removed, because their
+    sidecars hold the names, so a failure here can be retried.
+    """
+    if workspace_root is None:
+        return
+    root = persona_root(workspace_root, owner_id, persona_id)
+    for ref in list_for_conversation(
+        file_storage=file_storage,
+        owner_id=owner_id,
+        persona_id=persona_id,
+        conversation_id=conversation_id,
+    ):
+        path = staged_document_path(conversation_id, ref.filename)
+        if path is None or (doc_ref is not None and ref.doc_ref != doc_ref):
+            continue
+        try:
+            target = resolve_sandbox_path(root, path)
+        except SandboxViolationError:
+            continue  # a name the staging refused too, so there is no copy
+        delete_regular_file_nofollow(target, root=root)
 
 
 #: T21 — DPI for PDF page rasterisation (R-14-2 lean: 150 — sweet spot for
@@ -795,10 +876,10 @@ def upload_name(filename: str) -> str | None:
 
     Only the last part of what the client sent is kept, with either slash as a separator, so
     ``../../conversations/c2/documents/x.md`` is ``x.md``: the name is staged at
-    ``uploads/<name>`` (chat_service), where a path would land somewhere else inside the
-    persona's folder. Control characters are stripped, and a name longer than 120 characters
-    is shortened in its stem, so it keeps its extension (the format check reads it). Empty,
-    ``.`` and ``..`` are not names.
+    ``uploads/<conversation>/<name>`` (:func:`staged_document_path`), where a path would land
+    somewhere else inside the persona's folder. Control characters are stripped, and a name
+    longer than 120 characters is shortened in its stem, so it keeps its extension (the
+    format check reads it). Empty, ``.`` and ``..`` are not names.
     """
     last = filename.replace("\\", "/").rsplit("/", 1)[-1]
     cleaned = _strip_control(last)

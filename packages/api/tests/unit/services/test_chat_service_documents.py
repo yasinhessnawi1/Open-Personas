@@ -7,7 +7,7 @@ another context). Two contracts close that gap:
 
 * ``_resolve_turn_documents`` reads each attached document's ORIGINAL bytes from
   the conversation's documents directory and builds :class:`SandboxFile`
-  carriers staged at ``uploads/<filename>``.
+  carriers staged at ``uploads/<conversation_id>/<filename>``.
 * ``stream_chat`` forwards the resolved documents to ``loop.turn(documents=...)``
   so the loop stages them onto ``deferred_input_files`` and the sandbox tools
   read THIS document.
@@ -81,7 +81,7 @@ class TestResolveTurnDocuments:
 
         assert len(staged) == 1
         sf = staged[0]
-        assert sf.path == "uploads/pollys-layout-test.md"
+        assert sf.path == f"uploads/{_CONV}/pollys-layout-test.md"
         assert sf.content_bytes == _DOC_BODY
         assert sf.media_type == "text/markdown"
 
@@ -122,7 +122,7 @@ class TestResolveTurnDocuments:
 
 
 class TestStageDocumentsForFileRead:
-    """The host-side mirror that makes ``file_read("uploads/<name>")`` work.
+    """The host-side mirror that makes ``file_read`` of the staged path work.
 
     ``code_execution`` reads the staged document because the runtime ships the
     bytes into the REMOTE sandbox CWD; ``file_read`` reads the LOCAL filesystem
@@ -155,8 +155,8 @@ class TestStageDocumentsForFileRead:
         )
 
         # file_read resolves <workspace_root>/<owner_id>/<persona_id>/<path>;
-        # the mirrored doc must land at uploads/<filename> under THAT root.
-        target = tmp_path / self._OWNER / _PERSONA / "uploads" / "pollys-layout-test.md"
+        # the mirrored doc must land at uploads/<conversation>/<filename> under THAT root.
+        target = tmp_path / self._OWNER / _PERSONA / "uploads" / _CONV / "pollys-layout-test.md"
         assert target.exists()
         assert target.read_bytes() == _DOC_BODY
 
@@ -216,7 +216,7 @@ class TestStageDocumentsForFileRead:
 class TestFileReadReconciliation:
     """End-to-end: a mirrored document is readable by the REAL ``file_read`` tool.
 
-    Proves the path model is coherent — ``file_read("uploads/<filename>")``
+    Proves the path model is coherent: ``file_read("uploads/<conversation>/<filename>")``
     resolves against the SAME per-(owner, persona) scoped root the mirror writes
     to, and reads THIS document's actual bytes. Also proves the isolation
     invariant against the real tool: persona B's file_read (its own scoped root)
@@ -250,7 +250,7 @@ class TestFileReadReconciliation:
         # (mirror of runtime_factory._build_file_sandbox_root_provider).
         scoped_root = tmp_path / self._OWNER / _PERSONA
         tool = make_file_read_tool(sandbox_root=scoped_root)
-        result = await tool.execute(path="uploads/pollys-layout-test.md")
+        result = await tool.execute(path=f"uploads/{_CONV}/pollys-layout-test.md")
 
         assert result.is_error is False
         assert result.content == _DOC_BODY.decode()
@@ -280,7 +280,7 @@ class TestFileReadReconciliation:
         other_root = tmp_path / self._OWNER / "persona_b"
         other_root.mkdir(parents=True, exist_ok=True)
         tool = make_file_read_tool(sandbox_root=other_root)
-        result = await tool.execute(path="uploads/pollys-layout-test.md")
+        result = await tool.execute(path=f"uploads/{_CONV}/pollys-layout-test.md")
 
         assert result.is_error is True
         assert "FileNotFoundError" in result.content
@@ -291,6 +291,7 @@ class _CapturingLoop:
 
     def __init__(self) -> None:
         self.documents_seen: list[object] | None = None
+        self.context_seen: object = None
 
     async def turn(
         self,
@@ -301,12 +302,13 @@ class _CapturingLoop:
         turn_has_image: bool = False,  # noqa: ARG002
         images: list[object] | None = None,  # noqa: ARG002
         documents: list[object] | None = None,
-        document_context: object = None,  # noqa: ARG002
+        document_context: object = None,
     ) -> AsyncIterator[StreamChunk]:
         from persona.backends import StreamChunk
         from persona.schema.conversation import ConversationMessage
 
         self.documents_seen = documents
+        self.context_seen = document_context
         now = datetime.now(UTC)
         conversation.messages.append(
             ConversationMessage(role="user", content=user_message, created_at=now)
@@ -380,5 +382,13 @@ async def test_start_chat_turn_forwards_resolved_documents_to_loop(
     assert captured.documents_seen is not None
     assert len(captured.documents_seen) == 1
     sf = captured.documents_seen[0]
-    assert sf.path == "uploads/pollys-layout-test.md"  # type: ignore[attr-defined]
+    assert sf.path == f"uploads/{_CONV}/pollys-layout-test.md"  # type: ignore[attr-defined]
     assert sf.content_bytes == _DOC_BODY  # type: ignore[attr-defined]
+
+    # A turn sent without document text (a regenerated or edited one) is still told
+    # which files are staged, and in which folder.
+    context = captured.context_seen
+    assert context.files_folder == f"uploads/{_CONV}"  # type: ignore[attr-defined]
+    assert [d.title for d in context.attached_documents] == [  # type: ignore[attr-defined]
+        "pollys-layout-test.md"
+    ]

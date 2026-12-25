@@ -719,6 +719,28 @@ class TestSynopsisUploadAccessHint:
         assert "uploads/<filename>" in text
         assert 'file_read("uploads/<filename>")' in text
 
+    def test_synopsis_names_the_folder_the_files_are_in(
+        self,
+        builder: PromptBuilder,
+        persona: Persona,
+        empty_context: RetrievedContext,
+    ) -> None:
+        text = builder.build(
+            persona,
+            empty_context,
+            history=[],
+            skill_index="",
+            user_message="what does the readme say",
+            max_tokens=8000,
+            document_context=DocumentContext(
+                attached_documents=(_descriptor("README.md", "md", size_bytes=1024),),
+                files_folder="uploads/conv_1",
+            ),
+        )[0].content
+        assert 'file_read("uploads/conv_1/<filename>")' in text
+        assert 'open("uploads/conv_1/<filename>")' in text
+        assert 'os.listdir("uploads/conv_1")' in text
+
 
 class TestSynopsisRendering:
     def test_pdf_descriptor_with_pages_and_size(
