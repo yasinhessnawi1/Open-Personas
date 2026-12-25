@@ -139,6 +139,12 @@ def _mutable_values(schedule: Schedule) -> dict[str, Any]:
     return values
 
 
+def _miss_note(missed_fire_time: datetime, reason: str | None) -> dict[str, str]:
+    """What a ``schedule.miss`` row says: when it was due, and why it was left out if known."""
+    note = {"missed_fire_time": missed_fire_time.isoformat()}
+    return note if reason is None else {**note, "reason": reason}
+
+
 def _fire_values(schedule: Schedule) -> dict[str, Any]:
     """The column subset a fire/skip advance writes (bookkeeping only)."""
     return {
@@ -395,11 +401,13 @@ class ScheduleStore:
         next_fire_at: datetime | None,
         now: datetime,
         expected_revision: int,
+        reason: str | None = None,
     ) -> Schedule:
         """Skip a missed fire: advance ``next_fire_at``, record a durable miss note.
 
         Used when the missed-fire policy declines to fire (skip-and-note, or
-        fire-late-once beyond grace). It does NOT enqueue a job and does NOT bump
+        fire-late-once beyond grace), and when the owner's background work is paused, which
+        the note then names as its ``reason`` (R9-094). It does NOT enqueue a job and does NOT bump
         ``fire_count`` (no fire happened); it only advances next-fire to the next
         future occurrence (the no-burst floor) and emits a durable ``schedule.miss``
         audit note. CAS-guarded on the claimed ``expected_revision``: if an edit
@@ -416,11 +424,11 @@ class ScheduleStore:
                 owner_id,
                 "schedule.miss",
                 bumped,
-                extra={"missed_fire_time": missed_fire_time.isoformat()},
+                extra=_miss_note(missed_fire_time, reason),
             )
             return bumped
         return self._reconcile_skip(
-            owner_id, schedule_id, missed_fire_time=missed_fire_time, now=now
+            owner_id, schedule_id, missed_fire_time=missed_fire_time, now=now, reason=reason
         )
 
     def heal_zombie_one_time(
@@ -486,7 +494,13 @@ class ScheduleStore:
         )
 
     def _reconcile_skip(
-        self, owner_id: str, schedule_id: str, *, missed_fire_time: datetime, now: datetime
+        self,
+        owner_id: str,
+        schedule_id: str,
+        *,
+        missed_fire_time: datetime,
+        now: datetime,
+        reason: str | None,
     ) -> Schedule:
         """CAS-miss reconciliation for a skip: re-advance from the edited rule, once."""
         for _ in range(_MAX_CAS_RETRIES):
@@ -502,7 +516,7 @@ class ScheduleStore:
                     owner_id,
                     "schedule.miss",
                     bumped,
-                    extra={"missed_fire_time": missed_fire_time.isoformat()},
+                    extra=_miss_note(missed_fire_time, reason),
                 )
                 return bumped
         raise ScheduleConcurrentEditError(
