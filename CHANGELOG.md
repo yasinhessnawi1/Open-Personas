@@ -441,6 +441,11 @@ Per-spec entries are added by the close-out phase of each spec.
   stored persona cannot be read while combining, the page tries again by itself instead of
   showing the conflict message, and an edit undone before it was saved shows as saved. No
   migration, and nothing you pay changes.
+- **A person in a crisis always gets the help text (R9-403).** A clear crisis message is now
+  answered before anything else can turn it down: an empty balance, the message limit, a
+  waiting approval, a reply that is still being written, or a server without a model. The same
+  holds for Retry and Edit. The answer is saved in the chat and never costs anything. The text
+  itself is unchanged.
 - **An approval you give while background work is not running now says the task will carry
   on later (R9-358).** A yes to a pending approval, in the web chat or on the approvals
   page, carries out the action and queues the task's next step. With no background worker

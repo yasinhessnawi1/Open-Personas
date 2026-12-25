@@ -39,9 +39,11 @@ The lexicon is the realistic, TTFT-safe v1 — not a claim of complete detection
 
 from __future__ import annotations
 
+import asyncio
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeout
+from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING
@@ -66,6 +68,7 @@ __all__ = [
     "InterceptVerdict",
     "SafeCompletion",
     "SafetyInterceptSettings",
+    "classify_before_turn",
     "classify_user_message",
     "crisis_resources",
     "safe_completion",
@@ -278,6 +281,34 @@ def _hard_verdict(locale: str | None) -> InterceptVerdict:
     )
 
 
+#: The message a door checked before its turn, with the verdict (R9-403). Bound to the request
+#: and keyed by the exact text: the turn's own check of that text gets this verdict back, and any
+#: other text is checked afresh.
+_checked_before_turn: ContextVar[tuple[str, InterceptVerdict] | None] = ContextVar(
+    "checked_before_turn", default=None
+)
+
+
+async def classify_before_turn(
+    user_message: str, *, encoder: CrisisScorer | None = None
+) -> InterceptVerdict:
+    """:func:`classify_user_message` for a door in front of the turn (R9-403).
+
+    The message limit, the balance and everything else that can refuse a message stand in front
+    of the conversation loop, so a door asks this first. The verdict is the one the turn would
+    reach: the same word list, settings and encoder. The encoder runs off the event loop, and a
+    message that goes on to its turn is not scored a second time there.
+
+    A HARD verdict is not kept. The door answers that message itself, in the persona's language,
+    which this check does not know.
+    """
+    _checked_before_turn.set(None)  # a repeated text is a new message: check it again
+    verdict = await asyncio.to_thread(classify_user_message, user_message, encoder=encoder)
+    if verdict.action is not InterceptAction.HARD:
+        _checked_before_turn.set((user_message, verdict))
+    return verdict
+
+
 def classify_user_message(
     user_message: str,
     *,
@@ -317,6 +348,9 @@ def classify_user_message(
         The :class:`InterceptVerdict`. HARD carries a :class:`SafeCompletion`; SOFT
         carries the override directive; NONE carries neither.
     """
+    checked = _checked_before_turn.get()
+    if checked is not None and checked[0] == user_message:
+        return checked[1]
     try:
         resolved = settings if settings is not None else SafetyInterceptSettings()
         if not resolved.enabled:

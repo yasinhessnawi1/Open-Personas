@@ -118,6 +118,7 @@ from persona_api.sandbox import (
 from persona_api.services import erasure_start, persona_service
 from persona_api.services.chat_turn_composition import build_chat_turn_registry
 from persona_api.services.chat_turn_sink import MessagesTurnSink
+from persona_api.services.crisis_help import CrisisHelp
 from persona_api.services.erasure_ledger import ErasureLedger
 from persona_api.services.flag_report import log_effective_flags
 from persona_api.services.free_model_usage import FreeModelDailyCounter
@@ -134,6 +135,7 @@ if TYPE_CHECKING:
 
     from persona.backends.openrouter_catalog import OpenRouterSubscriptionMode
     from persona.stores.backend import Backend
+    from persona_runtime.crisis_encoder import CrisisEncoder
     from sqlalchemy import Engine
 
 __all__ = ["create_app"]
@@ -688,6 +690,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # AND a DB engine exists; tests override app.state.build_conversation_loop
     # with a scripted loop, so a missing registry doesn't block them.
     runtime_factory: RuntimeFactory | None = None
+    crisis_encoder: CrisisEncoder | None = None
     if rls_engine is not None:
         try:
             tier_registry = tier_registry_from_env(openrouter_subscription_mode=openrouter_mode)
@@ -859,6 +862,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             # shutdown neither waits for nor joins a stuck load.
             if crisis_encoder is not None:
                 app.state.crisis_encoder_warmup = start_crisis_encoder_warmup(crisis_encoder)
+        # R9-403: the same crisis check in front of the chat routes, before anything can refuse
+        # a message. It shares the loop's encoder; a boot without a model has the word list.
+        app.state.crisis_help = CrisisHelp(rls_engine, encoder=crisis_encoder)
 
     # Spec K2 (T8d): the CONSUMER. Single-process deploy (D-08-5) ⇒ the durable A0
     # worker + A1 scheduler tick run as an in-process background task. Composes the

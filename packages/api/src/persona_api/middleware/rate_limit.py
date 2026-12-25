@@ -34,6 +34,7 @@ __all__ = [
     "RateLimitDecision",
     "RateLimitStore",
     "RateLimiter",
+    "enforce_rate_limit",
     "rate_limit",
 ]
 
@@ -168,6 +169,19 @@ class RateLimiter:
         return RateLimitDecision(limit=limit, remaining=remaining, reset_epoch=reset_epoch)
 
 
+def enforce_rate_limit(request: Request, user_id: str, endpoint_key: str) -> RateLimitDecision:
+    """Count this request against ``endpoint_key``, or refuse it (429) over the limit.
+
+    For a route that has to look at the request first: a person in crisis is answered over
+    the message limit too (R9-403). Every other route uses :func:`rate_limit`.
+    """
+    limiter: RateLimiter = request.app.state.rate_limiter
+    decision = limiter.check(user_id, endpoint_key)
+    # A route that returns its OWN StreamingResponse copies the headers on from here.
+    request.state.rate_limit_decision = decision
+    return decision
+
+
 def rate_limit(endpoint_key: str) -> Callable[..., Awaitable[None]]:
     """Build a FastAPI dependency that enforces the limit for ``endpoint_key``.
 
@@ -186,14 +200,11 @@ def rate_limit(endpoint_key: str) -> Callable[..., Awaitable[None]]:
         response: Response,
         user: AuthenticatedUser = Depends(get_current_user),
     ) -> None:
-        limiter: RateLimiter = request.app.state.rate_limiter
-        decision = limiter.check(user.id, endpoint_key)
+        decision = enforce_rate_limit(request, user.id, endpoint_key)
         # For normal (JSON) responses, headers on the injected Response merge into
         # the final response. For a route that returns its OWN StreamingResponse,
-        # they DON'T (FastAPI doesn't merge into a route-constructed Response) —
-        # so also stash the decision; the streaming route copies the headers on.
+        # they DON'T (FastAPI doesn't merge into a route-constructed Response).
         for key, value in decision.headers().items():
             response.headers[key] = value
-        request.state.rate_limit_decision = decision
 
     return _dep

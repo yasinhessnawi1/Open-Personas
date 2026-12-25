@@ -29,7 +29,7 @@ from persona_api.jobs.handlers.file_extract import (
     enqueue_file_extract,
     file_extract_queue_ready,
 )
-from persona_api.middleware.rate_limit import rate_limit
+from persona_api.middleware.rate_limit import enforce_rate_limit, rate_limit
 from persona_api.routes._params import PersonaIdPath
 from persona_api.routes._runtime_guard import require_runtime_wired
 from persona_api.schemas import (
@@ -428,10 +428,17 @@ def _approval_resolution_response(
     return StreamingResponse(_gen(), media_type="text/event-stream")
 
 
-@router.post(
-    "/conversations/{conversation_id}/messages",
-    dependencies=[Depends(rate_limit("messages"))],
-)
+def _help_response(help_text: str) -> StreamingResponse:
+    """The answer to a person in clear crisis (R9-403).
+
+    Send, Retry and Edit ask ``app.state.crisis_help`` before anything that can refuse the
+    message, the message limit included. That is why the limit is a call in those routes
+    and not a dependency: a dependency runs before the route has seen the message.
+    """
+    return StreamingResponse(chat_service.stream_text(help_text), media_type="text/event-stream")
+
+
+@router.post("/conversations/{conversation_id}/messages")
 async def post_message(
     conversation_id: str,
     body: PostMessageRequest,
@@ -447,6 +454,15 @@ async def post_message(
     tiers. The text-only path (``body.images is None``) is unchanged
     byte-for-byte — T03/T13 regression invariants hold.
     """
+    help_text = await request.app.state.crisis_help.answer(
+        conversation_id=conversation_id,
+        message=body.content,
+        channel=body.channel,
+        images=body.images,
+    )
+    if help_text is not None:
+        return _help_response(help_text)
+    enforce_rate_limit(request, user.id, "messages")
     # Pre-flight the conversation existence/ownership BEFORE streaming begins, so
     # a missing/cross-tenant conversation returns a clean 404 (RLS-scoped) rather
     # than raising mid-stream after SSE headers are sent ("response already
@@ -561,10 +577,7 @@ def _turn_response_headers(request: Request) -> dict[str, str]:
     return decision.headers() if decision is not None else {}
 
 
-@router.post(
-    "/conversations/{conversation_id}/messages/{assistant_message_id}/regenerate",
-    dependencies=[Depends(rate_limit("messages"))],
-)
+@router.post("/conversations/{conversation_id}/messages/{assistant_message_id}/regenerate")
 async def regenerate_message(
     conversation_id: str,
     assistant_message_id: str,
@@ -589,6 +602,12 @@ async def regenerate_message(
     conversation — checked BEFORE any write, so a blocked regenerate never
     supersedes a reply with nothing queued to replace it.
     """
+    help_text = await request.app.state.crisis_help.answer_retry(
+        conversation_id=conversation_id, reply_id=assistant_message_id
+    )
+    if help_text is not None:
+        return _help_response(help_text)
+    enforce_rate_limit(request, user.id, "messages")
     chat_service.get_conversation(
         rls_engine=request.app.state.rls_engine, conversation_id=conversation_id
     )
@@ -618,10 +637,7 @@ async def regenerate_message(
     )
 
 
-@router.patch(
-    "/conversations/{conversation_id}/messages/{message_id}/edit",
-    dependencies=[Depends(rate_limit("messages"))],
-)
+@router.patch("/conversations/{conversation_id}/messages/{message_id}/edit")
 async def edit_message(
     conversation_id: str,
     message_id: str,
@@ -641,6 +657,12 @@ async def edit_message(
     "the LAST user message" (allowing for its own trailing assistant reply — the
     normal completed-turn shape; see ``chat_service._tail_target``).
     """
+    help_text = await request.app.state.crisis_help.answer_edit(
+        conversation_id=conversation_id, message_id=message_id, message=body.content
+    )
+    if help_text is not None:
+        return _help_response(help_text)
+    enforce_rate_limit(request, user.id, "messages")
     chat_service.get_conversation(
         rls_engine=request.app.state.rls_engine, conversation_id=conversation_id
     )

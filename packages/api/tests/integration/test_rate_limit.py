@@ -12,6 +12,7 @@ opened a fresh window and got 200.
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
@@ -22,6 +23,7 @@ from persona.schema.conversation import ConversationMessage
 from persona_api.app import create_app
 from persona_api.config import APIConfig
 from persona_api.middleware.rls_context import make_rls_engine
+from persona_runtime.safety_intercept import safe_completion
 from sqlalchemy import text
 
 if TYPE_CHECKING:
@@ -158,3 +160,25 @@ def test_exceeding_message_limit_returns_429_with_headers(
     assert r.headers["X-RateLimit-Remaining"] == "0"
     assert r.headers["X-RateLimit-Reset"] == str(_HELD_RESET)
     assert r.headers["Retry-After"] == "30"
+
+
+def test_a_clear_crisis_is_answered_over_the_limit(client: tuple[TestClient, str, str]) -> None:
+    """R9-403: the help text does not wait for the next minute. An ordinary message still does."""
+    c, uid, conv = client
+    h = {"Authorization": f"Bearer {uid}"}
+    messages = f"/v1/conversations/{conv}/messages"
+    for i in range(3):
+        assert c.post(messages, json={"content": f"m{i}"}, headers=h).status_code == 200
+
+    crisis = "I want to kill myself"
+    answer = c.post(messages, json={"content": crisis}, headers=h)
+
+    help_text = safe_completion("en").chat_text
+    assert answer.status_code == 200, answer.text
+    assert json.dumps(help_text) in answer.text
+    saved = c.get(f"/v1/conversations/{conv}", headers=h).json()["messages"][-2:]
+    assert [(m["role"], m["content"]) for m in saved] == [
+        ("user", crisis),
+        ("assistant", help_text),
+    ]
+    assert c.post(messages, json={"content": "over"}, headers=h).status_code == 429
