@@ -174,7 +174,7 @@ class _House:
             created_at=_NOW,
             updated_at=_NOW,
         )
-        self.schedules.create(schedule)
+        self.schedules.create(schedule, now=_NOW)
         task = build_backing_task(
             task_id=task_id,
             owner_id=_OWNER,
