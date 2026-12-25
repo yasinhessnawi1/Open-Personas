@@ -28,11 +28,13 @@ from persona.events import (
 from persona.initiative import DEFAULT_INITIATIVE_DIAL, InitiativeDial
 from persona.tasks import EventFire
 from persona_api.events import (
+    BACKGROUND_LIMIT_METADATA_KEYS,
     CANDIDATE_INITIATIVE_OFF_METADATA_KEYS,
     CANDIDATE_WELLBEING_DROPPED_METADATA_KEYS,
     DEPTH_EXCEEDED_METADATA_KEYS,
     EVENT_FIRE_IDENTITY_FIELDS,
     EVENT_TRIGGER_AUDIT_ACTIONS,
+    EVENT_TRIGGER_BACKGROUND_LIMIT,
     EVENT_TRIGGER_CANDIDATE_DIAL_OFF_DROPPED,
     EVENT_TRIGGER_CANDIDATE_PAUSED_DROPPED,
     EVENT_TRIGGER_CANDIDATE_WELLBEING_DROPPED,
@@ -157,6 +159,7 @@ def _dispatcher(
     *,
     task_store: _FakeTaskStore | None = None,
     budget_ok: bool = True,
+    may_start: bool = True,
 ) -> EventDispatcher:
     return EventDispatcher(
         store=store,  # type: ignore[arg-type]
@@ -167,6 +170,7 @@ def _dispatcher(
         audit=rec.audit,
         surface_drop=rec.surface,
         budget_check=lambda _o: budget_ok,
+        background_may_start=lambda _o: may_start,
     )
 
 
@@ -222,6 +226,16 @@ def test_storm_dropped_row_matches_the_frozen_shape() -> None:
     _owner, _act, target, meta = rec.only(EVENT_TRIGGER_STORM_DROPPED)
     assert target == "trg-1"
     assert set(meta.keys()) == STORM_DROPPED_METADATA_KEYS
+
+
+def test_background_limit_row_matches_the_frozen_shape() -> None:
+    store = _FakeStore([_trigger(FireTaskLeg(task_id="task-1"))], fired=True)
+    rec = _Recorder()
+    _dispatcher(store, _FakeQueue(), rec, may_start=False).dispatch(_message_event(), now=_NOW)
+    _owner, act, target, meta = rec.only(EVENT_TRIGGER_BACKGROUND_LIMIT)
+    assert act in EVENT_TRIGGER_AUDIT_ACTIONS
+    assert target == "trg-1"
+    assert set(meta.keys()) == BACKGROUND_LIMIT_METADATA_KEYS
 
 
 def test_task_missing_and_ungroundable_are_in_the_closed_vocabulary() -> None:

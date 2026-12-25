@@ -352,18 +352,24 @@ export function CalendarView({
   );
 }
 
-/** A small honest fire-status marker for a day (ran / ran-late / missed), or nothing. */
+/** A small honest fire-status marker for a day (the one that matters most), or nothing. */
 function DayStatus({ statuses }: { statuses: FireStatus[] | undefined }) {
   const t = useTranslations("schedule.calendar");
   if (!statuses || statuses.length === 0) return null;
   const worst: FireStatus = statuses.includes("missed")
     ? "missed"
-    : statuses.includes("ran_late")
-      ? "ran_late"
-      : "ran";
+    : statuses.includes("skipped")
+      ? "skipped"
+      : statuses.includes("ran_late")
+        ? "ran_late"
+        : "ran";
+  const label = fireStatusLabel(worst, t);
   return (
-    <span className={`v-day-status v-day-status--${worst}`}>
-      {fireStatusLabel(worst, t)}
+    <span
+      className={`v-day-status v-day-status--${worst}`}
+      title={worst === "skipped" ? label : undefined}
+    >
+      {label}
     </span>
   );
 }

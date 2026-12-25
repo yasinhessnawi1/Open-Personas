@@ -53,6 +53,7 @@ from persona_api.db.models import schedules as schedules_t
 from persona_api.jobs.queue import JobQueue
 from persona_api.schedules.leadership import SchedulerLeader
 from persona_api.schedules.store import ScheduleStore, _row_to_schedule
+from persona_api.services.background_limit import BACKGROUND_LIMIT, MayStart, always_open
 
 if TYPE_CHECKING:
     from persona.schedules import Schedule
@@ -81,6 +82,10 @@ class SchedulerTick:
             override.
         on_time_tolerance_seconds: How late still counts as "caught promptly" (the
             normal next-tick latency), firing regardless of policy.
+        autonomy_pause_check: Whether an owner paused all autonomy; their due schedules
+            are held.
+        background_may_start: Whether background work may start for an owner (R9-094);
+            where it may not, their due routines are skipped.
     """
 
     def __init__(
@@ -94,6 +99,7 @@ class SchedulerTick:
         one_time_grace_seconds: float = 3_600.0,
         on_time_tolerance_seconds: float = 120.0,
         autonomy_pause_check: AutonomyPauseCheck = never_paused,
+        background_may_start: MayStart = always_open,
     ) -> None:
         self._dispatch_engine = dispatch_engine
         self._leader = leader
@@ -108,6 +114,7 @@ class SchedulerTick:
         # origination path, so it must consult the pause like A5/A7. Default no-op (green pre-A6);
         # the worker binds ``KillSwitchStore.is_owner_autonomy_paused``.
         self._autonomy_pause_check = autonomy_pause_check
+        self._background_may_start = background_may_start
 
     def run_once(self, *, now: datetime | None = None) -> int:
         """Run one tick. Returns the number of schedules fired (0 if not leader).
@@ -185,7 +192,9 @@ class SchedulerTick:
           ``schedule_id+fire_time`` key, criterion 4; handoff anchor in the
           payload, criterion 8), THEN advance bookkeeping. Enqueue-first so a crash
           between the two re-enqueues (a no-op) rather than skipping.
-        * ``SKIP`` — no enqueue; record a durable miss note + advance.
+        * ``SKIP``: no enqueue; record a durable miss note + advance. Also the end of a due
+          routine whose owner's background work is paused for the month (R9-094). It is skipped
+          and not held: a held one stays due, and enough of them fill the batch for everyone.
 
         In every case ``next_fire_at`` coalesces to the next occurrence after NOW
         (the structural no-burst floor), so a backlog never replays.
@@ -248,6 +257,17 @@ class SchedulerTick:
                 expected_revision=schedule.revision,
             )
             return action
+        if self._is_routine(schedule) and not self._background_may_start(schedule.owner_id):
+            self._store.skip_fire(
+                schedule.owner_id,
+                schedule.id,
+                missed_fire_time=fire_time,
+                next_fire_at=next_fire,
+                now=now,
+                expected_revision=schedule.revision,
+                reason=BACKGROUND_LIMIT,
+            )
+            return FireAction.SKIP
         self._queue.enqueue(
             type=schedule.target_job_type,
             owner_id=schedule.owner_id,
@@ -269,6 +289,24 @@ class SchedulerTick:
         )
         return action
 
+    @staticmethod
+    def _is_routine(schedule: Schedule) -> bool:
+        """Whether the limit for background work can skip this fire.
+
+        A booking for one time is work the person asked for. The daily look of a persona that
+        speaks first asks the gate itself: skipped here, it would leave a line in the calendar
+        every day, for a schedule the person never sees.
+        """
+        # Here and not above: the fire bridge imports the task handler, which imports this package.
+        from persona_api.tasks.scheduled_fire import (  # noqa: PLC0415
+            TASK_SCHEDULED_FIRE_JOB_TYPE,
+        )
+
+        return (
+            schedule.recurrence is not None
+            and schedule.target_job_type == TASK_SCHEDULED_FIRE_JOB_TYPE
+        )
+
 
 def build_scheduler_tick(
     config: APIConfig,
@@ -276,6 +314,7 @@ def build_scheduler_tick(
     dispatch_engine: Engine,
     rls_engine: Engine,
     autonomy_pause_check: AutonomyPauseCheck = never_paused,
+    background_may_start: MayStart = always_open,
 ) -> SchedulerTick:
     """Compose a :class:`SchedulerTick` from config — the tick's composition seam.
 
@@ -288,6 +327,8 @@ def build_scheduler_tick(
 
     ``autonomy_pause_check`` (A6-D-8) — the per-owner pause gate; the worker binds
     ``KillSwitchStore.is_owner_autonomy_paused`` so a paused owner's schedules are held.
+    ``background_may_start`` (R9-094) is the gate of
+    :func:`~persona_api.editions.build_background_gate`.
     """
     leader = SchedulerLeader(dispatch_engine)
     return SchedulerTick(
@@ -299,4 +340,5 @@ def build_scheduler_tick(
         one_time_grace_seconds=config.scheduler_one_time_grace_seconds,
         on_time_tolerance_seconds=config.scheduler_on_time_tolerance_seconds,
         autonomy_pause_check=autonomy_pause_check,
+        background_may_start=background_may_start,
     )

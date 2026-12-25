@@ -10,11 +10,13 @@ filter, and for every match runs a fixed gate chain before routing to **exactly 
    are pre-claim, so a refusal never consumes the cooldown window;
 2. **autonomy pause** — a paused owner's triggers do not fire (the A6-D-8 seam; the composition
    roots bind the real ``KillSwitchStore.is_owner_autonomy_paused`` reader, wired at A6 merge-back);
-3. **storm claim** — the atomic per-trigger cooldown claim (A7-D-4): a burst coalesces into one
+3. **background limit** (R9-094): when the owner's background work is paused for the month, the
+   match is skipped and audited;
+4. **storm claim**: the atomic per-trigger cooldown claim (A7-D-4): a burst coalesces into one
    fire carrying a count; a non-winning arrival is dropped (coalesced), never fired;
-4. **R7 budget** — the denial-of-wallet pre-check before every fire (A7-D-8): over-cap ⇒
+5. **R7 budget**: the denial-of-wallet pre-check before every fire (A7-D-8): over-cap ⇒
    drop-with-audit **and surfaced**, never silent;
-5. **the door** — ``FireTaskLeg`` fires a confirmed task's leg (the A1→A2 bridge with an
+6. **the door**: ``FireTaskLeg`` fires a confirmed task's leg (the A1→A2 bridge with an
    :class:`~persona.tasks.EventFire`); ``EnqueueInitiativeCandidate`` enqueues an A5 candidate
    (the ``event_candidate`` job → the unchanged pipeline).
 
@@ -57,6 +59,8 @@ from persona_api.events.candidate_handler import (
     EventCandidatePayload,
     event_candidate_key,
 )
+from persona_api.events.provenance import EVENT_TRIGGER_BACKGROUND_LIMIT
+from persona_api.services.background_limit import MayStart, always_open
 from persona_api.tasks.handler import enqueue_task_leg
 
 if TYPE_CHECKING:
@@ -71,8 +75,8 @@ if TYPE_CHECKING:
 __all__ = [
     "DispatchDisposition",
     "DispatchOutcome",
-    "EventDispatcher",
     "EventDispatchError",
+    "EventDispatcher",
 ]
 
 _log = get_logger("api.events.dispatcher")
@@ -101,6 +105,7 @@ class DispatchDisposition(StrEnum):
     COALESCED = "coalesced"  # a burst arrival folded into the window's one fire
     DROPPED_OVER_CAP = "dropped_over_cap"  # R7 refused (audited + surfaced)
     PAUSED = "paused"  # the owner's autonomy is paused (A6-D-8)
+    BACKGROUND_LIMIT = "background_limit"  # their background work is paused for the month
     LOOP_REFUSED = "loop_refused"  # the trigger is already in the event's causal chain
     DEPTH_EXCEEDED = "depth_exceeded"  # the chain hit max_chain_depth (distinct-trigger cycle)
     TASK_MISSING = "task_missing"  # door-a's task vanished mid-flight (CASCADE race) — benign
@@ -140,6 +145,7 @@ class EventDispatcher:
         surface_drop: SurfaceDrop,
         pause_check: PauseCheck = _default_pause_check,
         budget_check: BudgetCheck = _default_budget_check,
+        background_may_start: MayStart = always_open,
     ) -> None:
         self._store = store
         self._queue = queue
@@ -150,6 +156,7 @@ class EventDispatcher:
         self._surface_drop = surface_drop
         self._pause_check = pause_check
         self._budget_check = budget_check
+        self._background_may_start = background_may_start
 
     def dispatch(self, event: Event, *, now: datetime) -> list[DispatchOutcome]:
         """Match ``event`` against its owner's active triggers and act on each match.
@@ -193,7 +200,14 @@ class EventDispatcher:
         #    pause never consumes the cooldown window.
         if self._pause_check(owner):
             return DispatchOutcome(trigger.id, DispatchDisposition.PAUSED)
-        # 4. Storm claim (A7-D-4): the atomic cooldown/coalesce gate — only the window winner fires.
+        # 4. The limit for background work (R9-094). Before the claim too, so the watch fires on
+        #    the first event after the pause.
+        if not self._background_may_start(owner):
+            self._audit(
+                owner, EVENT_TRIGGER_BACKGROUND_LIMIT, trigger.id, {"event_id": event.event_id}
+            )
+            return DispatchOutcome(trigger.id, DispatchDisposition.BACKGROUND_LIMIT)
+        # 5. Storm claim (A7-D-4): the atomic cooldown/coalesce gate, only the window winner fires.
         claim = self._store.claim_fire(
             owner, trigger.id, now=now, cooldown_seconds=self._cooldown_seconds
         )
@@ -201,7 +215,7 @@ class EventDispatcher:
             return DispatchOutcome(
                 trigger.id, DispatchDisposition.COALESCED, coalesced_count=claim.coalesced_count
             )
-        # 5. R7 budget (A7-D-8): the denial-of-wallet ceiling, consulted before every fire. Over-cap
+        # 6. R7 budget (A7-D-8): the denial-of-wallet ceiling, consulted before every fire. Over-cap
         #    ⇒ drop-with-audit AND surface (never silent). The cooldown was already consumed — a
         #    dropped fire costs one window, an accepted degrade.
         if not self._budget_check(owner):
@@ -219,7 +233,7 @@ class EventDispatcher:
                 DispatchDisposition.DROPPED_OVER_CAP,
                 coalesced_count=claim.coalesced_count,
             )
-        # 6. The door.
+        # 7. The door.
         return self._route(trigger, event, now=now, coalesced_count=claim.coalesced_count)
 
     def _route(

@@ -25,6 +25,7 @@ from persona_api.db.engine import rls_connection
 from persona_api.initiative.handler import INITIATIVE_SCAN_JOB_TYPE
 from persona_api.schedules.store import ScheduleStore
 from persona_api.schemas.responses import ScheduleCadenceOut
+from persona_api.services.background_limit import BACKGROUND_LIMIT
 from persona_api.services.calendar_reschedule_service import current_cadence
 from persona_api.services.schedule_create_service import REMINDER_GOAL_PREFIX
 from persona_api.textline import one_line
@@ -58,6 +59,8 @@ _HISTORY_STATUS = {
     "schedule.fire_late": "ran_late",
     "schedule.miss": "missed",
 }
+#: A miss with this reason in its audit row was left out on purpose (R9-094).
+_SKIPPED = "skipped"
 
 
 class Occurrence(BaseModel):
@@ -85,7 +88,7 @@ class FireEvent(BaseModel):
 
     schedule_id: str
     at: datetime  # the fired / missed scheduled instant (UTC)
-    status: str  # ran | ran_late | missed
+    status: str  # ran | ran_late | missed | skipped (background work was paused)
 
 
 class OccurrencesResult(BaseModel):
@@ -283,9 +286,10 @@ def _fire_history(
         at = _parse_iso(raw)
         if at is None or not (from_ <= at <= to):
             continue
-        events.append(
-            FireEvent(schedule_id=row["target"], at=at, status=_HISTORY_STATUS[row["action"]])
-        )
+        status = _HISTORY_STATUS[row["action"]]
+        if status == "missed" and meta.get("reason") == BACKGROUND_LIMIT:
+            status = _SKIPPED
+        events.append(FireEvent(schedule_id=row["target"], at=at, status=status))
     return events
 
 

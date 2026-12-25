@@ -10,7 +10,8 @@
 
 import type { ScheduleCadence } from "@/lib/api/schedule-client";
 
-export type FireStatus = "ran" | "ran_late" | "missed";
+/** `skipped`: left out on purpose, because background work was paused for the month. */
+export type FireStatus = "ran" | "ran_late" | "missed" | "skipped";
 
 export interface Occurrence {
   schedule_id: string;
@@ -145,6 +146,8 @@ export function fireStatusLabel(
       return t("fireRanLate");
     case "missed":
       return t("fireMissed");
+    case "skipped":
+      return t("fireSkipped");
   }
 }
 

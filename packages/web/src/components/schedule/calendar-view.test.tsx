@@ -294,6 +294,22 @@ describe("CalendarView — R9-024 persona scoping", () => {
     expect(personaIdArg).toBe("mara");
   });
 
+  it("says that a routine was skipped because background work was paused (R9-094)", async () => {
+    const result = resultWith("sched-1");
+    const at = result.occurrences[0].fire_at;
+    h.fetchOccurrences.mockResolvedValue({
+      ...result,
+      history: [
+        { schedule_id: "sched-2", at, status: "ran" },
+        { schedule_id: "sched-1", at, status: "skipped" },
+      ],
+    });
+    renderCalendar();
+    expect(
+      await screen.findByText("Skipped, background work was paused"),
+    ).toBeDefined();
+  });
+
   it("delete: confirms (danger tone), calls deleteSchedule, refreshes sidebar + reloads", async () => {
     renderCalendar();
     await screen.findByText("every day at 09:00");

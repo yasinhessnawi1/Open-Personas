@@ -7,13 +7,15 @@ started by itself. This module is the one place that says
 * which group every ledger reason belongs to (:data:`LEDGER_GROUPS`),
 * when a person's month begins (:func:`month_window`),
 * what was spent in it, and how much of that was background work (:func:`month_usage`),
-* whether a task step is background work (:func:`is_background_step`).
+* whether a task step is background work (:func:`is_background_step`),
+* whether background work may still start this month (:class:`BackgroundGate`).
 
 The sums are read from the ledger every time. There is no counter that could drift from it.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -23,35 +25,56 @@ from typing import TYPE_CHECKING, Final
 from dateutil.relativedelta import relativedelta
 from persona.billing.plans import Plan, default_plan, entitled_plan_code, get_plan
 from persona.errors import ScheduleNotFoundError
+from persona.logging import get_logger
 from persona.tasks import Revived, TaskKind, UserDispatch, UserReply
 from sqlalchemy import func, select
 
 from persona_api.db.engine import aware_utc, rls_connection
 from persona_api.db.models import credit_transactions as credit_transactions_t
 from persona_api.db.models import subscription as subscription_t
+from persona_api.services.notifications_service import (
+    create_notification,
+    publish_notification_created,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
 
     from persona.tasks import ResumeTrigger, Task
-    from sqlalchemy import Engine
+    from sqlalchemy import Connection, Engine
 
+    from persona_api.approvals.kill_switch import AutonomyPauseCheck
+    from persona_api.realtime.channel import UserEventChannel
     from persona_api.schedules.store import ScheduleStore
 
 __all__ = [
+    "BACKGROUND_LIMIT",
     "BACKGROUND_STEP_REASON",
     "LEDGER_GROUPS",
     "PERSONA_STARTED_PREFIX",
     "STEP_REASON",
+    "BackgroundGate",
     "LedgerGroup",
+    "MayStart",
     "Month",
     "MonthUsage",
     "SourceSpend",
+    "always_open",
     "is_background_step",
     "month_usage",
     "month_window",
+    "paused_or_at_limit",
     "unmetered_month",
 ]
+
+_log = get_logger("api.background_limit")
+
+#: The word for this limit wherever it leaves a trace: the bell's kind, and the reason in the
+#: audit row of a routine that was skipped.
+BACKGROUND_LIMIT: Final = "background_limit"
+
+#: Asks whether background work may start for an owner now. ``False`` means the work is left out.
+MayStart = Callable[[str], bool]
 
 #: The ledger reason of a task step the person asked for, and of one that ran by itself.
 STEP_REASON: Final = "task_leg"
@@ -187,6 +210,101 @@ def unmetered_month(*, now: datetime) -> MonthUsage:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _Account:
+    """What the subscription row says about a person's month."""
+
+    plan: Plan
+    month: Month
+    #: They switched the limit off, or let the work go on this month.
+    limit_lifted: bool
+
+
+def always_open(_owner_id: str) -> bool:
+    """The gate where there is no limit (self-hosted, flag off): it asks nothing."""
+    return True
+
+
+class BackgroundGate:
+    """Lets background work start until it used half of the month's credits.
+
+    Asked before a piece of work starts, never in the middle of one, so the last piece may end
+    a little above the limit.
+    """
+
+    def __init__(
+        self, rls_engine: Engine, *, event_channel: UserEventChannel | None = None
+    ) -> None:
+        """``event_channel`` shows a new line in the bell at once; without it, on the next poll."""
+        self._engine = rls_engine
+        self._event_channel = event_channel
+
+    def may_start(self, owner_id: str) -> bool:
+        """Whether background work may start for this owner now. Never raises.
+
+        The person is told once a month before the limit (at 80 percent) and once when the work
+        pauses. When the month cannot be read the work runs: a broken check must not silence
+        every routine.
+        """
+        now = datetime.now(UTC)
+        try:
+            with rls_connection(self._engine, owner_id) as conn:
+                account = _account(conn, user_id=owner_id, now=now)
+                if account.limit_lifted:
+                    return True
+                used = _background_used(_spent(conn, user_id=owner_id, since=account.month.start))
+        except Exception as exc:  # noqa: BLE001 - see above
+            _log.warning(
+                "background limit not checked, the work runs: {err}",
+                err=str(exc),
+                owner_id=owner_id,
+            )
+            return True
+        limit = account.plan.included_allowance_credits // 2
+        if used >= limit:
+            _log.info("background work is paused for this month", owner_id=owner_id)
+            self._tell(owner_id, "paused", account.month, used=used, limit=limit)
+            return False
+        if used * 5 >= limit * 4:
+            self._tell(owner_id, "warning", account.month, used=used, limit=limit)
+        return True
+
+    def _tell(self, owner_id: str, what: str, month: Month, *, used: int, limit: int) -> None:
+        """Say it in the bell, once a month: the month is in the key. Never raises."""
+        ref_id = f"{what}:{month.start.isoformat()}"
+        try:
+            with rls_connection(self._engine, owner_id) as conn:
+                is_new = create_notification(
+                    conn=conn,
+                    owner_id=owner_id,
+                    kind=BACKGROUND_LIMIT,
+                    ref_id=ref_id,
+                    level="warning",
+                    message_key=f"notifications.backgroundLimit.{what}",
+                    # Credits and an instant: the page writes them as dollars and a local date.
+                    params={
+                        "used": str(used),
+                        "limit": str(limit),
+                        "until": month.end.isoformat(),
+                    },
+                )
+            if is_new:
+                publish_notification_created(
+                    self._event_channel, owner_id=owner_id, kind=BACKGROUND_LIMIT, ref_id=ref_id
+                )
+        except Exception as exc:  # noqa: BLE001 - the answer stands whether or not it was told
+            _log.warning("could not tell the owner about their limit: {err}", err=str(exc))
+
+
+def paused_or_at_limit(pause_check: AutonomyPauseCheck, may_start: MayStart) -> AutonomyPauseCheck:
+    """One pause check for a persona that speaks first: its owner paused it, or the limit did."""
+
+    def check(owner_id: str) -> bool:
+        return pause_check(owner_id) or not may_start(owner_id)
+
+    return check
+
+
 def month_usage(rls_engine: Engine, *, user_id: str, now: datetime) -> MonthUsage:
     """What ``user_id`` spent since their month began, by source.
 
@@ -194,47 +312,13 @@ def month_usage(rls_engine: Engine, *, user_id: str, now: datetime) -> MonthUsag
     payment that is Free, whatever the subscription row still names.
     """
     with rls_connection(rls_engine, user_id) as conn:
-        subscription = conn.execute(
-            select(
-                subscription_t.c.plan_code,
-                subscription_t.c.status,
-                subscription_t.c.current_period_start,
-            ).where(subscription_t.c.user_id == user_id)
-        ).first()
-        plan_code, status, period_start = subscription or (None, None, None)
-        plan = _entitled_plan(plan_code, status)
-        month = month_window(None if plan.is_default else aware_utc(period_start), now=now)
-        rows = conn.execute(
-            select(
-                credit_transactions_t.c.reason,
-                credit_transactions_t.c.cost_basis,
-                func.sum(credit_transactions_t.c.delta),
-                func.count(),
-                func.sum(credit_transactions_t.c.cost_cents),
-            )
-            .where(
-                credit_transactions_t.c.user_id == user_id,
-                credit_transactions_t.c.created_at >= month.start,
-            )
-            .group_by(credit_transactions_t.c.reason, credit_transactions_t.c.cost_basis)
-        ).all()
-    spent = _by_source(
-        SourceSpend(
-            source=_source(reason),
-            credits=-int(delta),
-            events=int(events),
-            cost_cents=None if cost is None else float(cost),
-            cost_basis=basis,
-        )
-        for reason, basis, delta, events, cost in rows
-    )
+        account = _account(conn, user_id=user_id, now=now)
+        spent = _spent(conn, user_id=user_id, since=account.month.start)
     return MonthUsage(
-        month=month,
-        month_credits=plan.included_allowance_credits,
+        month=account.month,
+        month_credits=account.plan.included_allowance_credits,
         spent=spent,
-        background_used=sum(
-            s.credits for s in spent if LEDGER_GROUPS.get(s.source) is LedgerGroup.BACKGROUND
-        ),
+        background_used=_background_used(spent),
     )
 
 
@@ -261,6 +345,59 @@ def is_background_step(
     except ScheduleNotFoundError:
         return standing
     return schedule.recurrence is not None
+
+
+def _account(conn: Connection, *, user_id: str, now: datetime) -> _Account:
+    """The plan and the month of a person, and whether they lifted the limit."""
+    row = conn.execute(
+        select(
+            subscription_t.c.plan_code,
+            subscription_t.c.status,
+            subscription_t.c.current_period_start,
+            subscription_t.c.background_limit_off_at,
+            subscription_t.c.background_continue_month,
+        ).where(subscription_t.c.user_id == user_id)
+    ).first()
+    plan_code, status, period_start, off_at, continue_month = row or (None,) * 5
+    plan = _entitled_plan(plan_code, status)
+    month = month_window(None if plan.is_default else aware_utc(period_start), now=now)
+    return _Account(
+        plan=plan,
+        month=month,
+        limit_lifted=off_at is not None or aware_utc(continue_month) == month.start,
+    )
+
+
+def _spent(conn: Connection, *, user_id: str, since: datetime) -> tuple[SourceSpend, ...]:
+    """What the ledger says was spent from ``since`` on, by source."""
+    rows = conn.execute(
+        select(
+            credit_transactions_t.c.reason,
+            credit_transactions_t.c.cost_basis,
+            func.sum(credit_transactions_t.c.delta),
+            func.count(),
+            func.sum(credit_transactions_t.c.cost_cents),
+        )
+        .where(
+            credit_transactions_t.c.user_id == user_id,
+            credit_transactions_t.c.created_at >= since,
+        )
+        .group_by(credit_transactions_t.c.reason, credit_transactions_t.c.cost_basis)
+    ).all()
+    return _by_source(
+        SourceSpend(
+            source=_source(reason),
+            credits=-int(delta),
+            events=int(events),
+            cost_cents=None if cost is None else float(cost),
+            cost_basis=basis,
+        )
+        for reason, basis, delta, events, cost in rows
+    )
+
+
+def _background_used(spent: Iterable[SourceSpend]) -> int:
+    return sum(s.credits for s in spent if LEDGER_GROUPS.get(s.source) is LedgerGroup.BACKGROUND)
 
 
 def _source(reason: str) -> str:

@@ -15,6 +15,7 @@ from persona_api.editions import (
     CommunityOwnerResolver,
     MeteredCreditsPolicy,
     UnlimitedCreditsPolicy,
+    build_background_gate,
     build_credits_policy,
     build_owner_resolver,
     check_gateway_edition_posture,
@@ -22,6 +23,7 @@ from persona_api.editions import (
 )
 from persona_api.editions.guard import _is_loopback
 from persona_api.errors import CloudGatewayNotVettedError, PublicNoAuthRefusedError
+from persona_api.services.background_limit import BackgroundGate, always_open
 
 
 def test_edition_defaults_to_community(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -53,6 +55,40 @@ def test_build_credits_policy_selects_by_edition() -> None:
     community = build_credits_policy(APIConfig(edition=Edition.community))
     assert isinstance(cloud, MeteredCreditsPolicy)
     assert isinstance(community, UnlimitedCreditsPolicy)
+
+
+def test_the_background_limit_is_off_until_it_is_switched_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("PERSONA_BACKGROUND_LIMIT_ENABLED", raising=False)
+    assert APIConfig(edition=Edition.cloud).background_limit_enabled is False
+    monkeypatch.setenv("PERSONA_BACKGROUND_LIMIT_ENABLED", "true")
+    assert APIConfig(edition=Edition.cloud).background_limit_enabled is True
+
+
+@pytest.mark.parametrize(
+    ("edition", "enabled"),
+    [(Edition.cloud, False), (Edition.community, False), (Edition.community, True)],
+)
+def test_without_the_limit_the_gate_is_open_and_asks_nothing(
+    edition: Edition,
+    enabled: bool,  # noqa: FBT001
+) -> None:
+    untouched = object()  # any query or write on it would raise
+    gate = build_background_gate(
+        APIConfig(edition=edition, background_limit_enabled=enabled),
+        rls_engine=untouched,  # type: ignore[arg-type]
+    )
+    assert gate is always_open
+    assert gate("somebody") is True
+
+
+def test_the_cloud_with_the_flag_on_has_the_limit() -> None:
+    gate = build_background_gate(
+        APIConfig(edition=Edition.cloud, background_limit_enabled=True),
+        rls_engine=object(),  # type: ignore[arg-type]
+    )
+    assert isinstance(getattr(gate, "__self__", None), BackgroundGate)
 
 
 @pytest.mark.asyncio

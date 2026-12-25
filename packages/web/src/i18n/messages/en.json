@@ -1406,6 +1406,7 @@
       "fireRan": "Ran",
       "fireRanLate": "Ran late",
       "fireMissed": "Missed",
+      "fireSkipped": "Skipped, background work was paused",
       "currentCadence": "Now: {terms}",
       "cadenceNotPickable": "This runs {terms}. That cadence can't be shown in this picker, so applying will replace it with what you set here.",
       "cadenceUnknown": "Couldn't load the current cadence, so applying will replace it with what you set here."
