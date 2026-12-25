@@ -93,6 +93,16 @@ Per-spec entries are added by the close-out phase of each spec.
   only, with every channel still working exactly as before. Previously the only
   way to stop it would have been to turn the whole connector off, replies
   included.
+- **A persona can read a skill's detail in full instead of a shortened version (R9-152).** A skill
+  may now keep detail in `sections/<name>.md` beside its `SKILL.md`. The front page is always
+  given to the model and lists each section with when to read it; the model reads one by calling
+  `use_skill` with `section`, and gets its exact text. The research skill is the first to use
+  this: its procedure, its rules and its rubric for judging sources used to be cut to fit, and
+  now all of it reaches the model. Reading a section takes one more model call in that turn. A
+  skill's approval covers its sections: if one changes, you are asked again, and a file that is
+  not the approved one is never read. Skills without sections are unchanged and need no new
+  approval. Front pages and sections together may use 6,000 tokens in a turn; past that the
+  model is told what was not loaded.
 - **`persona.logging.looks_like_secret()` is new public API in persona-core
   (MIT).** It answers whether a string contains a recognisable credential, from
   the same list `redact_secrets` masks with. Use it to decide not to print

@@ -108,6 +108,7 @@ from persona_runtime.schedule_claim import (
 )
 from persona_runtime.side_calls import priced_round as _side_priced_round
 from persona_runtime.side_calls import side_call_scope
+from persona_runtime.skill_sections import find_section, read_skill_section
 from persona_runtime.task_origination import (
     Clause,
     ContractDraft,
@@ -139,7 +140,7 @@ if TYPE_CHECKING:
     from persona.schema.content import MessageContent
     from persona.schema.conversation import Conversation
     from persona.schema.persona import Persona
-    from persona.schema.skills import SkillSpec
+    from persona.schema.skills import SkillSection, SkillSpec
     from persona.skills import SkillConsentPort, SkillInjector, SkillScanner
     from persona.stores.protocol import MemoryStore
     from persona.tasks import TaskStateReader
@@ -1663,19 +1664,33 @@ class ConversationLoop:
                     ):
                         spec = self._skills_by_name[name]
                         params = result.data.get("parameters")
-                        composed = await self._compose_skill(
-                            spec,
-                            composition,
-                            matched_skill_content,
-                            params if isinstance(params, dict) else None,
-                        )
-                        if composed.message is not None:
-                            tool_messages.append(self._system_message(composed.message))
-                        if composed.content is not None:
-                            matched_skill_content = composed.content
-                            skill_used = skill_used or name
-                        if composed.record is not None:
-                            skills_invoked.append(composed.record)
+                        section = result.data.get("section")
+                        # S4: a section belongs to an active skill, so reading one from a
+                        # skill that is not active yet activates it first.
+                        if section is None or name not in composition.chain:
+                            composed = await self._compose_skill(
+                                spec,
+                                composition,
+                                matched_skill_content,
+                                params if isinstance(params, dict) else None,
+                            )
+                            if composed.message is not None:
+                                tool_messages.append(self._system_message(composed.message))
+                            if composed.content is not None:
+                                matched_skill_content = composed.content
+                                skill_used = skill_used or name
+                            if composed.record is not None:
+                                skills_invoked.append(composed.record)
+                        if section is not None and name in composition.chain:
+                            composed = self._compose_section(
+                                spec, str(section), composition, matched_skill_content
+                            )
+                            if composed.message is not None:
+                                tool_messages.append(self._system_message(composed.message))
+                            if composed.content is not None:
+                                matched_skill_content = composed.content
+                            if composed.record is not None:
+                                skills_invoked.append(composed.record)
                 # One round = one re-prompt-after-dispatch (D-05-11), regardless
                 # of how many tool calls this round contained. The counter bounds
                 # re-generations, not individual dispatches.
@@ -2177,7 +2192,13 @@ class ConversationLoop:
     def _system_message(text: str) -> ConversationMessage:
         return ConversationMessage(role="system", content=text, created_at=datetime.now(UTC))
 
-    def _emit_skill_audit(self, spec: SkillSpec, action: AuditAction, consent_state: str) -> None:
+    def _emit_skill_audit(
+        self,
+        spec: SkillSpec,
+        action: AuditAction,
+        consent_state: str,
+        section: SkillSection | None = None,
+    ) -> None:
         """Emit exactly one skill AuditEvent (S1-D-7); ``None`` sink ⇒ no-op.
 
         Best-effort + inert: a failing audit sink must never perturb the
@@ -2193,6 +2214,7 @@ class ConversationLoop:
                     action=action,
                     consent_state=consent_state,
                     timestamp=datetime.now(UTC),
+                    section=section,
                 )
             )
         except Exception:  # noqa: BLE001 — audit must never break the turn
@@ -2271,6 +2293,42 @@ class ConversationLoop:
         record = SkillInvocation(
             name=spec.name, parameters=parameters, content_tokens=injected_tokens
         )
+        return _ComposedSkill(merged, None, record)
+
+    def _compose_section(
+        self,
+        spec: SkillSpec,
+        name: str,
+        state: SkillCompositionState,
+        current_content: str | None,
+    ) -> _ComposedSkill:
+        """Read one section of an active skill under the same gate, guard and audit (Spec S4)."""
+        section = find_section(spec, name)
+        if not self._consent_ok(spec):
+            self._emit_skill_audit(spec, AuditAction.SKILL_REFUSED, "refused_no_consent", section)
+            return _ComposedSkill(
+                None,
+                f"Section '{name}' was not loaded: skill '{spec.name}' has not been approved "
+                "for this persona.",
+                None,
+            )
+        read = read_skill_section(
+            spec,
+            name,
+            injector=self._injector,
+            state=state,
+            is_loaded=lambda text: text in (current_content or ""),
+        )
+        if read.refusal is not None:
+            self._emit_skill_audit(spec, AuditAction.SKILL_REFUSED, read.refusal, section)
+        if read.content is None:
+            return _ComposedSkill(None, read.message, None)
+        guarded = subordinate(read.content, trust=spec.trust, nonce=self._nonce_source())
+        self._emit_skill_audit(
+            spec, AuditAction.SKILL_INJECTED, injection_consent_state(spec.trust), section
+        )
+        merged = guarded if current_content is None else f"{current_content}\n\n{guarded}"
+        record = SkillInvocation(name=spec.name, content_tokens=read.tokens, section=name)
         return _ComposedSkill(merged, None, record)
 
     def _retrieve(

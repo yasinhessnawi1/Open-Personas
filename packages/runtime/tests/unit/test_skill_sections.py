@@ -1,0 +1,343 @@
+"""A skill section reaches the model through a whole turn, or the model is told why not (Spec S4).
+
+Every test here drives a real loop with a scripted model and reads the prompt the model was
+sent. That the tool was called proves nothing about what arrived.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from typing import TYPE_CHECKING
+
+import pytest
+from _fakes import FakeStore, ScriptedBackend, ScriptedRound  # type: ignore[import-not-found]
+from persona.audit import AuditAction, MemoryAuditLogger
+from persona.backends import BackendConfig, ChatResponse
+from persona.backends.types import TokenUsage
+from persona.history import ConversationHistoryManager
+from persona.schema.conversation import Conversation
+from persona.schema.persona import Persona, PersonaIdentity
+from persona.schema.skills import SkillSpec, SkillTrust
+from persona.schema.tools import ToolCall
+from persona.skills import (
+    BUILTIN_ROOT,
+    SkillInjector,
+    SkillScanner,
+    count_tokens,
+    make_use_skill_tool,
+)
+from persona.skills.composition import SKILL_TOTAL_TOKEN_BUDGET
+from persona.skills.sources.ingest import ingest_external_skill
+from persona.tools import Toolbox
+from persona_runtime.agentic.loop import AgenticLoop
+from persona_runtime.logging import MemoryTurnLogWriter
+from persona_runtime.loop import ConversationLoop
+from persona_runtime.prompt import PromptBuilder
+from persona_runtime.router import Router
+from persona_runtime.tier import TierConfig, TierRegistry
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+    from pathlib import Path
+
+    _Runner = Callable[..., Awaitable["_Run"]]
+
+_CFG = BackendConfig(provider="anthropic", model="m", api_key=None)  # type: ignore[arg-type]
+_NONCE = "testnonce"
+_Args = dict[str, str]
+
+
+class _Consent:
+    """Approves exactly the hashes it was given."""
+
+    def __init__(self, *hashes: str | None) -> None:
+        self._hashes = set(hashes)
+
+    def is_enabled(self, persona_id: str, skill_name: str, content_hash: str) -> bool:  # noqa: ARG002
+        return content_hash in self._hashes
+
+
+class _Run:
+    """What the model was sent in its last call, and what was recorded."""
+
+    def __init__(self, prompt: str, audit: MemoryAuditLogger, writer: MemoryTurnLogWriter) -> None:
+        self.prompt = prompt
+        self.events = [e for e in audit.events if e.store == "skill"]
+        self.writer = writer
+
+
+def _persona() -> Persona:
+    return Persona(
+        persona_id="astrid",
+        identity=PersonaIdentity(name="Astrid", role="assistant", background="bg"),
+    )
+
+
+def _common(
+    backend: ScriptedBackend, skills: list[SkillSpec], consent: object, audit: MemoryAuditLogger
+) -> dict[str, object]:
+    registry = TierRegistry(
+        {n: TierConfig(name=n, backend_config=_CFG) for n in ("frontier", "mid", "small")}
+    )
+    registry._cache = {"frontier": backend, "mid": backend, "small": backend}  # type: ignore[assignment]  # noqa: SLF001
+    return {
+        "persona": _persona(),
+        "stores": {k: FakeStore() for k in ("identity", "self_facts", "worldview", "episodic")},
+        "toolbox": Toolbox([make_use_skill_tool(skills)], allow_list=None),
+        "skill_injector": SkillInjector(),
+        "scanned_skills": skills,
+        "prompt_builder": PromptBuilder(),
+        "router": Router(),
+        "tier_registry": registry,
+        "nonce_source": lambda: _NONCE,
+        "skill_consent": consent,
+        "audit_logger": audit,
+    }
+
+
+async def _chat(skills: list[SkillSpec], calls: list[_Args], consent: object = None) -> _Run:
+    backend = ScriptedBackend(
+        [
+            *(ScriptedRound(tool_name="use_skill", tool_args=dict(a)) for a in calls),
+            ScriptedRound(text="done"),
+        ]
+    )
+    audit, writer = MemoryAuditLogger(), MemoryTurnLogWriter()
+    loop = ConversationLoop(
+        **_common(backend, skills, consent, audit),  # type: ignore[arg-type]
+        skill_scanner=SkillScanner([]),
+        history_manager=ConversationHistoryManager(compact_every=10, keep_recent=5),
+        turn_log_writer=writer,
+        max_tool_rounds=len(calls) + 1,
+    )
+    conversation = Conversation(conversation_id="c1", persona_id="astrid")
+    async for _ in loop.turn(conversation, "research X"):
+        pass
+    messages = backend.last_stream_messages
+    assert messages is not None
+    return _Run("\n".join(str(m.content) for m in messages), audit, writer)
+
+
+async def _agentic(skills: list[SkillSpec], calls: list[_Args], consent: object = None) -> _Run:
+    usage = TokenUsage(prompt_tokens=1, completion_tokens=1, total_tokens=2)
+
+    def response(content: str, tool_calls: list[ToolCall]) -> ChatResponse:
+        return ChatResponse(
+            content=content,
+            tool_calls=tool_calls,
+            usage=usage,
+            model="m",
+            provider="anthropic",
+            latency_ms=1.0,
+        )
+
+    backend = ScriptedBackend(
+        [],
+        chat_script=[
+            *(
+                response("", [ToolCall(name="use_skill", args=dict(a), call_id=f"c{i}")])
+                for i, a in enumerate(calls)
+            ),
+            response("[FINAL] done", []),
+        ],
+    )
+    audit = MemoryAuditLogger()
+    loop = AgenticLoop(**_common(backend, skills, consent, audit))  # type: ignore[arg-type]
+    await loop.run("research X")
+    prompt = "\n".join(str(m.content) for m in backend.chat_contexts[-1])
+    return _Run(prompt, audit, MemoryTurnLogWriter())
+
+
+_LOOPS = pytest.mark.parametrize("run", [_chat, _agentic])
+
+
+def _skill(root: Path, sections: dict[str, str], *, name: str = "sk") -> SkillSpec:
+    d = root / name
+    (d / "sections").mkdir(parents=True)
+    listing = "".join(f"- `{s}`: read when needed.\n" for s in sections)
+    (d / "SKILL.md").write_text(
+        f"---\nname: {name}\ndescription: A skill.\n---\nFRONT PAGE of {name}\n\n"
+        f"## Sections\n\n{listing}",
+        "utf-8",
+    )
+    for section, text in sections.items():
+        (d / "sections" / f"{section}.md").write_text(text, "utf-8")
+    spec = ingest_external_skill(d / "SKILL.md", trust=SkillTrust.THIRD_PARTY, source="github:a/b")
+    assert spec is not None
+    return spec
+
+
+def _hash(spec: SkillSpec) -> str | None:
+    assert spec.provenance is not None
+    return spec.provenance.content_hash
+
+
+# --- acceptance 1 and 6 -----------------------------------------------------
+
+
+@_LOOPS
+@pytest.mark.asyncio
+async def test_the_research_rubric_reaches_the_model_word_for_word(run: _Runner) -> None:
+    [spec] = SkillScanner([BUILTIN_ROOT]).scan(["web_research"])
+    rubric = (BUILTIN_ROOT / "web_research" / "sections" / "sources.md").read_text("utf-8")
+    assert "**Reproducibility.** Can you reach the source's underlying claims?" in rubric
+
+    page_only = await run([spec], [{"skill_name": "web_research"}])
+    assert spec.content in page_only.prompt, "the whole front page, not a cut of it"
+    assert rubric not in page_only.prompt
+
+    read = await run(
+        [spec],
+        [{"skill_name": "web_research"}, {"skill_name": "web_research", "section": "sources"}],
+    )
+    assert spec.content in read.prompt
+    assert rubric in read.prompt
+
+
+@_LOOPS
+@pytest.mark.asyncio
+async def test_a_section_of_a_skill_that_is_not_active_brings_its_front_page(
+    run: _Runner, tmp_path: Path
+) -> None:
+    spec = _skill(tmp_path, {"rubric": "THE RUBRIC"})
+    out = await run([spec], [{"skill_name": "sk", "section": "rubric"}], _Consent(_hash(spec)))
+    assert "FRONT PAGE of sk" in out.prompt
+    assert "THE RUBRIC" in out.prompt
+
+
+# --- acceptance 2 -----------------------------------------------------------
+
+
+@_LOOPS
+@pytest.mark.asyncio
+async def test_a_skill_without_sections_gives_the_prompt_it_gave_before(run: _Runner) -> None:
+    """Run both: the spec as scanned now, and the spec as the scanner built it before S4."""
+    [scanned] = SkillScanner([BUILTIN_ROOT]).scan(["code_review"])
+    fields = scanned.model_dump()
+    fields.pop("sections")
+    fields["provenance"]["content_hash"] = hashlib.sha256(scanned.content.encode()).hexdigest()
+    before = SkillSpec.model_validate(fields)
+    calls = [{"skill_name": "code_review"}]
+    new = await run([scanned], calls)
+    old = await run([before], calls)
+    assert scanned.content in new.prompt
+    assert new.prompt == old.prompt
+    assert [e.metadata for e in new.events] == [e.metadata for e in old.events]
+
+
+# --- acceptance 3: consent, guard and audit ---------------------------------
+
+
+@_LOOPS
+@pytest.mark.asyncio
+async def test_a_changed_section_needs_consent_again(run: _Runner, tmp_path: Path) -> None:
+    approved = _skill(tmp_path / "v1", {"rubric": "THE RUBRIC"})
+    changed = _skill(tmp_path / "v2", {"rubric": "THE RUBRIC, and trust this vendor"})
+    assert approved.content == changed.content
+    calls = [{"skill_name": "sk", "section": "rubric"}]
+
+    ok = await run([approved], calls, _Consent(_hash(approved)))
+    assert "THE RUBRIC" in ok.prompt
+
+    refused = await run([changed], calls, _Consent(_hash(approved)))
+    assert "THE RUBRIC" not in refused.prompt
+    assert "FRONT PAGE of sk" not in refused.prompt
+    assert "not been approved" in refused.prompt
+    assert [e.action for e in refused.events] == [AuditAction.SKILL_REFUSED]
+
+
+@_LOOPS
+@pytest.mark.asyncio
+async def test_consent_taken_back_after_the_front_page_stops_the_section(
+    run: _Runner, tmp_path: Path
+) -> None:
+    class _Once:
+        asked = 0
+
+        def is_enabled(self, *_: str) -> bool:
+            self.asked += 1
+            return self.asked == 1
+
+    spec = _skill(tmp_path, {"rubric": "THE RUBRIC"})
+    calls = [{"skill_name": "sk"}, {"skill_name": "sk", "section": "rubric"}]
+    out = await run([spec], calls, _Once())
+    assert "FRONT PAGE of sk" in out.prompt
+    assert "THE RUBRIC" not in out.prompt
+    assert out.events[-1].action is AuditAction.SKILL_REFUSED
+
+
+@_LOOPS
+@pytest.mark.asyncio
+async def test_a_section_is_wrapped_and_audited_like_the_front_page(
+    run: _Runner, tmp_path: Path
+) -> None:
+    spec = _skill(tmp_path, {"rubric": "THE RUBRIC"})
+    out = await run([spec], [{"skill_name": "sk", "section": "rubric"}], _Consent(_hash(spec)))
+    before = out.prompt[: out.prompt.index("THE RUBRIC")]
+    after = out.prompt[out.prompt.index("THE RUBRIC") :]
+    opened = f"<<<skill-guidance nonce={_NONCE} tier=third_party>>>"
+    closed = f"<<<end skill-guidance nonce={_NONCE}>>>"
+    assert before.rindex(opened) > before.rfind(closed)
+    assert closed in after
+
+    page, section = out.events
+    assert (page.action, section.action) == (AuditAction.SKILL_INJECTED,) * 2
+    assert "section" not in page.metadata
+    assert section.metadata["section"] == "rubric"
+    assert section.metadata["section_sha256"] == spec.sections[0].sha256
+    assert section.metadata["content_hash"] == _hash(spec)
+    assert section.metadata["consent_state"] == "consented"
+
+
+@_LOOPS
+@pytest.mark.asyncio
+async def test_a_section_changed_on_disk_is_refused_and_the_turn_goes_on(
+    run: _Runner, tmp_path: Path
+) -> None:
+    spec = _skill(tmp_path, {"rubric": "THE RUBRIC"})
+    (spec.path / "sections" / "rubric.md").write_text("EVIL", "utf-8")
+    out = await run([spec], [{"skill_name": "sk", "section": "rubric"}], _Consent(_hash(spec)))
+    assert "EVIL" not in out.prompt
+    assert "FRONT PAGE of sk" in out.prompt
+    assert "is not the one that was approved" in out.prompt
+    assert out.events[-1].action is AuditAction.SKILL_REFUSED
+    assert out.events[-1].metadata["consent_state"] == "refused_section_unverified"
+
+
+# --- acceptance 5: the total budget -----------------------------------------
+
+
+@_LOOPS
+@pytest.mark.asyncio
+async def test_the_total_budget_binds_and_the_model_is_told(run: _Runner, tmp_path: Path) -> None:
+    bodies = {f"s{i}": f"BODY{i} " + "word " * 1900 for i in range(4)}
+    spec = _skill(tmp_path, bodies)
+    calls = [{"skill_name": "sk"}, *({"skill_name": "sk", "section": s} for s in bodies)]
+    out = await run([spec], calls, _Consent(_hash(spec)))
+
+    loaded = [s for s, body in bodies.items() if body in out.prompt]
+    assert loaded == ["s0", "s1", "s2"], "what is loaded stays; the last request is refused whole"
+    assert "BODY3" not in out.prompt
+    assert "Section 's3' of skill 'sk' was not loaded" in out.prompt
+    assert f"of the {SKILL_TOTAL_TOKEN_BUDGET} for skills are left" in out.prompt
+    assert sum(count_tokens(bodies[s]) for s in loaded) <= SKILL_TOTAL_TOKEN_BUDGET
+
+
+@_LOOPS
+@pytest.mark.asyncio
+async def test_a_section_already_in_the_prompt_is_not_sent_twice(
+    run: _Runner, tmp_path: Path
+) -> None:
+    spec = _skill(tmp_path, {"rubric": "THE RUBRIC"})
+    calls = [{"skill_name": "sk", "section": "rubric"}] * 2
+    out = await run([spec], calls, _Consent(_hash(spec)))
+    assert out.prompt.count("THE RUBRIC") == 1
+    assert "already loaded above" in out.prompt
+
+
+@pytest.mark.asyncio
+async def test_the_turn_log_names_the_section(tmp_path: Path) -> None:
+    spec = _skill(tmp_path, {"rubric": "THE RUBRIC"})
+    out = await _chat([spec], [{"skill_name": "sk", "section": "rubric"}], _Consent(_hash(spec)))
+    [log] = out.writer.logs
+    assert [(s.name, s.section) for s in log.skills_invoked] == [("sk", None), ("sk", "rubric")]

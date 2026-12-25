@@ -56,6 +56,7 @@ class SkillInvocation(BaseModel):
         parameters: The ``parameters`` object the model passed to ``use_skill``
             (``None`` when none were supplied).
         content_tokens: Tokens of skill content injected for this activation.
+        section: The section read (Spec S4); ``None`` for the skill's front page.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -63,6 +64,7 @@ class SkillInvocation(BaseModel):
     name: str
     parameters: dict[str, Any] | None = None
     content_tokens: int = Field(default=0, ge=0)
+    section: str | None = None
 
 
 class TurnLog(BaseModel):

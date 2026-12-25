@@ -94,6 +94,7 @@ from persona_runtime.questions import QuestionRegistry
 from persona_runtime.routing import served_identity, tier_for
 from persona_runtime.safety_intercept import InterceptAction, classify_user_message
 from persona_runtime.side_calls import side_call_scope
+from persona_runtime.skill_sections import find_section, read_skill_section
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -103,7 +104,7 @@ if TYPE_CHECKING:
     from persona.backends.types import BackendAttempt
     from persona.sandbox.result import SandboxFile
     from persona.schema.persona import Persona
-    from persona.schema.skills import SkillSpec
+    from persona.schema.skills import SkillSection, SkillSpec
     from persona.schema.tools import ToolCall
     from persona.skills import SkillConsentPort, SkillInjector
     from persona.stores.protocol import MemoryStore
@@ -1290,7 +1291,13 @@ class AgenticLoop:
 
     # ----- use_skill intercept (D-04-10 / D-06-9) --------------------------
 
-    def _emit_skill_audit(self, spec: SkillSpec, action: AuditAction, consent_state: str) -> None:
+    def _emit_skill_audit(
+        self,
+        spec: SkillSpec,
+        action: AuditAction,
+        consent_state: str,
+        section: SkillSection | None = None,
+    ) -> None:
         """Emit exactly one skill AuditEvent (S1-D-7); ``None`` sink ⇒ no-op, inert."""
         if self._audit is None:
             return
@@ -1302,6 +1309,7 @@ class AgenticLoop:
                     action=action,
                     consent_state=consent_state,
                     timestamp=datetime.now(UTC),
+                    section=section,
                 )
             )
         except Exception:  # noqa: BLE001 — audit must never break the run
@@ -1341,6 +1349,17 @@ class AgenticLoop:
         spec = self._skills_by_name.get(name)
         if spec is None:
             return
+        section = result.data.get("section")
+        # S4: a section belongs to an active skill, so reading one from a skill that is not
+        # active yet activates it first.
+        if section is None or name not in self._composition.chain:
+            await self._inject_skill(spec, context)
+        if section is not None and name in self._composition.chain:
+            self._inject_section(spec, str(section), context)
+
+    async def _inject_skill(self, spec: SkillSpec, context: list[ConversationMessage]) -> None:
+        """Append the skill's front page, or the reason it was not activated."""
+        name = spec.name
         if not self._consent_ok(spec):
             self._emit_skill_audit(spec, AuditAction.SKILL_REFUSED, "refused_no_consent")
             _logger.info("skill activation refused: no consent skill={s}", s=name)
@@ -1383,6 +1402,39 @@ class AgenticLoop:
             spec, AuditAction.SKILL_INJECTED, injection_consent_state(spec.trust)
         )
         context.append(self._system(f"Activated skill '{name}'.\n\n{guarded}"))
+
+    def _inject_section(
+        self, spec: SkillSpec, name: str, context: list[ConversationMessage]
+    ) -> None:
+        """Append one section of an active skill under the same gate, guard and audit (Spec S4)."""
+        section = find_section(spec, name)
+        if not self._consent_ok(spec):
+            self._emit_skill_audit(spec, AuditAction.SKILL_REFUSED, "refused_no_consent", section)
+            context.append(
+                self._system(
+                    f"Section '{name}' was not loaded: skill '{spec.name}' has not been "
+                    "approved for this persona."
+                )
+            )
+            return
+        read = read_skill_section(
+            spec,
+            name,
+            injector=self._injector,
+            state=self._composition,
+            is_loaded=lambda text: any(text in str(m.content) for m in context),
+        )
+        if read.refusal is not None:
+            self._emit_skill_audit(spec, AuditAction.SKILL_REFUSED, read.refusal, section)
+        if read.content is None:
+            context.append(self._system(read.message or ""))
+            return
+        # Self-framed for the same reason as the front page above (S1-D-2).
+        guarded = self_framed(read.content, trust=spec.trust, nonce=self._nonce_source())
+        self._emit_skill_audit(
+            spec, AuditAction.SKILL_INJECTED, injection_consent_state(spec.trust), section
+        )
+        context.append(self._system(guarded))
 
     # ----- dispatch + error recovery (§5.1/§5.2) ---------------------------
 
