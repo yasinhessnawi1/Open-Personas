@@ -250,8 +250,11 @@ def _state_to_store(
     user_id: str,
 ) -> dict[str, Any]:
     """The row's subscription columns for the customer's ``live`` subscriptions."""
+    # One stamped for another user is never this user's plan: the same check the event gets in
+    # ``_apply_scoped``. One without a stamp (made by hand in Stripe) is the customer's own.
+    own = [s for s in live if _metadata_user_id(s) in (None, user_id)]
     # The first payment of an ``incomplete`` one has not gone through: nothing is bought yet.
-    begun = [s for s in live if _field(s, "status") != "incomplete"]
+    begun = [s for s in own if _field(s, "status") != "incomplete"]
     if not begun:
         return {
             "plan_code": "free",

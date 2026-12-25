@@ -506,6 +506,33 @@ def test_a_subscription_stamped_for_another_user_writes_nothing(world: _World) -
     assert world.stripe.calls == []
 
 
+def test_a_listed_subscription_stamped_for_another_user_is_never_chosen(
+    world: _World, logged: list[tuple[str, str, dict[str, Any]]]
+) -> None:
+    """It sits on this customer and is newer, but the user's own event must not store it."""
+    mine = _sub("sub_1")
+    foreign = {**_sub("sub_2", price=_PRO, created=2), "metadata": {"user_id": "u_other"}}
+    world.stripe.hold(mine, foreign)
+
+    world.updated(mine)
+    with_mine = world.state
+    world.stripe.end("sub_1")
+    world.deleted(mine)
+
+    assert with_mine == ("plus", "active", "sub_1")
+    assert world.state == _FREE, "with the own one ended, the other user's is no substitute"
+    assert logged == []
+
+
+def test_a_listed_subscription_without_a_stamp_counts_as_the_customers_own(world: _World) -> None:
+    by_hand = {**_sub("sub_2", price=_PRO, created=2), "metadata": {}}
+    world.stripe.hold(_sub("sub_1"), by_hand)
+
+    world.updated(_sub("sub_1"))
+
+    assert world.state == ("pro", "active", "sub_2")
+
+
 def test_a_subscription_is_the_plan_only_once_its_first_payment_went_through(
     world: _World,
 ) -> None:

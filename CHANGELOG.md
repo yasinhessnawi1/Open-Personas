@@ -364,11 +364,12 @@ Per-spec entries are added by the close-out phase of each spec.
   end of an old subscription does not touch a newer one. When Stripe cannot be asked, the
   webhook answers with an error and Stripe sends the event again. A customer deleted at Stripe
   has no subscription left, but only when Stripe itself says that it was deleted: "no such
-  customer" alone, which a key for the wrong mode also gets, never ends a plan. A paid
-  subscription that matches no configured plan, or has no period, is now a WARNING, and two live
-  subscriptions for one customer are an ERROR, both with ids only. A subscription made for an
-  account that has been erased is now really cancelled: that check failed on the Stripe SDK's
-  own Customer object. Prices and credit amounts are unchanged.
+  customer" alone, which a key for the wrong mode also gets, never ends a plan. A
+  subscription stamped for another user is never stored. A paid subscription that matches no
+  configured plan, or has no period, is now a WARNING, and two live subscriptions for one
+  customer are an ERROR, both with ids only. A subscription made for an account that has been
+  erased is now really cancelled: that check failed on the Stripe SDK's own Customer object.
+  Prices and credit amounts are unchanged.
 - **A subscription made by hand in the Stripe dashboard gives its plan at once (R9-395).** It has
   no checkout session, and the webhook did not look at `customer.subscription.created`, so the
   customer paid and got the credits but stayed on the free plan until a later subscription
