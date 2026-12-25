@@ -670,6 +670,10 @@ Per-spec entries are added by the close-out phase of each spec.
   voice on a separate host the api's dictation proxy goes through that edge, so the
   dictation route (`/v1/stt`) now allows 12 MB. Every other voice route stays at 1 MB,
   because a large unauthenticated body would stall the voice service while it is read.
+- **Deleting a conversation while it is being summarised for memory leaves nothing behind
+  (R9-352).** In a window of a few milliseconds the background job could still store its progress
+  mark (the conversation's id and a message count, no content) after the delete, where it stayed
+  until the account was erased. The delete now waits for that write and removes it.
 - **Forgetting something now also forgets the summary written from it.** A persona
   keeps a short summary of what it knows about you, rebuilt in the background from
   its memories. When you deleted a conversation and asked it to forget, the
