@@ -429,7 +429,8 @@ async def test_an_approval_on_a_runnable_task_still_resumes_at_once(
     note = await _decide(engine, executor, InboxDecision.APPROVE)
 
     assert (executor.calls, note, enqueued) == (1, "", ["task:t1:after:1 user_reply"])
-    assert _shape(store) == (TaskState.WAITING, WaitKind.ON_USER, False)
+    # R9-417: the answer arrived, so the task stopped waiting for it before the action ran.
+    assert _shape(store) == (TaskState.ACTIVE, None, False)
 
 
 def test_the_reply_notes_are_human_and_carry_no_dashes() -> None:

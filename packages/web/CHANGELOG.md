@@ -48,6 +48,13 @@ mirrors only the `persona-web`-touching surface.
 - **i18n**: `notifications.{run.*,persona.ready,personaFallback,lowBalance.*}` keys;
   server rows carry a locale-neutral `message_key` + `params`, resolved at render.
 
+### Fixed
+
+- **An approval whose answer got lost is looked up (R9-417)**: when the request to decide
+  fails, `ApprovalsInbox` reads the approval again. It shows what the record says, says
+  "That didn't go through" only while the approval still waits, and says that it cannot
+  tell when the record cannot be read either.
+
 ---
 
 ## [0.15.0]: 2026-06-07

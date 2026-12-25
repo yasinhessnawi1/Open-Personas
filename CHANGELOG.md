@@ -451,6 +451,15 @@ Per-spec entries are added by the close-out phase of each spec.
   in the last five minutes you are also told the action is done and the task will carry on
   once background work is running again. If the check fails, nothing extra is said. A
   declined approval and an ordinary message ask nothing, and nothing you pay changes.
+- **An approved action runs once, however long its result is (R9-417).** What a tool
+  answered went whole into the task's notes, which hold a limited amount. An answer of a
+  few thousand words did not fit, so nothing recorded that the action had run: the
+  approval looked as if it had failed, the task stood still, and later it could ask for
+  the same action again. Now the answer is cut to what fits, or a short sentence says that
+  the action ran, and the approval is used up and the next step queued in every case. If
+  the server stops while an approved action runs, the task carries on by itself, and its
+  next step is first told that the action may have been done. The approvals page asks
+  what was recorded before it says that an answer didn't go through.
 - **The task page says so when background work is not running (R9-363).** Starting a task,
   answering its question, Resume, Pick up and Retry used to look done while no worker was
   there to carry them out. Now nothing changes and you are told right away, with your text

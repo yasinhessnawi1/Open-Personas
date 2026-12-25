@@ -453,6 +453,11 @@ class CheckpointStore:
         self._engine = engine
         self._budget = token_budget
 
+    @property
+    def token_budget(self) -> int:
+        """What :meth:`append` lets a checkpoint hold, for a writer that must fit in it."""
+        return self._budget
+
     # --- reads (CQS) --------------------------------------------------------
 
     def get_latest(self, owner_id: str, task_id: str) -> TaskCheckpoint | None:

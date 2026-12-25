@@ -705,6 +705,7 @@ class TaskLegHandler:
         acceptance: AcceptanceAssessor | None = None,
         milestones: MilestoneRecorder | None = None,
         drain: LegDrainSignal | None = None,
+        tell_unrecorded_approvals: Callable[[str, str, datetime], bool] | None = None,
     ) -> None:
         self._tasks = task_store
         self._checkpoints = checkpoint_store
@@ -739,6 +740,10 @@ class TaskLegHandler:
         #: seam real: a redeploy stops the leg at its next step boundary with its work saved,
         #: instead of killing it mid-step and paying for the whole leg again on the retry.
         self._drain = drain
+        # R9-417: given (owner_id, task_id, now), writes approved actions whose outcome nobody
+        # recorded into the task's notes and says whether it wrote any. ``None`` (a plain A2
+        # worker, which has no approvals) asks nothing.
+        self._tell_unrecorded_approvals = tell_unrecorded_approvals
         # Spec A4 (T10): the digest hook — publishes a granularity-gated update after the leg's
         # continuation applies. Optional + best-effort; a plain A2 worker wires none.
         self._on_milestone = on_milestone
@@ -945,6 +950,19 @@ class TaskLegHandler:
         if isinstance(payload.trigger, (ScheduledFire, EventFire)) and self._park_if_bound(
             owner, task, now=now
         ):
+            return
+
+        # R9-417: a process that died while an approved action ran left the notes silent about
+        # it, and a step that starts from them would ask for the action again. They are told
+        # first. That takes the place this step was going to write to, so the same trigger is
+        # queued again behind it.
+        if (
+            self._tell_unrecorded_approvals is not None
+            and self._continuation is not None
+            and self._tell_unrecorded_approvals(owner, task.id, now)
+        ):
+            self._continuation.resume(owner, task.id, payload.trigger, now=now)
+            _log.info("task told about an unrecorded approval; step queued again", task_id=task.id)
             return
 
         prior = self._checkpoints.get_latest(owner, payload.task_id)
@@ -1520,6 +1538,7 @@ def register_task_leg_handler(
     acceptance: AcceptanceAssessor | None = None,
     milestones: MilestoneRecorder | None = None,
     drain: LegDrainSignal | None = None,
+    tell_unrecorded_approvals: Callable[[str, str, datetime], bool] | None = None,
 ) -> None:
     """Register the ``task_leg`` handler (A0's task tenant) with its declared idempotency."""
     registry.register(
@@ -1550,6 +1569,7 @@ def register_task_leg_handler(
                 acceptance=acceptance,
                 milestones=milestones,
                 drain=drain,
+                tell_unrecorded_approvals=tell_unrecorded_approvals,
             ),
             idempotency_key=task_leg_idempotency_key,
             retry=TASK_LEG_RETRY_POLICY,

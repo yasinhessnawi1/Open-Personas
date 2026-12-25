@@ -74,6 +74,7 @@ from persona_runtime.routing import tier_for
 
 from persona_api.approvals import ApprovalStore
 from persona_api.approvals.kill_switch import KillSwitchStore
+from persona_api.approvals.record import UnrecordedApprovals
 from persona_api.db.audit_factory import build_audit_logger, build_tool_audit_logger
 from persona_api.editions.factory import build_credits_policy, build_stripe_gateway
 from persona_api.errors import CommunityDbError
@@ -1151,6 +1152,12 @@ def _register_task_leg_tenant(
         leg_budget_micros=leg_budget_micros,
         on_approval_parked=on_approval_parked,
         on_task_stuck=on_task_stuck,
+        # R9-417: a task is told about an approved action that a dying process never recorded.
+        tell_unrecorded_approvals=UnrecordedApprovals(
+            approvals=ApprovalStore(rls_engine),
+            tasks=task_store,
+            checkpoints=CheckpointStore(rls_engine, token_budget=checkpoint_token_budget),
+        ).tell,
         # Spec M3 (T4b): OWNER-billed, CAS-ridden idempotent leg billing. The
         # ``cost_source`` is the shared pricing chain (full catalog coverage);
         # ``rls_engine`` is the same owner-scoped engine the stores use (the A0
