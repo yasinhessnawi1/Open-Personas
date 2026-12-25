@@ -48,6 +48,12 @@ mirrors only the `persona-web`-touching surface.
 - **i18n**: `notifications.{run.*,persona.ready,personaFallback,lowBalance.*}` keys;
   server rows carry a locale-neutral `message_key` + `params`, resolved at render.
 
+### Fixed
+
+- **A task or file that cannot start says why (R9-469).** On a self-hosted SQLite install no
+  worker runs background jobs. The New task dialog and Turn into file now show the API's own
+  sentence, and the dialog keeps what you typed.
+
 ---
 
 ## [0.15.0]: 2026-06-07

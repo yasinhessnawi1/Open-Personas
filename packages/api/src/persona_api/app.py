@@ -69,6 +69,7 @@ from persona_api.editions import (
 )
 from persona_api.errors import register_exception_handlers
 from persona_api.jobs import JobQueue
+from persona_api.jobs.queue import upkeep_queue
 from persona_api.mcp.fly import HttpxFlyMachinesClient
 from persona_api.mcp.fly_runtime import FlyPerTenantMCPRuntime
 from persona_api.mcp.runtime_config import FlyRuntimeConfig
@@ -448,11 +449,12 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     # Spec K2 (T8d): thread the durable ``job_queue`` so a completed agentic run
     # enqueues synthesis (the producer was inert — ``job_queue=None`` — until now).
-    # ``None`` queue keeps the producer a no-op (the community / no-dispatch path).
+    # ``None`` keeps the producer a no-op: no dispatch engine, or SQLite, where no worker could
+    # ever take the job (R9-469).
     run_registry = (
         RunRegistry(
             rls_engine,
-            job_queue=app.state.job_queue,
+            job_queue=upkeep_queue(app.state.job_queue),
             origination=within_runtime_originator,
             # Spec A11: a completed run's run_terminal notification pings the bell live.
             event_channel=event_channel,
@@ -777,7 +779,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 # image-runtime servers through it to per-tenant /mcp URLs (acceptance #4).
                 mcp_runtime=mcp_runtime,
                 # R9-353: a chat door that hands work to the worker first asks whether a live
-                # worker runs it (fails open where ``worker_job_types`` is missing).
+                # worker runs it (a failed check lets it queue; on SQLite none ever runs).
                 check_worker_presence=True,
             )
             app.state.tier_registry = tier_registry
@@ -868,9 +870,10 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # ON by default for community-on-managed-Postgres (so K2 synthesis / K7
     # consolidation / K8 gist actually RUN — real parity), an explicit env flag still
     # wins. The keyless fail-safe is UNTOUCHED: this also requires an RLS engine +
-    # tier registry, so a keyless / legacy-sqlite boot keeps the producers' enqueues
-    # no-op-consumed. (``start_in_process_worker`` additionally REFUSES a non-Postgres
-    # engine — the worker's graph/jobs substrate is Postgres-only.)
+    # tier registry, so a keyless boot has no worker. Neither has legacy-sqlite, ever:
+    # ``start_in_process_worker`` REFUSES a non-Postgres engine (the worker's graph/jobs
+    # substrate is Postgres-only). There the app refuses background work with a sentence and
+    # queues no upkeep (R9-469).
     in_process_worker = None
     _worker_tier_registry = getattr(app.state, "tier_registry", None)
     _worker_enabled = config.effective_in_process_worker(

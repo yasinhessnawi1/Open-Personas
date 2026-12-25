@@ -85,7 +85,7 @@ _CLOUD_ONLY_TABLES = frozenset(
         "wellbeing_disclosures",
         "forgotten_conversations",
         # R9-347: only the Postgres worker writes it; cloud voice reads it, and so do the
-        # chat doors (R9-353), which fail open with a warning where it is missing.
+        # chat doors (R9-353), which on SQLite answer "no worker" without it (R9-469).
         "worker_job_types",
     }
 )

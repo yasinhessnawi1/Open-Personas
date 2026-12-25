@@ -28,6 +28,7 @@ from persona_api.services import (
     run_service,
     task_control_service,
     work_dispatch_service,
+    worker_gate,
 )
 from persona_api.tasks.store import TaskStore
 
@@ -61,6 +62,8 @@ async def start_run(
     # clean 503 before a task is created that no leg could ever run (R1-D-2).
     require_runtime_wired(request, "build_agentic_loop")
     engine = request.app.state.rls_engine
+    # R9-469: SQLite has no worker, so the task would stand at "Starting" for ever.
+    worker_gate.require_worker_database(engine, worker_gate.TASK_LEG_WORK)
     dispatched = work_dispatch_service.dispatch_ad_hoc(
         rls_engine=engine,
         queue=JobQueue(engine),
