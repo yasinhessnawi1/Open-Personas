@@ -3,6 +3,11 @@
 import { Plus, Settings2, ShieldCheck, Sparkles, X } from "lucide-react";
 import { useTranslations } from "next-intl";
 import type { CSSProperties } from "react";
+import {
+  focusNotice,
+  type Notice,
+  RefusalText,
+} from "@/components/patterns/refusal-text";
 import { PersonaAvatar } from "@/components/persona/persona-avatar";
 import { buttonVariants } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -49,7 +54,7 @@ export function QuickEditCard({
   onCreate: () => void;
   onOpenFullEditor: () => void;
   creating: boolean;
-  error: string | null;
+  error: Notice | null;
 }) {
   const t = useTranslations("author");
   const identity = readIdentity(doc);
@@ -188,11 +193,13 @@ export function QuickEditCard({
           </div>
           {error ? (
             <p
-              className="type-ui mt-3 text-destructive"
+              ref={focusNotice}
+              tabIndex={-1}
+              className="type-ui mt-3 text-destructive outline-none"
               role="alert"
               data-slot="quick-edit-error"
             >
-              {error}
+              <RefusalText refusal={error} />
             </p>
           ) : null}
           <button

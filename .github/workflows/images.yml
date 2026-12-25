@@ -66,6 +66,9 @@ jobs:
           # The whole import graph, release.py and every migration, every socket refused.
           docker run --rm --network none --user 2001:2001 -e HOME=/tmp open-persona/api:ci \
             python packages/api/offline_import_check.py
+          # A real PDF, Word and Excel file, read the way the api reads an upload.
+          docker run --rm --network none --user 2001:2001 -e HOME=/tmp open-persona/api:ci \
+            python packages/api/document_reader_check.py
 
       - name: Check the image size
         run: |

@@ -14,7 +14,8 @@ the schedule's ``next_fire_at`` is advanced solely by the real ``apply_fire`` re
 Two proofs:
 * a **recurring** contract fires ≥2 times on cadence (re-arm → next occurrence → a second REAL
   fire), the task surviving each occurrence (WAITING, never terminal);
-* a **one-off** contract fires exactly once then goes terminal, and a later tick fires nothing.
+* a **one-off** contract fires exactly once then goes terminal, and a later tick fires nothing,
+  also when no time was named and it is to run right after the yes (R9-425).
 """
 
 from __future__ import annotations
@@ -338,16 +339,19 @@ async def test_recurring_task_fires_at_least_twice_on_cadence(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("time_named", [True, False], ids=["a time named", "no time named"])
 async def test_one_off_task_fires_exactly_once_then_terminal(
-    app_engine: Engine, dispatch_engine: Engine, embedder: HashEmbedder384
+    app_engine: Engine, dispatch_engine: Engine, embedder: HashEmbedder384, time_named: bool
 ) -> None:
     from persona_api.background.worker_root import build_worker_registry
 
     su_url = os.environ["DATABASE_URL"]
-    owner, persona_id, conv_id = "user_once", "persona_once", "c_once"
+    case = "once" if time_named else "once_now"
+    owner, persona_id, conv_id = f"user_{case}", f"persona_{case}", f"c_{case}"
     _seed(su_url, embedder, owner, persona_id, conv_id)
     at_iso = (datetime.now(UTC) + timedelta(hours=1)).replace(microsecond=0).isoformat()
-    factory = _build(f'"one_time_at": "{at_iso}"', app_engine, embedder)
+    when = f'"one_time_at": "{at_iso}"' if time_named else '"recurrence_rrule": null'
+    factory = _build(when, app_engine, embedder)
     memory = PostgresBackend(engine=app_engine, embedder=embedder)
     token = current_user_id.set(owner)
     leader = SchedulerLeader(dispatch_engine, lock_key=_LOCK_KEY)

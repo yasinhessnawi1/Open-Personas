@@ -1,7 +1,7 @@
 """Unit tests for ``persona_api.services.document_service`` (spec 14 T13).
 
 Covers the workspace+sidecar layout, the upload → parse → ingest pipeline,
-the vision-handoff-required 422 path (no orphans), per-document removal,
+scanned PDFs (no orphans), per-document removal,
 the cascade-helper for T19, and the criterion-#11 workspace-layout
 assertion (Refinement #3: workspace path matches resolve_sandbox_path
 semantics; Spec 12 runtime NOT required).
@@ -9,17 +9,16 @@ semantics; Spec 12 runtime NOT required).
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from persona.documents.errors import (
-    CorruptDocumentError,
-    UnsupportedFormatError,
-)
+from persona.documents.errors import CorruptDocumentError, UnsupportedFormatError
 from persona.documents.ingest import IngestStrategy
 from persona.stores.document_store import DocumentStore
 from persona_api.errors import DocumentReadError
+from persona_api.services import document_service
 from persona_api.services.document_service import (
     DOCUMENT_DIR_NAME,
     DocumentRef,
@@ -30,7 +29,7 @@ from persona_api.services.document_service import (
     remove_document,
     upload,
 )
-from persona_api.storage import LocalFileStorage
+from persona_api.storage import LocalFileStorage, StorageObject
 
 if TYPE_CHECKING:
     from persona.schema.chunks import PersonaChunk
@@ -177,6 +176,9 @@ class TestUploadSmallDoc:
         )
         assert len(refs) == 1
         assert refs[0].format == "txt"
+        # An api of an earlier version refuses a field it does not know, even an empty one.
+        [sidecar] = sandbox_root.rglob("*.meta.json")
+        assert None not in json.loads(sidecar.read_bytes()).values()
 
     def test_upload_registers_conversation_artifact(
         self, sandbox_root: Path, document_store: DocumentStore
@@ -242,6 +244,68 @@ class TestUploadLargeDoc:
         assert len(chunks) >= 1
 
 
+class TestAWriteThatFails:
+    @pytest.mark.parametrize(
+        ("inject_threshold", "ending"),
+        [
+            ("100", ".txt"),
+            ("100", ".meta.json"),
+            ("100000", ".txt.text.f5.json"),  # the text of a small document
+            ("100000", ".meta.json"),
+        ],
+    )
+    def test_nothing_of_the_document_stays(
+        self,
+        inject_threshold: str,
+        ending: str,
+        sandbox_root: Path,
+        document_store: DocumentStore,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("PERSONA_DOC_INJECT_THRESHOLD", inject_threshold)
+
+        class _Full(LocalFileStorage):
+            def put(self, key: str, data: bytes) -> None:
+                if key.endswith(ending):
+                    raise OSError("no space left")
+                super().put(key, data)
+
+        with pytest.raises(OSError, match="no space left"):
+            upload(
+                file_storage=_Full(sandbox_root),
+                owner_id="owner",
+                persona_id="astrid",
+                conversation_id="conv1",
+                file_bytes=("Paragraph content. " * 200).encode("utf-8"),
+                filename="report.txt",
+                document_store=document_store,
+            )
+
+        assert document_store.get_all("conv1") == []
+        assert [p for p in sandbox_root.rglob("*") if p.is_file()] == []
+
+    def test_the_first_error_is_raised_when_the_clean_up_fails_too(
+        self, sandbox_root: Path, document_store: DocumentStore
+    ) -> None:
+        class _Gone(LocalFileStorage):
+            def put(self, key: str, data: bytes) -> None:  # noqa: ARG002
+                raise OSError("no space left")
+
+            def list(self, prefix: str) -> list[StorageObject]:  # noqa: ARG002
+                raise OSError("gone")
+
+        with pytest.raises(OSError, match="no space left"):
+            upload(
+                file_storage=_Gone(sandbox_root),
+                owner_id="owner",
+                persona_id="astrid",
+                conversation_id="conv1",
+                file_bytes=b"The lease runs for twelve months.",
+                filename="memo.txt",
+                document_store=document_store,
+            )
+
+
 class TestUploadUnsupportedFormat:
     def test_unsupported_extension_raises_and_does_not_write(
         self, sandbox_root: Path, document_store: DocumentStore
@@ -280,104 +344,88 @@ class TestUploadCorruptFile:
                 filename="memo.txt",
                 document_store=document_store,
             )
-        # The orphan workspace file from the failed parse was cleaned up.
-        refs = list_for_conversation(
-            file_storage=LocalFileStorage(sandbox_root),
-            owner_id="owner",
-            persona_id="astrid",
-            conversation_id="conv1",
-        )
-        assert refs == []
+        # Nothing of a document that cannot be read is stored.
+        assert [p for p in sandbox_root.rglob("*") if p.is_file()] == []
 
 
-class TestVisionHandoffPath:
-    """T21 — scanned PDFs succeed via rasterisation + ImageContent.
+class TestScannedPages:
+    """There is no text in a scan, so nobody may take it for a document that was read."""
 
-    The T13 interim contract (raise VisionHandoffRequiredError → 422) is
-    GONE. T21's wiring: rasterise each page via pypdfium2 + Pillow, persist
-    page PNGs under the workspace, return a DocumentRef carrying
-    ImageContent references for the runtime's vision-tier routing
-    (Spec 13 D-13-X-pdf-contract).
-    """
-
-    def test_scanned_pdf_returns_vision_handoff_strategy(
+    def test_a_scan_is_refused_and_nothing_of_it_is_stored(
         self, sandbox_root: Path, document_store: DocumentStore
     ) -> None:
-        scanned = FIXTURE_DIR / "scanned-like.pdf"
+        with pytest.raises(CorruptDocumentError) as info:
+            upload(
+                file_storage=LocalFileStorage(sandbox_root),
+                owner_id="owner",
+                persona_id="astrid",
+                conversation_id="conv1",
+                file_bytes=(FIXTURE_DIR / "scanned-like.pdf").read_bytes(),
+                filename="scan.pdf",
+                document_store=document_store,
+            )
+
+        assert info.value.context["reason"] == "scan"
+        assert [p for p in sandbox_root.rglob("*") if p.is_file()] == []
+
+    def test_scans_among_other_pages_are_named_to_the_person_and_the_persona(
+        self, sandbox_root: Path, document_store: DocumentStore
+    ) -> None:
+        storage = LocalFileStorage(sandbox_root)
         ref = upload(
-            file_storage=LocalFileStorage(sandbox_root),
+            file_storage=storage,
             owner_id="owner",
             persona_id="astrid",
             conversation_id="conv1",
-            file_bytes=scanned.read_bytes(),
-            filename="scan.pdf",
+            file_bytes=(FIXTURE_DIR / "partly-scanned.pdf").read_bytes(),
+            filename="lease.pdf",
             document_store=document_store,
         )
-        assert ref.strategy == IngestStrategy.VISION_HANDOFF
-        assert ref.format == "pdf"
+        where = {"owner_id": "owner", "persona_id": "astrid", "conversation_id": "conv1"}
+        [listed] = list_for_conversation(file_storage=storage, **where)
+        context = build_document_context(
+            file_storage=storage,
+            user_message="what does it say?",
+            document_store=document_store,
+            **where,
+        )
 
-    def test_scanned_pdf_populates_image_content(
+        assert ref.pages_without_text == listed.pages_without_text == "2, 4-5"
+        assert context.attached_documents[0].pages_without_text == "2, 4-5"
+        assert "twelve months" in context.whole_inject_docs[0].full_text
+
+    def test_a_scan_from_an_earlier_version_is_listed_and_can_be_removed(
         self, sandbox_root: Path, document_store: DocumentStore
     ) -> None:
-        scanned = FIXTURE_DIR / "scanned-like.pdf"
-        ref = upload(
-            file_storage=LocalFileStorage(sandbox_root),
-            owner_id="owner",
-            persona_id="astrid",
-            conversation_id="conv1",
-            file_bytes=scanned.read_bytes(),
-            filename="scan.pdf",
-            document_store=document_store,
-        )
-        # The fixture has 3 pages.
-        assert len(ref.images) == 3
-        for image in ref.images:
-            assert image.media_type == "image/png"
-            assert image.type == "image"
-            # The workspace_path follows the Spec 03 sandbox layout.
-            assert "documents/" in image.workspace_path
-            assert image.workspace_path.endswith(".png")
+        storage = LocalFileStorage(sandbox_root)
+        where = {"owner_id": "owner", "persona_id": "astrid", "conversation_id": "conv1"}
+        key = f"owner/astrid/conversations/conv1/{DOCUMENT_DIR_NAME}/scan-1a2b3c4d"
+        page = {"type": "image", "workspace_path": f"{key}.page-0001.png"}
+        sidecar = {
+            "doc_ref": "scan-1a2b3c4d",
+            "filename": "scan.pdf",
+            "title": "scan.pdf",
+            "format": "pdf",
+            "workspace_path": f"{key}.pdf",
+            "strategy": "vision_handoff",
+            "token_count": 0,
+            "page_count": 1,
+            "images": [{**page, "media_type": "image/png"}],
+        }
+        storage.put(f"{key}.pdf", b"%PDF")
+        storage.put(f"{key}.page-0001.png", b"picture")
+        storage.put(f"{key}.pdf.meta.json", json.dumps(sidecar).encode())
 
-    def test_rasterised_pages_persisted_to_workspace(
-        self, sandbox_root: Path, document_store: DocumentStore
-    ) -> None:
-        scanned = FIXTURE_DIR / "scanned-like.pdf"
-        ref = upload(
-            file_storage=LocalFileStorage(sandbox_root),
-            owner_id="owner",
-            persona_id="astrid",
-            conversation_id="conv1",
-            file_bytes=scanned.read_bytes(),
-            filename="scan.pdf",
-            document_store=document_store,
-        )
-        for image in ref.images:
-            absolute = sandbox_root / image.workspace_path
-            assert absolute.exists(), f"rasterised page missing at {absolute}"
-            # PNG magic bytes.
-            assert absolute.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+        [listed] = list_for_conversation(file_storage=storage, **where)
+        assert listed.filename == "scan.pdf"
 
-    def test_scanned_pdf_listed_in_attached_documents(
-        self, sandbox_root: Path, document_store: DocumentStore
-    ) -> None:
-        scanned = FIXTURE_DIR / "scanned-like.pdf"
-        upload(
-            file_storage=LocalFileStorage(sandbox_root),
-            owner_id="owner",
-            persona_id="astrid",
-            conversation_id="conv1",
-            file_bytes=scanned.read_bytes(),
-            filename="scan.pdf",
+        remove_document(
+            file_storage=storage,
+            doc_ref=listed.doc_ref,
             document_store=document_store,
+            **where,
         )
-        refs = list_for_conversation(
-            file_storage=LocalFileStorage(sandbox_root),
-            owner_id="owner",
-            persona_id="astrid",
-            conversation_id="conv1",
-        )
-        assert len(refs) == 1
-        assert refs[0].strategy == IngestStrategy.VISION_HANDOFF
+        assert [p for p in sandbox_root.rglob("*") if p.is_file()] == []
 
 
 class TestListForConversation:
@@ -440,6 +488,11 @@ class TestListForConversation:
         assert all(isinstance(r, DocumentRef) for r in refs)
 
 
+def _stored_before_its_text_was(storage: LocalFileStorage, ref: DocumentRef) -> None:
+    """Make ``ref`` a document from before the text was stored with the upload."""
+    assert storage.delete(f"{ref.workspace_path}.text.f5.json")
+
+
 class TestGetDocumentText:
     def test_returns_full_text_for_small_doc(
         self, sandbox_root: Path, document_store: DocumentStore
@@ -461,6 +514,42 @@ class TestGetDocumentText:
             doc_ref=ref.doc_ref,
         )
         assert "twelve months" in text
+
+    @pytest.mark.parametrize("text_is_stored", [True, False])
+    def test_only_a_document_from_before_its_text_was_stored_is_parsed_again(
+        self,
+        text_is_stored: bool,
+        sandbox_root: Path,
+        document_store: DocumentStore,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        storage = LocalFileStorage(sandbox_root)
+        scope = {
+            "file_storage": storage,
+            "owner_id": "owner",
+            "persona_id": "astrid",
+            "conversation_id": "conv1",
+        }
+        text = "Leien er på tolv måneder.\n\nOne \U0001f600 more."
+        ref = upload(
+            **scope,
+            file_bytes=text.encode("utf-8"),
+            filename="memo.txt",
+            document_store=document_store,
+        )
+        if not text_is_stored:
+            _stored_before_its_text_was(storage, ref)
+        parsed: list[Path] = []
+        real_parse = document_service.parse_document
+
+        def _parse(path: Path) -> Any:  # noqa: ANN401
+            parsed.append(path)
+            return real_parse(path)
+
+        monkeypatch.setattr(document_service, "parse_document", _parse)
+
+        assert get_document_text(**scope, doc_ref=ref.doc_ref) == text
+        assert len(parsed) == (0 if text_is_stored else 1)
 
     def test_a_missing_document_fails_loudly(self, sandbox_root: Path) -> None:
         """Spec WIN T2: never an empty string that would look like an empty document."""
@@ -487,6 +576,7 @@ class TestGetDocumentText:
             filename="memo.txt",
             document_store=document_store,
         )
+        _stored_before_its_text_was(storage, ref)
         storage.put(ref.workspace_path, b"")  # the original is now empty: unparseable
         with pytest.raises(DocumentReadError) as info:
             get_document_text(
@@ -539,6 +629,7 @@ class TestGetDocumentText:
             filename="memo.txt",
             document_store=document_store,
         )
+        _stored_before_its_text_was(storage, ref)
         storage.put(ref.workspace_path, b"")
         context = build_document_context(
             file_storage=storage,
@@ -550,7 +641,7 @@ class TestGetDocumentText:
         )
         [injection] = context.whole_inject_docs
         assert "could not be read (unreadable)" in injection.full_text
-        assert "ask them to upload it again" in injection.full_text
+        assert "has to upload it again" in injection.full_text
 
     def test_staged_temp_files_are_always_removed(
         self, sandbox_root: Path, document_store: DocumentStore, monkeypatch: pytest.MonkeyPatch
@@ -578,6 +669,7 @@ class TestGetDocumentText:
             filename="memo.txt",
             document_store=document_store,
         )
+        _stored_before_its_text_was(storage, ref)
         get_document_text(
             file_storage=storage,
             owner_id="owner",
@@ -594,7 +686,7 @@ class TestGetDocumentText:
                 conversation_id="conv1",
                 doc_ref=ref.doc_ref,
             )
-        assert len(created) == 3
+        assert len(created) == 2
         assert not any(Path(name).exists() for name in created)
 
 
@@ -619,13 +711,7 @@ class TestRemoveDocument:
             doc_ref=ref.doc_ref,
             document_store=document_store,
         )
-        refs = list_for_conversation(
-            file_storage=LocalFileStorage(sandbox_root),
-            owner_id="owner",
-            persona_id="astrid",
-            conversation_id="conv1",
-        )
-        assert refs == []
+        assert [p for p in sandbox_root.rglob("*") if p.is_file()] == []
 
     def test_removes_document_store_chunks(
         self, sandbox_root: Path, document_store: DocumentStore, monkeypatch: pytest.MonkeyPatch
@@ -650,6 +736,29 @@ class TestRemoveDocument:
             document_store=document_store,
         )
         assert document_store.get_all("conv1") == []
+
+    def test_a_failure_in_the_store_leaves_the_document_for_another_try(
+        self, sandbox_root: Path, document_store: DocumentStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        scope = {
+            "file_storage": LocalFileStorage(sandbox_root),
+            "owner_id": "owner",
+            "persona_id": "astrid",
+            "conversation_id": "conv1",
+        }
+        ref = upload(**scope, file_bytes=b"text", filename="a.txt", document_store=document_store)
+
+        def _down(*_a: Any) -> None:  # noqa: ANN401
+            raise ConnectionError("the store is down")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(document_store, "delete_document", _down)
+            with pytest.raises(ConnectionError):
+                remove_document(**scope, doc_ref=ref.doc_ref, document_store=document_store)
+        assert [r.doc_ref for r in list_for_conversation(**scope)] == [ref.doc_ref]
+
+        remove_document(**scope, doc_ref=ref.doc_ref, document_store=document_store)
+        assert list_for_conversation(**scope) == []
 
     def test_idempotent_on_unknown_ref(
         self, sandbox_root: Path, document_store: DocumentStore

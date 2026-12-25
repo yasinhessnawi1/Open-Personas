@@ -53,20 +53,18 @@ CHANGELOG.md
 LAUNCH_CHECKLIST.md
 README.md
 **/*.md
-# Re-include the bundled SKILL.md files + their supplements (architecture
-# §9.3, spec 13/16). These are package data the SkillScanner reads at
-# runtime via ``<base>/<name>/SKILL.md``; the broad ``**/*.md`` rule above
-# would strip them by default → /v1/skills returns empty → the authoring
-# wizard can't suggest any skill. Mirrors ``packages/core/pyproject.toml``
-# hatchling include = ["src/persona/skills/builtin/**/SKILL.md", ...].
-!packages/core/src/persona/skills/builtin/**/SKILL.md
-!packages/core/src/persona/skills/builtin/**/supplements/*.md
+# Re-include every Markdown file of the built-in skills: SKILL.md, sections,
+# supplements and templates. They are package data that a persona reads at
+# runtime, and the broad ``**/*.md`` rule above would strip them. The whole tree
+# and not a list of folders: a list was forgotten when sections/ was added.
+# scripts/tests/test_api_image.py checks that every file gets through.
+!packages/core/src/persona/skills/builtin/**/*.md
 
 # Re-include per-package README.md files (v0.2 OSS prep). Each package's
 # pyproject.toml declares ``readme = "README.md"``; without these, hatchling
 # fails ``uv sync`` during the builder stage with
 # ``OSError: Readme file does not exist: README.md`` when validating package
-# metadata. Mirrors the SKILL.md re-include pattern above.
+# metadata.
 !packages/core/README.md
 !packages/runtime/README.md
 !packages/api/README.md

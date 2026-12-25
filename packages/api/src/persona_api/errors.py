@@ -18,6 +18,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from persona.errors import (
+    BackgroundWorkUnavailableError,
     CreditsExhaustedError,
     DailySpendCapExceededError,
     PersonaError,
@@ -64,6 +65,7 @@ __all__ = [
     "MCPOAuthError",
     "MCPOAuthProviderError",
     "MCPOAuthStateError",
+    "MCPOAuthUnavailableError",
     "MCPRuntimeCapacityError",
     "MCPServerNotFoundError",
     "MemoryNodeNotFoundError",
@@ -83,6 +85,7 @@ __all__ = [
     "RunNotFoundError",
     "RunPersonaOwnerMismatchError",
     "ScheduleStateError",
+    "SubscriptionSyncError",
     "TurnAlreadyActiveError",
     "TurnNotActiveError",
     "TurnTargetInvalidError",
@@ -140,6 +143,14 @@ class BillingProviderUnavailableError(PersonaError):
 
     Nothing is charged when this is raised: the session was never created, so there is
     no partial state to reconcile.
+    """
+
+
+class SubscriptionSyncError(PersonaError):
+    """Raised when a Stripe webhook could not bring a subscription row up to date (R9-395).
+
+    Left to the 500 of an unmapped domain error on purpose: Stripe then delivers the event
+    again, so it is not lost.
     """
 
 
@@ -548,6 +559,16 @@ class MCPOAuthProviderError(MCPOAuthError):
 
     GitHub is offered only when the operator set its client_id/secret (T9.5 runbook);
     an unconfigured / misspelled provider fails closed here before any redirect.
+    """
+
+
+class MCPOAuthUnavailableError(MCPOAuthProviderError):
+    """The sign-in server could not be reached, or cannot serve now (5xx, 429, a redirect).
+
+    It said nothing about the user's connection, so a refresh keeps the stored tokens and
+    tries again later instead of dropping the server to not-connected. If the refresh token
+    was spent after all, the next try is refused and the tokens are dropped then. Everywhere
+    else it is an ordinary provider error.
     """
 
 
@@ -960,6 +981,14 @@ def register_exception_handlers(app: FastAPI) -> None:
         return JSONResponse(
             status_code=status.HTTP_409_CONFLICT,
             content=_body("approval_pending", exc.message, exc.context),
+        )
+
+    @app.exception_handler(BackgroundWorkUnavailableError)
+    async def _background_work_503(_: Request, exc: BackgroundWorkUnavailableError) -> JSONResponse:
+        """A new task no live worker would run (R9-363): refused before anything is written."""
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content=_body("background_work_unavailable", exc.message, {}),
         )
 
     @app.exception_handler(WorkBriefTooLongError)

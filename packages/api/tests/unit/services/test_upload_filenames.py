@@ -1,11 +1,12 @@
 """An uploaded file's name is a name, never a path.
 
-A document is staged for the file tools at ``uploads/<filename>`` (chat_service), and its
-name is recorded on the DocumentRef at upload (document_service). The name came from the
-multipart upload with only control characters stripped, so ``../conversations/c2/documents/
-x.md`` was staged at a path the resolver accepts, because it stays inside the persona's
-folder, and it could overwrite another conversation's file there. Only the last component of
-the name is kept now, and a name that is nothing (empty, ``.``, ``..``) is refused.
+A document is staged for the file tools at ``uploads/<conversation>/<filename>``
+(chat_service), and its name is recorded on the DocumentRef at upload
+(document_service). The name came from the multipart upload with only control characters
+stripped, so ``../conversations/c2/documents/x.md`` was staged at a path the resolver
+accepts, because it stays inside the persona's folder, and it could overwrite another
+conversation's file there. Only the last component of the name is kept now, and a name that
+is nothing (empty, ``.``, ``..``) is refused.
 """
 
 from __future__ import annotations
@@ -104,7 +105,7 @@ def test_a_stored_name_with_a_path_is_staged_by_its_last_part(tmp_path: Path) ->
         persona_id=_PERSONA,
         conversation_id=_CONV,
     )
-    assert [s.path for s in staged] == ["uploads/x.md"]
+    assert [s.path for s in staged] == [f"uploads/{_CONV}/x.md"]
 
 
 @pytest.mark.parametrize("filename", ["..", "."])

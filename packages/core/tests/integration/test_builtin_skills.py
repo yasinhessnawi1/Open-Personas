@@ -14,9 +14,9 @@ and the four format packs' discovery/invariant guards now assert against
 tests; the "all six formats work" capability is asserted via the registry.
 
 Verifies spec §9 #8 (built-in skills are discoverable) and §9 #10 (injector
-branches end-to-end with real files). Regression guard on token counts:
-``web_research`` MUST stay > 2000 tokens and ``document_generation`` MUST stay
-< 2000 tokens so both injector branches stay exercised end-to-end.
+branches end-to-end with real files). Every bundled skill fits its budget since
+Spec S4 split ``web_research`` into a front page and sections, so the over-budget
+branches run here against that skill put back together.
 """
 
 # ruff: noqa: ANN401, ARG001, ARG002
@@ -63,6 +63,22 @@ def scanner() -> SkillScanner:
 def web_research_spec(scanner: SkillScanner):  # noqa: ANN201
     [spec] = scanner.scan(["web_research"])
     return spec
+
+
+@pytest.fixture
+def whole_web_research_spec(web_research_spec):  # noqa: ANN001, ANN201
+    """web_research as one body, the size it was before it had sections."""
+    from persona.skills.sections import read_section
+
+    body = "\n".join(
+        [
+            web_research_spec.content,
+            *(read_section(web_research_spec, s.name) for s in web_research_spec.sections),
+        ]
+    )
+    return web_research_spec.model_copy(
+        update={"content": body, "content_token_count": count_tokens(body), "sections": ()}
+    )
 
 
 @pytest.fixture
@@ -149,12 +165,14 @@ class TestTokenCountRegressionGuards:
     SKILL.md prose drifted and the injector test coverage is no longer
     end-to-end."""
 
-    def test_web_research_over_budget(self, web_research_spec) -> None:  # noqa: ANN001
-        assert web_research_spec.content_token_count > 2000, (
-            f"web_research dropped to {web_research_spec.content_token_count} tokens; "
-            "must stay > 2000 so the over-budget injector branches are exercised "
-            "end-to-end."
-        )
+    def test_web_research_front_page_under_budget(
+        self,
+        web_research_spec,  # noqa: ANN001
+        whole_web_research_spec,  # noqa: ANN001
+    ) -> None:
+        assert web_research_spec.content_token_count <= SkillInjector.TOKEN_BUDGET
+        # The over-budget branches below need a body that is really over it.
+        assert whole_web_research_spec.content_token_count > SkillInjector.TOKEN_BUDGET
 
     def test_document_generation_under_budget(
         self,
@@ -236,20 +254,20 @@ class TestInjectorEndToEnd:
     @pytest.mark.asyncio
     async def test_web_research_truncated_without_summariser(
         self,
-        web_research_spec,  # noqa: ANN001
+        whole_web_research_spec,  # noqa: ANN001
     ) -> None:
         injector = SkillInjector()
-        out = await injector.inject(web_research_spec)
+        out = await injector.inject(whole_web_research_spec)
         # Over budget + no summariser → truncated.
         assert out.endswith(MARKER)
         assert count_tokens(out) <= SkillInjector.TOKEN_BUDGET
         prefix = out[: -len(MARKER)]
-        assert web_research_spec.content.startswith(prefix)
+        assert whole_web_research_spec.content.startswith(prefix)
 
     @pytest.mark.asyncio
     async def test_web_research_served_from_its_cached_summary(
         self,
-        web_research_spec,  # noqa: ANN001
+        whole_web_research_spec,  # noqa: ANN001
     ) -> None:
         """R9-165: a summary cached for THIS body is what gets injected, no model call."""
         from datetime import UTC, datetime
@@ -260,7 +278,7 @@ class TestInjectorEndToEnd:
         cache = SkillSummaryCache()
         cache.put(
             SkillSummary(
-                content_hash=content_hash_of(web_research_spec),
+                content_hash=content_hash_of(whole_web_research_spec),
                 summary="Brief summary of the web_research skill body.",
                 summary_token_count=count_tokens("Brief summary of the web_research skill body."),
                 budget=SkillInjector.TOKEN_BUDGET,
@@ -269,7 +287,7 @@ class TestInjectorEndToEnd:
             )
         )
         injector = SkillInjector(summaries=cache)
-        out = await injector.inject(web_research_spec)
+        out = await injector.inject(whole_web_research_spec)
         assert out == "Brief summary of the web_research skill body."
 
 

@@ -2746,7 +2746,7 @@
       "post": {
         "tags": ["uploads"],
         "summary": "Create Upload",
-        "description": "Validate + store an upload under the caller's persona.\n\nDispatches by content-type per CSA-2 + D-14-X-uploads-coordination:\n\n- ``image/*`` (PNG / JPEG / WebP / GIF) \u2192 :func:`image_service.upload`\n  (Spec 13). Returns ``{\"workspace_path\", \"media_type\", \"size_bytes\"}``.\n- **Document MIME types** (PDF / DOCX / XLSX / CSV / TXT / MD / code)\n  \u2192 :func:`document_service.upload` (Spec 14). Requires a\n  ``conversation_id`` form field (documents are conversation-scoped per\n  Dominant Concern #1; the conversation existence + ownership are\n  verified via :func:`chat_service.get_conversation`). Returns the\n  :class:`document_service.DocumentRef` as JSON.\n- Anything else \u2192 415 Unsupported Media Type.\n\nCross-tenant persona id \u2192 404 (persona pre-flight); cross-tenant\nconversation_id \u2192 404 (chat_service.get_conversation under RLS).\nValidation errors \u2192 422 with structured body. A scanned PDF is not one of\nthem: T21 rasterises its pages and the returned\n:class:`document_service.DocumentRef` carries them as ``ImageContent``\nreferences for the vision tier (Spec 13's PDF contract).",
+        "description": "Validate + store an upload under the caller's persona.\n\nDispatches by content-type per CSA-2 + D-14-X-uploads-coordination:\n\n- ``image/*`` (PNG / JPEG / WebP / GIF) \u2192 :func:`image_service.upload`\n  (Spec 13). Returns ``{\"workspace_path\", \"media_type\", \"size_bytes\"}``.\n- **Document MIME types** (PDF / DOCX / XLSX / CSV / TXT / MD / code)\n  \u2192 :func:`document_service.upload` (Spec 14). Requires a\n  ``conversation_id`` form field (documents are conversation-scoped per\n  Dominant Concern #1; the conversation existence + ownership are\n  verified via :func:`chat_service.get_conversation`). Returns the\n  :class:`document_service.DocumentRef` as JSON.\n- Anything else \u2192 415 Unsupported Media Type.\n\nCross-tenant persona id \u2192 404 (persona pre-flight); cross-tenant\nconversation_id \u2192 404 (chat_service.get_conversation under RLS).\nValidation errors \u2192 422 with structured body. A scanned PDF is one of them:\nthere is no text in it to read. A PDF where only some pages are scans is\naccepted, and ``pages_without_text`` in the answer names those pages.",
         "operationId": "create_upload_v1_personas__persona_id__uploads_post",
         "parameters": [
           {
@@ -7221,6 +7221,17 @@
             ],
             "title": "Page Count"
           },
+          "pages_without_text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pages Without Text"
+          },
           "sheet_names": {
             "anyOf": [
               {
@@ -7245,17 +7256,8 @@
               }
             ],
             "title": "Size Bytes"
-          },
-          "images": {
-            "items": {
-              "$ref": "#/components/schemas/ImageContent"
-            },
-            "type": "array",
-            "title": "Images",
-            "default": []
           }
         },
-        "additionalProperties": false,
         "type": "object",
         "required": [
           "doc_ref",
@@ -7802,30 +7804,6 @@
         "title": "HologramPart",
         "description": "One simple solid of a made hologram (Spec HG0).\n\nAttributes:\n    shape: What it is. ``lathe`` turns ``profile`` around the upright axis; ``tube``\n        runs along ``path``.\n    at: Its centre, or for ``lathe`` and ``tube`` where their own zero goes.\n    size: Full width, height and depth. Needed except for ``lathe`` and ``tube``.\n    turn: Degrees around x, y and z.\n    profile: ``lathe`` only: radius and height, from bottom to top.\n    path: ``tube`` only: the points it runs through.\n    thick: ``tube`` only: its radius.\n    glow: How bright it is.\n    mirror: Also drawn on the other side, left to right.\n    around: How many times it is repeated around the middle.\n    move: How it moves, if it does. ``talk`` moves with the persona's voice."
       },
-      "ImageContent": {
-        "properties": {
-          "type": {
-            "type": "string",
-            "const": "image",
-            "title": "Type",
-            "default": "image"
-          },
-          "workspace_path": {
-            "type": "string",
-            "title": "Workspace Path"
-          },
-          "media_type": {
-            "type": "string",
-            "enum": ["image/png", "image/jpeg", "image/webp", "image/gif"],
-            "title": "Media Type"
-          }
-        },
-        "additionalProperties": false,
-        "type": "object",
-        "required": ["workspace_path", "media_type"],
-        "title": "ImageContent",
-        "description": "An image *reference* block within a multimodal message ``content`` list.\n\nPer Spec 13 D-13-X-now option (c), the message store carries only the\nworkspace reference \u2014 image bytes live exactly once under the persona's\nSpec 03 workspace and are resolved at send time by the backend\nserialisers (Spec 13 T05/T06). This is the structural guard behind\nDominant Concern #2: the ``messages`` table size grows with reference\ncount, not with image bytes. See\n``docs/specs/phase2/spec_13/decisions.md`` (D-13-X-now) and the T13\nstore-by-reference regression test.\n\nAttributes:\n    type: Discriminator tag \u2014 always the literal ``\"image\"`` so the\n        :data:`MessageContent` tagged union can resolve this block by\n        its ``type`` field on deserialisation.\n    workspace_path: The reference into the persona workspace (Spec 03).\n        Resolved to bytes only at backend-send time; the message store\n        never holds the bytes themselves.\n    media_type: One of the four supported image MIME types per\n        **D-13-3**: ``image/png``, ``image/jpeg``, ``image/webp``,\n        ``image/gif``. Any other value is rejected at validation time.\n    inline_bytes: Optional already-resolved raw image bytes. When a caller\n        (e.g. the hosted ``chat_service``, which resolves upload bytes at\n        the API boundary) sets this, the backend vision serialisers\n        base64-encode it DIRECTLY and skip both the ``workspace_root``\n        filesystem read and the ``workspace_root is None`` guard. This is\n        the transport for the live image-workspace cascade: the chat tier\n        backend is app-scoped/cached and never receives a per-request\n        ``workspace_root``, so without inline bytes the image would never\n        reach the model. ``None`` keeps the legacy workspace-path resolution\n        path (used by the persisted-history replay path). This field is\n        NEVER persisted \u2014 the API collapses message content to its\n        :class:`TextContent` blocks at the store boundary (D-13-X-now\n        option c keeps the ``messages`` table bounded by reference count,\n        not image bytes), so the store invariant is unaffected."
-      },
       "ImageGenRequest": {
         "properties": {
           "prompt": {
@@ -7880,14 +7858,9 @@
       },
       "IngestStrategy": {
         "type": "string",
-        "enum": [
-          "whole_inject",
-          "retrieval",
-          "vision_handoff_required",
-          "vision_handoff"
-        ],
+        "enum": ["whole_inject", "retrieval", "vision_handoff"],
         "title": "IngestStrategy",
-        "description": "The ingestion paths a document can take.\n\n``VISION_HANDOFF_REQUIRED`` is what :func:`ingest_document` returns when\nthe parser sets ``needs_vision_handoff=True`` \u2014 the caller (T13's\n:func:`persona_api.services.document_service.upload`) detects this and\nperforms the actual rasterisation + ImageContent creation (T21). The\ncaller-side outcome ``VISION_HANDOFF`` records the completed handoff\non the persisted :class:`DocumentRef`."
+        "description": "The ingestion paths a document can take.\n\n``VISION_HANDOFF`` is no longer taken: it marks a scanned PDF that an earlier\nversion stored, which can still be listed and removed."
       },
       "InitiativeDeclineOut": {
         "properties": {
@@ -9997,7 +9970,7 @@
           "consent_state"
         ],
         "title": "PersonaSpecialitySummary",
-        "description": "A speciality plus THIS persona's consent state (Spec S3, S3-D-3).\n\nThe persona-scoped surface adds the server-computed ``consent_state`` \u2014 the one\nsecurity-authoritative bit the client cannot derive (it needs the consent store +\nthe current hash). ``not_required`` (builtin/vetted), ``granted`` (consented at the\ncurrent hash), ``stale`` (consented at an old body hash \u2192 re-gate, S1-D-5), or\n``none`` (never/revoked \u2192 default-deny). Enablement (the ``skills:`` declaration)\nand ``unavailable`` stay client-derived from the edited persona draft."
+        "description": "A speciality plus THIS persona's consent state (Spec S3, S3-D-3).\n\nThe persona-scoped surface adds the server-computed ``consent_state`` \u2014 the one\nsecurity-authoritative bit the client cannot derive (it needs the consent store +\nthe current hash). ``not_required`` (builtin/vetted), ``granted`` (consented at the\ncurrent hash), ``stale`` (consented at an old hash \u2192 re-gate, S1-D-5), or\n``none`` (never/revoked \u2192 default-deny). Enablement (the ``skills:`` declaration)\nand ``unavailable`` stay client-derived from the edited persona draft."
       },
       "PersonaSummary": {
         "properties": {
@@ -10885,7 +10858,7 @@
         "type": "object",
         "required": ["granted"],
         "title": "SetSkillConsentRequest",
-        "description": "Record consent for a community/third-party speciality (Spec S3, S3-D-2).\n\n``granted``: ``True`` = grant (the skill may inject at its current body hash),\n``False`` = revoke. That is the ONLY field a client may send \u2014 the\n``content_hash`` consent binds to and the trust ``tier`` are **server-derived**\nfrom the catalog on every request, never accepted from the client (the\nforge-prevention invariant, S3-D-2). ``extra=\"forbid\"`` (inherited from\n``_Input``) rejects a client that tries to supply either \u2192 422."
+        "description": "Record consent for a community/third-party speciality (Spec S3, S3-D-2).\n\n``granted``: ``True`` = grant (the skill may inject at its current hash),\n``False`` = revoke. That is the ONLY field a client may send \u2014 the\n``content_hash`` consent binds to and the trust ``tier`` are **server-derived**\nfrom the catalog on every request, never accepted from the client (the\nforge-prevention invariant, S3-D-2). ``extra=\"forbid\"`` (inherited from\n``_Input``) rejects a client that tries to supply either \u2192 422."
       },
       "SharedPersonaOut": {
         "properties": {
@@ -11017,7 +10990,7 @@
         "type": "object",
         "required": ["name", "description", "trust", "requires_consent"],
         "title": "SpecialitySummary",
-        "description": "A speciality (skill) catalog entry with its trust tier + version handle (Spec S3).\n\nThe user-facing \"Specialities\" surface renders skills with their source-assigned\ntrust tier (S1-D-3 \u2014 never self-declared) and binds consent to ``content_hash``\n(S1-D-5: a synced body change \u2192 new hash \u2192 prior consent is stale \u2192 re-gate).\n``requires_consent`` is the enablement gate (S1-D-4: ``community``/``third_party``\nneed owner consent before injection; ``builtin``/``vetted`` activate freely)."
+        "description": "A speciality (skill) catalog entry with its trust tier + version handle (Spec S3).\n\nThe user-facing \"Specialities\" surface renders skills with their source-assigned\ntrust tier (S1-D-3 \u2014 never self-declared) and binds consent to ``content_hash``\n(S1-D-5: a synced change to the body or a section \u2192 new hash \u2192 prior consent is\nstale \u2192 re-gate).\n``requires_consent`` is the enablement gate (S1-D-4: ``community``/``third_party``\nneed owner consent before injection; ``builtin``/``vetted`` activate freely)."
       },
       "StartRunRequest": {
         "properties": {
@@ -12214,7 +12187,7 @@
           "low_balance_threshold"
         ],
         "title": "WalletResponse",
-        "description": "The two-bucket dollar-wallet (Spec M4, T8) \u2014 the settings billing surface.\n\n``total_balance`` = ``allowance_balance`` + \u03a3 live PAYG lot remainders (the only\nnumber spend checks use); ``allowance_period`` is the UTC ``YYYY-MM`` month stamp\nof the last allowance reset (``None`` = never reset). ``payg_lots`` lists the live\nlots in the FIFO spend order. ``plan_code`` / ``auto_topup_enabled`` come from the\ncaller's subscription row (absent \u2192 ``free`` / ``False``). ``low_balance`` compares\n``total_balance`` against the per-plan ``low_balance_threshold`` (20% of the plan's\nincluded allowance). Community (unmetered) reports the sentinel balance with no\nlots and ``low_balance=False``.\n\nSpec M5 (B4 + B6, D-M5-27) adds the three renewal/status fields. All three are\nEXPOSE-ONLY: the columns already exist and the Stripe webhook already writes them\n(``customer.subscription.updated`` \u2192 ``subscription_service.upsert_subscription``;\n``invoice.payment_failed`` \u2192 ``mark_past_due``). No new webhook events, no\nmigration \u2014 the data was simply unreadable. ``subscription_status`` is what lets\nthe billing page tell a ``past_due`` user their payment failed and their allowance\nwill not renew until it is fixed (D-M5-14), instead of leaving them to wonder why\nthey are running dry."
+        "description": "The two-bucket dollar-wallet (Spec M4, T8) \u2014 the settings billing surface.\n\n``total_balance`` = ``allowance_balance`` + \u03a3 live PAYG lot remainders (the only\nnumber spend checks use); ``allowance_period`` is the UTC ``YYYY-MM`` month stamp\nof the last allowance reset (``None`` = never reset). ``payg_lots`` lists the live\nlots in the FIFO spend order. ``plan_code`` / ``auto_topup_enabled`` come from the\ncaller's subscription row (absent \u2192 ``free`` / ``False``). ``low_balance`` compares\n``total_balance`` against the per-plan ``low_balance_threshold`` (20% of the plan's\nincluded allowance). Community (unmetered) reports the sentinel balance with no\nlots and ``low_balance=False``.\n\nSpec M5 (B4 + B6, D-M5-27) adds the three renewal/status fields. All three are\nEXPOSE-ONLY: the columns already exist and the Stripe webhook already writes them\n(``customer.subscription.updated`` \u2192 ``subscription_service.store_subscription_state``;\n``invoice.payment_failed`` \u2192 the same). No new webhook events, no\nmigration \u2014 the data was simply unreadable. ``subscription_status`` is what lets\nthe billing page tell a ``past_due`` user their payment failed and their allowance\nwill not renew until it is fixed (D-M5-14), instead of leaving them to wonder why\nthey are running dry."
       },
       "WorkDispatchResponse": {
         "properties": {

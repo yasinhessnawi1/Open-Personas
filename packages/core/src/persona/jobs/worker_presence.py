@@ -39,11 +39,13 @@ if TYPE_CHECKING:
 
 __all__ = [
     "APPROVAL_DONE_NO_LIVE_WORKER_NOTE",
+    "DECLINE_KEPT_NO_LIVE_WORKER_NOTE",
     "NO_LIVE_WORKER_NOTE",
     "PRESENCE_FRESHNESS_SECONDS",
     "PRESENCE_REFRESH_SECONDS",
     "PUBLISH_SQL",
     "SEEN_RECENTLY_SQL",
+    "SQLITE_NO_WORKER_NOTE",
     "TASK_NOT_SET_UP_SPOKEN_INSTRUCTION",
     "WORKER_JOB_TYPES_TABLE",
     "WorkerReadiness",
@@ -86,12 +88,26 @@ NO_LIVE_WORKER_NOTE = (
     "Please try again a little later."
 )
 
+#: The same on SQLite, the database a self-hosted install starts with (R9-469). The worker runs
+#: on Postgres only, so trying again later never helps there: this says what does.
+SQLITE_NO_WORKER_NOTE = (
+    "Background work needs a Postgres database, so I couldn't start that on SQLite. "
+    "The app can bring its own: set PERSONA_COMMUNITY_DB_MODE=auto and restart it. "
+    "Your data is moved for you."
+)
+
 #: What the user is told when they approved an action while no worker runs task legs (R9-358).
 #: The approval is never refused: the action has run and the next leg is queued, and a worker
 #: that comes back picks it up. The web renders the resolver's note code from its own
 #: catalogue (``approvals.held.heldNoWorker``), whose copy is this sentence word for word.
 APPROVAL_DONE_NO_LIVE_WORKER_NOTE = (
     "The action is done, and the task will carry on once background work is running again."
+)
+
+#: The same for an action the user declined (R9-363): nothing was done, and the leg that adapts
+#: to the answer waits for a worker (``approvals.held.declinedNoWorker``, word for word).
+DECLINE_KEPT_NO_LIVE_WORKER_NOTE = (
+    "Your answer is saved, and the task will carry on once background work is running again."
 )
 
 #: What voice's fail-soft narration asks the persona to say when a delegated task could not be

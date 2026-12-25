@@ -1061,11 +1061,11 @@ class APIConfig(BaseSettings):
     def plan_code_for_price(self, price_id: str) -> str | None:
         """The plan a configured Stripe Price id belongs to (Spec M4, T3b — reverse map).
 
-        The webhook's ``invoice.paid`` / ``customer.subscription.updated`` handlers resolve
-        the plan from the event's line-item Price id (robust vs event ordering). Returns
-        ``'plus'`` / ``'pro'`` for a configured Price, else ``None`` (an empty ``price_id``,
-        or a Price we do not recognise → the handler treats it as "not our plan" and
-        no-ops). Empty config never matches a real (non-empty) Price id.
+        The webhook resolves the plan from the Price id on the invoice's line or on the
+        subscription's item (robust vs event ordering). Returns ``'plus'`` / ``'pro'`` for a
+        configured Price, else ``None`` (an empty ``price_id``, or a Price we do not
+        recognise → the handler grants nothing, with a WARNING when a customer of ours paid
+        for it). Empty config never matches a real (non-empty) Price id.
         """
         if not price_id:
             return None

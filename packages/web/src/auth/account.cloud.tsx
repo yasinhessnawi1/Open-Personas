@@ -10,6 +10,7 @@
  */
 
 import { useClerk, useUser } from "@clerk/nextjs";
+import { clearAccountStorage } from "@/lib/account-storage";
 import { clearAuthedImageCache } from "@/lib/authed-image-cache";
 import type { Account } from "./types";
 
@@ -31,6 +32,9 @@ export function useAccount(): Account {
       // (lib/authed-image-cache). Drop them with the session so a shared
       // machine keeps nothing of the signed-out account in memory.
       clearAuthedImageCache();
+      // The bell's notices name conversations, personas and files (R9-435). The
+      // deletion of an account signs out through here too.
+      clearAccountStorage();
       // Returned, so a caller that must not move on before the session is gone
       // (the account deletion, R9-284 T9 review L6) can await it.
       await clerk.signOut(

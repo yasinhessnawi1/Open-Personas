@@ -31,22 +31,28 @@ of scope here.
 
 from __future__ import annotations
 
+import asyncio
 import re
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import quote
+from weakref import WeakValueDictionary
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
 from fastapi.responses import Response
 from persona.documents.errors import (
     CorruptDocumentError,
+    DocumentTooLongError,
     MissingDependencyError,
     UnsupportedFormatError,
 )
 from persona.documents.parsers import SUPPORTED_EXTENSIONS
-from persona.errors import PersonaError, PersonaNotFoundError
+from persona.errors import MemoryOwnerMissingError, PersonaError, PersonaNotFoundError
 
 from persona_api.auth import AuthenticatedUser, get_current_user
+from persona_api.errors import ConversationNotFoundError
 from persona_api.middleware.rate_limit import rate_limit
 from persona_api.routes._params import PersonaIdPath
 from persona_api.services import (
@@ -63,6 +69,13 @@ router = APIRouter(prefix="/v1/personas", tags=["uploads"])
 #: rendered as 32 hex characters (services/image_service.py, imagegen/service.py,
 #: services/workspace_persister.py all mint refs this way).
 _CONTENT_ADDRESSED_STEM = re.compile(r"^[0-9a-f]{32}$")
+
+#: How many documents are read and stored at a time (``app.state.document_slots``). Each may
+#: take a gigabyte in the process that reads it, and a processor for minutes to embed.
+MAX_DOCUMENTS_AT_A_TIME: int = 2
+
+#: How long an upload waits for the documents before it, those of the same person included.
+DOCUMENT_WAIT_SECONDS: float = 60.0
 
 #: One year, the longest value HTTP caches honour, plus ``immutable`` so a
 #: reload does not even send a revalidation request.
@@ -203,14 +216,12 @@ async def create_upload(
 
     Cross-tenant persona id → 404 (persona pre-flight); cross-tenant
     conversation_id → 404 (chat_service.get_conversation under RLS).
-    Validation errors → 422 with structured body. A scanned PDF is not one of
-    them: T21 rasterises its pages and the returned
-    :class:`document_service.DocumentRef` carries them as ``ImageContent``
-    references for the vision tier (Spec 13's PDF contract).
+    Validation errors → 422 with structured body. A scanned PDF is one of them:
+    there is no text in it to read. A PDF where only some pages are scans is
+    accepted, and ``pages_without_text`` in the answer names those pages.
     """
     _ensure_persona_visible(request, persona_id)
 
-    file_bytes = await file.read()
     declared_media_type = file.content_type or ""
     filename = file.filename or ""
 
@@ -221,7 +232,7 @@ async def create_upload(
             request=request,
             user=user,
             persona_id=persona_id,
-            file_bytes=file_bytes,
+            file_bytes=await file.read(),
             declared_media_type=declared_media_type,
             conversation_id=conversation_id,
             filename=filename or None,
@@ -237,7 +248,7 @@ async def create_upload(
                 request=request,
                 user=user,
                 persona_id=persona_id,
-                file_bytes=file_bytes,
+                file_bytes=await file.read(),
                 filename=filename,
                 declared_media_type=declared_media_type,
             )
@@ -252,13 +263,12 @@ async def create_upload(
                     ),
                 },
             )
-        return _handle_document_upload(
+        return await _handle_document_upload(
             request=request,
             user=user,
             persona_id=persona_id,
             conversation_id=conversation_id,
-            file_bytes=file_bytes,
-            filename=filename,
+            file=file,
         )
 
     raise HTTPException(
@@ -382,27 +392,50 @@ def _handle_image_upload(
     }
 
 
-def _handle_document_upload(
+@asynccontextmanager
+async def _document_slot(request: Request, user_id: str) -> AsyncIterator[None]:
+    """Hold one of the :data:`MAX_DOCUMENTS_AT_A_TIME` places, or answer 503 when none is free.
+
+    One person has one place at a time, and waits for one: their other files wait for their
+    own lock first, so that they do not keep the places from everybody else.
+    """
+    slots: asyncio.Semaphore = request.app.state.document_slots
+    # The dictionary drops a lock when the last upload that waits for it or holds it ends.
+    locks: WeakValueDictionary[str, asyncio.Lock] = request.app.state.document_locks
+    own = locks.setdefault(user_id, asyncio.Lock())
+    try:
+        async with asyncio.timeout(DOCUMENT_WAIT_SECONDS) as wait, own, slots:
+            wait.reschedule(None)  # only the wait is limited, not what is done in the place
+            yield
+    except TimeoutError as exc:
+        if not wait.expired():
+            raise
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "error": "documents_busy",
+                "detail": "Other documents are being read right now. Try again in a minute.",
+            },
+            headers={"Retry-After": "60"},
+        ) from exc
+
+
+async def _handle_document_upload(
     *,
     request: Request,
     user: AuthenticatedUser,
     persona_id: str,
     conversation_id: str,
-    file_bytes: bytes,
-    filename: str,
+    file: UploadFile,
 ) -> dict[str, Any]:
     """The Spec 14 document path. Calls :func:`document_service.upload`.
 
     Conversation ownership is verified via
     :func:`chat_service.get_conversation` (404 if not the caller's). Then
-    the document service runs the parse → ingest pipeline and returns a
-    :class:`DocumentRef`.
+    the document service runs the parse and ingest pipeline and returns a
+    :class:`DocumentRef`. That runs in a thread: other requests go on while a file is read.
 
-    A scanned PDF is not rejected here. T21 wired the real vision handoff, so
-    the document service rasterises the pages and the returned
-    :class:`DocumentRef` carries them as ``ImageContent`` references (Spec 13's
-    PDF contract); the interim exception and the catch that translated it to a
-    422 are both gone, as the comment further down records.
+    A scanned PDF is refused like a file that cannot be read (422, reason ``scan``).
     """
     # 404 on cross-tenant conversation_id (RLS-scoped via chat_service).
     chat_service.get_conversation(
@@ -418,16 +451,34 @@ def _handle_document_upload(
         )
         raise RuntimeError(msg)
 
-    try:
-        ref = document_service.upload(
-            file_storage=request.app.state.file_storage,
-            owner_id=user.id,
-            persona_id=persona_id,
-            conversation_id=conversation_id,
-            file_bytes=file_bytes,
-            filename=filename,
-            document_store=builder(),
+    if (file.size or 0) > image_service.MAX_UPLOAD_BYTES:
+        megabytes = image_service.MAX_UPLOAD_BYTES // (1024 * 1024)
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail={
+                "error": "document_too_large",
+                "detail": f"This file is larger than {megabytes} MB. Split it into smaller "
+                "files and upload each one.",
+            },
         )
+
+    try:
+        async with _document_slot(request, user.id):
+            ref = await asyncio.to_thread(
+                document_service.upload,
+                file_storage=request.app.state.file_storage,
+                owner_id=user.id,
+                persona_id=persona_id,
+                conversation_id=conversation_id,
+                file_bytes=await file.read(),
+                filename=file.filename or "",
+                document_store=builder(),
+            )
+    except MemoryOwnerMissingError as exc:
+        # The conversation was deleted while its file was being read. Nothing was stored.
+        raise ConversationNotFoundError(
+            "conversation not found", context={"id": conversation_id}
+        ) from exc
     except UnsupportedFormatError as exc:
         raise HTTPException(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
@@ -455,11 +506,33 @@ def _handle_document_upload(
                 "context": dict(exc.context),
             },
         ) from exc
-    # T21 — VisionHandoffRequiredError is GONE; scanned PDFs succeed via
-    # rasterisation + ImageContent (Spec 13 D-13-X-pdf-contract). The
-    # TODO(T21) catch-block + the interim exception class have been removed
-    # per the close-out discipline. The returned DocumentRef carries the
-    # rasterised page images for the runtime's vision-tier routing.
+    except DocumentTooLongError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={
+                "error": "document_too_long",
+                "detail": exc.message,
+                "context": dict(exc.context),
+            },
+        ) from exc
+
+    # The conversation can be deleted while its file is being read. The delete removes what is
+    # stored by the time the row is gone; what was stored after that is removed here.
+    try:
+        chat_service.get_conversation(
+            rls_engine=request.app.state.rls_engine,
+            conversation_id=conversation_id,
+        )
+    except ConversationNotFoundError:
+        document_service.remove_all_for_conversation(
+            file_storage=request.app.state.file_storage,
+            owner_id=user.id,
+            persona_id=persona_id,
+            conversation_id=conversation_id,
+            document_store=builder(),
+            workspace_root=getattr(request.app.state, "workspace_root", None),
+        )
+        raise
 
     audit_service.record(
         engine=request.app.state.rls_engine,

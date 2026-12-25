@@ -138,6 +138,25 @@ async def test_the_loop_stops_on_the_question_and_invents_no_answer() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_final_answer_with_a_question_mark_is_final() -> None:
+    """R9-421: a friendly reminder used to stop the task until somebody answered it."""
+    loop = _make_loop([_resp("[FINAL] Time for your pills. Did you sleep well?")], park=True)
+    run, events = await _run(loop)
+
+    assert run.status is RunStatus.COMPLETED
+    assert run.output == "Time for your pills. Did you sleep well?"
+    assert not [e for e in events if e.type == "asking_user"]
+
+
+@pytest.mark.asyncio
+async def test_a_question_without_a_marker_still_parks() -> None:
+    run, _ = await _run(_make_loop([_resp("Which dentist do you mean?")], park=True))
+
+    assert run.status is RunStatus.AWAITING_USER
+    assert run.steps[-1].question == "Which dentist do you mean?"
+
+
+@pytest.mark.asyncio
 async def test_without_the_flag_the_old_behaviour_is_unchanged() -> None:
     loop = _make_loop(_ASKS_THEN_ANSWERS_ITSELF, park=False)
     run, _ = await _run(loop)

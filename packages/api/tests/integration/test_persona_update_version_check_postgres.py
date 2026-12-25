@@ -1,7 +1,7 @@
 """A save from a stale editor is refused on Postgres too (R9-359).
 
 The editor sends the ``updated_at`` it loaded as ``expected_updated_at``; under the row lock
-(``SELECT ... FOR UPDATE``), a save whose stamp is not the stored one writes nothing and
+(``SELECT ... FOR NO KEY UPDATE``), a save whose stamp is not the stored one writes nothing and
 raises ``PersonaChangedElsewhereError``. Every YAML writer (the editor save, ``set_voice``,
 a tool grant, and every other writer of the row) moves the stamp in the same ``UPDATE``, past
 the stored one even when that is ahead of the clock. Runs on the non-superuser RLS engine.

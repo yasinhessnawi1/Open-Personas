@@ -153,7 +153,7 @@ class ModelAmendmentInterpreter:
         amended = self._apply_text_clauses(payload, amended)
         amended = self._apply_spend(payload, amended)
         amended = self._apply_limits(payload, amended, now=now)
-        amended = self._apply_schedule(payload, amended)
+        amended = self._apply_schedule(payload, amended, now=now)
         amended = self._apply_updates(payload, amended)
         # Guard: if the patch claimed to amend but changed nothing representable, it is not an
         # actionable amendment — return None so the loop does not re-echo an identical draft.
@@ -214,7 +214,9 @@ class ModelAmendmentInterpreter:
         max_legs = max_legs_from(payload)
         return amend_max_legs(draft, max_legs) if max_legs is not None else draft
 
-    def _apply_schedule(self, payload: dict[str, object], draft: ContractDraft) -> ContractDraft:
+    def _apply_schedule(
+        self, payload: dict[str, object], draft: ContractDraft, *, now: datetime
+    ) -> ContractDraft:
         rrule = payload.get("schedule_rrule")
         one_time = payload.get("one_time_at")
         rrule_str = rrule.strip() if isinstance(rrule, str) else ""
@@ -235,7 +237,7 @@ class ModelAmendmentInterpreter:
                 # now-anchored prompt). Parsed through the same parse-honesty boundary; the
                 # re-echo renders the exact instant, so the user always confirms what fires.
                 at = self._to_aware(one_time_str, timezone)
-                parsed = parse_one_time(at, timezone, phrase=one_time_str)
+                parsed = parse_one_time(at, timezone, phrase=one_time_str, now=now)
         except (ScheduleParseError, ValueError):
             _logger.info("amended schedule not representable; skipping the schedule clause")
             return draft

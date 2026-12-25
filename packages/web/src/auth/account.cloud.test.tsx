@@ -1,9 +1,10 @@
 /**
- * `useAccount` (cloud), the sign-out action drops the session's cached
- * persona portraits before it drops the session.
+ * `useAccount` (cloud), the sign-out action drops what the browser holds for the
+ * account (cached persona portraits, the bell's notices) before it drops the session.
  */
 import { renderHook } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { accountKey } from "@/lib/account-storage";
 import {
   authedImageCacheKey,
   clearAuthedImageCache,
@@ -38,5 +39,22 @@ describe("useAccount (cloud) sign out", () => {
     expect(peekCachedImage(key)).toBeNull();
     expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:portrait");
     expect(clerkSignOut).toHaveBeenCalled();
+  });
+
+  it("R9-435: leaves nothing of the account in the browser's storage", async () => {
+    window.localStorage.setItem(accountKey("user_a", "notifications"), "[]");
+    window.sessionStorage.setItem(accountKey("user_a", "draft"), "a diary");
+    window.localStorage.setItem("theme", "dark");
+    // Gone before the session is: signing out may leave the page at once.
+    clerkSignOut.mockImplementation(() => {
+      expect(Object.keys(window.localStorage)).toEqual(["theme"]);
+      expect(window.sessionStorage).toHaveLength(0);
+    });
+
+    const { result } = renderHook(() => useAccount());
+    await result.current.signOut?.();
+
+    expect(clerkSignOut).toHaveBeenCalledOnce();
+    window.localStorage.clear();
   });
 });

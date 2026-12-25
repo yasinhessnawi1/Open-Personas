@@ -714,8 +714,8 @@ class WalletResponse(_Output):
 
     Spec M5 (B4 + B6, D-M5-27) adds the three renewal/status fields. All three are
     EXPOSE-ONLY: the columns already exist and the Stripe webhook already writes them
-    (``customer.subscription.updated`` → ``subscription_service.upsert_subscription``;
-    ``invoice.payment_failed`` → ``mark_past_due``). No new webhook events, no
+    (``customer.subscription.updated`` → ``subscription_service.store_subscription_state``;
+    ``invoice.payment_failed`` → the same). No new webhook events, no
     migration — the data was simply unreadable. ``subscription_status`` is what lets
     the billing page tell a ``past_due`` user their payment failed and their allowance
     will not renew until it is fixed (D-M5-14), instead of leaving them to wonder why
@@ -1043,7 +1043,8 @@ class SpecialitySummary(_Output):
 
     The user-facing "Specialities" surface renders skills with their source-assigned
     trust tier (S1-D-3 — never self-declared) and binds consent to ``content_hash``
-    (S1-D-5: a synced body change → new hash → prior consent is stale → re-gate).
+    (S1-D-5: a synced change to the body or a section → new hash → prior consent is
+    stale → re-gate).
     ``requires_consent`` is the enablement gate (S1-D-4: ``community``/``third_party``
     need owner consent before injection; ``builtin``/``vetted`` activate freely).
     """
@@ -1055,7 +1056,8 @@ class SpecialitySummary(_Output):
     trust: str
     #: True for community/third_party (S1-D-4); drives the consent flow.
     requires_consent: bool
-    #: sha256 of the SKILL.md body — the version handle consent binds to (S1-D-5).
+    #: The version handle consent binds to (S1-D-5): sha256 of the SKILL.md body or, for a
+    #: skill with sections, of the body and every section (``sections.skill_content_hash``).
     content_hash: str | None = None
     #: Provenance (source-assigned, S1-D-3) — "builtin" or an S2 source id, + repo/commit.
     source: str | None = None
@@ -1069,7 +1071,7 @@ class PersonaSpecialitySummary(SpecialitySummary):
     The persona-scoped surface adds the server-computed ``consent_state`` — the one
     security-authoritative bit the client cannot derive (it needs the consent store +
     the current hash). ``not_required`` (builtin/vetted), ``granted`` (consented at the
-    current hash), ``stale`` (consented at an old body hash → re-gate, S1-D-5), or
+    current hash), ``stale`` (consented at an old hash → re-gate, S1-D-5), or
     ``none`` (never/revoked → default-deny). Enablement (the ``skills:`` declaration)
     and ``unavailable`` stay client-derived from the edited persona draft.
     """

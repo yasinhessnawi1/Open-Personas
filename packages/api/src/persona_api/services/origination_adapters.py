@@ -288,7 +288,7 @@ class OriginatorFailureNotifier:
         )
 
 
-def render_approval_message(kind: str, proposal: ActionProposal) -> str:
+def render_approval_message(kind: str, proposal: ActionProposal, *, paused: bool = False) -> str:
     """Render an approval-loop C0 line deterministically (no model) from the proposal (A6 T-seam).
 
     ``kind`` ∈ {ask, reconfirm, clarify, remind, expired}. Honest + glanceable: it names what the
@@ -301,6 +301,9 @@ def render_approval_message(kind: str, proposal: ActionProposal) -> str:
     tell me what to change" is interface language arriving in a conversation. And ``expired``
     stopped being a dead end: it reported the closed door and offered nothing, which is the
     one shape the failure-account rule already forbids everywhere else.
+
+    ``paused`` (R9-423): the task was paused when its request expired. "Ask me again" is no
+    way forward then, so the line says where the task can be started again.
     """
     d = proposal.description
     desc = (d[0].lower() + d[1:]) if d else f"run {proposal.tool_name}"
@@ -310,7 +313,11 @@ def render_approval_message(kind: str, proposal: ActionProposal) -> str:
         "clarify": f"Just to be sure: should I {desc}? Yes or no is enough.",
         "remind": f"Still holding on this one: I'd like to {desc}. Yes or no whenever you can.",
         "expired": (
-            f"The request to {desc} expired, so I didn't do it. Ask me again whenever you like."
+            f"The request to {desc} expired, so I didn't do it, and the task is paused. "
+            "You can start it again on the task page."
+            if paused
+            else f"The request to {desc} expired, so I didn't do it. "
+            "Ask me again whenever you like."
         ),
     }
     return lines.get(kind, lines["ask"])
@@ -364,16 +371,17 @@ class OriginatorApprovalNotifier:
             _logger.info("approval notify skipped (no persona tag)", persona_id=proposal.persona_id)
             return
         try:
-            conversation_id = self._tasks.get(proposal.owner_id, proposal.task_id).conversation_id
+            task = self._tasks.get(proposal.owner_id, proposal.task_id)
+            conversation_id, paused = task.conversation_id, task.paused
         except TaskNotFoundError:
-            conversation_id = None
+            conversation_id, paused = None, False
         await _originate_on_conversation(
             engine=self._engine,
             episodic=self._episodic,
             edition=self._edition,
             persona=tag,
             owner_id=proposal.owner_id,
-            content=render_approval_message(kind, proposal),
+            content=render_approval_message(kind, proposal, paused=paused),
             conversation_id=conversation_id or "",
             now=datetime.now(UTC),
             channels=self._channels,

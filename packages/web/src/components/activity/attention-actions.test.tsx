@@ -170,6 +170,7 @@ describe("the verbs act on the task behind the line", () => {
       "task_1",
       "the 14th works",
     );
+    await waitFor(() => expect(screen.queryByRole("textbox")).toBeNull());
   });
 
   it("does not send an empty reply", async () => {
@@ -218,6 +219,20 @@ describe("a no-op is calm and honest", () => {
     );
     expect(toasts.error).not.toHaveBeenCalled(); // a no-op is not a failure
     expect(onActed).toHaveBeenCalledOnce(); // and the truth is re-read either way
+  });
+
+  it("keeps a refused reply in its box so it can be sent again (R9-363)", async () => {
+    tasks.replyToTask.mockResolvedValue(
+      ok({ changed: false, note: "Background work can't run right now." }),
+    );
+    mount();
+    fireEvent.click(verb("reply"));
+    fireEvent.change(screen.getByRole("textbox"), {
+      target: { value: "the north one" },
+    });
+    fireEvent.click(verb("reply-send"));
+    await waitFor(() => expect(toasts.info).toHaveBeenCalledOnce());
+    expect(screen.getByRole("textbox")).toHaveValue("the north one");
   });
 
   it("reports a real failure as a failure and leaves the list alone", async () => {

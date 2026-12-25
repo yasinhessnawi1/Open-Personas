@@ -4,8 +4,8 @@ The parser dispatcher + shared :class:`ParseResult` shape. Per-format
 parser modules (``text.py`` / ``csv.py`` / ``docx.py`` / ``xlsx.py`` /
 ``pdf.py``) are **lazy-imported** by :func:`parse_document` so a minimal
 install stays minimal — importing this package does NOT load ``pypdf`` /
-``python-docx`` / ``openpyxl`` / ``pypdfium2`` (D-14-X-documents-extra +
-the user's T11 framing note).
+``python-docx`` / ``openpyxl`` (D-14-X-documents-extra + the user's T11
+framing note).
 
 Dispatch is by **file extension** (lowercased) on the supplied path. The
 dispatcher knows three classes of format:
@@ -27,10 +27,11 @@ from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from persona.documents.errors import DocumentTooLongError, UnsupportedFormatError
+
 # Runtime ref required: Pydantic v2 introspects ``sections`` field at validation
 # time so DocumentSection must be importable at runtime, not just for typing.
-from persona.documents.chunker import DocumentSection  # noqa: TC001
-from persona.documents.errors import UnsupportedFormatError
+from persona.schema.documents import DocumentSection  # noqa: TC001
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -39,13 +40,24 @@ if TYPE_CHECKING:
 __all__ = [
     "FLAG_CORRUPT",
     "FLAG_EMPTY_EXTRACTION",
-    "FLAG_NO_TEXT_LAYER",
     "FLAG_PARTIAL_EXTRACTION",
     "FLAG_ROW_CAP_TRUNCATED",
+    "MAX_DOCUMENT_CHARS",
+    "MAX_DOCUMENT_SECTIONS",
     "ParseResult",
     "SUPPORTED_EXTENSIONS",
+    "check_text_size",
     "parse_document",
 ]
+
+#: The most text one document may hold. Far more than
+#: :data:`persona.documents.ingest.MAX_DOCUMENT_TOKENS` in any language: it only keeps the
+#: work of a parser bounded until the tokens are counted.
+MAX_DOCUMENT_CHARS: int = 2_000_000
+
+#: The most sections one document may have. Each becomes at least one chunk, and the index
+#: of a chunk has four digits.
+MAX_DOCUMENT_SECTIONS: int = 9_000
 
 #: Flag set when extraction succeeded but produced less than the source
 #: file's apparent content (e.g. a docx with one unreadable table; a PDF
@@ -53,15 +65,9 @@ __all__ = [
 FLAG_PARTIAL_EXTRACTION: str = "partial_extraction"
 
 #: Flag set when the source file appears non-empty but extraction yielded
-#: no text. For PDFs this triggers the vision handoff (T21); for other
-#: formats it surfaces as a :class:`persona.documents.errors.CorruptDocumentError`
+#: no text. It surfaces as a :class:`persona.documents.errors.CorruptDocumentError`
 #: at the parser boundary.
 FLAG_EMPTY_EXTRACTION: str = "empty_extraction"
-
-#: Flag set on PDFs whose text-layer extraction is below D-14-2's coverage
-#: threshold. The ingest layer (T12 → T21) treats this as the trigger for
-#: the scanned-PDF → vision boundary.
-FLAG_NO_TEXT_LAYER: str = "no_text_layer"
 
 #: Flag set on CSV / XLSX parsers when the input exceeded D-14-3's row cap
 #: and only the summary + sample rows are present.
@@ -76,9 +82,8 @@ class ParseResult(BaseModel):
     """A parser's output — natural-boundary sections + format metadata.
 
     The :class:`persona.documents.chunker.chunk_document` function takes
-    :attr:`sections` directly. The ingest layer (T12) reads :attr:`flags`
-    to decide between text-path / vision-handoff (PDFs) / corrupt-error
-    surfaces, and reads :attr:`page_count` / :attr:`sheet_names` /
+    :attr:`sections` directly. The ingest layer (T12) reads
+    :attr:`page_count` / :attr:`pages_without_text` / :attr:`sheet_names` /
     :attr:`size_bytes` for the auto-generated "what's in scope" synopsis
     (T16 / D-14-X-synopsis-source).
 
@@ -93,15 +98,10 @@ class ParseResult(BaseModel):
     page_count: int | None = Field(default=None, ge=0)
     sheet_names: tuple[str, ...] | None = None
     size_bytes: int | None = Field(default=None, ge=0)
-    #: Set ``True`` by the PDF parser when the text-layer extraction is below
-    #: D-14-2's coverage threshold (chars-per-page < 50). Read by the ingest
-    #: layer (T12 → T21): if ``True`` and T21's vision handoff is wired, the
-    #: pages are rasterised and routed to a vision-capable model; if T21 is
-    #: not yet wired in the current build (interim state), the document
-    #: service surfaces a clean "scanned PDF — vision support not yet wired
-    #: in this build" error to the user (Spec 13 fail-loud discipline applied
-    #: at the Spec 14 interim state).
-    needs_vision_handoff: bool = False
+    #: The pages of a PDF whose content is not in :attr:`sections`, or only a few words
+    #: of it: scans and pictures. As a person writes them, ``2, 5-7``, and never long.
+    #: ``None`` when there are none.
+    pages_without_text: str | None = None
 
     @property
     def full_text(self) -> str:
@@ -191,6 +191,8 @@ def parse_document(path: Path) -> ParseResult:
             (e.g. ``.pdf`` without ``[documents]``).
         CorruptDocumentError: The file can't be parsed (corrupt / empty /
             encrypted), per criterion #8.
+        DocumentTooLongError: The file holds more than :data:`MAX_DOCUMENT_CHARS`,
+            :data:`MAX_DOCUMENT_SECTIONS` or a limit of its format.
     """
     extension = path.suffix.lower()
     if extension not in _DISPATCH_TABLE:
@@ -202,8 +204,23 @@ def parse_document(path: Path) -> ParseResult:
             },
         )
     module_name, function_name = _DISPATCH_TABLE[extension]
-    parser_fn = _load_parser(module_name, function_name)
-    return parser_fn(path)
+    result = _load_parser(module_name, function_name)(path)
+    check_text_size(sum(len(s.text) for s in result.sections), sections=len(result.sections))
+    return result
+
+
+def check_text_size(chars: int, *, sections: int = 1) -> None:
+    """Refuse a text that is longer than what is read of one document.
+
+    Raises:
+        DocumentTooLongError: Over :data:`MAX_DOCUMENT_CHARS` or :data:`MAX_DOCUMENT_SECTIONS`.
+    """
+    if chars > MAX_DOCUMENT_CHARS or sections > MAX_DOCUMENT_SECTIONS:
+        raise DocumentTooLongError(
+            "This document holds more text than can be read at once. Split it into smaller "
+            "files and upload each one.",
+            context={"reason": "text"},
+        )
 
 
 def _load_parser(module_name: str, function_name: str) -> Callable[[Path], ParseResult]:

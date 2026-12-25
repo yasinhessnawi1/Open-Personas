@@ -12,15 +12,18 @@
  * It is intentionally self-contained — no design tokens / CSS modules / Clerk —
  * because at this point we cannot assume the app's CSS or providers mounted.
  * Inline styles cover both colour schemes via `color-scheme`.
+ *
+ * `unstable_retry` asks the server again; `reset` would only draw the same failed
+ * answer once more, so "Try again" did nothing after a server error (R9-430).
  */
 import { useEffect } from "react";
 
 export default function GlobalError({
   error,
-  reset,
+  unstable_retry,
 }: {
   error: Error & { digest?: string };
-  reset: () => void;
+  unstable_retry: () => void;
 }) {
   useEffect(() => {
     console.error("Global error boundary:", error);
@@ -59,7 +62,7 @@ export default function GlobalError({
           </p>
           <button
             type="button"
-            onClick={reset}
+            onClick={unstable_retry}
             style={{
               height: "42px",
               padding: "0 20px",

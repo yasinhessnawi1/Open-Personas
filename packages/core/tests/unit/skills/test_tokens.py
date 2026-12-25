@@ -36,6 +36,11 @@ class TestCountTokensBasics:
     def test_emoji_safe(self) -> None:
         assert count_tokens("🎉 test") > 0
 
+    @pytest.mark.parametrize("mark", ["<|endoftext|>", "<|fim_prefix|>", "<|endofprompt|>"])
+    def test_a_mark_of_the_model_in_a_text_is_counted_as_text(self, mark: str) -> None:
+        # R9-475: one message with such a mark ended every later answer in its chat.
+        assert count_tokens(f"What does {mark} mean?") > count_tokens("What does mean?")
+
     def test_deterministic_across_calls(self) -> None:
         text = "stability check"
         counts = {count_tokens(text) for _ in range(50)}

@@ -1,29 +1,32 @@
 """Rate limiter unit tests (spec 08, T09, §6).
 
-No DB: the InMemory store + the RateLimiter window/limit logic, its clock and
-the ``rate_limit`` route dependency. The Postgres store contract is exercised
-in the integration suite (it needs a real DB).
+The RateLimiter window/limit logic, its clock and the ``rate_limit`` route dependency over
+the InMemory store, and the table's store on a self-hosted SQLite file. The same statement
+on Postgres is exercised in the integration suite (it needs a real DB).
 """
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import pytest
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 from persona_api.auth import AuthenticatedUser, get_current_user
+from persona_api.db.community import create_community_schema, ensure_owner, make_community_engine
 from persona_api.errors import RateLimitExceededError, register_exception_handlers
 from persona_api.middleware.rate_limit import (
     InMemoryRateLimitStore,
+    PostgresRateLimitStore,
     RateLimiter,
     RateLimitStore,
     rate_limit,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
+    from pathlib import Path
 
 _T0 = datetime(2026, 5, 28, 12, 0, 30, tzinfo=UTC)  # mid-minute
 
@@ -114,14 +117,14 @@ def _crossing_clock() -> Callable[[], datetime]:
 
 
 def test_a_minute_turning_before_the_fourth_request_lets_it_through() -> None:
-    """The R9-356 cause: the fourth of four requests opens a fresh window."""
+    """The R9-356 cause: the fourth of four requests falls in the next minute."""
     limiter = RateLimiter(
         InMemoryRateLimitStore(), per_endpoint={"messages": 3}, clock=_crossing_clock()
     )
     for _ in range(3):
         limiter.check("u", "messages")
-    fourth = limiter.check("u", "messages")  # allowed: count 1 of the next minute
-    assert fourth.remaining == 2
+    fourth = limiter.check("u", "messages")  # allowed: the one that fits at the turn
+    assert fourth.remaining == 0  # R9-362: the minute before still weighs in
 
 
 def test_a_held_clock_refuses_exactly_the_fourth_request() -> None:
@@ -153,6 +156,82 @@ def test_with_clock_keeps_the_store_and_the_limits() -> None:
     assert held.check("u", "messages").remaining == 0  # third in the shared bucket
     with pytest.raises(RateLimitExceededError):
         held.check("u", "messages")
+
+
+# R9-362: the turn of a minute used to hand out a second full limit at once.
+
+
+@pytest.fixture(params=["memory", "sqlite"])
+def store(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[RateLimitStore]:
+    if request.param == "memory":
+        yield InMemoryRateLimitStore()
+        return
+    engine = make_community_engine(tmp_path / "limits.db")
+    create_community_schema(engine)
+    ensure_owner(engine, owner_id="u", email="u@example.test")
+    yield PostgresRateLimitStore(engine)
+    engine.dispose()
+
+
+def _allowed(limiter: RateLimiter, tries: int, *, now: datetime) -> int:
+    """How many of ``tries`` requests at ``now`` get through."""
+    through = 0
+    for _ in range(tries):
+        try:
+            limiter.check("u", "messages", now=now)
+        except RateLimitExceededError:
+            continue
+        through += 1
+    return through
+
+
+def test_a_burst_across_the_turn_of_a_minute_does_not_reach_twice_the_limit(
+    store: RateLimitStore,
+) -> None:
+    limiter = RateLimiter(store, default_limit=20)
+    assert _allowed(limiter, 25, now=_LAST_SECOND) == 20
+    assert _allowed(limiter, 25, now=_NEXT_MINUTE) == 1  # it was 20
+
+
+def test_a_used_up_limit_comes_back_evenly_over_the_next_minute(store: RateLimitStore) -> None:
+    """Refused tries are not counted, so trying again and again costs nothing."""
+    limiter = RateLimiter(store, default_limit=20)
+    minute = _T0.replace(second=0)
+    _allowed(limiter, 20, now=minute + timedelta(seconds=59))
+    got = [_allowed(limiter, 25, now=minute + timedelta(seconds=s)) for s in (61, 75, 90, 119)]
+    assert got == [1, 5, 5, 9]
+    assert sum(got) == 20
+    assert _allowed(limiter, 25, now=minute + timedelta(minutes=3)) == 20  # an idle minute
+
+
+def test_requests_paced_at_the_limit_are_never_refused(store: RateLimitStore) -> None:
+    limiter = RateLimiter(store, default_limit=20)
+    minute = _T0.replace(second=0)
+    for i in range(60):  # one every three seconds, for three minutes
+        limiter.check("u", "messages", now=minute + timedelta(seconds=3 * i))
+
+
+def test_a_refused_caller_can_go_on_after_the_named_wait(store: RateLimitStore) -> None:
+    limiter = RateLimiter(store, default_limit=3)
+    _allowed(limiter, 3, now=_T0)
+    with pytest.raises(RateLimitExceededError) as exc:
+        limiter.check("u", "messages", now=_T0)
+    wait = timedelta(seconds=int(exc.value.context["retry_after"]))
+    assert limiter.check("u", "messages", now=_T0 + wait).remaining == 0
+
+
+def test_a_count_above_the_limit_from_before_an_upgrade_does_not_lock_anyone_out(
+    tmp_path: Path,
+) -> None:
+    """The table still holds minutes in which every refused request was counted."""
+    engine = make_community_engine(tmp_path / "limits.db")
+    create_community_schema(engine)
+    ensure_owner(engine, owner_id="u", email="u@example.test")
+    old = PostgresRateLimitStore(engine)
+    for _ in range(50):
+        old.take("u", "messages", _T0.replace(second=0), limit=1000, left_ms=0)
+    assert _allowed(RateLimiter(old, default_limit=3), 5, now=_NEXT_MINUTE) == 1
+    engine.dispose()
 
 
 def _limited_app(limiter: RateLimiter) -> TestClient:

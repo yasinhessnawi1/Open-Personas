@@ -1433,6 +1433,7 @@ class RuntimeFactory:
         from persona.tools.mcp.client import MCPClient
 
         from persona_api.mcp import store as mcp_store
+        from persona_api.mcp.oauth import service as oauth_service
 
         servers = mcp_store.decrypted_servers_for_persona(
             rls_engine=self._engine,
@@ -1449,6 +1450,8 @@ class RuntimeFactory:
         for s in servers:
             if str(s["name"]) in image_names:
                 continue  # image-runtime → the N6 runtime path handles it
+            if oauth_service.is_paused(str(s["id"])):
+                continue  # its sign-in server is down: this turn goes on without the tool
             # Spec R8: ``oauth`` injects like ``bearer`` — the (refreshed) per-user
             # access token is the decrypted credential. A skipped/un-authorized oauth
             # server never reaches here (decrypted_servers_for_persona fails it closed).
@@ -1771,7 +1774,9 @@ class RuntimeFactory:
             recognizer,
             ModelAmendmentInterpreter(backend=backend),
             ModelSteeringInterpreter(backend=backend),
-            ModelRescheduleInterpreter(backend=backend),
+            ModelRescheduleInterpreter(
+                backend=backend, timezone_provider=self._build_schedule_timezone_provider()
+            ),
         )
 
     def _build_initiative_verb_interpreter(self) -> InitiativeVerbInterpreter | None:
@@ -1828,36 +1833,74 @@ class RuntimeFactory:
 
         return _pending
 
-    def _build_user_timezone_provider(self) -> Callable[[], str]:
-        """The per-user cadence-timezone provider (Spec A8, A8-D-9 — the K6 seam realised).
+    def _saved_user_timezone(self) -> str | None:
+        """The caller's own saved zone (``users.timezone``), or ``None`` when there is none.
 
-        Resolves ``users.timezone`` for the caller (from the RLS ``current_user_id``
-        contextvar) and falls back to ``PERSONA_DEFAULT_TIMEZONE`` when unset/blank/
-        invalid (:func:`persona.timezone.resolve_timezone`). Injected into the
-        standing-intent judge so a drafted cadence is anchored in the user's own zone.
-        Fail-soft: off-request (no owner) or on any lookup error it returns the config
-        default, so origination never breaks on a timezone read. Mirrors
-        :meth:`_build_task_reader_provider` (the owner-scoped-closure precedent).
+        The caller is the RLS ``current_user_id`` contextvar. ``None`` also off-request, for a
+        stored value that is not a known zone, and when the read fails: a timezone lookup must
+        never break a turn.
         """
-        from persona.timezone import resolve_timezone
+        from persona.timezone import is_valid_timezone
 
         from persona_api.middleware.rls_context import current_user_id
         from persona_api.services import user_service
 
+        owner = current_user_id.get()
+        if not owner:
+            return None
+        try:
+            profile = user_service.get_user_profile(self._engine, user_id=owner)
+        except Exception:  # noqa: BLE001 - fail soft, as the docstring says
+            _logger.warning("user timezone lookup failed; reading it as not saved")
+            return None
+        stored = profile.get("timezone") if profile else None
+        return stored if isinstance(stored, str) and stored and is_valid_timezone(stored) else None
+
+    def _build_user_timezone_provider(self) -> Callable[[], str]:
+        """The per-user cadence-timezone provider (Spec A8, A8-D-9: the K6 seam realised).
+
+        The caller's saved zone, else ``PERSONA_DEFAULT_TIMEZONE``. Injected into the
+        standing-intent judge so a drafted cadence is anchored in the user's own zone. Mirrors
+        :meth:`_build_task_reader_provider` (the owner-scoped-closure precedent).
+        """
         default_tz = self._core_config.default_timezone
-        engine = self._engine
 
         def _provider() -> str:
+            return self._saved_user_timezone() or default_tz
+
+        return _provider
+
+    def _build_schedule_timezone_provider(self) -> Callable[[str], str]:
+        """The zone a chat change to one task's schedule is read in (R9-422).
+
+        A time said in chat means the user's own time, so their saved zone comes first. A user
+        with none keeps the zone that schedule was made in, because the config default says
+        nothing about them; it is left for a schedule that cannot be read. The re-echo names
+        whatever this answers.
+        """
+        from persona_api.middleware.rls_context import current_user_id
+        from persona_api.schedules.store import ScheduleStore
+        from persona_api.tasks.store import TaskStore
+
+        task_store = TaskStore(self._engine)
+        schedule_store = ScheduleStore(self._engine)
+        default_tz = self._core_config.default_timezone
+
+        def _provider(task_id: str) -> str:
+            saved = self._saved_user_timezone()
+            if saved is not None:
+                return saved
             owner = current_user_id.get()
             if not owner:
                 return default_tz
             try:
-                profile = user_service.get_user_profile(engine, user_id=owner)
-            except Exception:  # noqa: BLE001 — a tz lookup must never break origination
-                _logger.warning("user timezone lookup failed; using the config default")
+                schedule_id = task_store.get(owner, task_id).schedule_id
+                if schedule_id is None:
+                    return default_tz
+                return schedule_store.get(owner, schedule_id).timezone
+            except Exception:  # noqa: BLE001 - a timezone lookup must never break a turn
+                _logger.warning("schedule timezone lookup failed; using the config default")
                 return default_tz
-            stored = profile.get("timezone") if profile else None
-            return resolve_timezone(stored if isinstance(stored, str) else None, default=default_tz)
 
         return _provider
 
@@ -2353,7 +2396,7 @@ class RuntimeFactory:
             # seam). Fail-soft: None → the reschedule gate stays inert. Lands with the worker-side
             # TaskRescheduleService (app.py) so a confirmed reschedule applies through the CAS door.
             reschedule_interpreter=reschedule_interpreter,
-            timezone_provider=self._build_user_timezone_provider(),
+            schedule_timezone_provider=self._build_schedule_timezone_provider(),
             quiet_hours_provider=self._build_user_quiet_hours_provider(),
             # Spec A5 (T10): the initiative-verb family — the dial verbs + the
             # LEDGER-anchored confirm/decline (reload-durable; the T9 Option-C

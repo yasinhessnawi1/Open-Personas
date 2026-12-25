@@ -44,7 +44,7 @@ __all__ = ["JUDGE_PROMPT_VERSION", "ModelStandingIntentJudge", "deadline_from", 
 
 _logger = get_logger("runtime.task_origination")
 
-JUDGE_PROMPT_VERSION = "a4-judge-v5"
+JUDGE_PROMPT_VERSION = "a4-judge-v6"
 
 _SYSTEM_PROMPT = """\
 You decide whether a user's message is asking YOU to take on a STANDING task — ongoing or \
@@ -68,7 +68,9 @@ RRULE ("every weekday at 7am" -> "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=7;BYMI
 morning at 8" -> "FREQ=DAILY;BYHOUR=8;BYMINUTE=0"; "every 15 minutes" -> \
 "FREQ=MINUTELY;INTERVAL=15"; "every 2 hours" -> "FREQ=HOURLY;INTERVAL=2"). If instead it is a \
 single future moment ("next Monday at 9"), give a one-time ISO-8601 local datetime. Times are in \
-the user's local timezone. If no time is stated, omit both — do NOT invent a cadence.
+the user's local timezone. Their current local time is given with the message: count a moment \
+like "tomorrow at 9" from it, and take a time with no date as the next one to come. If no time \
+is stated, omit both and do NOT invent a cadence.
 
 State the DELIVERABLE: the shape the finished work should take. One of \
 "findings_markdown" (findings with their sources, the default and the right answer for \
@@ -289,14 +291,24 @@ class ModelStandingIntentJudge:
             message: The user turn (already admitted by the cue net).
             language: The persona's default language (a hint for the drafted goal's voice).
         """
+        from zoneinfo import ZoneInfo
+
         now = self._now()
-        user = f'User message (language "{language}"):\n"{message}"\n\nReply with the JSON object.'
+        tz = self._resolve_timezone()
+        # R9-425: without it the model counted "tomorrow at 9" from a day of its own guess, often
+        # one that has long passed.
+        local = now.astimezone(ZoneInfo(tz))
+        user = (
+            f'User message (language "{language}"):\n"{message}"\n\n'
+            f"Current local time: {local:%A} {local.isoformat(timespec='minutes')} ({tz})\n\n"
+            "Reply with the JSON object."
+        )
         messages = [
             ConversationMessage(role="system", content=_SYSTEM_PROMPT, created_at=now),
             ConversationMessage(role="user", content=user, created_at=now),
         ]
         response = await self._backend.chat(messages, temperature=0.0, max_tokens=_MAX_TOKENS)
-        return self._parse(response.content)
+        return self._parse(response.content, tz)
 
     @staticmethod
     def _now() -> datetime:
@@ -304,7 +316,7 @@ class ModelStandingIntentJudge:
 
         return datetime.now(UTC)
 
-    def _parse(self, text: str) -> StandingJudgment:
+    def _parse(self, text: str, tz: str) -> StandingJudgment:
         """Parse the model's JSON conservatively — any doubt resolves to AMBIGUOUS."""
         payload = self._load_json(text)
         if payload is None:
@@ -345,14 +357,14 @@ class ModelStandingIntentJudge:
                 scope=scope,
                 acceptance_criteria=_criteria_from(payload),
                 grants=self._spend_grant(payload),
-                schedule=self._build_schedule(payload),
+                schedule=self._build_schedule(payload, tz),
                 deliverable=_deliverable_from(payload),
-                deadline=deadline_from(payload, timezone=self._resolve_timezone(), now=self._now()),
+                deadline=deadline_from(payload, timezone=tz, now=self._now()),
                 max_legs=max_legs_from(payload),
             ),
         )
 
-    def _build_schedule(self, payload: dict[str, object]) -> ParsedSchedule:
+    def _build_schedule(self, payload: dict[str, object], tz: str) -> ParsedSchedule:
         """Extract the cadence into a :class:`ParsedSchedule` (Option B — always schedule-backed).
 
         A recurring RRULE takes precedence; else a stated one-time instant; else a run-once-NOW
@@ -360,9 +372,9 @@ class ModelStandingIntentJudge:
         the user can make it recurring by reply. An unrepresentable cadence is declined, never
         coerced (parse-honesty) — and never SILENTLY (R4, BUG A): the run-once fallback carries a
         ``cadence_note`` naming what could not be set and the nearest cadences that can, so the
-        echo states the degradation and the user confirms it knowingly.
+        echo states the degradation and the user confirms it knowingly. A stated instant that has
+        already passed carries such a note too (R9-425).
         """
-        tz = self._resolve_timezone()
         now = self._now()
         rrule = payload.get("recurrence_rrule")
         one_time = payload.get("one_time_at")
@@ -371,7 +383,8 @@ class ModelStandingIntentJudge:
             if isinstance(rrule, str) and rrule.strip():
                 return parse_recurrence(rrule.strip(), tz, phrase=rrule.strip())
             if isinstance(one_time, str) and one_time.strip():
-                return parse_one_time(self._to_aware(one_time.strip(), tz), tz, phrase=one_time)
+                at = self._to_aware(one_time.strip(), tz)
+                return parse_one_time(at, tz, phrase=one_time, now=now)
         except ScheduleParseError as exc:
             _logger.info("cadence not representable; falling back to run-once (noted honestly)")
             alternative = exc.context.get("alternative", "a fixed daily or weekly time")

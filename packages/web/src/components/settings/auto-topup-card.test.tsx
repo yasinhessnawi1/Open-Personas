@@ -18,15 +18,18 @@
 
 import { render, screen, waitFor } from "@testing-library/react";
 import { NextIntlClientProvider } from "next-intl";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import messages from "@/i18n/messages/en.json";
 import { AutoTopupCard } from "./auto-topup-card";
 
-const { apiPatch } = vi.hoisted(() => ({ apiPatch: vi.fn() }));
+const { apiGet, apiPatch } = vi.hoisted(() => ({
+  apiGet: vi.fn(),
+  apiPatch: vi.fn(),
+}));
 
 vi.mock("@/lib/api/use-api", () => {
   // R9-361: one client for every render, as the real `useApi` gives.
-  const api = { PATCH: apiPatch };
+  const api = { GET: apiGet, PATCH: apiPatch };
   return { useApi: () => api };
 });
 
@@ -67,7 +70,13 @@ function tickConsent() {
   ).click();
 }
 
+beforeEach(() => {
+  // The wallet, read only after a change failed. A test that needs it says what it holds.
+  apiGet.mockRejectedValue(new Error("offline"));
+});
+
 afterEach(() => {
+  apiGet.mockReset();
   apiPatch.mockReset();
 });
 
@@ -152,6 +161,58 @@ describe("auto top-up toggle", () => {
     );
     // Reverted to the last state the server confirmed, not left mid-flight.
     expect(theSwitch().getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("stays on when switching it off again fails in the same visit (R9-436)", async () => {
+    apiPatch
+      .mockResolvedValueOnce(
+        ok({ enabled: true, threshold_credits: 200, amount_credits: 1000 }),
+      )
+      .mockRejectedValue(new Error("offline"));
+    renderCard();
+    tickConsent();
+    await waitFor(() => expect(theSwitch().disabled).toBe(false));
+    theSwitch().click();
+    await waitFor(() =>
+      expect(theSwitch().getAttribute("aria-checked")).toBe("true"),
+    );
+
+    theSwitch().click();
+    await waitFor(() =>
+      expect(screen.getByText(messages.billing.autoTopupFailed)).toBeTruthy(),
+    );
+    expect(theSwitch().getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("shows a change that was stored although its answer got lost (R9-436)", async () => {
+    apiPatch.mockRejectedValue(new TypeError("Failed to fetch"));
+    apiGet.mockResolvedValue(ok({ auto_topup_enabled: false }));
+    renderCard({ initialEnabled: true });
+    theSwitch().click();
+    await waitFor(() =>
+      expect(theSwitch().getAttribute("aria-checked")).toBe("false"),
+    );
+    expect(apiGet).toHaveBeenCalledWith("/v1/me/wallet");
+    expect(screen.queryByText(messages.billing.autoTopupFailed)).toBeNull();
+  });
+
+  it("asks for an immediate start again after a lost answer too (R9-436)", async () => {
+    apiPatch.mockRejectedValue(new TypeError("Failed to fetch"));
+    apiGet
+      .mockResolvedValueOnce(ok({ auto_topup_enabled: true }))
+      .mockResolvedValueOnce(ok({ auto_topup_enabled: false }));
+    renderCard();
+    tickConsent();
+    await waitFor(() => expect(theSwitch().disabled).toBe(false));
+    theSwitch().click();
+    await waitFor(() =>
+      expect(theSwitch().getAttribute("aria-checked")).toBe("true"),
+    );
+    theSwitch().click();
+    await waitFor(() =>
+      expect(theSwitch().getAttribute("aria-checked")).toBe("false"),
+    );
+    expect(theSwitch().disabled).toBe(true);
   });
 
   it("states the real threshold and amount from the API", async () => {
