@@ -406,4 +406,75 @@ describe("ApprovalsInbox", () => {
     expect(await screen.findByText("Review the request")).toBeTruthy();
     expect(screen.queryByRole("alert")).toBeNull();
   });
+
+  /** A list read that began before the answer and has not come back yet. */
+  function slowListRead() {
+    let land: (list: ApprovalOut[]) => void = () => {};
+    api.fetchApprovals.mockReturnValueOnce(
+      new Promise<ApprovalOut[]>((resolve) => {
+        land = resolve;
+      }),
+    );
+    taskSignal.fire();
+    const old = { to: "bjorn@example.com", body: "Hi" };
+    return () => act(async () => land([approval({ arguments: old })]));
+  }
+
+  it("does not bring back the old recipient with a list from before the change (R9-431)", async () => {
+    let land = async () => {};
+    api.decideApproval.mockImplementation(async () => {
+      land = slowListRead();
+      return {
+        outcome: "modify",
+        executed: false,
+        note: "reconfirm",
+        status: "pending",
+      };
+    });
+    api.getApproval.mockResolvedValue(TO_KARI);
+    await approveChanged("bjorn@example.com", "kari@example.com");
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("kari@example.com"),
+    );
+
+    api.fetchApprovals.mockResolvedValue([TO_KARI]);
+    await land();
+    expect(document.body.textContent).toContain("kari@example.com");
+    expect(document.body.textContent).not.toContain("bjorn@example.com");
+  });
+
+  it("keeps the card locked when a list from before the lost answer lands (R9-431)", async () => {
+    let land = async () => {};
+    api.decideApproval.mockImplementation(async () => {
+      land = slowListRead();
+      throw new Error("the connection dropped");
+    });
+    api.getApproval.mockRejectedValue(new Error("and it stayed down"));
+    await approveTheOneThatWaits();
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Change" })).toBeDisabled(),
+    );
+    await screen.findByText(
+      "Couldn't tell whether that went through. Reload the page to check.",
+    );
+
+    api.fetchApprovals.mockRejectedValue(new Error("down"));
+    await land();
+    expect(screen.getByRole("button", { name: "Approve" })).toBeDisabled();
+  });
+
+  it("shows the newest list when an older one lands after it (R9-431)", async () => {
+    api.fetchApprovals.mockResolvedValue([approval()]);
+    api.fetchHandledApprovals.mockResolvedValue([]);
+    renderInbox();
+    await screen.findByText("Review the request");
+    const land = slowListRead();
+    await act(async () => {}); // the slow read has asked by now
+    api.fetchApprovals.mockResolvedValue([]);
+    await act(async () => taskSignal.fire());
+    expect(screen.getByText("Nothing waiting on you")).toBeTruthy();
+
+    await land();
+    expect(screen.queryByText("Review the request")).toBeNull();
+  });
 });

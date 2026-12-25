@@ -544,10 +544,11 @@ Per-spec entries are added by the close-out phase of each spec.
   more, and the card says "Approved with your edits." when your version went out, and
   "Approved." when you changed nothing after all. When the answer to a change got lost, the
   card kept the old recipient beside an Approve that ran the new one. It now shows the
-  version that is stored, and takes no answer while it cannot read it. Changes that did not
-  go through stay in their boxes, and a list that could not be read again stays on the
-  screen. When the approvals could not be read at all, the page says so and offers to try
-  again, instead of "Nothing waiting on you".
+  version that is stored, and takes no answer while it cannot read it. A slow reload from
+  before your answer no longer brings the old version back. Changes that did not go through
+  stay in their boxes, and a list that could not be read again stays on the screen. When the
+  approvals could not be read at all, the page says so and offers to try again, instead of
+  "Nothing waiting on you".
 - **After a payment the billing page no longer says that credits are on the way when they are
   already there (R9-436).** It compares your balance with the one from before the payment, and
   a reload starts clean instead of waiting again. The switch for automatic top-ups always

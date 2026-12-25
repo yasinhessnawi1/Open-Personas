@@ -2,7 +2,7 @@
 
 import { ShieldCheck } from "lucide-react";
 import { useTranslations } from "next-intl";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { useAuth } from "@/auth";
 import { Stack } from "@/components/layout";
@@ -74,20 +74,35 @@ export function ApprovalsInbox({
   // Nothing could be read yet: that is not the same as nothing waiting.
   const [failed, setFailed] = useState(false);
 
+  // Which list read is on screen, and how often the server may have changed an approval for
+  // this page. An older list that lands late would bring back a card as it was before.
+  const reads = useRef({ begun: 0, shown: 0, changes: 0 });
+
   const load = useCallback(async () => {
+    const seen = reads.current;
+    seen.begun += 1;
+    const mine = seen.begun;
     try {
-      const token = await getToken();
-      const [pending, recent] = await Promise.all([
-        fetchApprovals(token),
-        fetchHandledApprovals(token),
-      ]);
+      let changes: number;
+      let pending: ApprovalOut[];
+      let recent: ApprovalOut[];
+      do {
+        changes = seen.changes;
+        const token = await getToken();
+        [pending, recent] = await Promise.all([
+          fetchApprovals(token),
+          fetchHandledApprovals(token),
+        ]);
+      } while (changes !== seen.changes); // answered meanwhile: read what is true now
+      if (mine < seen.shown) return;
+      seen.shown = mine;
       setApprovals(pending);
       setHandled(recent);
       setUnread({});
     } catch {
       // What is on screen stays. A first load that failed has a state of its own.
-      setFailed(true);
-      toast.error(t("loadFailed"));
+      if (seen.shown === 0) setFailed(true);
+      else if (mine > seen.shown) toast.error(t("loadFailed"));
     }
   }, [getToken, toast, t]);
 
@@ -105,8 +120,10 @@ export function ApprovalsInbox({
   const settleLostAnswer = useCallback(
     async (proposalId: string, req: ApprovalDecisionRequest) => {
       let arrived = false;
+      reads.current.changes += 1; // perhaps, so no list from before counts any more
       try {
         const recorded = await getApproval(await getToken(), proposalId);
+        reads.current.changes += 1;
         setUnread((u) => ({ ...u, [proposalId]: false }));
         setApprovals((list) =>
           (list ?? []).map((a) =>
@@ -140,6 +157,7 @@ export function ApprovalsInbox({
       let arrived = true;
       try {
         result = await decideApproval(await getToken(), proposalId, req);
+        reads.current.changes += 1;
         const { outcome, status, note } = result;
         // A material modify stays pending + revises the payload — refetch to show the new args.
         if (outcome === "modify" && note === "reconfirm") {
