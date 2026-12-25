@@ -725,7 +725,7 @@ class TestPillowMaxImagePixelsGuard:
 
         We can't reach this through ``upload`` because the T10a pre-decode
         header guard fires at 50 MP, and the hard-reject branch in
-        ``_clean_picture`` fires at 4096 px long-edge — both gates would
+        ``_clean_picture`` fires at 4096 px long-edge: both gates would
         intercept a real bomb before Pillow's own check. To exercise the
         defence-in-depth Pillow layer directly we call ``_clean_picture``
         with a relaxed ``hard_reject_px`` so the bytes reach ``Image.load()``.
