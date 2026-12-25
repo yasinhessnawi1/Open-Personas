@@ -139,6 +139,21 @@ Per-spec entries are added by the close-out phase of each spec.
   all: their calls run on free models, so nothing comes out of your monthly free credits,
   though they still count toward the daily limit on free models. The charge appears under
   background spend in your usage.
+- **Usage in Settings shows your whole month, in dollars (R9-094). No price changed.** It
+  used to add up only your newest 50 charges and call that a total, in credits. It now says
+  what you spent since your month began, what your plan includes for a month, and when a new
+  month starts. The month begins on the 1st on Free, and on the day your paid month began on
+  Plus and Pro. A second line says how much of it went to background work: routines, memory,
+  and messages your personas start themselves. A step that ran on its own schedule now
+  counts there, and a task you asked for counts under Tasks. Steps that ran before this
+  update stay under Tasks. Files and text messages have a line of their own instead of
+  "Other", and choosing a voice for a new persona counts under Authoring. If the month
+  cannot be loaded, the page says so. The self-hosted edition meters nothing and keeps the
+  view it had.
+- **Work you ask for once now carries the One-off label (R9-094).** A booking for one time, a
+  task you confirmed in chat that does not repeat, and a suggestion you said yes to looked
+  the same as a routine in your tasks. Tasks you made before this update keep the label they
+  had.
 - **On a paid plan, a task you hand over on a voice call is now charged for its model
   cost (R9-315). This changes what paid users pay; the free plan is unchanged.** When you
   confirm a spoken request on a call ("book that", "remind me every Monday"), the call

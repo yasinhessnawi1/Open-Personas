@@ -1,22 +1,56 @@
 /**
- * Spec M3 — all-surface usage grouping.
+ * All-surface usage grouping (Spec M3, R9-094).
  *
- * The `GET /v1/me/usage/ledger` endpoint returns one {@link LedgerEntry} per
- * billed event across EVERY surface (chat, authoring, image, voice, agentic
- * runs, task legs, background LLM, sandbox). Each row's `reason` is
- * `"<surface>[:<basis>]"`. This module folds that raw ledger into a stable,
- * ordered per-surface breakdown the settings page renders.
+ * Two reads feed it. `GET /v1/me/usage/month` returns one {@link MonthSpend} per
+ * source for the whole month; `GET /v1/me/usage/ledger` returns one
+ * {@link LedgerEntry} per charge, newest first, whose `reason` is
+ * `"<surface>[:<basis>]"`. Both become {@link UsageRow}s, and this module folds
+ * those into the ordered per-surface breakdown the settings page renders.
  *
- * The mapping mirrors the backend's OWN conceptual grouping (see the
- * `LedgerEntry` docstring in `responses.py`): voice-autopick, episodic
- * consolidation, and initiative scans are "background LLM", not their own
- * surfaces — so `voice_pick` folds into `background`, not `voice`.
+ * `background` holds exactly the sources the server counts as background work
+ * (`LEDGER_GROUPS` in `services/background_limit.py`), so the row and the server's
+ * `background_used` are the same amount. Everything else is work somebody asked
+ * for, and a source nobody taught this file ends in `other`.
  *
  * Pure + framework-free so it is unit-testable without a render.
  */
 import type { components } from "@/lib/api/schema";
 
 export type LedgerEntry = components["schemas"]["LedgerEntry"];
+export type MonthSpend = components["schemas"]["MonthSpend"];
+
+/** One amount to fold: a single charge, or a source's total for the month. */
+export interface UsageRow {
+  /** The ledger reason, with or without its price basis. */
+  readonly reason: string;
+  /** Credits spent; a refund is negative. */
+  readonly credits: number;
+  /** How many charges the row stands for. */
+  readonly events: number;
+  readonly costCents: number | null;
+  readonly basis: string | null;
+}
+
+/** A charge is a negative `delta`, so spending is its opposite. */
+export function ledgerRow(entry: LedgerEntry): UsageRow {
+  return {
+    reason: entry.reason,
+    credits: -entry.delta,
+    events: 1,
+    costCents: entry.cost_cents ?? null,
+    basis: entry.cost_basis ?? null,
+  };
+}
+
+export function monthRow(spend: MonthSpend): UsageRow {
+  return {
+    reason: spend.source,
+    credits: spend.credits,
+    events: spend.events,
+    costCents: spend.cost_cents ?? null,
+    basis: spend.cost_basis ?? null,
+  };
+}
 
 export type SurfaceKey =
   | "chat"
@@ -25,6 +59,8 @@ export type SurfaceKey =
   | "voice"
   | "agentic"
   | "task"
+  | "files"
+  | "messages"
   | "background"
   | "sandbox"
   | "other";
@@ -37,6 +73,8 @@ export const SURFACE_ORDER: readonly SurfaceKey[] = [
   "voice",
   "agentic",
   "task",
+  "files",
+  "messages",
   "background",
   "sandbox",
   "other",
@@ -46,24 +84,34 @@ export const SURFACE_ORDER: readonly SurfaceKey[] = [
  * Map a ledger `reason` to its user-facing surface bucket.
  *
  * Matches on the surface segment (the part before the first `:` — the basis is
- * stripped). Order is significant: `voice_pick` is checked before the generic
- * `voice` prefix so voice-autopick lands in `background` (the backend bills it
- * as a background LLM call), not real-time `voice`.
+ * stripped). Order is significant: a step that ran by itself
+ * (`task_leg_background`) is checked before the steps somebody asked for, and
+ * choosing a voice for a new persona (`voice_pick`) before talking to it.
  */
 export function surfaceKey(reason: string): SurfaceKey {
   const head = reason.split(":", 1)[0] ?? "";
+  if (head === "task_leg_background") return "background";
   if (head.startsWith("chat")) return "chat";
-  if (head.includes("authoring")) return "authoring";
+  // Making a persona: writing it, and choosing its tools, abilities and voice.
+  if (
+    head.includes("authoring") ||
+    head.startsWith("persona_") ||
+    head === "voice_pick"
+  ) {
+    return "authoring";
+  }
   if (head.startsWith("agentic")) return "agentic";
   if (head.startsWith("task")) return "task";
   if (head.startsWith("sandbox")) return "sandbox";
   if (head.startsWith("image") || head.startsWith("avatar")) return "image";
-  // voice-autopick is a background LLM charge, not real-time voice.
-  if (head.startsWith("voice_pick")) return "background";
   if (head.startsWith("voice")) return "voice";
+  if (head.startsWith("file_extract")) return "files";
+  if (head.startsWith("sms")) return "messages";
   if (
     head.startsWith("episodic") ||
     head.startsWith("initiative") ||
+    head === "synthesis" ||
+    head === "title_refresh" ||
     head.startsWith("embeddings") ||
     head.startsWith("connectors") ||
     head.startsWith("background")
@@ -75,20 +123,19 @@ export function surfaceKey(reason: string): SurfaceKey {
 
 export interface SurfaceGroup {
   readonly key: SurfaceKey;
-  /** Number of ledger events folded into this surface. */
+  /** Number of charges folded into this surface. */
   readonly count: number;
   /**
-   * Net credits charged: `−delta` summed across the surface's rows. Charges are
-   * negative deltas, so this is a positive "spend"; a refund (positive delta)
-   * nets it back down.
+   * Net credits spent, summed across the surface's rows; a refund takes its
+   * amount off again.
    */
   readonly creditsCharged: number;
   /** Summed provider cost in cents across rows that carried one. */
   readonly costCents: number;
-  /** True if ANY row carried a `cost_cents` (distinguishes a real `0` from unpriced). */
+  /** True if ANY row carried a cost (distinguishes a real `0` from unpriced). */
   readonly hasCost: boolean;
   /**
-   * The provenance basis: the single `cost_basis` when every row agrees,
+   * The provenance basis: the single basis when every row agrees,
    * `"mixed"` when they differ, or `null` when every row is legacy (no basis).
    */
   readonly basis: string | null;
@@ -110,15 +157,13 @@ interface Acc {
 }
 
 /**
- * Fold a raw ledger into ordered per-surface groups. Only surfaces that
- * actually have events appear, returned in {@link SURFACE_ORDER}.
+ * Fold rows into ordered per-surface groups. Only surfaces that actually have
+ * charges appear, returned in {@link SURFACE_ORDER}.
  */
-export function aggregateBySurface(
-  entries: readonly LedgerEntry[],
-): SurfaceGroup[] {
+export function aggregateBySurface(rows: readonly UsageRow[]): SurfaceGroup[] {
   const acc = new Map<SurfaceKey, Acc>();
-  for (const entry of entries) {
-    const key = surfaceKey(entry.reason);
+  for (const row of rows) {
+    const key = surfaceKey(row.reason);
     const g: Acc = acc.get(key) ?? {
       count: 0,
       credits: 0,
@@ -126,14 +171,14 @@ export function aggregateBySurface(
       hasCost: false,
       bases: new Set<string>(),
     };
-    g.count += 1;
-    g.credits += -entry.delta;
-    if (entry.cost_cents != null) {
-      g.cost += entry.cost_cents;
+    g.count += row.events;
+    g.credits += row.credits;
+    if (row.costCents != null) {
+      g.cost += row.costCents;
       g.hasCost = true;
     }
-    if (entry.cost_basis) {
-      g.bases.add(entry.cost_basis);
+    if (row.basis) {
+      g.bases.add(row.basis);
     }
     acc.set(key, g);
   }

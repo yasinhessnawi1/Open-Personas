@@ -52,6 +52,10 @@ mirrors only the `persona-web`-touching surface.
 
 - **The bell says when background work is paused for credits (R9-420)**: the new row
   `notifications.credits.paused` opens the billing page, and so do the auto top-up rows.
+- **Usage shows the whole month in dollars (R9-094)**: on a metered install the card reads
+  `GET /v1/me/usage/month` instead of the newest 50 rows of the ledger, with a line for
+  what background work took. `surfaceKey` learned every reason that ended in "Other", and
+  `task_leg_background` counts as background work. Self-hosted keeps the ledger view.
 - **An approval whose answer got lost is looked up (R9-417)**: when the request to decide
   fails, `ApprovalsInbox` reads the approval again. It shows what the record says, says
   "That didn't go through" only while the approval still waits, and says that it cannot
