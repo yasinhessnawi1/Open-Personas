@@ -11,6 +11,10 @@ safe no-op (200, zero write).
 The load-bearing money handler is ``invoice.paid``: it RESETS the allowance to the
 plan's amount via :meth:`CreditsPolicy.reset_allowance_idempotent`, keyed on the invoice
 id, so a re-delivery resets exactly once (never re-inflating a spent-down balance).
+
+The subscription row itself is never written from an event's payload: Stripe promises no
+event order, so each such event only makes us ask Stripe and store its answer
+(:func:`_sync_subscription`).
 """
 
 from __future__ import annotations
@@ -19,15 +23,17 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
 from persona.billing import PAYG_PACKS, PaygPack, get_plan
+from persona.billing.plans import ENTITLED_SUBSCRIPTION_STATUSES
 from persona.logging import get_logger
 
 from persona_api.billing.account_erasure import cancel_if_erased
-from persona_api.billing.gateway import AUTO_TOPUP_SOURCE
+from persona_api.billing.gateway import AUTO_TOPUP_SOURCE, list_live_subscriptions
+from persona_api.errors import SubscriptionSyncError
 from persona_api.middleware.rls_context import current_user_id
 from persona_api.services import subscription_service
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
     import stripe
 
@@ -66,30 +72,63 @@ def _field(obj: Any, *path: str | int) -> Any:  # noqa: ANN401 — StripeObject 
     return node
 
 
+# Stripe moved several fields in API version 2025-03-31. An event has the shape of the
+# version its webhook endpoint is set to, an object the SDK returns has the new one, so each
+# read below knows both (the new shape as in the installed SDK's own types).
+
+
 def _nested_price_id(container: Any) -> str | None:  # noqa: ANN401
     """The first line/item's Price id from an invoice or subscription object.
 
-    Navigates ``<container>.<lines|items>.data[0].price.id``. Resolving the plan from the
-    INVOICE LINE price (rather than the stored subscription row) is robust vs event ordering.
+    A subscription item, and an invoice line in the old shape: ``price.id``. An invoice line
+    in the new shape: ``pricing.price_details.price``. Resolving the plan from the INVOICE
+    LINE price (rather than the stored subscription row) is robust vs event ordering.
     """
     for collection in ("lines", "items"):
-        price_id = _field(container, collection, "data", 0, "price", "id")
-        if price_id:
-            return str(price_id)
+        for price_path in (("price", "id"), ("pricing", "price_details", "price")):
+            price_id = _field(container, collection, "data", 0, *price_path)
+            if price_id:
+                return str(price_id)
     return None
 
 
 def _metadata_user_id(container: Any) -> str | None:  # noqa: ANN401
     """The ``user_id`` we stamped at checkout, from the object's metadata (the tripwire).
 
-    Checks ``metadata.user_id`` (session / subscription) then
-    ``subscription_details.metadata.user_id`` (invoice). Absent → ``None`` (DB resolution stands).
+    On a session or subscription: ``metadata``. On an invoice: the subscription's metadata,
+    under ``parent.subscription_details`` (new shape) or ``subscription_details`` (old).
+    Absent → ``None`` (DB resolution stands).
     """
-    for path in (("metadata", "user_id"), ("subscription_details", "metadata", "user_id")):
-        uid = _field(container, *path)
+    for path in ((), ("parent", "subscription_details"), ("subscription_details",)):
+        uid = _field(container, *path, "metadata", "user_id")
         if uid:
             return str(uid)
     return None
+
+
+def _invoice_subscription_id(invoice: Any) -> str | None:  # noqa: ANN401
+    """The subscription an invoice bills (new shape, then old); ``None`` for a one-off one."""
+    subscription_id = _field(invoice, "parent", "subscription_details", "subscription") or _field(
+        invoice, "subscription"
+    )
+    return str(subscription_id) if subscription_id else None
+
+
+def _period_bound(sub: Any, name: str) -> datetime | None:  # noqa: ANN401
+    """``current_period_start`` / ``_end``: on the item (new shape) or the subscription (old)."""
+    return _epoch_to_dt(_field(sub, "items", "data", 0, name) or _field(sub, name))
+
+
+def _ends_with_its_period(sub: Any, period_end: datetime | None) -> bool:  # noqa: ANN401
+    """Whether the subscription stops at ``period_end`` instead of renewing.
+
+    Stripe's API can say so in two ways: with the ``cancel_at_period_end`` flag, or with a
+    ``cancel_at`` date that is the period's end.
+    """
+    cancel_at = _epoch_to_dt(_field(sub, "cancel_at"))
+    return bool(_field(sub, "cancel_at_period_end")) or (
+        cancel_at is not None and period_end is not None and cancel_at <= period_end
+    )
 
 
 def _epoch_to_dt(epoch: object) -> datetime | None:
@@ -164,36 +203,131 @@ def _cancelled_for_an_erased_account(
     )
 
 
-def _flag_a_replaced_subscription(
-    context: WebhookContext, *, user_id: str, subscription_id: str
-) -> None:
-    """ERROR when a new subscription is bound over a different one that is still live (R9-349).
+#: How often one webhook asks Stripe again after another webhook changed the row meanwhile.
+_SYNC_ATTEMPTS = 3
 
-    The checkout route refuses a second subscription, so this should never fire; if it
-    does, the old id is about to vanish from the row while that subscription may still
-    bill. Both ids are logged for alerting. Nothing is cancelled automatically: which
-    one the customer meant to keep is a human call.
+
+def _sync_subscription(context: WebhookContext, *, user_id: str, customer_id: str) -> None:
+    """Make the user's row say what Stripe says NOW about the customer's subscriptions.
+
+    THE RULE: an event is only the signal to look; what it says about the subscription is
+    never stored. Of the customer's subscriptions that have begun and not ended, the row gets
+    the one on a plan of ours, a paid-up one before one that is not, then the newest. With
+    none left the row is free. So no order of events matters: a late ``updated`` finds the
+    subscription ended, the end of an old one finds the one still paid for, and of a first
+    purchase ``updated`` or ``checkout.session.completed``, whichever comes first, stores the
+    plan, its id and its period together.
+
+    A failed read raises, the route answers 5xx, and Stripe delivers the event again. A write
+    lands only if nothing wrote the row since before our read; else we read again.
     """
-    row = subscription_service.get_subscription(context.rls_engine, user_id=user_id)
-    stored = str(row.get("stripe_subscription_id") or "") if row is not None else ""
-    if stored and stored != subscription_id and subscription_service.has_live_subscription(row):
-        _log.error(
-            "stripe webhook: a second subscription is bound over a live one; the first may "
-            "still bill (user {user_id}, stored {stored_subscription_id}, new "
-            "{new_subscription_id})",
-            user_id=user_id,
-            stored_subscription_id=stored,
-            new_subscription_id=subscription_id,
+    if context.stripe_client is None:
+        raise SubscriptionSyncError(
+            "no Stripe client to read the subscription from", context={"user_id": user_id}
         )
+    for _ in range(_SYNC_ATTEMPTS):
+        row = subscription_service.get_subscription(context.rls_engine, user_id=user_id)
+        if row is None:
+            return  # the account was erased since the customer was resolved
+        live = list_live_subscriptions(context.stripe_client, customer_id=customer_id)
+        if subscription_service.store_subscription_state(
+            context.rls_engine,
+            user_id=user_id,
+            expected_updated_at=cast("datetime", row["updated_at"]),
+            **_state_to_store(context, live, row=row, user_id=user_id),
+        ):
+            return
+    raise SubscriptionSyncError(
+        "the subscription row kept changing while Stripe was read", context={"user_id": user_id}
+    )
+
+
+def _state_to_store(
+    context: WebhookContext,
+    live: list[Any],
+    *,
+    row: Mapping[str, object],
+    user_id: str,
+) -> dict[str, Any]:
+    """The row's subscription columns for the customer's ``live`` subscriptions."""
+    # One stamped for another user is never this user's plan: the same check the event gets in
+    # ``_apply_scoped``. One without a stamp (made by hand in Stripe) is the customer's own.
+    own = [s for s in live if _metadata_user_id(s) in (None, user_id)]
+    # The first payment of an ``incomplete`` one has not gone through: nothing is bought yet.
+    begun = [s for s in own if _field(s, "status") != "incomplete"]
+    if not begun:
+        return {
+            "plan_code": "free",
+            "status": "canceled",
+            "stripe_subscription_id": None,
+            "current_period_start": None,
+            "current_period_end": None,
+            "cancel_at_period_end": False,
+        }
+
+    def _plan(sub: Any) -> str | None:  # noqa: ANN401
+        return context.config.plan_code_for_price(_nested_price_id(sub) or "")
+
+    sub = max(
+        begun,
+        key=lambda s: (
+            _plan(s) is not None,
+            _field(s, "status") in ENTITLED_SUBSCRIPTION_STATUSES,
+            _field(s, "created") or 0,
+        ),
+    )
+    subscription_id = str(_field(sub, "id") or "")
+    if len(begun) > 1:
+        # The checkout route refuses a second subscription, so this should never fire; if it
+        # does, both may bill. Nothing is cancelled automatically: which one the customer
+        # meant to keep is a human call (R9-349).
+        _log.error(
+            "stripe webhook: the customer has a second subscription that may still bill",
+            user_id=user_id,
+            stored_subscription_id=subscription_id,
+            other_subscription_ids=[str(_field(s, "id")) for s in begun if s is not sub],
+        )
+    plan_code = _plan(sub)
+    period_start = _period_bound(sub, "current_period_start")
+    period_end = _period_bound(sub, "current_period_end")
+    if plan_code is None or period_start is None or period_end is None:
+        _log.warning(
+            "stripe webhook: a customer's subscription matches no plan or has no period",
+            user_id=user_id,
+            subscription_id=subscription_id,
+            price_id=_nested_price_id(sub),
+        )
+    if plan_code is None:
+        # A price we do not know never grants a plan, nor takes away the one this same
+        # subscription already has (a Price id that left the config).
+        same = row.get("stripe_subscription_id") == subscription_id
+        plan_code = str(row.get("plan_code") or "free") if same else "free"
+    return {
+        "plan_code": plan_code,
+        "status": str(_field(sub, "status") or ""),
+        "stripe_subscription_id": subscription_id,
+        "current_period_start": period_start,
+        "current_period_end": period_end,
+        "cancel_at_period_end": _ends_with_its_period(sub, period_end),
+    }
+
+
+def _apply_sync(context: WebhookContext, container: Any) -> None:  # noqa: ANN401
+    """:func:`_sync_subscription` for the event object's customer, scoped to its user."""
+    customer_id = str(_field(container, "customer") or "")
+    _apply_scoped(
+        context,
+        container,
+        lambda user_id: _sync_subscription(context, user_id=user_id, customer_id=customer_id),
+    )
 
 
 def handle_checkout_completed(event: stripe.Event, context: WebhookContext) -> None:
-    """``checkout.session.completed``: bind the subscription id and mark it active.
+    """``checkout.session.completed``: store the subscription the user just bought.
 
     Only a subscribe session carries a subscription. A pack session (``mode=payment``)
-    completes here too and has none; it returns at once, because binding ``""`` and
-    ``active`` would erase a subscriber's id and turn ``past_due`` into ``active``. A
-    pack's credits are granted on ``payment_intent.succeeded``, never on this path.
+    completes here too and has none; it returns at once. A pack's credits are granted on
+    ``payment_intent.succeeded``, never on this path.
     """
     session = _obj(event)
     subscription_id = str(_field(session, "subscription") or "")
@@ -201,62 +335,30 @@ def handle_checkout_completed(event: stripe.Event, context: WebhookContext) -> N
         return
     if _cancelled_for_an_erased_account(context, session, subscription_id):
         return
-
-    def _write(user_id: str) -> None:
-        _flag_a_replaced_subscription(context, user_id=user_id, subscription_id=subscription_id)
-        subscription_service.bind_subscription(
-            context.rls_engine,
-            user_id=user_id,
-            stripe_subscription_id=subscription_id,
-            status="active",
-        )
-
-    _apply_scoped(context, session, _write)
+    _apply_sync(context, session)
 
 
 def handle_subscription_updated(event: stripe.Event, context: WebhookContext) -> None:
-    """``customer.subscription.updated`` — plan/status/period/cancel (monotonic-guarded)."""
+    """``customer.subscription.updated``: plan, status, period or cancellation changed."""
     sub = _obj(event)
     if _cancelled_for_an_erased_account(context, sub, str(_field(sub, "id") or "")):
         return
-    plan_code = context.config.plan_code_for_price(_nested_price_id(sub) or "")
-    period_start = _epoch_to_dt(_field(sub, "current_period_start"))
-    period_end = _epoch_to_dt(_field(sub, "current_period_end"))
-    if plan_code is None or period_start is None or period_end is None:
-        return  # not one of our plans, or no period to guard on → no-op
-
-    def _write(user_id: str) -> None:
-        subscription_service.apply_subscription_update(
-            context.rls_engine,
-            user_id=user_id,
-            plan_code=plan_code,
-            status=str(_field(sub, "status") or ""),
-            current_period_start=period_start,
-            current_period_end=period_end,
-            cancel_at_period_end=bool(_field(sub, "cancel_at_period_end")),
-        )
-
-    _apply_scoped(context, sub, _write)
+    _apply_sync(context, sub)
 
 
 def handle_subscription_created(event: stripe.Event, context: WebhookContext) -> None:
-    """``customer.subscription.created``: only the erased-account guard (R9-284 T9 M4).
+    """``customer.subscription.created``: the same look at Stripe as for an update.
 
-    A created subscription is bound by ``checkout.session.completed``; this event matters
-    only when the Customer belongs to an erased account, where it is cancelled at once.
+    A subscription made by hand in the Stripe dashboard has no checkout session, so this can
+    be the only event that says it is there. Made for an erased account's Customer, it is
+    cancelled at once (R9-284 T9 M4).
     """
-    sub = _obj(event)
-    _cancelled_for_an_erased_account(context, sub, str(_field(sub, "id") or ""))
+    handle_subscription_updated(event, context)
 
 
 def handle_subscription_deleted(event: stripe.Event, context: WebhookContext) -> None:
-    """``customer.subscription.deleted`` — drop to Free, clear the sub id (NO grant)."""
-    sub = _obj(event)
-    _apply_scoped(
-        context,
-        sub,
-        lambda user_id: subscription_service.mark_canceled(context.rls_engine, user_id=user_id),
-    )
+    """``customer.subscription.deleted``: free, unless another subscription is live (NO grant)."""
+    _apply_sync(context, _obj(event))
 
 
 def _stamped_payg_credits(container: Any) -> int | None:  # noqa: ANN401
@@ -368,6 +470,7 @@ def handle_invoice_paid(event: stripe.Event, context: WebhookContext) -> None:
         return
     plan_code = context.config.plan_code_for_price(_nested_price_id(invoice) or "")
     if plan_code is None:
+        _warn_if_a_subscription_was_paid(context, invoice, invoice_id=invoice_id)
         return  # not our plan → no-op
     allowance = get_plan(plan_code).included_allowance_credits
     period = _utc_month()
@@ -384,6 +487,32 @@ def handle_invoice_paid(event: stripe.Event, context: WebhookContext) -> None:
         )
 
     _apply_scoped(context, invoice, _write)
+
+
+def _warn_if_a_subscription_was_paid(
+    context: WebhookContext,
+    invoice: Any,  # noqa: ANN401
+    *,
+    invoice_id: str,
+) -> None:
+    """WARNING when a customer of ours paid for a subscription that matches no plan.
+
+    They paid and get no allowance, so it must not pass in silence. Ids only.
+    """
+    subscription_id = _invoice_subscription_id(invoice)
+    if subscription_id is None:
+        return  # a one-off invoice, never a plan
+    _apply_scoped(
+        context,
+        invoice,
+        lambda user_id: _log.warning(
+            "stripe webhook: a paid subscription invoice matches no plan, no allowance",
+            user_id=user_id,
+            invoice_id=invoice_id,
+            subscription_id=subscription_id,
+            price_id=_nested_price_id(invoice),
+        ),
+    )
 
 
 def _grant_topup_invoice(context: WebhookContext, invoice: Any, *, invoice_id: str) -> None:  # noqa: ANN401
@@ -422,19 +551,16 @@ def _grant_topup_invoice(context: WebhookContext, invoice: Any, *, invoice_id: s
 
 
 def handle_invoice_payment_failed(event: stripe.Event, context: WebhookContext) -> None:
-    """``invoice.payment_failed``: flip the subscription to ``past_due`` (no grant).
+    """``invoice.payment_failed``: store what the failure made of the subscription (no grant).
 
-    A refused auto top-up invoice is NOT a missed subscription payment: the gateway
-    voids it and the user gets the on-session prompt, so it must never flip the plan.
+    Stripe turns the subscription ``past_due`` itself, and only the one that failed. A refused
+    auto top-up invoice is NOT a missed subscription payment: the gateway voids it and the
+    user gets the on-session prompt, so it must never touch the plan.
     """
     invoice = _obj(event)
     if _is_auto_topup(invoice):
         return
-    _apply_scoped(
-        context,
-        invoice,
-        lambda user_id: subscription_service.mark_past_due(context.rls_engine, user_id=user_id),
-    )
+    _apply_sync(context, invoice)
 
 
 def handle_payment_intent_succeeded(event: stripe.Event, context: WebhookContext) -> None:

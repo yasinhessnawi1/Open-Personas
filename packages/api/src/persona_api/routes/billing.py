@@ -171,8 +171,8 @@ def _refuse_a_second_subscription(
 
     A subscribe Checkout Session always creates a NEW Stripe subscription on the
     customer; it never replaces one. Without this a Plus subscriber who picked Pro got
-    a second subscription, ``bind_subscription`` overwrote the stored id, and the first
-    kept billing with nothing in the app pointing at it.
+    a second subscription, the webhook overwrote the stored id, and the first kept
+    billing with nothing in the app pointing at it.
 
     Stripe decides, not the stored row: the row lags the webhooks (a refusal from it
     alone races them) and can go stale (a refusal from it alone could lock a user out
@@ -350,9 +350,12 @@ async def stripe_webhook(request: Request) -> dict[str, bool]:
     sig_header = request.headers.get("stripe-signature")
     stripe_client = gateway.client
     if stripe_client is None and request.app.state.config.edition is Edition.cloud:
-        # R9-284 T9 (round 3 LOW-6): without it the erased-account guard cannot cancel a
-        # subscription made for an erased account's Customer.
-        _log.warning("stripe webhook: the gateway has no client; the erased-account guard is off")
+        # Without it a subscription event fails (R9-395), and a subscription made for an erased
+        # account's Customer cannot be cancelled (R9-284 T9, round 3 LOW-6).
+        _log.warning(
+            "stripe webhook: the gateway has no client; subscription events fail and the "
+            "erased-account guard is off"
+        )
     context = WebhookContext(
         rls_engine=request.app.state.rls_engine,
         # admin_engine is used ONLY for the read-only customer→user resolve (never a write).
@@ -362,8 +365,8 @@ async def stripe_webhook(request: Request) -> dict[str, bool]:
         stripe_client=stripe_client,
     )
     try:
-        # In the threadpool: the handlers read the database and, for an erased account's
-        # Customer, call Stripe (R9-284 T9 review L-2); neither may block the event loop.
+        # In the threadpool: the handlers read the database and call Stripe (R9-284 T9
+        # review L-2, R9-395); neither may block the event loop.
         await run_in_threadpool(
             verify_and_dispatch,
             gateway=gateway,

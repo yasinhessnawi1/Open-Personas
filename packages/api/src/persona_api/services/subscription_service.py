@@ -25,17 +25,14 @@ if TYPE_CHECKING:
     from persona_api.billing.consent import ImmediateStartConsent
 
 __all__ = [
-    "apply_subscription_update",
-    "bind_subscription",
     "ensure_subscription",
     "get_subscription",
     "has_live_subscription",
-    "mark_canceled",
-    "mark_past_due",
     "resolve_stripe_customer",
     "resolve_user_by_customer",
     "set_auto_topup",
     "set_stripe_customer",
+    "store_subscription_state",
 ]
 
 
@@ -74,16 +71,14 @@ def has_live_subscription(row: Mapping[str, object] | None) -> bool:
     """Whether the stored row holds a subscription that has not ended (R9-349).
 
     A stored Stripe subscription id whose status is not an ended one. The plan alone
-    does not count: a late ``customer.subscription.updated`` after ``mark_canceled`` can
-    leave ``plus``/``active`` with no id, and reading that as live would hide every plan
-    button from someone the portal has nothing for. The status alone says nothing
-    either: the table defaults it to ``'active'`` for every row, subscriber or not. A
-    cancellation at period end keeps ``active`` until the period ends;
-    ``customer.subscription.deleted`` then clears the id (``mark_canceled``).
+    does not count: a row can hold ``plus``/``active`` with no id (webhooks once wrote
+    that), and reading it as live would hide every plan button from someone the portal
+    has nothing for. The status alone says nothing either: the table defaults it to
+    ``'active'`` for every row, subscriber or not. A cancellation at period end keeps
+    ``active`` until the period ends; the webhook then clears the id.
 
-    This is the Billing page's hint and the bind-over alarm's test. The checkout route
-    does not refuse on it: it asks Stripe, which also covers a subscription whose id
-    has not reached the row yet.
+    This is the Billing page's hint. The checkout route does not refuse on it: it asks
+    Stripe, which also covers a subscription whose id has not reached the row yet.
     """
     if row is None or not row.get("stripe_subscription_id"):
         return False
@@ -148,84 +143,42 @@ def resolve_user_by_customer(admin_engine: Engine, *, stripe_customer_id: str) -
     return str(row[0]) if row is not None else None
 
 
-def bind_subscription(
-    rls_engine: Engine, *, user_id: str, stripe_subscription_id: str, status: str
-) -> None:
-    """Bind the Stripe subscription id + status on the resolved user's row (checkout.completed)."""
-    with rls_engine.begin() as conn:
-        conn.execute(
-            update(_sub_t)
-            .where(_sub_t.c.user_id == user_id)
-            .values(
-                stripe_subscription_id=stripe_subscription_id,
-                status=status,
-                updated_at=text("now()"),
-            )
-        )
-
-
-def apply_subscription_update(
+def store_subscription_state(
     rls_engine: Engine,
     *,
     user_id: str,
+    expected_updated_at: datetime,
     plan_code: str,
     status: str,
-    current_period_start: datetime,
-    current_period_end: datetime,
+    stripe_subscription_id: str | None,
+    current_period_start: datetime | None,
+    current_period_end: datetime | None,
     cancel_at_period_end: bool,
-) -> None:
-    """Apply a ``customer.subscription.updated`` — plan/status/period/cancel (Spec M4, T3b).
+) -> bool:
+    """Store the subscription state the webhook read from Stripe; ``False`` if it lost a race.
 
-    MONOTONIC guard: the UPDATE only applies when the event's ``current_period_start`` is
-    not older than the stored one (``stored IS NULL OR stored <= :new_start``), so a stale
-    out-of-order delivery cannot regress the row to an earlier period/state.
+    ``expected_updated_at`` is the row's ``updated_at`` from BEFORE Stripe was asked. The
+    write lands only while the row still holds it, so of two webhooks handled at once, the
+    one with the older answer cannot overwrite the newer one; it must ask Stripe again.
+
+    NO ledger change: when a subscription ends, the allowance is left as it is until the
+    monthly free reset overwrites it (T6).
     """
     with rls_engine.begin() as conn:
-        conn.execute(
+        result = conn.execute(
             update(_sub_t)
-            .where(
-                _sub_t.c.user_id == user_id,
-                (_sub_t.c.current_period_start.is_(None))
-                | (_sub_t.c.current_period_start <= current_period_start),
-            )
+            .where(_sub_t.c.user_id == user_id, _sub_t.c.updated_at == expected_updated_at)
             .values(
                 plan_code=plan_code,
                 status=status,
+                stripe_subscription_id=stripe_subscription_id,
                 current_period_start=current_period_start,
                 current_period_end=current_period_end,
                 cancel_at_period_end=cancel_at_period_end,
                 updated_at=text("now()"),
             )
         )
-
-
-def mark_canceled(rls_engine: Engine, *, user_id: str) -> None:
-    """``customer.subscription.deleted`` — drop to Free, clear the sub id, status canceled.
-
-    NO ledger change: the allowance is left as-is until T6's monthly free reset overwrites it.
-    """
-    with rls_engine.begin() as conn:
-        conn.execute(
-            update(_sub_t)
-            .where(_sub_t.c.user_id == user_id)
-            .values(
-                plan_code="free",
-                status="canceled",
-                stripe_subscription_id=None,
-                cancel_at_period_end=False,
-                updated_at=text("now()"),
-            )
-        )
-
-
-def mark_past_due(rls_engine: Engine, *, user_id: str) -> None:
-    """``invoice.payment_failed`` — flip the subscription to ``past_due`` (no grant)."""
-    with rls_engine.begin() as conn:
-        conn.execute(
-            update(_sub_t)
-            .where(_sub_t.c.user_id == user_id)
-            .values(status="past_due", updated_at=text("now()"))
-        )
+    return result.rowcount == 1
 
 
 def set_auto_topup(
