@@ -73,13 +73,7 @@ from persona_api.mcp.fly import HttpxFlyMachinesClient
 from persona_api.mcp.fly_runtime import FlyPerTenantMCPRuntime
 from persona_api.mcp.runtime_config import FlyRuntimeConfig
 from persona_api.mcp.server import SAVE_RATE_LIMIT_KEY, mount_mcp_server, serve_mcp
-from persona_api.middleware.rate_limit import (
-    MESSAGE_CHECK,
-    InMemoryRateLimitStore,
-    PostgresRateLimitStore,
-    RateLimiter,
-    RateLimitStore,
-)
+from persona_api.middleware.rate_limit import RateLimiter, build_rate_limiter
 from persona_api.middleware.request_telemetry import RequestTelemetryMiddleware, TelemetryBuffer
 from persona_api.middleware.rls_context import make_rls_engine
 from persona_api.process_hardening import make_non_dumpable
@@ -1380,21 +1374,10 @@ def create_app(config: APIConfig | None = None) -> FastAPI:
 
 
 def _build_rate_limiter(config: APIConfig, rls_engine: Engine | None) -> RateLimiter:
-    """Build the §6 limiter: Postgres-backed when an engine exists + configured,
-    else in-memory (dev/tests)."""
-    per_endpoint = {
-        "messages": config.rate_limit_messages,
-        MESSAGE_CHECK: 3 * config.rate_limit_messages,
-        "runs": config.rate_limit_runs,
-        "author": config.rate_limit_author,
-        SAVE_RATE_LIMIT_KEY: config.rate_limit_messages,
-    }
-    store: RateLimitStore
-    if config.rate_limit_backend == "postgres" and rls_engine is not None:
-        store = PostgresRateLimitStore(rls_engine)
-    else:
-        store = InMemoryRateLimitStore()
-    return RateLimiter(store, default_limit=config.rate_limit_default, per_endpoint=per_endpoint)
+    """The §6 limiter, with the limit of the MCP server's ``save_turn``."""
+    return build_rate_limiter(
+        config, rls_engine, per_endpoint={SAVE_RATE_LIMIT_KEY: config.rate_limit_messages}
+    )
 
 
 def _register_routers(app: FastAPI) -> None:

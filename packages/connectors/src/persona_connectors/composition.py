@@ -34,12 +34,16 @@ from persona.logging import get_logger
 from persona_api.config import Edition
 from persona_api.db.community import make_community_engine
 from persona_api.db.engine import create_db_engine
+from persona_api.middleware.rate_limit import build_rate_limiter
 from persona_api.middleware.rls_context import current_user_id, make_rls_engine
 from persona_api.services import persona_service
+from persona_api.services.approval_reply import answer_approval, answer_in_words
+from persona_api.services.approval_resolution_service import ApprovalResolutionService
 from persona_api.services.background_billing import bill_background_provider
 from persona_api.services.chat_service import start_chat_turn
 from persona_api.services.chat_turn_composition import build_chat_turn_registry
 from persona_api.services.chat_turn_sink import MessagesTurnSink
+from persona_api.services.crisis_help import CrisisHelp
 from sqlalchemy import text as _sql
 
 from persona_connectors.errors import ConnectorError, TurnFailedError
@@ -541,10 +545,44 @@ def build_reply_runner(
         delivers_streamed_text_on_error=False,
     )
     locks = _ConversationLocks()
+    limiter = build_rate_limiter(api_config, rls_engine)
+    crisis_help = CrisisHelp(rls_engine, limiter=limiter, encoder=runtime_factory.crisis_encoder)
+
+    def approval_service() -> ApprovalResolutionService:
+        """The api's own service. No channels: ``run_turn`` returns what there is to say, so the
+        notifier only has to save it in the chat."""
+        return ApprovalResolutionService(
+            engine=rls_engine,
+            factory=runtime_factory,
+            edition=api_config.edition,
+            memory_backend=runtime_factory.memory_backend,
+            audit_root=Path(api_config.audit_root),
+            checkpoint_token_budget=api_config.task_checkpoint_token_budget,
+            check_worker_presence=True,
+        )
 
     async def run_turn(request: TurnRequest) -> str:
         async with locks.hold(request.conversation_id):
             with owner_scope(request.owner_id):
+                # The order of the web's send route: a person in crisis gets help before the
+                # message can count as an answer to an approval.
+                help_text = await crisis_help.answer(
+                    user_id=request.owner_id,
+                    conversation_id=request.conversation_id,
+                    message=request.text,
+                )
+                if help_text is not None:
+                    return help_text
+                answered = await answer_approval(
+                    engine=rls_engine,
+                    sink=sink,
+                    build_service=approval_service,
+                    owner_id=request.owner_id,
+                    conversation_id=request.conversation_id,
+                    reply=request.text,
+                )
+                if answered is not None:
+                    return answer_in_words(answered)
                 handle = await start_chat_turn(
                     rls_engine=rls_engine,
                     sink=sink,

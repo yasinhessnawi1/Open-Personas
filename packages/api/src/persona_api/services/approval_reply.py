@@ -9,6 +9,9 @@ the answer only when both hold:
 
 Anything else is an ordinary message. The question stays open, on the Approvals page too, and an
 ordinary message never counts toward a refusal.
+
+One function for the web chat and the chat apps. The web renders the outcome itself; a chat app
+sends :func:`answer_in_words`.
 """
 
 from __future__ import annotations
@@ -18,6 +21,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from persona.approvals import DecisionType, is_decision_cue
+from persona.jobs.worker_presence import APPROVAL_DONE_NO_LIVE_WORKER_NOTE
 from sqlalchemy import select
 
 from persona_api.approvals.store import ApprovalStore
@@ -27,8 +31,16 @@ from persona_api.services.origination_adapters import (
     is_approval_question,
     render_approval_message,
 )
+from persona_api.services.worker_gate import APPROVAL_DONE_NO_LIVE_WORKER
+from persona_api.tasks.hold import (
+    APPROVAL_HELD_AT_THE_CAP,
+    APPROVAL_HELD_WHILE_PAUSED,
+    APPROVAL_HOLD_FAILED,
+)
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from persona.approvals import ActionProposal, ProposalStatus
     from sqlalchemy import Engine
 
@@ -36,7 +48,23 @@ if TYPE_CHECKING:
     from persona_api.services.approval_resolution_service import ApprovalResolutionService
     from persona_api.services.chat_turn_sink import MessagesTurnSink
 
-__all__ = ["AnsweredApproval", "answer_approval"]
+__all__ = ["AnsweredApproval", "answer_approval", "answer_in_words"]
+
+#: Why the task waits after the answer, in the web's words (``approvals.held`` in its catalogue).
+_WAITS = {
+    APPROVAL_HELD_WHILE_PAUSED: (
+        "The task is paused, so it carries on from here when you resume it."
+    ),
+    APPROVAL_HELD_AT_THE_CAP: (
+        "The task has used its budget, so it carries on from here when you raise the cap with "
+        "Raise cap on the task page."
+    ),
+    APPROVAL_HOLD_FAILED: (
+        "The task could not be set to carry on by itself. Pick it up from the task page when you "
+        "want it to continue."
+    ),
+    APPROVAL_DONE_NO_LIVE_WORKER: APPROVAL_DONE_NO_LIVE_WORKER_NOTE,
+}
 
 
 @dataclass(frozen=True)
@@ -58,7 +86,7 @@ async def answer_approval(
     *,
     engine: Engine,
     sink: MessagesTurnSink,
-    service: ApprovalResolutionService,
+    build_service: Callable[[], ApprovalResolutionService],
     owner_id: str,
     conversation_id: str,
     reply: str,
@@ -75,7 +103,7 @@ async def answer_approval(
     # Saved so the chat shows it. No assistant row: what the persona says next is the question
     # asked once more, or what the task's next leg has to tell.
     sink.append_user_message(conversation_id=conversation_id, content=reply)
-    outcome = await service.resolve(
+    outcome = await build_service().resolve(
         owner_id, proposal.proposal_id, reply, channel="chat", now=datetime.now(UTC)
     )
     asked_again = outcome.outcome is DecisionType.CLARIFY
@@ -84,6 +112,20 @@ async def answer_approval(
         status=ApprovalStore(engine).get_proposal(owner_id, proposal.proposal_id).status,
         question=render_approval_message("clarify", proposal) if asked_again else None,
     )
+
+
+def answer_in_words(answered: AnsweredApproval) -> str:
+    """What a chat app replies to an answer. Never empty: some apps refuse an empty message."""
+    if answered.question is not None:
+        return answered.question
+    outcome = answered.outcome
+    if outcome.executed:
+        said = "OK, I went ahead."
+    elif outcome.outcome is DecisionType.DENY and outcome.note != "race_lost":
+        said = "OK, I'll leave it."
+    else:
+        return "That was already answered."
+    return " ".join(filter(None, (said, _WAITS.get(outcome.note))))
 
 
 def _question_it_answers(

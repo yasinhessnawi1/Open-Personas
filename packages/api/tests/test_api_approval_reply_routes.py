@@ -1,4 +1,4 @@
-"""A chat reply counts as the answer to an approval only when it is one (R9-405).
+"""A chat reply counts as the answer to an approval only when it is one (R9-405, R9-406).
 
 A persona asks "I'd like to send the email to Kari. Yes to go ahead, no to skip it." and the
 question stays open while the chat goes on. One decision word anywhere in a later message used to
@@ -39,8 +39,12 @@ if TYPE_CHECKING:
 
 _QUESTION = (
     "I'd like to send the email to Kari. Yes to go ahead, no to skip it, or tell me what to change."
+    " You can also answer on the Approvals page."
 )
-_ASKED_AGAIN = "Just to be sure: should I send the email to Kari? Yes or no is enough."
+_ASKED_AGAIN = (
+    "Just to be sure: should I send the email to Kari? Yes or no is enough."
+    " You can also answer on the Approvals page."
+)
 _ENCODER = Encoder()
 
 
@@ -233,3 +237,56 @@ def test_a_yes_answers_the_question_asked_last(
     assert len(action.done) == 1
     assert _record(chat, first) == (ProposalStatus.PENDING, [])
     assert _record(chat, second) == (ProposalStatus.CONSUMED, ["yes"])
+
+
+# -- where it was asked (R9-406) ---------------------------------------------------------
+
+
+def _chat_it_was_asked_in(chat: Chat, persona_id: str) -> tuple[Chat, str]:
+    """A task from the calendar asks for a yes. Its question opens a chat of its own."""
+    proposal_id = ask_approval(chat, persona_id, linked=False)
+    asked_in = ApprovalStore(chat.state.rls_engine).asked_in(_owner(chat, proposal_id), proposal_id)
+    assert asked_in not in (None, chat.conversation_id)
+    return Chat(chat.client, str(asked_in), chat.loop), proposal_id
+
+
+def test_a_yes_works_in_the_new_chat_a_calendar_task_asked_in(
+    chat: Chat, persona_id: str, action: _Action
+) -> None:
+    new_chat, proposal_id = _chat_it_was_asked_in(chat, persona_id)
+    assert new_chat.shown() == [("assistant", _QUESTION)]
+
+    new_chat.send("yes")
+
+    assert len(action.done) == 1
+    assert _record(chat, proposal_id) == (ProposalStatus.CONSUMED, ["yes"])
+    assert said(new_chat.send("yes")) == SOUP  # nothing left to answer
+    assert len(action.done) == 1
+
+
+@pytest.mark.usefixtures("action")
+def test_a_yes_in_another_chat_is_no_answer(chat: Chat, persona_id: str) -> None:
+    _new_chat, proposal_id = _chat_it_was_asked_in(chat, persona_id)
+
+    assert said(chat.send("yes")) == SOUP
+
+    assert _record(chat, proposal_id) == (ProposalStatus.PENDING, [])
+
+
+@pytest.mark.usefixtures("action")
+def test_the_second_question_comes_in_the_same_new_chat(chat: Chat, persona_id: str) -> None:
+    new_chat, _proposal_id = _chat_it_was_asked_in(chat, persona_id)
+
+    new_chat.send("no, wait")
+
+    assert [text for _role, text in new_chat.shown()] == [_QUESTION, "no, wait", _ASKED_AGAIN]
+
+
+def test_a_deleted_chat_is_not_where_the_answer_goes(chat: Chat, persona_id: str) -> None:
+    new_chat, proposal_id = _chat_it_was_asked_in(chat, persona_id)
+
+    deleted = chat.client.delete(f"/v1/conversations/{new_chat.conversation_id}")
+
+    assert deleted.is_success, deleted.text
+    store = ApprovalStore(chat.state.rls_engine)
+    assert store.asked_in(_owner(chat, proposal_id), proposal_id) is None

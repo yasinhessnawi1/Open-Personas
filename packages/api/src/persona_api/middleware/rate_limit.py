@@ -28,6 +28,8 @@ from persona_api.errors import RateLimitExceededError
 if TYPE_CHECKING:
     from sqlalchemy import Engine
 
+    from persona_api.config import APIConfig
+
 __all__ = [
     "MESSAGE_CHECK",
     "InMemoryRateLimitStore",
@@ -35,6 +37,7 @@ __all__ = [
     "RateLimitDecision",
     "RateLimitStore",
     "RateLimiter",
+    "build_rate_limiter",
     "enforce_rate_limit",
     "rate_limit",
 ]
@@ -172,6 +175,29 @@ class RateLimiter:
                 },
             )
         return RateLimitDecision(limit=limit, remaining=remaining, reset_epoch=reset_epoch)
+
+
+def build_rate_limiter(
+    config: APIConfig, engine: Engine | None, *, per_endpoint: dict[str, int] | None = None
+) -> RateLimiter:
+    """The §6 limiter: Postgres-backed when an engine exists + configured, else in-memory.
+
+    One builder for every process that takes messages, so they have the same limits, and on
+    Postgres count in the same buckets. ``per_endpoint`` adds limits of a surface's own.
+    """
+    limits = {
+        "messages": config.rate_limit_messages,
+        MESSAGE_CHECK: 3 * config.rate_limit_messages,
+        "runs": config.rate_limit_runs,
+        "author": config.rate_limit_author,
+        **(per_endpoint or {}),
+    }
+    store: RateLimitStore
+    if config.rate_limit_backend == "postgres" and engine is not None:
+        store = PostgresRateLimitStore(engine)
+    else:
+        store = InMemoryRateLimitStore()
+    return RateLimiter(store, default_limit=config.rate_limit_default, per_endpoint=limits)
 
 
 def enforce_rate_limit(request: Request, user_id: str, endpoint_key: str) -> RateLimitDecision:

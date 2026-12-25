@@ -237,8 +237,11 @@ class NoMemory:
         """An originated message is also remembered. Nothing here looks at memory."""
 
 
-def ask_approval(chat: Chat, persona_id: str, *, do: str = "Send the email to Kari") -> str:
-    """A task of this chat waits for a yes, and the persona has asked for it there.
+def ask_approval(
+    chat: Chat, persona_id: str, *, do: str = "Send the email to Kari", linked: bool = True
+) -> str:
+    """A task waits for a yes, and the persona has asked for it: in this chat, or in a new one if
+    the task is not ``linked`` to a chat (one from the calendar).
 
     Returns the proposal id. The question is posted by the app's own notifier.
     """
@@ -255,7 +258,7 @@ def ask_approval(chat: Chat, persona_id: str, *, do: str = "Send the email to Ka
         owner_id=owner_id,
         persona_id=persona_id,
         contract=Contract(goal="write to Kari", bounds=ContractBounds(total_budget_micros=50_000)),
-        conversation_id=chat.conversation_id,
+        conversation_id=chat.conversation_id if linked else None,
         state=TaskState.WAITING,
         wait_kind=WaitKind.ON_USER,
         created_at=now,

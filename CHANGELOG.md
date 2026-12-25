@@ -457,6 +457,11 @@ Per-spec entries are added by the close-out phase of each spec.
   and two ordinary questions could refuse it. Anything else is now an ordinary message and the
   approval stays open. When an answer is unclear, the persona's "Just to be sure" shows at once
   instead of after a reload, and on SQLite the answer to it no longer fails.
+- **You can answer an approval in the chat it was asked in (R9-406).** A task from the calendar
+  or the New task dialog asks in a new chat, and a yes there did nothing. It now counts, also
+  after a reminder. A yes or no works in Telegram and the other connected chat apps too, and
+  every question names the Approvals page as the other place to answer. Migration
+  `074_approval_asked_in` adds one empty column. A self-hosted SQLite database adds it by itself.
 - **An approval you give while background work is not running now says the task will carry
   on later (R9-358).** A yes to a pending approval, in the web chat or on the approvals
   page, carries out the action and queues the task's next step. With no background worker

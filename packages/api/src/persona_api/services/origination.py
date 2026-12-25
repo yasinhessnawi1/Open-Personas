@@ -40,6 +40,8 @@ from persona_api.db.models import personas as personas_t
 from persona_api.middleware.rls_context import current_user_id
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from persona.schema.origination import OriginatedMessage
     from persona.stores.episodic import EpisodicStore
     from sqlalchemy import Engine
@@ -61,6 +63,8 @@ class OriginationRecorder:
         edition: The open-core edition (Spec 33). On ``cloud`` the owner contextvar
             is bound around the writes so the pool's RLS listener scopes them;
             ``community`` runs a listener-less single-owner engine (no GUC).
+        on_saved: Told the conversation as soon as the message is in it, before memory and
+            delivery, which can fail while the message is already there to answer.
     """
 
     def __init__(
@@ -69,10 +73,12 @@ class OriginationRecorder:
         rls_engine: Engine,
         episodic_store: EpisodicStore,
         edition: Edition,
+        on_saved: Callable[[str], None] | None = None,
     ) -> None:
         self._engine = rls_engine
         self._episodic = episodic_store
         self._edition = edition
+        self._on_saved = on_saved
 
     async def record(self, message: OriginatedMessage) -> str:
         """Persist ``message`` and return its resolved conversation id.
@@ -92,6 +98,8 @@ class OriginationRecorder:
             conversation_id = self._persist_message(
                 message, owner_id=owner_id, persona_id=persona_id
             )
+            if self._on_saved is not None:
+                self._on_saved(conversation_id)
             self._write_episodic(persona_id, message, conversation_id)
             return conversation_id
         finally:

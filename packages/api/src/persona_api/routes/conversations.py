@@ -390,7 +390,7 @@ async def _maybe_resolve_pending_approval(
     answered = await answer_approval(
         engine=request.app.state.rls_engine,
         sink=request.app.state.chat_turn_sink,
-        service=build(),
+        build_service=build,
         owner_id=owner_id,
         conversation_id=conversation_id,
         reply=reply,
