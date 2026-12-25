@@ -87,7 +87,7 @@ The text of a document you upload is read out on our own servers, not by a model
 
 This is true for all of these requests:
 
-- We send them through **OpenRouter**, which passes them to the company that runs the chosen model (for example Anthropic, Google, OpenAI, DeepSeek, Moonshot, Z.ai, Qwen, NVIDIA or others). Which company serves a turn depends on the model and on availability.
+- We send them through **OpenRouter**, which passes them to the company that runs the chosen model (for example Anthropic, Google, OpenAI, DeepSeek, Moonshot, Z.ai, Qwen, NVIDIA or others). Which company serves a turn depends on the model and on availability. If a model fails or is too slow, the same request goes to another one, so more than one company can get it.
 - We do not send your email address or your account id with these requests. The persona's instructions can include the name you gave us, so it can address you by it.
 - **Paid plans.** While you are on a paid plan and its payment is up to date, we ask OpenRouter to send your requests only to companies that, under their own published policies, do not store your prompts or use them for training.
 - **Free plan.** The free plan uses free models offered through OpenRouter. This also applies if you buy a credit pack without a paid plan, and while a paid plan is on hold after a failed payment. The companies that offer free models may keep your prompts and use them to train or improve their models, under their own terms. If that matters to you, do not share anything on the free plan that you would not want them to see, or use a paid plan.
