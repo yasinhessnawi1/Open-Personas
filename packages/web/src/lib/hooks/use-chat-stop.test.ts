@@ -27,6 +27,8 @@ let streams: ReadableStreamDefaultController<Uint8Array>[];
 let live: boolean;
 let turnId: string | null;
 let reloadFails: boolean;
+/** The question the server has saved. An edit replaces it with a new message. */
+let question: { id: string; role: string; content: string };
 const original = globalThis.fetch;
 
 function endStream(): void {
@@ -42,6 +44,7 @@ beforeEach(() => {
   live = false;
   turnId = null;
   reloadFails = false;
+  question = { id: "u1", role: "user", content: "hi" };
   globalThis.fetch = vi.fn(
     async (url: string | URL | Request, init?: RequestInit) => {
       const u = url instanceof Request ? url.url : url.toString();
@@ -68,7 +71,7 @@ beforeEach(() => {
           id: "conv_1",
           persona_id: "p",
           messages: [
-            { id: "u1", role: "user", content: "hi" },
+            question,
             {
               id: "m1",
               role: "assistant",
@@ -79,6 +82,8 @@ beforeEach(() => {
           ],
         });
       }
+      if (u.endsWith("/edit"))
+        question = { id: "u2", role: "user", content: "hi there" };
       return new Response(
         new ReadableStream<Uint8Array>({
           start(c) {
@@ -316,6 +321,8 @@ describe("useChat.stop", () => {
 
   it("does nothing when no answer is streaming", async () => {
     const { result } = renderHook(() => useChat("conv_1", [], "p"));
+    await waitFor(() => expect(reloads).toBe(1)); // the read when a chat opens
+    reloads = 0;
     await act(async () => {
       expect(await result.current.stop()).toBe(true);
     });

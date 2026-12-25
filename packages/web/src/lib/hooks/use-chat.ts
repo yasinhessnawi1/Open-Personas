@@ -581,7 +581,16 @@ export function useChat(
         if (abortRef.current === ctrl) abortRef.current = null;
       }
     },
-    [conversationId, token, noteTurnId, begin, end, setMessages, showSaved, reload],
+    [
+      conversationId,
+      token,
+      noteTurnId,
+      begin,
+      end,
+      setMessages,
+      showSaved,
+      reload,
+    ],
   );
 
   /** The read before an unsent message is sent is over. */
