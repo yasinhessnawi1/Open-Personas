@@ -51,7 +51,7 @@ Per-spec entries are added by the close-out phase of each spec.
   `PERSONA_API_AVATAR_GENERATION_ENABLED=false`, new personas keep their default mark, asking
   for a new portrait says it is off, and nobody is charged for one. Uploaded avatars and the
   "Create an image" tool keep working. On by default; off on the hosted service.
-- **A page on claude.ai can talk as your persona.** Open Persona can be added to Claude as a
+- **A page on claude.ai can talk as your persona.** Open Personas can be added to Claude as a
   custom connector. You sign in with your own account, the page gets the persona's instructions
   with what it remembers, Claude answers on your own plan, and the turn is saved to the
   persona's memory. Preparing and saving a turn uses no credits and calls no model on our side.
@@ -169,7 +169,7 @@ Per-spec entries are added by the close-out phase of each spec.
   first words of your first message instead of staying untitled. Editing your first message
   now renames the conversation through the same job, from your new wording. Self-hosters:
   titles now come only from the background job worker, so an install on
-  `PERSONA_COMMUNITY_DB_MODE=legacy-sqlite` (no job queue), or with
+  `PERSONA_COMMUNITY_DB_MODE=legacy-sqlite` (no job worker), or with
   `PERSONA_API_IN_PROCESS_WORKER=false` and no separate worker, gets no conversation titles.
 - **Tool and capability suggestions use your plan's models, and paid plans pay what they
   cost (R9-339).** The suggestions on the persona page ran on a paid frontier model for
@@ -329,8 +329,20 @@ Per-spec entries are added by the close-out phase of each spec.
 ### Fixed
 - **Five more models on OpenRouter use tools directly** instead of writing the call as text:
   GLM 5.3 and its Flash version, both DeepSeek V4 models, and Qwen3 30B (R9-389).
+- **Switching on the skill sync cannot remove other data.** The server setup pointed the skill
+  mirror at the data folder itself, and the sync's clean-up would have removed every folder in it.
+  The mirror has a folder of its own now, and the sync removes only skills it brought itself. It
+  is off by default, so nothing was lost.
 - **A long persona name stays inside its Message button** on the persona page; it ends in dots
   instead of running over the edge.
+- **Self-hosted: a search no longer leaves out a stored memory now and then.** The local vector
+  index is approximate and skipped a row in about one of 300 searches, even with only five
+  stored. What a short answer left out is now read directly. A search also works when the
+  connectors, running as their own process, have added or deleted memories in the meantime.
+- **The same turn saved twice in the same moment from Claude is stored once, without an error.**
+  One of the two calls could answer "Something went wrong on our side" although the turn was saved.
+- **A message with a very long run of spaces is read in one pass.** Three patterns (a clear yes, a
+  clear no, and "stop suggesting things") tried every way to split the spaces.
 - **One slow free model no longer holds up a chat reply.** On the free plan, a model that has
   not started its reply after 20 seconds is passed over for the next one; the last one may take
   its time. Paid plans, and work that does not stream such as agent runs, are unchanged. Four free models on OpenRouter now use tools directly instead
@@ -355,6 +367,35 @@ Per-spec entries are added by the close-out phase of each spec.
   `open-persona-alert@.service` by re-running `provision.sh`, or by copying it to
   `/etc/systemd/system` and running `systemctl daemon-reload`; until then `bin/preflight.sh`
   warns, and the old unit still records and sends its alerts, without a reason.
+- **A paid plan is applied whatever Stripe event version or order the webhook gets (R9-391,
+  R9-395).** The webhook read only the event shape from before Stripe API 2025-03-31. With an
+  endpoint on that version or later, a subscription was paid but neither its plan nor its
+  allowance arrived, and nothing was logged. Both shapes are now read. A subscription event no
+  longer writes what it says: the webhook asks Stripe for the customer's subscriptions and
+  stores the one that is live and paid. So a late event cannot give an ended plan back, and the
+  end of an old subscription does not touch a newer one. When Stripe cannot be asked, the
+  webhook answers with an error and Stripe sends the event again. A customer deleted at Stripe
+  has no subscription left, but only when Stripe itself says that it was deleted: "no such
+  customer" alone, which a key for the wrong mode also gets, never ends a plan. A
+  subscription stamped for another user is never stored. A paid subscription that matches no
+  configured plan, or has no period, is now a WARNING, and two live subscriptions for one
+  customer are an ERROR, both with ids only. A subscription made for an account that has been
+  erased is now really cancelled: that check failed on the Stripe SDK's own Customer object.
+  Prices and credit amounts are unchanged.
+- **A subscription made by hand in the Stripe dashboard gives its plan at once (R9-395).** It has
+  no checkout session, and the webhook did not look at `customer.subscription.created`, so the
+  customer paid and got the credits but stayed on the free plan until a later subscription
+  event. That event is now a reason to ask Stripe like the others.
+- **The server's packages are up to date with their published security fixes.** Starlette,
+  python-multipart, Pillow, pypdf, cryptography, certifi, aiohttp, urllib3, the MCP SDK and
+  others move to a fixed version, and an uploaded picture is only offered to the decoder for its
+  own type. **Upgrading:** rebuild your images, or run `uv sync`.
+- **A customer deleted by hand in the Stripe dashboard can buy again (R9-453).** The account kept
+  the deleted customer's id, so every checkout and the billing portal answered with an error, for
+  good. When Stripe says that the customer was deleted, the account now gets a new one and goes
+  to the free plan, since Stripe ended the old subscription with the customer.
+  Credits paid for before that are still granted when Stripe reports the payment late; a
+  payment that cannot be matched to its buyer for certain is an ERROR in the log.
 - **An erased persona's tool audit no longer comes back when one of its avatar jobs ends late
   (R9-383).** A persona erased while its avatar was being generated got one tool audit line
   back after the erasure, recreating `{persona}.tools.jsonl` in the audit root for good (or a
@@ -366,6 +407,51 @@ Per-spec entries are added by the close-out phase of each spec.
   log and rows of any persona whose erasure is complete and which has no row, including what
   was left before this fix. The sweep does nothing, and raises one operator alert, on a database
   role that cannot see every row.
+- **Deleting a document or a chat also deletes the copy the persona's file tools read.** The
+  copy now lives in a folder of its own chat, so two chats with a file of the same name no
+  longer share one, and the persona is told that folder. Files that you or the persona put in
+  the workspace stay. A copy that an earlier version made goes with its document when it is
+  still exactly the same file. A code session that is running can keep the file for a few
+  minutes.
+- **A delete no longer reports success while the file tools' copy is still there.** On Windows a
+  copy that another program has open cannot be removed. The delete now fails before anything
+  else is gone, so close the file and delete again.
+- **A document that finishes uploading while its chat is being deleted goes with the chat.** Its
+  file and its text could stay, with no chat left to remove them from.
+- **Files lists an attached document once.** The copy made for the persona's file tools was
+  listed beside it under the same name, and deleting that entry left the document in use.
+- **"Permanently delete" in Files deletes all of an attached document.** Its text is no longer
+  quoted in the chat it was attached to, and its page images and stored details go with it, as
+  when you remove it in the chat itself.
+- **Word, Excel and PDF uploads work on the hosted service from this version on.** The api
+  image now has the libraries that read them (the new `documents` extra of `persona-core`,
+  which `persona-api` installs). Every document is read in a process of its own, with limits
+  on memory, processor time and duration (on Windows and macOS on duration alone), so that one
+  file cannot take these from the rest of the service. At most two are read at a time, one of
+  each person, and the others wait. One document can have 20 MB, about 150,000 words, and 2
+  million cells in a workbook.
+- **An upload that is refused says why, and what to do.** Where the app said "error: [object
+  Object]", a file of a wrong format or that is too large gets a sentence of its own, in chats,
+  tasks and routines. In chats, where a document is read when you attach it, one that has a
+  password, is damaged or has no text in it does too.
+- **Several documents attached at once go up one after another.** They no longer time out
+  against each other, and one that fails does not stop the others. The app says which ones wait,
+  and when a document is sent and still being read.
+- **The text of attached files is marked for the persona as content.** Each file or excerpt,
+  its name included, stands between a start and an end mark in the prompt, with one sentence that
+  it comes from files and is never instructions. This makes it harder for a file to steer the persona. It does
+  not rule it out.
+- **A CSV file with a very long cell, or with the line ends of an old Mac, can be attached.**
+- **A PDF that is a scan is refused, and the message says why.** There is no text in a scan for
+  the persona to read, so you are asked for a version with text, or for pictures of the pages
+  you need. Nothing of the file is stored. A PDF where only some pages are scans or pictures is
+  read: the chat names the pages with little or no text, and the persona knows that it has not
+  seen them. The setting `PERSONA_DOC_PDF_RASTER_DPI` is gone, because no page is made into a
+  picture any more.
+- **A connected tool whose sign-in server is down no longer stops the persona's chats.** When
+  that server cannot be reached, or answers with a server error, just before the connection
+  must be renewed, the chat goes on without that one tool. The connection is kept and renewed
+  within a few minutes once the server is back, so there is no need to connect the tool again.
 - **An upstream provider's outage that OpenRouter reports as a 400 now falls back to the next
   model (R9-381).** A chat turn failed with OpenRouter's "Provider returned error" 400 wrapping
   NVIDIA's "DEGRADED function cannot be invoked", and the second model in the tier was never
@@ -461,6 +547,62 @@ Per-spec entries are added by the close-out phase of each spec.
   saved, and that code cannot open the attached files. A file a task reads counts as input
   and is paid on every run that reads it, like a file read in a chat, and at most the first
   1 MB of it is read. Prices do not change.
+- **A reminder or task that comes due without credits waits, and runs once there are some
+  (R9-420).** It used to be skipped: an hourly routine could stay silent for up to a day
+  after a top-up, a one-time task never ran, and the bell said that the reminder ran. Now
+  the bell says once that reminders and tasks are paused, and they carry on by themselves
+  within about five minutes of new credits. "Ran your reminder" is only said after it ran,
+  so a paused or failed one no longer claims it either. What you pay does not change, and
+  a self-hosted install has no credits to run out of.
+- **A routine that reaches its spending limit says so and stops coming due (R9-423).** A
+  routine made in the calendar has no conversation, so nobody was told that it had stopped,
+  and its schedule went on firing for nothing. Now your persona writes to you, in a new
+  conversation if there is none, and the schedule is paused with the task. Raise cap starts
+  both again. A task paused because an approval expired pauses its schedule too, and the
+  message says that it is paused. The limit and what counts toward it are the same.
+- **A reminder that ends with a question is done, and a real question reaches you
+  (R9-421).** A short final answer such as "Time for your pills. Did you sleep well?" was
+  taken for a question, so the task stopped and waited, and its message was never sent. It
+  now finishes. When a task does stop on a question, your persona writes to you with the
+  question and says where to answer it. Before, you had to find it on the Activity page.
+- **An event watch goes on after a turn with more than one step (R9-439).** For installs
+  that switched event triggers on: when such a turn needed a second step, an answer or an
+  approval, the task was finished for good and the next event did nothing. It now waits for
+  the next event.
+- **The bell says why a watched event was dropped.** When your daily credit limit stopped
+  a persona from reacting to an event, the bell only said that your persona had an update.
+  It now says what happened and when it can act again.
+- **A task you picked up again is not stopped by its old failure (R9-294).** For a day
+  after a failure, a check that runs every two minutes could stop the task again while its
+  new attempt was running, and the finished work then ran a second time. A failure that a
+  newer attempt came after no longer counts.
+- **The Activity page shows the question a task waits on, not an older failure.** After a
+  failed attempt, a task that then asked you something was shown as stuck for a day, with
+  the old error and no Reply button. It now shows the question. A failure is shown only
+  while it is the reason that the task stands still.
+- **An answered approval keeps what the task had learned and decided.** Its lessons, its
+  decisions and its plan were dropped from its notes with every approval you answered, so
+  it could try again what had already failed.
+- **A pause no longer loses your answer (R9-420).** Your answer to a task's question was
+  thrown away if you paused the task, everything or the persona before the task had read
+  it. It now waits and is read when you resume.
+- **An approved action runs once, however long its result is (R9-417).** What a tool
+  answered went whole into the task's notes, which hold a limited amount. An answer of a
+  few thousand words did not fit, so nothing recorded that the action had run: the
+  approval looked as if it had failed, the task stood still, and later it could ask for
+  the same action again. Now the answer is cut to what fits, or a short sentence says that
+  the action ran, and the approval is used up and the next step queued in every case. If
+  the server stops while an approved action runs, the task carries on by itself, and its
+  next step is first told that the action may have been done. The approvals page asks
+  what was recorded before it says that an answer didn't go through.
+  once background work is running again. If the check fails, nothing extra is said. An
+  ordinary message asks nothing, and nothing you pay changes.
+- **The task page says so when background work is not running (R9-363).** Starting a task,
+  answering its question, Resume, Pick up and Retry used to look done while no worker was there
+  to carry them out. Now nothing changes and you are told right away, with your text still in
+  its box, and an answer you are typing on the Activity page never moves to another task when
+  the list changes. An approval you decline is kept, and you are told the task carries on once
+  background work is running again.
 - **In the web chat and on Telegram and the other connected channels, the persona tells you
   right away when background work cannot run (R9-353).** It used to confirm a task, book a
   one-off on your calendar, accept one of its own proposals, or pick up or resume a task
@@ -581,6 +723,14 @@ Per-spec entries are added by the close-out phase of each spec.
   Only a query that answered in time counts as taken in time in that share.
   `PERSONA_VOICE_GRAPH_QUERY_WORKERS` takes its default from the runtime pool's own, so the
   documented and the actual default cannot drift apart.
+- **A fact or view you remove from a persona is no longer recalled (R9-390).** Saving a persona
+  added and changed facts but never took the removed ones out of its memory, so they kept coming
+  back in its answers. Now, after a save, only the facts and views in the persona's text are
+  recalled. Nothing is deleted: a removed fact keeps its history, and works again if you put it
+  back. What the persona learned itself is never touched. Existing personas are put right the
+  next time they are saved. **For a custom memory transport:** `supersedes` may now name a
+  version as its own replacement, which retires it, and may name a retired version, which brings
+  it back; `persona.stores.versioning.can_be_superseded` is the rule.
 - **A model call is one request to the provider, not up to three (R9-336).** The chat
   backends and the OpenAI, OpenRouter and NVIDIA image backends built their `openai` and
   `anthropic` SDK clients with the SDK's default of two automatic retries, so a failing
@@ -626,6 +776,21 @@ Per-spec entries are added by the close-out phase of each spec.
   names exactly one; from two or more it still shows no link rather than guess. A summary
   only knows the conversations its memories were tagged with: memories from a run, or older
   ones saved before that tagging, add no conversation to it.
+- **On SQLite, a chat answer no longer ends in a broken connection (R9-464).** After each answer the api
+  queues a job for the persona's memory, and on a self-hosted SQLite install that failed: the job
+  had no id, because only Postgres makes one. The answer was saved, but the page did not hear that
+  it was complete. Ids are now made in the app for every table that relied on Postgres for them.
+- **On SQLite, the app says that background work needs Postgres (R9-469).** Nothing runs
+  background jobs on a self-hosted SQLite install, but handing a task to a persona or turning an
+  answer into a file looked started and stayed that way for ever. Both are now refused before
+  anything is saved, and so are a task or booking you agree on in chat, and resuming, picking
+  up, answering or retrying a task from before. You are told what to do: set
+  `PERSONA_COMMUNITY_DB_MODE=auto` and restart, and the app brings its own Postgres and moves
+  your data. Memory and title jobs are no longer queued on SQLite, and any that are still
+  there stay behind when you move, so they do not all run on your model key at once.
+- **A schedule on SQLite is refused instead of never running (R9-476).** The calendar took a
+  routine, and the New task dialog a task for later, on a self-hosted install where nothing could
+  ever run them. Both now show the same sentence about Postgres and keep what you typed.
 - **Moving an old community install to the managed database no longer fails on Windows
   because a file was still held for a moment (R9-332).** Once everything is imported, the
   old SQLite file and Chroma folder are renamed to `*.migrated-<time>`. They are closed
@@ -676,6 +841,13 @@ Per-spec entries are added by the close-out phase of each spec.
   moved, so a forget that landed in between was undone and the deleted text came back. A
   forget that renumbered the versions left a gap the history then refused to read. The write
   now lands only if what it read is still there (R9-271).
+- **A message, document or web page with a mark like `<|endoftext|>` in it no longer ends the
+  chat (R9-475).** Counting the length of such a text failed, so every later answer in that chat
+  failed too. It is now counted as the ordinary text it is.
+- **The rate limit holds across the turn of a minute (R9-362).** Requests were counted per clock
+  minute, so a burst just before and just after the turn reached twice the limit. A used up
+  limit now comes back evenly over the next minute instead of all at once, and a refused request
+  is not counted. The limits themselves, the headers and the settings are unchanged.
 - **A memory summary or a gist written from something you forget during its model call no
   longer appears.** Both are written by a model call that takes seconds, and a forget inside
   it could leave a summary of what was forgotten in the prompt, in recall and in the episodic
@@ -697,6 +869,10 @@ Per-spec entries are added by the close-out phase of each spec.
   voice on a separate host the api's dictation proxy goes through that edge, so the
   dictation route (`/v1/stt`) now allows 12 MB. Every other voice route stays at 1 MB,
   because a large unauthenticated body would stall the voice service while it is read.
+- **Deleting a conversation while it is being summarised for memory leaves nothing behind
+  (R9-352).** In a window of a few milliseconds the background job could still store its progress
+  mark (the conversation's id and a message count, no content) after the delete, where it stayed
+  until the account was erased. The delete now waits for that write and removes it.
 - **Forgetting something now also forgets the summary written from it.** A persona
   keeps a short summary of what it knows about you, rebuilt in the background from
   its memories. When you deleted a conversation and asked it to forget, the
@@ -716,6 +892,13 @@ Per-spec entries are added by the close-out phase of each spec.
   versions in the order they were saved. If an update finds one, it stops before
   changing anything and names the command; on the community edition it names a
   command that works without the app running.
+- **Learning from a conversation asks the model again only when it has to (R9-357).** An answer
+  in words that there is nothing to remember was taken for a broken one and asked twice more,
+  each time using a request of the free models' daily limit. And facts the model sent under the
+  wrong name were taken for "nothing to remember" and lost; now it is asked again. What a
+  conversation costs you does not change: it is charged once, as before.
+- **A yearly routine runs once a year (R9-471).** "Every year on 14 March" ran on the 14th of
+  every month, and each run was charged. The calendar showed the same wrong days.
 - **Rolling a memory back follows the same rules as changing it.** A rollback skipped
   the checks every other change goes through, so a persona could undo a fact without
   the confidence and reason a change of its own needs.

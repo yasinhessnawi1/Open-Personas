@@ -99,6 +99,8 @@ function hrefFor(kind: string, refId: string | null): string | undefined {
   // A fired reminder → the schedule/calendar page. (Follow-up: deep-link to the fire's
   // conversation by carrying conversation_id in params, so the row opens the actual update.)
   if (kind === "schedule_fired") return "/schedule";
+  // Both rows of this kind (a top-up that needs you, no credits left) are settled there.
+  if (kind === "auto_topup") return "/settings/billing";
   return undefined;
 }
 

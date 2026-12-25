@@ -28,9 +28,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from persona.documents.chunker import DocumentSection
 from persona.documents.errors import CorruptDocumentError
-from persona.documents.parsers import FLAG_CORRUPT, ParseResult
+from persona.documents.parsers import FLAG_CORRUPT, ParseResult, check_text_size
+from persona.schema.documents import DocumentSection
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -94,6 +94,7 @@ def parse_text(path: Path) -> ParseResult:
         CorruptDocumentError: The file is genuinely empty, or all bytes
             decode to whitespace / control characters only (criterion #8's
             "empty extraction from non-empty file is flagged" path).
+        DocumentTooLongError: More text than is read of one document.
     """
     size_bytes = path.stat().st_size
     extension = path.suffix.lower()
@@ -122,7 +123,9 @@ def parse_text(path: Path) -> ParseResult:
     # Spec WIN T2: a file written on Windows (CRLF) or classic Mac (lone CR) splits into
     # the same paragraphs, headings and lines as one written with LF. Without this a
     # CRLF .txt uploaded to any server parsed as a single paragraph.
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    # NUL goes too: Postgres cannot store it in a text.
+    text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\x00", "")
+    check_text_size(len(text))
 
     if not text.strip():
         # Non-empty bytes that decode to nothing useful — criterion #8.

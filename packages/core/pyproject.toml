@@ -148,15 +148,23 @@ turbovec = [
 sandbox = [
     "docker>=7,<8",
 ]
+# Spec 14: the libraries that read uploaded PDF, Word and Excel files. Not in the base
+# install: a parser imports its library when it reads a file, and raises
+# MissingDependencyError with this extra's name when it is absent. persona-api installs
+# it. BSD-3 (pypdf) and MIT.
+documents = [
+    "pypdf>=7.4,<8",
+    "python-docx>=1.1,<2",
+    "openpyxl>=3.1,<4",
+]
 # Spec 16 T01 — pypdf as a host-side test-only dependency for the §3.7 PDF
 # inspection asserts in T11/T14 (PdfReader.pages count, page text extraction,
 # /Resources/XObject walk). NOT in the Spec 12 sandbox image manifest — never
 # imported by persona-core / persona-runtime code paths inside the sandbox.
-# Pin range matches the workspace dev group (`pypdf>=6.0,<7` added by Spec 14
-# T21 for the pypdfium2-aligned PDF parser) so `uv sync` resolves a single
-# version across the workspace.
+# Pin range matches the workspace dev group (`pypdf>=7.4,<8`, added by Spec 14
+# for the PDF parser) so `uv sync` resolves a single version across the workspace.
 test = [
-    "pypdf>=6.0,<7",
+    "pypdf>=7.4,<8",
 ]
 
 [project.scripts]

@@ -60,6 +60,7 @@ from persona_api.services.background_billing import (
     bill_background_llm,
     meter_background_free_model,
 )
+from persona_api.services.conversation_memory_forget import hold_owners
 from persona_api.services.llm_usage_collector import UsageTotals, collect_llm_usage
 
 if TYPE_CHECKING:
@@ -125,7 +126,11 @@ class SynthesisRepository(Protocol):
         ...
 
     def exists(self, conn: Connection, *, owner_id: str, payload: SynthesisJobPayload) -> bool:
-        """Whether the interaction is still there: one row, not the transcript (R9-284)."""
+        """Whether the interaction is still there: one row, not the transcript (R9-284).
+
+        Asked right before :meth:`advance`. When it is there it is held for the rest of the
+        transaction, so a delete waits for the marker and then removes it (R9-352).
+        """
         ...
 
     def advance(
@@ -240,7 +245,8 @@ class SynthesisHandler:
             # R9-284 review H2: the conversation (or its persona) can be erased while the
             # model call is awaited. The synthesizer checks the persona before each merge;
             # this is the handler's own look, before it writes the marker. A window to be
-            # retried (R9-254) is not marked at all.
+            # retried (R9-254) is not marked at all. The look holds the conversation until
+            # this block commits, so nothing but the marker may come after it (R9-352).
             if retry_later:
                 pass  # left unread: the raise below hands it to the executor's retry
             elif not self._repo.exists(conn, owner_id=context.owner_id, payload=payload):
@@ -374,13 +380,25 @@ class PgSynthesisRepository:
         self,
         conn: Connection,
         *,
-        owner_id: str,  # noqa: ARG002 - the job's connection is already owner scoped
+        owner_id: str,
         payload: SynthesisJobPayload,
     ) -> bool:
+        """See the port. Holds the owner, the persona and the conversation, in that order.
+
+        R9-352: without the conversation's lock, a delete landing between this look and the
+        commit left a marker that nothing reached before the account was erased. The other two
+        come first because the erasures lock in that order, and a persona erasure deletes the
+        markers before its cascade reaches the conversations: holding only the conversation,
+        this job and that erasure could each wait for the other. ``FOR KEY SHARE`` stops a
+        delete and nothing else: a turn, a rename and another job go on.
+        """
         if payload.interaction_kind != InteractionKind.CONVERSATION.value:
             return False
+        hold_owners(conn, owner_id=owner_id, conversation_id=payload.interaction_id)
         found = conn.execute(
-            select(conversations.c.id).where(conversations.c.id == payload.interaction_id)
+            select(conversations.c.id)
+            .where(conversations.c.id == payload.interaction_id)
+            .with_for_update(read=True, key_share=True)
         ).first()
         return found is not None
 

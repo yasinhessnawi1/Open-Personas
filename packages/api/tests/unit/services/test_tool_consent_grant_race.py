@@ -283,10 +283,11 @@ class _Recording:
 
 @pytest.mark.parametrize("only_complete", [True, False])
 def test_on_postgres_the_read_takes_the_row_lock(only_complete: bool) -> None:  # noqa: FBT001
-    """SQLite takes its lock with ``BEGIN IMMEDIATE``; Postgres needs ``FOR UPDATE`` on the read.
+    """SQLite takes its lock with ``BEGIN IMMEDIATE``; Postgres locks the row on the read.
 
     The SQLite tests above cannot see the Postgres half, so it is pinned here (the two
-    connection race on Postgres is the integration test).
+    connection race on Postgres is the integration test). ``FOR NO KEY UPDATE`` and no more:
+    ``FOR UPDATE`` also held up every new conversation, task and run of the persona (R9-364).
     """
     conn = _Recording()
     found = persona_service.lock_persona_yaml(
@@ -297,7 +298,7 @@ def test_on_postgres_the_read_takes_the_row_lock(only_complete: bool) -> None:  
 
     assert found is None
     assert len(conn.sql) == 1, "no BEGIN IMMEDIATE outside SQLite"
-    assert conn.sql[0].rstrip().endswith("FOR UPDATE")
+    assert conn.sql[0].rstrip().endswith("FOR NO KEY UPDATE")
     assert ("create_complete" in conn.sql[0]) is only_complete
 
 

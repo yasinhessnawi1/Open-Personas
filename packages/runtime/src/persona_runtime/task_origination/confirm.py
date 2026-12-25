@@ -15,14 +15,16 @@ import re
 __all__ = ["is_affirmative_confirmation"]
 
 # Anchored, full-string affirmatives (NO/AR/EN). The whole reply must be the affirmation (plus
-# trailing punctuation) — a trailing clause means the user is adjusting, not confirming.
+# trailing punctuation): a trailing clause means the user is adjusting, not confirming.
+# The tail is ONE character class. Two "any spaces" parts around the punctuation try every
+# way to split a long run of spaces between them, and the server answers nobody meanwhile.
 _AFFIRM_RE = re.compile(
     r"^\s*(?:"
     r"yes|yep|yeah|yes\s+please|please\s+do|confirm|confirmed|go\s+ahead|do\s+it|"
     r"set\s+it\s+up|sounds\s+good|"  # English
     r"ja|ja\s+takk|gjør\s+det|sett\s+i\s+gang|bekreft|"  # Norwegian
     r"نعم|أكد|تمام|افعلها|نفذها"  # Arabic
-    r")\s*[!.…]*\s*$",
+    r")[\s!.…]*$",
     re.IGNORECASE | re.UNICODE,
 )
 

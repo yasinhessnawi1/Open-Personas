@@ -33,7 +33,7 @@ from __future__ import annotations
 from datetime import UTC, datetime  # noqa: TC003 — Pydantic needs runtime access (payload field)
 from typing import TYPE_CHECKING
 
-from persona.errors import TaskNotFoundError
+from persona.errors import ScheduleNotFoundError, TaskNotFoundError
 from persona.jobs import LONG_LEASE, JobPayload, JobTypeSpec, RetryPolicy
 from persona.logging import get_logger
 from persona.tasks import ScheduledFire
@@ -46,9 +46,12 @@ from persona_api.services.notifications_service import (
 )
 from persona_api.services.origination_adapters import resolve_persona_tag
 from persona_api.tasks.handler import enqueue_task_leg
+from persona_api.tasks.live_legs import has_queued_leg
 
 if TYPE_CHECKING:
     from persona.jobs import JobContext, JobRegistry
+    from persona.tasks import ResumeTrigger
+    from persona_runtime.legs import LegOutcome
     from sqlalchemy import Engine
 
     from persona_api.jobs.queue import JobQueue
@@ -58,6 +61,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "TASK_SCHEDULED_FIRE_JOB_TYPE",
+    "ReminderRanNotice",
     "ScheduledTaskFireHandler",
     "TaskScheduledFirePayload",
     "register_scheduled_task_fire_handler",
@@ -71,14 +75,9 @@ _log = get_logger("api.tasks.scheduled_fire")
 class TaskScheduledFirePayload(JobPayload):
     """A schedule fire targeting a task — the A1 anchor + the task id (the schedule's template).
 
-    ``notify_on_fire`` + ``subject`` are SNAPSHOTTED here from the schedule at create time
-    (they ride ``payload_template``, merged into the fire job by the tick), so the fire
-    handler can gate + title the coalesced bell entry WITHOUT a schedule read on the hot
-    path. The ``schedules.notify_on_fire`` column stays the authoritative store value; a
-    reschedule preserves it (the edit copies from the current row). If a post-create
-    *toggle* UI is ever added, it must re-thread this into the payload (rebuild the
-    schedule's ``payload_template``) or switch the handler to a live schedule read — a bare
-    column update would not reach this snapshot.
+    ``notify_on_fire`` + ``subject`` ride the schedule's ``payload_template`` into every fire,
+    so the model has to take them. Nothing reads them here: :class:`ReminderRanNotice` asks
+    the schedule itself once the step has run.
     """
 
     task_id: str
@@ -113,13 +112,21 @@ class ScheduledTaskFireHandler:
         A terminal/cancelled task is a benign no-op (a fire arriving after the task ended — e.g. a
         one-time schedule's fire racing a cancel); the leg handler's own guard also skips it.
         A CASCADE-orphaned schedule (its task gone with a deleted executor persona) degrades to
-        pause + notification (A10-D-7), never a leg, never a retry loop.
+        pause + notification (A10-D-7), never a leg, never a retry loop. A fire that comes due
+        while a step of the task still waits in the queue adds none: that step does the work.
         """
         try:
             task = self._tasks.get(context.owner_id, payload.task_id)
         except TaskNotFoundError:
             self._degrade_missing_executor(
                 owner_id=context.owner_id,
+                task_id=payload.task_id,
+                schedule_id=payload.schedule_id,
+            )
+            return
+        if has_queued_leg(self._engine, context.owner_id, payload.task_id):
+            _log.info(
+                "scheduled fire folded into the step that still waits",
                 task_id=payload.task_id,
                 schedule_id=payload.schedule_id,
             )
@@ -135,56 +142,6 @@ class ScheduledTaskFireHandler:
             "scheduled fire → task leg enqueued",
             task_id=payload.task_id,
             schedule_id=payload.schedule_id,
-        )
-        if payload.notify_on_fire:
-            # Post-commit (the leg enqueue above is the durable fire): write the coalesced bell
-            # entry AFTER it, so a client refetch always finds a consistent feed (the A11 rule,
-            # mirroring _degrade_missing_executor). Gated on the opt-in flag snapshotted into
-            # the payload.
-            self._notify_fired(
-                owner_id=context.owner_id,
-                persona_id=task.persona_id,
-                schedule_id=payload.schedule_id,
-                subject=payload.subject,
-            )
-
-    def _notify_fired(
-        self, *, owner_id: str, persona_id: str, schedule_id: str, subject: str | None
-    ) -> None:
-        """Write/UPSERT the ONE coalesced ``schedule_fired`` bell entry for this fire, then ping.
-
-        Keyed ``(owner, 'schedule_fired', schedule_id)`` with DO UPDATE (not DO NOTHING): a
-        re-fire moves the SAME row — ``created_at`` bumped, ``read`` reset so the bell
-        re-alerts — so a per-hour reminder shows one moving entry, never N rows. The persona's
-        display name titles it (``resolve_persona_tag``; omitted → the web's "your persona"
-        fallback). Post-commit + best-effort: the write commits on the ``with`` exit, then the
-        live ping fires so the client's refetch finds the row (never pre-commit).
-        """
-        tag = resolve_persona_tag(self._engine, persona_id)
-        params: dict[str, str] = {}
-        if tag is not None:
-            params["persona"] = tag.display_name
-        if subject is not None:
-            params["subject"] = subject
-        with rls_connection(self._engine, owner_id) as conn:
-            upsert_coalesced_notification(
-                conn=conn,
-                owner_id=owner_id,
-                kind="schedule_fired",
-                ref_id=schedule_id,
-                level="info",
-                message_key="notifications.schedule.fired",
-                params=params,
-            )
-        publish_notification_created(
-            self._event_channel,
-            owner_id=owner_id,
-            kind="schedule_fired",
-            ref_id=schedule_id,
-        )
-        _log.info(
-            "scheduled fire → coalesced bell notification written",
-            schedule_id=schedule_id,
         )
 
     def _degrade_missing_executor(self, *, owner_id: str, task_id: str, schedule_id: str) -> None:
@@ -222,6 +179,90 @@ class ScheduledTaskFireHandler:
             task_id=task_id,
             schedule_id=schedule_id,
         )
+
+
+class ReminderRanNotice:
+    """Tells the person in the bell that a reminder ran, once its step really did (R9-420).
+
+    The fire itself used to say so as it queued the step, and so announced one that then never
+    started: no credits, a paused task, a passed deadline. This rides the step handler's
+    settled hook, which only a step that ran to its end reaches.
+    """
+
+    def __init__(
+        self,
+        *,
+        schedule_store: ScheduleStore,
+        rls_engine: Engine,
+        event_channel: UserEventChannel | None = None,
+    ) -> None:
+        self._schedules = schedule_store
+        self._engine = rls_engine
+        self._event_channel = event_channel
+
+    async def on_leg_settled(
+        self,
+        outcome: LegOutcome,
+        trigger: ResumeTrigger,
+        now: datetime,  # noqa: ARG002 - the settled hook's shape
+    ) -> None:
+        """Write the entry if a schedule that asks for one started this step.
+
+        A task's own next step carries a trigger of the same kind that names no schedule, so
+        work of several steps is announced once.
+        """
+        if not isinstance(trigger, ScheduledFire):
+            return
+        task = outcome.task
+        try:
+            schedule = self._schedules.get(task.owner_id, trigger.schedule_id)
+        except ScheduleNotFoundError:
+            return
+        if not schedule.notify_on_fire:
+            return
+        subject = schedule.payload_template.get("subject")
+        self._write(
+            owner_id=task.owner_id,
+            persona_id=task.persona_id,
+            schedule_id=schedule.id,
+            subject=subject if isinstance(subject, str) else None,
+        )
+
+    def _write(
+        self, *, owner_id: str, persona_id: str, schedule_id: str, subject: str | None
+    ) -> None:
+        """Write/UPSERT the ONE coalesced ``schedule_fired`` bell entry for this fire, then ping.
+
+        Keyed ``(owner, 'schedule_fired', schedule_id)`` with DO UPDATE (not DO NOTHING): a
+        re-fire moves the SAME row — ``created_at`` bumped, ``read`` reset so the bell
+        re-alerts — so a per-hour reminder shows one moving entry, never N rows. The persona's
+        display name titles it (``resolve_persona_tag``; omitted → the web's "your persona"
+        fallback). Post-commit + best-effort: the write commits on the ``with`` exit, then the
+        live ping fires so the client's refetch finds the row (never pre-commit).
+        """
+        tag = resolve_persona_tag(self._engine, persona_id)
+        params: dict[str, str] = {}
+        if tag is not None:
+            params["persona"] = tag.display_name
+        if subject is not None:
+            params["subject"] = subject
+        with rls_connection(self._engine, owner_id) as conn:
+            upsert_coalesced_notification(
+                conn=conn,
+                owner_id=owner_id,
+                kind="schedule_fired",
+                ref_id=schedule_id,
+                level="info",
+                message_key="notifications.schedule.fired",
+                params=params,
+            )
+        publish_notification_created(
+            self._event_channel,
+            owner_id=owner_id,
+            kind="schedule_fired",
+            ref_id=schedule_id,
+        )
+        _log.info("reminder ran → bell entry written", schedule_id=schedule_id)
 
 
 def register_scheduled_task_fire_handler(

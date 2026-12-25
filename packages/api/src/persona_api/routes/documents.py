@@ -112,6 +112,7 @@ async def delete_document(
         conversation_id=conversation_id,
         doc_ref=doc_ref,
         document_store=_build_document_store(request),
+        workspace_root=getattr(request.app.state, "workspace_root", None),
     )
     audit_service.record(
         engine=request.app.state.rls_engine,
