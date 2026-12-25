@@ -138,6 +138,26 @@ describe("restoreWaiting: a page that loads anew (R9-432)", () => {
     expect(restoreWaiting(both, kept)).toEqual(both);
   });
 
+  it("keeps it when another tab renewed the answer it followed", () => {
+    const kept = keep([...old, ...onItsWay("a", "ok")]);
+    const now = view([question("s1", "ok"), reply("s2-new")]);
+    expect(words(restoreWaiting(now, kept))).toEqual(["ok", "ok"]);
+  });
+
+  it("brings back an edit on its way under the message it was for", () => {
+    const [first, answer] = old;
+    const kept = keep([{ ...first, content: "better", sending: true }, answer]);
+    const back = restoreWaiting(old, kept);
+    expect(words(back)).toEqual(["ok", "better"]);
+    expect(back.at(-1)?.unsent).toMatchObject({ edits: "s1" });
+    // Once more, from the page that brought it back.
+    expect(words(restoreWaiting(old, keep(back)))).toEqual(["ok", "better"]);
+
+    const arrived = [question("s3", "better", "s1"), reply("s4")];
+    expect(restoreWaiting(view(arrived), keep(back))).toEqual(arrived);
+    expect(stillUnsent(back, arrived)).toEqual([]);
+  });
+
   it("knows the first message of a new conversation", () => {
     const kept = keep(onItsWay("a", "hello"));
     expect(words(restoreWaiting([], kept))).toEqual(["hello"]);

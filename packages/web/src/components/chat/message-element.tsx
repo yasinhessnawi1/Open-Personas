@@ -163,7 +163,10 @@ export interface MessageElementView {
   unsent?: Unsent;
   /** R9-429: the stream of this answer broke off; the server may have all of it. */
   brokeOff?: boolean;
-  /** R9-432: set on a question until the first frame of its answer. */
+  /**
+   * R9-432: set on a question until the first frame of its answer, and on an edited
+   * one until its turn ends: without a word, the server shows the old one again.
+   */
   sending?: boolean;
   tools?: ToolEntry[];
   /** D-F2-15: ordered event log. When present, MessageElement renders interleaved. */

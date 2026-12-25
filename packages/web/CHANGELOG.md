@@ -55,8 +55,8 @@ mirrors only the `persona-web`-touching surface.
   pictures and documents. A reload puts it back under the saved messages, unless the saved
   messages show that it arrived after all. `regenerate` and `editAndRerun` run the reply or the
   question that was pressed (`savedTailTarget`), and send nothing when that is no longer the
-  last one; they used to fall back to whatever was. New wording whose turn failed without a
-  word is kept as an unsent message under the old one, which the API shows again. A reply
+  last one; they used to fall back to whatever was. New wording whose turn failed or was
+  stopped without a word is kept as an unsent message under the old one, which the API shows again. A reply
   whose stream broke off (`brokeOff`) is read again on Retry and on `online` before a new one
   is asked for.
 - **The chat says why a message was refused (R9-430)**: `useChat` hands over what the request
@@ -66,7 +66,7 @@ mirrors only the `persona-web`-touching surface.
   once when it opens and no turn is running. A message sent in the meantime wins.
 - **What is typed in a chat survives (R9-432)**: `useDraft` keeps the message box per
   conversation in sessionStorage. `useWaitingMessages` keeps sent messages until the first
-  frame of their answer, and puts them back as unsent rows, which a reload drops when they
+  frame of their answer (an edit until its turn ends), and puts them back as unsent rows, which a reload drops when they
   arrived (`lib/chat/drafts.ts`). A sign-out clears both in every tab. `useDebouncedSidebarRefresh` does nothing while the browser is
   offline, and `MeLiveRefresh` refreshes on `online`.
 - **An answered question shows no buttons after a refresh (R9-441)**: a later message of the

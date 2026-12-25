@@ -81,22 +81,28 @@ export function stillUnsent(
 ): ChatMessageView[] {
   const onScreen = new Set(shown.map((m) => m.id));
   const taken = new Set<string>();
+  /** Where the saved copy of an own message can be. */
+  const candidates = (edits?: string, since?: Unsent["since"]) => {
+    if (!since) return saved.filter((m) => !onScreen.has(m.id));
+    // An edit names the message it replaced, so no other can be taken for it.
+    if (edits || since.id === null) return saved;
+    // When the message it followed was replaced since, nothing came after it.
+    const at = saved.findIndex((m) => m.id === since.id);
+    return at === -1 ? [] : saved.slice(at + 1);
+  };
   const takeSaved = (
     words: string,
     edits?: string,
     since?: Unsent["since"],
   ) => {
-    const later = since
-      ? saved.slice(saved.findIndex((m) => m.id === since.id) + 1)
-      : saved.filter((m) => !onScreen.has(m.id));
-    const found = later
+    const found = candidates(edits, since)
       .filter(
         (m) =>
           m.role === "user" &&
           m.content === words &&
           m.channel?.edited_from === edits,
       )
-      .slice(since?.same ?? 0)
+      .slice(edits ? 0 : (since?.same ?? 0))
       .find((m) => !taken.has(m.id));
     if (found) taken.add(found.id);
     return found?.id;
@@ -135,7 +141,8 @@ export type WaitingMessage = Pick<
 
 /**
  * The questions the server has not accepted, as far as this page knows: unsent
- * ones, and one that is on its way.
+ * ones, and one that is on its way. An edit on its way has the id of the message
+ * it replaces, and comes back as an unsent one under that message.
  */
 export function waitingMessages(
   shown: readonly ChatMessageView[],
@@ -149,18 +156,19 @@ export function waitingMessages(
       accepted = [];
     }
     if (m.role !== "user") continue;
+    const edits = isOwnId(m.id) ? undefined : m.id;
     const unsent: Unsent | undefined =
-      m.unsent ?? (m.sending ? { maybeSaved: m.content } : undefined);
+      m.unsent ?? (m.sending ? { maybeSaved: m.content, edits } : undefined);
     if (!unsent) {
       accepted.push(m.content);
       continue;
     }
     const words = unsent.maybeSaved;
     waiting.push({
-      id: m.id,
+      id: edits ? `${OWN}${edits}` : m.id,
       content: m.content,
-      images: m.images,
-      documents: m.documents,
+      images: edits ? undefined : m.images,
+      documents: edits ? undefined : m.documents,
       unsent:
         words === undefined || unsent.since
           ? unsent

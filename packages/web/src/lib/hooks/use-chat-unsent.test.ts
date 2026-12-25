@@ -26,7 +26,7 @@ interface Row {
 /**
  * What becomes of a request: answered, never there, there but its answer lost,
  * its answer broken off halfway for good, broken off by a network that stays away
- * while the server finishes the answer, failed before its first word, begun
+ * while the server finishes the answer, failed or stopped before its first word, begun
  * without any text so far, still without a sign of an answer, or refused with a
  * status.
  */
@@ -38,6 +38,7 @@ type Fate =
   | "broken off, still running"
   | "broken off, no network"
   | "no word"
+  | "stopped"
   | "begun"
   | "on its way"
   | number;
@@ -101,7 +102,11 @@ function ask(what: string, run: () => string): Response | Promise<Response> {
   const fate = fates.shift() ?? "answered";
   if (typeof fate === "number") return json({ error: "refused" }, fate);
   if (fate === "unreachable") throw new TypeError("Failed to fetch");
-  // The turn failed without a word, so the server gave the old rows back.
+  // The turn ended without a word, so the server gave the old rows back.
+  if (fate === "stopped")
+    return new Response("", {
+      headers: { "Content-Type": "text/event-stream" },
+    });
   if (fate === "no word") {
     const error = { error: "turn_failed", message: "no model answered" };
     return new Response(`event: error\ndata: ${JSON.stringify(error)}\n\n`, {
@@ -563,6 +568,33 @@ describe("useChat: a page that loads anew while a message is on its way (R9-432)
     expect(words()).toEqual([...FIRST, "typed", "answer to typed"]);
   });
 
+  it.each(["was not answered", "was answered"])(
+    "shows the wording of an Edit once when it %s",
+    async (what) => {
+      const before = saved;
+      const { chat, leave } = await openChat();
+      fates = ["on its way"];
+      await act(async () => {
+        void chat.current.editAndRerun("u1", "better");
+      });
+      leave();
+      expect(asked).toEqual(["edit u1 better"]);
+      if (what !== "was answered") saved = before;
+
+      const { words, retry } = await openChat();
+      if (what === "was answered") {
+        await waitFor(() =>
+          expect(words()).toEqual(["better", "answer to better"]),
+        );
+        return;
+      }
+      expect(words()).toEqual([...FIRST, "better", ""]);
+      await retry();
+      expect(asked).toEqual(["edit u1 better", "edit u1 better"]);
+      expect(words()).toEqual(["better", "answer to better"]);
+    },
+  );
+
   it("counts any first frame of the answer as accepted", async () => {
     const { chat } = await openChat();
     fates = ["begun"];
@@ -659,16 +691,19 @@ describe("useChat: Retry and Edit on a turn that was saved", () => {
     expect(chat.current.error).toBe(true);
   });
 
-  it("keeps the new words of an Edit that failed without a word", async () => {
-    const { chat, words, edit, retry } = await openChat();
-    fates = ["no word"];
-    await edit("second thoughts");
-    expect(words()).toEqual([...FIRST, "second thoughts", ""]);
-    expect(chat.current.error).toBe(true);
+  it.each<Fate>(["no word", "stopped"])(
+    "keeps the new words of an Edit without a word in answer (%s)",
+    async (fate) => {
+      const { chat, words, edit, retry } = await openChat();
+      fates = [fate];
+      await edit("second thoughts");
+      expect(words()).toEqual([...FIRST, "second thoughts", ""]);
+      expect(chat.current.error).toBe(fate === "no word");
 
-    await retry();
-    expect(words()).toEqual(["second thoughts", "answer to second thoughts"]);
-  });
+      await retry();
+      expect(words()).toEqual(["second thoughts", "answer to second thoughts"]);
+    },
+  );
 
   it("keeps the new words of an Edit made offline", async () => {
     const { words, send, edit, reload, retry } = await openChat();
