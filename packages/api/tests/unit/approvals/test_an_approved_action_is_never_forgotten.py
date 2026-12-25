@@ -27,6 +27,7 @@ from persona.tasks import (
     CheckpointKind,
     Contract,
     ContractBounds,
+    Decision,
     ScheduledFire,
     Task,
     TaskCheckpoint,
@@ -123,6 +124,7 @@ class _Desk:
         notes: tuple[str, ...] = (_EARLIER,),
         queries: tuple[str, ...] = (),
         action: str = _ACTION,
+        **more: Any,  # noqa: ANN401
     ) -> _Desk:
         """A step asked for one action and the task waits for the answer."""
         self.tasks.create(
@@ -147,6 +149,7 @@ class _Desk:
                 progress_conclusions=notes,
                 queries_run=queries,
                 updated_at=_NOW,
+                **more,
             ),
             spend={},
             now=_NOW,
@@ -303,6 +306,46 @@ async def test_full_notes_make_room_for_what_just_happened(
     assert kept[1:] == findings[-len(kept) + 1 :]  # and the newest are all there
     assert desk.head.queries_run == ("deposit interest rate",)
     assert checkpoint_token_count(desk.head) <= _BUDGET
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("queued")
+@pytest.mark.parametrize("answer", ["sent", _LONG])
+async def test_an_answer_keeps_what_the_task_learned_and_planned(
+    engine: Engine, answer: str
+) -> None:
+    kept: dict[str, Any] = {
+        "decisions": (Decision(decision="write by email", rationale="they never call back"),),
+        "lessons": ("the first address was wrong",),
+        "current_plan": ("send the receipt", "ask for a date"),
+        "event_log_cursor": "run-7",
+    }
+    desk = _Desk(engine).ask(queries=("deposit interest rate",), **kept)
+
+    await desk.answer(_Executor(answer))
+
+    assert {name: getattr(desk.head, name) for name in kept} == kept
+    assert desk.head.queries_run == ("deposit interest rate",)
+    assert checkpoint_token_count(desk.head) <= _BUDGET
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("queued")
+@pytest.mark.parametrize(
+    ("lessons", "searches", "keeps_lessons"), [(40, 250, True), (260, 20, False)]
+)
+async def test_what_leaves_no_room_for_the_answer_goes_searches_first(
+    engine: Engine, lessons: int, searches: int, keeps_lessons: bool
+) -> None:
+    learned = tuple(f"lesson {n} is learned" for n in range(lessons))
+    asked = tuple(f"search {n} is done" for n in range(searches))
+    desk = _Desk(engine).ask(notes=(), queries=asked, lessons=learned)
+
+    await desk.answer(_Executor())
+
+    assert desk.head.queries_run == ()
+    assert desk.head.lessons == (learned if keeps_lessons else ())
+    assert desk.head.progress_conclusions[-1] == f"Approved + executed: {_ACTION} → sent"
 
 
 @pytest.mark.asyncio
