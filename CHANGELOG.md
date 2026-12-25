@@ -496,6 +496,14 @@ Per-spec entries are added by the close-out phase of each spec.
   was dropped: the persona said it was on it, and nothing ran and nothing was charged. The
   worker now sets it up whenever it can run chat turns, whatever the initiative setting.
   Nothing changes when initiative is on.
+- **A time you say in chat or on a call now means your own time (R9-422).** Nothing ever
+  saved your time zone, so "every morning at 8" was read in the server's default
+  (Europe/Oslo unless `PERSONA_DEFAULT_TIMEZONE` says otherwise), and moving a reminder in
+  chat also moved it out of the zone it was made in. The web app now saves your browser's
+  time zone when none is saved, and never replaces a saved one. A change said in chat is
+  read in your saved zone, or in the zone that schedule already has when you have none. The
+  plan spoken on a call uses your zone too, instead of UTC, and every confirmation names the
+  zone it used. Schedules you already have keep their zone until you change them.
 - **"The answer above was delivered" survives a refresh and a dropped stream (R9-333).**
   When a web turn streams its whole answer and only saving it fails, the chat says the
   answer was delivered and offers no Retry, because a retry is a new turn and is charged

@@ -606,7 +606,7 @@ class ConversationLoop:
         task_reader_provider: Callable[[], TaskStateReader | None] | None = None,
         task_steering_port_provider: Callable[[], TaskSteeringPort | None] | None = None,
         reschedule_interpreter: RescheduleInterpreter | None = None,
-        timezone_provider: Callable[[], str] | None = None,
+        schedule_timezone_provider: Callable[[str], str] | None = None,
         quiet_hours_provider: Callable[[], QuietHours | None] | None = None,
         initiative_verb_interpreter: InitiativeVerbInterpreter | None = None,
         initiative_pending_provider: Callable[[], str | None] | None = None,
@@ -648,7 +648,10 @@ class ConversationLoop:
         # asks), re-echo the FULL new clause in the user's tz (+ a quiet-hours warn), and a clean
         # confirm emits ``task_rescheduled`` for the worker to apply through the CAS door.
         self._reschedule_interpreter = reschedule_interpreter
-        self._timezone_provider = timezone_provider
+        # R9-422: asked with the task's id, because the answer can be the zone that task's own
+        # schedule was made in (a user with no saved zone). The re-echo names it and the confirm
+        # carries it, so what was said is what is booked. ``None`` (not wired) reads times in UTC.
+        self._schedule_timezone_provider = schedule_timezone_provider
         self._quiet_hours_provider = quiet_hours_provider
         # Spec A5 (T10): the initiative-verb family on the same steering seam. Both ``None`` →
         # the gate is inert (additive). The pending provider is a LEDGER read bound to
@@ -1111,7 +1114,11 @@ class ConversationLoop:
                         resolution.kind is RescheduleResolutionKind.RESOLVED
                         and resolution.intent is not None
                     ):
-                        tz = self._timezone_provider() if self._timezone_provider else "UTC"
+                        tz = (
+                            self._schedule_timezone_provider(resolution.intent.task_id)
+                            if self._schedule_timezone_provider
+                            else "UTC"
+                        )
                         quiet = self._quiet_hours_provider() if self._quiet_hours_provider else None
                         goal = next(
                             (s.goal for s in summaries if s.task_id == resolution.intent.task_id),
