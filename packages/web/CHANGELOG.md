@@ -55,7 +55,8 @@ mirrors only the `persona-web`-touching surface.
   pictures and documents. A reload puts it back under the saved messages, unless the saved
   messages show that it arrived after all. `regenerate` and `editAndRerun` run the reply or the
   question that was pressed (`savedTailTarget`), and send nothing when that is no longer the
-  last one; they used to fall back to whatever was.
+  last one; they used to fall back to whatever was. New wording whose turn failed without a
+  word is kept as an unsent message under the old one, which the API shows again.
 - **The chat says why a message was refused (R9-430)**: `useChat` hands over what the request
   threw (`cause`) and whether the conversation was reloaded; `TurnErrorNotice` shows the API's
   own sentence through `readRefusal` (`lib/api/refusal.ts`), with a link to billing on a 402.

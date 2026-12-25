@@ -523,6 +523,12 @@ export function useChat(
           { id: ownId(), role: "user", content: trimmed, unsent },
           { id: ownId(), role: "assistant", content: "", unsent },
         ]);
+      // An edit whose turn failed without a word: the server shows the old message
+      // again, so the new wording goes under it.
+      const keepIfPutBack = (id: string) => {
+        const back = messagesRef.current.find((m) => m.id === id);
+        if (back && back.content !== trimmed) keepWording({ edits: id });
+      };
       const fresh = await reload({ clearTailOutcome: true }).catch(() => null);
       if (ctrl.signal.aborted) return;
       const target =
@@ -577,6 +583,7 @@ export function useChat(
 
       // Whether the stream delivered a frame, so the turn exists server side.
       let opened = false;
+      let failed = false;
       try {
         const jwt = await token();
         for await (const raw of consumeSSE(
@@ -594,6 +601,7 @@ export function useChat(
           opened = true;
           const frame = applyTurnFrame(raw, patch);
           if (frame) {
+            failed = true;
             setFailure({ turnError: frame });
             break;
           }
@@ -601,6 +609,7 @@ export function useChat(
         patch((a) => ({ ...a, streaming: false, working: false }));
         end(ctrl);
         await reload().catch(() => {});
+        if (failed) keepIfPutBack(targetId);
       } catch (e) {
         if ((e as Error)?.name === "AbortError") return;
         end(ctrl);
@@ -617,6 +626,7 @@ export function useChat(
           await reattachRef
             .current(opened ? { reply: asstId } : { about: targetId })
             .catch(() => {});
+        if (opened) keepIfPutBack(targetId);
       } finally {
         if (abortRef.current === ctrl) abortRef.current = null;
       }

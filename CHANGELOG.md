@@ -540,7 +540,8 @@ Per-spec entries are added by the close-out phase of each spec.
 - **A Retry or an Edit that is refused leaves the old answer in place (R9-429).** The API hid
   the old answer before it checked whether a new one could start. With too many answers
   running at once, the refusal left an empty place for good. The old answer is now hidden in
-  the same step that saves the new turn.
+  the same step that saves the new turn. A Retry or an Edit that starts and then fails before
+  its first word, or that a server restart cuts off there, brings the old answer back.
 - **A message that could not be sent stays yours, and Retry on it leaves older answers alone
   (R9-429).** When a chat message did not go through (no connection, no credits left, too many
   requests at once), Retry or Edit under it threw it away and replaced the answer before it,

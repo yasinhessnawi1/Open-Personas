@@ -712,15 +712,7 @@ async def start_chat_turn(
     # this conversation is never blocked by a row the registry itself proves is
     # dead. Ordering is load-bearing: registry-check (above) → heal (here) →
     # the ``open_turn`` INSERT (below) — never the other way round.
-    healed_id = sink.heal_orphaned_running(conversation_id=conversation_id)
-    if healed_id is not None:
-        _log.warning(
-            "chat turn self-heal: conversation {cid} had an orphaned 'running' "
-            "assistant message {mid} with no live in-process turn — healed to "
-            "'interrupted' so the new turn can proceed (R9-022)",
-            cid=conversation_id,
-            mid=healed_id,
-        )
+    _heal_orphan(sink, conversation_id)
 
     # Spec R7 (R7-D-4): reserve the durable per-user long-op slot BEFORE any persist,
     # so an over-cap user gets a clean 429 before a message is written (a post-persist
@@ -964,6 +956,46 @@ def _tail_target(
     return None, None, "not_found"
 
 
+def _heal_orphan(sink: MessagesTurnSink, conversation_id: str) -> str | None:
+    """End a turn whose process died (R9-022). Only once the registry has no live one.
+
+    Returns the healed reply's id, or ``None`` if there was nothing to heal.
+    """
+    healed_id = sink.heal_orphaned_running(conversation_id=conversation_id)
+    if healed_id is not None:
+        _log.warning(
+            "chat turn self-heal: conversation {cid} had an orphaned 'running' "
+            "assistant message {mid} with no live in-process turn: healed to "
+            "'interrupted' so the new turn can proceed (R9-022)",
+            cid=conversation_id,
+            mid=healed_id,
+        )
+    return healed_id
+
+
+def _rerun_target(
+    *, rls_engine: Engine, sink: MessagesTurnSink, conversation_id: str, message_id: str, role: str
+) -> tuple[dict[str, object] | None, dict[str, object] | None, str | None]:
+    """:func:`_tail_target` for a Retry or an Edit, after a dead turn was ended.
+
+    A dead turn that was itself a Retry or an Edit without a word gives back what it had
+    replaced (R9-429). The page still shows its rows, so a Retry or an Edit pressed there
+    is about the old rows, which are the end of the conversation again.
+    """
+    healed_id = _heal_orphan(sink, conversation_id)
+    messages = _all_messages_including_superseded(
+        rls_engine=rls_engine, conversation_id=conversation_id
+    )
+    if healed_id is not None:
+        at = next(i for i, m in enumerate(messages) if m["id"] == healed_id)
+        gone = [m["id"] for m in messages[max(at - 1, 0) : at + 1] if m["superseded_at"]]
+        if message_id in gone:
+            shown = [m for m in messages if m["superseded_at"] is None and m["role"] == role]
+            if shown:
+                message_id = str(shown[-1]["id"])
+    return _tail_target(messages, message_id=message_id, role=role)
+
+
 def replaced_messages(
     messages: list[dict[str, object]], *, message_id: str, role: str
 ) -> list[str]:
@@ -1044,13 +1076,12 @@ async def regenerate_turn(
        NEVER deleted or content-mutated (the additive invariant); a future
        tree/branch-history feature can still read it. A turn refused before it is
        saved (429 at the concurrency cap, a failed loop build) supersedes nothing,
-       so the old answer stays (R9-429).
+       so the old answer stays (R9-429). One that fails later without any text gives
+       it back (:func:`~persona_api.services.chat_turn_sink.undo_replacement`).
 
-    Composes with the R9-022 self-heal for free: if the current tail happens to be
-    an orphaned ``running`` row (a crashed process's leftover — the registry has NO
-    entry for it, so step 1 passes), step 3's :func:`start_chat_turn` heals it to
-    ``interrupted`` (its existing, proven lazy-heal step) before launching the new
-    turn — regenerate never needs its own special case for that.
+    Composes with the R9-022 self-heal: if the current tail happens to be an orphaned
+    ``running`` row (a crashed process's leftover: the registry has NO entry for it, so
+    step 1 passes), :func:`_rerun_target` heals it to ``interrupted`` before step 2.
 
     V1 scope (deliberate — see the module-level note above): the target must be
     the CURRENT tail. No regenerating an older turn (a future tree/branch feature).
@@ -1070,11 +1101,12 @@ async def regenerate_turn(
             context={"conversation_id": conversation_id},
         )
 
-    messages = _all_messages_including_superseded(
-        rls_engine=rls_engine, conversation_id=conversation_id
-    )
-    target, _trailing, reason = _tail_target(
-        messages, message_id=assistant_message_id, role="assistant"
+    target, _trailing, reason = _rerun_target(
+        rls_engine=rls_engine,
+        sink=sink,
+        conversation_id=conversation_id,
+        message_id=assistant_message_id,
+        role="assistant",
     )
     if target is None:
         raise TurnTargetInvalidError(
@@ -1094,7 +1126,7 @@ async def regenerate_turn(
         owner_id=owner_id,
         conversation_id=conversation_id,
         persist_user_message=False,
-        replaces=(assistant_message_id,),
+        replaces=(str(target["id"]),),
         workspace_root=workspace_root,
         max_concurrent_long_ops=max_concurrent_long_ops,
         long_op_instance=long_op_instance,
@@ -1174,10 +1206,13 @@ async def edit_and_rerun_turn(
             context={"conversation_id": conversation_id},
         )
 
-    messages = _all_messages_including_superseded(
-        rls_engine=rls_engine, conversation_id=conversation_id
+    target, trailing_reply, reason = _rerun_target(
+        rls_engine=rls_engine,
+        sink=sink,
+        conversation_id=conversation_id,
+        message_id=user_message_id,
+        role="user",
     )
-    target, trailing_reply, reason = _tail_target(messages, message_id=user_message_id, role="user")
     if target is None:
         raise TurnTargetInvalidError(
             "message is not the conversation's current last user message",
@@ -1188,7 +1223,8 @@ async def edit_and_rerun_turn(
             },
         )
 
-    replaces = [user_message_id]
+    edited_id = str(target["id"])
+    replaces = [edited_id]
     if trailing_reply is not None:
         replaces.append(str(trailing_reply["id"]))
 
@@ -1201,7 +1237,7 @@ async def edit_and_rerun_turn(
         conversation_id=conversation_id,
         user_message=new_content,
         channel=None,
-        edited_from=user_message_id,
+        edited_from=edited_id,
         replaces=tuple(replaces),
         workspace_root=workspace_root,
         max_concurrent_long_ops=max_concurrent_long_ops,

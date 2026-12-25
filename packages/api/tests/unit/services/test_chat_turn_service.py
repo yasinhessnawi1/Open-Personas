@@ -20,6 +20,7 @@ from persona.backends.types import StreamChunk
 from persona.schema.conversation import Conversation
 from persona.schema.tools import ToolCall, ToolResult
 from persona_api.background.chat_turn_worker import ChatTurnRegistry
+from persona_api.background.restart_sweep import reconcile_in_flight_on_startup
 from persona_api.db.community import create_community_schema, ensure_owner, make_community_engine
 from persona_api.db.models import conversations as conversations_t
 from persona_api.db.models import messages as messages_t
@@ -684,8 +685,8 @@ def _shown(engine: Engine) -> list[tuple[object, object]]:
 async def _rerun(
     action: str, engine: Engine, loop_builder: Callable[[str], Awaitable[Any]]
 ) -> ChatTurnHandle:
-    """Regenerate the only answer, or edit the only question from "Oslo" to "Bergen"."""
-    question, answer = (str(r["id"]) for r in _rows(engine))
+    """Regenerate the answer on screen, or edit the question on screen to "Bergen"."""
+    question, answer = (str(r["id"]) for r in _rows(engine) if r["superseded_at"] is None)
     sink = MessagesTurnSink(engine)
     same: dict[str, Any] = {
         "long_op_instance": "api",
@@ -803,3 +804,115 @@ async def test_an_edit_whose_answer_was_just_replaced_changes_nothing(engine: En
 
     assert _shown(engine) == [("user", "Oslo")]
     assert len(_rows(engine)) == 2
+
+
+# -- R9-429: a rerun that fails without a word gives the old answer back ----------
+#
+# The old rows are hidden as the turn opens, before the model is asked. A turn that then
+# failed left an empty reply, and the old answer was gone for good.
+
+
+class _BreaksOffLoop(_ScriptedLoop):
+    async def turn(
+        self,
+        conversation: Conversation,
+        user_message: str,
+        on_event: Callable[[RunEvent], Awaitable[None]] | None = None,
+        **kwargs: object,
+    ) -> AsyncIterator[StreamChunk]:
+        async for chunk in super().turn(conversation, user_message, on_event, **kwargs):
+            yield chunk
+        raise RuntimeError("the model went away")
+
+
+_OLD = [("user", "Oslo"), ("assistant", "reply")]
+
+
+@pytest.mark.parametrize("action", ["regenerate", "edit"])
+@pytest.mark.asyncio
+async def test_a_rerun_that_fails_without_a_word_gives_the_old_answer_back(
+    engine: Engine, action: str
+) -> None:
+    await _one_exchange(engine)
+
+    for _ in range(2):  # a second failure gives back the same answer, not the first failure
+        handle = await _rerun(action, engine, _loop_builder(_RaisingLoop()))
+        events = _parse([f async for f in chat_service.stream_turn(handle)])
+        await handle.task
+
+        assert "error" in [kind for kind, _ in events]
+        assert _shown(engine) == _OLD
+
+
+@pytest.mark.parametrize(("action", "asked"), [("regenerate", "Oslo"), ("edit", "Bergen")])
+@pytest.mark.asyncio
+async def test_a_rerun_that_breaks_off_halfway_keeps_its_text(
+    engine: Engine, action: str, asked: str
+) -> None:
+    await _one_exchange(engine)
+
+    handle = await _rerun(action, engine, _loop_builder(_BreaksOffLoop(["half"])))
+    await handle.task
+
+    assert _shown(engine) == [("user", asked), ("assistant", "half")]
+
+
+def _dead_rerun(engine: Engine, action: str) -> None:
+    """A Retry or an Edit whose process died before the first word."""
+    question, answer = (str(r["id"]) for r in _rows(engine))
+    edit = action == "edit"
+    MessagesTurnSink(engine).open_turn(
+        conversation_id=_CONV,
+        user_message="Trondheim" if edit else "Oslo",
+        channel=None,
+        images=None,
+        persist_user_message=edit,
+        edited_from=question if edit else None,
+        replaces=(question, answer) if edit else (answer,),
+    )
+    assert _shown(engine) != _OLD
+
+
+@pytest.mark.parametrize("action", ["regenerate", "edit"])
+@pytest.mark.asyncio
+async def test_the_restart_sweep_gives_the_old_answer_back(engine: Engine, action: str) -> None:
+    await _one_exchange(engine)
+    _dead_rerun(engine, action)
+
+    counts = reconcile_in_flight_on_startup(engine=engine, long_op_instance="api")
+
+    assert counts["messages"] == 1
+    assert _shown(engine) == _OLD
+
+
+@pytest.mark.parametrize(("action", "asked"), [("regenerate", "Oslo"), ("edit", "Bergen")])
+@pytest.mark.asyncio
+async def test_a_retry_or_edit_pressed_on_a_dead_rerun_is_about_the_old_rows(
+    engine: Engine, action: str, asked: str
+) -> None:
+    await _one_exchange(engine)
+    _dead_rerun(engine, action)
+    loop = _ReadingLoop(["new reply"])
+
+    handle = await _rerun(action, engine, _loop_builder(loop))
+    await handle.task
+
+    assert loop.read == [asked]
+    assert _shown(engine) == [("user", asked), ("assistant", "new reply")]
+
+
+def test_a_dead_rerun_that_was_replaced_since_changes_nothing(engine: Engine) -> None:
+    """The help text for a person in crisis can take a running rerun's place (R9-403)."""
+    sink = MessagesTurnSink(engine)
+    same: dict[str, Any] = {"conversation_id": _CONV, "channel": None, "images": None}
+    old = sink.open_turn(user_message="Oslo", reply="reply", **same)
+    running = sink.open_turn(
+        user_message="Oslo", persist_user_message=False, replaces=(old,), **same
+    )
+    sink.open_turn(
+        user_message="Oslo", persist_user_message=False, replaces=(running,), reply="help", **same
+    )
+
+    sink.heal_orphaned_running(conversation_id=_CONV)
+
+    assert _shown(engine) == [("user", "Oslo"), ("assistant", "help")]

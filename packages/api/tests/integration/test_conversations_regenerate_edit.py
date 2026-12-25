@@ -24,6 +24,7 @@ from persona.schema.conversation import Conversation, ConversationMessage
 from persona_api.app import create_app
 from persona_api.auth import AuthenticatedUser
 from persona_api.background.chat_turn_worker import ChatTurnHandle, ChatTurnRegistry
+from persona_api.background.restart_sweep import reconcile_in_flight_on_startup
 from persona_api.config import APIConfig
 from persona_api.errors import TurnAlreadyActiveError
 from persona_api.middleware.rls_context import make_rls_engine
@@ -60,7 +61,10 @@ class _RecordingLoop:
     hidden from the listing). ``reply`` is a public, reassignable attribute so a
     test can make each successive turn (send / regenerate / edit) produce a
     DISTINCT reply, to tell "the old one" apart from "the new one" unambiguously.
+    With ``fails`` set the model gives no answer at all.
     """
+
+    fails = False
 
     def __init__(self, reply: str = "Hello there!") -> None:
         self.reply = reply
@@ -87,6 +91,8 @@ class _RecordingLoop:
         conversation.messages.append(
             ConversationMessage(role="user", content=user_message, created_at=now)
         )
+        if self.fails:
+            raise RuntimeError("no model answered")
         reply = self.reply
         yield StreamChunk(delta=reply[:5], is_final=False)
         yield StreamChunk(delta=reply[5:], is_final=False)
@@ -418,6 +424,64 @@ def test_regenerate_composes_with_r9_022_heal_orphaned_running_row(
     # The orphan's own (empty, never-streamed) content never entered context —
     # only the healthy prior exchange did.
     assert last_call_history == ["q1", "Answer 1"]
+
+
+# -- R9-429: a rerun that ends without a word gives the old rows back -------------
+
+
+def _rows_of(conv_id: str) -> list[tuple[str, bool]]:
+    """Every saved message in order: its text, and whether it is hidden."""
+    su = make_rls_engine(os.environ["DATABASE_URL"])
+    with su.begin() as conn:
+        rows = conn.execute(
+            text(
+                "SELECT content, superseded_at IS NOT NULL FROM messages "
+                "WHERE conversation_id = :c ORDER BY created_at"
+            ),
+            {"c": conv_id},
+        ).all()
+    su.dispose()
+    return [(str(content), bool(hidden)) for content, hidden in rows]
+
+
+@pytest.mark.parametrize("action", ["regenerate", "edit"])
+@pytest.mark.parametrize("end", ["the model fails", "the process dies"])
+def test_a_rerun_without_a_word_gives_the_old_rows_back(
+    client: tuple[TestClient, str, str, _RecordingLoop], action: str, end: str
+) -> None:
+    c, uid, persona_id, loop = client
+    conv_id = _new_conversation(c, uid, persona_id)
+    url = f"/v1/conversations/{conv_id}/messages"
+    loop.reply = "Answer 1"
+    c.post(url, json={"content": "q1"}, headers=_auth(uid))
+    shown = c.get(f"/v1/conversations/{conv_id}", headers=_auth(uid)).json()["messages"]
+    question, answer = (str(m["id"]) for m in shown)
+    edit = action == "edit"
+
+    if end == "the model fails":
+        loop.fails = True
+        failed = (
+            c.patch(f"{url}/{question}/edit", json={"content": "q2"}, headers=_auth(uid))
+            if edit
+            else c.post(f"{url}/{answer}/regenerate", headers=_auth(uid))
+        )
+        assert _read_sse(failed.text)[-1][0] == "error"
+    else:
+        su = make_rls_engine(os.environ["DATABASE_URL"])
+        MessagesTurnSink(su).open_turn(
+            conversation_id=conv_id,
+            user_message="q2",
+            channel=None,
+            images=None,
+            persist_user_message=edit,
+            edited_from=question if edit else None,
+            replaces=(question, answer) if edit else (answer,),
+        )
+        reconcile_in_flight_on_startup(engine=su, long_op_instance="another-api")
+        su.dispose()
+
+    hidden = [("q2", True), ("", True)] if edit else [("", True)]
+    assert _rows_of(conv_id) == [("q1", False), ("Answer 1", False), *hidden]
 
 
 # -- Edit -----------------------------------------------------------------------

@@ -37,7 +37,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
-from sqlalchemy import insert, update
+from sqlalchemy import and_, insert, or_, select, update
 
 from persona_api.db.models import conversations as conversations_t
 from persona_api.db.models import messages as messages_t
@@ -46,11 +46,51 @@ from persona_api.services.message_metadata import channel_payload_for_metadata
 
 if TYPE_CHECKING:
     from persona.schema.conversation import Conversation
-    from sqlalchemy import Engine
+    from sqlalchemy import Connection, Engine
 
     from persona_api.schemas import ChannelContext, ImageRef
 
-__all__ = ["MessagesTurnSink"]
+__all__ = ["MessagesTurnSink", "undo_replacement"]
+
+
+def undo_replacement(conn: Connection, *, message_id: str) -> None:
+    """Bring back what a turn replaced, after it ended without any text (R9-429).
+
+    A Retry or an Edit hides the old rows as it opens, before the model is asked. If the
+    turn then fails without a word, there is nothing in their place. The old rows are shown
+    again, and the failed reply is hidden with the edited message it was for. Does nothing
+    for a turn that replaced nothing, or one that was itself replaced since.
+
+    ``open_turn`` stamps all of its rows with one time, and that names them here: the old
+    rows by ``superseded_at``, the edited message by ``created_at``, the reply one
+    microsecond later.
+
+    Args:
+        conn: The transaction that ends the turn, so nobody sees half of this.
+        message_id: The failed reply.
+    """
+    failed = conn.execute(
+        select(
+            messages_t.c.conversation_id, messages_t.c.created_at, messages_t.c.superseded_at
+        ).where(messages_t.c.id == message_id)
+    ).first()
+    if failed is None or failed.superseded_at is not None:
+        return
+    opened_at = failed.created_at - timedelta(microseconds=1)
+    here = messages_t.c.conversation_id == failed.conversation_id
+    back = conn.execute(
+        update(messages_t)
+        .where(here, messages_t.c.superseded_at == opened_at)
+        .values(superseded_at=None)
+    )
+    if not back.rowcount:
+        return
+    edited = and_(messages_t.c.role == "user", messages_t.c.created_at == opened_at)
+    conn.execute(
+        update(messages_t)
+        .where(here, or_(messages_t.c.id == message_id, edited))
+        .values(superseded_at=datetime.now(UTC))
+    )
 
 
 class MessagesTurnSink:
@@ -102,7 +142,8 @@ class MessagesTurnSink:
           ``superseded_at`` (migration 047): never deleted or changed, but left out by
           every reader that filters ``superseded_at IS NULL`` (the model prompt, the web
           listing, the list preview). R9-429: this happens in the transaction that opens
-          the turn, so the old answer is hidden only when a new one is on its way.
+          the turn, so the old answer is hidden only when a new one is on its way. A turn
+          that ends without any text gives it back (:func:`undo_replacement`).
 
         ``reply`` is the whole answer when no turn will run: the help text for a person in
         crisis (R9-403). The assistant row is then ``complete`` from the start, so it never
@@ -194,7 +235,8 @@ class MessagesTurnSink:
         ``finalize(status="interrupted", ...)`` would have written had the
         worker reached its terminal write, using whatever the last checkpoint
         left behind (there is no in-memory buffer left to finalize with — the
-        process that held it is gone).
+        process that held it is gone). An orphan without any text gives back what it
+        replaced, as in ``finalize`` (:func:`undo_replacement`).
 
         A no-op (returns ``None``) when there is no ``running`` row for this
         conversation — the overwhelmingly common case, since a healthy
@@ -218,10 +260,12 @@ class MessagesTurnSink:
                     messages_t.c.streaming_status == "running",
                 )
                 .values(streaming_status="interrupted")
-                .returning(messages_t.c.id)
+                .returning(messages_t.c.id, messages_t.c.content)
             )
             row = result.first()
-        return str(row[0]) if row is not None else None
+            if row is not None and not row.content.strip():
+                undo_replacement(conn, message_id=row.id)
+        return str(row.id) if row is not None else None
 
     def append_user_message(self, *, conversation_id: str, content: str) -> None:
         """Persist a single user message — no assistant row (Spec A6 chat-twin approval reply).
@@ -280,7 +324,8 @@ class MessagesTurnSink:
         conversation compaction state (the loop mutated ``conversation`` in
         place). The non-complete states keep the partial ``content`` + mark the
         row terminal but do NOT touch conversation state (the turn did not finish
-        cleanly). No billing here — the deduct rides this path in T2b
+        cleanly). One without any text gives back the messages the turn replaced
+        (:func:`undo_replacement`). No billing here: the deduct rides this path in T2b
         (D-P1-billing-contract).
 
         A ``complete`` finalize also persists the final assistant message's runtime
@@ -306,6 +351,8 @@ class MessagesTurnSink:
             conn.execute(
                 update(messages_t).where(messages_t.c.id == assistant_message_id).values(**values)
             )
+            if status != "complete" and not content.strip():
+                undo_replacement(conn, message_id=assistant_message_id)
             if status == "complete":
                 conn.execute(
                     update(conversations_t)
