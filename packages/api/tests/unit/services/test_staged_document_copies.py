@@ -119,6 +119,33 @@ def test_removing_a_conversation_keeps_files_that_are_not_its_documents(tmp_path
     assert _persona_files(tmp_path) == {"letter.md", "conv_a/notes.md", "conv_b/letter.md"}
 
 
+@pytest.mark.parametrize("whole_conversation", [False, True])
+@pytest.mark.parametrize(
+    ("content", "sidecar", "stays"),
+    [(b"private", False, False), (b"private, edited", False, True), (b"private", True, True)],
+    ids=["the same file", "another file", "a file listed as somebody's own"],
+)
+def test_the_copy_of_an_earlier_version_goes_only_when_it_is_the_document(
+    tmp_path: Path, content: bytes, sidecar: bool, stays: bool, whole_conversation: bool
+) -> None:
+    doc_ref = _attach_and_take_a_turn(tmp_path, "conv_a", "letter.md", b"private")
+    uploads = tmp_path / _OWNER / _PERSONA / "uploads"
+    (uploads / "letter.md").write_bytes(content)
+    (uploads / "unrelated.md").write_bytes(b"private")
+    if sidecar:
+        (uploads / "letter.md.f5.json").write_text("{}")
+
+    scope = {**_scope(tmp_path, "conv_a"), "document_store": _STORE, "workspace_root": tmp_path}
+    if whole_conversation:
+        document_service.remove_all_for_conversation(**scope)
+    else:
+        document_service.remove_document(**scope, doc_ref=doc_ref)
+
+    kept = {"letter.md"} if stays else set()
+    kept |= {"letter.md.f5.json"} if sidecar else set()
+    assert _persona_files(tmp_path) == {"unrelated.md", *kept}
+
+
 def test_removing_a_document_that_was_never_staged_is_fine(tmp_path: Path) -> None:
     ref = document_service.upload(
         **_scope(tmp_path, "conv_a"),

@@ -77,6 +77,8 @@ from persona.logging import get_logger
 from persona.schema.content import ImageContent
 from persona.tools._sandbox import (
     delete_regular_file_nofollow,
+    is_regular_file_nofollow,
+    read_nofollow_bytes,
     require_path_segment,
     resolve_sandbox_path,
 )
@@ -734,7 +736,8 @@ def _remove_staged_copies(
     """Delete the file tools' copies of a conversation's documents (or of ``doc_ref`` only).
 
     Only the exact paths staging writes are deleted, never the folder: the persona can
-    keep its own files beside them. Runs BEFORE the documents are removed, because their
+    keep its own files beside them. The copy an earlier version staged is deleted too
+    (:func:`_older_copy`). Runs BEFORE the documents are removed, because their
     sidecars hold the names, so a failure here can be retried.
 
     Raises:
@@ -757,6 +760,39 @@ def _remove_staged_copies(
         except SandboxViolationError:
             continue  # a name the staging refused too, so there is no copy
         _delete_copy(target, root=root)
+        older = _older_copy(
+            root,
+            ref.filename,
+            read_document_bytes(
+                file_storage=file_storage,
+                owner_id=owner_id,
+                persona_id=persona_id,
+                conversation_id=conversation_id,
+                doc_ref=ref.doc_ref,
+            ),
+        )
+        if older is not None:
+            _delete_copy(older, root=root)
+
+
+def _older_copy(root: Path, filename: str, original: bytes | None) -> Path | None:
+    """The copy of a document at ``uploads/<name>``, where earlier versions staged it.
+
+    All conversations shared that folder, and the person's and the persona's files are in it
+    too. So only a file with exactly the document's bytes is the copy, and only without an
+    ``.f5.json`` sidecar: staging wrote none, and a file listed as somebody's own has one.
+    """
+    name = upload_name(filename)
+    if name is None or original is None:
+        return None
+    try:
+        target = resolve_sandbox_path(root, f"uploads/{name}")
+        sidecar = resolve_sandbox_path(root, f"uploads/{name}{SIDECAR_SUFFIX}")
+    except SandboxViolationError:
+        return None
+    if sidecar.exists() or not is_regular_file_nofollow(target, root=root):
+        return None
+    return target if read_nofollow_bytes(target, root=root) == original else None
 
 
 def _delete_copy(target: Path, *, root: Path) -> None:

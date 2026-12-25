@@ -369,7 +369,8 @@ Per-spec entries are added by the close-out phase of each spec.
 - **Deleting a document or a chat also deletes the copy the persona's file tools read.** The
   copy now lives in a folder of its own chat, so two chats with a file of the same name no
   longer share one, and the persona is told that folder. Files that you or the persona put in
-  the workspace stay. Copies made before this version are not removed.
+  the workspace stay. A copy that an earlier version made goes with its document when it is
+  still exactly the same file.
 - **A delete no longer reports success while the file tools' copy is still there.** On Windows a
   copy that another program has open cannot be removed. The delete now fails before anything
   else is gone, so close the file and delete again.
