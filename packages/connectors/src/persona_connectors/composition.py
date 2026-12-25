@@ -581,6 +581,7 @@ def build_reply_runner(
                     owner_id=request.owner_id,
                     conversation_id=request.conversation_id,
                     reply=request.text,
+                    shows_newest=True,
                 )
                 if answered is not None:
                     return answer_in_words(answered)

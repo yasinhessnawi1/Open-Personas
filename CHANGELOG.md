@@ -452,14 +452,15 @@ Per-spec entries are added by the close-out phase of each spec.
   a person who sounds in distress gets the persona's own careful answer. A "kms" that
   clearly means kilometres or AWS KMS no longer brings up the crisis help text.
 - **Only a clear answer to the question decides an approval in chat (R9-405).** When a persona
-  asks for a yes, the reply counts only right after that question, and only when the whole
-  message is a decision. Before, "ok thanks" about something else could carry out the action,
-  and two ordinary questions could refuse it. Anything else is now an ordinary message and the
-  approval stays open. A yes with a condition, a time or anything else behind it is asked
-  again. When more than one approval waits in a chat, a yes or no there does nothing: the
-  persona names them, and you answer each one on the Approvals page. When an answer is unclear,
-  the persona's "Just to be sure" shows at once instead of after a reload, and on SQLite the
-  answer to it no longer fails.
+  asks for a yes, only a plain yes that stands alone runs the action, such as "yes", "go ahead",
+  "ja" or "ja, gjør det". "ok", "yes, tomorrow" or a yes with a signature under it is asked once
+  more. Before, "ok thanks" about something else could carry out the action, and two ordinary
+  questions could refuse it; ordinary messages now leave the approval open. The question must be
+  the last thing you were shown in that chat. When more than one approval is open, in any chat,
+  a yes or no in a chat does nothing: the persona names them, and you answer on the Approvals
+  page. The persona's "Just to be sure" now shows at once instead of after a reload, and on
+  SQLite the answer to it no longer fails. A client of the API sends `last_message_id` with a
+  message, the last message of the persona it shows; without it a yes is asked again.
 - **You can answer an approval in the chat it was asked in (R9-406).** A task from the calendar
   or the New task dialog asks in a new chat, and a yes there did nothing. It now counts, also
   after a reminder. A yes or no works in Telegram and the other connected chat apps too, and

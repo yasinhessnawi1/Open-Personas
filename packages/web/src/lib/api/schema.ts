@@ -5609,6 +5609,10 @@ export interface components {
      *     the API's ``_request_422`` handler in :mod:`persona_api.errors` (a custom
      *     ``field_validator`` would attach a raw :class:`ValueError` to ``ctx`` and
      *     break the response body's ``json.dumps``).
+     *
+     *     ``last_message_id`` is the last message of the persona on the page. A yes or no
+     *     decides an approval only when that is the question (R9-405). Without it the
+     *     persona asks again.
      */
     PostMessageRequest: {
       /** Content */
@@ -5616,6 +5620,8 @@ export interface components {
       channel?: components["schemas"]["ChannelContext"] | null;
       /** Images */
       images?: components["schemas"]["ImageRef"][] | null;
+      /** Last Message Id */
+      last_message_id?: string | null;
     };
     /**
      * RecurrenceKind

@@ -28,6 +28,13 @@ mirrors only the `persona-web`-touching surface.
 - Nav is **availability-gated**; a distinct "Memory isn't available here" state where no graph
   store exists (vs the "no memories yet" invite). New deps: `graphology`, `-layout-forceatlas2`,
   `-communities-louvain`. Dev harness at `scratch/memory` (NODE_ENV-guarded).
+
+### Fixed
+
+- **A yes in the chat counts only for a question the page has shown (R9-405).** Every message
+  now names the last message of the persona on the page. If a question arrived unseen, the
+  persona asks it again and the page shows it.
+
 ### Notification Coverage Completion (Spec P6)
 
 - **Deep-link foundation**: `useNotify()`'s `NotifyOptions`/`NotificationEntry` gain

@@ -197,6 +197,11 @@ def _connector_platform_of(rls_engine: Engine, conversation_id: str) -> str | No
     return platform if isinstance(platform, str) else None
 
 
+def is_mail_conversation(rls_engine: Engine, conversation_id: str) -> bool:
+    """Whether this conversation is held by email, where a reply often has a signature under it."""
+    return _connector_platform_of(rls_engine, conversation_id) == "email"
+
+
 def make_origination_channel_resolver(
     *, rls_engine: Engine, registered: Collection[str]
 ) -> Callable[[OriginatedMessage], str | None]:

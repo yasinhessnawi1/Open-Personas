@@ -205,6 +205,11 @@ class Chat:
         url = f"/v1/conversations/{self.conversation_id}/messages"
         return self.client.post(url, json={"content": text, **more})
 
+    def answer(self, text: str) -> Response:
+        """A message from a page that shows the whole chat, as the web sends it."""
+        shown = [m["id"] for m in self.messages() if m["role"] == "assistant"]
+        return self.send(text, last_message_id=shown[-1] if shown else None)
+
     def retry(self, reply_id: str) -> Response:
         url = f"/v1/conversations/{self.conversation_id}/messages/{reply_id}/regenerate"
         return self.client.post(url)

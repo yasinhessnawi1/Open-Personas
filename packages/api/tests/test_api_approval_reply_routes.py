@@ -67,7 +67,11 @@ def persona_id(client: TestClient) -> str:
 
 @pytest.fixture
 def chat(client: TestClient, persona_id: str, monkeypatch: pytest.MonkeyPatch) -> Chat:
-    return Chat.open(client, persona_id, Loop(_ENCODER), monkeypatch)
+    """A new chat. Questions the test before left open are closed: they belong to one person."""
+    opened = Chat.open(client, persona_id, Loop(_ENCODER), monkeypatch)
+    with opened.state.rls_engine.begin() as conn:
+        conn.execute(update(proposals_t).values(status="expired"))
+    return opened
 
 
 class _Action:
@@ -113,14 +117,14 @@ def _owner(chat: Chat, proposal_id: str) -> str:
 # -- an answer ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("reply", ["yes", "Yes, go ahead!", "ok thanks", "ja"])
+@pytest.mark.parametrize("reply", ["yes", "Yes, go ahead!", "yes please", "ja"])
 def test_a_yes_right_after_the_question_runs_the_action(
     chat: Chat, persona_id: str, action: _Action, reply: str
 ) -> None:
     proposal_id = ask_approval(chat, persona_id)
     assert chat.shown() == [("assistant", _QUESTION)]
 
-    answer = chat.send(reply)
+    answer = chat.answer(reply)
 
     assert action.done == [("send_email", {"to": "kari@example.com"})]
     assert _record(chat, proposal_id) == (ProposalStatus.CONSUMED, [reply])
@@ -136,27 +140,38 @@ def test_a_no_right_after_the_question_refuses_it(
 ) -> None:
     proposal_id = ask_approval(chat, persona_id)
 
-    [(_event, data)] = frames(chat.send(reply))
+    [(_event, data)] = frames(chat.answer(reply))
 
     assert data["outcome"] == "deny"
     assert action.done == []
     assert _record(chat, proposal_id) == (ProposalStatus.DENIED, [reply])
 
 
-@pytest.mark.parametrize("reply", ["No, wait", "yes, tomorrow", "yes but change the subject"])
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "No, wait",
+        "yes, tomorrow",
+        "yes but change the subject",
+        "ok thanks",
+        "Yes\n\nBest regards,\nKari",
+    ],
+)
 def test_an_unclear_decision_is_asked_once_more_and_the_person_sees_it(
     chat: Chat, persona_id: str, action: _Action, reply: str
 ) -> None:
     proposal_id = ask_approval(chat, persona_id)
 
-    asked_again = chat.send(reply)
+    asked_again = chat.answer(reply)
 
     # In the answer itself, and saved: the page need not load the chat again to show it.
     assert said(asked_again) == _ASKED_AGAIN
     assert chat.shown()[-1] == ("assistant", _ASKED_AGAIN)
+    # The page sends this id with the next message.
+    assert frames(asked_again)[-1][1]["message_id"] == chat.messages()[-1]["id"]
     assert _record(chat, proposal_id) == (ProposalStatus.PENDING, [reply])
 
-    chat.send("yes")
+    chat.answer("yes")
 
     assert len(action.done) == 1
     assert _record(chat, proposal_id) == (ProposalStatus.CONSUMED, [reply, "yes"])
@@ -183,8 +198,8 @@ def test_a_message_right_after_the_question_that_is_no_decision(
 ) -> None:
     proposal_id = ask_approval(chat, persona_id)
 
-    assert said(chat.send(message)) == SOUP
-    assert said(chat.send(message)) == SOUP
+    assert said(chat.answer(message)) == SOUP
+    assert said(chat.answer(message)) == SOUP
 
     assert chat.loop.asked == [message, message]
     assert action.done == []
@@ -197,10 +212,10 @@ def test_a_yes_or_no_to_something_else_leaves_the_question_open(
 ) -> None:
     """The persona has said something since. The reply is about that."""
     proposal_id = ask_approval(chat, persona_id)
-    assert said(chat.send("What is a good soup for a cold day?")) == SOUP
+    assert said(chat.answer("What is a good soup for a cold day?")) == SOUP
 
-    assert said(chat.send(message)) == SOUP
-    assert said(chat.send(message)) == SOUP
+    assert said(chat.answer(message)) == SOUP
+    assert said(chat.answer(message)) == SOUP
 
     assert action.done == []
     assert _record(chat, proposal_id) == (ProposalStatus.PENDING, [])
@@ -223,9 +238,9 @@ def test_an_ordinary_message_after_the_second_question_is_no_refusal(
     chat: Chat, persona_id: str, action: _Action
 ) -> None:
     proposal_id = ask_approval(chat, persona_id)
-    assert said(chat.send("no, wait")) == _ASKED_AGAIN
+    assert said(chat.answer("no, wait")) == _ASKED_AGAIN
 
-    assert said(chat.send("What does the email say?")) == SOUP
+    assert said(chat.answer("What does the email say?")) == SOUP
 
     assert action.done == []
     assert _record(chat, proposal_id) == (ProposalStatus.PENDING, ["no, wait"])
@@ -234,7 +249,7 @@ def test_an_ordinary_message_after_the_second_question_is_no_refusal(
 # -- which one was asked -----------------------------------------------------------------
 
 
-_WHICH_ONE = "I can't tell which one you mean"
+_WHICH_ONE = "I can't tell what your answer is about"
 
 
 @pytest.mark.parametrize("reply", ["yes", "no", "yes, tomorrow"])
@@ -245,7 +260,7 @@ def test_with_two_open_questions_a_yes_or_no_does_nothing_and_the_persona_asks(
     """The newest question saved need not be the one the person has read."""
     waiting = [ask_approval(chat, persona_id), ask_approval(chat, persona_id, do=newer)]
 
-    answer = said(chat.send(reply))
+    answer = said(chat.answer(reply))
 
     assert _WHICH_ONE in answer
     assert "send the email to Kari" in answer
@@ -272,7 +287,7 @@ def test_a_yes_to_a_reminder_of_the_older_question_does_nothing_either(
     store = ApprovalStore(chat.state.rls_engine)
     asyncio.run(approval_notifier(chat).remind(store.get_proposal(_owner(chat, first), first)))
 
-    assert _WHICH_ONE in said(chat.send("yes"))
+    assert _WHICH_ONE in said(chat.answer("yes"))
 
     assert action.done == []
     assert [_record(chat, p) for p in (first, second)] == [(ProposalStatus.PENDING, [])] * 2
@@ -294,7 +309,7 @@ def test_when_the_other_one_is_answered_elsewhere_a_yes_to_the_reminder_counts(
     )
     asyncio.run(approval_notifier(chat).remind(store.get_proposal(owner_id, first)))
 
-    chat.send("yes")
+    chat.answer("yes")
 
     assert len(action.done) == 1
     assert _record(chat, first) == (ProposalStatus.CONSUMED, ["yes"])
@@ -312,7 +327,7 @@ def test_a_reply_that_begins_like_the_question_is_not_the_question(
         reply=f"{_QUESTION} Shall I tell you about soup first?",
     )
 
-    assert said(chat.send("yes")) == SOUP
+    assert said(chat.answer("yes")) == SOUP
 
     assert action.done == []
     assert _record(chat, proposal_id) == (ProposalStatus.PENDING, [])
@@ -330,12 +345,12 @@ def test_a_yes_to_a_question_without_an_id_is_asked_once_more(
     proposal_id = ask_approval(chat, persona_id)
     _forget_the_messages(chat)
 
-    assert said(chat.send("yes")) == _ASKED_AGAIN
+    assert said(chat.answer("yes")) == _ASKED_AGAIN
     assert action.done == []
     assert _record(chat, proposal_id) == (ProposalStatus.PENDING, [])
     assert chat.shown()[1:] == [("user", "yes"), ("assistant", _ASKED_AGAIN)]
 
-    chat.send("yes")
+    chat.answer("yes")
     assert len(action.done) == 1
     assert _record(chat, proposal_id) == (ProposalStatus.CONSUMED, ["yes"])
 
@@ -355,19 +370,64 @@ def test_a_question_and_its_id_are_saved_together_or_not_at_all(
     assert action.done == []
 
 
+def test_a_yes_from_a_page_that_has_not_shown_the_question_is_asked_once_more(
+    chat: Chat, persona_id: str, action: _Action
+) -> None:
+    """The question arrived while the page showed something older."""
+    _user_id, older = chat.seed("What is a good soup?")
+    proposal_id = ask_approval(chat, persona_id)
+
+    asked = chat.send("yes", last_message_id=older)
+
+    assert said(asked) == _ASKED_AGAIN
+    assert action.done == []
+    assert _record(chat, proposal_id) == (ProposalStatus.PENDING, [])
+
+    chat.send("yes", last_message_id=frames(asked)[-1][1]["message_id"])
+
+    assert len(action.done) == 1
+    assert _record(chat, proposal_id) == (ProposalStatus.CONSUMED, ["yes"])
+
+
+def test_a_yes_from_a_client_that_does_not_say_what_it_shows_is_asked_again(
+    chat: Chat, persona_id: str, action: _Action
+) -> None:
+    proposal_id = ask_approval(chat, persona_id)
+
+    assert said(chat.send("yes")) == _ASKED_AGAIN
+    assert said(chat.send("yes")) == _ASKED_AGAIN
+
+    assert action.done == []
+    assert _record(chat, proposal_id) == (ProposalStatus.PENDING, [])
+
+
+def test_an_open_question_in_another_chat_makes_a_yes_unsure(
+    chat: Chat, persona_id: str, action: _Action
+) -> None:
+    _new_chat, elsewhere = _chat_it_was_asked_in(chat, persona_id, do="Send the invoice to Ola")
+    here = ask_approval(chat, persona_id)
+
+    answer = said(chat.answer("yes"))
+
+    assert _WHICH_ONE in answer
+    assert "send the invoice to Ola" in answer
+    assert action.done == []
+    assert [_record(chat, p) for p in (elsewhere, here)] == [(ProposalStatus.PENDING, [])] * 2
+
+
 # -- a yes in more words -----------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
     "reply",
-    ["ja, gjør det", "ja gjerne", "yes, of course", "Sigrid, yes", "Ja\n\nMvh\nKari Nordmann"],
+    ["ja, gjør det", "ja gjerne", "yes, of course", "Sigrid, yes"],
 )
 def test_a_clear_yes_in_more_words_runs_the_action(
     chat: Chat, persona_id: str, action: _Action, reply: str
 ) -> None:
     proposal_id = ask_approval(chat, persona_id)
 
-    chat.send(reply)
+    chat.answer(reply)
 
     assert len(action.done) == 1
     assert _record(chat, proposal_id) == (ProposalStatus.CONSUMED, [reply])
@@ -376,8 +436,8 @@ def test_a_clear_yes_in_more_words_runs_the_action(
 def test_a_second_unclear_yes_is_no_refusal(chat: Chat, persona_id: str, action: _Action) -> None:
     proposal_id = ask_approval(chat, persona_id)
 
-    assert said(chat.send("yes, tomorrow")) == _ASKED_AGAIN
-    assert said(chat.send("yes, on Monday")) == _ASKED_AGAIN
+    assert said(chat.answer("yes, tomorrow")) == _ASKED_AGAIN
+    assert said(chat.answer("yes, on Monday")) == _ASKED_AGAIN
 
     assert action.done == []
     status, _replies = _record(chat, proposal_id)
@@ -387,9 +447,11 @@ def test_a_second_unclear_yes_is_no_refusal(chat: Chat, persona_id: str, action:
 # -- where it was asked (R9-406) ---------------------------------------------------------
 
 
-def _chat_it_was_asked_in(chat: Chat, persona_id: str) -> tuple[Chat, str]:
+def _chat_it_was_asked_in(
+    chat: Chat, persona_id: str, *, do: str = "Send the email to Kari"
+) -> tuple[Chat, str]:
     """A task from the calendar asks for a yes. Its question opens a chat of its own."""
-    proposal_id = ask_approval(chat, persona_id, linked=False)
+    proposal_id = ask_approval(chat, persona_id, do=do, linked=False)
     asked_in = ApprovalStore(chat.state.rls_engine).asked_in(_owner(chat, proposal_id), proposal_id)
     assert asked_in not in (None, chat.conversation_id)
     return Chat(chat.client, str(asked_in), chat.loop), proposal_id
@@ -401,11 +463,11 @@ def test_a_yes_works_in_the_new_chat_a_calendar_task_asked_in(
     new_chat, proposal_id = _chat_it_was_asked_in(chat, persona_id)
     assert new_chat.shown() == [("assistant", _QUESTION)]
 
-    new_chat.send("yes")
+    new_chat.answer("yes")
 
     assert len(action.done) == 1
     assert _record(chat, proposal_id) == (ProposalStatus.CONSUMED, ["yes"])
-    assert said(new_chat.send("yes")) == SOUP  # nothing left to answer
+    assert said(new_chat.answer("yes")) == SOUP  # nothing left to answer
     assert len(action.done) == 1
 
 
@@ -413,7 +475,7 @@ def test_a_yes_works_in_the_new_chat_a_calendar_task_asked_in(
 def test_a_yes_in_another_chat_is_no_answer(chat: Chat, persona_id: str) -> None:
     _new_chat, proposal_id = _chat_it_was_asked_in(chat, persona_id)
 
-    assert said(chat.send("yes")) == SOUP
+    assert said(chat.answer("yes")) == SOUP
 
     assert _record(chat, proposal_id) == (ProposalStatus.PENDING, [])
 
@@ -422,7 +484,7 @@ def test_a_yes_in_another_chat_is_no_answer(chat: Chat, persona_id: str) -> None
 def test_the_second_question_comes_in_the_same_new_chat(chat: Chat, persona_id: str) -> None:
     new_chat, _proposal_id = _chat_it_was_asked_in(chat, persona_id)
 
-    new_chat.send("no, wait")
+    new_chat.answer("no, wait")
 
     assert [text for _role, text in new_chat.shown()] == [_QUESTION, "no, wait", _ASKED_AGAIN]
 

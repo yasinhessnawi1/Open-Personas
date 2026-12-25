@@ -127,6 +127,11 @@ export type MessageEvent =
  */
 export interface MessageElementView {
   id: string;
+  /**
+   * R9-405: the saved id of a reply streamed on this page, whose `id` is the page's own. Set
+   * for a question the persona asks back about an approval; the next message names it.
+   */
+  savedId?: string;
   role: string;
   content: string;
   tier?: string;

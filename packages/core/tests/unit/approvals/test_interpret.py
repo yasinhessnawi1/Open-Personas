@@ -153,7 +153,7 @@ class TestLexiconNorwegianEnglish:
 
     @pytest.mark.parametrize(
         "reply",
-        ["yes", "Yes.", "ok", "approve", "send it", "go ahead", "ja", "ja!", "godkjenn", "greit"],
+        ["yes", "Yes.", "approve", "go ahead", "ja", "ja!", "godkjenn"],
     )
     async def test_bare_affirmations_approve(
         self, interp: LexiconReplyInterpreter, reply: str
@@ -179,6 +179,9 @@ class TestLexiconNorwegianEnglish:
             "hmm not sure",
             "kanskje",
             "why are you even asking me this",
+            "ok",
+            "send it",
+            "greit",
             "",
             "   ",
         ],

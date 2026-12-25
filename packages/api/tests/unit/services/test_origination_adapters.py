@@ -204,6 +204,16 @@ def test_every_approval_line_says_how_to_answer_it() -> None:
         )
 
 
+def test_a_question_by_mail_says_that_the_yes_must_stand_alone() -> None:
+    """A mail program puts a signature under it, and then the yes is asked again (R9-405)."""
+    proposal = _proposal()
+    for kind in ("ask", "reconfirm", "clarify", "remind"):
+        line = render_approval_message(kind, proposal, by_mail=True)
+        assert "write only yes or no, with no signature under it" in line
+        assert "Approvals page" in line
+        assert "signature" not in render_approval_message(kind, proposal)
+
+
 @pytest.mark.asyncio
 async def test_no_delivery_text_claims_the_person_will_see_it() -> None:
     """Saved is a claim about our records. Seen is a claim about someone's attention.

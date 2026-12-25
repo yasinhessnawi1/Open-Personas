@@ -309,6 +309,7 @@ def test_a_proposal_belongs_to_the_conversation_it_was_asked_in(
     assert [p.proposal_id for p in found] == ["p1"]
     assert store.asked_in("user_b", "p1") is None  # another tenant
     assert store.asked_by("user_a", "msg_1") == "p1"
+    assert store.asked_in_message("user_a", "p1") == "msg_1"
     assert store.asked_by("user_a", "msg_0") is None
     assert store.asked_by("user_b", "msg_1") is None
 

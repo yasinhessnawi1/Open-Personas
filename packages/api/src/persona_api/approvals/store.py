@@ -214,7 +214,7 @@ class ApprovalStore:
     def list_pending_for_conversation(
         self, owner_id: str, conversation_id: str
     ) -> list[ActionProposal]:
-        """The pending proposals the person sees in this chat, newest first.
+        """The pending proposals that can be answered in this conversation, newest first.
 
         The A6 chat-twin reader. A proposal belongs to the conversation its question was asked in
         (R9-406), or, for one asked before that was remembered, to its task's. The task is parked
@@ -223,14 +223,16 @@ class ApprovalStore:
         through both tables. No schema invariant forbids >1 task per conversation, so there can be
         several: which one a reply is about is for the caller to say (R9-405).
         """
-        asked_in = func.coalesce(proposals_t.c.asked_in_conversation_id, tasks_t.c.conversation_id)
         with rls_connection(self._engine, owner_id) as conn:
             rows = (
                 conn.execute(
                     select(proposals_t)
                     .select_from(proposals_t.join(tasks_t, proposals_t.c.task_id == tasks_t.c.id))
                     .where(
-                        on_the_same_screen(asked_in, conversation_id),
+                        func.coalesce(
+                            proposals_t.c.asked_in_conversation_id, tasks_t.c.conversation_id
+                        )
+                        == conversation_id,
                         proposals_t.c.status == ProposalStatus.PENDING.value,
                         tasks_t.c.state == "waiting",
                         tasks_t.c.wait_kind == "on_user",
@@ -258,6 +260,13 @@ class ApprovalStore:
         with rls_connection(self._engine, owner_id) as conn:
             return conn.execute(
                 select(proposals_t.c.id).where(proposals_t.c.asked_in_message_id == message_id)
+            ).scalar()
+
+    def asked_in_message(self, owner_id: str, proposal_id: str) -> str | None:
+        """The message that asked this question last, or ``None`` if that was not kept."""
+        with rls_connection(self._engine, owner_id) as conn:
+            return conn.execute(
+                select(proposals_t.c.asked_in_message_id).where(proposals_t.c.id == proposal_id)
             ).scalar()
 
     def list_decisions(self, owner_id: str, proposal_id: str) -> list[ApprovalDecision]:

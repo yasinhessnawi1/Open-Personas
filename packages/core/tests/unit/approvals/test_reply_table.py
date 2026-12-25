@@ -6,15 +6,18 @@ Approving needs certainty: a plain yes and nothing else. All that is not plain a
 from __future__ import annotations
 
 import asyncio
+import itertools
 import time
 
 import pytest
 from persona.approvals import (
     DecisionType,
+    InterpretedIntent,
     LexiconReplyInterpreter,
     is_decision_cue,
     resolve_reply,
 )
+from persona.approvals.interpret import APPROVING_REPLIES
 
 _NAME = "Astrid Berg"
 _READS = {
@@ -37,46 +40,25 @@ def _reads(reply: str, *, name: str = _NAME) -> str:
     return _outcome(reply, name=name)
 
 
-_APPROVES = [
+#: The whole list. A phrase that is added has to be added here too, on purpose.
+_PHRASES = {
     "yes",
-    "Yes!",
-    "y",
-    "ok",
-    "Okay.",
-    "yep",
-    "sure",
-    "go ahead",
-    "Yes, go ahead!",
     "yes please",
-    "ok thanks",
-    "ok, thank you",
-    "send it",
+    "yes do it",
+    "yes go ahead",
+    "yes of course",
+    "go ahead",
     "do it",
     "approve",
-    "confirmed",
-    "yes, of course",
-    "yes \U0001f44d",
-    "Yes \U0001f44d\U0001f3fd",
+    "approved",
     "ja",
-    "Ja!",
     "ja takk",
-    "ja, gjør det",
     "ja gjerne",
-    "greit",
+    "ja gjør det",
+    "ja godkjent",
     "godkjent",
-    "kjør",
-    "ok, gjør det",
-    "Astrid, yes",
-    "Astrid Berg, ja",
-    "astrid yes",
-    "Hei Astrid, ja",
-    "Yes\nSent from my iPhone",
-    "Yes\n-- \nBob Smith\n+47 123 45 678",
-    "Yes\n\nBest regards,\nBob",
-    "Ja\n\nMvh\nKari Nordmann\nwww.firma.no",
-    "Ja\n\nMed vennlig hilsen\nKari Nordmann\ntlf: 922 33 444\nkari@firma.no",
-    "Ja\nMvh Kari",
-]
+    "godkjenn",
+}
 _REFUSES = [
     "no",
     "No.",
@@ -92,25 +74,47 @@ _REFUSES = [
     "nei, ikke gjør det",
     "avbryt",
     "Astrid, nei",
-    "Nei\n\nHilsen Kari",
 ]
 _ASKS = [
-    # under a sign-off
+    # a yes that is not one of the phrases
+    "ok",
+    "Okay.",
+    "ok thanks",
+    "ok, thank you",
+    "sure",
+    "sure, sounds good",
+    "yep",
+    "y",
+    "greit",
+    "send it",
+    "kjør",
+    "ok, gjør det",
+    "ok, det er greit",
+    "ok, da gjør jeg det",
+    "Bare det er greit",
+    "Ja, bare det er klart",
+    "ok, er det greit",
+    "ok, is that good",
+    "is that ok",
+    # a second line, whatever it says
     "Yes\nRegards,\nKari\nNo, on second thought, no",
     "Ja\nMvh Kari\nNei, forresten, la det være",
     "Yes\nBest regards,\nKari\nP.S. only if it costs less than 500 kr",
     "Ja\nHilsen Kari, hvis prisen er under 500",
     "Yes\ncheers\nafter Friday",
     "Yes\nCheers\nAfter Friday",
-    "Yes\nRegards\nKari\nTomorrow",
-    "Yes\nRegards\nKari\nBob",
-    "Yes\nRegards\nKari\n31.12.2026",
-    "Yes\nRegards\nKari\n2026-12-31",
-    "Yes\nRegards\nKari\n500",
-    "Ja\nMvh Kari\nPS: beløpet skal være 200",
+    "Yes\n\nBest regards,\nBob",
+    "Ja\nMvh Kari",
+    "Ja\nMvh\nHalv Pris",
     "Ja\nMvh\nKun Hvis Billig",
-    "Ja\n\nmen endre beløpet\nMvh Kari",
+    "Yes\nkari@ny.no",
+    "Ja\n99 99 99 99",
+    "Ja\nwww.annethotell.no",
+    "Yes\nSent from my iPhone",
+    "Yes\nSent from my iPhone after Friday",
     "Ja\nKari",
+    "Ja\n\nmen endre beløpet\nMvh Kari",
+    "Yes\nyes",
     # a condition or a time
     "yes, tomorrow",
     "yes, not yet",
@@ -123,11 +127,6 @@ _ASKS = [
     "ja, men ikke nå",
     "ja, vent",
     "ja, hvis billig",
-    "Ja, bare det er klart",
-    "Bare det er greit",
-    "ok, da gjør jeg det",
-    "ok, det er greit",
-    "sure, sounds good",
     # a yes and a no
     "OK, don't do it",
     "OK, don\u2019t do it",
@@ -139,46 +138,99 @@ _ASKS = [
     "yeah, nah",
     "no, wait",
     "nei, vent",
-    # signs that can turn a yes
+    "Nei\n\nHilsen Kari",
+    # signs
+    "yes :(",
+    "yes :)",
+    "yes \U0001f44d",
     "yes \U0001f44e",
-    "Yes\U0001f44e\U0001f3fd",
-    "yes \U0001f644",
     "ja \U0001f621",
     "yes/no",
     "~~yes~~",
-    "yes, Astrid",
+    "yes; go",
+    "(yes)",
+    # the name behind it, the first name only, or without a comma
+    "yes, Astrid Berg",
+    "Astrid, yes",
+    "Astrid Berg yes",
 ]
 _ORDINARY = [
-    "ok, er det greit",
-    "ok, is that good",
-    "ok, is it done",
-    "is that ok",
-    "er det greit",
-    "ok do you",
     "yes?",
+    "ok?",
+    "er det greit?",
     "Yes, and what is the weather?",
     "What do you want to write to him?",
     "Hva vil du skrive?",
     "thanks",
     "takk",
     "",
+    "   ",
     "\U0001f44d",
     "later",
+    "fine",
     "send me the draft first",
     "cancel my meeting tomorrow",
-    "send it to Astrid",
-    "Yes\nSent from my iPhone after Friday",
+    "send it to Kari instead of her brother, he is away until Monday?",
     "ok so I was thinking about my trip to Rome",
     "Astrid, what is the weather",
     "Jeg vil heller snakke om middag",
     "I don't know yet",
 ]
+#: Where a second person could find a yes that means something else.
+_EXTRAS = [
+    "banana",
+    "500",
+    "Kari",
+    "ok",
+    "thanks",
+    "if",
+    "hvis",
+    "not",
+    "no",
+    "ikke",
+    "bare",
+    "later",
+    "?",
+    ":(",
+    "\U0001f44d",
+    "\U0001f44e",
+    "After Friday",
+    "kari@ny.no",
+    "99 99 99 99",
+    "Mvh Kari",
+]
+
+
+def test_the_phrases_that_approve_are_exactly_these() -> None:
+    assert _PHRASES == APPROVING_REPLIES
+    for phrase in _PHRASES:
+        for written in (phrase, phrase.upper(), f" {phrase}! ", phrase.replace(" ", ", ") + "."):
+            assert _reads(written) == "approve", written
+            assert _reads(f"{_NAME}, {written}") == "approve", written
+
+
+def test_of_all_short_replies_only_the_phrases_approve() -> None:
+    """Every reply of up to three words, out of all words of the phrases and the known others."""
+    words = {word for phrase in _PHRASES for word in phrase.split()}
+    words |= {"ok", "sure", "send", "not", "no", "ikke", "nei", "later", "thanks", "that", "if"}
+    replies = (
+        " ".join(chosen) for size in (1, 2, 3) for chosen in itertools.product(words, repeat=size)
+    )
+    interpreter = LexiconReplyInterpreter(name=_NAME)
+
+    async def _approving() -> set[str]:
+        return {
+            reply
+            for reply in replies
+            if (await interpreter.interpret(reply)).intent is InterpretedIntent.APPROVE
+        }
+
+    assert asyncio.run(_approving()) == _PHRASES
 
 
 @pytest.mark.parametrize(
     ("reply", "expected"),
     [
-        *((reply, "approve") for reply in _APPROVES),
         *((reply, "refuse") for reply in _REFUSES),
         *((reply, "ask") for reply in _ASKS),
         *((reply, "ordinary message") for reply in _ORDINARY),
@@ -186,57 +238,23 @@ _ORDINARY = [
 )
 def test_what_a_reply_comes_to(reply: str, expected: str) -> None:
     assert _reads(reply) == expected
+    for asked_before in (0, 1):
+        assert _outcome(reply, asked_before=asked_before) != "approve"
 
 
-@pytest.mark.parametrize("asked_before", [0, 1])
-@pytest.mark.parametrize("reply", [*_REFUSES, *_ASKS, *_ORDINARY])
-def test_only_a_plain_yes_ever_approves(reply: str, asked_before: int) -> None:
-    assert _outcome(reply, asked_before=asked_before) != "approve"
-
-
-@pytest.mark.parametrize(
-    "extra",
-    [
-        "banana",
-        "500",
-        "Kari",
-        "if",
-        "hvis",
-        "unless",
-        "not",
-        "no",
-        "ikke",
-        "bare",
-        "maybe",
-        "Friday",
-        "etter",
-        "?",
-        "\U0001f44e",
-        "after Friday",
-        "After Friday",
-        "only if it is cheap",
-        "Bare hvis det er billig",
-        "No, on second thought, no",
-        "31.12.2026",
-    ],
-)
-@pytest.mark.parametrize("reply", _APPROVES)
-def test_a_yes_with_anything_unknown_in_it_never_approves(reply: str, extra: str) -> None:
-    answer, _, below = reply.partition("\n")
-    # In the last line of a signature these two are more of the name or of the phone number.
-    signed_more = below and extra in ("Kari", "500")
-    for changed in (
-        f"{extra}: {reply}" if signed_more else f"{reply} {extra}",
-        f"{extra} {reply}",
-        f"{answer} {extra}\n{below}",
-        f"{answer}, {extra}\n{below}",
-        f"{answer}\n{extra}\n{below}",
-        f"{extra}\n{reply}",
-        f"{reply}\n{extra}",
-        f"{reply}\n\n{extra}\n",
-    ):
-        for asked_before in (0, 1):
-            assert _outcome(changed, asked_before=asked_before) != "approve", changed
+@pytest.mark.parametrize("extra", _EXTRAS)
+def test_a_phrase_with_anything_more_never_approves(extra: str) -> None:
+    for phrase in _PHRASES:
+        for changed in (
+            f"{phrase} {extra}",
+            f"{extra} {phrase}",
+            f"{extra}, {phrase}",
+            f"{phrase}\n{extra}",
+            f"{extra}\n{phrase}",
+            f"{_NAME}, {phrase} {extra}",
+        ):
+            for asked_before in (0, 1):
+                assert _outcome(changed, asked_before=asked_before) != "approve", changed
 
 
 @pytest.mark.parametrize(
@@ -256,14 +274,16 @@ def test_a_yes_that_is_unclear_twice_is_no_refusal(reply: str) -> None:
     ("name", "reply", "expected"),
     [
         ("Not A Lawyer", "Not ok", "ask"),
-        ("Not A Lawyer", "Not A Lawyer, ok", "approve"),
+        ("Not A Lawyer", "Not yes", "ask"),
+        ("Not", "Not, yes", "ask"),
+        ("Not A Lawyer", "Not A Lawyer, yes", "approve"),
         ("Later Coach", "ok later", "ask"),
-        ("Later Coach", "Later, ok", "ask"),
+        ("Later", "Later, yes", "ask"),
         ("Later Coach", "Later ok", "ask"),
-        ("Will Smith", "Will send it", "ordinary message"),
+        ("Will Smith", "Will send it", "ask"),
         ("No Name", "No, send it", "ask"),
         ("Maybe", "Maybe, ok", "ask"),
-        ("Hvis Kari", "hvis ok", "ordinary message"),
+        ("Hvis Kari", "hvis ja", "ask"),
         ("Dr. Hansen", "Dr. Hansen, yes", "approve"),
         ("", "yes", "approve"),
     ],

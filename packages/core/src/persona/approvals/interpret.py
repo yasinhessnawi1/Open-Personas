@@ -14,8 +14,8 @@ empties the trust ledger). So the design separates a *fallible* interpreter from
   :func:`persona.approvals.classify_modification` so a material edit re-confirms rather than
   silently executing.
 - :class:`LexiconReplyInterpreter` — a conservative deterministic NO/EN reference + fail-safe
-  fallback. It decides **only bare unambiguous tokens** (``yes``/``ja`` → approve,
-  ``no``/``nei`` → deny) and marks **every hedged form ambiguous** (``"no, wait"`` /
+  fallback. It approves only on a fixed list of whole replies (:data:`APPROVING_REPLIES`),
+  denies on bare tokens (``no``/``nei``) and marks **every other form ambiguous** (``"no, wait"`` /
   ``"nei, vent"`` / ``"ja, men endre…"`` never become an approval). The api composes
   model-primary with this as the fallback (model down → clear cases still work, unclear ones
   clarify-then-deny — fail-safe).
@@ -25,7 +25,6 @@ Core, pure, model-free here; the model call + the api wiring are T7/T8.
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping  # noqa: TC003 — Pydantic needs runtime access
 from enum import StrEnum
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
@@ -38,6 +37,7 @@ if TYPE_CHECKING:
     from persona.approvals.records import ActionProposal
 
 __all__ = [
+    "APPROVING_REPLIES",
     "DEFAULT_CONFIDENCE_THRESHOLD",
     "InterpretedIntent",
     "LexiconReplyInterpreter",
@@ -178,6 +178,31 @@ class ReplyInterpreter(Protocol):
 
 # --- the conservative deterministic NO/EN lexicon (reference + fail-safe fallback) ---------
 
+#: Every reply that approves, whole and word for word (R9-405). An approval runs an action, so it
+#: needs certainty, and asking once more is cheap: "ok", "sure", "yes, tomorrow" and a yes with a
+#: signature under it are asked again. A phrase belongs here only if it can mean nothing else.
+APPROVING_REPLIES: frozenset[str] = frozenset(
+    {
+        "yes",
+        "yes please",
+        "yes do it",
+        "yes go ahead",
+        "yes of course",
+        "go ahead",
+        "do it",
+        "approve",
+        "approved",
+        "ja",
+        "ja takk",
+        "ja gjerne",
+        "ja gjør det",
+        "ja godkjent",
+        "godkjent",
+        "godkjenn",
+    }
+)
+
+#: Words that say yes, but only a phrase above approves.
 _AFFIRM: frozenset[str] = frozenset(
     {
         # English
@@ -230,8 +255,7 @@ _DENY: frozenset[str] = frozenset(
         "ikke",
     }
 )
-#: Hedge / reconsideration markers — their presence forces ambiguity even alongside an
-#: affirm/deny token, so "no, wait" / "nei, vent" / "ja, men endre…" never decide.
+#: Hedge / reconsideration markers: with one of them "no, wait" and "nei, vent" never refuse.
 _HEDGE: frozenset[str] = frozenset(
     {
         "but",
@@ -252,12 +276,13 @@ _HEDGE: frozenset[str] = frozenset(
         "usikker",
     }
 )
-#: Politeness / filler words ignored when checking whether a reply is *only* affirm/deny.
+#: Words that change nothing beside a no: "no thanks", "ikke gjør det".
 _FILLER: frozenset[str] = frozenset(
     {
         "please",
         "thanks",
         "thank",
+        "you",
         "it",
         "that",
         "this",
@@ -267,11 +292,12 @@ _FILLER: frozenset[str] = frozenset(
         "så",
         "snill",
         "den",
+        "det",
+        "gjør",
     }
 )
-#: Explicit change/edit markers (NO/EN) — a *deliberate* modify signal on a pending approval,
-#: distinct from the softer hedges (but/wait/maybe) so an off-topic aside is not mistaken for a
-#: decision. Used only by :func:`is_decision_cue` (the A6 chat-twin gate), never by the floor.
+#: Explicit change/edit markers (NO/EN): a *deliberate* modify signal on a pending approval. Used
+#: only by :func:`is_decision_cue` (the A6 chat-twin gate), never by the floor.
 _MODIFY_MARKERS: frozenset[str] = frozenset(
     {"change", "modify", "edit", "instead", "endre", "bytt", "rediger", "heller"}
 )
@@ -294,235 +320,98 @@ _ALSO_REQUESTS: frozenset[str] = frozenset(
         "ikke",
     }
 )
-#: The only other words a plain yes may hold: "yes, of course", "ja, gjør det", "ja gjerne". Kept
-#: this short on purpose. A word belongs here only if no condition or question can be built with it
-#: (R9-405); any other word makes the persona ask again, which costs little.
-_HARMLESS: frozenset[str] = frozenset({"of", "course", "gjør", "det", "gjerne"})
-#: Small words of an answer that is not plain: "no, not now", "ok, det er greit". It is about the
-#: question, and the interpreter finds it unclear, so the question is asked again.
+#: Small words of an answer that is not plain: "not ok", "det er greit", "no, not now".
 _COMPANY: frozenset[str] = frozenset(
     {
         "for",
         "the",
         "i",
-        "you",
+        "is",
         "not",
         "now",
         "yet",
         "later",
-        "is",
-        "fine",
-        "good",
-        "great",
-        "perfect",
-        "that's",
-        "thats",
-        "sounds",
         "jeg",
         "nå",
-        "er",
-        "på",
-        "bra",
-        "fint",
         "da",
+        "er",
         "bare",
         "klart",
     }
 )
-#: Words of a time, a condition or a sentence. A line of a mail with one of them is not a name, and
-#: such a first word of a persona's name ("Not A Lawyer") is not taken for the persona.
-_SENTENCE_WORDS: frozenset[str] = frozenset(
-    """
-    if when unless until till after before only just except without with once provided long as
-    not never later tomorrow today tonight soon yet first then next last this week weekend month
-    year day morning evening monday tuesday wednesday thursday friday saturday sunday january
-    february march april may june july august september october november december under over below
-    above max min less more most about a an the to for from by on at in into of off up is are was
-    be been am has have had we i you he she they them me my your it its and or so too also all any
-    some each every both one two three can could might should would must will shall here there now
-    how what who why which where while because since still already almost again always sometimes
-
-    hvis om når dersom såfremt med mindre etter før kun bare til uten unntatt aldri senere seinere
-    imorgen morgen idag dag ikveld kveld natt nå snart først siste så neste uke uka helg måned år
-    mandag tirsdag onsdag torsdag fredag lørdag søndag januar februar mars mai juni juli oktober
-    desember maks minst mer mest en et ei den det de dette jeg du vi han hun dere meg deg min din og
-    eller også alle noe noen hver begge på i av fra for ved er var blir ble har hadde kan kunne vil
-    ville skal skulle må måtte bør her der hvordan hva hvem hvorfor hvor mens fordi siden fortsatt
-    allerede nesten igjen alltid noen ganger
-    """.split()  # noqa: SIM905 - as a list this is one word per line, for pages
-)
-#: A reply that opens with yes or no and has at most this many words is about the question
-#: ("yes, tomorrow"). A longer one has moved on to something else.
+#: A reply that opens with yes or no and has at most this many words in its first line is about
+#: the question ("yes, tomorrow"). A longer one has moved on to something else.
 _SHORT_ANSWER_WORDS = 5
 
-#: A plain yes or no, which no ordinary request starts with.
-_PLAIN: frozenset[str] = (_AFFIRM | _DENY) - _ALSO_REQUESTS
-
-#: A sign-off, with or without the name behind it. What stands above it is the answer.
-_SIGN_OFF = re.compile(
-    r"(?:--|(?:(?:med|beste|vennlig) ){0,3}hilsen|mvh|vh|(?:(?:kind|best|warm) )?regards"
-    r"|sincerely|cheers)(?![\w'-])[ ,.!]{0,9}(?P<name>.*)",
-    re.IGNORECASE,
-)
-#: The lines that say how to reach the sender: a phone number (with its country code, its label or
-#: the usual groups, so a date is none), a mail or web address, and what a phone adds.
-_CONTACT = re.compile(
-    r"(?:(?:tlf|tel|telefon|mob|mobil|phone|mobile)\W{1,3})?\+\d[\d ()-]{6,20}"
-    r"|(?:tlf|tel|telefon|mob|mobil|phone|mobile)\W{1,3}\d[\d ()-]{6,20}"
-    r"|\d{3} \d{2} \d{3}|\d{2} \d{2} \d{2} \d{2}|\(?\d{3}\)?[ -]\d{3}-\d{4}"
-    r"|[\w.+-]{1,64}@[\w-]{1,63}(?:\.[\w-]{1,63}){1,4}"
-    r"|(?:https?://|www\.)[\w-]{1,63}(?:\.[\w-]{1,63}){1,4}/?"
-    r"|(?:sent from|sendt fra) (?:(?:my|min) )?"
-    r"(?:iphone|ipad|android|samsung|phone|mobile|mobil|telefon|gmail"
-    r"|outlook(?: for (?:ios|android))?)"
-    r"|(?:get|hent) outlook for (?:ios|android)",
-    re.IGNORECASE,
-)
-_CONTACT_LINE_CHARS = 100
-_NAME_WORDS = 4
-_NAME_WORD = re.compile(r"[^\W\d_]{1,30}(?:['-][^\W\d_]{1,30}){0,3}\.?")
-
-#: Next to letters, digits and spaces, all that may stand in a plain yes. Any other sign can turn
-#: it ("yes" with a thumbs-down, "yes/no", "~~yes~~"), so the persona asks. The last ones are the
-#: skin tones and the mark that makes a sign colourful.
-_PLAIN_SIGNS = frozenset(".,!;:'\"()-") | frozenset(
-    "\U0001f44d\U0001f44c\U0001f64f\U0001f64c\U0001f642\U0001f60a\U0001f600\U0001f603\U0001f604"
-    "\u2705\u2714\u2764\U0001f3fb\U0001f3fc\U0001f3fd\U0001f3fe\U0001f3ff\ufe0f"
-)
-
-_AFFIRM_CONFIDENCE = 0.95
+_CERTAIN = 0.95
 _AMBIGUOUS_CONFIDENCE = 0.2
-
-
-def _straight(reply: str) -> str:
-    return reply.replace("\u2019", "'").replace("\u00b4", "'")
 
 
 def _tokenise(reply: str) -> list[str]:
     """Lower-case word tokens, punctuation stripped (apostrophes kept, for "don't")."""
-    cleaned = "".join(
-        ch.lower() if (ch.isalnum() or ch in "' ") else " " for ch in _straight(reply)
-    )
-    return cleaned.replace("thank you", "thanks").split()
+    straight = reply.replace("\u2019", "'").replace("\u00b4", "'")
+    return "".join(ch.lower() if (ch.isalnum() or ch == "'") else " " for ch in straight).split()
 
 
-def _is_a_name(line: str) -> bool:
-    """Whether a line of a mail can only be who sent it: "Kari Nordmann", not "After Friday"."""
-    words = line.strip(" ,").split()
-    listed = _AFFIRM | _DENY | _HEDGE | _MODIFY_MARKERS | _SENTENCE_WORDS
-    return 0 < len(words) <= _NAME_WORDS and all(
-        word[0].isupper() and _NAME_WORD.fullmatch(word) and listed.isdisjoint(_tokenise(word))
-        for word in words
-    )
+def _phrase(text: str) -> str:
+    """``text`` without case, spare spaces and the marks . , and !"""
+    return " ".join(text.lower().translate(str.maketrans(".,!", "   ")).split())
 
 
-def _above_the_signature(reply: str) -> tuple[str, bool]:
-    """The answer in a mail, and whether all that stands under it is only who sent it.
+def _approves(reply: str, name: str) -> bool:
+    """Whether the whole reply is one of the approving phrases.
 
-    One name and the known contact lines, nothing else: a condition can stand down there too
-    ("Yes", "Regards", "Kari", "P.S. only if it is cheap").
+    The persona's full name may stand in front, with a comma ("Astrid Berg, yes"), unless the name
+    says something itself ("Later, yes").
     """
-    lines = [line.strip() for line in reply.splitlines() if line.strip()]
-    for at, line in enumerate(lines[1:], start=1):
-        sign_off = _SIGN_OFF.fullmatch(line)
-        if sign_off is None and _CONTACT.fullmatch(line[:_CONTACT_LINE_CHARS]) is None:
-            continue
-        below = lines[at + 1 :]
-        named = sign_off is None
-        if sign_off is not None and sign_off["name"]:
-            below = [sign_off["name"], *below]
-        if below and not named and _is_a_name(below[0]):
-            below = below[1:]
-        contact = all(
-            len(under) <= _CONTACT_LINE_CHARS and _CONTACT.fullmatch(under) for under in below
-        )
-        return "\n".join(lines[:at]), contact and len(line) <= _CONTACT_LINE_CHARS
-    return reply, True
-
-
-def _without_name(reply: str, name: str) -> str:
-    """A reply without the persona's name in front, as in a chat app: "Astrid, yes".
-
-    The first name counts alone only when it is no ordinary word: "Not ok" is no yes to a persona
-    called Not A Lawyer. Without a comma the name goes only in front of a plain yes or no.
-    """
-    words = _AFFIRM | _DENY | _HEDGE | _MODIFY_MARKERS | _FILLER | _COMPANY | _SENTENCE_WORDS
-    for called in dict.fromkeys((name.strip(), *name.split()[:1])):
-        if words.issuperset(_tokenise(called)):
-            continue
-        spoken = re.match(
-            rf"\s*(?:(?:hi|hey|hello|hei) )?{re.escape(called)}(?!\w)[ ]?([,:!.]?)",
-            reply,
-            re.IGNORECASE,
-        )
-        if spoken is not None:
-            rest = reply[spoken.end() :]
-            if spoken[1] or _PLAIN.issuperset(_tokenise(rest)[:1]):
-                return rest
-    return reply
-
-
-def _asks(reply: str) -> bool:
-    """A question, also without its mark: "ok, is that good", "ok, er det greit"."""
-    words = f" {' '.join(_tokenise(reply))} "
-    return (
-        "?" in reply
-        or words.startswith((" is ", " er ", " are "))
-        or any(f" {asked} " in words for asked in ("is that", "is it", "do you", "er det"))
-    )
-
-
-def _refuses(reply: str) -> bool:
-    words = _tokenise(reply)
-    return not _DENY.isdisjoint(words) or " do not " in f" {' '.join(words)} "
+    if len(reply.strip().splitlines()) != 1:
+        return False
+    called, comma, rest = reply.partition(",")
+    listed = _AFFIRM | _DENY | _HEDGE | _MODIFY_MARKERS | _FILLER | _COMPANY
+    if comma and _phrase(name) == _phrase(called) and not listed.issuperset(_tokenise(name)):
+        reply = rest
+    return _phrase(reply) in APPROVING_REPLIES
 
 
 def is_decision_cue(reply: str, *, question: str = "", name: str = "") -> bool:
-    """True if the whole reply is a DECISION on a pending approval: affirm, deny, or modify.
+    """True if a reply is an answer to a pending approval: a yes, a no, a change, or unclear.
 
-    The A6 chat-twin's cue-gate: deterministic (no model), reusing the SAME NO/EN lexicon the floor
-    uses, so twin-parity holds (the cue only supplies the "is this a reply to the approval?"
-    determination the inbox gets structurally from a click; the resolver's floor then classifies).
+    The A6 chat-twin's cue-gate, deterministic (no model). It decides nothing: the resolver's floor
+    reads the reply, runs the action only on an approving phrase and asks again when the answer is
+    unclear. Anything that is no answer runs a normal chat turn and leaves the proposal PENDING.
 
     One decision word somewhere in a message is not enough (R9-405): "What do you want to write to
-    him?" has one, and two such messages refused the action. A question is never a decision.
-    Anything that is not one runs a normal chat turn and leaves the proposal PENDING (never
-    auto-denied; the cue-gate's strictly-safer failure mode).
-
-    An answer that is not a plain yes or no counts too ("no, wait", "yes, tomorrow", "change the
-    amount to 100"). The floor then asks once more; v1's lexicon can't extract NL edits, so a
-    structured edit stays an inbox action.
+    him?" has one, and two such messages refused the action. A question is never an answer.
 
     Args:
         reply: The user's message.
         question: What was asked, in words. A reply may repeat it ("yes, send the email to Kari").
         name: The persona's name. In a chat app a reply may start with it ("Astrid, yes").
     """
-    reply = _without_name(_above_the_signature(reply)[0], name)
-    if _asks(reply):
+    if "?" in reply:
         return False
-    content = [token for token in _tokenise(reply) if token not in _FILLER]
+    unsaid = _FILLER | set(_tokenise(name))
+    content = [token for token in _tokenise(reply) if token not in unsaid]
     decisions = _AFFIRM | _DENY | _MODIFY_MARKERS
     if not any(token in decisions for token in content):
         return False
-    if decisions | _HEDGE | _HARMLESS | _COMPANY | set(_tokenise(question)) >= set(content):
+    if decisions | _HEDGE | _COMPANY | set(_tokenise(question)) >= set(content):
         return True
+    first_line = [t for t in _tokenise(reply.strip().splitlines()[0]) if t not in unsaid]
     return content[0] in decisions - _ALSO_REQUESTS and (
-        len(content) <= _SHORT_ANSWER_WORDS or any(token in _MODIFY_MARKERS for token in content)
+        len(first_line) <= _SHORT_ANSWER_WORDS or any(t in _MODIFY_MARKERS for t in content)
     )
 
 
 class LexiconReplyInterpreter:
-    """A conservative deterministic NO/EN interpreter — bare tokens only, else ambiguous.
+    """A conservative deterministic NO/EN interpreter: a fixed phrase or a bare no, else ambiguous.
 
-    The safety contract: it decides ``approve``/``deny`` **only** for replies that reduce to
-    bare affirmation/negation tokens (plus politeness fillers and the few words of ``_HARMLESS``).
-    A name in front that is the persona's (``name``) and a recognised mail signature are left out
-    first. Approving needs certainty, so anything else in the reply, a word, a line or a sign that
-    is not known to be harmless, makes it ``ambiguous`` and the floor asks. A yes with a refusal
-    in it ("ok, don't do it") counts toward the refusal like any unclear reply. Implements the
-    :class:`ReplyInterpreter` Protocol (``proposal`` is unused: bare-token decisions need no
-    context); the api composes the model interpreter for the genuinely natural-language cases.
+    The safety contract: it decides ``approve`` **only** for a whole reply that is one of
+    :data:`APPROVING_REPLIES`, so a mis-parse can never upgrade to an approval. ``deny`` is a little
+    wider, bare negation tokens and politeness fillers, because a wrong refusal runs nothing.
+    Anything else is ``ambiguous`` and the floor asks. Implements the :class:`ReplyInterpreter`
+    Protocol (``proposal`` is unused: fixed phrases need no context); the api composes the model
+    interpreter for the genuinely natural-language cases.
     """
 
     def __init__(self, *, name: str = "") -> None:
@@ -531,27 +420,18 @@ class LexiconReplyInterpreter:
     async def interpret(
         self,
         reply: str,
-        proposal: ActionProposal | None = None,  # noqa: ARG002 — Protocol parity; lexicon is context-free
+        proposal: ActionProposal | None = None,  # noqa: ARG002 - Protocol parity, context-free
     ) -> RawInterpretation:
-        answer, only_signed = _above_the_signature(reply)
-        answer = _without_name(answer, self._name)
-        tokens = _tokenise(answer)
-        opening = next((token for token in tokens if token not in _FILLER), "")
-        unclear = RawInterpretation(
+        if _approves(reply, self._name):
+            return RawInterpretation(intent=InterpretedIntent.APPROVE, confidence=_CERTAIN)
+        unsaid = _FILLER | set(_tokenise(self._name))
+        content = [token for token in _tokenise(reply) if token not in unsaid]
+        if content and _DENY.issuperset(content):
+            return RawInterpretation(intent=InterpretedIntent.DENY, confidence=_CERTAIN)
+        # "ok, don't do it" holds a refusal, so it counts toward one. "yes, tomorrow" does not.
+        refuses = not _DENY.isdisjoint(content) or "do not" in " ".join(content)
+        return RawInterpretation(
             intent=InterpretedIntent.AMBIGUOUS,
             confidence=_AMBIGUOUS_CONFIDENCE,
-            opens_with_yes=opening in _AFFIRM - _ALSO_REQUESTS and not _refuses(reply),
+            opens_with_yes=bool(content) and content[0] in _AFFIRM and not refuses,
         )
-        if not only_signed or _asks(answer) or any(token in _HEDGE for token in tokens):
-            return unclear
-        plain = all(ch.isalnum() or ch.isspace() or ch in _PLAIN_SIGNS for ch in _straight(answer))
-        content = [token for token in tokens if token not in _FILLER | _HARMLESS]
-        has_affirm = any(token in _AFFIRM for token in content)
-        has_deny = any(token in _DENY for token in content)
-        if plain and content and not has_deny and all(token in _AFFIRM for token in content):
-            return RawInterpretation(
-                intent=InterpretedIntent.APPROVE, confidence=_AFFIRM_CONFIDENCE
-            )
-        if content and not has_affirm and all(token in _DENY for token in content):
-            return RawInterpretation(intent=InterpretedIntent.DENY, confidence=_AFFIRM_CONFIDENCE)
-        return unclear
