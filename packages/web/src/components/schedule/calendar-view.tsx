@@ -153,9 +153,18 @@ export function CalendarView({
   const today = dayKey(from.toISOString(), DISPLAY_TZ);
   const panel = variant === "panel";
   const closeCreate = () => {
+    if (newFor) {
+      // While the routine was being created the person may have left the page, or
+      // opened the form for another persona: that address is not this form's.
+      const { pathname, search } = window.location;
+      const own =
+        pathname === "/schedule" &&
+        new URLSearchParams(search).get("new") === newFor;
+      if (!own) return;
+      // Next follows this, so the dialog closes and a reload does not reopen it.
+      window.history.replaceState(null, "", "/schedule");
+    }
     setCreating(false);
-    // Next follows this, so the dialog closes and a reload does not reopen it.
-    if (newFor) window.history.replaceState(null, "", "/schedule");
   };
   const nameOf = (id: string | null) =>
     !panel && id ? (personas.find((p) => p.id === id)?.name ?? null) : null;

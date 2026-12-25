@@ -27,6 +27,8 @@ const h = vi.hoisted(() => ({
   deleteSchedule: vi.fn(async () => undefined),
   applyReschedule: vi.fn(),
   previewReschedule: vi.fn(),
+  previewCreate: vi.fn(),
+  createSchedule: vi.fn(),
   confirm: vi.fn(async (_options: { title: string; tone?: string }) => true),
   notify: vi.fn(),
   refreshSidebar: vi.fn(),
@@ -64,6 +66,8 @@ vi.mock("@/lib/api/schedule-client", async (importOriginal) => {
     deleteSchedule: h.deleteSchedule,
     applyReschedule: h.applyReschedule,
     previewReschedule: h.previewReschedule,
+    previewCreate: h.previewCreate,
+    createSchedule: h.createSchedule,
   };
 });
 
@@ -120,6 +124,36 @@ describe("CalendarView: the way in from the command palette (R9-372)", () => {
     window.history.replaceState(null, "", "/");
   });
   const locked = () => document.querySelector('[data-slot="locked-executor"]');
+  const goTo = (href: string) => {
+    h.search = href.split("?")[1] ?? "";
+    window.history.replaceState(null, "", href);
+  };
+  /** Mara's form from the palette, confirmed; the answer waits for the returned call. */
+  async function confirmForMara() {
+    h.previewCreate.mockResolvedValue({
+      human_terms: "every day at 09:00",
+      timezone: "Europe/Oslo",
+      next_fire: inTwoDays(),
+      quiet_hours_offer: null,
+    });
+    let answer: () => void = () => {};
+    h.createSchedule.mockReturnValue(
+      new Promise<void>((resolve) => {
+        answer = resolve;
+      }),
+    );
+    h.refreshSidebar.mockReset();
+    goTo("/schedule?new=mara");
+    const view = render(page());
+    fireEvent.change(
+      await screen.findByLabelText(messages.schedule.create.subjectLabel),
+      { target: { value: "send me a morning brief" } },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm" }));
+    await waitFor(() => expect(h.createSchedule).toHaveBeenCalled());
+    return { view, answer: () => answer() };
+  }
 
   it("opens the create dialog for the persona in the address, and closes it for good", async () => {
     h.search = "new=astrid";
@@ -132,6 +166,43 @@ describe("CalendarView: the way in from the command palette (R9-372)", () => {
     h.search = ""; // Next gives the new address to useSearchParams
     view.rerender(page());
     expect(locked()).toBeNull();
+  });
+
+  it("closes the form and clears the address when the routine is made", async () => {
+    const { view, answer } = await confirmForMara();
+
+    answer();
+
+    await waitFor(() => expect(window.location.search).toBe(""));
+    expect(window.location.pathname).toBe("/schedule");
+    h.search = "";
+    view.rerender(page());
+    expect(locked()).toBeNull();
+  });
+
+  it("leaves a person who went to a chat meanwhile where they are", async () => {
+    const { view, answer } = await confirmForMara();
+    goTo("/chat/c1");
+    view.unmount();
+
+    answer();
+
+    // The last thing the answer does, so the address was looked at before.
+    await waitFor(() => expect(h.refreshSidebar).toHaveBeenCalled());
+    expect(window.location.pathname).toBe("/chat/c1");
+  });
+
+  it("keeps another persona's form that was opened meanwhile", async () => {
+    const { view, answer } = await confirmForMara();
+    goTo("/schedule?new=astrid");
+    view.rerender(page());
+    await waitFor(() => expect(locked()).toHaveTextContent("Astrid"));
+
+    answer();
+
+    await waitFor(() => expect(h.refreshSidebar).toHaveBeenCalled());
+    expect(window.location.search).toBe("?new=astrid");
+    expect(locked()).toHaveTextContent("Astrid");
   });
 
   it("only shows the calendar for a persona that is not there", async () => {

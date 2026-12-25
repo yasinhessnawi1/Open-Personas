@@ -19,16 +19,16 @@ import { CalendarView } from "./calendar-view";
 // The address, followed by push and by history.replaceState, as Next does it.
 const nav = vi.hoisted(() => {
   const listeners = new Set<() => void>();
-  const state = { search: "" };
+  const replace = window.history.replaceState.bind(window.history);
   const go = (href: string) => {
-    state.search = href.split("?")[1] ?? "";
+    replace(null, "", href);
     for (const listener of listeners) listener();
   };
   const subscribe = (listener: () => void) => {
     listeners.add(listener);
     return () => void listeners.delete(listener);
   };
-  return { state, go, subscribe, router: { push: go, refresh: () => {} } };
+  return { go, subscribe, router: { push: go, refresh: () => {} } };
 });
 vi.mock("next/navigation", async () => {
   const { useSyncExternalStore } = await import("react");
@@ -36,7 +36,7 @@ vi.mock("next/navigation", async () => {
     useRouter: () => nav.router,
     useSearchParams: () =>
       new URLSearchParams(
-        useSyncExternalStore(nav.subscribe, () => nav.state.search),
+        useSyncExternalStore(nav.subscribe, () => window.location.search),
       ),
   };
 });
@@ -91,7 +91,7 @@ const type = (value: string) =>
   fireEvent.change(document.activeElement as Element, { target: { value } });
 
 beforeEach(() => {
-  nav.state.search = "";
+  nav.go("/schedule");
   vi.spyOn(window.history, "replaceState").mockImplementation((_s, _t, url) =>
     act(() => nav.go(String(url))),
   );
