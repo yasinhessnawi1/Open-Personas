@@ -180,6 +180,14 @@ def test_real_burst_coalesces_to_one_fire_with_accurate_count(
     assert row is not None
     assert row.pending_coalesced_count == fanout - 1
 
+    # The step it started has run by the next window. One still waiting would take this event in
+    # as well (R9-094), since a task never has two.
+    with migrated_engine.begin() as conn:
+        ran = conn.execute(
+            text("DELETE FROM jobs WHERE owner_id = :o AND type = 'task_leg'"), {"o": _OWNER}
+        )
+    assert ran.rowcount == 1
+
     # The NEXT window's fire reports the coalesced burst ("and N more") and resets the count.
     later = _NOW + timedelta(seconds=400)
     outcome = dispatcher.dispatch(_event("evt-late"), now=later)

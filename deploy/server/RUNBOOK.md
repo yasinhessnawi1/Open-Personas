@@ -961,6 +961,19 @@ person or stops sharing.
 Going back below 075 closes every copy: members keep what they told it, and who shared with whom
 is lost. A copy then shows in its member's list, with its name and the role "No longer shared".
 
+## The limit for background work
+
+Routines, memory, event watches and personas that speak first may use half of a plan's monthly
+credits, then they pause until the person's next month. Off until
+`PERSONA_BACKGROUND_LIMIT_ENABLED=true` in `api.env`; it needs migration 076.
+
+Turn it on at the 1st of a month, or people who already used more are paused without a warning
+first. Set it and restart the api. Each person then sees the limit under Usage in Settings and can
+lift it there.
+
+To turn it off, set it to false and restart. New background work runs again at once. Work that
+already waits keeps its time, which is within nine hours after that person's month turned.
+
 ## Sizing and the host profile
 
 `hosts/oracle.env` holds every size: the memory budget (12 GB with 3.5 GB kept free of

@@ -907,13 +907,27 @@ class MonthUsageResponse(_Output):
     what the plan includes for a month, and ``None`` where nothing is metered (self-hosted).
     ``background_used`` is the part of ``spent`` that went to work nobody asked for at that
     moment: routines, memory, and personas that speak first.
+
+    ``limit`` is how many credits background work may use in a month before it pauses. It is
+    ``None`` where there is no such limit (self-hosted, or not switched on by the operator),
+    and there is nothing to show or to change then. ``limit_enabled`` is the caller's own
+    switch for it. ``paused_until`` is when the pause ends, and ``None`` while background work
+    runs, also when the caller let it go on.
+
+    ``as_of`` is when this was read. Of two answers the later one is true: an answer read
+    before a change can arrive after it.
     """
+
+    as_of: datetime
 
     month_start: datetime
     month_end: datetime
     month_credits: int | None
     spent: list[MonthSpend]
     background_used: int
+    limit: int | None = None
+    limit_enabled: bool | None = None
+    paused_until: datetime | None = None
 
 
 # -- profile (Spec K6, K6-D-1) ----------------------------------------------

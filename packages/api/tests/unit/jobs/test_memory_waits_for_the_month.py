@@ -128,6 +128,7 @@ class _Memory:
         self.chat = _Chat()
         self.ledger = _RecordingPolicy()
         self.over = True
+        self.lifted_after: int | None = None  # how often it is asked before that
         self.model = _Model()
         self.asked = 0
         model = UsageCollectingBackend(self.model)  # type: ignore[arg-type]
@@ -159,6 +160,8 @@ class _Memory:
     def _held_until(self, owner_id: str, work_id: str) -> datetime | None:
         assert (owner_id, work_id) in {(_OWNER, "c1"), (_OWNER, _PERSONA)}
         self.asked += 1
+        if self.lifted_after is not None and self.asked > self.lifted_after:
+            self.over = False
         return _NEXT_MONTH if self.over else None
 
     def turn(self) -> None:
@@ -507,6 +510,26 @@ async def test_a_chat_that_never_waited_is_read_at_once_and_whole(memory: _Memor
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["a chat", "the summaries"])
+async def test_a_limit_lifted_while_a_job_was_being_held_does_not_leave_it_waiting(
+    memory: _Memory, kind: str
+) -> None:
+    """The release has passed by then. The job would wait for the month, and every later one of
+    the same chat or persona behind it."""
+    memory.lifted_after = 1
+    if kind == "a chat":
+        memory.turn()
+    else:
+        memory.idle("1")
+
+    assert await memory.work() == [JobState.SUCCEEDED] * 2  # the job, then the one it held
+
+    assert memory.asked == 2
+    assert len(memory.charged()) == 1
+    assert memory.waiting() == []
+
+
+@pytest.mark.asyncio
 async def test_one_pass_per_persona_waits_to_write_the_summaries(memory: _Memory) -> None:
     for bucket in ("1", "2", "3"):
         memory.idle(bucket)
@@ -514,7 +537,8 @@ async def test_one_pass_per_persona_waits_to_write_the_summaries(memory: _Memory
 
     (held,) = memory.waiting()
     assert (held.priority, held.scheduled_at) == (HELD_PRIORITY, _NEXT_MONTH)
-    assert (memory.summaries.ran, memory.asked) == (0, 1)
+    # Once before it was held and once after; the later passes found one waiting.
+    assert (memory.summaries.ran, memory.asked) == (0, 2)
 
     assert await memory.work(_NEXT_MONTH) == [JobState.SUCCEEDED]
     assert memory.summaries.ran == 1

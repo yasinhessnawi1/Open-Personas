@@ -80,6 +80,7 @@ from persona_api.editions.factory import (
     build_background_gate,
     build_background_hold,
     build_credits_policy,
+    build_held_release,
     build_stripe_gateway,
 )
 from persona_api.errors import CommunityDbError
@@ -2055,6 +2056,8 @@ def start_in_process_worker(
         revival_sweep_builder=_revival_sweep_builder,
         title_backfill_builder=_title_backfill_builder,
         on_drain=_on_drain,
+        # R9-094: a step of a task is back in the queue only when the worker put it there.
+        on_held=build_held_release(config, rls_engine=rls_engine),
         # R9-284 (review M2): erasures whose job died, or whose request failed between the
         # row delete and the enqueue, are resumed on the maintenance cadence; the erasure
         # lock makes a resume beside a live run a no-op.

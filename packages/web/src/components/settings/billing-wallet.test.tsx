@@ -213,11 +213,13 @@ describe("billing wallet", () => {
 
   it("waits for nothing when the credits are already there (R9-436)", async () => {
     walletGet.mockResolvedValue(wallet({ total_balance: 1500 }));
-    returnFromStripe(500);
+    // Far slower than one read, also on a busy machine: a poll that starts before the first
+    // answer is there would count as a second read.
+    returnFromStripe(500, { pollIntervalMs: 200 });
     await waitFor(() =>
       expect(slot("billing-wallet-balance")?.textContent).toBe("$15"),
     );
-    await new Promise((r) => setTimeout(r, 60));
+    await new Promise((r) => setTimeout(r, 450));
     expect(slot("billing-wallet-pending")).toBeNull();
     expect(slot("billing-wallet-slow")).toBeNull();
     expect(walletGet).toHaveBeenCalledTimes(1);

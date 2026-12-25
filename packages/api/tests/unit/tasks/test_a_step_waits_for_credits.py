@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -51,6 +52,7 @@ from persona_api.jobs.executor import JobExecutor
 from persona_api.jobs.queue import JobQueue, JobRecord
 from persona_api.realtime.channel import UserEventChannel
 from persona_api.schedules import ScheduleStore
+from persona_api.services.background_limit import release_if_lifted
 from persona_api.services.schedule_create_service import create_user_schedule
 from persona_api.services.task_control_service import pause_task, reply_to_task, resume_task
 from persona_api.tasks import TaskLegPayload
@@ -193,7 +195,13 @@ class _House:
             held_until=held_until,
         )
         self._executor = JobExecutor(
-            queue=self.queue, registry=registry, rls_engine=engine, worker_id="w1"
+            queue=self.queue,
+            registry=registry,
+            rls_engine=engine,
+            worker_id="w1",
+            on_held=None
+            if held_until is None
+            else partial(release_if_lifted, self.queue, held_until=held_until),
         )
 
     def remind(
