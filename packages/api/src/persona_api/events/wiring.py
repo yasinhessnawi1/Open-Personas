@@ -11,6 +11,7 @@ The gate for background work (R9-094) is built here from the config, so every ro
 
 from __future__ import annotations
 
+from functools import partial
 from typing import TYPE_CHECKING
 
 from persona.credits.service import book_day_spend
@@ -23,6 +24,7 @@ from persona_api.events.store import EventTriggerStore
 from persona_api.jobs.queue import JobQueue
 from persona_api.services import audit_service
 from persona_api.services.notifications_service import create_notification
+from persona_api.tasks.live_legs import has_queued_leg
 from persona_api.tasks.store import TaskStore
 
 if TYPE_CHECKING:
@@ -99,4 +101,5 @@ def build_event_dispatcher(
         pause_check=pause_check,
         budget_check=_budget_check,
         background_may_start=build_background_gate(config, rls_engine=rls_engine),
+        has_waiting_step=partial(has_queued_leg, rls_engine),
     )

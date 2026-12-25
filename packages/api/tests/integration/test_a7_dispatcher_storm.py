@@ -60,9 +60,10 @@ class _ThreadSafeQueue:
         self._lock = threading.Lock()
         self.enqueued: list[dict[str, Any]] = []
 
-    def enqueue(self, **kwargs: Any) -> None:  # noqa: ANN401
+    def enqueue(self, **kwargs: Any) -> object:  # noqa: ANN401
         with self._lock:
             self.enqueued.append(kwargs)
+        return object()
 
 
 class _FakeTaskStore:

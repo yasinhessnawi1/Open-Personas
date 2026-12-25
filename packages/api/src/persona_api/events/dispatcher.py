@@ -59,7 +59,7 @@ from persona_api.events.candidate_handler import (
     EventCandidatePayload,
     event_candidate_key,
 )
-from persona_api.events.provenance import EVENT_TRIGGER_BACKGROUND_LIMIT
+from persona_api.events.provenance import EVENT_TRIGGER_BACKGROUND_LIMIT, EVENT_TRIGGER_FOLDED
 from persona_api.services.background_limit import MayStart, always_open
 from persona_api.tasks.handler import enqueue_task_leg
 
@@ -108,6 +108,7 @@ class DispatchDisposition(StrEnum):
     BACKGROUND_LIMIT = "background_limit"  # their background work is paused for the month
     LOOP_REFUSED = "loop_refused"  # the trigger is already in the event's causal chain
     DEPTH_EXCEEDED = "depth_exceeded"  # the chain hit max_chain_depth (distinct-trigger cycle)
+    FOLDED = "folded"  # the task has a step that has not run yet, so this event added none
     TASK_MISSING = "task_missing"  # door-a's task vanished mid-flight (CASCADE race) — benign
     UNGROUNDABLE = "ungroundable"  # door-b had no citable grounding for the event
 
@@ -146,7 +147,10 @@ class EventDispatcher:
         pause_check: PauseCheck = _default_pause_check,
         budget_check: BudgetCheck = _default_budget_check,
         background_may_start: MayStart = always_open,
+        has_waiting_step: Callable[[str, str], bool] = lambda _owner_id, _task_id: False,
     ) -> None:
+        """``has_waiting_step``: does this owner's task have a step in the queue?"""
+        self._has_waiting_step = has_waiting_step
         self._store = store
         self._queue = queue
         self._tasks = task_store
@@ -292,13 +296,31 @@ class EventDispatcher:
             human=human,
             causal_chain=chain,
         )
-        enqueue_task_leg(
+        # A step can wait for hours (R9-094), and one task never has two: this event then starts
+        # nothing, and the row says so. The queue refuses it when a worker has the step.
+        if self._has_waiting_step(owner, action.task_id) or not enqueue_task_leg(
             self._queue,
             owner_id=owner,
             task_id=action.task_id,
             predecessor_seq=task.head_checkpoint_seq,  # the A2-R-4 head anchor
             trigger=fire,
-        )
+        ):
+            self._audit(
+                owner,
+                EVENT_TRIGGER_FOLDED,
+                action.task_id,
+                {
+                    "trigger_id": trigger.id,
+                    "event_id": event.event_id,
+                    "reason": "an earlier step of the task has not run yet",
+                },
+            )
+            return DispatchOutcome(
+                trigger.id,
+                DispatchDisposition.FOLDED,
+                action_kind=action.kind,
+                coalesced_count=coalesced,
+            )
         self._audit(
             owner,
             "event_trigger.fired",

@@ -40,14 +40,17 @@ from persona_api.events import (
     EVENT_TRIGGER_CANDIDATE_WELLBEING_DROPPED,
     EVENT_TRIGGER_DEPTH_EXCEEDED,
     EVENT_TRIGGER_FIRED,
+    EVENT_TRIGGER_FOLDED,
     EVENT_TRIGGER_LOOP_REFUSED,
     EVENT_TRIGGER_STORM_DROPPED,
     EVENT_TRIGGER_TASK_MISSING,
     EVENT_TRIGGER_UNGROUNDABLE,
     FIRED_METADATA_KEYS,
+    FOLDED_METADATA_KEYS,
     LOOP_REFUSED_METADATA_KEYS,
     PROVENANCE_RENDER_FIELD,
     STORM_DROPPED_METADATA_KEYS,
+    DispatchDisposition,
     EventCandidateHandler,
     EventCandidatePayload,
     EventDispatcher,
@@ -84,9 +87,13 @@ class _FakeStore:
 class _FakeQueue:
     def __init__(self) -> None:
         self.enqueued: list[dict[str, Any]] = []
+        self.absorbs = False  # a job at this key is there already
 
-    def enqueue(self, **kwargs: Any) -> None:  # noqa: ANN401
+    def enqueue(self, **kwargs: Any) -> object | None:  # noqa: ANN401
+        if self.absorbs:
+            return None
         self.enqueued.append(kwargs)
+        return object()
 
 
 class _FakeTaskStore:
@@ -160,6 +167,7 @@ def _dispatcher(
     task_store: _FakeTaskStore | None = None,
     budget_ok: bool = True,
     may_start: bool = True,
+    waiting: bool = False,
 ) -> EventDispatcher:
     return EventDispatcher(
         store=store,  # type: ignore[arg-type]
@@ -171,6 +179,7 @@ def _dispatcher(
         surface_drop=rec.surface,
         budget_check=lambda _o: budget_ok,
         background_may_start=lambda _o: may_start,
+        has_waiting_step=lambda _o, _t: waiting,
     )
 
 
@@ -236,6 +245,25 @@ def test_background_limit_row_matches_the_frozen_shape() -> None:
     assert act in EVENT_TRIGGER_AUDIT_ACTIONS
     assert target == "trg-1"
     assert set(meta.keys()) == BACKGROUND_LIMIT_METADATA_KEYS
+
+
+@pytest.mark.parametrize("the_step", ["waits in the queue", "is with a worker"])
+def test_an_event_that_starts_no_step_is_never_logged_as_fired(the_step: str) -> None:
+    """R9-094: an earlier step can wait for hours, and the daily summary reads ``fired``."""
+    store = _FakeStore([_trigger(FireTaskLeg(task_id="task-1"))], fired=True)
+    queue, rec = _FakeQueue(), _Recorder()
+    dispatcher = _dispatcher(store, queue, rec, waiting=the_step == "waits in the queue")
+    queue.absorbs = the_step == "is with a worker"
+
+    (outcome,) = dispatcher.dispatch(_message_event(), now=_NOW)
+
+    assert outcome.disposition is DispatchDisposition.FOLDED
+    assert queue.enqueued == []
+    ((_owner, act, target, meta),) = rec.audits
+    assert (act, target) == (EVENT_TRIGGER_FOLDED, "task-1")
+    assert act in EVENT_TRIGGER_AUDIT_ACTIONS
+    assert meta is not None
+    assert set(meta.keys()) == FOLDED_METADATA_KEYS
 
 
 def test_task_missing_and_ungroundable_are_in_the_closed_vocabulary() -> None:
