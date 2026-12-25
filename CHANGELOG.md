@@ -437,6 +437,9 @@ Per-spec entries are added by the close-out phase of each spec.
   with a clear error instead of being written elsewhere on the machine.
 
 ### Fixed
+- **The answer to someone in distress keeps its safety note in every round.** When a persona had used
+  up its tool calls for a turn, or corrected a refused tool, the last answer was written without the
+  note for sensitive messages and without the person's name.
 - **Five more models on OpenRouter use tools directly** instead of writing the call as text:
   GLM 5.3 and its Flash version, both DeepSeek V4 models, and Qwen3 30B (R9-389).
 - **The web app's packages are up to date with their published security fixes.** Next.js moves to
