@@ -18,15 +18,17 @@ from __future__ import annotations
 import hashlib
 import math
 import os
+import sqlite3
 from typing import TYPE_CHECKING
 
 import pytest
+from sqlalchemy import event
+from sqlalchemy.engine import Engine
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
     from _erase_seed import SeedTemplates
-    from sqlalchemy import Engine
 
 # --- R9-027: the api suite NEVER touches huggingface.co ---------------------
 # huggingface_hub reads HF_HUB_OFFLINE / TRANSFORMERS_OFFLINE ONCE, at IMPORT
@@ -53,6 +55,15 @@ os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 # Creating a persona makes a hologram with whatever model the environment names. An app booted
 # by a test must never do that by accident; the hologram tests switch it on with a fake model.
 os.environ["PERSONA_API_HOLOGRAM_GENERATION_ENABLED"] = "false"
+
+
+@event.listens_for(Engine, "connect")
+def _sqlite_without_waiting_for_the_disk(connection: object, _record: object) -> None:
+    """A test's SQLite file need not survive a power cut. Every statement of a new schema waits
+    for the disk otherwise: 1.3 seconds for each test that makes one, instead of 0.1."""
+    if isinstance(connection, sqlite3.Connection):
+        connection.execute("PRAGMA synchronous=OFF")
+        connection.execute("PRAGMA journal_mode=MEMORY")
 
 
 def _derive_isolated_db_name() -> str:
