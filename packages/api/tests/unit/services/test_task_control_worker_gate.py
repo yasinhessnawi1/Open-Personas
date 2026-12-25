@@ -284,6 +284,8 @@ def client(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClie
 
     recorder = task_control_service.JobQueue(engine)
     monkeypatch.setattr(runs_route, "JobQueue", lambda _engine: recorder)
+    # The engine here is SQLite, which is refused on its own (R9-469). This is about Postgres.
+    monkeypatch.setattr(runs_route.worker_gate, "require_worker_database", lambda *_a, **_k: None)
     app = FastAPI()
     app.state.rls_engine = engine
     app.state.credits_policy = _Credits()
