@@ -36,15 +36,20 @@ const files = {
   total: 1,
 } as unknown as ArtifactListResponse;
 
-it("writes the created date the way the app's language does (R9-375)", async () => {
+async function createdDate(locale: string) {
   render(
-    <NextIntlClientProvider locale="de" messages={messages} timeZone="UTC">
+    <NextIntlClientProvider locale={locale} messages={messages} timeZone="UTC">
       <ArtifactGallery personaId="p1" initial={files} />
     </NextIntlClientProvider>,
   );
   fireEvent.click(screen.getByRole("button", { name: /preview/i }));
+  return (await screen.findByText("Created")).nextSibling?.textContent;
+}
 
-  const german = new Date(CREATED).toLocaleString("de");
-  expect(german).not.toBe(new Date(CREATED).toLocaleString());
-  expect(await screen.findByText(german)).toBeInTheDocument();
+it("writes the created date the way the app's language does (R9-375)", async () => {
+  expect(await createdDate("de")).toMatch(/^0?4\.0?3\.2026, \d\d:\d\d$/);
+});
+
+it("writes the month as a word in English, so 4 March is not read as 3 April", async () => {
+  expect(await createdDate("en")).toMatch(/^Mar 4, 2026, \d{1,2}:\d\d\s[AP]M$/);
 });

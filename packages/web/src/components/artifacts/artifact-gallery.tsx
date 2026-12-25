@@ -539,7 +539,10 @@ function DocMeta({
   if (item.metadata?.created_at)
     rows.push([
       t("metaCreated"),
-      new Date(item.metadata.created_at).toLocaleString(locale),
+      new Date(item.metadata.created_at).toLocaleString(locale, {
+        dateStyle: "medium",
+        timeStyle: "short",
+      }),
     ]);
   return (
     <div className="flex flex-col items-center gap-4 px-6 py-10">
