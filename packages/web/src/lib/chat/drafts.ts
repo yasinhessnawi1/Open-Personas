@@ -15,7 +15,13 @@ function keep(key: string, value: string): void {
     if (value) window.sessionStorage.setItem(key, value);
     else window.sessionStorage.removeItem(key);
   } catch {
-    // Full or blocked: it is still on the page.
+    // Full or blocked: it is still on the page. What was kept before is older than
+    // that, so it must not come back in its place.
+    try {
+      window.sessionStorage.removeItem(key);
+    } catch {
+      // Blocked: nothing was kept.
+    }
   }
 }
 

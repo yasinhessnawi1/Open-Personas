@@ -1,5 +1,5 @@
 import { act, renderHook } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   clearDrafts,
   forgetDraft,
@@ -45,6 +45,20 @@ describe("useDraft", () => {
     const page = open();
     page.type("hello");
     page.type("");
+    page.leave();
+    expect(open().text()).toBe("");
+  });
+
+  it("gives back nothing rather than an older text when the storage is full", () => {
+    const page = open();
+    page.type("hello");
+    const full = vi
+      .spyOn(Storage.prototype, "setItem")
+      .mockImplementation(() => {
+        throw new DOMException("full", "QuotaExceededError");
+      });
+    page.type("hello, and a very long text");
+    full.mockRestore();
     page.leave();
     expect(open().text()).toBe("");
   });
