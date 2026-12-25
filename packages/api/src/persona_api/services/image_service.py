@@ -59,9 +59,10 @@ from typing import TYPE_CHECKING
 
 from persona.errors import PersonaError, SandboxViolationError
 from persona.logging import get_logger
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import ExifTags, Image, ImageOps, UnidentifiedImageError
 
 from persona_api.services.artifact_storage import artifact_key
+from persona_api.services.picture_parts import only_the_picture
 
 if TYPE_CHECKING:
     from persona_api.storage import FileStorage
@@ -584,49 +585,22 @@ _PIL_FORMAT_BY_MEDIA_TYPE: dict[str, str] = {
 }
 
 
-#: What a picture's header may say and still be stored as sent: how to draw it. Anything else
-#: (EXIF, XMP, comments, text, or something Pillow learns to read later) makes it be written anew.
-_DRAWING_INFO = frozenset(
-    {
-        "adobe",
-        "adobe_transform",
-        "aspect",
-        "background",
-        "chromaticity",
-        "dpi",
-        "duration",
-        "gamma",
-        "icc_profile",
-        "interlace",
-        "jfif",
-        "jfif_density",
-        "jfif_unit",
-        "jfif_version",
-        "loop",
-        "progression",
-        "progressive",
-        "srgb",
-        "timestamp",
-        "transparency",
-        "version",
-    }
-)
-#: What a written picture takes over: its colours and what is see-through.
-_KEPT_INFO = ("icc_profile", "transparency")
+#: What Pillow raises on a damaged file, besides its own errors for a bomb or an unknown format.
+_PILLOW_ERRORS = (OSError, ValueError, SyntaxError, LookupError, TypeError, struct.error)
 
 
-def _says_more_than_the_picture(img: Image.Image, media_type: str) -> bool:
-    """Whether the file holds data besides the picture, such as the place it was taken."""
-    if media_type == "image/jpeg":
-        # Pillow lists every segment, also those it does not understand.
-        return any(
-            not (name in {"APP0", "APP14"} or (name == "APP2" and data.startswith(b"ICC_PROFILE")))
-            for name, data in getattr(img, "applist", ())
-        )
-    if getattr(img, "n_frames", 1) > 1:
-        # Written anew it would lose its movement, and a camera does not make these.
-        return False
-    return not set(map(str, img.info)) <= _DRAWING_INFO
+def _upright(img: Image.Image) -> Image.Image:
+    """The picture turned as its EXIF data asks, or ``img`` when it asks nothing or is unreadable.
+
+    A moving picture is left alone: turning keeps one frame, and a camera does not make these.
+    """
+    try:
+        turned = img.getexif().get(ExifTags.Base.Orientation) in range(2, 9)
+        if turned and not getattr(img, "is_animated", False):
+            return ImageOps.exif_transpose(img)
+    except _PILLOW_ERRORS:
+        pass  # The rest of the EXIF data is left out anyway.
+    return img
 
 
 def _clean_picture(
@@ -639,8 +613,8 @@ def _clean_picture(
 
     A photo says in its EXIF data where and when it was taken, with which camera, and how to
     turn it. The turn is made in the picture itself and the rest is left out, whatever the size.
-    A picture that is small enough and says nothing more is returned as it came, so the same
-    upload keeps the same address. Longer than ``hard_reject_px``: refused (D-13-1).
+    A picture that is small enough, upright and says nothing more is returned as it came, so the
+    same upload keeps the same address. Longer than ``hard_reject_px``: refused (D-13-1).
 
     Args:
         file_bytes: The raw bytes from the multipart upload, post-T10a gates.
@@ -649,7 +623,8 @@ def _clean_picture(
         hard_reject_px: Long-edge above which we reject outright.
 
     Returns:
-        The original bytes, or the picture written anew.
+        The original bytes, the same without the parts that do not draw, or the picture
+        written anew.
 
     Raises:
         PersonaError: ``reason="image_too_large"`` if long-edge exceeds
@@ -680,24 +655,26 @@ def _clean_picture(
                     },
                 )
 
-            if long_edge <= ceiling_px and not _says_more_than_the_picture(img, media_type):
-                return file_bytes
+            upright = _upright(img)
+            if upright is img and long_edge <= ceiling_px:
+                try:
+                    return only_the_picture(file_bytes, media_type)
+                except ValueError:
+                    pass  # A damaged file that Pillow can still draw is written anew.
 
-            clean = ImageOps.exif_transpose(img)
             if long_edge > ceiling_px:
                 scale = ceiling_px / long_edge
-                new_size = (round(clean.width * scale), round(clean.height * scale))
-                clean = clean.resize(new_size, Image.Resampling.LANCZOS)
-            # Pillow writes some of ``info`` back on its own (a comment, for one).
-            clean.info = {k: v for k, v in img.info.items() if k in _KEPT_INFO}
+                new_size = (round(upright.width * scale), round(upright.height * scale))
+                upright = upright.resize(new_size, Image.Resampling.LANCZOS)
 
             save_kwargs: dict[str, object] = {}
             if pil_format in {"JPEG", "WEBP"}:
                 save_kwargs = {"quality": 90, "icc_profile": img.info.get("icc_profile")}
 
             buf = BytesIO()
-            clean.save(buf, format=pil_format, **save_kwargs)
-            return buf.getvalue()
+            upright.save(buf, format=pil_format, **save_kwargs)
+            # Pillow writes some of what it read back on its own (a comment, for one).
+            return only_the_picture(buf.getvalue(), media_type)
     except Image.DecompressionBombError as exc:
         raise PersonaError(
             "image trips Pillow decompression-bomb guard",
@@ -714,7 +691,7 @@ def _clean_picture(
     except PersonaError:
         # Re-raise our own ``image_too_large`` without remapping.
         raise
-    except (OSError, ValueError) as exc:
+    except _PILLOW_ERRORS as exc:
         # Catch-all for Pillow decode failures (e.g. truncated payload,
         # syntax errors mid-decode). Map to a stable domain error rather
         # than leaking the raw PIL message.
