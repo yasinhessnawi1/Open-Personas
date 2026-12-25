@@ -24,6 +24,7 @@ import {
 } from "@testing-library/react";
 import { NextIntlClientProvider } from "next-intl";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { Notice } from "@/components/patterns/refusal-text";
 import messages from "@/i18n/messages/en.json";
 import { clearAccountStorage } from "@/lib/account-storage";
 import { ApiError, readRateLimit } from "@/lib/api/client";
@@ -59,7 +60,7 @@ const refine = vi.fn(
   }),
 );
 const createPersona = vi.fn(
-  async (_yaml: string): Promise<{ error: string } | undefined> => undefined,
+  async (_yaml: string): Promise<Notice | undefined> => undefined,
 );
 
 // Capture the props the wizard hands the editor + expose a save trigger.
