@@ -227,6 +227,36 @@ async def test_resume_lets_the_step_in_the_queue_run_and_keeps_its_trigger(
 
 
 @pytest.mark.asyncio
+async def test_resume_starts_a_step_that_was_held_for_the_month(house: _House) -> None:
+    task_id = await _held_routine(house)
+    house.tasks.pause(_OWNER, task_id, now=_NOW)
+    now = datetime.now(UTC)
+
+    assert resume_task(house.engine, _OWNER, house.tasks.get(_OWNER, task_id), now=now).changed
+
+    assert held_leg_until(house.engine, _OWNER, task_id, now=now - timedelta(minutes=1)) is None
+    assert await house.work() == [JobState.SUCCEEDED]
+    assert len(house.runner.told) == 1
+
+
+@pytest.mark.asyncio
+async def test_resume_leaves_a_later_step_its_time(house: _House) -> None:
+    """A step that looks again in some hours was not held: the Resume does not bring it on."""
+    task_id = await _held_routine(house)
+    later = datetime.now(UTC) + timedelta(hours=4)
+    with house.engine.begin() as conn:
+        conn.execute(
+            update(jobs_t)
+            .where(jobs_t.c.type == TASK_LEG_JOB_TYPE)
+            .values(priority=0, scheduled_at=later)
+        )
+    house.tasks.pause(_OWNER, task_id, now=_NOW)
+    resume_task(house.engine, _OWNER, house.tasks.get(_OWNER, task_id), now=_NOW)
+
+    assert aware_utc(house.waiting_steps()[0]["scheduled_at"]) == later
+
+
+@pytest.mark.asyncio
 async def test_the_wait_for_the_month_is_told_only_while_it_lasts(house: _House) -> None:
     """After the month a step can wait for credits, or for the end of a pause."""
     task_id = await _held_routine(house)

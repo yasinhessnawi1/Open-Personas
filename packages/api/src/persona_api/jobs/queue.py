@@ -716,26 +716,25 @@ class JobQueue:
         with rls_connection(self._engine, owner_id) as conn:
             return int(conn.execute(stmt).rowcount or 0)
 
-    def mark_asked_for(self, *, owner_id: str, job_type: str, task_id: str) -> int:
+    def mark_asked_for(self, *, owner_id: str, job_type: str, task_id: str, now: datetime) -> int:
         """Give this task's queued jobs the place of work a person asked for (R9-094).
 
         For a Resume that finds a step in the queue: the step is as good as the one the Resume
-        would add, and it knows what set it going. Its time does not change. One that waited for
-        the month keeps its own mark.
+        would add, and it knows what set it going. Its time does not change, except for one held
+        for the next month: that is due ``now``.
         """
-        stmt = (
-            update(jobs)
-            .where(
-                jobs.c.owner_id == owner_id,
-                jobs.c.type == job_type,
-                jobs.c.state == JobState.QUEUED.value,
-                jobs.c.priority == 0,
-                jobs.c.payload["task_id"].as_string() == task_id,
-            )
-            .values(priority=ASKED_PRIORITY)
+        of_task = update(jobs).where(
+            jobs.c.owner_id == owner_id,
+            jobs.c.type == job_type,
+            jobs.c.state == JobState.QUEUED.value,
+            jobs.c.payload["task_id"].as_string() == task_id,
         )
+        held = of_task.where(jobs.c.priority == HELD_PRIORITY).values(
+            priority=ASKED_PRIORITY, scheduled_at=now, last_error=None
+        )
+        other = of_task.where(jobs.c.priority == 0).values(priority=ASKED_PRIORITY)
         with rls_connection(self._engine, owner_id) as conn:
-            return int(conn.execute(stmt).rowcount or 0)
+            return sum(int(conn.execute(stmt).rowcount or 0) for stmt in (held, other))
 
     def bring_forward(
         self,
