@@ -693,6 +693,11 @@ Per-spec entries are added by the close-out phase of each spec.
   versions in the order they were saved. If an update finds one, it stops before
   changing anything and names the command; on the community edition it names a
   command that works without the app running.
+- **Learning from a conversation asks the model again only when it has to (R9-357).** An answer
+  in words that there is nothing to remember was taken for a broken one and asked twice more,
+  each time using a request of the free models' daily limit. And facts the model sent under the
+  wrong name were taken for "nothing to remember" and lost; now it is asked again. What a
+  conversation costs you does not change: it is charged once, as before.
 - **Rolling a memory back follows the same rules as changing it.** A rollback skipped
   the checks every other change goes through, so a persona could undo a fact without
   the confidence and reason a change of its own needs.

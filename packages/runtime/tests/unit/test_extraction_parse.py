@@ -10,6 +10,7 @@ candidate with no usable ``evidence_span`` cannot be constructed, so it is dropp
 
 from __future__ import annotations
 
+import pytest
 from persona.extraction import ExtractionCandidate
 from persona.graph.models import LinkType, NodeKind
 from persona.graph.protocol import UpdateIntent
@@ -62,7 +63,7 @@ def test_the_typed_result_tells_unreadable_output_from_an_empty_answer() -> None
     for unreadable in (
         "",
         "   ",
-        "I could not find any durable facts.",
+        "The user is a nurse.",
         "{not json",
         # A reasoning model cut off in the middle of its JSON (the R9-248 class).
         '{"candidates": [{"concept_name": "nurse", "content": "The user is a nu',
@@ -87,6 +88,61 @@ def test_valid_json_without_a_candidates_list_parsed_and_held_none() -> None:
     result = parse_extraction('{"notes": "nothing here"}')
     assert result.parsed is True
     assert result.candidates == ()
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "Nothing to extract.",
+        "sorry, nothing to extract",
+        "None",
+        "No candidates.",
+        "There are no durable facts to extract.",
+        "I could not find any durable facts.",
+        "I couldn't find anything.",
+        "```\nNothing to extract.\n```",
+    ],
+)
+def test_a_sentence_saying_there_is_nothing_is_an_empty_answer(reply: str) -> None:
+    """R9-357: it was retried as unreadable, two more model calls for the same answer."""
+    result = parse_extraction(reply)
+    assert result.parsed is True
+    assert result.candidates == ()
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        # A fact beside the "nothing": reading it as empty would lose the window.
+        "Nothing to extract, except that the user is a nurse.",
+        "No facts: the user is a nurse.",
+        "No facts. The user is a nurse.",
+        "Nothing makes the user happier than sailing.",
+        "No sugar, the user is diabetic.",
+        "I can't help with that.",
+        "not json at all",
+    ],
+)
+def test_any_other_prose_is_still_unreadable(reply: str) -> None:
+    assert parse_extraction(reply).parsed is False
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        '{"facts": [{"content": "The user is a nurse."}]}',
+        '{"candidates": {"nurse": {"content": "The user is a nurse."}}}',
+        '{"concept_name": "nurse", "content": "The user is a nurse.", "node_kind": "fact"}',
+    ],
+)
+def test_json_with_its_content_outside_a_candidates_list_is_unreadable(reply: str) -> None:
+    """R9-357: it counted as "nothing to learn", which marks the window read for good."""
+    assert parse_extraction(reply).parsed is False
+
+
+@pytest.mark.parametrize("reply", ["{}", '{"candidates": null}', '{"facts": []}', "null"])
+def test_json_that_holds_nothing_is_an_empty_answer(reply: str) -> None:
+    assert parse_extraction(reply).parsed is True
 
 
 def test_object_without_candidates_key_yields_empty() -> None:
