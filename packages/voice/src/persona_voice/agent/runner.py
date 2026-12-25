@@ -271,7 +271,7 @@ def _load_plan_code(engine: Engine, user_id: str) -> str:
 
     Reads ``status`` as well as ``plan_code``, and answers through the one entitlement rule
     (:func:`persona.billing.plans.entitled_plan_code`, core and MIT, so no layering crossing).
-    ``plan_code`` alone is not entitlement: ``mark_past_due`` leaves it saying "pro", so
+    ``plan_code`` alone is not entitlement: a failed payment leaves it saying "pro", so
     reading it by itself handed a subscriber who had stopped paying the full paid voice
     registry. That was the third of three copies of this read; the other two were fixed on
     the api side first, which for one commit left voice, the fastest-burning surface, as the

@@ -668,9 +668,9 @@ def test_deploy_voice_keeps_the_previous_images_and_builds_on_the_host() -> None
     assert "for svc in voice livekit; do" in deploy
     assert 'docker image tag "${running}" "open-persona/${svc}:previous"' in deploy
     assert "compose build" in deploy
-    assert 'docker builder prune -f >/dev/null || say "WARNING' in deploy
     code = _code(deploy)
-    for destroys in ("image prune", "system prune", "volume prune", "rmi"):
+    # Old images and the cache go only through lib/disk.sh (R9-382, test_server_kit_disk.py).
+    for destroys in ("image prune", "system prune", "volume prune", "rmi", "image rm", "builder"):
         assert destroys not in code, destroys
 
 

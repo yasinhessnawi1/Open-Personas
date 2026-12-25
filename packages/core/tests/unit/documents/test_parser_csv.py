@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from persona.documents.errors import CorruptDocumentError
 from persona.documents.parsers import FLAG_CORRUPT, FLAG_ROW_CAP_TRUNCATED
+from persona.documents.parsers import csv as csv_parser
 from persona.documents.parsers.csv import (
     DEFAULT_ROW_CAP,
     ROW_CAP_ENV_VAR,
@@ -131,6 +132,33 @@ class TestEmptyAndCorrupt:
         bad.write_bytes(b"col_a,col_b\n\xff\xfe1,2\nfoo,3\n")
         result = parse_csv(bad)
         assert FLAG_CORRUPT in result.flags
+
+
+class TestLongCells:
+    def test_a_cell_over_the_limit_of_the_csv_module_is_read(self, tmp_path: Path) -> None:
+        path = tmp_path / "notes.csv"
+        path.write_text(f"id,note\n1,{'a' * 140_000}\n", encoding="utf-8")
+
+        assert "a" * 140_000 in parse_csv(path).full_text
+
+    def test_a_quotation_mark_that_is_never_closed_is_named(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(csv_parser, "MAX_DOCUMENT_CHARS", 100)
+        path = tmp_path / "quote.csv"
+        path.write_text('id,note\n1,"open\n' + "2,closed\n" * 20, encoding="utf-8")
+
+        with pytest.raises(CorruptDocumentError) as info:
+            parse_csv(path)
+
+        assert info.value.context["reason"] == "cell_too_long"
+        assert info.value.context["filename"] == "quote.csv"
+
+    def test_lines_that_end_in_cr_alone_are_lines(self, tmp_path: Path) -> None:
+        path = tmp_path / "mac.csv"
+        path.write_bytes(b"id,note\r1,first\r2,second\r")
+
+        assert parse_csv(path).full_text == "id | note\n1 | first\n2 | second"
 
 
 class TestRaggedRows:
