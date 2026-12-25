@@ -595,6 +595,10 @@ Per-spec entries are added by the close-out phase of each spec.
   names exactly one; from two or more it still shows no link rather than guess. A summary
   only knows the conversations its memories were tagged with: memories from a run, or older
   ones saved before that tagging, add no conversation to it.
+- **On SQLite, a chat answer no longer ends in a broken connection (R9-464).** After each answer the api
+  queues a job for the persona's memory, and on a self-hosted SQLite install that failed: the job
+  had no id, because only Postgres makes one. The answer was saved, but the page did not hear that
+  it was complete. Ids are now made in the app for every table that relied on Postgres for them.
 - **Moving an old community install to the managed database no longer fails on Windows
   because a file was still held for a moment (R9-332).** Once everything is imported, the
   old SQLite file and Chroma folder are renamed to `*.migrated-<time>`. They are closed
