@@ -90,11 +90,16 @@ export function ApprovalsInbox({
               outcome: result.outcome,
               status: result.status,
               note: result.note,
+              edited: req.decision === "modify" && result.executed,
             },
           }));
           // Re-read the handled half so the same sentence survives the next page load. This
-          // is the durable record catching up with the card that is already showing it.
-          setHandled(await fetchHandledApprovals(await getToken()));
+          // is the durable record catching up with the card that is already showing it, so a
+          // failed read is not a failed decision and says nothing.
+          void getToken()
+            .then(fetchHandledApprovals)
+            .then(setHandled)
+            .catch(() => undefined);
         }
       } catch {
         toast.error(t("decideFailed"));

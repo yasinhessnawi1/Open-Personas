@@ -6,7 +6,7 @@
  * the tab that showed it. These tests load the component cold, with only what the server would
  * hand it, and ask what it says.
  */
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { NextIntlClientProvider } from "next-intl";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -22,13 +22,15 @@ const api = vi.hoisted(() => ({
   getApproval: vi.fn(),
 }));
 
-vi.mock("@/auth", () => ({
-  useAuth: () => ({ getToken: () => Promise.resolve("test-token") }),
+// One of each for every render, as the real hooks give: the inbox loads again on a new one.
+const { auth, toasts } = vi.hoisted(() => ({
+  auth: { getToken: () => Promise.resolve("test-token") },
+  toasts: { info: vi.fn(), success: vi.fn(), error: vi.fn() },
 }));
+
+vi.mock("@/auth", () => ({ useAuth: () => auth }));
 vi.mock("@/lib/api/approvals-client", () => api);
-vi.mock("@/components/patterns/toast", () => ({
-  useToast: () => ({ info: vi.fn(), success: vi.fn(), error: vi.fn() }),
-}));
+vi.mock("@/components/patterns/toast", () => ({ useToast: () => toasts }));
 vi.mock("@/lib/task-signal", () => ({ useTaskSignal: () => {} }));
 
 function approval(over: Partial<ApprovalOut> = {}): ApprovalOut {
@@ -60,6 +62,8 @@ describe("ApprovalsInbox", () => {
   beforeEach(() => {
     api.fetchApprovals.mockReset();
     api.fetchHandledApprovals.mockReset();
+    api.decideApproval.mockReset();
+    toasts.error.mockReset();
   });
 
   it("shows what the record says about an edited approval on a fresh load", async () => {
@@ -102,5 +106,57 @@ describe("ApprovalsInbox", () => {
       expect(screen.getByText("Nothing waiting on you")).toBeTruthy(),
     );
     expect(screen.queryByText("Recently handled")).toBeNull();
+  });
+
+  /** Open the one request, reword it and send it off. */
+  async function approveReworded() {
+    api.fetchApprovals.mockResolvedValue([
+      approval({ arguments: { to: "bjorn@example.com", body: "Hi" } }),
+    ]);
+    api.fetchHandledApprovals.mockResolvedValueOnce([]);
+    renderInbox();
+    fireEvent.click(await screen.findByText("Review the request"));
+    fireEvent.click(screen.getByText("Change"));
+    fireEvent.change(screen.getByDisplayValue("Hi"), {
+      target: { value: "Dear landlord" },
+    });
+    fireEvent.click(screen.getByText("Approve with my changes"));
+  }
+
+  it("says that a reworded action went out with the edits (R9-431)", async () => {
+    // What the server answers when only the wording changed: it ran, there and then.
+    api.decideApproval.mockResolvedValue({
+      outcome: "approve",
+      executed: true,
+      note: "",
+      status: "consumed",
+    });
+    // The next page load is not needed for the sentence, so a failed read changes nothing.
+    api.fetchHandledApprovals.mockRejectedValue(new Error("offline"));
+    await approveReworded();
+
+    expect(await screen.findByText("Approved with your edits.")).toBeTruthy();
+    expect(api.decideApproval).toHaveBeenCalledWith("test-token", "p1", {
+      decision: "modify",
+      edited_arguments: { to: "bjorn@example.com", body: "Dear landlord" },
+    });
+    await waitFor(() =>
+      expect(api.fetchHandledApprovals).toHaveBeenCalledTimes(2),
+    );
+    expect(toasts.error).not.toHaveBeenCalled();
+  });
+
+  it("does not claim the edits when another answer was first (R9-431)", async () => {
+    api.decideApproval.mockResolvedValue({
+      outcome: "approve",
+      executed: false,
+      note: "race_lost",
+      status: "consumed",
+    });
+    api.fetchHandledApprovals.mockResolvedValue([]);
+    await approveReworded();
+
+    expect(await screen.findByText("Approved.")).toBeTruthy();
+    expect(screen.queryByText("Approved with your edits.")).toBeNull();
   });
 });

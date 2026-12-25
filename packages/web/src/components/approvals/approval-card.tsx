@@ -21,6 +21,8 @@ export interface CardResolution {
   outcome: string | null;
   status: string;
   note: string;
+  /** The version the user just edited is the one that ran. The row was read before that. */
+  edited?: boolean;
 }
 
 /** The statuses that mean the proposal is decided and the card should rest. */
@@ -42,7 +44,8 @@ const TERMINAL_STATUSES = new Set([
  *
  * The edit is the part worth getting right. `modified` is the status a decided-with-edits
  * proposal holds until the action runs; after that everything is `consumed`, so `edited` (the
- * durable decision trail) is what still remembers whose version of the action went out.
+ * durable decision trail, or the answer to the edit just sent) is what still remembers whose
+ * version of the action went out.
  *
  * Returns null when there is nothing to say yet (still pending, nothing decided).
  */
@@ -54,10 +57,7 @@ export function reflectionKey(
   if (resolution !== null && resolution.outcome === null)
     return "alreadyHandled";
   const status = resolution?.status ?? approval.status;
-  const edited =
-    approval.edited ||
-    status === "modified" ||
-    resolution?.outcome === "modify";
+  const edited = approval.edited || resolution?.edited;
   if (status === "modified") return "approvedWithEdits";
   if (status === "approved" || status === "consumed")
     return edited ? "approvedWithEdits" : "approved";
@@ -161,7 +161,8 @@ export function ApprovalCard({
   }
 
   function submitModify() {
-    // Send the edited payload; the resolver's floor decides materiality (material → re-confirm).
+    // Send the edited payload; the resolver's floor decides materiality (material → re-confirm,
+    // wording only → it runs now). The hint above the button says so (R9-431).
     const editedArgs: Record<string, JsonValue> = {};
     for (const [k, v] of Object.entries(edited)) {
       const original = approval.arguments[k];
@@ -178,7 +179,13 @@ export function ApprovalCard({
         }
       }
     }
-    onDecide({ decision: "modify", edited_arguments: editedArgs });
+    // Nothing changed: a plain yes, so the record does not speak of edits.
+    const changed = args.some(([k, v]) => editedArgs[k] !== v);
+    onDecide(
+      changed
+        ? { decision: "modify", edited_arguments: editedArgs }
+        : { decision: "approve" },
+    );
     setModifying(false);
   }
 
@@ -289,6 +296,12 @@ export function ApprovalCard({
                     ))}
                   </dl>
                 </div>
+
+                {modifying ? (
+                  <p className="text-xs text-muted-foreground">
+                    {t("changeHint")}
+                  </p>
+                ) : null}
 
                 {/* the grant — below the full proposal, seen-then-granted */}
                 <div className="flex flex-wrap gap-2">

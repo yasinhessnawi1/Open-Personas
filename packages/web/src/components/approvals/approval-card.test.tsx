@@ -97,13 +97,43 @@ describe("ApprovalCard", () => {
   // --- an approval the user edited (part1 F10) --------------------------------------------
 
   it("says whose version went out when an edit executed straight away", () => {
-    // An immaterial edit: the floor let it run, so the record is already consumed.
+    // An immaterial edit: the floor let it run, so the server answers approve and consumed,
+    // and the row on screen is still the one from before the edit (R9-431).
     const { getByText } = renderCard({
-      outcome: "modify",
+      outcome: "approve",
       status: "consumed",
       note: "",
+      edited: true,
     });
     expect(getByText("Approved with your edits.")).toBeTruthy();
+  });
+
+  it("says on the way out which changes are asked again (R9-431)", () => {
+    const { getByText, queryByText } = renderCard();
+    fireEvent.click(getByText("Review the request"));
+    expect(queryByText(messages.approvals.changeHint)).toBeNull();
+    fireEvent.click(getByText("Change"));
+    expect(getByText(messages.approvals.changeHint)).toBeTruthy();
+    expect(getByText("Approve with my changes")).toBeTruthy();
+    expect(document.body.textContent).not.toMatch(/re-confirm/i);
+  });
+
+  it("sends the edited action, and a plain yes when nothing was edited (R9-431)", () => {
+    const { getByText, getByDisplayValue, onDecide } = renderCard();
+    fireEvent.click(getByText("Review the request"));
+    fireEvent.click(getByText("Change"));
+    fireEvent.click(getByText("Approve with my changes"));
+    expect(onDecide).toHaveBeenLastCalledWith({ decision: "approve" });
+
+    fireEvent.click(getByText("Change"));
+    fireEvent.change(getByDisplayValue("the deposit"), {
+      target: { value: "Our deposit" },
+    });
+    fireEvent.click(getByText("Approve with my changes"));
+    expect(onDecide).toHaveBeenLastCalledWith({
+      decision: "modify",
+      edited_arguments: { ...APPROVAL.arguments, subject: "Our deposit" },
+    });
   });
 
   it("says the same thing on a reopened card, with no live resolution at all", () => {
