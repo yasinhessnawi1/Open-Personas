@@ -24,6 +24,7 @@ import { useAuth } from "@/auth";
 import { useConfirm } from "@/components/providers/confirm-provider";
 import { useNotify } from "@/components/providers/notification-provider";
 import { Button } from "@/components/ui/button";
+import { unwrap } from "@/lib/api/client";
 import {
   applyReschedule,
   deleteSchedule,
@@ -33,6 +34,7 @@ import {
   ScheduleApiError,
   type ScheduleCadence,
 } from "@/lib/api/schedule-client";
+import { useApi } from "@/lib/api/use-api";
 import { useSidebarRefresh } from "@/lib/hooks/use-sidebar-refresh";
 import { personaIdentityStyle } from "@/lib/persona-identity";
 import {
@@ -49,6 +51,7 @@ import {
   truncationNotice,
   weekDays,
 } from "@/lib/schedule/agenda";
+import { timezoneToShow } from "@/lib/timezone";
 import {
   CreateReminderDialog,
   type ReminderPersona,
@@ -59,7 +62,6 @@ import {
   RecurrenceBuilder,
 } from "./recurrence-builder";
 
-const DISPLAY_TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
 const WINDOW_DAYS = 45;
 const MONTH_CELL_CAP = 3;
 type View = "agenda" | "week" | "month";
@@ -82,7 +84,8 @@ export interface CalendarViewProps {
   /** The owner's personas — the create dialog's executor picker (Spec A10, A10-D-3)
    * AND the agenda rows' who-line (R11-B3). */
   personas?: ReminderPersona[];
-  /** The profile timezone the create flow anchors to (browser tz when unset). */
+  /** The saved profile timezone, which the calendar shows and books in (browser tz when it is
+   * null). Unset (the chat panel), the calendar reads the profile itself. */
   defaultTimezone?: string | null;
   /**
    * R9-024: scope the calendar to one persona's schedules — the chat right-panel instance.
@@ -118,7 +121,7 @@ export function CalendarView({
   const [editing, setEditing] = useState<Occurrence | null>(null);
   const [creating, setCreating] = useState(false);
   const [view, setView] = useState<View>("agenda");
-  const createTz = defaultTimezone || DISPLAY_TZ;
+  const tz = useCalendarTimezone(defaultTimezone);
 
   const [from, to] = useMemo(() => {
     const now = new Date();
@@ -140,12 +143,15 @@ export function CalendarView({
   }, [load]);
 
   if (error) return <p className="v-schedule-error">{error}</p>;
-  if (!data) return <p className="v-schedule-loading">{t("loading")}</p>;
+  if (!data || tz === null)
+    return <p className="v-schedule-loading">{t("loading")}</p>;
 
-  const notice = truncationNotice(data, DISPLAY_TZ, t);
-  const byDay = occurrencesByDay(data.occurrences, DISPLAY_TZ);
-  const hist = historyByDay(data.history, DISPLAY_TZ);
-  const today = dayKey(from.toISOString(), DISPLAY_TZ);
+  const notice = truncationNotice(data, tz, t);
+  const byDay = occurrencesByDay(data.occurrences, tz);
+  const hist = historyByDay(data.history, tz);
+  const today = dayKey(from.toISOString(), tz);
+  // The grids are laid out around today in that zone, which can be another date than the browser's.
+  const [year, month] = today.split("-").map(Number);
   const panel = variant === "panel";
   const nameOf = (id: string | null) =>
     !panel && id ? (personas.find((p) => p.id === id)?.name ?? null) : null;
@@ -181,6 +187,7 @@ export function CalendarView({
         </output>
         <AgendaView
           data={data}
+          tz={tz}
           hist={hist}
           nameOf={nameOf}
           onEdit={setEditing}
@@ -202,7 +209,7 @@ export function CalendarView({
           <CreateReminderDialog
             personas={panelPersona ? [panelPersona] : personas}
             lockedPersona={panelPersona}
-            defaultTimezone={createTz}
+            defaultTimezone={tz}
             onClose={() => setCreating(false)}
             onCreated={async () => {
               setCreating(false);
@@ -222,9 +229,7 @@ export function CalendarView({
           <p className="v-schedule-kicker">{t("kicker")}</p>
           <h1>{t("heading")}</h1>
         </div>
-        <span className="v-schedule-tz">
-          {t("timesIn", { timezone: DISPLAY_TZ })}
-        </span>
+        <span className="v-schedule-tz">{t("timesIn", { timezone: tz })}</span>
       </header>
 
       <div className="v-schedule-toolbar">
@@ -262,6 +267,7 @@ export function CalendarView({
       {view === "agenda" && (
         <AgendaView
           data={data}
+          tz={tz}
           hist={hist}
           nameOf={nameOf}
           onEdit={setEditing}
@@ -271,8 +277,9 @@ export function CalendarView({
       {view === "week" && (
         <GridView
           variant="week"
-          cells={weekDays(from)}
+          cells={weekDays(new Date(`${today}T00:00:00Z`))}
           byDay={byDay}
+          tz={tz}
           hist={hist}
           today={today}
           onEdit={setEditing}
@@ -281,8 +288,9 @@ export function CalendarView({
       {view === "month" && (
         <GridView
           variant="month"
-          cells={monthGridWeeks(from.getFullYear(), from.getMonth()).flat()}
+          cells={monthGridWeeks(year, month - 1).flat()}
           byDay={byDay}
+          tz={tz}
           hist={hist}
           today={today}
           onEdit={setEditing}
@@ -305,7 +313,7 @@ export function CalendarView({
       {creating && (
         <CreateReminderDialog
           personas={personas}
-          defaultTimezone={createTz}
+          defaultTimezone={tz}
           onClose={() => setCreating(false)}
           onCreated={async () => {
             setCreating(false);
@@ -318,6 +326,35 @@ export function CalendarView({
       )}
     </section>
   );
+}
+
+/**
+ * The one zone the calendar shows times in and books new routines in: the saved one, so "9:00"
+ * is the same moment here, in the form and in chat (R9-422). Null until the profile is read,
+ * because times shown in one zone and then in another would be read wrong.
+ */
+function useCalendarTimezone(given: string | null | undefined): string | null {
+  const api = useApi();
+  const [read, setRead] = useState<string | null | undefined>(undefined);
+  useEffect(() => {
+    if (given !== undefined) return;
+    let active = true;
+    void (async () => {
+      let saved: string | null = null;
+      try {
+        const profile = await unwrap(await api.GET("/v1/me/profile"));
+        saved = profile.timezone ?? null;
+      } catch {
+        // Fail soft to the browser's zone, which the form then names.
+      }
+      if (active) setRead(saved);
+    })();
+    return () => {
+      active = false;
+    };
+  }, [api, given]);
+  const zone = given === undefined ? read : given;
+  return zone === undefined ? null : timezoneToShow(zone);
 }
 
 /** A small honest fire-status marker for a day (ran / ran-late / missed), or nothing. */
@@ -342,10 +379,12 @@ const occLabel = (occ: Occurrence) => occ.subject?.trim() || occ.human_terms;
 /** One agenda row — the WHOLE row opens the reschedule twin (kit `.occ`). */
 function OccurrenceRow({
   occ,
+  tz,
   name,
   onEdit,
 }: {
   occ: Occurrence;
+  tz: string;
   name: string | null;
   onEdit: (o: Occurrence) => void;
 }) {
@@ -359,9 +398,7 @@ function OccurrenceRow({
       aria-label={t("rescheduleRow", { what: occLabel(occ) })}
       title={occ.human_terms}
     >
-      <span className="v-occurrence-time">
-        {occurrenceTime(occ, DISPLAY_TZ)}
-      </span>
+      <span className="v-occurrence-time">{occurrenceTime(occ, tz)}</span>
       <span className="v-occurrence-body">
         <span className="v-occurrence-terms">{occLabel(occ)}</span>
         {name ? (
@@ -378,19 +415,21 @@ function OccurrenceRow({
 
 function AgendaView({
   data,
+  tz,
   hist,
   nameOf,
   onEdit,
   onCreate,
 }: {
   data: OccurrencesResult;
+  tz: string;
   hist: Map<string, FireStatus[]>;
   nameOf: (id: string | null) => string | null;
   onEdit: (o: Occurrence) => void;
   onCreate: () => void;
 }) {
   const t = useTranslations("schedule.calendar");
-  const groups = groupByDay(data.occurrences, DISPLAY_TZ);
+  const groups = groupByDay(data.occurrences, tz);
   if (groups.length === 0)
     return (
       <p className="v-schedule-empty">
@@ -411,6 +450,7 @@ function AgendaView({
             <OccurrenceRow
               key={`${occ.schedule_id}-${occ.fire_at}`}
               occ={occ}
+              tz={tz}
               name={nameOf(occ.persona_id)}
               onEdit={onEdit}
             />
@@ -428,6 +468,7 @@ function GridView({
   variant,
   cells,
   byDay,
+  tz,
   hist,
   today,
   onEdit,
@@ -435,6 +476,7 @@ function GridView({
   variant: "week" | "month";
   cells: string[] | { day: string; inMonth: boolean }[];
   byDay: Map<string, Occurrence[]>;
+  tz: string;
   hist: Map<string, FireStatus[]>;
   today: string;
   onEdit: (o: Occurrence) => void;
@@ -477,7 +519,7 @@ function GridView({
                   onClick={() => onEdit(occ)}
                   title={occ.human_terms}
                 >
-                  {occurrenceTime(occ, DISPLAY_TZ)}
+                  {occurrenceTime(occ, tz)}
                   {variant === "week" ? ` ${occLabel(occ)}` : null}
                 </button>
               ))}

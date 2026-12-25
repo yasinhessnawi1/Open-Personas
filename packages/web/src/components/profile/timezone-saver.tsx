@@ -2,6 +2,7 @@
 
 import { useEffect, useRef } from "react";
 import { useApi } from "@/lib/api/use-api";
+import { browserTimezone } from "@/lib/timezone";
 
 /**
  * Saves the browser's time zone to the profile when none is saved yet (R9-422).
@@ -26,7 +27,7 @@ export function TimezoneSaver() {
         const { data } = await api.GET("/v1/me/profile");
         if (!data || data.timezone) return;
         await api.PATCH("/v1/me/profile", {
-          body: { timezone: Intl.DateTimeFormat().resolvedOptions().timeZone },
+          body: { timezone: browserTimezone() },
         });
       } catch {
         // Best effort: it must never disturb the page, and the next load asks again.

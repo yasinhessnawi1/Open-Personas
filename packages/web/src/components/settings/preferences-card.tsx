@@ -4,6 +4,7 @@ import { Monitor, Moon, Sun } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { useTheme } from "next-themes";
 import { useEffect, useState } from "react";
+import { TimezoneSetting } from "@/components/settings/timezone-setting";
 import { Card } from "@/components/ui/card";
 import { LOCALE_COOKIE } from "@/i18n/config";
 import { TIER_BADGE_SETTING, useBoolSetting } from "@/lib/hooks/use-setting";
@@ -80,6 +81,8 @@ export function PreferencesCard() {
       <Row label={t("language")} hint={t("languageHint")}>
         <LanguageToggle mounted={mounted} />
       </Row>
+
+      <TimezoneSetting />
     </Card>
   );
 }
