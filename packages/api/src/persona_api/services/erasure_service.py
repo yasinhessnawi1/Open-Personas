@@ -65,6 +65,7 @@ from persona_api.services.erasure_graph import erase_persona_graph
 from persona_api.services.erasure_ledger import ErasureLedger, ErasureState, SubjectKind
 from persona_api.services.erasure_lock import erasure_lock
 from persona_api.services.persona_service import delete_persona_row, remove_persona_folder
+from persona_api.services.shared_persona_service import end_sharing_of
 from persona_api.services.synthesis_marker_cleanup import delete_conversation_markers
 
 if TYPE_CHECKING:
@@ -86,6 +87,7 @@ __all__ = [
     "STEPS",
     "PersonaEraseDeps",
     "capture_persona",
+    "end_persona_sharing",
     "erase_persona",
     "fence_persona",
 ]
@@ -524,8 +526,25 @@ def _step_late_writes(deps: PersonaEraseDeps, erasure: Erasure) -> dict[str, int
     }
 
 
+def end_persona_sharing(engine: Engine, erasure: Erasure) -> dict[str, int]:
+    """End the sharing this persona takes part in, before its row goes.
+
+    A shared persona cannot be deleted while a member still holds its definition (the foreign
+    keys of migration 074 refuse), so its copies are closed first. Idempotent. The tables are
+    not in the SQLite edition, where there is nobody to share with.
+    """
+    if engine.dialect.name != "postgresql":
+        return {}
+    return end_sharing_of(engine, owner_id=erasure.owner_id, persona_id=erasure.subject_id)
+
+
+def _step_shares(deps: PersonaEraseDeps, erasure: Erasure) -> dict[str, int]:
+    return end_persona_sharing(deps.engine, erasure)
+
+
 STEPS: tuple[tuple[str, Step], ...] = (
     ("fence", _step_fence),
+    ("shares", _step_shares),
     ("row", _step_row),
     ("memory", _step_memory),
     ("graph", _step_graph),
