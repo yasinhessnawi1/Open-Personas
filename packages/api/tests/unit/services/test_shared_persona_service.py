@@ -25,6 +25,7 @@ from _shared_seed import (  # noqa: E402
     OTHER,
     OWNER,
     PERSONA,
+    document,
     make_engine,
     run,
     scalar,
@@ -239,6 +240,20 @@ def test_each_person_lists_their_own_copies_only(engine: Engine) -> None:
     assert service.list_shared_with(engine, user_id=OWNER) == []
 
 
+def _rename(engine: Engine) -> None:
+    """The owner edits the persona. The copies still hold the text from before."""
+    edited = document(identity={"name": "Kai", "role": "sailor", "background": "b"})
+    run(engine, "UPDATE personas SET yaml = :y WHERE id = :p", y=edited, p=PERSONA)
+
+
+def test_a_name_the_owner_took_out_is_no_longer_listed(engine: Engine) -> None:
+    """The copy's own text is as old as the member's last turn; the list does not read it."""
+    copy_id = _join(engine)
+    _rename(engine)
+    [mine] = service.list_shared_with(engine, user_id=MEMBER)
+    assert (mine.id, mine.name, mine.role) == (copy_id, "Kai", "sailor")
+
+
 # --- ending it ------------------------------------------------------------------------------
 
 
@@ -263,6 +278,7 @@ def test_an_ended_copy_keeps_the_members_words_and_nothing_of_the_owners(
     other_copy = _join(engine, OTHER, "Cy")
     _remember(engine, copy_id)
     _remember(engine, other_copy)
+    _rename(engine)  # and nobody talked to it since
     owners = {"owner_id": OWNER, "persona_id": PERSONA}
     if how == "removed":
         first = _share(engine).members[0]
@@ -279,9 +295,10 @@ def test_an_ended_copy_keeps_the_members_words_and_nothing_of_the_owners(
         }
     document = str(scalar(engine, "SELECT yaml FROM personas WHERE id = :p", p=copy_id))
     assert "harbour" not in document
+    assert "Astrid" not in document
     assert _kinds(engine, copy_id) == "episodic"
     [mine] = service.list_shared_with(engine, user_id=MEMBER)
-    assert (mine.active, mine.name, mine.shared_by) == (False, "Astrid", None)
+    assert (mine.active, mine.name, mine.shared_by) == (False, "Kai", None)
     everyone_out = how in ("stopped", "erased")
     assert _kinds(engine, other_copy) == (
         "episodic" if everyone_out else "identity,self_facts,worldview,episodic"

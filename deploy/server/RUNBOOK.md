@@ -922,6 +922,11 @@ Claude with their own account and has a copy with memories of their own. Off unt
 With it on, everyone who uses the connector, also with their own personas, must once have answered
 the web app's question about sensitive information. Someone who never did reads that in Claude.
 
+What an owner changes or takes out reaches a member's copy with that member's next turn, or when
+the sharing ends for them. Until then the older text stays in the copy's `personas.yaml` and in its
+`identity`, `self_facts` and `worldview` rows in `memory_chunks`. No route and no tool returns it;
+someone with access to the database or a backup can read it.
+
 To turn it off, set the flag to false and restart: members can no longer use shared personas, and
 nothing is deleted. Memberships work again when it is turned back on. To end one for good, the
 owner removes the person or stops sharing.

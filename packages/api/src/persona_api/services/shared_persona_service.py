@@ -358,20 +358,25 @@ def accept_invite(engine: Engine, *, token: str, user_id: str, member_name: str)
 
 
 def list_shared_with(engine: Engine, *, user_id: str) -> list[SharedPersona]:
-    """Every copy this person has, the ended ones too: those still hold what they told it."""
+    """Every copy this person has, the ended ones too: those still hold what they told it.
+
+    The name and role are the owner's of this moment. The copy's own text is as old as the
+    member's last turn, and something the owner has taken out since must not show here.
+    """
+    source = personas.alias("source")
     joined = and_(_members.copy_id == personas.c.id, _members.member_id == personas.c.owner_id)
     query = (
         select(
             personas.c.id,
             personas.c.shared_from.label("share_id"),
-            personas.c.yaml.label("document"),
+            func.coalesce(source.c.yaml, personas.c.yaml).label("document"),
             _shares.owner_name.label("shared_by"),
             _members.joined_at,
         )
         .select_from(
-            personas.outerjoin(persona_share_members, joined).outerjoin(
-                persona_shares, _shares.id == _members.share_id
-            )
+            personas.outerjoin(persona_share_members, joined)
+            .outerjoin(persona_shares, _shares.id == _members.share_id)
+            .outerjoin(source, source.c.id == _shares.persona_id)
         )
         .where(personas.c.owner_id == user_id, shared_copy)
         .order_by(personas.c.created_at, personas.c.id)
@@ -455,15 +460,23 @@ def _close_share(conn: Connection, *, owner_id: str, persona_id: str) -> int | N
 
 
 def _end_memberships(conn: Connection, which: ColumnElement[bool]) -> int:
-    """Delete these member rows and empty their copies. Waits for a turn that holds one."""
+    """Delete these member rows and empty their copies. Waits for a turn that holds one.
+
+    The name that stays is the owner's of this moment, not the one the copy last took over.
+    """
     rows = conn.execute(
-        select(_members.id, _members.copy_id).where(which).order_by(_members.id).with_for_update()
+        select(_members.id, _members.copy_id, _members.share_id)
+        .where(which)
+        .order_by(_members.id)
+        .with_for_update()
     ).all()
     for row in rows:
-        conn.execute(delete(persona_share_members).where(_members.id == row.id))
         document = conn.execute(
-            select(personas.c.yaml).where(personas.c.id == row.copy_id, shared_copy)
+            select(personas.c.yaml)
+            .join(persona_shares, _shares.persona_id == personas.c.id)
+            .where(_shares.id == row.share_id)
         ).scalar_one()
+        conn.execute(delete(persona_share_members).where(_members.id == row.id))
         conn.execute(
             update(personas)
             .where(personas.c.id == row.copy_id, shared_copy)

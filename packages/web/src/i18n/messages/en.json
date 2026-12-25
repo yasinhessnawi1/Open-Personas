@@ -695,7 +695,7 @@
     "intro": "Invite people to {name}. Each person gets their own copy that follows yours, and it remembers only what that person tells it. They can read what you wrote in it: the background, rules, facts and views.",
     "ownerName": "Your name, as the people you invite see it",
     "start": "Share this persona",
-    "sharedAs": "Shared as {owner}. You see who joined and when. You never see what they say or what it remembers for them. Deleting {name} ends it for everyone.",
+    "sharedAs": "Shared as {owner}. You see who joined and when. You never see what they say or what it remembers for them. A change you make reaches each person with their next message. Deleting {name} ends it for everyone.",
     "nobodyYet": "Nobody has joined yet. Create a link and send it to one person.",
     "members": "People who joined",
     "joinedOn": "Joined {date}",
