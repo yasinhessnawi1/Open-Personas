@@ -68,6 +68,7 @@ from persona.tools.builtin.schedule_write import SCHEDULE_BOOK_ONCE_TOOL_NAME
 from persona_runtime.activity import dispatch_with_activity
 from persona_runtime.agentic.events import RunEvent
 from persona_runtime.ambiguity import DetectionContext, detect_ambiguity, should_ask
+from persona_runtime.background import CacheFriendlyLayout, brought_in
 from persona_runtime.cache_friendly import opaque_session_id
 from persona_runtime.cost import PricedRound, compute_turn_cost, price_rounds
 from persona_runtime.emotional import ConvertMode, FeelingTagConverter, convert_text
@@ -85,6 +86,7 @@ from persona_runtime.initiative.verbs import (
 from persona_runtime.initiative.verbs import (
     resolve_verb_for_pending as resolve_initiative_pending,
 )
+from persona_runtime.kept_background import KEPT_BACKGROUND_SHARE, standing_openings
 from persona_runtime.logging import (
     SkillInvocation,
     TurnLog,
@@ -92,7 +94,7 @@ from persona_runtime.logging import (
 )
 from persona_runtime.proactive_mcp_gap import build_mcp_gap_question, detect_mcp_gap
 from persona_runtime.proactive_tool_gap import build_tool_gap_question, detect_tool_gap
-from persona_runtime.prompt import DEFAULT_PROMPT_TOKENS, CacheFriendlyLayout
+from persona_runtime.prompt import DEFAULT_PROMPT_TOKENS
 from persona_runtime.question_author import TemplateQuestionAuthor
 from persona_runtime.questions import QuestionRegistry
 from persona_runtime.retrieval import (
@@ -174,6 +176,7 @@ if TYPE_CHECKING:
     from persona_runtime.cost import CostSource
     from persona_runtime.crisis_encoder import CrisisScorer
     from persona_runtime.images import TurnImage
+    from persona_runtime.kept_background import BackgroundReader
     from persona_runtime.logging import TurnLogWriter
     from persona_runtime.prompt import (
         DocumentContext,
@@ -705,6 +708,7 @@ class ConversationLoop:
         background_work_gate: Callable[[], str | None] | None = None,
         second_search_interpreter: SecondSearchInterpreter | None = None,
         cache_friendly_prompt: bool = False,
+        background_reader: BackgroundReader | None = None,
         prompt_tokens: int | None = None,
     ) -> None:
         self._persona = persona
@@ -781,6 +785,9 @@ class ConversationLoop:
         # Build the prompt for the provider's prompt cache (:mod:`.cache_friendly`). The
         # history manager must then summarise in steps, which whoever builds the loop sees to.
         self._cache_friendly_prompt = cache_friendly_prompt
+        # Reads again what earlier messages brought, for that prompt. ``None``: each message
+        # stands alone, and what it brings is gone from the next prompt.
+        self._background_reader = background_reader
         # The size of the whole prompt. ``None``: :data:`DEFAULT_PROMPT_TOKENS`, or the window
         # the backend states.
         self._prompt_tokens = prompt_tokens
@@ -1729,10 +1736,7 @@ class ConversationLoop:
         cache_layout: CacheFriendlyLayout | None = None
         closing_content: str | list[MessageContent] = user_message
         if self._cache_friendly_prompt:
-            cache_layout = CacheFriendlyLayout(
-                nonce=self._nonce_source(),
-                session_id=opaque_session_id(conversation.conversation_id),
-            )
+            cache_layout = await self._cache_layout(conversation, history, max_tokens)
             closing_content = user_prompt_content
             # What the layout itself takes up is no room lost to memories and messages.
             section_tokens = cache_layout.own_tokens
@@ -1740,7 +1744,8 @@ class ConversationLoop:
                 backend, section_tokens=section_tokens, prompt_tokens=self._prompt_tokens
             )
             # Here every part of the prompt is known, and no gate can end the turn any more. A
-            # turn that made a summary already has the shortest history there is.
+            # turn that made a summary already has the shortest history there is. What earlier
+            # messages brought makes room first (:meth:`PromptBuilder.build`).
             if not compacted and not self._builder.fits(
                 self._builder.build(
                     self._persona,
@@ -1753,7 +1758,7 @@ class ConversationLoop:
                     graph_surfacing_guidance=self._graph_surfacing_guidance,
                     safety_directive=safety_directive,
                     user_name=user_name,
-                    cache_layout=cache_layout,
+                    cache_layout=cache_layout.bare(),
                 ),
                 max_tokens,
             ):
@@ -1786,6 +1791,7 @@ class ConversationLoop:
                 ),
                 *tool_messages,
             ]
+            brought = brought_in(prompt_messages)
             outcome = _RoundOutcome()
             # Signal "the model is generating this round" so the chat surface can
             # show a working indicator during the gap BEFORE any text or tool
@@ -1963,6 +1969,7 @@ class ConversationLoop:
                     ),
                     *tool_messages,
                 ]
+                brought = brought_in(final_prompt)
                 final_outcome = _RoundOutcome()
                 async for delta in self._stream_round_tolerating_empty(
                     backend, final_prompt, final_outcome
@@ -2035,6 +2042,7 @@ class ConversationLoop:
                     ),
                     *tool_messages,
                 ]
+                brought = brought_in(retry_prompt)
                 retry_outcome = _RoundOutcome()
                 async for delta in self._stream_round_tolerating_empty(
                     backend, retry_prompt, retry_outcome
@@ -2220,7 +2228,9 @@ class ConversationLoop:
             ConversationMessage(role="user", content=user_prompt_content, created_at=now)
         )
         conversation.messages.append(
-            ConversationMessage(role="assistant", content=assistant_text, created_at=now)
+            ConversationMessage(
+                role="assistant", content=assistant_text, created_at=now, metadata=brought
+            )
         )
 
         # Spec 26 T10: surface the tool-gap consent offer as a follow-up to the
@@ -2249,7 +2259,7 @@ class ConversationLoop:
                     role="assistant",
                     content=gap_question.question,
                     created_at=datetime.now(UTC),
-                    metadata={"tool_gap_offer": gap_signal.tool_name},
+                    metadata={"tool_gap_offer": gap_signal.tool_name, **brought},
                 )
             )
         # Spec 27 T11: the MCP-gap offer (mutually exclusive with the tool-gap
@@ -2277,7 +2287,7 @@ class ConversationLoop:
                     role="assistant",
                     content=mcp_question.question,
                     created_at=datetime.now(UTC),
-                    metadata={"mcp_gap_offer": mcp_gap_signal.server_name},
+                    metadata={"mcp_gap_offer": mcp_gap_signal.server_name, **brought},
                 )
             )
 
@@ -2769,6 +2779,25 @@ class ConversationLoop:
             return None
         usage = _estimated_usage(call)
         return replace(_priced_round(call.backend, usage, outcome.served), estimated=True)
+
+    async def _cache_layout(
+        self, conversation: Conversation, history: list[ConversationMessage], max_tokens: int
+    ) -> CacheFriendlyLayout:
+        """The layout of this turn, with what the messages in ``history`` brought."""
+        session_id = opaque_session_id(conversation.conversation_id)
+        return CacheFriendlyLayout(
+            nonce=self._nonce_source(),
+            session_id=session_id,
+            openings=await asyncio.to_thread(  # it reads the stores
+                standing_openings,
+                history,
+                session_id=session_id,
+                reader=self._background_reader,
+                render=self._builder.brought_text,
+                budget=max_tokens // KEPT_BACKGROUND_SHARE,
+            ),
+            graph_known=self._graph_retrieval is not None or self._unified_recall is not None,
+        )
 
     async def _manage_history(
         self, conversation: Conversation, *, early: bool = False
