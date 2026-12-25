@@ -442,8 +442,8 @@ messages = Table(
     # regenerated assistant reply, or an edited user message) and must be
     # excluded from (a) every future model prompt
     # (``chat_service._load_conversation``) and (b) the web message listing
-    # (``chat_service.get_conversation``) — see ``MessagesTurnSink.
-    # supersede_message``. The row itself is NEVER deleted or content-mutated
+    # (``chat_service.get_conversation``). It is set by ``MessagesTurnSink.
+    # open_turn``. The row itself is NEVER deleted or content-mutated
     # (the additive invariant): a future tree/branch-history feature can still
     # read it. V1 scope is conversation-TAIL-only (see ``chat_service``'s
     # ``regenerate_turn`` / ``edit_and_rerun_turn`` module-level notes) — no

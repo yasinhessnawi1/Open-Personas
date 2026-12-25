@@ -11,6 +11,7 @@ import {
   loadCachedImage,
   peekCachedImage,
 } from "@/lib/authed-image-cache";
+import { allowDrafts, keepDraft, keptDraft } from "@/lib/chat/drafts";
 
 const clerkSignOut = vi.fn();
 vi.mock("@clerk/nextjs", () => ({
@@ -39,6 +40,17 @@ describe("useAccount (cloud) sign out", () => {
     expect(peekCachedImage(key)).toBeNull();
     expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:portrait");
     expect(clerkSignOut).toHaveBeenCalled();
+  });
+
+  it("forgets what was typed in a chat and not sent (R9-432)", () => {
+    allowDrafts();
+    keepDraft("c1", "a diary");
+    expect(keptDraft("c1")).toBe("a diary");
+    // Before the session ends: signing out may leave the page at once.
+    clerkSignOut.mockImplementation(() => expect(keptDraft("c1")).toBeNull());
+    const { result } = renderHook(() => useAccount());
+    result.current.signOut?.();
+    expect(clerkSignOut).toHaveBeenCalledOnce();
   });
 
   it("R9-435: leaves nothing of the account in the browser's storage", async () => {

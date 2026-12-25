@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { isLastAssistantMessage, isLastUserMessage } from "./tail-target";
+import {
+  isAnswered,
+  isLastAssistantMessage,
+  isLastUserMessage,
+} from "./tail-target";
 
 /**
  * R9-025 leg C — tail-only rendering. Mirrors the api's `_tail_target` V1
@@ -8,6 +12,26 @@ import { isLastAssistantMessage, isLastUserMessage } from "./tail-target";
  * (`isLastUserMessage`) is eligible on the last user message, allowing for
  * its own trailing assistant reply — never an older turn.
  */
+
+describe("an unsent message under the conversation (R9-429)", () => {
+  const saved = [{ role: "user" }, { role: "assistant" }];
+  const messages = [
+    ...saved,
+    { role: "user", unsent: {} },
+    { role: "assistant", unsent: {} },
+  ];
+
+  it("leaves the last saved question and answer their buttons", () => {
+    const all = [0, 1, 2, 3];
+    expect(all.filter((i) => isLastUserMessage(messages, i))).toEqual([0]);
+    expect(all.filter((i) => isLastAssistantMessage(messages, i))).toEqual([1]);
+  });
+
+  it("does not answer the question of the persona", () => {
+    expect(isAnswered(messages, 1)).toBe(false);
+    expect(isAnswered([...saved, ...saved], 1)).toBe(true);
+  });
+});
 
 describe("isLastAssistantMessage", () => {
   it("true for the LAST message when it is an assistant reply", () => {

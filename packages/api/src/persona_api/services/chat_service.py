@@ -412,16 +412,11 @@ def list_conversations(*, rls_engine: Engine, limit: int, offset: int) -> list[d
     # within each conversation and keep only rank 1. ``created_at`` ties are
     # broken by ``id`` so the pick is deterministic.
     #
-    # R9-025 leg C: excludes SUPERSEDED rows up front (``superseded_at IS NULL``)
-    # — belt-and-braces defensive correctness. A regenerate/edit's replacement row
-    # always carries a LATER ``created_at`` than the row it superseded, so rank-1
-    # naturally lands on the replacement even without this filter in the steady
-    # state; the filter only matters for the narrow transient window between the
-    # supersede UPDATE committing and the replacement INSERT committing (they are
-    # two separate statements, not one transaction, in ``regenerate_turn`` /
-    # ``edit_and_rerun_turn``) — without it, a preview fetched in that exact
-    # instant would show the now-hidden old reply instead of falling back to the
-    # still-visible preceding message.
+    # R9-025 leg C: leaves out SUPERSEDED rows (``superseded_at IS NULL``). The old
+    # rows and the turn that replaces them change in one transaction (``open_turn``),
+    # so the newest row is usually the one in force anyway. Not after a Retry or an
+    # Edit that failed without a word (R9-429): its hidden rows are newer than the old
+    # answer that came back, and without this filter the preview would be empty.
     ranked = (
         select(
             messages_t.c.conversation_id.label("conversation_id"),
@@ -552,13 +547,16 @@ def get_conversation(*, rls_engine: Engine, conversation_id: str) -> dict[str, o
     return out
 
 
-def _load_conversation(conn: Connection, conversation_id: str) -> Conversation:
+def _load_conversation(
+    conn: Connection, conversation_id: str, *, without: tuple[str, ...] = ()
+) -> Conversation:
     """Materialise a runtime Conversation from the DB rows (RLS-scoped).
 
     R9-025 leg C: excludes SUPERSEDED rows (``superseded_at IS NOT NULL``) — a
     regenerated-away assistant reply or an edited-away user message must never
     re-enter a future model prompt. This is the context-rebuild half of the
     supersede contract; :func:`get_conversation` is the matching web-listing half.
+    ``without`` leaves out messages the coming turn will supersede (R9-429).
     """
     conv = (
         conn.execute(select(conversations_t).where(conversations_t.c.id == conversation_id))
@@ -582,7 +580,7 @@ def _load_conversation(conn: Connection, conversation_id: str) -> Conversation:
     return Conversation(
         conversation_id=str(conv["id"]),
         persona_id=str(conv["persona_id"]),
-        messages=[_to_message(dict(m)) for m in msgs],
+        messages=[_to_message(dict(m)) for m in msgs if m["id"] not in without],
         compacted_summary=str(conv["compacted_summary"]),
         compacted_up_to=int(conv["compacted_up_to"]),
     )
@@ -703,6 +701,7 @@ async def start_chat_turn(
     file_storage: FileStorage | None = None,
     persist_user_message: bool = True,
     edited_from: str | None = None,
+    replaces: tuple[str, ...] = (),
     job_queue: JobQueue | None = None,
 ) -> ChatTurnHandle:
     """Persist the turn at START + launch it detached; return the live handle (P1, T2b).
@@ -737,14 +736,20 @@ async def start_chat_turn(
     :class:`~persona_api.errors.ConversationNotFoundError` (→ 404), etc. cleanly
     BEFORE the SSE response starts — never mid-stream.
 
-    R9-025 leg C — ``persist_user_message`` / ``edited_from`` (both default to the
-    byte-identical normal-send shape; every existing caller is unaffected):
+    R9-025 leg C: ``persist_user_message`` / ``edited_from`` / ``replaces`` (all default
+    to the byte-identical normal-send shape; every existing caller is unaffected):
 
-    ``persist_user_message=False`` is :func:`regenerate_turn`'s mode: the caller has
-    already superseded the target assistant reply, so the freshly-loaded history's
-    LAST message is the preceding user turn being re-answered, not new content to
-    persist a second time. This pops that trailing user message off the loaded
-    history (so it is not double-counted as both "history" and "the new turn") and
+    ``replaces`` names the messages this turn takes the place of: a regenerated reply, or
+    an edited message and its reply. They are left out of the history loaded here, and
+    superseded by :meth:`MessagesTurnSink.open_turn` in the transaction that saves the new
+    turn. R9-429: everything that can still refuse the turn (the concurrency cap, the loop
+    build, a turn another request opened first) comes before that transaction or undoes
+    it, so a refusal leaves the old answer where it was.
+
+    ``persist_user_message=False`` is :func:`regenerate_turn`'s mode: with the replaced
+    reply left out, the LAST message of the loaded history is the preceding user turn
+    being re-answered, not new content to persist a second time. This pops that trailing
+    user message off (so it is not double-counted as both "history" and "the new turn") and
     feeds its content as ``user_message`` — mirroring exactly what a normal send's
     load-before-persist ordering already produces, so the loop/billing/telemetry/
     title-refresh math downstream is untouched. ``user_message`` MUST be ``None`` in
@@ -778,15 +783,7 @@ async def start_chat_turn(
     # this conversation is never blocked by a row the registry itself proves is
     # dead. Ordering is load-bearing: registry-check (above) → heal (here) →
     # the ``open_turn`` INSERT (below) — never the other way round.
-    healed_id = sink.heal_orphaned_running(conversation_id=conversation_id)
-    if healed_id is not None:
-        _log.warning(
-            "chat turn self-heal: conversation {cid} had an orphaned 'running' "
-            "assistant message {mid} with no live in-process turn — healed to "
-            "'interrupted' so the new turn can proceed (R9-022)",
-            cid=conversation_id,
-            mid=healed_id,
-        )
+    _heal_orphan(sink, conversation_id)
 
     # Spec R7 (R7-D-4): reserve the durable per-user long-op slot BEFORE any persist,
     # so an over-cap user gets a clean 429 before a message is written (a post-persist
@@ -811,18 +808,19 @@ async def start_chat_turn(
         from persona_api.errors import ConcurrencyCappedError  # noqa: PLC0415
 
         raise ConcurrencyCappedError(
-            "too many concurrent chat turns in flight for this user",
+            # Shown to the person as it is (R9-430).
+            "Several of your chats are being answered right now. Wait until one is done, then "
+            "try again.",
             context={"user_id": owner_id, "retry_after_s": "5"},
         )
     try:
         with rls_engine.begin() as conn:
-            conversation = _load_conversation(conn, conversation_id)
+            conversation = _load_conversation(conn, conversation_id, without=replaces)
             prior_msg_count = len(conversation.messages)
         persona_id = conversation.persona_id
         # R9-025 leg C (regenerate): the "current" turn's user content already
-        # exists as a persisted row — the caller (regenerate_turn) has already
-        # superseded its old reply, so it is the LAST message
-        # ``_load_conversation`` just loaded. Pop it off so it is fed as THIS
+        # exists as a persisted row, and ``replaces`` left its old reply out, so it
+        # is the LAST message just loaded. Pop it off so it is fed as THIS
         # turn's ``user_message`` (context ends exactly at it) instead of being
         # double-counted as both history AND the new turn.
         if not persist_user_message:
@@ -909,6 +907,7 @@ async def start_chat_turn(
                 images=images,
                 persist_user_message=persist_user_message,
                 edited_from=edited_from,
+                replaces=replaces,
             )
         except IntegrityError as exc:
             # R9-022: a true concurrent race — another request's turn opened for
@@ -1033,6 +1032,46 @@ def _tail_target(
     return None, None, "not_found"
 
 
+def _heal_orphan(sink: MessagesTurnSink, conversation_id: str) -> str | None:
+    """End a turn whose process died (R9-022). Only once the registry has no live one.
+
+    Returns the healed reply's id, or ``None`` if there was nothing to heal.
+    """
+    healed_id = sink.heal_orphaned_running(conversation_id=conversation_id)
+    if healed_id is not None:
+        _log.warning(
+            "chat turn self-heal: conversation {cid} had an orphaned 'running' "
+            "assistant message {mid} with no live in-process turn: healed to "
+            "'interrupted' so the new turn can proceed (R9-022)",
+            cid=conversation_id,
+            mid=healed_id,
+        )
+    return healed_id
+
+
+def _rerun_target(
+    *, rls_engine: Engine, sink: MessagesTurnSink, conversation_id: str, message_id: str, role: str
+) -> tuple[dict[str, object] | None, dict[str, object] | None, str | None]:
+    """:func:`_tail_target` for a Retry or an Edit, after a dead turn was ended.
+
+    A dead turn that was itself a Retry or an Edit without a word gives back what it had
+    replaced (R9-429). The page still shows its rows, so a Retry or an Edit pressed there
+    is about the old rows, which are the end of the conversation again.
+    """
+    healed_id = _heal_orphan(sink, conversation_id)
+    messages = _all_messages_including_superseded(
+        rls_engine=rls_engine, conversation_id=conversation_id
+    )
+    if healed_id is not None:
+        at = next(i for i, m in enumerate(messages) if m["id"] == healed_id)
+        gone = [m["id"] for m in messages[max(at - 1, 0) : at + 1] if m["superseded_at"]]
+        if message_id in gone:
+            shown = [m for m in messages if m["superseded_at"] is None and m["role"] == role]
+            if shown:
+                message_id = str(shown[-1]["id"])
+    return _tail_target(messages, message_id=message_id, role=role)
+
+
 def replaced_messages(
     messages: list[dict[str, object]], *, message_id: str, role: str
 ) -> list[str]:
@@ -1095,29 +1134,30 @@ async def regenerate_turn(
     2. **422** (:class:`~persona_api.errors.TurnTargetInvalidError`) unless
        ``assistant_message_id`` is the conversation's CURRENT last assistant
        message (see :func:`_tail_target` — v1 tail-only scope).
-    3. **Supersede** the target (``MessagesTurnSink.supersede_message`` —
-       migration 047's ``superseded_at``): excluded from every future model
-       prompt (:func:`_load_conversation`'s filter) AND the web message listing
-       (:func:`get_conversation`'s filter) from this instant on. The row is
-       NEVER deleted or content-mutated (the additive invariant) — a future
-       tree/branch-history feature can still read it.
-    4. **Start a REAL turn** via :func:`start_chat_turn` with
-       ``persist_user_message=False`` — the preceding user message is NOT
+    3. **Start a REAL turn** via :func:`start_chat_turn` with
+       ``persist_user_message=False``: the preceding user message is NOT
        re-inserted (it already exists); its content is popped off the
-       freshly-(re)loaded history and fed as the turn's ``user_message``, so
-       the model's context ends EXACTLY at that user turn — the superseded
+       freshly-loaded history and fed as the turn's ``user_message``, so
+       the model's context ends EXACTLY at that user turn. The replaced
        reply is provably absent from the prompt, not just visually hidden.
        Billing / telemetry / title-refresh ride the exact same worker path a
        normal send does (M2 bills the new turn — normal; a regenerate never
        grows the VISIBLE message count, so title-refresh's threshold-crossing
        math is unaffected, matching a normal send at the same history depth
        — see the inline note in :func:`start_chat_turn`).
+    4. **Supersede** the target as that turn is saved (``replaces``; migration 047's
+       ``superseded_at``): excluded from every future model prompt
+       (:func:`_load_conversation`'s filter) AND the web message listing
+       (:func:`get_conversation`'s filter) from this instant on. The row is
+       NEVER deleted or content-mutated (the additive invariant); a future
+       tree/branch-history feature can still read it. A turn refused before it is
+       saved (429 at the concurrency cap, a failed loop build) supersedes nothing,
+       so the old answer stays (R9-429). One that fails later without any text gives
+       it back (:func:`~persona_api.services.chat_turn_sink.settle_replacement`).
 
-    Composes with the R9-022 self-heal for free: if the current tail happens to be
-    an orphaned ``running`` row (a crashed process's leftover — the registry has NO
-    entry for it, so step 1 passes), step 4's :func:`start_chat_turn` heals it to
-    ``interrupted`` (its existing, proven lazy-heal step) before launching the new
-    turn — regenerate never needs its own special case for that.
+    Composes with the R9-022 self-heal: if the current tail happens to be an orphaned
+    ``running`` row (a crashed process's leftover: the registry has NO entry for it, so
+    step 1 passes), :func:`_rerun_target` heals it to ``interrupted`` before step 2.
 
     V1 scope (deliberate — see the module-level note above): the target must be
     the CURRENT tail. No regenerating an older turn (a future tree/branch feature).
@@ -1138,11 +1178,12 @@ async def regenerate_turn(
             context={"conversation_id": conversation_id},
         )
 
-    messages = _all_messages_including_superseded(
-        rls_engine=rls_engine, conversation_id=conversation_id
-    )
-    target, _trailing, reason = _tail_target(
-        messages, message_id=assistant_message_id, role="assistant"
+    target, _trailing, reason = _rerun_target(
+        rls_engine=rls_engine,
+        sink=sink,
+        conversation_id=conversation_id,
+        message_id=assistant_message_id,
+        role="assistant",
     )
     if target is None:
         raise TurnTargetInvalidError(
@@ -1154,20 +1195,6 @@ async def regenerate_turn(
             },
         )
 
-    if not sink.supersede_message(message_id=assistant_message_id):
-        # A concurrent request superseded it in the narrow gap between the read
-        # above and here — the same residual-race class start_chat_turn's own
-        # docstring documents for the one-active-turn index. Treat identically:
-        # "no longer a valid target," never a raw failure.
-        raise TurnTargetInvalidError(
-            "message was already superseded by a concurrent request",
-            context={
-                "conversation_id": conversation_id,
-                "message_id": assistant_message_id,
-                "reason": "already_superseded",
-            },
-        )
-
     return await start_chat_turn(
         rls_engine=rls_engine,
         sink=sink,
@@ -1176,6 +1203,7 @@ async def regenerate_turn(
         owner_id=owner_id,
         conversation_id=conversation_id,
         persist_user_message=False,
+        replaces=(str(target["id"]),),
         workspace_root=workspace_root,
         max_concurrent_long_ops=max_concurrent_long_ops,
         long_op_instance=long_op_instance,
@@ -1230,18 +1258,19 @@ async def edit_and_rerun_turn(
        :func:`_tail_target` resolves as either the true last message, or the
        second-to-last when the last is that user message's OWN assistant reply
        (the normal completed-turn shape — that reply is superseded too).
-    2. **Supersede** the old user row, and its trailing reply when one exists.
-    3. **Re-run via :func:`start_chat_turn` completely UNMODIFIED**
-       (``persist_user_message`` stays at its default ``True``) — once the old
-       pair is superseded, the freshly-loaded history naturally ends right
-       before them, so sending ``new_content`` is BYTE-FOR-BYTE the same code
-       path a normal :func:`start_chat_turn` call takes: a new user row + a new
-       assistant row, billing/telemetry/title-refresh unchanged. Editing the
-       conversation's FIRST user message (keyed off the post-supersede history
-       depth) queues an edit-keyed ``title_refresh`` job on ``job_queue`` once
+    2. **Re-run via :func:`start_chat_turn`** (``persist_user_message`` stays at its
+       default ``True``): with the old pair left out (``replaces``), the
+       freshly-loaded history ends right before it, so sending ``new_content``
+       is BYTE-FOR-BYTE the same code path a normal send takes: a new user row
+       + a new assistant row, billing/telemetry/title-refresh unchanged. Editing
+       the conversation's FIRST user message (keyed off that history's depth)
+       queues an edit-keyed ``title_refresh`` job on ``job_queue`` once
        the edited turn completes (R9-317): the old title came from the
        now-superseded wording, so refreshing it is exactly right. The job reads
        only the messages still in force.
+    3. **Supersede** the old user row, and its trailing reply when one exists, as that
+       turn is saved. A refused turn leaves both in place, as in
+       :func:`regenerate_turn` (R9-429).
 
     V1 scope: text-only (no ``images``/``document_context`` re-attachment — see
     :func:`regenerate_turn`'s matching note; the same trim, for the same reason).
@@ -1254,10 +1283,13 @@ async def edit_and_rerun_turn(
             context={"conversation_id": conversation_id},
         )
 
-    messages = _all_messages_including_superseded(
-        rls_engine=rls_engine, conversation_id=conversation_id
+    target, trailing_reply, reason = _rerun_target(
+        rls_engine=rls_engine,
+        sink=sink,
+        conversation_id=conversation_id,
+        message_id=user_message_id,
+        role="user",
     )
-    target, trailing_reply, reason = _tail_target(messages, message_id=user_message_id, role="user")
     if target is None:
         raise TurnTargetInvalidError(
             "message is not the conversation's current last user message",
@@ -1268,32 +1300,10 @@ async def edit_and_rerun_turn(
             },
         )
 
-    if not sink.supersede_message(message_id=user_message_id):
-        raise TurnTargetInvalidError(
-            "message was already superseded by a concurrent request",
-            context={
-                "conversation_id": conversation_id,
-                "message_id": user_message_id,
-                "reason": "already_superseded",
-            },
-        )
+    edited_id = str(target["id"])
+    replaces = [edited_id]
     if trailing_reply is not None:
-        trailing_id = str(trailing_reply["id"])
-        if not sink.supersede_message(message_id=trailing_id):
-            # The reply was superseded by a concurrent regenerate/edit in the same
-            # narrow gap — abort rather than leave a dangling old reply that would
-            # otherwise sit BEFORE the freshly-inserted edited user row in
-            # created_at order (a broken turn shape). The user row supersede above
-            # already committed; the caller can simply retry the edit (its content
-            # was never lost — it lives in the client's draft, not the DB).
-            raise TurnTargetInvalidError(
-                "the reply to this message was already superseded by a concurrent request",
-                context={
-                    "conversation_id": conversation_id,
-                    "message_id": trailing_id,
-                    "reason": "already_superseded",
-                },
-            )
+        replaces.append(str(trailing_reply["id"]))
 
     return await start_chat_turn(
         rls_engine=rls_engine,
@@ -1304,7 +1314,8 @@ async def edit_and_rerun_turn(
         conversation_id=conversation_id,
         user_message=new_content,
         channel=None,
-        edited_from=user_message_id,
+        edited_from=edited_id,
+        replaces=tuple(replaces),
         workspace_root=workspace_root,
         max_concurrent_long_ops=max_concurrent_long_ops,
         long_op_instance=long_op_instance,

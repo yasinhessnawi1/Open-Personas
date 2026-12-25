@@ -68,6 +68,32 @@ mirrors only the `persona-web`-touching surface.
 
 ### Fixed
 
+- **A message that could not be sent is kept and marked (R9-429)**: `useChat` marks both rows
+  of the pair `unsent` (`lib/chat/unsent.ts`), and Retry and Edit on it send it again with its
+  pictures and documents. A reload puts it back under the saved messages, unless the saved
+  messages show that it arrived after all. `regenerate` and `editAndRerun` run the reply or the
+  question that was pressed (`savedTailTarget`), and send nothing when that is no longer the
+  last one; they used to fall back to whatever was. New wording is an unsent message until
+  it is written into the edited row, and again once the API shows the old message in its
+  place, because the turn ended without a word (`stillUnsent`, `editedFrom`). While the
+  conversation is read first (20 seconds at most) it says "Sending" (`looking`). A reply whose stream broke off (`brokeOff`) is read again on Retry and on `online`
+  before a new one is asked for.
+- **The chat says why a message was refused (R9-430)**: `useChat` hands over what the request
+  threw (`cause`) and whether the conversation was reloaded; `TurnErrorNotice` shows the API's
+  own sentence through `readRefusal` (`lib/api/refusal.ts`), with a link to billing on a 402.
+- **The Back button shows the whole conversation (R9-437)**: `useChat` reads the saved messages
+  once when it opens and no turn is running. A message sent in the meantime wins.
+- **What is typed in a chat survives (R9-432)**: `useDraft` keeps the message box per
+  conversation in sessionStorage. `useWaitingMessages` keeps sent messages until the first
+  frame of their answer (an edit until its turn ends), and puts them back as unsent rows,
+  which a reload drops when they arrived (`lib/chat/drafts.ts`). A sign-out clears both in
+  every tab. `useDebouncedSidebarRefresh` does nothing while the browser is offline, and
+  `MeLiveRefresh` refreshes on `online`.
+- **An answered question shows no buttons after a refresh (R9-441)**: a later message of the
+  person decides (`isAnswered`), and "Enable it and retry" sends the message before the
+  question, from the list.
+- **An answer stands in the chat once when the connection drops (R9-442)**: `reattach` gives
+  the bubble that broke off the id of the live turn instead of adding a second one.
 - **Out of credits is said as such (R9-430)**: the persona wizard, "Suggest capabilities" and
   the new-task dialog show the API's own sentence with a link to billing (`readRefusal`,
   `RefusalText`), and name too many requests; `startTask` hands its refusal back instead of

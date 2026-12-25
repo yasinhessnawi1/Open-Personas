@@ -17,6 +17,7 @@ from persona_api.errors import (
     RateLimitExceededError,
     RunNotFoundError,
     ScheduleStateError,
+    TurnAlreadyActiveError,
     register_exception_handlers,
 )
 from pydantic import BaseModel
@@ -49,6 +50,10 @@ def _app() -> FastAPI:
     @app.get("/run")
     async def _run() -> None:
         raise RunNotFoundError()
+
+    @app.get("/busy")
+    async def _busy() -> None:
+        raise TurnAlreadyActiveError("a turn is already running", context={"conversation_id": "c"})
 
     @app.get("/rate")
     async def _rate() -> None:
@@ -165,3 +170,14 @@ def test_invalid_body_returns_structured_422(client: TestClient) -> None:
     body = resp.json()
     assert body["error"] == "validation_error"
     assert isinstance(body["detail"], list)
+
+
+def test_a_busy_conversation_says_so_in_plain_words() -> None:
+    """The chat shows this sentence as it is (R9-430), so it holds no technical words."""
+    response = TestClient(_app()).get("/busy")
+    assert response.status_code == 409
+    body = response.json()
+    assert body["error"] == "turn_already_active"
+    assert body["detail"] == (
+        "This conversation is still getting an answer. Wait until it is done, then try again."
+    )

@@ -12,6 +12,7 @@
 import { useClerk, useUser } from "@clerk/nextjs";
 import { clearAccountStorage } from "@/lib/account-storage";
 import { clearAuthedImageCache } from "@/lib/authed-image-cache";
+import { clearDrafts } from "@/lib/chat/drafts";
 import type { Account } from "./types";
 
 export function useAccount(): Account {
@@ -32,6 +33,8 @@ export function useAccount(): Account {
       // (lib/authed-image-cache). Drop them with the session so a shared
       // machine keeps nothing of the signed-out account in memory.
       clearAuthedImageCache();
+      // What was typed in a chat and not sent goes too (R9-432).
+      clearDrafts();
       // The bell's notices name conversations, personas and files (R9-435). The
       // deletion of an account signs out through here too.
       clearAccountStorage();

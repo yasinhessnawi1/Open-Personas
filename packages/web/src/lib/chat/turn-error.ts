@@ -91,6 +91,7 @@ interface SavedTurnLike {
   role: string;
   turnOutcome?: string;
   streamingStatus?: string;
+  unsent?: unknown;
 }
 
 /**
@@ -111,12 +112,13 @@ export function savedTurnEndedCleanly(
  * a delivered-but-unsaved answer read back after a refresh, or after a dropped
  * stream's reconcile, as if its `turn_unsaved` frame had arrived. The server's
  * sentence is not saved, so the notice shows its own copy. Only the tail reply
- * counts (it is the one that would carry the Retry); `null` otherwise.
+ * counts (it is the one that would carry the Retry), also with an unsent message
+ * under it (R9-429); `null` otherwise.
  */
 export function savedTurnError(
   messages: readonly SavedTurnLike[],
 ): TurnError | null {
-  const tail = messages.at(-1);
+  const tail = messages.filter((m) => !m.unsent).at(-1);
   if (tail?.role !== "assistant" || tail.turnOutcome !== TURN_UNSAVED) {
     return null;
   }
