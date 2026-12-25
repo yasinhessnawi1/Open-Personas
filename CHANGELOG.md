@@ -651,6 +651,9 @@ Per-spec entries are added by the close-out phase of each spec.
   moved, so a forget that landed in between was undone and the deleted text came back. A
   forget that renumbered the versions left a gap the history then refused to read. The write
   now lands only if what it read is still there (R9-271).
+- **A message, document or web page with a mark like `<|endoftext|>` in it no longer ends the
+  chat (R9-475).** Counting the length of such a text failed, so every later answer in that chat
+  failed too. It is now counted as the ordinary text it is.
 - **The rate limit holds across the turn of a minute (R9-362).** Requests were counted per clock
   minute, so a burst just before and just after the turn reached twice the limit. A used up
   limit now comes back evenly over the next minute instead of all at once, and a refused request
