@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Prove that the api can read an uploaded PDF, Word and Excel file, and a scan.
+"""Prove that the api can read an uploaded PDF, Word and Excel file.
 
 The libraries that read them are an extra of persona-core: an image built without them
 starts, and then refuses each of these files. This makes one small file of each kind with
@@ -22,7 +22,7 @@ from pathlib import Path
 from persona.documents.errors import DocumentError
 from persona_api.document_reader import read_document
 
-#: The word each file holds. Only the scan has none: a picture of its page is made instead.
+#: The word each file holds.
 WORD = "lantern"
 
 _PACKAGE = "http://schemas.openxmlformats.org/package/2006"
@@ -81,9 +81,9 @@ def xlsx() -> bytes:
     )
 
 
-def pdf(text: str) -> bytes:
-    """A PDF of one page. Without a text it is what a scan is: a page with nothing to read."""
-    content = f"BT /F1 12 Tf 72 720 Td ({text}) Tj ET".encode() if text else b""
+def pdf() -> bytes:
+    """A PDF of one page."""
+    content = f"BT /F1 12 Tf 72 720 Td (The word is {WORD}.) Tj ET".encode()
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -106,14 +106,11 @@ def pdf(text: str) -> bytes:
 
 def main() -> int:
     """Read one file of each kind and return the exit code."""
-    text = f"This page has text enough to be read as text and not as a picture: {WORD}."
-    files = {"text.pdf": pdf(text), "scan.pdf": pdf(""), "a.docx": docx(), "a.xlsx": xlsx()}
     failed = 0
-    for name, data in files.items():
+    for name, data in {"a.pdf": pdf(), "a.docx": docx(), "a.xlsx": xlsx()}.items():
         try:
-            with read_document(data, extension=Path(name).suffix, filename=name) as reading:
-                read = len(reading.pages) == 1 or WORD in reading.result.full_text
-                print(f"{name}: {'read' if read else 'NOT READ'}")
+            read = WORD in read_document(data, extension=Path(name).suffix, filename=name).full_text
+            print(f"{name}: {'read' if read else 'NOT READ'}")
         except DocumentError as exc:
             read = False
             print(f"{name}: NOT READ: {exc}")

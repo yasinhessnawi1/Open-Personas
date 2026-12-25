@@ -47,16 +47,11 @@ gated on Spec 13's T11) dispatches by content-type to either
 documents are conversation-scoped, images are persona-scoped per Spec 13
 §7 — but the dispatcher boundary is uniform.
 
-**Scanned PDFs (T21, Spec 13's PDF contract):** when
-:class:`~persona.documents.ingest.IngestStrategy.VISION_HANDOFF_REQUIRED`
-fires (``parse_result.needs_vision_handoff=True``, so there is no text to
-extract), :mod:`persona_api.document_reader` rasterises the pages, and this
-service persists each page PNG through the storage backend and returns a
-:class:`DocumentRef` whose ``images`` carry them as
-:class:`~persona.schema.content.ImageContent` references with
-``strategy=VISION_HANDOFF``. The upload succeeds; the conversation message
-carries the page images so the router sends the turn to a vision-capable
-tier. The interim exception this path used to raise no longer exists.
+**Scanned PDFs** are refused: there is no text in them, and nothing of them is
+stored. A PDF where only some pages are scans is stored like any other, and
+``pages_without_text`` names those pages, to the person and to the persona. An
+earlier version stored a scan with a picture of each page beside it
+(``{doc_ref}.page-NNNN.png``): it is still listed, and removed with its pictures.
 """
 
 from __future__ import annotations
@@ -66,7 +61,7 @@ import os
 import re
 import tempfile
 import uuid
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
@@ -75,7 +70,6 @@ from persona.documents.ingest import IngestStrategy, ingest_document
 from persona.documents.parsers import SUPPORTED_EXTENSIONS, parse_document
 from persona.errors import SandboxViolationError
 from persona.logging import get_logger
-from persona.schema.content import ImageContent
 from persona.tools._sandbox import (
     delete_regular_file_nofollow,
     require_path_segment,
@@ -139,7 +133,8 @@ class DocumentRef(BaseModel):
     sections + the synopsis.
     """
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    # ``ignore``: a stored sidecar can have a field that is gone (``images``).
+    model_config = ConfigDict(frozen=True, extra="ignore")
 
     doc_ref: str
     """Stable identifier within the conversation; URL-safe, no ``::``."""
@@ -162,10 +157,8 @@ class DocumentRef(BaseModel):
     strategy: IngestStrategy
     """The ingestion path taken. ``WHOLE_INJECT`` means T14 reads the
     full text; ``RETRIEVAL`` means T15 queries the
-    :class:`DocumentStore`; ``VISION_HANDOFF`` means the pages were
-    rasterised and are carried on :attr:`images`. A persisted ref never
-    reads ``VISION_HANDOFF_REQUIRED``: :func:`upload` completes the handoff
-    and records the outcome."""
+    :class:`DocumentStore`; ``VISION_HANDOFF`` is a scan that an earlier
+    version stored, of which there is no text."""
 
     token_count: int = Field(ge=0)
     """cl100k_base estimate of the full document text."""
@@ -173,22 +166,23 @@ class DocumentRef(BaseModel):
     page_count: int | None = None
     """For PDF/docx — total pages."""
 
+    pages_without_text: str | None = None
+    """For PDF: the pages with little or no text, scans and pictures, as
+    ``2, 5-7``. What is on them is not known."""
+
     sheet_names: tuple[str, ...] | None = None
     """For xlsx — sheet names in workbook order."""
 
     size_bytes: int | None = None
     """Original file size."""
 
-    images: tuple[ImageContent, ...] = ()
-    """T21 — scanned-PDF rasterised pages as
-    :class:`persona.schema.content.ImageContent` references. Empty for
-    text-extracted documents; populated when ``strategy ==
-    VISION_HANDOFF`` (a scanned PDF whose pages were rasterised and
-    routed through Spec 13's vision-capable backends per D-13-X-pdf-contract).
-    The conversation message that references this document carries these
-    images in its ``content: list[MessageContent]`` so the router's
-    vision pre-filter (Spec 13 T09) routes the turn to a vision-capable
-    tier."""
+    def to_sidecar(self) -> bytes:
+        """This reference as its ``.meta.json`` holds it.
+
+        A field without a value is left out: an api of an earlier version does not list a
+        document with a field it does not know, and it can run again after a rollback.
+        """
+        return self.model_dump_json(exclude_none=True).encode("utf-8")
 
 
 def upload(
@@ -221,15 +215,13 @@ def upload(
             path (T03).
 
     Returns:
-        :class:`DocumentRef` with the strategy + metadata. A scanned PDF
-        returns like any other document: its pages are rasterised and carried
-        on ``images`` with ``strategy=VISION_HANDOFF`` (Spec 13's PDF
-        contract), never raised as an error.
+        :class:`DocumentRef` with the strategy + metadata.
 
     Raises:
         UnsupportedFormatError: Extension not in
             :data:`persona.documents.parsers.SUPPORTED_EXTENSIONS`.
-        CorruptDocumentError: Parser couldn't read the file.
+        CorruptDocumentError: Parser couldn't read the file, or it is a scan.
+            Nothing of it is stored.
         MissingDependencyError: A parser library isn't installed
             (for the ``[documents]`` extra interim state).
         DocumentTooLongError: The document holds more than is read of one
@@ -259,30 +251,16 @@ def upload(
     # folder, NOT the durable copy. The durable bytes go to ``file_storage``
     # (local byte-identical / S3 object) only AFTER a successful parse, so a parse
     # failure leaves NO orphan (the folder is removed; nothing was persisted).
-    with read_document(
-        file_bytes, extension=extension, filename=_safe_filename(filename)
-    ) as reading:
-        parse_result = reading.result
-        title = filename
-        ingest_result = ingest_document(
-            parse_result=parse_result,
-            conversation_id=conversation_id,
-            doc_ref=doc_ref,
-            title=title,
-            document_format=document_format,
-            document_store=document_store,
-        )
-
-        images: tuple[ImageContent, ...] = ()
-        if ingest_result.strategy == IngestStrategy.VISION_HANDOFF_REQUIRED:
-            # T21 vision handoff: persist the PNG of each page through the backend, and
-            # produce ImageContent references (Spec 13 option (c): workspace_path-only).
-            images = _persist_pages(
-                reading.pages, file_storage=file_storage, stem=f"{prefix}/{doc_ref}"
-            )
-            ingest_result = ingest_result.model_copy(
-                update={"strategy": IngestStrategy.VISION_HANDOFF}
-            )
+    parse_result = read_document(file_bytes, extension=extension, filename=_safe_filename(filename))
+    title = filename
+    ingest_result = ingest_document(
+        parse_result=parse_result,
+        conversation_id=conversation_id,
+        doc_ref=doc_ref,
+        title=title,
+        document_format=document_format,
+        document_store=document_store,
+    )
 
     ref = DocumentRef(
         doc_ref=doc_ref,
@@ -293,9 +271,9 @@ def upload(
         strategy=ingest_result.strategy,
         token_count=ingest_result.token_count,
         page_count=parse_result.page_count,
+        pages_without_text=parse_result.pages_without_text,
         sheet_names=parse_result.sheet_names,
         size_bytes=parse_result.size_bytes,
-        images=images,
     )
 
     # R5-D-4: durable writes through the backend (local byte-identical / S3 object),
@@ -305,7 +283,7 @@ def upload(
         text = json.dumps({"text": parse_result.full_text}).encode("utf-8")
         file_storage.put(f"{key}{_TEXT_SUFFIX}", text)
     # The ``.meta.json`` DocumentRef sidecar — a SIBLING object (list works on S3).
-    file_storage.put(f"{key}.meta.json", ref.model_dump_json().encode("utf-8"))
+    file_storage.put(f"{key}.meta.json", ref.to_sidecar())
     # Spec 35: ALSO register the upload as a conversation ARTIFACT via the distinct
     # ``.f5.json`` sidecar so it surfaces in the unified Files viewer; routed as a
     # sibling object through the SAME backend.
@@ -431,6 +409,7 @@ def build_document_context(
                 title=ref.title,
                 format=ref.format,
                 page_count=ref.page_count,
+                pages_without_text=ref.pages_without_text,
                 sheet_names=ref.sheet_names,
                 size_bytes=ref.size_bytes,
             )
@@ -579,9 +558,9 @@ def _is_original_name(name: str, doc_ref: str) -> bool:
 
     Matches the ``{doc_ref}.<ext>`` original while excluding BOTH co-located
     sidecars: the ``.meta.json`` DocumentRef sidecar AND the ``.f5.json`` artifact
-    sidecar (Spec 35; the stored text ends the same way), and the rasterised
-    ``{doc_ref}.page-NNNN.png`` pages. Without
-    these exclusions the listing could pick the sidecar (it also starts with
+    sidecar (Spec 35; the stored text ends the same way), and the
+    ``{doc_ref}.page-NNNN.png`` pictures of a scan that an earlier version stored.
+    Without these exclusions the listing could pick the sidecar (it also starts with
     ``{doc_ref}.``) and parse JSON metadata as the document body."""
     return (
         name.startswith(f"{doc_ref}.")
@@ -672,8 +651,8 @@ def remove_document(
     for obj in file_storage.list(prefix):
         name = obj.key.rsplit("/", 1)[-1]
         # Matches the original ``{doc_ref}.pdf``, both sidecars
-        # (``.meta.json`` / ``.f5.json``), the stored text, and the
-        # ``{doc_ref}.page-NNNN.png`` rasterised pages: all start with ``{doc_ref}.``.
+        # (``.meta.json`` / ``.f5.json``), the stored text, and the pictures of a scan
+        # (``{doc_ref}.page-NNNN.png``): all start with ``{doc_ref}.``.
         if name.startswith(f"{doc_ref}."):
             file_storage.delete(obj.key)
 
@@ -763,25 +742,6 @@ def _remove_staged_copies(
         except SandboxViolationError:
             continue  # a name the staging refused too, so there is no copy
         delete_regular_file_nofollow(target, root=root)
-
-
-def _persist_pages(
-    pages: Iterable[Path], *, file_storage: FileStorage, stem: str
-) -> tuple[ImageContent, ...]:
-    """T21: store the PNG of each page of a scanned PDF as ``{stem}.page-{N:04d}.png``.
-
-    Returns the pages as :class:`~persona.schema.content.ImageContent` (workspace-path
-    references; Spec 13 D-13-X-now option (c) shape, no inlined bytes). The conversation
-    message that references this document carries them so the Spec 13 T09 router pre-filter
-    routes the turn to a vision-capable tier (D-13-X-pdf-contract).
-    """
-    images: list[ImageContent] = []
-    for number, page in enumerate(pages, start=1):
-        # R5-D-4: through the backend (local byte-identical / S3 object).
-        key = f"{stem}.page-{number:04d}.png"
-        file_storage.put(key, page.read_bytes(), content_type="image/png")
-        images.append(ImageContent(workspace_path=key, media_type="image/png"))
-    return tuple(images)
 
 
 # ----- helpers (private) -----------------------------------------------------

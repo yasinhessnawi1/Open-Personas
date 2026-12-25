@@ -1,7 +1,7 @@
 """Unit tests for ``persona_api.services.document_service`` (spec 14 T13).
 
 Covers the workspace+sidecar layout, the upload → parse → ingest pipeline,
-the vision-handoff-required 422 path (no orphans), per-document removal,
+scanned PDFs (no orphans), per-document removal,
 the cascade-helper for T19, and the criterion-#11 workspace-layout
 assertion (Refinement #3: workspace path matches resolve_sandbox_path
 semantics; Spec 12 runtime NOT required).
@@ -9,6 +9,7 @@ semantics; Spec 12 runtime NOT required).
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -175,6 +176,9 @@ class TestUploadSmallDoc:
         )
         assert len(refs) == 1
         assert refs[0].format == "txt"
+        # An api of an earlier version refuses a field it does not know, even an empty one.
+        [sidecar] = sandbox_root.rglob("*.meta.json")
+        assert None not in json.loads(sidecar.read_bytes()).values()
 
     def test_upload_registers_conversation_artifact(
         self, sandbox_root: Path, document_store: DocumentStore
@@ -282,94 +286,84 @@ class TestUploadCorruptFile:
         assert [p for p in sandbox_root.rglob("*") if p.is_file()] == []
 
 
-class TestVisionHandoffPath:
-    """T21 — scanned PDFs succeed via rasterisation + ImageContent.
+class TestScannedPages:
+    """There is no text in a scan, so nobody may take it for a document that was read."""
 
-    The T13 interim contract (raise VisionHandoffRequiredError → 422) is
-    GONE. T21's wiring: rasterise each page via pypdfium2 + Pillow, persist
-    page PNGs under the workspace, return a DocumentRef carrying
-    ImageContent references for the runtime's vision-tier routing
-    (Spec 13 D-13-X-pdf-contract).
-    """
-
-    def test_scanned_pdf_returns_vision_handoff_strategy(
+    def test_a_scan_is_refused_and_nothing_of_it_is_stored(
         self, sandbox_root: Path, document_store: DocumentStore
     ) -> None:
-        scanned = FIXTURE_DIR / "scanned-like.pdf"
+        with pytest.raises(CorruptDocumentError) as info:
+            upload(
+                file_storage=LocalFileStorage(sandbox_root),
+                owner_id="owner",
+                persona_id="astrid",
+                conversation_id="conv1",
+                file_bytes=(FIXTURE_DIR / "scanned-like.pdf").read_bytes(),
+                filename="scan.pdf",
+                document_store=document_store,
+            )
+
+        assert info.value.context["reason"] == "scan"
+        assert [p for p in sandbox_root.rglob("*") if p.is_file()] == []
+
+    def test_scans_among_other_pages_are_named_to_the_person_and_the_persona(
+        self, sandbox_root: Path, document_store: DocumentStore
+    ) -> None:
+        storage = LocalFileStorage(sandbox_root)
         ref = upload(
-            file_storage=LocalFileStorage(sandbox_root),
+            file_storage=storage,
             owner_id="owner",
             persona_id="astrid",
             conversation_id="conv1",
-            file_bytes=scanned.read_bytes(),
-            filename="scan.pdf",
+            file_bytes=(FIXTURE_DIR / "partly-scanned.pdf").read_bytes(),
+            filename="lease.pdf",
             document_store=document_store,
         )
-        assert ref.strategy == IngestStrategy.VISION_HANDOFF
-        assert ref.format == "pdf"
+        where = {"owner_id": "owner", "persona_id": "astrid", "conversation_id": "conv1"}
+        [listed] = list_for_conversation(file_storage=storage, **where)
+        context = build_document_context(
+            file_storage=storage,
+            user_message="what does it say?",
+            document_store=document_store,
+            **where,
+        )
 
-    def test_scanned_pdf_populates_image_content(
+        assert ref.pages_without_text == listed.pages_without_text == "2, 4-5"
+        assert context.attached_documents[0].pages_without_text == "2, 4-5"
+        assert "twelve months" in context.whole_inject_docs[0].full_text
+
+    def test_a_scan_from_an_earlier_version_is_listed_and_can_be_removed(
         self, sandbox_root: Path, document_store: DocumentStore
     ) -> None:
-        scanned = FIXTURE_DIR / "scanned-like.pdf"
-        ref = upload(
-            file_storage=LocalFileStorage(sandbox_root),
-            owner_id="owner",
-            persona_id="astrid",
-            conversation_id="conv1",
-            file_bytes=scanned.read_bytes(),
-            filename="scan.pdf",
-            document_store=document_store,
-        )
-        # The fixture has 3 pages.
-        assert len(ref.images) == 3
-        for image in ref.images:
-            assert image.media_type == "image/png"
-            assert image.type == "image"
-            # The workspace_path follows the Spec 03 sandbox layout.
-            assert "documents/" in image.workspace_path
-            assert image.workspace_path.endswith(".png")
+        storage = LocalFileStorage(sandbox_root)
+        where = {"owner_id": "owner", "persona_id": "astrid", "conversation_id": "conv1"}
+        key = f"owner/astrid/conversations/conv1/{DOCUMENT_DIR_NAME}/scan-1a2b3c4d"
+        page = {"type": "image", "workspace_path": f"{key}.page-0001.png"}
+        sidecar = {
+            "doc_ref": "scan-1a2b3c4d",
+            "filename": "scan.pdf",
+            "title": "scan.pdf",
+            "format": "pdf",
+            "workspace_path": f"{key}.pdf",
+            "strategy": "vision_handoff",
+            "token_count": 0,
+            "page_count": 1,
+            "images": [{**page, "media_type": "image/png"}],
+        }
+        storage.put(f"{key}.pdf", b"%PDF")
+        storage.put(f"{key}.page-0001.png", b"picture")
+        storage.put(f"{key}.pdf.meta.json", json.dumps(sidecar).encode())
 
-    def test_rasterised_pages_persisted_to_workspace(
-        self, sandbox_root: Path, document_store: DocumentStore
-    ) -> None:
-        scanned = FIXTURE_DIR / "scanned-like.pdf"
-        ref = upload(
-            file_storage=LocalFileStorage(sandbox_root),
-            owner_id="owner",
-            persona_id="astrid",
-            conversation_id="conv1",
-            file_bytes=scanned.read_bytes(),
-            filename="scan.pdf",
-            document_store=document_store,
-        )
-        for image in ref.images:
-            absolute = sandbox_root / image.workspace_path
-            assert absolute.exists(), f"rasterised page missing at {absolute}"
-            # PNG magic bytes.
-            assert absolute.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+        [listed] = list_for_conversation(file_storage=storage, **where)
+        assert listed.filename == "scan.pdf"
 
-    def test_scanned_pdf_listed_in_attached_documents(
-        self, sandbox_root: Path, document_store: DocumentStore
-    ) -> None:
-        scanned = FIXTURE_DIR / "scanned-like.pdf"
-        upload(
-            file_storage=LocalFileStorage(sandbox_root),
-            owner_id="owner",
-            persona_id="astrid",
-            conversation_id="conv1",
-            file_bytes=scanned.read_bytes(),
-            filename="scan.pdf",
+        remove_document(
+            file_storage=storage,
+            doc_ref=listed.doc_ref,
             document_store=document_store,
+            **where,
         )
-        refs = list_for_conversation(
-            file_storage=LocalFileStorage(sandbox_root),
-            owner_id="owner",
-            persona_id="astrid",
-            conversation_id="conv1",
-        )
-        assert len(refs) == 1
-        assert refs[0].strategy == IngestStrategy.VISION_HANDOFF
+        assert [p for p in sandbox_root.rglob("*") if p.is_file()] == []
 
 
 class TestListForConversation:

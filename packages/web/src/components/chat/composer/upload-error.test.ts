@@ -58,12 +58,8 @@ describe("uploadErrorMessage", () => {
     ],
     [
       422,
-      refusal("document_too_long", {
-        reason: "scanned_pages",
-        pages: "130",
-        max_pages: "100",
-      }),
-      "a scan of 130 pages. We can read at most 100",
+      refusal("corrupt_document", { reason: "scan" }),
+      "lease.pdf is a scan, so there is no text in it to read. Attach a version with text, or pictures of the pages you need.",
     ],
     [
       422,

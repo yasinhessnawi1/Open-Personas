@@ -676,6 +676,7 @@ def _descriptor(
     doc_format: str,
     *,
     page_count: int | None = None,
+    pages_without_text: str | None = None,
     sheet_names: tuple[str, ...] | None = None,
     size_bytes: int | None = None,
 ) -> DocumentDescriptor:
@@ -683,6 +684,7 @@ def _descriptor(
         title=title,
         format=doc_format,
         page_count=page_count,
+        pages_without_text=pages_without_text,
         sheet_names=sheet_names,
         size_bytes=size_bytes,
     )
@@ -766,6 +768,36 @@ class TestSynopsisRendering:
         text = messages[0].content
         assert "Attached documents:" in text
         assert "tenancy.pdf (PDF, 187 pages, 84 KB)" in text
+        assert "You have not seen" not in text
+
+    def test_the_model_is_told_which_pages_it_has_not_seen(
+        self,
+        builder: PromptBuilder,
+        persona: Persona,
+        empty_context: RetrievedContext,
+    ) -> None:
+        doc_ctx = DocumentContext(
+            attached_documents=(
+                _descriptor("notes.pdf", "pdf", page_count=2),
+                _descriptor("lease.pdf", "pdf", page_count=9, pages_without_text="2, 5-7"),
+            ),
+        )
+        text = (
+            builder.build(
+                persona,
+                empty_context,
+                history=[],
+                skill_index="",
+                user_message="hi",
+                max_tokens=8000,
+                document_context=doc_ctx,
+            )[0]
+        ).content
+        assert (
+            "notes.pdf (PDF, 2 pages); "
+            "lease.pdf (PDF, 9 pages, little or no text on pages 2, 5-7)\n"
+            "You have not seen the pages with little or no text"
+        ) in text
 
     def test_xlsx_descriptor_with_sheets(
         self,

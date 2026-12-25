@@ -18,14 +18,9 @@ from persona.documents.errors import (
     DocumentTooLongError,
     MissingDependencyError,
 )
-from persona_api import document_reader, document_reader_child
+from persona_api import document_reader
 from persona_api.document_reader import read_document
-from persona_api.document_reader_child import (
-    MAX_PAGE_PIXELS,
-    MAX_PAGE_SIDE_PX,
-    _page_scale,
-    read_into,
-)
+from persona_api.document_reader_child import read_into
 
 FIXTURES = Path(__file__).resolve().parents[3] / "core" / "tests" / "fixtures" / "documents"
 
@@ -33,8 +28,7 @@ FIXTURES = Path(__file__).resolve().parents[3] / "core" / "tests" / "fixtures" /
 def _read(name: str) -> str:
     """The text of the fixture ``name``, uploaded as ``mine.<ext>``."""
     data, extension = (FIXTURES / name).read_bytes(), Path(name).suffix
-    with read_document(data, extension=extension, filename=f"mine{extension}") as reading:
-        return reading.result.full_text
+    return read_document(data, extension=extension, filename=f"mine{extension}").full_text
 
 
 def _child_runs(monkeypatch: pytest.MonkeyPatch, code: str) -> None:
@@ -62,15 +56,6 @@ class TestTheProcess:
 
         assert _read(name).startswith(text)
 
-    def test_the_pages_of_a_scan_come_as_pictures_and_do_not_stay(self) -> None:
-        scan = (FIXTURES / "scanned-like.pdf").read_bytes()
-
-        with read_document(scan, extension=".pdf", filename="scan.pdf") as reading:
-            pages = [page.read_bytes()[:8] for page in reading.pages]
-
-        assert pages == [b"\x89PNG\r\n\x1a\n"] * 3
-        assert not any(page.exists() for page in reading.pages)
-
     def test_its_error_is_raised_here_with_the_name_the_person_knows(self) -> None:
         with pytest.raises(CorruptDocumentError) as info:
             _read("corrupt.docx")
@@ -82,7 +67,7 @@ class TestTheProcess:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("APP_DATABASE_URL", "secret")
-        monkeypatch.setenv("PERSONA_DOC_PDF_RASTER_DPI", "200")
+        monkeypatch.setenv("PERSONA_DOC_SPREADSHEET_ROW_CAP", "200")
         _child_runs(
             monkeypatch,
             "import json, os, pathlib, sys\n"
@@ -92,7 +77,7 @@ class TestTheProcess:
 
         names = _read("sample.txt").split()
 
-        assert "PERSONA_DOC_PDF_RASTER_DPI" in names
+        assert "PERSONA_DOC_SPREADSHEET_ROW_CAP" in names
         assert "APP_DATABASE_URL" not in names
 
     def test_it_is_stopped_when_it_takes_too_long(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -136,14 +121,11 @@ class TestTheProcess:
 
         assert info.value.context == {"reason": "unreadable", "filename": "mine.txt"}
 
-    @pytest.mark.parametrize("limit", ["MAX_RESULT_BYTES", "MAX_PAGES_BYTES"])
-    def test_no_more_is_taken_from_it_than_the_limits(
-        self, limit: str, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(document_reader, limit, 100)
+    def test_no_more_is_taken_from_it_than_the_limit(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(document_reader, "MAX_RESULT_BYTES", 100)
 
         with pytest.raises(CorruptDocumentError) as info:
-            _read("scanned-like.pdf")
+            _read("sample-text.pdf")
 
         assert info.value.context["reason"] == "unreadable"
 
@@ -168,7 +150,7 @@ class TestTheProcess:
 
         refused, limits, niceness = json.loads(done.stdout)
         assert refused
-        assert limits == [[60, 65], [64 * 1024 * 1024] * 2, [0, 0]]
+        assert limits == [[60, 65], [16 * 1024 * 1024] * 2, [0, 0]]
         assert niceness >= 10
 
 
@@ -190,49 +172,6 @@ class TestWhatTheProcessWrites:
     @pytest.fixture(autouse=True)
     def _in_this_process(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(document_reader, "_run_child", read_into)
-
-    @pytest.mark.parametrize("dpi", [150, 300])
-    def test_an_ordinary_page_is_rendered_in_full(self, dpi: int) -> None:
-        assert _page_scale(595.28, 841.89, dpi) == dpi / 72.0  # A4
-
-    @pytest.mark.parametrize(
-        ("width", "height"),
-        [(14_400.0, 14_400.0), (2_000_000.0, 2_000_000.0), (1.0, 5_000_000.0), (0.0, 0.0)],
-    )
-    def test_no_page_is_rendered_larger_than_the_limits(self, width: float, height: float) -> None:
-        """The size is computed here, never rendered: such a page would need gigabytes."""
-        scale = _page_scale(width, height, 300)
-
-        assert scale > 0
-        assert width * scale * height * scale <= MAX_PAGE_PIXELS * 1.001
-        assert max(width, height) * scale <= MAX_PAGE_SIDE_PX * 1.001
-
-    def test_the_pages_are_rendered_at_that_scale(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(document_reader_child, "MAX_PAGE_PIXELS", 10_000)
-        scan = (FIXTURES / "scanned-like.pdf").read_bytes()
-
-        with read_document(scan, extension=".pdf", filename="scan.pdf") as reading:
-            headers = [page.read_bytes()[16:24] for page in reading.pages]
-
-        for header in headers:
-            width, height = int.from_bytes(header[:4], "big"), int.from_bytes(header[4:], "big")
-            assert (width - 1) * (height - 1) <= 10_000  # each side is rounded up
-
-    def test_a_scan_with_too_many_pages_is_refused(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(document_reader_child, "MAX_SCANNED_PAGES", 2)
-
-        with pytest.raises(DocumentTooLongError, match="has 3 pages.*at most 2.*Split") as info:
-            _read("scanned-like.pdf")
-
-        assert info.value.context["reason"] == "scanned_pages"
-
-    def test_a_scan_whose_pictures_are_too_large_together_is_refused(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(document_reader_child, "MAX_PAGES_BYTES", 100_000)
-
-        with pytest.raises(DocumentTooLongError, match="takes too long to read"):
-            _read("scanned-like.pdf")
 
     def test_a_document_that_needs_too_much_memory_is_refused(
         self, monkeypatch: pytest.MonkeyPatch

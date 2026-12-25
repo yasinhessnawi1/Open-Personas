@@ -268,7 +268,6 @@ describe("useComposerAttachments", () => {
           page_count: 1,
           sheet_names: null,
           size_bytes: 100,
-          images: [],
         });
         // Verify the body carries conversation_id BEFORE firing onload.
         if (body?.get("conversation_id") !== "conv_1") {

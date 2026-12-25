@@ -104,7 +104,7 @@ def test_the_closure_holds_no_voice_package() -> None:
 def test_the_closure_holds_the_libraries_that_read_documents() -> None:
     """Without them the api answers 503 to every PDF, Word and Excel file."""
     installed = closure(_lock(), SYNC_PACKAGE)
-    assert {"openpyxl", "pillow", "pypdf", "pypdfium2", "python-docx"} <= installed
+    assert {"openpyxl", "pypdf", "python-docx"} <= installed
 
 
 def test_every_native_package_in_the_closure_has_an_arm64_wheel() -> None:

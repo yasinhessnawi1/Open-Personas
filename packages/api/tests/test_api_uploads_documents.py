@@ -22,7 +22,6 @@ import pytest
 from fastapi.testclient import TestClient
 from persona.errors import MemoryOwnerMissingError
 from persona.stores.document_store import DocumentStore
-from persona_api import document_reader, document_reader_child
 from persona_api.app import create_app
 from persona_api.auth import AuthenticatedUser
 from persona_api.config import APIConfig
@@ -308,60 +307,37 @@ class TestCorruptDocument:
         assert body["detail"]["error"] == "corrupt_document"
 
 
-class TestVisionHandoffPath:
-    """T21 — scanned PDFs succeed via rasterisation + ImageContent
-    (no longer 422). The interim VisionHandoffRequiredError → 422 path has
-    been removed per the TODO(T21) close-out.
-    """
-
-    def test_scanned_pdf_returns_201_with_vision_handoff_strategy(self, client: TestClient) -> None:
-        scanned_path = (
-            Path(__file__).resolve().parents[2]
-            / "core"
-            / "tests"
-            / "fixtures"
-            / "documents"
-            / "scanned-like.pdf"
-        ).resolve()
-        scanned_bytes = scanned_path.read_bytes()
-        resp = client.post(
-            f"/v1/personas/{_PID}/uploads",
-            headers=_auth(),
-            files={"file": ("scan.pdf", scanned_bytes, "application/pdf")},
-            data={"conversation_id": "conv_u1"},
-        )
-        assert resp.status_code == 201
-        body = resp.json()
-        assert body["strategy"] == "vision_handoff"
-        assert len(body["images"]) == 3  # fixture has 3 pages
-        for image in body["images"]:
-            assert image["type"] == "image"
-            assert image["media_type"] == "image/png"
-            assert image["workspace_path"].endswith(".png")
-
-    def test_a_scan_over_the_page_limit_is_refused_in_plain_words(
-        self, client: TestClient, workspace_root: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(document_reader, "_run_child", document_reader_child.read_into)
-        monkeypatch.setattr(document_reader_child, "MAX_SCANNED_PAGES", 2)
+class TestScannedPages:
+    def _upload(self, client: TestClient, name: str) -> httpx.Response:
         fixtures = Path(__file__).resolve().parents[2] / "core" / "tests" / "fixtures"
-        scan = (fixtures / "documents" / "scanned-like.pdf").read_bytes()
-
-        resp = client.post(
+        data = (fixtures / "documents" / name).read_bytes()
+        return client.post(
             f"/v1/personas/{_PID}/uploads",
             headers=_auth(),
-            files={"file": ("scan.pdf", scan, "application/pdf")},
+            files={"file": ("lease.pdf", data, "application/pdf")},
             data={"conversation_id": "conv_u1"},
         )
+
+    def test_a_scan_is_refused_in_plain_words(
+        self, client: TestClient, workspace_root: Path
+    ) -> None:
+        resp = self._upload(client, "scanned-like.pdf")
 
         assert resp.status_code == 422
         detail = resp.json()["detail"]
-        assert detail["error"] == "document_too_long"
+        assert detail["error"] == "corrupt_document"
+        assert detail["context"]["reason"] == "scan"
         assert detail["detail"] == (
-            "This scanned PDF has 3 pages. A scanned PDF can have at most 2. "
-            "Split it into smaller files and upload each one."
+            "This PDF is a scan, so there is no text in it to read. Attach a version with "
+            "text, or pictures of the pages you need."
         )
         assert [p for p in workspace_root.rglob("*") if p.is_file()] == []
+
+    def test_scans_among_other_pages_are_named(self, client: TestClient) -> None:
+        resp = self._upload(client, "partly-scanned.pdf")
+
+        assert resp.status_code == 201
+        assert resp.json()["pages_without_text"] == "2, 4-5"
 
 
 class TestTheWorkIsBounded:

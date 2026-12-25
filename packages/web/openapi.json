@@ -2746,7 +2746,7 @@
       "post": {
         "tags": ["uploads"],
         "summary": "Create Upload",
-        "description": "Validate + store an upload under the caller's persona.\n\nDispatches by content-type per CSA-2 + D-14-X-uploads-coordination:\n\n- ``image/*`` (PNG / JPEG / WebP / GIF) \u2192 :func:`image_service.upload`\n  (Spec 13). Returns ``{\"workspace_path\", \"media_type\", \"size_bytes\"}``.\n- **Document MIME types** (PDF / DOCX / XLSX / CSV / TXT / MD / code)\n  \u2192 :func:`document_service.upload` (Spec 14). Requires a\n  ``conversation_id`` form field (documents are conversation-scoped per\n  Dominant Concern #1; the conversation existence + ownership are\n  verified via :func:`chat_service.get_conversation`). Returns the\n  :class:`document_service.DocumentRef` as JSON.\n- Anything else \u2192 415 Unsupported Media Type.\n\nCross-tenant persona id \u2192 404 (persona pre-flight); cross-tenant\nconversation_id \u2192 404 (chat_service.get_conversation under RLS).\nValidation errors \u2192 422 with structured body. A scanned PDF is not one of\nthem: T21 rasterises its pages and the returned\n:class:`document_service.DocumentRef` carries them as ``ImageContent``\nreferences for the vision tier (Spec 13's PDF contract).",
+        "description": "Validate + store an upload under the caller's persona.\n\nDispatches by content-type per CSA-2 + D-14-X-uploads-coordination:\n\n- ``image/*`` (PNG / JPEG / WebP / GIF) \u2192 :func:`image_service.upload`\n  (Spec 13). Returns ``{\"workspace_path\", \"media_type\", \"size_bytes\"}``.\n- **Document MIME types** (PDF / DOCX / XLSX / CSV / TXT / MD / code)\n  \u2192 :func:`document_service.upload` (Spec 14). Requires a\n  ``conversation_id`` form field (documents are conversation-scoped per\n  Dominant Concern #1; the conversation existence + ownership are\n  verified via :func:`chat_service.get_conversation`). Returns the\n  :class:`document_service.DocumentRef` as JSON.\n- Anything else \u2192 415 Unsupported Media Type.\n\nCross-tenant persona id \u2192 404 (persona pre-flight); cross-tenant\nconversation_id \u2192 404 (chat_service.get_conversation under RLS).\nValidation errors \u2192 422 with structured body. A scanned PDF is one of them:\nthere is no text in it to read. A PDF where only some pages are scans is\naccepted, and ``pages_without_text`` in the answer names those pages.",
         "operationId": "create_upload_v1_personas__persona_id__uploads_post",
         "parameters": [
           {
@@ -6779,6 +6779,17 @@
             ],
             "title": "Page Count"
           },
+          "pages_without_text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pages Without Text"
+          },
           "sheet_names": {
             "anyOf": [
               {
@@ -6803,17 +6814,8 @@
               }
             ],
             "title": "Size Bytes"
-          },
-          "images": {
-            "items": {
-              "$ref": "#/components/schemas/ImageContent"
-            },
-            "type": "array",
-            "title": "Images",
-            "default": []
           }
         },
-        "additionalProperties": false,
         "type": "object",
         "required": [
           "doc_ref",
@@ -7360,30 +7362,6 @@
         "title": "HologramPart",
         "description": "One simple solid of a made hologram (Spec HG0).\n\nAttributes:\n    shape: What it is. ``lathe`` turns ``profile`` around the upright axis; ``tube``\n        runs along ``path``.\n    at: Its centre, or for ``lathe`` and ``tube`` where their own zero goes.\n    size: Full width, height and depth. Needed except for ``lathe`` and ``tube``.\n    turn: Degrees around x, y and z.\n    profile: ``lathe`` only: radius and height, from bottom to top.\n    path: ``tube`` only: the points it runs through.\n    thick: ``tube`` only: its radius.\n    glow: How bright it is.\n    mirror: Also drawn on the other side, left to right.\n    around: How many times it is repeated around the middle.\n    move: How it moves, if it does. ``talk`` moves with the persona's voice."
       },
-      "ImageContent": {
-        "properties": {
-          "type": {
-            "type": "string",
-            "const": "image",
-            "title": "Type",
-            "default": "image"
-          },
-          "workspace_path": {
-            "type": "string",
-            "title": "Workspace Path"
-          },
-          "media_type": {
-            "type": "string",
-            "enum": ["image/png", "image/jpeg", "image/webp", "image/gif"],
-            "title": "Media Type"
-          }
-        },
-        "additionalProperties": false,
-        "type": "object",
-        "required": ["workspace_path", "media_type"],
-        "title": "ImageContent",
-        "description": "An image *reference* block within a multimodal message ``content`` list.\n\nPer Spec 13 D-13-X-now option (c), the message store carries only the\nworkspace reference \u2014 image bytes live exactly once under the persona's\nSpec 03 workspace and are resolved at send time by the backend\nserialisers (Spec 13 T05/T06). This is the structural guard behind\nDominant Concern #2: the ``messages`` table size grows with reference\ncount, not with image bytes. See\n``docs/specs/phase2/spec_13/decisions.md`` (D-13-X-now) and the T13\nstore-by-reference regression test.\n\nAttributes:\n    type: Discriminator tag \u2014 always the literal ``\"image\"`` so the\n        :data:`MessageContent` tagged union can resolve this block by\n        its ``type`` field on deserialisation.\n    workspace_path: The reference into the persona workspace (Spec 03).\n        Resolved to bytes only at backend-send time; the message store\n        never holds the bytes themselves.\n    media_type: One of the four supported image MIME types per\n        **D-13-3**: ``image/png``, ``image/jpeg``, ``image/webp``,\n        ``image/gif``. Any other value is rejected at validation time.\n    inline_bytes: Optional already-resolved raw image bytes. When a caller\n        (e.g. the hosted ``chat_service``, which resolves upload bytes at\n        the API boundary) sets this, the backend vision serialisers\n        base64-encode it DIRECTLY and skip both the ``workspace_root``\n        filesystem read and the ``workspace_root is None`` guard. This is\n        the transport for the live image-workspace cascade: the chat tier\n        backend is app-scoped/cached and never receives a per-request\n        ``workspace_root``, so without inline bytes the image would never\n        reach the model. ``None`` keeps the legacy workspace-path resolution\n        path (used by the persisted-history replay path). This field is\n        NEVER persisted \u2014 the API collapses message content to its\n        :class:`TextContent` blocks at the store boundary (D-13-X-now\n        option c keeps the ``messages`` table bounded by reference count,\n        not image bytes), so the store invariant is unaffected."
-      },
       "ImageGenRequest": {
         "properties": {
           "prompt": {
@@ -7438,14 +7416,9 @@
       },
       "IngestStrategy": {
         "type": "string",
-        "enum": [
-          "whole_inject",
-          "retrieval",
-          "vision_handoff_required",
-          "vision_handoff"
-        ],
+        "enum": ["whole_inject", "retrieval", "vision_handoff"],
         "title": "IngestStrategy",
-        "description": "The ingestion paths a document can take.\n\n``VISION_HANDOFF_REQUIRED`` is what :func:`ingest_document` returns when\nthe parser sets ``needs_vision_handoff=True`` \u2014 the caller (T13's\n:func:`persona_api.services.document_service.upload`) detects this and\nperforms the actual rasterisation + ImageContent creation (T21). The\ncaller-side outcome ``VISION_HANDOFF`` records the completed handoff\non the persisted :class:`DocumentRef`."
+        "description": "The ingestion paths a document can take.\n\n``VISION_HANDOFF`` is no longer taken: it marks a scanned PDF that an earlier\nversion stored, which can still be listed and removed."
       },
       "InitiativeDeclineOut": {
         "properties": {

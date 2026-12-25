@@ -28,11 +28,11 @@ const SENTENCE: Record<string, string> = {
   empty_after_decode: "no_text",
   no_rows: "no_text",
   no_sheets: "no_text",
+  scan: "scan",
   encrypted: "password",
   password_or_old_format: "password_or_old_format",
   corrupt_document: "damaged",
   // A document that holds more than is read of one.
-  scanned_pages: "too_many_scanned_pages",
   document_too_long: "too_long",
   // A picture.
   decompression_bomb: "picture_too_large",
@@ -65,5 +65,5 @@ export function uploadErrorMessage(
     SENTENCE[error.code] ??
     SENTENCE[error.status] ??
     "failed";
-  return t(`validation.${sentence}`, { ...error.context, ...values });
+  return t(`validation.${sentence}`, values);
 }

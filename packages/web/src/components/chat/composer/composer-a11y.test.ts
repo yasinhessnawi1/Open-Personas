@@ -100,7 +100,7 @@ describe("F3 T20 — every composer i18n key resolves in en.json", () => {
     "chat.composer.upload.failed",
     "chat.composer.documents.panelTitle",
     "chat.composer.documents.panelEmpty",
-    "chat.composer.documents.scannedCue",
+    "chat.composer.documents.pagesWithoutText",
     "chat.composer.documents.removeConfirmation",
   ];
 

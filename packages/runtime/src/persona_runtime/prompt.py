@@ -368,6 +368,8 @@ class DocumentDescriptor(BaseModel):
     title: str
     format: str
     page_count: int | None = None
+    pages_without_text: str | None = None
+    """The pages with little or no text, such as scans: ``2, 5-7``."""
     sheet_names: tuple[str, ...] | None = None
     size_bytes: int | None = None
 
@@ -1087,12 +1089,20 @@ class PromptBuilder:
         model was told documents *exist* but never where to read them, and the
         ``code_execution`` verification block points it at ``/workspace/out``
         (the produced-files dir), which never contains uploads.
+
+        Pages that are scans or pictures are named with their document, and the
+        model is told that it has not seen them.
         """
         descriptors = [
             PromptBuilder._format_document_descriptor(doc)
             for doc in document_context.attached_documents
         ]
         synopsis = "Attached documents: " + "; ".join(descriptors)
+        if any(doc.pages_without_text for doc in document_context.attached_documents):
+            synopsis += (
+                "\nYou have not seen the pages with little or no text: they are scans or "
+                "pictures. Say so when it matters, and do not guess what is on them."
+            )
         folder = document_context.files_folder
         return (
             synopsis
@@ -1110,6 +1120,7 @@ class PromptBuilder:
 
         Examples:
         - ``tenancy.pdf (PDF, 187 pages, 84 KB)``
+        - ``lease.pdf (PDF, 9 pages, 84 KB, little or no text on pages 2, 5-7)``
         - ``finance.xlsx (XLSX, 3 sheets)``
         - ``memo.txt (TXT, 2 KB)``
         """
@@ -1125,7 +1136,12 @@ class PromptBuilder:
             return f"{doc.title} ({format_upper}, {n} {sheets_word}{size_part})"
         if doc.page_count is not None and doc.page_count > 0:
             pages_word = "page" if doc.page_count == 1 else "pages"
-            return f"{doc.title} ({format_upper}, {doc.page_count} {pages_word}{size_part})"
+            unseen = (
+                f", little or no text on pages {doc.pages_without_text}"
+                if doc.pages_without_text
+                else ""
+            )
+            return f"{doc.title} ({format_upper}, {doc.page_count} {pages_word}{size_part}{unseen})"
         return f"{doc.title} ({format_upper}{size_part})"
 
     @staticmethod

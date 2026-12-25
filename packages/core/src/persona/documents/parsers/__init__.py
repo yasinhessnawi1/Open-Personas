@@ -4,8 +4,8 @@ The parser dispatcher + shared :class:`ParseResult` shape. Per-format
 parser modules (``text.py`` / ``csv.py`` / ``docx.py`` / ``xlsx.py`` /
 ``pdf.py``) are **lazy-imported** by :func:`parse_document` so a minimal
 install stays minimal — importing this package does NOT load ``pypdf`` /
-``python-docx`` / ``openpyxl`` / ``pypdfium2`` (D-14-X-documents-extra +
-the user's T11 framing note).
+``python-docx`` / ``openpyxl`` (D-14-X-documents-extra + the user's T11
+framing note).
 
 Dispatch is by **file extension** (lowercased) on the supplied path. The
 dispatcher knows three classes of format:
@@ -40,7 +40,6 @@ if TYPE_CHECKING:
 __all__ = [
     "FLAG_CORRUPT",
     "FLAG_EMPTY_EXTRACTION",
-    "FLAG_NO_TEXT_LAYER",
     "FLAG_PARTIAL_EXTRACTION",
     "FLAG_ROW_CAP_TRUNCATED",
     "MAX_DOCUMENT_CHARS",
@@ -66,15 +65,9 @@ MAX_DOCUMENT_SECTIONS: int = 9_000
 FLAG_PARTIAL_EXTRACTION: str = "partial_extraction"
 
 #: Flag set when the source file appears non-empty but extraction yielded
-#: no text. For PDFs this triggers the vision handoff (T21); for other
-#: formats it surfaces as a :class:`persona.documents.errors.CorruptDocumentError`
+#: no text. It surfaces as a :class:`persona.documents.errors.CorruptDocumentError`
 #: at the parser boundary.
 FLAG_EMPTY_EXTRACTION: str = "empty_extraction"
-
-#: Flag set on PDFs whose text-layer extraction is below D-14-2's coverage
-#: threshold. The ingest layer (T12 → T21) treats this as the trigger for
-#: the scanned-PDF → vision boundary.
-FLAG_NO_TEXT_LAYER: str = "no_text_layer"
 
 #: Flag set on CSV / XLSX parsers when the input exceeded D-14-3's row cap
 #: and only the summary + sample rows are present.
@@ -89,9 +82,8 @@ class ParseResult(BaseModel):
     """A parser's output — natural-boundary sections + format metadata.
 
     The :class:`persona.documents.chunker.chunk_document` function takes
-    :attr:`sections` directly. The ingest layer (T12) reads :attr:`flags`
-    to decide between text-path / vision-handoff (PDFs) / corrupt-error
-    surfaces, and reads :attr:`page_count` / :attr:`sheet_names` /
+    :attr:`sections` directly. The ingest layer (T12) reads
+    :attr:`page_count` / :attr:`pages_without_text` / :attr:`sheet_names` /
     :attr:`size_bytes` for the auto-generated "what's in scope" synopsis
     (T16 / D-14-X-synopsis-source).
 
@@ -106,15 +98,10 @@ class ParseResult(BaseModel):
     page_count: int | None = Field(default=None, ge=0)
     sheet_names: tuple[str, ...] | None = None
     size_bytes: int | None = Field(default=None, ge=0)
-    #: Set ``True`` by the PDF parser when the text-layer extraction is below
-    #: D-14-2's coverage threshold (chars-per-page < 50). Read by the ingest
-    #: layer (T12 → T21): if ``True`` and T21's vision handoff is wired, the
-    #: pages are rasterised and routed to a vision-capable model; if T21 is
-    #: not yet wired in the current build (interim state), the document
-    #: service surfaces a clean "scanned PDF — vision support not yet wired
-    #: in this build" error to the user (Spec 13 fail-loud discipline applied
-    #: at the Spec 14 interim state).
-    needs_vision_handoff: bool = False
+    #: The pages of a PDF whose content is not in :attr:`sections`, or only a few words
+    #: of it: scans and pictures. As a person writes them, ``2, 5-7``, and never long.
+    #: ``None`` when there are none.
+    pages_without_text: str | None = None
 
     @property
     def full_text(self) -> str:

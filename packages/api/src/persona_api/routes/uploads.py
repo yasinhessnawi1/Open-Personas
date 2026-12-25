@@ -215,10 +215,9 @@ async def create_upload(
 
     Cross-tenant persona id → 404 (persona pre-flight); cross-tenant
     conversation_id → 404 (chat_service.get_conversation under RLS).
-    Validation errors → 422 with structured body. A scanned PDF is not one of
-    them: T21 rasterises its pages and the returned
-    :class:`document_service.DocumentRef` carries them as ``ImageContent``
-    references for the vision tier (Spec 13's PDF contract).
+    Validation errors → 422 with structured body. A scanned PDF is one of them:
+    there is no text in it to read. A PDF where only some pages are scans is
+    accepted, and ``pages_without_text`` in the answer names those pages.
     """
     _ensure_persona_visible(request, persona_id)
 
@@ -429,11 +428,7 @@ async def _handle_document_upload(
     the document service runs the parse and ingest pipeline and returns a
     :class:`DocumentRef`. That runs in a thread: other requests go on while a file is read.
 
-    A scanned PDF is not rejected here. T21 wired the real vision handoff, so
-    the document service rasterises the pages and the returned
-    :class:`DocumentRef` carries them as ``ImageContent`` references (Spec 13's
-    PDF contract); the interim exception and the catch that translated it to a
-    422 are both gone, as the comment further down records.
+    A scanned PDF is refused like a file that cannot be read (422, reason ``scan``).
     """
     # 404 on cross-tenant conversation_id (RLS-scoped via chat_service).
     chat_service.get_conversation(
@@ -513,11 +508,6 @@ async def _handle_document_upload(
                 "context": dict(exc.context),
             },
         ) from exc
-    # T21 — VisionHandoffRequiredError is GONE; scanned PDFs succeed via
-    # rasterisation + ImageContent (Spec 13 D-13-X-pdf-contract). The
-    # TODO(T21) catch-block + the interim exception class have been removed
-    # per the close-out discipline. The returned DocumentRef carries the
-    # rasterised page images for the runtime's vision-tier routing.
 
     # The conversation can be deleted while its file is being read, and the delete could not
     # see files that were not written yet: remove them here, so nothing is left behind.

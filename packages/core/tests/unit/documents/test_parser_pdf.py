@@ -1,24 +1,14 @@
-"""Tests for ``persona.documents.parsers.pdf`` (spec 14 T10).
-
-The text-extraction path only. T11's parametrised empty-extraction test
-asserts that the no-text-layer **flag is set** for a scanned-like PDF; the
-vision-handoff trigger is wired here via :attr:`ParseResult.needs_vision_handoff`
-but the actual handoff lands in T21 (gated on Spec 13's `ImageContent`).
-
-Per the user's framing note: until T21 lands, the parser sets
-``needs_vision_handoff=True`` on scanned-PDFs; the document service (T13)
-returns a clean "scanned PDF — vision support not yet wired in this
-build" error to the user (Spec 13 fail-loud discipline applied at the
-Spec 14 interim state).
+"""Tests for ``persona.documents.parsers.pdf`` (spec 14 T10): the text of each page, and
+which pages have none.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
 
+import pypdf
 import pytest
 from persona.documents.errors import CorruptDocumentError
-from persona.documents.parsers import FLAG_NO_TEXT_LAYER
 from persona.documents.parsers.pdf import (
     DEFAULT_NO_TEXT_LAYER_THRESHOLD,
     NO_TEXT_LAYER_THRESHOLD_ENV_VAR,
@@ -31,8 +21,7 @@ FIXTURE_DIR = Path(__file__).resolve().parents[2] / "fixtures" / "documents"
 
 class TestDefaults:
     def test_default_threshold_is_50(self) -> None:
-        # D-14-2 lean — conservative; tolerates extraction noise without
-        # false-positive routing to expensive vision.
+        # D-14-2 lean: conservative, tolerates extraction noise.
         assert DEFAULT_NO_TEXT_LAYER_THRESHOLD == 50
 
 
@@ -69,11 +58,9 @@ class TestSampleTextPdf:
         result = parse_pdf(FIXTURE_DIR / "sample-text.pdf")
         assert result.page_count == 1
 
-    def test_no_vision_handoff_for_text_pdf(self) -> None:
-        # The text PDF has chars/page well above the threshold.
+    def test_no_page_is_without_text(self) -> None:
         result = parse_pdf(FIXTURE_DIR / "sample-text.pdf")
-        assert result.needs_vision_handoff is False
-        assert FLAG_NO_TEXT_LAYER not in result.flags
+        assert result.pages_without_text is None
 
     def test_size_bytes_populated(self) -> None:
         result = parse_pdf(FIXTURE_DIR / "sample-text.pdf")
@@ -81,25 +68,48 @@ class TestSampleTextPdf:
         assert result.size_bytes > 0
 
 
-class TestScannedLikePdf:
-    """A PDF below the no-text-layer threshold — sets the vision flag.
+def _pages(path: Path, numbers: list[int]) -> Path:
+    """A PDF at ``path`` with these pages of ``partly-scanned.pdf``.
 
-    The vision handoff itself is T21's substance; here we assert the flag
-    is SET, not that vision is invoked.
+    Page 1 has a text of 80 characters, and page 3 the words "Thank you.". The others are
+    pictures, page 4 with the words "Scanned by a phone" on it.
     """
+    reader, writer = pypdf.PdfReader(FIXTURE_DIR / "partly-scanned.pdf"), pypdf.PdfWriter()
+    for number in numbers:
+        writer.add_page(reader.pages[number - 1])
+    writer.write(path)
+    return path
 
-    def test_no_text_layer_flag_set(self) -> None:
-        # Fixture: 3 pages with ~1 char each → way below 50 chars/page.
-        result = parse_pdf(FIXTURE_DIR / "scanned-like.pdf")
-        assert FLAG_NO_TEXT_LAYER in result.flags
 
-    def test_needs_vision_handoff_true(self) -> None:
-        result = parse_pdf(FIXTURE_DIR / "scanned-like.pdf")
-        assert result.needs_vision_handoff is True
+class TestPagesWithoutText:
+    @pytest.mark.parametrize("numbers", [[2], [4], [2, 4, 5]])
+    def test_a_scan_is_refused_in_plain_words(self, numbers: list[int], tmp_path: Path) -> None:
+        with pytest.raises(CorruptDocumentError) as excinfo:
+            parse_pdf(_pages(tmp_path / "scan.pdf", numbers))
 
-    def test_page_count_still_populated(self) -> None:
-        result = parse_pdf(FIXTURE_DIR / "scanned-like.pdf")
-        assert result.page_count == 3
+        assert excinfo.value.message == (
+            "This PDF is a scan, so there is no text in it to read. Attach a version with "
+            "text, or pictures of the pages you need."
+        )
+        assert excinfo.value.context["reason"] == "scan"
+
+    def test_the_scans_among_other_pages_are_named(self) -> None:
+        result = parse_pdf(FIXTURE_DIR / "partly-scanned.pdf")
+
+        assert result.page_count == 5
+        assert result.pages_without_text == "2, 4-5"
+        assert "twelve months" in result.full_text
+
+    def test_a_few_words_without_a_picture_are_text(self, tmp_path: Path) -> None:
+        result = parse_pdf(_pages(tmp_path / "short.pdf", [3]))
+
+        assert result.full_text == "Thank you."
+        assert result.pages_without_text is None
+
+    def test_a_long_list_of_them_is_cut(self, tmp_path: Path) -> None:
+        result = parse_pdf(_pages(tmp_path / "mixed.pdf", [3, 2] * 21))
+
+        assert result.pages_without_text == ", ".join([*map(str, range(2, 41, 2)), "..."])
 
 
 class TestCorruptPdf:
@@ -112,6 +122,34 @@ class TestCorruptPdf:
             "empty_file",
             "unknown",
         }
+
+    def test_a_list_of_pages_that_holds_itself_is_corrupt(self, tmp_path: Path) -> None:
+        path = tmp_path / "loop.pdf"
+        path.write_bytes(
+            b"%PDF-1.4\n1 0 obj <</Pages 2 0 R>> endobj\n"
+            b"2 0 obj <</Type /Pages /Kids [2 0 R]>> endobj\n"
+            b"trailer <</Root 1 0 R>>\nstartxref\n0\n%%EOF"
+        )
+        with pytest.raises(CorruptDocumentError) as excinfo:
+            parse_pdf(path)
+        assert excinfo.value.context["reason"] == "unreadable"
+
+    def test_a_pdf_whose_pages_all_fail_is_corrupt_and_no_scan(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def _broken(_page: pypdf.PageObject) -> str:
+            raise KeyError("/DescendantFonts")
+
+        monkeypatch.setattr(pypdf.PageObject, "extract_text", _broken)
+
+        with pytest.raises(CorruptDocumentError) as excinfo:
+            parse_pdf(FIXTURE_DIR / "sample-text.pdf")
+        assert excinfo.value.context["reason"] == "unreadable"
+
+    def test_a_pdf_without_pages_is_corrupt_and_no_scan(self, tmp_path: Path) -> None:
+        with pytest.raises(CorruptDocumentError) as excinfo:
+            parse_pdf(_pages(tmp_path / "nothing.pdf", []))
+        assert excinfo.value.context["reason"] == "no_pages"
 
 
 class TestEmpty:

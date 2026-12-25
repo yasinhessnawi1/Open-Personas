@@ -15,10 +15,7 @@ import signal
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterator
-from contextlib import contextmanager
 from pathlib import Path
-from typing import NamedTuple
 
 from persona.child_env import build_child_env
 from persona.documents.errors import (
@@ -35,23 +32,17 @@ from persona.logging import get_logger
 
 from persona_api.document_reader_child import (
     ERROR_NAME,
-    MAX_PAGES_BYTES,
-    PAGE_PATTERN,
-    RASTER_DPI_ENV_VAR,
+    MAX_RESULT_BYTES,
     RESULT_NAME,
     TOO_MUCH_WORK,
 )
 
-__all__ = ["DocumentReading", "read_document"]
+__all__ = ["read_document"]
 
 _log = get_logger("api.documents")
 
 #: How long the child may take, its start included.
 READ_SECONDS: float = 90.0
-
-#: The most that is taken of what the child writes beside the page pictures: room for
-#: :data:`persona.documents.parsers.MAX_DOCUMENT_CHARS` in any script.
-MAX_RESULT_BYTES: int = 16 * 1024 * 1024
 
 #: ``-P`` keeps the current folder out of the import path.
 _CHILD: tuple[str, ...] = ("-P", "-m", "persona_api.document_reader_child")
@@ -67,18 +58,8 @@ _ERRORS: dict[str, type[DocumentError]] = {
 }
 
 
-class DocumentReading(NamedTuple):
-    """What a document holds."""
-
-    result: ParseResult
-
-    pages: tuple[Path, ...]
-    """A picture of each page of a scanned PDF, in order. Gone when the context ends."""
-
-
-@contextmanager
-def read_document(data: bytes, *, extension: str, filename: str) -> Iterator[DocumentReading]:
-    """Read ``data`` in a child process and yield what it holds.
+def read_document(data: bytes, *, extension: str, filename: str) -> ParseResult:
+    """Read ``data`` in a child process and return what it holds.
 
     Blocks until the document is read, so an event loop calls it in a thread.
 
@@ -102,11 +83,10 @@ def read_document(data: bytes, *, extension: str, filename: str) -> Iterator[Doc
         folder.mkdir()
         try:
             _run_child(document, folder)
-            reading = _reading_in(folder)
+            return _result_in(folder)
         except DocumentError as exc:
             exc.context["filename"] = filename  # the child knows it by another name
             raise
-        yield reading
 
 
 def _run_child(document: Path, folder: Path) -> None:
@@ -116,7 +96,7 @@ def _run_child(document: Path, folder: Path) -> None:
         DocumentTooLongError: It took too much time or memory. Any other bad end shows in
             ``folder``: there is no answer.
     """
-    settings = frozenset({NO_TEXT_LAYER_THRESHOLD_ENV_VAR, RASTER_DPI_ENV_VAR, ROW_CAP_ENV_VAR})
+    settings = frozenset({NO_TEXT_LAYER_THRESHOLD_ENV_VAR, ROW_CAP_ENV_VAR})
     # openpyxl loads numpy, which otherwise takes memory for a thread per processor.
     environment = build_child_env(settings, os.environ, {"OPENBLAS_NUM_THREADS": "1"})
     code: int | None = None
@@ -142,7 +122,7 @@ def _run_child(document: Path, folder: Path) -> None:
         raise DocumentTooLongError(TOO_MUCH_WORK, context={"reason": "effort"})
 
 
-def _reading_in(folder: Path) -> DocumentReading:
+def _result_in(folder: Path) -> ParseResult:
     """What the child wrote to ``folder``.
 
     Raises:
@@ -153,15 +133,11 @@ def _reading_in(folder: Path) -> DocumentReading:
         if (folder / ERROR_NAME).exists():
             answer = json.loads(_bounded_bytes(folder / ERROR_NAME))
             raise _ERRORS[answer["error"]](answer["message"], context=answer["context"])
-        pages = tuple(sorted(folder.glob(PAGE_PATTERN)))
-        if sum(page.stat().st_size for page in pages) > MAX_PAGES_BYTES:
-            raise ValueError("the pictures are too large")
-        result = ParseResult.model_validate_json(_bounded_bytes(folder / RESULT_NAME))
+        return ParseResult.model_validate_json(_bounded_bytes(folder / RESULT_NAME))
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise CorruptDocumentError(
             "the document could not be read", context={"reason": "unreadable"}
         ) from exc
-    return DocumentReading(result, pages)
 
 
 def _bounded_bytes(path: Path) -> bytes:

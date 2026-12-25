@@ -383,11 +383,12 @@ Per-spec entries are added by the close-out phase of each spec.
 - **An upload that is refused says why, and what to do.** A file that is too large, has a
   password, is damaged or has no text in it gets a sentence of its own, in chats, tasks and
   routines, where the app said "error: [object Object]".
-- **Scanned PDFs are rendered within limits, off the event loop.** A page whose stated size
-  would make it larger than 10 million pixels is rendered at a lower scale, a scan of more
-  than 100 pages is refused with a message that says so, and other requests go on while a
-  document is read. This applies where the PDF libraries are installed, which on the hosted
-  service is from this version on.
+- **A PDF that is a scan is refused, and the message says why.** There is no text in a scan for
+  the persona to read, so you are asked for a version with text, or for pictures of the pages
+  you need. Nothing of the file is stored. A PDF where only some pages are scans or pictures is
+  read: the chat names the pages with little or no text, and the persona knows that it has not
+  seen them. The setting `PERSONA_DOC_PDF_RASTER_DPI` is gone, because no page is made into a
+  picture any more.
 - **A connected tool whose sign-in server is down no longer stops the persona's chats.** When
   that server cannot be reached, or answers with a server error, just before the connection
   must be renewed, the chat goes on without that one tool. The connection is kept and renewed
