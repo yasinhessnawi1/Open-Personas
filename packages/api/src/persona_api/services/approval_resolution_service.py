@@ -69,8 +69,10 @@ class ApprovalResolutionService:
         checkpoint_token_budget: int = DEFAULT_CHECKPOINT_TOKEN_BUDGET,
         channels: ChannelDeliverers | None = None,
         check_worker_presence: bool = False,
+        approvals_url: str = "",
     ) -> None:
         self._engine = engine
+        self._approvals_url = approvals_url
         # R9-358: on in the api root. After an approved action ran and its leg was queued,
         # the resolver asks whether a live worker runs legs, and when none does its note
         # says the task carries on once background work is running again. Off (the default,
@@ -124,6 +126,7 @@ class ApprovalResolutionService:
                 edition=self._edition,
                 tasks=tasks,
                 channels=self._channels,
+                approvals_url=self._approvals_url,
             ),
             # R9-239 part 1: a decision on a paused task, or one at its cap, is carried out
             # and its next leg held for Resume or Raise cap (D-ORCH-11-18-d (2)).
@@ -132,7 +135,14 @@ class ApprovalResolutionService:
         )
 
     async def resolve(
-        self, owner_id: str, proposal_id: str, reply: str, channel: str, *, now: datetime
+        self,
+        owner_id: str,
+        proposal_id: str,
+        reply: str,
+        channel: str,
+        *,
+        now: datetime,
+        version: int | None = None,
     ) -> ResolutionOutcome:
         """Resolve a natural-language reply against the proposal (the chat path; idempotent).
 
@@ -146,7 +156,9 @@ class ApprovalResolutionService:
         resolver = self.build_resolver(
             proposal.persona_id, persona_name=persona.display_name if persona is not None else ""
         )
-        return await resolver.resolve(owner_id, proposal_id, reply, channel, now=now)
+        return await resolver.resolve(
+            owner_id, proposal_id, reply, channel, now=now, version=version
+        )
 
     async def resolve_structured(
         self,
@@ -158,6 +170,7 @@ class ApprovalResolutionService:
         verbatim_reply: str,
         channel: str,
         now: datetime,
+        version: int | None = None,
     ) -> ResolutionOutcome:
         """Resolve an explicit inbox decision through the SAME floor/CAS/record as the chat twin.
 
@@ -175,4 +188,5 @@ class ApprovalResolutionService:
             verbatim_reply=verbatim_reply,
             channel=channel,
             now=now,
+            version=version,
         )

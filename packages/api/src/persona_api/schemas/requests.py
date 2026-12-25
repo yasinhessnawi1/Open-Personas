@@ -142,7 +142,7 @@ class SetConsentRequest(_Input):
 class SetSkillConsentRequest(_Input):
     """Record consent for a community/third-party speciality (Spec S3, S3-D-2).
 
-    ``granted``: ``True`` = grant (the skill may inject at its current body hash),
+    ``granted``: ``True`` = grant (the skill may inject at its current hash),
     ``False`` = revoke. That is the ONLY field a client may send — the
     ``content_hash`` consent binds to and the trust ``tier`` are **server-derived**
     from the catalog on every request, never accepted from the client (the
@@ -550,11 +550,16 @@ class ApprovalDecisionRequest(_Input):
     material change presented as instantly-applied would be a lie, so the client reflects the
     resolver's outcome, never assumes. ``note`` is optional free text, recorded as the decision's
     durable verbatim reply.
+
+    ``version`` is the ``version`` of the approval the person was looking at. An approve or a modify
+    of an older one does nothing and answers ``note="changed"``.
     """
 
     decision: Literal["approve", "deny", "modify"]
     edited_arguments: dict[str, JsonValue] | None = None
     note: str = Field(default="", max_length=2000)
+    # Left out means the first version, which is right as long as nobody has edited the action.
+    version: int = Field(default=1, ge=1)
 
 
 #: The 422 message for a purchase without the buyer's request for an immediate start.

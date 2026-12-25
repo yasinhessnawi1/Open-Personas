@@ -231,6 +231,7 @@ def hold_owners(conn: Connection, *, owner_id: str, conversation_id: str) -> Non
     erasure locks ``users`` and a persona erasure the persona before either reaches the
     conversation through the cascade. Taken after, a forget and an erasure running together
     could each hold what the other waits for. A no-op re-lock when the graph step took them.
+    The synthesis job takes them for the same reason before it writes its marker (R9-352).
     """
     # ``read`` with ``key_share`` is ``FOR KEY SHARE`` (``key_share`` alone: ``FOR NO KEY UPDATE``).
     conn.execute(

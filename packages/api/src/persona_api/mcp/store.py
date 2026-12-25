@@ -542,8 +542,9 @@ def store_oauth_tokens(
             .values(**values)
             .returning(servers_t.c.id)
         )
-    if result.first() is None:
-        raise MCPServerNotFoundError("mcp server not found", context={"id": server_id})
+        # Read before the commit: SQLite refuses to commit with an answer still unread.
+        if result.first() is None:
+            raise MCPServerNotFoundError("mcp server not found", context={"id": server_id})
 
 
 def oauth_server_context(
@@ -569,6 +570,7 @@ def oauth_server_context(
         "oauth_provider": row.get("oauth_provider"),
         "oauth_client_id": row.get("oauth_client_id"),
         "refresh_token": refresh_token,
+        "refresh_token_encrypted": row.get("refresh_token_encrypted"),
         "access_token_expires_at": row.get("access_token_expires_at"),
         "oauth_scopes": row.get("oauth_scopes"),
     }
@@ -625,17 +627,23 @@ def oauth_servers_for_persona(
                 "oauth_provider": r["oauth_provider"],
                 "oauth_client_id": r["oauth_client_id"],
                 "refresh_token": refresh_token,
+                "refresh_token_encrypted": r["refresh_token_encrypted"],
                 "access_token_expires_at": r["access_token_expires_at"],
             }
         )
     return out
 
 
-def clear_oauth_tokens(*, rls_engine: Engine, server_id: str) -> None:
+def clear_oauth_tokens(
+    *, rls_engine: Engine, server_id: str, refused_refresh_token_encrypted: str
+) -> None:
     """De-authorize an oauth server (Spec R8 fail-closed): drop tokens → not connected.
 
     Called on a hard refresh failure (R8-D-5): the rotating refresh token is spent
-    and the exchange failed, so the connection cannot continue. Clearing the access +
+    and the exchange failed, so the connection cannot continue. Only the token that was
+    refused is cleared, compared as it is stored: when another turn renewed the connection
+    meanwhile, or the user signed in again, the row holds a newer one, and that is kept.
+    Clearing the access +
     refresh blobs makes :func:`decrypted_servers_for_persona` skip the server (fail
     closed) and the UI show a reconnect prompt. ``enabled`` (the user preference) is
     left intact — the user still wants it, they just need to re-auth.
@@ -643,7 +651,10 @@ def clear_oauth_tokens(*, rls_engine: Engine, server_id: str) -> None:
     with rls_engine.begin() as conn:
         conn.execute(
             update(servers_t)
-            .where(servers_t.c.id == server_id)
+            .where(
+                servers_t.c.id == server_id,
+                servers_t.c.refresh_token_encrypted == refused_refresh_token_encrypted,
+            )
             .values(
                 credentials_encrypted=None,
                 refresh_token_encrypted=None,

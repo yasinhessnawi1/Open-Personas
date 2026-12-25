@@ -262,6 +262,7 @@ def _build_machinery(
     embedder: HashEmbedder384,
     *,
     event_channel: UserEventChannel | None = None,
+    config: APIConfig | None = None,
 ) -> tuple[SchedulerTick, Worker, SchedulerLeader]:
     from persona_api.background.worker_root import build_worker_registry
 
@@ -278,7 +279,7 @@ def _build_machinery(
         embedder=embedder,
         tier_registry=_Registry(),  # type: ignore[arg-type]
         free_tier_registry=None,  # R9-096: no plans here — gating off, stated
-        config=APIConfig(audit_root=str(_AUDIT)),
+        config=config or APIConfig(audit_root=str(_AUDIT)),
         synthesis_tier="small",
         runtime_factory=factory,
         memory_backend=memory,
@@ -579,4 +580,90 @@ async def test_no_notify_on_fire_writes_no_bell_entry_and_no_ping(
     finally:
         leader.resign()
         current_user_id.reset(token)
+        _cleanup(su_url, owner)
+
+
+@pytest.mark.asyncio
+async def test_a_reminder_without_credits_waits_and_runs_after_the_top_up(
+    app_engine: Engine, dispatch_engine: Engine, embedder: HashEmbedder384
+) -> None:
+    """R9-420 on the real chain and the metered policy: told once, never "ran", never lost."""
+    su_url = os.environ["DATABASE_URL"]
+    owner, persona_id = "user_dry_fire", "persona_dry_fire"
+    _seed(su_url, embedder, owner, persona_id)
+    token = current_user_id.set(owner)
+    tick, worker, leader = _build_machinery(
+        app_engine,
+        dispatch_engine,
+        embedder,
+        config=APIConfig(audit_root=str(_AUDIT), edition=Edition.cloud),
+    )
+    su = make_rls_engine(su_url)
+    month = "to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM')"
+
+    def _bell() -> list[object]:
+        with su.begin() as conn:
+            rows = conn.execute(
+                text("SELECT message_key FROM notifications WHERE owner_id = :o ORDER BY 1"),
+                {"o": owner},
+            )
+            return list(rows.scalars())
+
+    def _step() -> tuple[object, ...]:
+        with su.begin() as conn:
+            rows = conn.execute(
+                text("SELECT state, attempt FROM jobs WHERE owner_id = :o AND type = 'task_leg'"),
+                {"o": owner},
+            ).all()
+        assert len(rows) == 1
+        return tuple(rows[0])
+
+    async def _look_again() -> None:
+        with su.begin() as conn:
+            conn.execute(
+                text("UPDATE jobs SET scheduled_at = now() WHERE owner_id = :o AND state='queued'"),
+                {"o": owner},
+            )
+        while await worker.run_once() > 0:
+            pass
+
+    try:
+        with su.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO credits (user_id, balance, allowance_period) "
+                    f"VALUES (:o, 0, {month}) ON CONFLICT (user_id) "
+                    f"DO UPDATE SET balance = 0, allowance_period = {month}"
+                ),
+                {"o": owner},
+            )
+        created = _create_via_door(
+            app_engine,
+            owner=owner,
+            persona_id=persona_id,
+            one_time_at=datetime.now(UTC) + timedelta(hours=1),
+            key="dialog-dry-01",
+        )
+        due = ScheduleStore(app_engine).get(owner, created.schedule_id).next_fire_at
+        assert due is not None
+
+        await _fire_and_run(tick, worker, at=due)
+        await _look_again()
+
+        assert _step() == ("queued", 0)  # two looks, no retry spent
+        assert _bell() == ["notifications.credits.paused"]
+        assert TaskStore(app_engine).get(owner, created.task_id).state is TaskState.WAITING
+        assert _originated_messages(su_url, owner) == []
+
+        with su.begin() as conn:
+            conn.execute(text("UPDATE credits SET balance = 500 WHERE user_id = :o"), {"o": owner})
+        await _look_again()
+
+        assert _step() == ("succeeded", 1)
+        assert _bell() == ["notifications.credits.paused", "notifications.schedule.fired"]
+        assert TaskStore(app_engine).get(owner, created.task_id).state is TaskState.COMPLETED
+    finally:
+        leader.resign()
+        current_user_id.reset(token)
+        su.dispose()
         _cleanup(su_url, owner)

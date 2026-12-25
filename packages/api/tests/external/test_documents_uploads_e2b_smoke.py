@@ -33,9 +33,11 @@ from pathlib import Path
 import pytest
 from persona_api.services.chat_service import _resolve_turn_documents
 from persona_api.services.document_service import DOCUMENT_DIR_NAME, DocumentRef
+from persona_api.storage import LocalFileStorage
 
 pytestmark = [pytest.mark.external, pytest.mark.integration]
 
+_OWNER = "owner_1"
 _PERSONA = "astrid"
 _CONV = "c1"
 _FILENAME = "README.md"
@@ -50,7 +52,8 @@ def _write_stored_document(workspace_root: Path) -> None:
     """Lay down a stored document the way ``document_service.upload`` does."""
     from persona.documents.ingest import IngestStrategy
 
-    base = workspace_root / f"persona_{_PERSONA}" / "conversations" / _CONV / DOCUMENT_DIR_NAME
+    folder = f"{_OWNER}/{_PERSONA}/conversations/{_CONV}/{DOCUMENT_DIR_NAME}"
+    base = workspace_root / folder
     base.mkdir(parents=True, exist_ok=True)
     doc_ref = "readme-abcd1234"
     (base / f"{doc_ref}.md").write_bytes(_DOC_BODY)
@@ -59,7 +62,7 @@ def _write_stored_document(workspace_root: Path) -> None:
         filename=_FILENAME,
         title=_FILENAME,
         format="md",
-        workspace_path=f"persona_{_PERSONA}/conversations/{_CONV}/{DOCUMENT_DIR_NAME}/{doc_ref}.md",
+        workspace_path=f"{folder}/{doc_ref}.md",
         strategy=IngestStrategy.WHOLE_INJECT,
         token_count=10,
         size_bytes=len(_DOC_BODY),
@@ -78,17 +81,20 @@ async def test_uploaded_document_readable_in_live_e2b_sandbox(tmp_path: Path) ->
 
     # 2. Resolve to SandboxFile carriers exactly as stream_chat does.
     staged = _resolve_turn_documents(
-        workspace_root=tmp_path, persona_id=_PERSONA, conversation_id=_CONV
+        file_storage=LocalFileStorage(tmp_path),
+        owner_id=_OWNER,
+        persona_id=_PERSONA,
+        conversation_id=_CONV,
     )
     assert len(staged) == 1
-    assert staged[0].path == f"uploads/{_FILENAME}"
+    assert staged[0].path == f"uploads/{_CONV}/{_FILENAME}"
 
     # 3. Run a REAL code_execution that lists the working dir + reads the doc.
     probe = (
         "import os\n"
         "print('CWD', os.getcwd())\n"
-        "print('UPLOADS', os.listdir('uploads'))\n"
-        "print('BODY', open('uploads/README.md').read())\n"
+        f"print('UPLOADS', os.listdir('uploads/{_CONV}'))\n"
+        f"print('BODY', open('uploads/{_CONV}/README.md').read())\n"
     )
     sandbox = HostedSandbox()
     try:

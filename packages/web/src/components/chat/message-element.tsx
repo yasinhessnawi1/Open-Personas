@@ -198,7 +198,7 @@ export interface MessageElementView {
     filename: string;
     format: string;
     size_bytes: number | null;
-    strategy?: "whole_inject" | "retrieval" | "vision_handoff";
+    pages_without_text?: string | null;
   }[];
   /**
    * Spec 30 (D-30-2): an in-chat proactive question (the chat rail). Present on
@@ -477,7 +477,7 @@ function UserMessage({
                       filename={d.filename}
                       format={d.format}
                       sizeBytes={d.size_bytes}
-                      strategy={d.strategy}
+                      pagesWithoutText={d.pages_without_text}
                     />
                   ))}
                 </div>

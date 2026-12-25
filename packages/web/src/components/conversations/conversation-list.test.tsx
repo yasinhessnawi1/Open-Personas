@@ -105,6 +105,14 @@ beforeEach(() => {
   );
 });
 
+it("shows a row's menu where there is no mouse, big enough to tap (R9-433)", () => {
+  renderList();
+  expect(screen.getByLabelText("Actions for Battery chemistry")).toHaveClass(
+    "reveal-on-hover",
+    "pointer-coarse:size-11",
+  );
+});
+
 describe("ConversationList — delete-conversation forget checkbox (K11-T5)", () => {
   it("shows a persona-labelled, unchecked-by-default forget checkbox", async () => {
     renderList();

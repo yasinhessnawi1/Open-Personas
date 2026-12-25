@@ -9,8 +9,9 @@
  * base is the version the editor started from (loaded or last saved), mine is
  * the editor's document now, theirs is the stored document now. Each path
  * through nested mappings is compared on its own; anything that is not a
- * mapping on all three sides (a list such as tools, a string, a number) is one
- * value. For each path: mine equal to base takes theirs; theirs equal to base
+ * mapping on all three sides (a list of facts, a string, a number) is one value.
+ * The exception is a list of names (tools, skills): when both sides changed it,
+ * what each side added and removed applies. For any other path: mine equal to base takes theirs; theirs equal to base
  * takes mine; mine equal to theirs takes it; anything else is a real conflict,
  * and the caller shows the conflict choice instead of saving.
  *
@@ -59,6 +60,33 @@ export function sameValue(a: unknown, b: unknown): boolean {
  * here wins over one the server made meanwhile, which is the server's rule too. */
 const HOLOGRAM = "identity.hologram";
 
+/** Top level lists that are sets of names, not one value (R9-366). */
+const NAME_LISTS: readonly string[] = ["tools", "skills"];
+
+/** The names in a list; an absent list is empty, anything else is not a list of names. */
+function namesIn(value: unknown): string[] | null {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) return null;
+  return value.every((v) => typeof v === "string") ? value : null;
+}
+
+/**
+ * Merge a list of names changed on both sides: mine, without what they removed,
+ * then what they added. A name in base can only be removed and one not in base
+ * only added, so the two sides never clash. Null when one is not a list of names.
+ */
+function mergeNames(
+  base: unknown,
+  mine: unknown,
+  theirs: unknown,
+): string[] | null {
+  const [was, here, there] = [namesIn(base), namesIn(mine), namesIn(theirs)];
+  if (!was || !here || !there) return null;
+  const kept = here.filter((n) => !was.includes(n) || there.includes(n));
+  const added = there.filter((n) => !was.includes(n) && !here.includes(n));
+  return [...kept, ...added];
+}
+
 function mergeAt(
   path: DocPath,
   base: unknown,
@@ -92,6 +120,13 @@ function mergeAt(
   }
   if (sameValue(theirs, base) || sameValue(mine, theirs)) return mine;
   if (hologram) return mine;
+  if (path.length === 1 && NAME_LISTS.includes(path[0])) {
+    const names = mergeNames(base, mine, theirs);
+    if (names) {
+      if (!sameValue(names, mine)) taken.push(path);
+      return names;
+    }
+  }
   conflicts.push(path);
   return mine;
 }

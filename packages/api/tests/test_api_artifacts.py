@@ -7,20 +7,26 @@ walk + sidecar read + filtering + pagination + Pydantic-Field clamping
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from persona.stores.document_store import DocumentStore
 from persona_api.app import create_app
 from persona_api.auth import AuthenticatedUser
 from persona_api.config import APIConfig
 from persona_api.errors import PersonaNotFoundError
-from persona_api.services import persona_service
+from persona_api.services import document_service, persona_service
 from persona_api.services.artifact_metadata import (
     WorkspaceArtifactMetadata,
     write_artifact_sidecar,
+)
+from persona_api.services.chat_service import (
+    _resolve_turn_documents,
+    _stage_documents_for_file_read,
 )
 from persona_api.storage import LocalFileStorage
 
@@ -459,6 +465,163 @@ def test_delete_artifact_removes_bytes_and_sidecar(client: TestClient, persona_r
     assert not bytes_path.is_file()
     sidecar = bytes_path.parent / f"{bytes_path.name}.f5.json"
     assert not sidecar.is_file()
+
+
+class _Chunks:
+    """A memory transport holding document chunks per conversation."""
+
+    def __init__(self) -> None:
+        self.rows: dict[str, list[Any]] = {}
+
+    def upsert(self, *, persona_id: str, chunks: list[Any], **_kw: Any) -> None:  # noqa: ANN401
+        self.rows.setdefault(persona_id, []).extend(chunks)
+
+    def get_all(self, *, persona_id: str, **_kw: Any) -> list[Any]:  # noqa: ANN401
+        return list(self.rows.get(persona_id, []))
+
+    def delete_documents(self, *, persona_id: str, ids: list[str], **_kw: Any) -> None:  # noqa: ANN401
+        self.rows[persona_id] = [c for c in self.rows.get(persona_id, []) if c.id not in ids]
+
+
+def test_a_document_attached_in_a_chat_is_listed_once(
+    client: TestClient, workspace_root: Path
+) -> None:
+    """Its text and its details are stored beside it, and are no files of the person."""
+    ref = document_service.upload(
+        file_storage=LocalFileStorage(workspace_root),
+        owner_id="u1",
+        persona_id=_PID,
+        conversation_id="c1",
+        file_bytes=b"The lease runs for a year.",
+        filename="lease.txt",
+        document_store=DocumentStore(backend=_Chunks()),  # type: ignore[arg-type]
+    )
+    assert len(list((workspace_root / ref.workspace_path).parent.iterdir())) == 4
+
+    resp = client.get(f"/v1/personas/{_PID}/artifacts", headers=_auth())
+
+    names = [item["metadata"]["original_name"] for item in resp.json()["items"]]
+    assert names == ["lease.txt"]
+
+
+def test_deleting_an_attached_document_removes_everything_made_from_it(
+    client: TestClient,
+    workspace_root: Path,
+    persona_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PERSONA_DOC_INJECT_THRESHOLD", "100")  # so the text is chunked
+    store = DocumentStore(backend=_Chunks())  # type: ignore[arg-type]
+    client.app.state.build_document_store = lambda: store  # type: ignore[attr-defined]
+
+    def attach(name: str) -> document_service.DocumentRef:
+        return document_service.upload(
+            file_storage=LocalFileStorage(workspace_root),
+            owner_id="u1",
+            persona_id=_PID,
+            conversation_id="c1",
+            file_bytes=("Paragraph. " * 200).encode(),
+            filename=name,
+            document_store=store,
+        )
+
+    gone, kept = attach("lease.v2.txt"), attach("other.txt")
+    _seed(persona_root, f"conversations/c1/documents/{gone.doc_ref}.page-0001.png")
+    copy = _seed(persona_root, "uploads/c1/lease.v2.txt")
+    assert {c.doc_ref for c in store.get_all("c1")} == {gone.doc_ref, kept.doc_ref}
+
+    ref = gone.workspace_path.removeprefix(f"u1/{_PID}/")
+    resp = client.delete(f"/v1/personas/{_PID}/artifacts/{ref}", headers=_auth())
+
+    assert resp.status_code == 204
+    assert {c.doc_ref for c in store.get_all("c1")} == {kept.doc_ref}
+    assert not copy.exists()
+    left = sorted(p.name for p in (persona_root / "conversations/c1/documents").iterdir())
+    assert left == [f"{kept.doc_ref}.txt{suffix}" for suffix in ("", ".f5.json", ".meta.json")]
+
+
+@pytest.fixture
+def attach(client: TestClient, workspace_root: Path) -> Callable[[str], str]:
+    """Attach a document to conversation ``c1`` and stage its copy. Returns its ref in Files."""
+    store = DocumentStore(backend=_Chunks())  # type: ignore[arg-type]
+    client.app.state.build_document_store = lambda: store  # type: ignore[attr-defined]
+    scope: dict[str, Any] = {
+        "file_storage": LocalFileStorage(workspace_root),
+        "owner_id": "u1",
+        "persona_id": _PID,
+        "conversation_id": "c1",
+    }
+
+    def _attach(name: str) -> str:
+        document = document_service.upload(
+            **scope, file_bytes=b"private", filename=name, document_store=store
+        )
+        _stage_documents_for_file_read(
+            workspace_root=workspace_root,
+            owner_id="u1",
+            persona_id=_PID,
+            documents=_resolve_turn_documents(**scope),
+        )
+        return document.workspace_path.removeprefix(f"u1/{_PID}/")
+
+    return _attach
+
+
+def _refs(client: TestClient) -> set[str]:
+    body = client.get(f"/v1/personas/{_PID}/artifacts", headers=_auth()).json()
+    assert body["total"] == len(body["items"])
+    return {item["ref"] for item in body["items"]}
+
+
+def test_an_attached_document_is_listed_once_and_other_files_beside_its_copy_stay_listed(
+    client: TestClient, persona_root: Path, attach: Callable[[str], str]
+) -> None:
+    document = attach("lease.txt")
+    assert (persona_root / "uploads/c1/lease.txt").is_file()
+    _seed(persona_root, "uploads/c1/notes.txt")
+    _seed(persona_root, "uploads/c2/lease.txt")  # that chat has no such document
+
+    assert _refs(client) == {document, "uploads/c1/notes.txt", "uploads/c2/lease.txt"}
+
+
+def test_deleting_the_copy_deletes_the_document(
+    client: TestClient, persona_root: Path, attach: Callable[[str], str]
+) -> None:
+    attach("lease.txt")
+    kept = attach("other.txt")
+
+    resp = client.delete(f"/v1/personas/{_PID}/artifacts/uploads/c1/lease.txt", headers=_auth())
+
+    assert resp.status_code == 204
+    assert _refs(client) == {kept}
+    assert sorted(p.name for p in (persona_root / "uploads/c1").iterdir()) == ["other.txt"]
+
+
+def test_a_file_beside_the_copy_is_deleted_on_its_own(
+    client: TestClient, persona_root: Path, attach: Callable[[str], str]
+) -> None:
+    document = attach("lease.txt")
+    _seed(persona_root, "uploads/c1/notes.txt")
+
+    resp = client.delete(f"/v1/personas/{_PID}/artifacts/uploads/c1/notes.txt", headers=_auth())
+
+    assert resp.status_code == 204
+    assert _refs(client) == {document}
+    assert (persona_root / "uploads/c1/lease.txt").is_file()
+
+
+def test_deleting_one_page_image_leaves_its_document(
+    client: TestClient, persona_root: Path
+) -> None:
+    folder = "conversations/c1/documents"
+    document = _seed(persona_root, f"{folder}/scan-1a2b3c4d.pdf")
+    _seed(persona_root, f"{folder}/scan-1a2b3c4d.pdf.meta.json")
+    page = _seed(persona_root, f"{folder}/scan-1a2b3c4d.page-0001.png")
+
+    resp = client.delete(f"/v1/personas/{_PID}/artifacts/{folder}/{page.name}", headers=_auth())
+    assert resp.status_code == 204
+    assert not page.exists()
+    assert document.exists()
 
 
 def test_delete_artifact_missing_returns_404(client: TestClient) -> None:

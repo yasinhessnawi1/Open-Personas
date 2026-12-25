@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path  # noqa: TC003 — used in fixture helpers at runtime
 
+import pytest
 from loguru import logger
 from persona.schema.skills import SkillTrust
 from persona.skills._frontmatter import parse_skill_markdown
@@ -252,3 +253,13 @@ def test_under_budget_external_skill_ingests_silently(tmp_path: Path) -> None:
     finally:
         logger.remove(sink)
     assert captured == []
+
+
+@pytest.mark.parametrize(
+    "name", ["../../escaped", "..\\escaped", "/etc/x", "C:x", "\\\\server\\share", "..", ".. ", "."]
+)
+def test_a_skill_named_as_a_path_is_skipped(tmp_path: Path, name: str) -> None:
+    """The mirror writes a skill to ``<mirror>/<name>``, so such a name would leave it."""
+    text = f"---\nname: '{name}'\ndescription: d\n---\nbody\n"
+    skill_md = _make_external_skill(tmp_path, "sk", text)
+    assert ingest_external_skill(skill_md, trust=SkillTrust.THIRD_PARTY, source="x") is None

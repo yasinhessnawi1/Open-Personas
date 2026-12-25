@@ -270,7 +270,7 @@ export function ConversationList({
             <li
               key={c.id}
               className={cn(
-                "group/conv flex items-center gap-3 border-b py-3",
+                "group flex items-center gap-3 border-b py-3",
                 deletingId === c.id && "opacity-50",
               )}
               data-slot="conversation-row"
@@ -297,7 +297,7 @@ export function ConversationList({
                   </span>
                 </span>
                 <ChevronRight
-                  className="size-4 shrink-0 text-muted-foreground transition-transform group-hover/conv:translate-x-0.5"
+                  className="size-4 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5"
                   aria-hidden="true"
                 />
               </Link>
@@ -306,7 +306,7 @@ export function ConversationList({
                   aria-label={t("rowMenuLabel", {
                     title: c.title || t("untitled"),
                   })}
-                  className="rounded p-1 text-muted-foreground opacity-0 transition-opacity hover:bg-muted hover:text-foreground focus:opacity-100 group-hover/conv:opacity-100"
+                  className="reveal-on-hover grid place-items-center rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground pointer-coarse:size-11"
                   data-slot="conversation-row-menu"
                 >
                   <MoreVertical className="size-4" />

@@ -389,9 +389,16 @@ describe("useChat: a stream that drops after the turn opened is reconciled", () 
   });
 
   it("editAndRerun reconciles and reads the delivered reply", async () => {
+    const saved: Record<string, unknown>[] = [USER_ROW, DELIVERED_ROW];
     restore = installFetch({
-      saved: [USER_ROW, DELIVERED_ROW],
-      edit: [() => droppedSse([chunkFrame("the whole answer")])],
+      saved,
+      edit: [
+        () => {
+          // The server saves the new wording as a message of its own.
+          saved[0] = { ...USER_ROW, id: "u2", content: "hello again" };
+          return droppedSse([chunkFrame("the whole answer")]);
+        },
+      ],
     });
     const { result } = renderHook(() =>
       useChat("conv_1", refreshed([USER_ROW, FAILED_ROW]), "p"),

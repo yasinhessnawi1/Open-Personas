@@ -2,7 +2,7 @@
 
 ``POST /v1/billing/checkout`` used to open a new subscribe Checkout Session whatever the
 caller already had. A Plus subscriber who picked Pro got a SECOND Stripe subscription on
-the same customer; ``bind_subscription`` overwrote the stored id and the first one kept
+the same customer; the webhook overwrote the stored id and the first one kept
 billing with nothing in the app pointing at it.
 
 The route now refuses a plan checkout with 409 while Stripe shows the caller a
@@ -81,15 +81,15 @@ _LIVE = [
     ),
 ]
 
-#: A paid plan with no subscription id: a late ``customer.subscription.updated`` after
-#: ``mark_canceled``, or the plan landing before the id. Not live for the page (the portal
+#: A paid plan with no subscription id, which webhooks once wrote (a late ``updated`` after
+#: ``deleted``, or the plan landing before the id). Not live for the page (the portal
 #: has nothing to manage); Stripe still refuses a checkout if a subscription is there.
 _STALE_PAID_PLAN = pytest.param(_row(plan_code="plus"), id="paid-plan-without-id")
 
 _NOT_LIVE = [
     pytest.param(_row(), id="never-subscribed"),
     pytest.param(_row(stripe_customer_id=None), id="no-customer-yet"),
-    # customer.subscription.deleted (mark_canceled): back to free, id cleared.
+    # customer.subscription.deleted: back to free, id cleared.
     pytest.param(_row(status="canceled"), id="cancelled-and-ended"),
     pytest.param(
         _row(plan_code="plus", status="canceled", stripe_subscription_id="sub_1"),

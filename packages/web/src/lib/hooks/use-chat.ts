@@ -48,7 +48,7 @@ export type AttachedDoc = {
   filename: string;
   format: string;
   size_bytes: number | null;
-  strategy?: "whole_inject" | "retrieval" | "vision_handoff";
+  pages_without_text?: string | null;
 };
 
 type Patch = (fn: (a: ChatMessageView) => ChatMessageView) => void;
@@ -301,7 +301,7 @@ export function useChat(
       content: string,
       attachedImages: ImageRef[] = [],
       attachedDocs: AttachedDoc[] = [],
-      // R9-429: set when a kept message is sent again.
+      // R9-429: set when words written earlier are sent again.
       again?: Unsent,
     ) => {
       if (!content.trim()) return;
@@ -962,6 +962,8 @@ export function useChat(
             asked.content,
             asked.images as ImageRef[] | undefined,
             asked.documents,
+            // Its words are older than the question above, so they do not answer it.
+            {},
           );
         return;
       }

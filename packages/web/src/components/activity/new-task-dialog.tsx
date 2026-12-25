@@ -2,13 +2,14 @@
 
 import { Dialog } from "@base-ui/react/dialog";
 import { CalendarClock, Play, Plus, Sparkles } from "lucide-react";
-import { useRouter } from "next/navigation";
+import { unstable_rethrow, useRouter } from "next/navigation";
 import { useLocale, useTranslations } from "next-intl";
 import { useRef, useState } from "react";
 import { useFormStatus } from "react-dom";
 
 import { useAuth } from "@/auth";
 import { MicDictation } from "@/components/chat/mic-dictation";
+import { type Notice, RefusalText } from "@/components/patterns/refusal-text";
 import { ExecutorPicker } from "@/components/persona/executor-picker";
 import {
   HandOffAttachButton,
@@ -17,7 +18,10 @@ import {
 } from "@/components/tasks/hand-off-attachments";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
+import { backgroundWorkRefusal } from "@/lib/api/background-work";
 import { createSchedule } from "@/lib/api/schedule-client";
+import { useSavedTimezone } from "@/lib/hooks/use-saved-timezone";
+import { fromWallClock } from "@/lib/timezone";
 import { cn } from "@/lib/utils";
 
 /**
@@ -49,7 +53,7 @@ export interface NewTaskPersona {
 /** The dispatch server action (the /runs `startTask` door), passed down from a
  * server page — same pattern as `NewTaskForm` — so this client component never
  * imports server-only modules. */
-export type NewTaskAction = (formData: FormData) => void | Promise<void>;
+export type NewTaskAction = (formData: FormData) => Promise<Notice | undefined>;
 
 function SubmitButton({ disabled }: { disabled: boolean }) {
   const { pending } = useFormStatus();
@@ -85,12 +89,15 @@ function DialogBody({
   const files = useHandOffAttachments(personaId);
   const [when, setWhen] = useState("");
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<Notice | null>(null);
   const [idempotencyKey] = useState(() => crypto.randomUUID());
 
   const ready = goal.trim().length > 0 && personaId.length > 0 && !files.busy;
   const personaName = personas.find((p) => p.id === personaId)?.name;
-  const whenDate = when ? new Date(when) : null;
+  // The field carries no zone: it means the saved one, named under it, and not the browser's.
+  const timezone = useSavedTimezone();
+  const whenDate =
+    when && timezone ? new Date(fromWallClock(when, timezone)) : null;
   const whenValid =
     whenDate !== null &&
     !Number.isNaN(whenDate.getTime()) &&
@@ -98,14 +105,14 @@ function DialogBody({
   const scheduling = when.length > 0;
 
   async function schedule() {
-    if (!ready || !whenValid || whenDate === null) return;
+    if (!ready || !whenValid || whenDate === null || timezone === null) return;
     setBusy(true);
     setError(null);
     try {
       const result = await createSchedule(await getToken(), {
         pattern: null,
         one_time_at: whenDate.toISOString(),
-        timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        timezone,
         persona_id: personaId,
         subject: goal.trim(),
         idempotency_key: idempotencyKey,
@@ -114,14 +121,26 @@ function DialogBody({
         attachments: files.refs,
       });
       router.push(`/activity/tasks/${encodeURIComponent(result.task_id)}`);
-    } catch {
-      setError(t("scheduleError"));
+    } catch (e) {
+      setError({ message: backgroundWorkRefusal(e) ?? t("scheduleError") });
       setBusy(false);
     }
   }
 
+  // R9-363, R9-430: a refusal comes back in words, and a call that broke is caught here.
+  // Either way the dialog stays open with the goal in it.
+  async function startNow(formData: FormData) {
+    setError(null);
+    try {
+      setError((await action(formData)) ?? null);
+    } catch (e) {
+      unstable_rethrow(e); // the task has started, and this is the way to its page
+      setError({ message: t("dispatchUnknown"), see: "tasks" });
+    }
+  }
+
   return (
-    <form action={action} className="flex flex-col gap-4 px-6 pt-4">
+    <form action={startNow} className="flex flex-col gap-4 px-6 pt-4">
       <div className="flex flex-col gap-1.5">
         <label htmlFor="nt-goal" className="text-sm font-medium">
           {t("goalLabel")}
@@ -190,11 +209,11 @@ function DialogBody({
           className="h-10 rounded-md border border-border bg-background px-3 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
         />
         <p className="text-xs text-muted-foreground">
-          {scheduling && !whenValid ? (
+          {whenDate !== null && !whenValid ? (
             <span className="text-destructive">{t("schedulePast")}</span>
-          ) : (
-            t("whenHint")
-          )}
+          ) : timezone !== null ? (
+            t("whenHint", { timezone })
+          ) : null}
         </p>
       </div>
       {ready && personaName ? (
@@ -208,6 +227,7 @@ function DialogBody({
               ? t.rich("schedulePreview", {
                   name: personaName,
                   when: whenDate.toLocaleString(locale, {
+                    timeZone: timezone ?? undefined,
                     weekday: "short",
                     day: "numeric",
                     month: "short",
@@ -223,7 +243,11 @@ function DialogBody({
           </p>
         </div>
       ) : null}
-      {error ? <p className="text-sm text-destructive">{error}</p> : null}
+      {error ? (
+        <p className="text-sm text-destructive" role="alert">
+          <RefusalText refusal={error} />
+        </p>
+      ) : null}
       <div className="-mx-6 mt-2 flex items-center gap-2 border-t border-border bg-muted/40 px-6 py-4">
         <Dialog.Close
           render={

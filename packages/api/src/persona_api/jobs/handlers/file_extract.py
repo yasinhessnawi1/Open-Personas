@@ -818,7 +818,7 @@ class SandboxFileRenderer:
             )
             write_file_under_root(
                 target.with_name(target.name + SPEC_14_SIDECAR_SUFFIX),
-                doc.model_dump_json().encode("utf-8"),
+                doc.to_sidecar(),
                 root=self._workspace_root,
             )
 

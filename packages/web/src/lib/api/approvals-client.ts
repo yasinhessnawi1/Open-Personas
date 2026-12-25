@@ -34,6 +34,8 @@ export interface ApprovalOut {
   status: string;
   /** True when the user changed the action before saying yes (from the durable decision trail). */
   edited: boolean;
+  /** Counts the edits of the action. Sent back with a decision, so it is about what was shown. */
+  version: number;
 }
 
 export type InboxDecision = "approve" | "deny" | "modify";
@@ -42,6 +44,8 @@ export interface ApprovalDecisionRequest {
   decision: InboxDecision;
   edited_arguments?: Record<string, JsonValue> | null;
   note?: string;
+  /** The `version` of the card. An approve or an edit of an older one comes back as `changed`. */
+  version?: number;
 }
 
 /** The durable post-state of a decision — `status` is the reflection anchor (A6-D-3). */

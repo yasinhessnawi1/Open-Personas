@@ -26,11 +26,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import yaml
 from persona.logging import get_logger
+from persona_api.approvals import ApprovalStore
 from persona_api.config import Edition
 from persona_api.db.community import make_community_engine
 from persona_api.db.engine import create_db_engine
@@ -44,8 +46,10 @@ from persona_api.services.chat_service import start_chat_turn
 from persona_api.services.chat_turn_composition import build_chat_turn_registry
 from persona_api.services.chat_turn_sink import MessagesTurnSink
 from persona_api.services.crisis_help import CrisisHelp
+from persona_api.services.origination_adapters import approvals_page_url
 from sqlalchemy import text as _sql
 
+from persona_connectors.domain.flow import NotedReply
 from persona_connectors.errors import ConnectorError, TurnFailedError
 from persona_connectors.rls_guard import guard_rls_engine_role
 from persona_connectors.sms.cost import record_sms_cost
@@ -559,9 +563,39 @@ def build_reply_runner(
             audit_root=Path(api_config.audit_root),
             checkpoint_token_budget=api_config.task_checkpoint_token_budget,
             check_worker_presence=True,
+            approvals_url=approvals_page_url(api_config),
         )
 
     async def run_turn(request: TurnRequest) -> str:
+        """One reply. Once it stands in the chat, a yes there is about it (R9-405)."""
+        store = ApprovalStore(rls_engine)
+        question_id: str | None = None
+
+        def forget() -> None:
+            store.forget_questions(request.owner_id, request.conversation_id, keep=question_id)
+
+        def sent(taken: bool) -> None:
+            forget()  # a question that arrived while the reply was on its way
+            if taken and question_id is not None:
+                store.mark_delivered(request.owner_id, question_id, now=datetime.now(UTC))
+
+        try:
+            words, question_id = await answer(request)
+        finally:
+            # Before the send, so a crash in between asks again. Also before an apology. A failure
+            # must not cost the person the reply: the action may have run, and an apology would
+            # deny it. ``sent`` clears once more.
+            try:
+                forget()
+            except Exception as exc:  # noqa: BLE001 - logged; the reply still goes out
+                _log.warning(
+                    "clearing the open question before a reply failed: {error}",
+                    error=type(exc).__name__,
+                )
+        return NotedReply(words, sent)
+
+    async def answer(request: TurnRequest) -> tuple[str, str | None]:
+        """The words, and the id of the message if they ask for a yes."""
         # The order of the web's send route: a person in crisis gets help before the message can
         # count as an answer to an approval, and without waiting for a reply still being written.
         with owner_scope(request.owner_id):
@@ -571,7 +605,7 @@ def build_reply_runner(
                 message=request.text,
             )
         if help_text is not None:
-            return help_text
+            return help_text, None
         async with locks.hold(request.conversation_id):
             with owner_scope(request.owner_id):
                 answered = await answer_approval(
@@ -581,10 +615,11 @@ def build_reply_runner(
                     owner_id=request.owner_id,
                     conversation_id=request.conversation_id,
                     reply=request.text,
-                    shows_newest=True,
+                    received_at=request.received_at,
+                    approvals_url=approvals_page_url(api_config),
                 )
                 if answered is not None:
-                    return answer_in_words(answered)
+                    return answer_in_words(answered), answered.question_id
                 handle = await start_chat_turn(
                     rls_engine=rls_engine,
                     sink=sink,
@@ -598,6 +633,6 @@ def build_reply_runner(
                 )
             # The worker owns persistence + the owner scope from here; the collector
             # only drains the in-process queue (no DB touch), so it runs unscoped.
-            return await _collect_reply(handle)
+            return await _collect_reply(handle), None
 
     return run_turn

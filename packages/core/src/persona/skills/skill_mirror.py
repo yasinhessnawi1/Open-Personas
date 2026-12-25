@@ -99,7 +99,14 @@ def write_skill_mirror_atomic(specs: list[SkillSpec], path: Path) -> None:
     atomically renamed over ``path`` only once complete. On any failure the temp file is
     removed and the existing ``path`` is left untouched (last-good preserved).
     """
-    payload = {"version": 1, "skills": [s.model_dump(mode="json") for s in specs]}
+    # An older version refuses fields it does not know and would read the whole snapshot as
+    # empty, so a skill without sections is written without the field (Spec S4).
+    payload = {
+        "version": 1,
+        "skills": [
+            s.model_dump(mode="json", exclude=None if s.sections else {"sections"}) for s in specs
+        ],
+    }
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".skill_mirror.", suffix=".tmp")
     try:

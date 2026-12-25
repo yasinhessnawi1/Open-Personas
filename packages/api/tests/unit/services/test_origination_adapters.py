@@ -10,6 +10,7 @@ persistence is proven end-to-end on the real stack in the live composition test.
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import pytest
 from persona.approvals import ActionProposal
@@ -24,9 +25,13 @@ from persona_api.approvals.failure import (
 from persona_api.services.origination_adapters import (
     ScheduleCreatorAdapter,
     TaskCreatorAdapter,
+    approvals_page_url,
+    reads_like_question,
     render_approval_message,
     render_failure_account,
+    render_which_one,
 )
+from persona_api.services.origination_delivery import APPROVING_CHANNELS
 from sqlalchemy.exc import IntegrityError
 
 _NOW = datetime(2026, 7, 1, 9, 0, tzinfo=UTC)
@@ -204,14 +209,46 @@ def test_every_approval_line_says_how_to_answer_it() -> None:
         )
 
 
-def test_a_question_by_mail_says_that_the_yes_must_stand_alone() -> None:
-    """A mail program puts a signature under it, and then the yes is asked again (R9-405)."""
+_PAGE = "https://app.example.com/activity/approvals"
+
+
+def test_where_no_yes_is_taken_the_question_sends_the_person_to_the_page() -> None:
+    """R9-405. The link stands first, for SMS cuts off the end of a long message."""
     proposal = _proposal()
     for kind in ("ask", "reconfirm", "clarify", "remind"):
-        line = render_approval_message(kind, proposal, by_mail=True)
-        assert "write only yes or no, with no signature under it" in line
-        assert "Approvals page" in line
-        assert "signature" not in render_approval_message(kind, proposal)
+        line = render_approval_message(kind, proposal, page_only=True, approvals_url=_PAGE)
+        assert line.startswith(
+            f"Please answer on the Approvals page: {_PAGE} (I can't take a yes or no here)\n\n"
+        )
+        assert "Yes to go ahead" not in line
+        assert reads_like_question(line, proposal)
+        assert "I can't take" not in render_approval_message(kind, proposal)
+    without = render_approval_message("ask", proposal, page_only=True)
+    assert without.startswith(
+        "Please answer on the Approvals page (I can't take a yes or no here)\n\nI'd like to"
+    )
+    long = proposal.model_copy(update={"description": "Send the long report " * 40})
+    assert reads_like_question(render_approval_message("ask", long, page_only=True), long)
+
+
+def test_a_typed_yes_approves_only_on_the_channels_that_are_named() -> None:
+    assert {"web", "telegram", "discord", "slack"} == APPROVING_CHANNELS
+
+
+def test_an_answer_nobody_can_place_names_whose_question_waits() -> None:
+    proposal = _proposal()
+    assert "(Kai asked)" in render_which_one([(proposal, "Kai")])
+    assert "asked)" not in render_which_one([(proposal, "")])
+    assert _PAGE in render_which_one([(proposal, "")], page_only=True, approvals_url=_PAGE)
+
+
+@pytest.mark.parametrize(
+    ("web", "page"),
+    [("https://app.example.com/", _PAGE), ("", ""), (" https://app.example.com", _PAGE)],
+)
+def test_the_address_of_the_approvals_page(web: str, page: str) -> None:
+    config = SimpleNamespace(mcp_oauth_redirect_base_url=web)
+    assert approvals_page_url(config) == page  # type: ignore[arg-type]
 
 
 @pytest.mark.asyncio

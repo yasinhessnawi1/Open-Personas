@@ -321,11 +321,7 @@ export function ChatWindow({
       filename: d.filename,
       format: d.format,
       size_bytes: d.size_bytes ?? null,
-      strategy: d.strategy as
-        | "whole_inject"
-        | "retrieval"
-        | "vision_handoff"
-        | undefined,
+      pages_without_text: d.pages_without_text,
     }));
 
     setInput("");
@@ -498,12 +494,7 @@ export function ChatWindow({
                       filename={d.filename}
                       format={d.format}
                       sizeBytes={d.size_bytes ?? null}
-                      strategy={
-                        d.strategy as
-                          | "whole_inject"
-                          | "retrieval"
-                          | "vision_handoff"
-                      }
+                      pagesWithoutText={d.pages_without_text}
                       onRemove={(docRef) => void onDocumentRemove(docRef)}
                     />
                   ))}

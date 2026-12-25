@@ -14,9 +14,10 @@ some channel; the resolver:
      proposal CAS ``pending → approved``, or ``pending → modified`` when what is about to run
      is the user's edited payload). Only the winner **replays the EXACT recorded payload
      verbatim** (the model never re-derives), folds the result into a **resolution
-     checkpoint** (the A2 ``CheckpointStore.append`` CAS), marks the proposal ``consumed``
-     (admitted from either green light via :meth:`ProposalStatus.executable`), and resumes
-     the task;
+     checkpoint** (the A2 ``CheckpointStore.append`` CAS), resumes the task, and marks the
+     proposal ``consumed`` (admitted from either green light via
+     :meth:`ProposalStatus.executable`). Once the action has run, none of the three can
+     fail the answer or keep another from happening (R9-417);
    - **deny** → the CAS ``pending → denied`` gates a one-time denial checkpoint + resume (the
      leg adapts gracefully — denial is information, not an error);
    - **material modify** → revise the pending payload + re-confirm (stays pending);
@@ -24,9 +25,13 @@ some channel; the resolver:
 
 The two-layer at-most-once (the proposal CAS gating execution + the checkpoint CAS gating the
 durable progress) guarantees an approved action runs **exactly once** under a duplicated reply
-or a re-delivered resume. Execution, interpretation, and the C0 ask are injected seams
-(:class:`ActionExecutor` / :class:`ReplyInterpreter` / :class:`ApprovalNotifier`) so the
-orchestration is testable against real stores with fakes for the edges.
+or a re-delivered resume. A process that dies while the action runs leaves the proposal
+``approved``, and the task's next step is told so before it starts
+(:class:`~persona_api.approvals.record.UnrecordedApprovals`).
+
+Execution, interpretation, and the C0 ask are injected seams (:class:`ActionExecutor` /
+:class:`ReplyInterpreter` / :class:`ApprovalNotifier`) so the orchestration is testable
+against real stores with fakes for the edges.
 """
 
 from __future__ import annotations
@@ -45,24 +50,20 @@ from persona.approvals import (
     Materiality,
     ProposalStatus,
     RawInterpretation,
+    ResolvedReply,
     resolve_reply,
 )
 from persona.logging import get_logger
-from persona.tasks import (
-    CheckpointKind,
-    TaskCheckpoint,
-    UserReply,
-    checkpoint_id,
-    merge_artifact_pointers,
-    pointers_from_artifacts,
-)
+from persona.tasks import UserReply, pointers_from_artifacts
 from persona_runtime.interaction_scope import bind_interaction, reset_interaction
+
+from persona_api.approvals.record import AnswerNote, record_answer
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
     from datetime import datetime
 
-    from persona.approvals import ReplyInterpreter, ResolvedReply
+    from persona.approvals import ReplyInterpreter
     from persona.schema.tools import PersistedArtifact
     from persona.tasks import ArtifactPointer
     from pydantic import JsonValue
@@ -73,6 +74,7 @@ if TYPE_CHECKING:
     from persona_api.tasks.store import CheckpointStore, TaskStore
 
 __all__ = [
+    "ACTION_CHANGED",
     "ActionExecutor",
     "ApprovalNotifier",
     "ApprovalResolver",
@@ -97,6 +99,9 @@ class InboxDecision(StrEnum):
 
 
 _log = get_logger("api.approvals.resolver")
+
+#: The note when the action was edited after the person saw it: nothing ran, they must look again.
+ACTION_CHANGED = "changed"
 
 
 @dataclass(frozen=True)
@@ -200,7 +205,7 @@ class ApprovalResolver:
         leg_worker_note: Callable[[], str | None] | None = None,
     ) -> None:
         self._hold = hold
-        # R9-358: asked only after an approved action ran and its next leg was queued; a note
+        # R9-358, R9-363: asked only after an answered approval's next leg was queued; a note
         # code when no live worker runs legs, else None. None here (every harness, and an
         # edition with the presence check off): nothing is asked.
         self._leg_worker_note = leg_worker_note
@@ -219,9 +224,19 @@ class ApprovalResolver:
         )
 
     async def resolve(
-        self, owner_id: str, proposal_id: str, reply: str, channel: str, *, now: datetime
+        self,
+        owner_id: str,
+        proposal_id: str,
+        reply: str,
+        channel: str,
+        *,
+        now: datetime,
+        version: int | None = None,
     ) -> ResolutionOutcome:
         """Resolve a natural-language reply against the pending proposal (the chat twin).
+
+        ``version`` is the payload version the answered question asked about. When the action has
+        been edited since, nothing runs and the person is asked about the new one.
 
         Idempotent; the floor is never bypassed. The model interpretation is the ONLY difference
         from the inbox path — both converge on :meth:`_apply_resolved` (same floor, CAS, record).
@@ -233,10 +248,16 @@ class ApprovalResolver:
                 "resolve no-op (not pending)", proposal_id=proposal_id, status=proposal.status
             )
             return ResolutionOutcome(outcome=None, note="not_pending")
-        raw = await self._interpreter.interpret(reply, proposal)
-        return await self._apply_resolved(
-            owner_id, proposal, raw, verbatim_reply=reply, channel=channel, now=now
-        )
+        if version in (None, proposal.version):
+            raw = await self._interpreter.interpret(reply, proposal)
+            outcome = await self._apply_resolved(
+                owner_id, proposal, raw, verbatim_reply=reply, channel=channel, now=now
+            )
+        else:
+            outcome = ResolutionOutcome(outcome=None, note=ACTION_CHANGED)
+        if outcome.note == ACTION_CHANGED:
+            await self._notifier.reconfirm(self._approvals.get_proposal(owner_id, proposal_id))
+        return outcome
 
     async def resolve_structured(
         self,
@@ -248,6 +269,7 @@ class ApprovalResolver:
         verbatim_reply: str,
         channel: str,
         now: datetime,
+        version: int | None = None,
     ) -> ResolutionOutcome:
         """Resolve an explicit, structured decision from the A6 inbox (the twin of :meth:`resolve`).
 
@@ -258,6 +280,9 @@ class ApprovalResolver:
         pre-check + the ``transition_proposal`` CAS): a concurrent chat+inbox double-resolve has one
         winner; the loser is a clean ``not_pending`` no-op (the surface reflects 'already handled'
         from the durable record).
+
+        ``version`` is the payload version the card showed. An approve or an edit of an older one is
+        refused (``changed``); a denial runs nothing, so it counts for any version.
         """
         proposal = self._approvals.get_proposal(owner_id, proposal_id)
         if proposal.status is not ProposalStatus.PENDING:
@@ -267,6 +292,8 @@ class ApprovalResolver:
                 status=proposal.status,
             )
             return ResolutionOutcome(outcome=None, note="not_pending")
+        if decision is not InboxDecision.DENY and version not in (None, proposal.version):
+            return ResolutionOutcome(outcome=None, note=ACTION_CHANGED)
         raw = _raw_from_decision(decision, edited_arguments)
         return await self._apply_resolved(
             owner_id, proposal, raw, verbatim_reply=verbatim_reply, channel=channel, now=now
@@ -296,6 +323,12 @@ class ApprovalResolver:
         resolved = resolve_reply(
             raw, original_arguments=proposal.arguments, clarifications_used=clarifications_used
         )
+        if resolved.outcome is DecisionType.MODIFY and dict(
+            resolved.edited_arguments or {}
+        ) == dict(proposal.arguments):
+            # "Approve with my changes" with nothing changed: a yes to exactly this payload, so
+            # neither the decision trail nor the status may speak of an edit (R9-431).
+            resolved = ResolvedReply(outcome=DecisionType.APPROVE)
         self._approvals.record_decision(
             owner_id,
             ApprovalDecision(
@@ -320,7 +353,7 @@ class ApprovalResolver:
         if resolved.outcome is DecisionType.MODIFY:
             return await self._handle_modify(owner_id, proposal, resolved, verbatim_reply, now)
         if resolved.outcome is DecisionType.DENY:
-            return self._deny_and_resume(owner_id, proposal, verbatim_reply, now)
+            return await self._deny_and_resume(owner_id, proposal, verbatim_reply, now)
         # CLARIFY — ask once more; the proposal stays pending (the floor caps this at one).
         await self._notifier.clarify(proposal)
         return ResolutionOutcome(outcome=DecisionType.CLARIFY, note="clarified")
@@ -380,12 +413,17 @@ class ApprovalResolver:
             expected=ProposalStatus.PENDING,
             new=decided,
             now=now,
+            version=proposal.version,
         )
         if approved is None:
+            current = self._approvals.get_proposal(owner_id, proposal.proposal_id)
+            if current.status is ProposalStatus.PENDING:  # edited between the read and here
+                return ResolutionOutcome(outcome=None, note=ACTION_CHANGED)
             # Lost the CAS race (a concurrent/duplicated approve already won) — do NOT execute.
             _log.info("execute skipped (lost approve CAS)", proposal_id=proposal.proposal_id)
             return ResolutionOutcome(outcome=DecisionType.APPROVE, executed=False, note="race_lost")
 
+        self._stop_waiting(owner_id, proposal.task_id, now)
         # Verbatim replay, the EXACT recorded payload, never re-derived by the model.
         # R9-253: every proposal is one task leg's, and the replay runs off that leg with
         # nothing bound, so it is bound to the task here: an approved direct write then names
@@ -395,25 +433,26 @@ class ApprovalResolver:
             result = await self._executor.execute(proposal.tool_name, exec_arguments)
         finally:
             reset_interaction(interaction_token)
+        # R9-417: the action ran, so nothing below may raise or keep the rest from happening.
+        # An error here read as "it didn't go through", and what was left undone let the
+        # task ask for the same action again.
         headline = "Approved with your edits" if carries_edit else "Approved"
-        self._write_resolution_checkpoint(
-            owner_id,
-            proposal.task_id,
-            conclusion=f"{headline} + executed: {proposal.description} → {result.summary}",
-            produced=pointers_from_artifacts(result.artifacts),
-            now=now,
+        answer = AnswerNote(
+            lead=f"{headline} + executed: ",
+            action=proposal.description,
+            tool_name=proposal.tool_name,
+            result=result.summary,
         )
-        self._approvals.transition_proposal(
-            owner_id,
-            proposal.proposal_id,
-            # The one admission predicate: whichever green light the decision wrote, it
-            # consumes. Naming the set here is what keeps `modified` from being a status that
-            # executes and then never reaches the terminal it is supposed to reach.
-            expected=ProposalStatus.executable(),
-            new=ProposalStatus.CONSUMED,
-            now=now,
+        recorded = self._write_resolution_checkpoint(
+            proposal, answer, produced=pointers_from_artifacts(result.artifacts), now=now
         )
-        resumed, note = self._resume_or_hold(owner_id, proposal.task_id, reply, now)
+        resumed, note = self._carry_on(
+            owner_id, proposal.task_id, _told(reply, answer, recorded=recorded), now
+        )
+        if recorded or resumed:
+            # Only once the notes or the queued step say that it ran. Until then the open
+            # green light is what makes the next step ask (UnrecordedApprovals).
+            self._use_up(owner_id, proposal, now)
         if resumed:
             note = await self._note_if_no_live_worker(proposal.task_id)
         _log.info(
@@ -432,7 +471,7 @@ class ApprovalResolver:
             note=note,
         )
 
-    def _deny_and_resume(
+    async def _deny_and_resume(
         self, owner_id: str, proposal: ActionProposal, reply: str, now: datetime
     ) -> ResolutionOutcome:
         """Denial is first-class: CAS-gate a one-time denial checkpoint + resume (leg adapts)."""
@@ -445,14 +484,72 @@ class ApprovalResolver:
         )
         if denied is None:
             return ResolutionOutcome(outcome=DecisionType.DENY, resumed=False, note="race_lost")
-        self._write_resolution_checkpoint(
-            owner_id,
-            proposal.task_id,
-            conclusion=f"User denied: {proposal.description}. Adapt the plan or report.",
-            now=now,
+        answer = AnswerNote(
+            lead="User denied: ",
+            action=proposal.description,
+            tool_name=proposal.tool_name,
+            tail=". Adapt the plan or report.",
         )
-        resumed, note = self._resume_or_hold(owner_id, proposal.task_id, reply, now)
+        recorded = self._write_resolution_checkpoint(proposal, answer, now=now)
+        resumed, note = self._carry_on(
+            owner_id, proposal.task_id, _told(reply, answer, recorded=recorded), now
+        )
+        if resumed and await self._note_if_no_live_worker(proposal.task_id):
+            from persona_api.services.worker_gate import DECLINE_KEPT_NO_LIVE_WORKER
+
+            note = DECLINE_KEPT_NO_LIVE_WORKER  # R9-363: declined, so no action was done
         return ResolutionOutcome(outcome=DecisionType.DENY, resumed=resumed, note=note)
+
+    def _stop_waiting(self, owner_id: str, task_id: str, now: datetime) -> None:
+        """The answer is here, so the task stops waiting for it before the action runs.
+
+        It used to wait until the next step began. A process that died while the action ran
+        then left a task that asked for an answer it already had, and that only a person
+        could move. Now it is an active task with nothing queued, which the stranded sweep
+        carries on by itself. A paused task is left as it is: Resume queues a step for an
+        active task, and none may start while the action runs. Best effort: a task that does
+        not wait any more, or a failed write, changes nothing about the answer.
+        """
+        try:
+            if not self._tasks.get(owner_id, task_id).paused:
+                self._tasks.resume(owner_id, task_id, now=now)
+        except Exception as exc:  # noqa: BLE001 - the action must run either way
+            _log.info(
+                "the task was not moved before its approved action ({error})",
+                task_id=task_id,
+                error=type(exc).__name__,
+            )
+
+    def _carry_on(self, owner_id: str, task_id: str, reply: str, now: datetime) -> tuple[bool, str]:
+        """:meth:`_resume_or_hold`, for an answer that is carried out: it never raises.
+
+        When no step could be queued the task is active with nothing queued, and the stranded
+        sweep carries it on.
+        """
+        try:
+            return self._resume_or_hold(owner_id, task_id, reply, now)
+        except Exception:  # noqa: BLE001 - the answer is carried out; never a 500
+            _log.exception("answer carried out but no next step was queued", task_id=task_id)
+            return False, ""
+
+    def _use_up(self, owner_id: str, proposal: ActionProposal, now: datetime) -> None:
+        """Mark the proposal ``consumed``; one that stays open is closed before the next step."""
+        try:
+            self._approvals.transition_proposal(
+                owner_id,
+                proposal.proposal_id,
+                # The one admission predicate: whichever green light the decision wrote, it
+                # consumes. Naming the set here is what keeps `modified` from being a status
+                # that executes and then never reaches the terminal it is supposed to reach.
+                expected=ProposalStatus.executable(),
+                new=ProposalStatus.CONSUMED,
+                now=now,
+            )
+        except Exception:  # noqa: BLE001 - the action ran; answer, never a 500
+            _log.exception(
+                "approved action ran but its proposal stayed open",
+                proposal_id=proposal.proposal_id,
+            )
 
     def _resume_or_hold(
         self, owner_id: str, task_id: str, reply: str, now: datetime
@@ -491,10 +588,10 @@ class ApprovalResolver:
         return True, ""
 
     async def _note_if_no_live_worker(self, task_id: str) -> str:
-        """The note for an approval whose leg was queued while no live worker runs legs (R9-358).
+        """The note for an answer whose leg was queued while no live worker runs legs (R9-358).
 
-        The action has run and the leg is queued by now, and neither is taken back: a worker
-        that comes back picks the leg up. This only decides whether the user is also told the
+        The decision is carried out and the leg is queued by now, and neither is taken back: a
+        worker that comes back picks the leg up. This only decides whether the user is also told the
         task carries on once background work is running again. A check that failed answers
         ``None`` (it logged its own warning), so nothing extra is said. The check is blocking,
         so it runs off the loop; anything it raises is logged and answered with no note, since
@@ -515,42 +612,21 @@ class ApprovalResolver:
 
     def _write_resolution_checkpoint(
         self,
-        owner_id: str,
-        task_id: str,
+        proposal: ActionProposal,
+        answer: AnswerNote,
         *,
-        conclusion: str,
         now: datetime,
         produced: Sequence[ArtifactPointer] = (),
-    ) -> None:
-        """Fold the resolution into a new checkpoint (the A2 CAS gates the durable write)."""
-        task = self._tasks.get(owner_id, task_id)
-        prior = self._checkpoints.get_latest(owner_id, task_id)
-        seq = task.next_checkpoint_seq
-        checkpoint = TaskCheckpoint(
-            task_id=task_id,
-            leg_id=checkpoint_id(task_id, CheckpointKind.APPROVAL, seq),
-            checkpoint_seq=seq,
-            progress_conclusions=(
-                *(prior.progress_conclusions if prior is not None else ()),
-                conclusion,
-            ),
-            next_step=prior.next_step if prior is not None else "",
-            open_questions=prior.open_questions if prior is not None else (),
-            # R9-162: an approved action that wrote a file leaves the file in the pointer
-            # list, not only in a sentence. A denial produces nothing, so it carries the
-            # prior pointers through unchanged (the merge with an empty tuple).
-            artifact_pointers=merge_artifact_pointers(
-                prior.artifact_pointers if prior is not None else (), produced
-            ),
-            # Spec W1 (D-W1-16): an approval decision is not a leg and asks the world
-            # nothing, so it carries both ledgers forward untouched. Dropping them here
-            # would make every approved task re-run every search it had already run.
-            queries_run=prior.queries_run if prior is not None else (),
-            sources_seen=prior.sources_seen if prior is not None else (),
-            blocked_on=None,
-            updated_at=now,
+    ) -> bool:
+        """Fold the resolution into a new checkpoint; whether the task's notes hold it now."""
+        return record_answer(
+            self._tasks, self._checkpoints, proposal, answer, now=now, produced=produced
         )
-        self._checkpoints.append(task, checkpoint, spend={}, now=now)
+
+
+def _told(reply: str, answer: AnswerNote, *, recorded: bool) -> str:
+    """The person's reply as the next step reads it, with the answer the notes lack."""
+    return reply if recorded else f"{reply} ({answer.plain})"
 
 
 def _raw_from_decision(

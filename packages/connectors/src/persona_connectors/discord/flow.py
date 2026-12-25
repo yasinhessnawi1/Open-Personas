@@ -36,6 +36,8 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
     from datetime import datetime
 
+    from persona.delivery import DeliveryResult
+
     from persona_connectors.discord.client import DiscordClient
     from persona_connectors.discord.connector import DiscordConnector
     from persona_connectors.domain.conversation_model import ConversationStateStore
@@ -91,8 +93,8 @@ class _DiscordFlowTransport:
     async def send_system(self, *, conversation_key: str, text: str) -> None:
         await self._client.send_message(channel_id=conversation_key, content=text)
 
-    async def send_persona(self, outbound: NormalisedOutbound) -> None:
-        await self._connector.send(outbound)
+    async def send_persona(self, outbound: NormalisedOutbound) -> DeliveryResult:
+        return await self._connector.send(outbound)
 
     def typing(self, conversation_key: str) -> contextlib.AbstractAsyncContextManager[None]:
         return _typing_indicator(self._client, conversation_key)

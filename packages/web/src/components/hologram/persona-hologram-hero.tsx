@@ -99,7 +99,10 @@ export function PersonaHologramHero({
               </Button>
             </div>
             {problemText ? (
-              <p className="text-destructive text-sm">{problemText}</p>
+              // The page's own message is out of reach while this dialog is open.
+              <p role="alert" className="text-destructive text-sm">
+                {problemText}
+              </p>
             ) : null}
             <HologramPicker
               personaId={personaId}

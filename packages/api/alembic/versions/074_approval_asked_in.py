@@ -10,6 +10,11 @@ task's own conversation), and again once the conversation is deleted.
 only the id says which one a "yes" stands under. On a row from before this migration it is NULL,
 and a "yes" to such a question is asked once more instead of guessed.
 
+``asked_in_delivered_at`` is when a chat app had taken that message. A "yes" from before then, or
+to a question that never arrived, is asked again.
+
+``payload_version`` counts the edits of the action. A "yes" runs the version it was given to.
+
 The table keeps its forced RLS policy and its cascades, so erasure needs nothing new.
 
 Idempotent split-home: ``001_initial``'s ``metadata.create_all`` builds the column on a fresh
@@ -36,8 +41,17 @@ def upgrade() -> None:
         "REFERENCES conversations (id) ON DELETE SET NULL"
     )
     op.execute("ALTER TABLE approval_proposals ADD COLUMN IF NOT EXISTS asked_in_message_id text")
+    op.execute(
+        "ALTER TABLE approval_proposals ADD COLUMN IF NOT EXISTS asked_in_delivered_at timestamptz"
+    )
+    op.execute(
+        "ALTER TABLE approval_proposals ADD COLUMN IF NOT EXISTS payload_version integer "
+        "NOT NULL DEFAULT 1"
+    )
 
 
 def downgrade() -> None:
+    op.execute("ALTER TABLE approval_proposals DROP COLUMN IF EXISTS payload_version")
+    op.execute("ALTER TABLE approval_proposals DROP COLUMN IF EXISTS asked_in_delivered_at")
     op.execute("ALTER TABLE approval_proposals DROP COLUMN IF EXISTS asked_in_message_id")
     op.execute("ALTER TABLE approval_proposals DROP COLUMN IF EXISTS asked_in_conversation_id")

@@ -114,10 +114,10 @@ describe("MeLiveRefresh (R9-012)", () => {
 describe("MeLiveRefresh when another tab signs out (R9-432)", () => {
   function signOutElsewhere() {
     // Signing out in this tab too gives the event that the other tabs get.
-    window.localStorage.clear();
+    const said = vi.spyOn(Storage.prototype, "setItem");
     clearDrafts();
-    const [key] = Object.keys(window.localStorage);
-    const newValue = window.localStorage.getItem(key);
+    const [key, newValue] = said.mock.calls[0];
+    said.mockRestore();
     allowDrafts();
     keepDraft("c1", "a diary");
     window.dispatchEvent(new StorageEvent("storage", { key, newValue }));

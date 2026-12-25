@@ -9,10 +9,12 @@ the answer only when both hold:
 
 Approving needs certainty, so the persona only acts when nothing else can be meant: one approval of
 this person is open, in any chat and with any persona; its question is the newest thing said here;
-and the person has seen it. The web tells that with the id of the last message on the page, since a
-question can arrive there unseen. In a chat app the newest message is on the screen. The question
-is known by the id of the message that asked it, never by its text. In every other case nothing is
-done and the persona asks.
+and the person had it before they answered. The web tells that with the id of the last message on
+the page, since a question can arrive there unseen. For a chat app it is the time at which the app
+had taken the question, which must be before the reply came. The question is known by the id of the
+message that asked it, never by its text. In every other case nothing is done and the persona asks.
+On a channel outside ``APPROVING_CHANNELS`` (email, SMS, WhatsApp) nothing is ever approved: the
+persona points to the Approvals page.
 
 Anything else is an ordinary message. The question stays open, on the Approvals page too, and an
 ordinary message never counts toward a refusal.
@@ -28,12 +30,16 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from persona.approvals import DecisionType, ProposalStatus, is_decision_cue
-from persona.jobs.worker_presence import APPROVAL_DONE_NO_LIVE_WORKER_NOTE
+from persona.jobs.worker_presence import (
+    APPROVAL_DONE_NO_LIVE_WORKER_NOTE,
+    DECLINE_KEPT_NO_LIVE_WORKER_NOTE,
+)
 from sqlalchemy import select
 
-from persona_api.approvals.resolver import ResolutionOutcome
+from persona_api.approvals.resolver import ACTION_CHANGED, ResolutionOutcome
 from persona_api.approvals.store import ApprovalStore, on_the_same_screen, remember_asked_in
 from persona_api.db.engine import rls_connection
+from persona_api.db.models import conversations as conversations_t
 from persona_api.db.models import messages as messages_t
 from persona_api.services.origination_adapters import (
     reads_like_question,
@@ -41,8 +47,11 @@ from persona_api.services.origination_adapters import (
     render_which_one,
     resolve_persona_tag,
 )
-from persona_api.services.origination_delivery import is_mail_conversation
-from persona_api.services.worker_gate import APPROVAL_DONE_NO_LIVE_WORKER
+from persona_api.services.origination_delivery import takes_approvals
+from persona_api.services.worker_gate import (
+    APPROVAL_DONE_NO_LIVE_WORKER,
+    DECLINE_KEPT_NO_LIVE_WORKER,
+)
 from persona_api.tasks.hold import (
     APPROVAL_HELD_AT_THE_CAP,
     APPROVAL_HELD_WHILE_PAUSED,
@@ -52,6 +61,7 @@ from persona_api.tasks.hold import (
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from persona.approvals import ActionProposal
     from sqlalchemy import Engine, Row
 
     from persona_api.services.approval_resolution_service import ApprovalResolutionService
@@ -73,6 +83,7 @@ _WAITS = {
         "want it to continue."
     ),
     APPROVAL_DONE_NO_LIVE_WORKER: APPROVAL_DONE_NO_LIVE_WORKER_NOTE,
+    DECLINE_KEPT_NO_LIVE_WORKER: DECLINE_KEPT_NO_LIVE_WORKER_NOTE,
 }
 
 
@@ -103,7 +114,8 @@ async def answer_approval(
     conversation_id: str,
     reply: str,
     last_shown_id: str | None = None,
-    shows_newest: bool = False,
+    received_at: datetime | None = None,
+    approvals_url: str = "",
 ) -> AnsweredApproval | None:
     """Resolve the open question of this conversation with ``reply``, if it is an answer to it.
 
@@ -111,12 +123,17 @@ async def answer_approval(
     open question stays as it is. A reply that is an answer is saved in the chat and goes through
     the same ``resolve(channel="chat")`` as every other surface (one floor, one status CAS).
 
-    ``last_shown_id`` is the last message the person's page showed. ``shows_newest`` is for a chat
-    app, where the newest message is on the screen by itself.
+    ``last_shown_id`` is the last message the person's page showed (web). ``received_at`` is when
+    their message came (chat apps). With neither, the persona asks.
     """
     store = ApprovalStore(engine)
     waiting = store.list_pending_for_owner(owner_id)
-    newest = _said_last(engine, owner_id, conversation_id) if waiting else None
+    if not any(
+        is_decision_cue(reply, question=p.description, name=_name(engine, p.persona_id))
+        for p in waiting
+    ):
+        return None
+    newest = _said_last(engine, owner_id, conversation_id)
     if newest is None:
         return None
     asked_id = store.asked_by(owner_id, newest.id)
@@ -126,44 +143,65 @@ async def answer_approval(
         newest.originated and any(reads_like_question(newest.content, p) for p in waiting)
     ):
         return None
-    if not any(
-        is_decision_cue(reply, question=p.description, name=_name(engine, p.persona_id))
-        for p in waiting
-    ):
-        return None
+    if not takes_approvals(engine, owner_id, conversation_id):
+        named = _with_names(engine, owner_id, conversation_id, waiting)
+        text = render_which_one(named, page_only=True, approvals_url=approvals_url)
+        return _ask_back(sink, text, conversation_id, reply)
     here = store.list_pending_for_conversation(owner_id, conversation_id)
     if len(waiting) > 1 or len(here) != 1:
-        return _ask_back(sink, render_which_one(waiting), conversation_id, reply)
+        named = _with_names(engine, owner_id, conversation_id, waiting)
+        return _ask_back(sink, render_which_one(named), conversation_id, reply)
     [proposal] = here
-    seen = shows_newest or last_shown_id == newest.id
-    if asked_id != proposal.proposal_id or newest.conversation_id != conversation_id or not seen:
-        by_mail = is_mail_conversation(engine, conversation_id)
-        question = render_approval_message("clarify", proposal, by_mail=by_mail)
-        asked = _ask_back(sink, question, conversation_id, reply)
+    question = store.question(owner_id, proposal.proposal_id)
+    delivered_at = question.delivered_at
+    seen = last_shown_id == newest.id or (
+        received_at is not None and delivered_at is not None and delivered_at < received_at
+    )
+    if question.message_id != newest.id or newest.conversation_id != conversation_id or not seen:
+        text = render_approval_message("clarify", proposal)
+        asked = _ask_back(sink, text, conversation_id, reply)
         with rls_connection(engine, owner_id) as conn:
-            remember_asked_in(proposal.proposal_id, conn, conversation_id, str(asked.question_id))
+            remember_asked_in(proposal, conn, conversation_id, str(asked.question_id))
         return asked
     # Saved so the chat shows it. No assistant row: what the persona says next is the question
     # asked once more, or what the task's next leg has to tell.
     sink.append_user_message(conversation_id=conversation_id, content=reply)
     outcome = await build_service().resolve(
-        owner_id, proposal.proposal_id, reply, channel="chat", now=datetime.now(UTC)
+        owner_id,
+        proposal.proposal_id,
+        reply,
+        channel="chat",
+        now=datetime.now(UTC),
+        version=question.version,
     )
-    if outcome.outcome is not DecisionType.CLARIFY:
-        status = store.get_proposal(owner_id, proposal.proposal_id).status
-        return AnsweredApproval(outcome=outcome, status=status)
-    by_mail = is_mail_conversation(engine, conversation_id)
+    proposal = store.get_proposal(owner_id, proposal.proposal_id)
+    asked_again = {DecisionType.CLARIFY.value: "clarify", ACTION_CHANGED: "reconfirm"}.get(
+        outcome.outcome.value if outcome.outcome is not None else outcome.note
+    )
+    if asked_again is None:
+        return AnsweredApproval(outcome=outcome, status=proposal.status)
     return AnsweredApproval(
         outcome=outcome,
-        status=store.get_proposal(owner_id, proposal.proposal_id).status,
-        question=render_approval_message("clarify", proposal, by_mail=by_mail),
-        question_id=store.asked_in_message(owner_id, proposal.proposal_id),
+        status=proposal.status,
+        question=render_approval_message(asked_again, proposal),
+        question_id=store.question(owner_id, proposal.proposal_id).message_id,
     )
 
 
 def _name(engine: Engine, persona_id: str) -> str:
     persona = resolve_persona_tag(engine, persona_id)
     return persona.display_name if persona is not None else ""
+
+
+def _with_names(
+    engine: Engine, owner_id: str, conversation_id: str, proposals: list[ActionProposal]
+) -> list[tuple[ActionProposal, str]]:
+    """Each proposal with the name of the persona that asked, "" for the one of this chat."""
+    with rls_connection(engine, owner_id) as conn:
+        here = conn.execute(
+            select(conversations_t.c.persona_id).where(conversations_t.c.id == conversation_id)
+        ).scalar()
+    return [(p, "" if p.persona_id == here else _name(engine, p.persona_id)) for p in proposals]
 
 
 def answer_in_words(answered: AnsweredApproval) -> str:

@@ -74,11 +74,6 @@ class TestPerFormatSmoke:
         # Upload a text PDF; ask about page-specific content.
         pass
 
-    def test_pdf_scanned_vision_smoke(self) -> None:
-        # Upload a scanned PDF; assert the vision-tier handles it
-        # (criterion #7 / Dominant Concern #3 end-to-end proof).
-        pass
-
     def test_code_smoke(self) -> None:
         # Upload a Python source file; ask about a function signature.
         pass

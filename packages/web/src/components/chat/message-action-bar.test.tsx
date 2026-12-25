@@ -103,6 +103,20 @@ describe("MessageActionBar", () => {
     });
   });
 
+  it("shows where there is no mouse, with buttons big enough to tap (R9-433)", () => {
+    renderBar({
+      personaId: "p1",
+      onRetry: () => {},
+      onTurnIntoFile: () => {},
+    });
+    const buttons = screen.getAllByRole("button");
+    expect(buttons).toHaveLength(5);
+    for (const button of buttons) {
+      expect(button).toHaveClass("pointer-coarse:size-11");
+    }
+    expect(buttons[0].parentElement).toHaveClass("reveal-on-hover");
+  });
+
   describe("role gating", () => {
     it("user role: only the copy button renders (no retry, no edit, no read-aloud) when neither is wired", () => {
       renderBar({ messageRole: "user", personaId: "p1" });

@@ -27,9 +27,14 @@ import {
   useNotify,
 } from "./notification-provider";
 
-function wrapper({ children }: { children: ReactNode }) {
-  return <NotificationProvider>{children}</NotificationProvider>;
-}
+const bellOf =
+  (accountId: string | null) =>
+  ({ children }: { children: ReactNode }) => (
+    <NotificationProvider accountId={accountId}>
+      {children}
+    </NotificationProvider>
+  );
+const wrapper = bellOf("user_a");
 
 beforeEach(() => {
   window.localStorage.clear();
@@ -178,6 +183,60 @@ describe("NotificationProvider / useNotify", () => {
     // The resolved outcome IS consequential — persists exactly once.
     expect(result.current.entries).toHaveLength(1);
     expect(result.current.entries[0].title).toBe("File created");
+  });
+
+  it("R9-435: another account on the same browser does not get the notices", () => {
+    const { result } = renderHook(() => useNotify(), { wrapper });
+    act(() =>
+      result.current.notify({ level: "success", title: "Deleted My diary" }),
+    );
+
+    const other = renderHook(() => useNotify(), { wrapper: bellOf("user_b") });
+    expect(other.result.current.entries).toEqual([]);
+    act(() =>
+      other.result.current.notify({ level: "success", title: "Mine now" }),
+    );
+
+    // The first account finds its own again, and nothing of the second.
+    const back = renderHook(() => useNotify(), { wrapper });
+    expect(back.result.current.entries.map((e) => e.title)).toEqual([
+      "Deleted My diary",
+    ]);
+  });
+
+  it("R9-435: the bell changes with the account when the page stays open", () => {
+    let bell: ReturnType<typeof useNotify> | null = null;
+    const Bell = () => {
+      bell = useNotify();
+      return null;
+    };
+    const page = (accountId: string | null) => (
+      <NotificationProvider accountId={accountId}>
+        <Bell />
+      </NotificationProvider>
+    );
+    const { rerender } = render(page("user_a"));
+    act(() => void bell?.notify({ level: "error", title: "Failed for A" }));
+    expect(bell).toMatchObject({ unreadCount: 1 });
+    rerender(page("user_b"));
+    expect(bell).toMatchObject({ entries: [], unreadCount: 0 });
+  });
+
+  it("R9-435: without an account nothing is kept in the browser", () => {
+    const { result } = renderHook(() => useNotify(), { wrapper: bellOf(null) });
+    act(() => result.current.notify({ level: "error", title: "Failed" }));
+    expect(result.current.entries).toHaveLength(1);
+    expect(window.localStorage).toHaveLength(0);
+  });
+
+  it("R9-435: what all accounts used to share is removed and never shown", () => {
+    window.localStorage.setItem(
+      "open-persona:notifications",
+      JSON.stringify([{ id: "1", title: "Whose is this?", level: "success" }]),
+    );
+    const { result } = renderHook(() => useNotify(), { wrapper });
+    expect(result.current.entries).toEqual([]);
+    expect(window.localStorage).toHaveLength(0);
   });
 
   it("throws when used outside a NotificationProvider", () => {

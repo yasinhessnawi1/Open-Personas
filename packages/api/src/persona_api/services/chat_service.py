@@ -27,21 +27,25 @@ from __future__ import annotations
 import json
 import uuid
 from datetime import datetime
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Literal, cast
 
 from persona.errors import PersonaError, PersonaNotFoundError
 from persona.graph.errors import GraphNodeBusyError
 from persona.logging import get_logger
 from persona.schema.conversation import Conversation, ConversationMessage
+from persona.schema.documents import DOCUMENT_STORE_KIND
 from sqlalchemy import delete, func, insert, over, select
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 from persona_api.db.engine import aware_utc
 from persona_api.db.models import conversations as conversations_t
+from persona_api.db.models import memory_chunks as memory_chunks_t
 from persona_api.db.models import messages as messages_t
 from persona_api.db.models import persona_complete
 from persona_api.db.models import personas as personas_t
 from persona_api.errors import ConversationNotFoundError
+from persona_api.jobs.queue import upkeep_queue
 from persona_api.services import conversation_memory_forget as memory_forget
 from persona_api.services import document_service, image_service
 from persona_api.services import forget_conversation_graph as forget_graph
@@ -317,7 +321,7 @@ def _delete_row(
     Its synthesis marker goes in the same transaction (R9-303): nothing cascades to it, and
     once the conversation is gone a persona erasure, which finds markers through the
     conversations that are left, never reaches it. It is scoped to the owner the deleted row
-    names.
+    names. So does the text of its documents (:func:`_delete_document_text`).
 
     Returns the graph step's counts and the chunk ids ``record`` captured under the row lock.
     """
@@ -325,6 +329,7 @@ def _delete_row(
         with rls_engine.begin() as conn:
             counts = graph_forget(conn) if graph_forget is not None else {}
             captured = record(conn) if record is not None else []
+            _delete_document_text(conn, conversation_id)
             gone = conn.execute(
                 delete(conversations_t)
                 .where(conversations_t.c.id == conversation_id)
@@ -344,6 +349,27 @@ def _delete_row(
             "the graph is being reorganised", context={"conversation_id": conversation_id}
         ) from exc
     return counts, captured
+
+
+def _delete_document_text(conn: Connection, conversation_id: str) -> None:
+    """The stored text of the conversation's documents, in the row delete's transaction.
+
+    The route removes the documents first, and an upload that ends after that has stored its
+    text again. Once the row is gone the hosted role no longer sees that text, so it goes here.
+    The row is locked first: a write of document text holds it (the memory owner guard,
+    migration 062), so it has either committed by now or is refused when the row is gone.
+    Postgres only: elsewhere the text is in Chroma, where the route removes it after the row.
+    """
+    if conn.dialect.name != "postgresql":
+        return
+    row = select(conversations_t.c.id).where(conversations_t.c.id == conversation_id)
+    conn.execute(row.with_for_update())
+    conn.execute(
+        delete(memory_chunks_t).where(
+            memory_chunks_t.c.persona_id == conversation_id,
+            memory_chunks_t.c.kind == DOCUMENT_STORE_KIND,
+        )
+    )
 
 
 def conversation_exists(engine: Engine, conversation_id: str) -> bool:
@@ -797,6 +823,10 @@ async def start_chat_turn(
             persona_id=persona_id,
             documents=turn_documents,
         )
+        if document_context is None and turn_documents:
+            # A regenerated or edited turn carries no document text, but the files are
+            # staged, so the persona is still told their names and where they are.
+            document_context = _staged_files_context(conversation_id, turn_documents)
 
         # Spec P4-D-3 — bind the request's sandbox context for the DURATION of the loop
         # build only (tight set→try→reset). The builtin ``filesystem`` MCP subprocess is
@@ -852,9 +882,10 @@ async def start_chat_turn(
         # under its own key, once the edited turn completes.
         on_complete: Callable[[], Awaitable[None]] | None = None
         started: list[ChatTurnHandle] = []
-        if is_first_turn and edited_from is not None and job_queue is not None:
+        title_queue = upkeep_queue(job_queue)
+        if is_first_turn and edited_from is not None and title_queue is not None:
             on_complete = _edit_retitle_hook(
-                job_queue,
+                title_queue,
                 started,
                 owner_id=owner_id,
                 conversation_id=conversation_id,
@@ -1081,7 +1112,8 @@ async def regenerate_turn(
     V1 scope (deliberate — see the module-level note above): the target must be
     the CURRENT tail. No regenerating an older turn (a future tree/branch feature).
 
-    Documents / images are NOT re-attached this turn (``document_context=None``,
+    Document text and images are NOT re-attached this turn (``document_context=None``: the
+    persona is told only the attached files' names and folder, :func:`_staged_files_context`;
     ``images=None``) — a deliberate v1 scope trim (matches the pre-existing
     system-wide behaviour that historical image attachments are never re-fed to
     later turns either — ``_to_message`` never carries ``images`` into the runtime
@@ -1359,7 +1391,7 @@ def _resolve_turn_documents(
     ``code_execution`` tools never saw the actual file (so ``file_read`` could
     surface a stale, unrelated file). This stages each attached document's
     ORIGINAL bytes as a :class:`SandboxFile` under the sandbox input mount at
-    ``uploads/<filename>`` so the runtime loop appends it to
+    ``uploads/<conversation_id>/<filename>`` so the runtime loop appends it to
     ``deferred_input_files`` and the tools can read THIS file.
 
     Bytes are read via the existing document-store resolver
@@ -1415,12 +1447,10 @@ def _resolve_turn_documents(
                 max_bytes=MAX_STAGED_DOCUMENT_BYTES,
             )
             continue
-        # Stage at a predictable, model-readable ``uploads/<filename>`` path so a
-        # sandbox ``file_read("uploads/<filename>")`` finds THIS document. The stored name
-        # is reduced to its last part again here: a document recorded before uploads did
-        # that can still carry a path, which would stage it somewhere else in the persona.
-        name = document_service.upload_name(ref.filename)
-        if name is None:
+        # Stage at the path the prompt names (``DocumentContext.files_folder``), so a
+        # sandbox ``file_read`` of it finds THIS conversation's document.
+        path = document_service.staged_document_path(conversation_id, ref.filename)
+        if path is None:
             _log.warning(
                 "uploaded document has no usable file name; not staged",
                 doc_ref=ref.doc_ref,
@@ -1428,13 +1458,29 @@ def _resolve_turn_documents(
             continue
         resolved.append(
             SandboxFile(
-                path=f"uploads/{name}",
+                path=path,
                 content_bytes=file_bytes,
                 size_bytes=len(file_bytes),
-                media_type=guess_media_type(name),
+                media_type=guess_media_type(path),
             )
         )
     return resolved
+
+
+def _staged_files_context(conversation_id: str, documents: list[SandboxFile]) -> DocumentContext:
+    """The synopsis for a turn whose documents are staged but were not read into the prompt."""
+    from persona_runtime.prompt import DocumentContext, DocumentDescriptor  # noqa: PLC0415
+
+    names = [PurePosixPath(sf.path) for sf in documents]
+    return DocumentContext(
+        attached_documents=tuple(
+            DocumentDescriptor(
+                title=name.name, format=name.suffix.lstrip("."), size_bytes=sf.size_bytes
+            )
+            for name, sf in zip(names, documents, strict=True)
+        ),
+        files_folder=document_service.staged_documents_folder(conversation_id),
+    )
 
 
 def _stage_documents_for_file_read(
@@ -1448,20 +1494,20 @@ def _stage_documents_for_file_read(
 
     The ``code_execution`` tool reads the documents staged onto
     ``deferred_input_files`` because the runtime ships those bytes into the
-    REMOTE sandbox's working directory (``/home/user/uploads/<name>`` on the
-    hosted E2B substrate — relative ``uploads/<name>`` from CWD). The built-in
+    REMOTE sandbox's working directory (``/home/user/`` on the hosted E2B
+    substrate, so ``uploads/<conversation_id>/<name>`` from CWD). The built-in
     ``file_read`` tool, by contrast, reads the LOCAL filesystem under its
     per-request scoped root ``<workspace_root>/<owner_id>/<persona_id>``
     (:func:`persona_api.services.runtime_factory.RuntimeFactory._build_file_sandbox_root_provider`)
     — a *different* subtree from the conversation-scoped document store. Without
-    this mirror, ``file_read("uploads/<name>")`` resolves to a path that does
+    this mirror, ``file_read`` of that path resolves to a file that does
     not exist and returns ``FileNotFoundError``.
 
     This stages each document's bytes to
-    ``<workspace_root>/<owner_id>/<persona_id>/uploads/<filename>`` so a
-    ``file_read("uploads/<filename>")`` finds THIS conversation's uploaded
+    ``uploads/<conversation_id>/<filename>`` under that root, so a
+    ``file_read`` of the same path finds THIS conversation's uploaded
     document at the SAME relative path ``code_execution`` uses. The result is a
-    single coherent path model — ``uploads/<filename>`` — across both tools.
+    single coherent path model, ``uploads/<conversation_id>/<filename>``, across both tools.
 
     Isolation invariant (do NOT regress the just-landed security scoping): the
     target is resolved THROUGH :func:`resolve_sandbox_path` against the same
@@ -1482,7 +1528,7 @@ def _stage_documents_for_file_read(
         owner_id: Authenticated tenant id — the first scope segment.
         persona_id: Persona owning the conversation — the second scope segment.
         documents: The :class:`SandboxFile` carriers already resolved for this
-            turn by :func:`_resolve_turn_documents` (path ``uploads/<filename>``,
+            turn by :func:`_resolve_turn_documents` (persona-relative path,
             bytes in ``content_bytes``).
     """
     if workspace_root is None or not documents:
@@ -1498,7 +1544,7 @@ def _stage_documents_for_file_read(
 
     # The EXACT root the file_read provider resolves at dispatch time
     # (runtime_factory._build_file_sandbox_root_provider). Keeping the two in
-    # lockstep is the contract that makes ``file_read("uploads/<name>")`` work.
+    # lockstep is the contract that makes ``file_read`` of a staged document work.
     from persona_api.workspace_paths import persona_root  # noqa: PLC0415
 
     file_read_root = persona_root(workspace_root, owner_id, persona_id)

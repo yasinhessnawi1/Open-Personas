@@ -15,6 +15,9 @@ import type { ArtifactRendererProps } from "./types";
  * "strict"` AND the produced SVG is passed through {@link sanitizeSvg}
  * (DOMPurify) before DOM injection — every SVG path is sanitized. Malformed
  * source surfaces as a render error, never a thrown exception.
+ *
+ * `htmlLabels: false` keeps the words (R9-438): by default mermaid puts every
+ * label in a `<foreignObject>`, which the sanitizer removes with all it holds.
  */
 export function MermaidRenderer({
   personaId,
@@ -36,7 +39,11 @@ export function MermaidRenderer({
     (async () => {
       try {
         const mermaid = (await import("mermaid")).default;
-        mermaid.initialize({ startOnLoad: false, securityLevel: "strict" });
+        mermaid.initialize({
+          startOnLoad: false,
+          securityLevel: "strict",
+          htmlLabels: false,
+        });
         const id = `mmd-${crypto.randomUUID()}`;
         const { svg: out } = await mermaid.render(id, text);
         if (!cancelled) setSvg(sanitizeSvg(out));

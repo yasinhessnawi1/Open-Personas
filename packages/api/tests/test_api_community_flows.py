@@ -20,8 +20,10 @@ create/get/list before R1.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from fastapi import FastAPI
@@ -33,7 +35,6 @@ from persona_api.config import APIConfig, Edition
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
-    from pathlib import Path
 
     from persona.schema.conversation import Conversation
     from persona.stores.embedder import Embedder
@@ -196,6 +197,74 @@ def test_keyless_chat_turn_streams_over_community_http(
         assert "event: chunk" in resp.text
         assert "Hello" in resp.text
         assert "there!" in resp.text
+
+
+class _DocumentLoop(_ScriptedLoop):
+    """Keeps the documents its last turn was given."""
+
+    documents: DocumentContext | None = None
+
+    async def turn(
+        self,
+        conversation: Conversation,
+        user_message: str,
+        *_a: Any,  # noqa: ANN401
+        document_context: DocumentContext | None = None,
+        **_kw: Any,  # noqa: ANN401
+    ) -> AsyncIterator[StreamChunk]:
+        self.documents = document_context
+        async for chunk in super().turn(conversation, user_message):
+            yield chunk
+
+
+def test_a_pdf_a_word_and_an_excel_file_reach_the_next_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, embedder: Embedder
+) -> None:
+    from persona_api.services import document_service
+
+    fixtures = Path(__file__).resolve().parents[2] / "core" / "tests" / "fixtures" / "documents"
+    app = _community_app(
+        tmp_path, monkeypatch, embedder, provider="deepseek", model="deepseek-chat"
+    )
+    real_build = document_service.build_document_context
+    on_the_event_loop: list[bool] = []
+
+    def _build(**kwargs: Any) -> DocumentContext:  # noqa: ANN401
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            on_the_event_loop.append(False)
+        else:
+            on_the_event_loop.append(True)
+        return real_build(**kwargs)
+
+    monkeypatch.setattr(document_service, "build_document_context", _build)
+    loop = _DocumentLoop()
+    with TestClient(app) as client:
+
+        async def _build_loop(_persona_id: str) -> _DocumentLoop:
+            return loop
+
+        client.app.state.build_conversation_loop = _build_loop  # type: ignore[attr-defined]
+        pid = client.post("/v1/personas", json={"yaml": _YAML}).json()["id"]
+        cid = client.post(f"/v1/personas/{pid}/conversations", json={"title": ""}).json()["id"]
+        for name in ("sample-text.pdf", "sample.docx", "sample.xlsx"):
+            uploaded = client.post(
+                f"/v1/personas/{pid}/uploads",
+                files={"file": (name, (fixtures / name).read_bytes())},
+                data={"conversation_id": cid},
+            )
+            assert uploaded.status_code == 201, uploaded.text
+
+        resp = client.post(f"/v1/conversations/{cid}/messages", json={"content": "What is this?"})
+        assert resp.status_code == 200, resp.text
+
+    assert loop.documents is not None
+    texts = {doc.title: doc.full_text for doc in loop.documents.whole_inject_docs}
+    assert "twelve months" in texts["sample-text.pdf"]
+    assert "Tenancy Memo" in texts["sample.docx"]
+    assert "month | revenue | cost" in texts["sample.xlsx"]
+    assert on_the_event_loop == [False]
 
 
 # ----- write path: keyless authoring should be a clean 503 (T3 deliverable) ---

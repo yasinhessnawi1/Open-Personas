@@ -33,6 +33,13 @@ describe("sanitizeSvg", () => {
     const clean = sanitizeSvg('<svg><rect width="10" height="10"/></svg>');
     expect(clean).toContain("rect");
   });
+
+  it("keeps the words of an SVG text element (R9-438)", () => {
+    const clean = sanitizeSvg(
+      '<svg><g class="label"><text y="-10"><tspan x="0">Idea</tspan></text></g></svg>',
+    );
+    expect(clean).toMatch(/<text[^>]*><tspan[^>]*>Idea<\/tspan><\/text>/);
+  });
 });
 
 describe("sanitizeHtml", () => {

@@ -58,6 +58,7 @@ const messages = {
       actionOpen: "Open {name}",
       actionEdit: "Edit {name}",
       actionFiles: "{name}'s files",
+      actionRoutine: "New routine for {name}",
       footerNavigate: "navigate",
       footerOpen: "open",
       footerPersona: "persona actions",
@@ -128,6 +129,21 @@ describe("CommandPalette", () => {
 
     fireEvent.click(screen.getByRole("option", { name: /question/ }));
     expect(push).toHaveBeenCalledWith("/chat/conv_1");
+  });
+
+  it("starts a new routine for the persona it is scoped to (R9-372)", async () => {
+    renderWith(<CommandPalette data={DATA} />);
+    fireEvent(window, new Event(OPEN_COMMAND_PALETTE_EVENT));
+    await screen.findByPlaceholderText(/search personas/i);
+    fireEvent.click(
+      document.querySelector(
+        '[data-drill="astrid_tenancy_law"]',
+      ) as HTMLElement,
+    );
+    fireEvent.click(
+      screen.getByRole("option", { name: "New routine for Astrid" }),
+    );
+    expect(push).toHaveBeenCalledWith("/schedule?new=astrid_tenancy_law");
   });
 
   it("drills into a persona (R11-B5): scope chip + real chat door", async () => {

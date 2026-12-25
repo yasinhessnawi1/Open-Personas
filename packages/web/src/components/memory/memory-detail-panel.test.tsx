@@ -72,18 +72,23 @@ const CANDIDATES: ForgetCandidate[] = [
 
 function renderPanel(detail: MemoryNodeDetail = DETAIL) {
   const onDeleted = vi.fn();
-  render(
+  const panel = (shown: MemoryNodeDetail) => (
     <NextIntlClientProvider locale="en" messages={en}>
       <MemoryDetailPanel
-        nodeId="n1"
+        nodeId={shown.id}
         onClose={vi.fn()}
         onTraverse={vi.fn()}
         onDeleted={onDeleted}
-        initialDetail={detail}
+        initialDetail={shown}
       />
-    </NextIntlClientProvider>,
+    </NextIntlClientProvider>
   );
-  return { onDeleted };
+  const { rerender } = render(panel(detail));
+  return {
+    onDeleted,
+    /** Another memory in the same panel, which stays mounted on the page. */
+    show: (next: MemoryNodeDetail) => rerender(panel(next)),
+  };
 }
 
 beforeEach(() => {
@@ -192,6 +197,35 @@ describe("MemoryDetailPanel — cross-layer forget (K11-T5)", () => {
     await waitFor(() => expect(h.confirm).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(h.del).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(onDeleted).toHaveBeenCalledWith("n1"));
+  });
+});
+
+describe("MemoryDetailPanel: the next memory after a delete (R9-434)", () => {
+  it.each([
+    ["on its own", []],
+    ["with its moments", CANDIDATES],
+  ])("can be corrected and deleted after one deleted %s", async (_, found) => {
+    h.post.mockResolvedValueOnce({ data: { candidates: found } });
+    h.post.mockResolvedValue({ data: {} });
+    const { onDeleted, show } = renderPanel();
+    fireEvent.click(screen.getByRole("button", { name: /Delete/ }));
+    if (found.length > 0) {
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Forget everywhere" }),
+      );
+    }
+    await waitFor(() => expect(onDeleted).toHaveBeenCalledWith("n1"));
+
+    show({ ...DETAIL, id: "n2", content: "Lives in Oslo." });
+    fireEvent.change(screen.getByRole("textbox"), {
+      target: { value: "Lives in Bergen." },
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /Delete/ })).toBeEnabled(),
+    );
+    expect(
+      screen.getByRole("button", { name: en.memory.saveCorrection }),
+    ).toBeEnabled();
   });
 });
 

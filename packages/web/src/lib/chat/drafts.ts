@@ -9,7 +9,7 @@ import type { WaitingMessage } from "@/lib/chat/unsent";
  */
 const TEXT = "open-persona:draft:";
 const WAITING = "open-persona:waiting:";
-/** In localStorage, so that the other tabs hear of a sign-out. */
+/** Put in localStorage and taken out at once: the other tabs hear of a sign-out by it. */
 const SIGNED_OUT = "open-persona:signed-out";
 
 /** After a sign-out a chat that is still on the page keeps nothing any more. */
@@ -79,6 +79,7 @@ export function clearDrafts(): void {
   clearThisTab();
   try {
     window.localStorage.setItem(SIGNED_OUT, String(Date.now()));
+    window.localStorage.removeItem(SIGNED_OUT);
   } catch {
     // Blocked: the other tabs do not hear of it.
   }

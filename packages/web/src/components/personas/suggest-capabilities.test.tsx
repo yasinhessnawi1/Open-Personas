@@ -5,12 +5,20 @@
  * tools entry; anything else is a plain tool. All idempotent.
  */
 
-import { describe, expect, it } from "vitest";
+import { fireEvent, render, screen } from "@testing-library/react";
+import { NextIntlClientProvider } from "next-intl";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import messages from "@/i18n/messages/en.json";
 import {
   applyRecommendation,
   recommendationApplied,
+  SuggestCapabilities,
   type ToolRecommendation,
 } from "./suggest-capabilities";
+
+vi.mock("@/auth", () => ({
+  useAuth: () => ({ getToken: () => Promise.resolve("test-token") }),
+}));
 
 const rec = (tool_name: string, provider: string): ToolRecommendation => ({
   tool_name,
@@ -71,5 +79,50 @@ describe("recommendationApplied", () => {
     expect(recommendationApplied(rec("calculator", "builtin"), empty)).toBe(
       false,
     );
+  });
+});
+
+describe("SuggestCapabilities when the API refuses (R9-430)", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  async function askedAndAnswered(status: number, body: object) {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => Response.json(body, { status })),
+    );
+    render(
+      <NextIntlClientProvider locale="en" messages={messages}>
+        <SuggestCapabilities
+          description="a storyteller"
+          onApply={vi.fn()}
+          isApplied={() => false}
+        />
+      </NextIntlClientProvider>,
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: messages.author.suggestCapabilities }),
+    );
+    return screen.findByRole("alert");
+  }
+
+  it("says when the credits have run out, with the way to billing", async () => {
+    const said = await askedAndAnswered(402, {
+      error: "credits_exhausted",
+      detail: "You're out of credits.",
+    });
+    expect(said).toHaveTextContent("You're out of credits.");
+    expect(screen.getByRole("link", { name: /open billing/i })).toHaveAttribute(
+      "href",
+      "/settings/billing",
+    );
+  });
+
+  it("keeps its own words for a failure", async () => {
+    const said = await askedAndAnswered(503, {
+      error: "model_unavailable",
+      detail: "model backend is not configured",
+    });
+    expect(said).toHaveTextContent(messages.author.suggestError);
+    expect(screen.queryByRole("link")).toBeNull();
   });
 });

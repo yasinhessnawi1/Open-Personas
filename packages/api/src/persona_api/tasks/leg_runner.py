@@ -20,6 +20,11 @@ gated toolbox: an allowed category dispatches unchanged, a denied one returns a 
 a gated one records the proposal durably and ends the leg ``WAITING_APPROVAL`` (A3-D-X-gate-
 mechanism). Ad hoc tasks carry the default policy (D-W1-7), so a one-off is gated by construction.
 Without a recorder (a bare A2 worker in tests) the loop is built ungated, as before.
+
+**The step's folder (R9-426).** The file tools, and every tool that saves a file, ask the request
+scope whose folder they work in and refuse without one. A leg runs outside any request, so it could
+not read even the files attached to its own task. The runner binds the scope of the task's owner
+around the run, so a leg works in the folder this persona's chats use, and in no other.
 """
 
 from __future__ import annotations
@@ -29,6 +34,11 @@ from typing import TYPE_CHECKING
 from persona_runtime.interaction_scope import bind_interaction, reset_interaction
 
 from persona_api.errors import LegGateMissingTaskError
+from persona_api.sandbox import (
+    SandboxRequestContext,
+    reset_sandbox_request_context,
+    set_sandbox_request_context,
+)
 from persona_api.tasks.gate import LegGate
 
 if TYPE_CHECKING:
@@ -54,11 +64,13 @@ class _DeferredLoopRunner:
         *,
         gate: LegGate | None,
         task_id: str | None = None,
+        scope: SandboxRequestContext | None = None,
     ) -> None:
         self._factory = factory
         self._persona_id = persona_id
         self._gate = gate
         self._task_id = task_id
+        self._scope = scope
 
     async def run(
         self,
@@ -90,11 +102,16 @@ class _DeferredLoopRunner:
         # its own id, so a disclosure here keeps the task and what the leg learned out of the
         # unprompted scan).
         interaction_token = bind_interaction("task", self._task_id)
+        # R9-426: bound around the run and not around the build above, so a leg gets its
+        # folder and keeps the set of tools it had.
+        scope_token = set_sandbox_request_context(self._scope) if self._scope is not None else None
         try:
             return await loop.run(
                 task, on_event=on_event, cancel_token=cancel_token, on_step_usage=on_step_usage
             )
         finally:
+            if scope_token is not None:
+                reset_sandbox_request_context(scope_token)
             reset_interaction(interaction_token)
 
 
@@ -129,6 +146,9 @@ class RuntimeFactoryLegRunnerBuilder:
     ) -> _DeferredLoopRunner:
         """Return the runner for this leg, gated on ``task``'s policy when a recorder is wired.
 
+        It works in the folder of ``task``'s owner. Without a task there is no owner to name, so
+        its file tools refuse, as they do everywhere outside a request.
+
         Raises:
             LegGateMissingTaskError: A recorder is wired but no task was handed over, so the
                 leg cannot be gated. Fail fast rather than silently run ungated.
@@ -143,4 +163,11 @@ class RuntimeFactoryLegRunnerBuilder:
             gate = LegGate.for_task(
                 task, recorder=self._recorder, network_enabled=self._network_enabled
             )
-        return _DeferredLoopRunner(self._factory, persona_id, gate=gate, task_id=task_id)
+        scope = (
+            SandboxRequestContext.for_task_step(owner_id=task.owner_id, task_id=task_id)
+            if task is not None
+            else None
+        )
+        return _DeferredLoopRunner(
+            self._factory, persona_id, gate=gate, task_id=task_id, scope=scope
+        )

@@ -32,6 +32,7 @@ from persona.logging import get_logger
 from persona.schedules import next_fire_after
 from persona.tasks import (
     CheckpointKind,
+    Revived,
     ScheduledFire,
     TaskCheckpoint,
     TaskState,
@@ -45,6 +46,7 @@ from persona_runtime.legs import LegDisposition, TaskMilestone, render_milestone
 
 from persona_api.tasks.handler import (
     TASK_LEG_JOB_TYPE,
+    USER_REPLY_KIND,
     TaskLegPayload,
     enqueue_task_leg,
     leg_anchor,
@@ -56,6 +58,7 @@ if TYPE_CHECKING:
 
     from persona.tasks import (
         CancellationSummary,
+        EventFire,
         ResumeTrigger,
         StuckReport,
         Task,
@@ -74,11 +77,6 @@ TaskStateSignal = Callable[[str, str, str], None]
 __all__ = ["TaskContinuation", "TaskStateSignal"]
 
 _log = get_logger("api.tasks.continuation")
-
-
-#: The trigger a Resume, a Raise cap and the stranded sweep queue (``persona.tasks.Revived``),
-#: as A0 stores it in a job's payload. A reply retires a still-queued one (R9-239).
-_REVIVED_KIND = "revived"
 
 
 class TaskContinuation:
@@ -129,7 +127,7 @@ class TaskContinuation:
         *,
         now: datetime,
         fired_at: datetime | None = None,
-        event_fired: bool = False,
+        event: EventFire | None = None,
     ) -> None:
         """Drive the task's next move from a leg outcome.
 
@@ -137,27 +135,32 @@ class TaskContinuation:
         ``fired_at`` is the scheduled instant that triggered this leg (a :class:`ScheduledFire`'s
         ``fire_time``), used to decide recurrence — "is there a fire strictly AFTER this one?" —
         independent of when the leg executes; defaults to ``now`` for non-scheduled continuations.
-        ``event_fired`` (Spec A7, A7-D-X-event-standing) marks a leg the A7 dispatcher fired via an
-        :class:`~persona.tasks.EventFire`: a COMPLETED such leg returns to WAITING(on_event)
+        ``event`` (Spec A7, A7-D-X-event-standing) is the :class:`~persona.tasks.EventFire` that
+        fired this leg, if one did: a COMPLETED such leg returns to WAITING(on_event)
         — a standing "whenever X" watch keeps reacting (the echo said "whenever"; a one-fire death
-        would break echo-honesty). It carries no schedule, so ``_recurs`` is moot.
+        would break echo-honesty). It carries no schedule, so its next time is moot. A next step of
+        the same turn carries it on, and so its causal chain (R9-439).
 
         Raises:
             TaskLegFailedError: On a FAILED leg (so A0 re-delivers — transient).
         """
         task = outcome.task
         if outcome.disposition == LegDisposition.COMPLETED:
-            if event_fired:
-                # A7 standing watch: the event-fired occurrence is done → back to WAITING(on_event),
-                # ready for the next matching event (the dispatcher's door-a fires the next leg).
-                self._tasks.begin_wait(owner_id, task.id, WaitKind.ON_EVENT, now=now)
-                _log.info("event occurrence complete → waiting(on_event)", task_id=task.id)
-            elif self._recurs(owner_id, task, after=fired_at if fired_at is not None else now):
+            if event is None and self.comes_due_again(
+                owner_id, task, after=fired_at if fired_at is not None else now
+            ):
                 # One occurrence done, but the schedule has a future fire — return to
                 # WAITING(until_time); the next scheduled fire resumes it (no enqueue here, the
                 # schedule drives the next leg). This is what makes a recurring task RECUR.
                 self._tasks.begin_wait(owner_id, task.id, WaitKind.UNTIL_TIME, now=now)
                 _log.info("recurring occurrence complete → waiting(until_time)", task_id=task.id)
+            elif event is not None or self._tasks.watches_events(owner_id, task.id):
+                # A7 standing watch: the event-fired occurrence is done → back to WAITING(on_event),
+                # ready for the next matching event (the dispatcher's door-a fires the next leg).
+                # The watch is asked for too (R9-439), because the person's answer, an approval or
+                # Resume may have started the last step of the turn instead of the event.
+                self._tasks.begin_wait(owner_id, task.id, WaitKind.ON_EVENT, now=now)
+                _log.info("event occurrence complete → waiting(on_event)", task_id=task.id)
             else:
                 self._tasks.complete(owner_id, task.id, now=now)
                 _log.info("task completed", task_id=task.id)
@@ -199,12 +202,12 @@ class TaskContinuation:
         predecessor = task.head_checkpoint_seq
         if outcome.resume_at is not None:
             self._tasks.begin_wait(owner_id, task.id, WaitKind.UNTIL_TIME, now=now)
-            self._enqueue_next(owner_id, task.id, predecessor, outcome.resume_at)
+            self._enqueue_next(owner_id, task.id, predecessor, outcome.resume_at, event)
             _log.info("task waiting(until_time)", task_id=task.id)
         else:
-            self._enqueue_next(owner_id, task.id, predecessor, now)  # immediate continuation
+            self._enqueue_next(owner_id, task.id, predecessor, now, event)  # immediate
 
-    def _recurs(self, owner_id: str, task: Task, *, after: datetime) -> bool:
+    def comes_due_again(self, owner_id: str, task: Task, *, after: datetime) -> bool:
         """True iff the task's schedule has a fire strictly AFTER the one that just fired.
 
         Recomputes ``next_fire_after`` from the schedule's rule + anchor (race-free — independent of
@@ -287,14 +290,16 @@ class TaskContinuation:
         task_id: str,
         trigger: ResumeTrigger,
         *,
-        now: datetime,  # noqa: ARG002 — kept for call-site symmetry; transition is at pickup
+        now: datetime,
     ) -> None:
         """The resume seam (TaskResumer) — a reply/fire/event arrived; enqueue the next leg.
 
+        A resume that finds the person's answer still waiting for its turn queues nothing: that
+        step carries the task on, and it alone holds the answer. It is made due at once.
+
         Enqueues a leg carrying ``trigger`` into its reconstruction (the reply lands in the
         next leg's trigger context). The handler performs the ``waiting → active`` transition
-        when it picks the job up (one resume point). ``now`` is accepted for symmetry; the
-        durable transition happens at pickup.
+        when it picks the job up (one resume point).
         """
         task = self._tasks.get(owner_id, task_id)
         # Spec W1 (D-W1-20 / D-W1-29): a resume at a head whose job died, failed, or was
@@ -306,6 +311,16 @@ class TaskContinuation:
                 task_id=task_id, predecessor_seq=task.head_checkpoint_seq, trigger=trigger
             )
         )
+        if isinstance(trigger, Revived) and self._queue.bring_forward(
+            owner_id=owner_id,
+            job_type=TASK_LEG_JOB_TYPE,
+            task_id=task_id,
+            trigger_kind=USER_REPLY_KIND,
+            idempotency_key=base,
+            due=now,
+        ):
+            _log.info("task resumed; the step with the user's answer goes on", task_id=task_id)
+            return
         if isinstance(trigger, UserReply):
             # R9-239 (round 2): a Resume queued while a tripped leg was still settling left a
             # Revived job at this head; the leg then parked on its question. That job will be
@@ -314,14 +329,11 @@ class TaskContinuation:
             # lost while the user is told it went through. Retire the queued one (it is spent
             # from then on, so the suffix below moves past it) and count one a worker already
             # claimed, so the reply always gets a key of its own.
-            self._queue.retire_queued(
-                owner_id=owner_id,
-                job_type=TASK_LEG_JOB_TYPE,
-                task_id=task_id,
-                trigger_kind=_REVIVED_KIND,
-                reason="retired: the user answered before this resume ran",
-            )
-        # Live BEFORE spent (the review's N1): a claimed Revived that its guard consumes
+            #
+            # R9-420: the same goes for a schedule's step, or any other the person did not
+            # write, now that one can wait in the queue for days. The answer's step does its work.
+            self._retire_what_the_answer_replaces(owner_id, task_id)
+        # Live BEFORE spent (the review's N1): a claimed step that its guard consumes
         # between the two counts is then seen by one or both, never by neither. Counted
         # twice, the suffix skips a number, which is harmless; counted by neither, the reply
         # would take its key.
@@ -329,7 +341,7 @@ class TaskContinuation:
             self._queue.count_live_attempts(
                 owner_id=owner_id,
                 idempotency_key=base,
-                trigger_kind=_REVIVED_KIND,
+                except_trigger_kind=USER_REPLY_KIND,
             )
             if isinstance(trigger, UserReply)
             else 0
@@ -343,7 +355,24 @@ class TaskContinuation:
             trigger=trigger,
             retry=retry,
         )
+        if isinstance(trigger, UserReply):
+            # Again, now that the answer's step is there: one a worker held at the first look
+            # may have gone back to waiting since, and it did not find this step yet. Only at
+            # this head: the answer's step can already have run, and what it queued stays.
+            self._retire_what_the_answer_replaces(owner_id, task_id, at=base)
         _log.info("task resume enqueued", task_id=task_id, trigger=trigger.kind, retry=retry)
+
+    def _retire_what_the_answer_replaces(
+        self, owner_id: str, task_id: str, *, at: str | None = None
+    ) -> None:
+        self._queue.retire_queued(
+            owner_id=owner_id,
+            job_type=TASK_LEG_JOB_TYPE,
+            task_id=task_id,
+            keep_trigger_kind=USER_REPLY_KIND,
+            reason="retired: the user answered before this step ran",
+            idempotency_key=at,
+        )
 
     # --- failure (A0 dead-letter → waiting(on_user)) + cancellation ---------
 
@@ -364,16 +393,24 @@ class TaskContinuation:
         or cancel; A3's reminder/auto-pause keeps it from haunting (no zombie). **Idempotent**:
         a dead job processed twice (or for an already-parked/terminal task) is a no-op — the
         ``active``-only guard is the single check (no second exhaustion derivation).
+        A dead job that a newer leg came after is history, not news (R9-294): the task was
+        picked up since, and parking it again would stop the leg that is running now and make
+        finished work run a second time.
 
         ``job_id`` is the dead job parked on. The park records it with the head it parked at
         (R9-219), because a leg that appended its checkpoint and THEN kept failing died keyed
         at the head before its own append, so the revival sweep's key match cannot find it.
+        ``None`` means no job died: the leg itself failed in a way that trying again cannot
+        fix. The park records that too (R9-294), so an older dead job at the same head is not
+        read as this park's cause.
 
         Returns the :class:`StuckReport`, or ``None`` if the task was not active (no-op).
         """
         task = self._tasks.get(owner_id, task_id)
         if task.state != TaskState.ACTIVE:
             return None  # already reacted / waiting / terminal — idempotent
+        if job_id is not None and self._tasks.went_on_after(owner_id, task_id, job_id=job_id):
+            return None
         checkpoint = self._latest_checkpoint(owner_id, task_id)
         report = build_stuck_report(task, checkpoint, cause=cause, now=now)
         # R9-163: this park deliberately records NO obstacle checkpoint, and the reason is
@@ -394,10 +431,9 @@ class TaskContinuation:
         # checkpoint instead of off the job key. That is a change to shipped safety
         # machinery and belongs in its own spec, not in a display fix.
         self._tasks.begin_wait(owner_id, task_id, WaitKind.ON_USER, now=now)
-        if job_id is not None:
-            self._tasks.record_stuck(
-                owner_id, task_id, head=leg_anchor(task.head_checkpoint_seq), job_id=job_id
-            )
+        self._tasks.record_stuck(
+            owner_id, task_id, head=leg_anchor(task.head_checkpoint_seq), job_id=job_id
+        )
         _log.info("task stuck → waiting(on_user)", task_id=task_id, cause=cause)
         self._signal(owner_id, task_id, TaskState.WAITING.value)  # stuck→waiting_on_user — A11 ping
         return report
@@ -511,10 +547,15 @@ class TaskContinuation:
         )
 
     def _enqueue_next(
-        self, owner_id: str, task_id: str, predecessor: int | None, fire_time: datetime
+        self,
+        owner_id: str,
+        task_id: str,
+        predecessor: int | None,
+        fire_time: datetime,
+        event: EventFire | None,
     ) -> None:
         """Enqueue the next leg (immediate if ``fire_time`` is now; scheduled if future)."""
-        trigger = ScheduledFire(schedule_id=f"self:{task_id}", fire_time=fire_time)
+        trigger = event or ScheduledFire(schedule_id=f"self:{task_id}", fire_time=fire_time)
         enqueue_task_leg(
             self._queue,
             owner_id=owner_id,

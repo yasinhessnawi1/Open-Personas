@@ -10,6 +10,7 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
 import { NextIntlClientProvider } from "next-intl";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import en from "@/i18n/messages/en.json";
 
 const toastFns = vi.hoisted(() => ({
   success: vi.fn(),
@@ -110,9 +111,9 @@ function Probe() {
   );
 }
 
-function renderProvider() {
+function renderProvider(texts: Record<string, unknown> = messages) {
   return render(
-    <NextIntlClientProvider locale="en" messages={messages}>
+    <NextIntlClientProvider locale="en" messages={texts}>
       <ServerNotificationsProvider>
         <Probe />
       </ServerNotificationsProvider>
@@ -156,6 +157,23 @@ describe("ServerNotificationsProvider", () => {
       "data-href",
       "/personas/p9",
     );
+  });
+
+  it("says that work is paused for credits and opens billing (R9-420)", async () => {
+    currentRows = [
+      row("c1", "auto_topup", "out_of_credits:2026-12:tx1", {
+        level: "warning",
+        message_key: "notifications.credits.paused",
+        params: {},
+      }),
+    ];
+    renderProvider(en);
+    const entry = await screen.findByTestId("entry-c1");
+    expect(entry).toHaveAttribute(
+      "data-title",
+      "Reminders and tasks are paused: you're out of credits. Add credits and they carry on by themselves.",
+    );
+    expect(entry).toHaveAttribute("data-href", "/settings/billing");
   });
 
   it("does not toast on the first poll (silent baseline)", async () => {

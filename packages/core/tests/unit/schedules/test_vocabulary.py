@@ -9,7 +9,9 @@ RRULE reaches any rendered surface; (4) one renderer feeds echo + picker; (5) la
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+import random
+import re
+from datetime import UTC, datetime, timedelta
 from itertools import product
 
 import pytest
@@ -18,6 +20,9 @@ from persona.schedules import (
     RecurrenceKind,
     RecurrencePattern,
     RecurrenceRule,
+    Schedule,
+    next_fire_after,
+    occurrences_between,
     pattern_to_rule,
     render_human_terms,
     render_recurrence_terms,
@@ -153,6 +158,89 @@ def test_an_off_the_hour_minute_is_still_stated() -> None:
     """Dropping the marks must not drop the phase: :30 is not :00."""
     rule = pattern_to_rule(RecurrencePattern(kind=RecurrenceKind.HOURLY, interval=1, minute=30))
     assert "30 minutes past" in render_recurrence_terms(rule)
+
+
+def test_every_minute_of_an_hourly_rhythm_is_named_with_its_volume() -> None:
+    # Only the first one was: "every hour at 15 minutes past" for a rule with 48 runs a day.
+    hourly = RecurrenceRule(
+        freq=RecurrenceFreq.DAILY, byhour=tuple(range(24)), byminute=(45, 15, 15)
+    )
+    assert render_recurrence_terms(hourly) == (
+        "every hour at 15 and 45 minutes past, around the clock, 48 times a day, your time"
+    )
+    every_other = hourly.model_copy(update={"byhour": tuple(range(0, 24, 2))})
+    assert render_recurrence_terms(every_other) == (
+        "every 2 hours at 15 and 45 minutes past, around the clock, 24 times a day, your time"
+    )
+
+
+def _generated_rules() -> list[RecurrenceRule]:
+    """Rules with hours, over every kind of day, stride and minute list, the same every time.
+
+    ``byhour`` is always given: a rule without hours names no time and no number of runs.
+    """
+    rng = random.Random(422)  # noqa: S311 - test data, not a secret
+    days: list[dict[str, object]] = [
+        {"freq": RecurrenceFreq.DAILY},
+        {"freq": RecurrenceFreq.WEEKLY, "byday": ("MO", "TU", "WE", "TH", "FR")},
+        {"freq": RecurrenceFreq.WEEKLY, "byday": ("SA", "WE")},
+        {"freq": RecurrenceFreq.MONTHLY, "bymonthday": (5,)},
+    ]
+
+    def marks(size: int) -> tuple[int, ...]:
+        if rng.random() < 0.6:
+            step = rng.choice([n for n in range(1, size) if size % n == 0 and size // n <= 24])
+            return tuple(range(0, size, step))
+        return tuple(rng.randrange(size) for _ in range(rng.randint(1, 4)))  # repeats too
+
+    return [
+        RecurrenceRule(
+            **rng.choice(days),  # type: ignore[arg-type]
+            interval=rng.choice((1, 1, 2, 3)),
+            byhour=marks(24),
+            byminute=marks(60),
+        )
+        for _ in range(150)
+    ]
+
+
+def _runs_a_day_in_words(phrase: str) -> int:
+    volume = re.search(r"(\d+) times a day", phrase)
+    if volume:
+        return int(volume[1])
+    return 24 if phrase.startswith("every hour") else len(re.findall(r"\d\d:\d\d", phrase))
+
+
+def test_the_runs_a_day_the_words_name_are_the_runs_the_schedule_makes() -> None:
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    for rule in _generated_rules():
+        schedule = Schedule(
+            id="s1",
+            owner_id="u1",
+            timezone="UTC",
+            recurrence=rule,
+            target_job_type="task_leg",
+            created_at=start,
+            updated_at=start,
+        )
+        first = next_fire_after(schedule, after=start + timedelta(days=1))
+        assert first is not None
+        midnight = first.replace(hour=0, minute=0)
+        runs = occurrences_between(
+            schedule, midnight, midnight + timedelta(days=1, seconds=-1), cap=2000
+        )
+        phrase = render_recurrence_terms(rule)
+        assert _runs_a_day_in_words(phrase) == len(runs), (phrase, rule.to_rrule_string())
+        if rule.interval > 1:
+            assert phrase.startswith(f"every {rule.interval} "), phrase
+            assert "around the clock" not in phrase, phrase
+
+
+def test_the_last_day_is_named_as_the_day_it_is_for_the_person() -> None:
+    end = datetime(2026, 7, 11, 3, 59, 59, tzinfo=UTC)  # the end of the 10th in New York
+    rule = RecurrenceRule(freq=RecurrenceFreq.DAILY, byhour=(9,), until=end)
+    phrase = render_human_terms(recurrence=rule, timezone="America/New_York")
+    assert phrase.endswith("(until 10 July 2026)")
 
 
 def test_yearly_on_date_renders() -> None:

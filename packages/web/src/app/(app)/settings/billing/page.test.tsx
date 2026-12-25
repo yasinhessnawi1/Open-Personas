@@ -16,6 +16,12 @@ import messages from "@/i18n/messages/en.json";
 import BillingPage from "./page";
 
 const configGet = vi.fn();
+const { walletCard, plansCard } = vi.hoisted(() => ({
+  walletCard: vi.fn((_props: unknown) => null),
+  plansCard: vi.fn((_props: unknown) => null),
+}));
+
+vi.mock("@/auth/server", () => ({ auth: async () => ({ userId: "user_1" }) }));
 
 vi.mock("@/lib/api/server", () => ({
   serverApi: () =>
@@ -40,10 +46,10 @@ vi.mock("@/lib/api/server", () => ({
 // page, because neither child is mounted when billing is off — so the capability gate is
 // not hollowed out by these stubs.
 vi.mock("@/components/settings/billing-wallet", () => ({
-  BillingWallet: () => null,
+  BillingWallet: walletCard,
 }));
 vi.mock("@/components/settings/billing-plans", () => ({
-  BillingPlans: () => null,
+  BillingPlans: plansCard,
 }));
 
 vi.mock("next-intl/server", () => ({
@@ -93,6 +99,17 @@ describe("billing route", () => {
     expect(
       document.querySelector('[data-slot="checkout-success"]'),
     ).not.toBeNull();
+  });
+
+  it("gives the wallet and the purchase buttons one account (R9-436)", async () => {
+    // The buttons keep the balance from before a payment under it, the wallet takes it.
+    billingEnabled();
+    await renderPage("success");
+    expect(walletCard.mock.lastCall?.[0]).toEqual({
+      awaitingGrant: true,
+      accountId: "user_1",
+    });
+    expect(plansCard.mock.lastCall?.[0]).toEqual({ accountId: "user_1" });
   });
 
   it("renders the Stripe cancel return URL", async () => {

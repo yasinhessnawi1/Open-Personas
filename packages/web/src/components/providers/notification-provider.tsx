@@ -12,7 +12,8 @@
  *   2. when `persist` is set (default by level — error + consequential success
  *      persist, transient info/warning do not), it prepends an entry to the
  *      bell feed, a client-side `localStorage`-backed list capped at
- *      {@link FEED_CAP} (D-35-11). No backend: the feed is observable-events-only.
+ *      {@link FEED_CAP} (D-35-11), kept per account (R9-435). No backend: the
+ *      feed is observable-events-only.
  *
  * The bell ([notification-bell.tsx](../shell/notification-bell.tsx)) reads the
  * feed + unread count off this context. Deferred post-v1 (D-35-11): server-side
@@ -29,6 +30,7 @@ import {
   useState,
 } from "react";
 import { toast } from "@/components/patterns/toast";
+import { accountKey } from "@/lib/account-storage";
 
 export type NotifyLevel = "success" | "error" | "info" | "warning";
 
@@ -100,7 +102,8 @@ interface NotificationContextValue {
 
 /** Max persisted entries kept in the bell feed (D-35-11: ~20–50). */
 export const FEED_CAP = 30;
-const STORAGE_KEY = "open-persona:notifications";
+/** Until R9-435 all accounts on a browser shared this one, so nobody can tell whose it is. */
+const SHARED_KEY = "open-persona:notifications";
 
 const NotificationContext = createContext<NotificationContextValue | null>(
   null,
@@ -119,10 +122,11 @@ function persistsByDefault(level: NotifyLevel): boolean {
   return level === "error" || level === "success";
 }
 
-function loadFeed(): NotificationEntry[] {
+function loadFeed(storageKey: string | null): NotificationEntry[] {
   if (typeof window === "undefined") return [];
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    window.localStorage.removeItem(SHARED_KEY);
+    const raw = storageKey && window.localStorage.getItem(storageKey);
     if (!raw) return [];
     const parsed = JSON.parse(raw) as unknown;
     if (!Array.isArray(parsed)) return [];
@@ -140,23 +144,34 @@ function loadFeed(): NotificationEntry[] {
   }
 }
 
-export function NotificationProvider({ children }: { children: ReactNode }) {
+export function NotificationProvider({
+  accountId,
+  children,
+}: {
+  /** Whose bell this is. Without an account its notices last until the page is left. */
+  accountId?: string | null;
+  children: ReactNode;
+}) {
   const [entries, setEntries] = useState<NotificationEntry[]>([]);
+  const storageKey = accountId ? accountKey(accountId, "notifications") : null;
 
   // Hydrate from localStorage after mount (avoids an SSR/client mismatch — the
   // server has no localStorage, so the first paint is an empty feed).
   useEffect(() => {
-    setEntries(loadFeed());
-  }, []);
+    setEntries(loadFeed(storageKey));
+  }, [storageKey]);
 
-  const persistFeed = useCallback((next: NotificationEntry[]) => {
-    if (typeof window === "undefined") return;
-    try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-    } catch {
-      // Quota / disabled storage — the in-memory feed still works this session.
-    }
-  }, []);
+  const persistFeed = useCallback(
+    (next: NotificationEntry[]) => {
+      if (typeof window === "undefined" || !storageKey) return;
+      try {
+        window.localStorage.setItem(storageKey, JSON.stringify(next));
+      } catch {
+        // Quota / disabled storage — the in-memory feed still works this session.
+      }
+    },
+    [storageKey],
+  );
 
   const notify = useCallback(
     ({ level, title, body, persist, href, id }: NotifyOptions) => {
