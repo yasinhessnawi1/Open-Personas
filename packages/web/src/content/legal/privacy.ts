@@ -181,7 +181,7 @@ You can ask us for a copy of the safeguards that apply.`,
 | Your answers about sensitive information, and their history | Until you delete your account |
 | Your request that a purchase or an automatic top-up start right away | With the purchase at Stripe, for as long as invoices and payment records are kept. The auto top-up request is also kept with your plan until you delete your account |
 | Server request logs | No fixed period. They are rotated by size (at most 250 MB per service, and 500 MB of system log), so older entries are overwritten as new ones arrive |
-| Nightly backups, and the database copy made before each update | About 14 days, then deleted |
+| Nightly backups, and the database copy made before each update | About 16 days, then deleted. If a nightly backup fails, old ones stay until the next one succeeds |
 | Invoices and payment records | At least 5 years from the end of the financial year they belong to, as Norwegian bookkeeping law requires, even after you delete your account |
 | The record that a deletion happened | Kept, so a deleted account cannot be used again by mistake. It holds ids, dates and counts, not your content |`,
     },
@@ -211,7 +211,7 @@ You can ask us for a copy of the safeguards that apply.`,
 - Activity records, with your account id replaced and their content removed, with no end date.
 - The record that the deletion happened (ids, dates and counts).
 
-**Backups.** Deleted data can stay in our nightly backups, and in the database copy we make before each update, for about 14 days, until those copies are deleted. Backups are only used to recover the service after a failure.`,
+**Backups.** Deleted data can stay in our nightly backups, and in the database copy we make before each update, for about 16 days, or longer if a nightly backup fails, until those copies are deleted. Backups are only used to recover the service after a failure.`,
     },
     {
       id: "wellbeing",
