@@ -508,6 +508,12 @@ Per-spec entries are added by the close-out phase of each spec.
   was dropped: the persona said it was on it, and nothing ran and nothing was charged. The
   worker now sets it up whenever it can run chat turns, whatever the initiative setting.
   Nothing changes when initiative is on.
+- **Creating a persona no longer throws your edits away (R9-432).** When the server refused a
+  persona you had changed in the full editor, the editor came back as it was before your
+  changes, and when the connection broke, "Creating your persona" stayed for ever. Now the
+  editor comes back exactly as you left it, with the reason. If no answer came, it says that
+  the persona may have been created, with a link to look. The description you write in the
+  first step is still there after a reload, until the persona is created or you sign out.
 - **The bell never shows another account's notices (R9-435).** Notices such as "Deleted My
   diary" were kept in the browser for whoever used it, so the next person to sign in on a
   shared computer could read up to 30 of them, also after the account was deleted. They are

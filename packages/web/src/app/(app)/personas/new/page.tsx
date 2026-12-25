@@ -1,3 +1,4 @@
+import { auth } from "@/auth/server";
 import { PageBody } from "@/components/layout";
 import { AuthorWizard } from "@/components/personas/author-wizard";
 import {
@@ -21,6 +22,7 @@ import { serverApi } from "@/lib/api/server";
  */
 export default async function NewPersonaPage() {
   const api = await serverApi();
+  const { userId } = await auth();
   const [tools, skills, mcpCatalog, profile] = await Promise.all([
     api.GET("/v1/tools").then(unwrap),
     api.GET("/v1/skills").then(unwrap),
@@ -45,6 +47,7 @@ export default async function NewPersonaPage() {
         mcpServers={mapMcpCatalog(catalog.servers)}
         mcpCapabilities={mapMcpCapabilities(catalog.capabilities)}
         defaultModel={profile.preferred_model ?? null}
+        accountId={userId}
       />
     </PageBody>
   );

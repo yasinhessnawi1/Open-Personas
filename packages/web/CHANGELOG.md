@@ -59,6 +59,9 @@ mirrors only the `persona-web`-touching surface.
   signed-in `accountId` from `AppShell` and keeps them under that account's key
   (`lib/account-storage.ts`); signing out clears everything kept that way. The key all
   accounts shared is removed on the next visit.
+- **A refused persona keeps its edits (R9-432)**: `AuthorWizard` hides the full editor while
+  it creates instead of removing it, and a call that breaks ends in the editor with an error.
+  The description survives a reload through `useSessionText`, per account and per tab.
 
 ---
 

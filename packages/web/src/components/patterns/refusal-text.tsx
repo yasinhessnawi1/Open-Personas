@@ -7,6 +7,7 @@ import type { Refusal } from "@/lib/refusal";
 const PAGES = {
   billing: "/settings/billing",
   tasks: "/activity/tasks",
+  personas: "/personas",
 } as const;
 
 /**

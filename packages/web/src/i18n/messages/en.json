@@ -804,6 +804,7 @@
     "directSubtitle": "Edit any field, then create. No authoring wait, because your edits become the persona directly.",
     "safetyConstraintLocked": "Required safety constraint (always kept)",
     "createValidationFailed": "Fix these fields before creating: {fields}",
+    "createUnknown": "The connection broke, so your persona may have been created. Check your personas before you try again. Everything you entered is still here.",
     "quickEyebrow": "Editable draft",
     "editableChip": "editable",
     "createNamed": "Create {name}",
@@ -1893,7 +1894,8 @@
   },
   "refusal": {
     "billing": "Open billing in a new tab",
-    "tasks": "Open your tasks in a new tab"
+    "tasks": "Open your tasks in a new tab",
+    "personas": "Open your personas in a new tab"
   },
   "authError": {
     "title": "Sign-in didn't load",

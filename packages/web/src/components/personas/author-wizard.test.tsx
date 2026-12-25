@@ -25,6 +25,7 @@ import {
 import { NextIntlClientProvider } from "next-intl";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import messages from "@/i18n/messages/en.json";
+import { clearAccountStorage } from "@/lib/account-storage";
 import { ApiError, readRateLimit } from "@/lib/api/client";
 import { PERSONA_EXAMPLE_CATEGORIES } from "@/lib/persona-examples";
 import { SAFETY_CONSTRAINT } from "@/lib/persona-safety";
@@ -432,6 +433,42 @@ describe("AuthorWizard: a refused draft says why (R9-430)", () => {
     describeAndGenerate(container);
     await findByText(messages.author.authorError);
     expect(queryByRole("link", { name: /open billing/i })).toBeNull();
+  });
+});
+
+describe("AuthorWizard: what was typed is not lost (R9-432)", () => {
+  beforeEach(() => window.sessionStorage.clear());
+
+  /** The description box of a page opened (or loaded again) by this account. */
+  function openedBy(accountId: string) {
+    const view = render(
+      <NextIntlClientProvider locale="en" messages={messages}>
+        <AuthorWizard tools={[]} skills={[]} accountId={accountId} />
+      </NextIntlClientProvider>,
+    );
+    return bySlot(view.container, "author-wizard-description");
+  }
+
+  it("has the description again after a reload, for the same account only", () => {
+    fireEvent.change(openedBy("user_a"), {
+      target: { value: "a storyteller" },
+    });
+    expect(openedBy("user_a")).toHaveValue("a storyteller");
+    expect(openedBy("user_b")).toHaveValue("");
+    clearAccountStorage(); // what signing out does
+    expect(openedBy("user_a")).toHaveValue("");
+  });
+
+  it("leaves the creating screen when no answer comes, with the quick edits", async () => {
+    createPersona.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    const { container, getByLabelText, findByText } = renderWizard();
+    pickFirstStarter(getByLabelText);
+    fireEvent.change(bySlot(container, "quick-name"), {
+      target: { value: "Renamed Persona" },
+    });
+    fireEvent.click(bySlot(container, "quick-create"));
+    await findByText(new RegExp(messages.author.createUnknown));
+    expect(bySlot(container, "quick-name")).toHaveValue("Renamed Persona");
   });
 });
 

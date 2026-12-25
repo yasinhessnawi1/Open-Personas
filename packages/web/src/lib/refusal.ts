@@ -4,7 +4,7 @@ import { ApiError } from "@/lib/api/client";
 export interface Refusal {
   message: string;
   /** The page that helps, linked beside the words. */
-  see?: "billing" | "tasks";
+  see?: "billing" | "tasks" | "personas";
 }
 
 /** Refusals whose `detail` is written for people. In the others it is a technical
