@@ -529,7 +529,9 @@ Per-spec entries are added by the close-out phase of each spec.
 - **"Make it every 2 hours" works in chat (R9-424).** Changing a task or a reminder to a rhythm
   shorter than a day ended in an error, because the rule was read a second time in a form
   that cannot be stored. The persona now asks you back with the new rhythm, and your yes
-  stores it.
+  stores it. A rhythm like "every 2 hours on weekdays" or "every 2 hours from 9 to 17"
+  keeps its days and hours, for new tasks as well: it used to run around the clock, every
+  day. A limit that cannot be kept, such as "only in summer", is turned down.
 - **"The answer above was delivered" survives a refresh and a dropped stream (R9-333).**
   When a web turn streams its whole answer and only saving it fails, the chat says the
   answer was delivered and offers no Retry, because a retry is a new turn and is charged
