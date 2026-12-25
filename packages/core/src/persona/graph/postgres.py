@@ -582,6 +582,19 @@ class PostgresGraphBackend:
             rows = conn.execute(stmt).mappings().all()
         return {int(r["surrogate"]): self._row_to_node(dict(r)) for r in rows}
 
+    def get_nodes(self, owner_id: str, node_ids: Sequence[str]) -> list[ConceptNode]:
+        """The owner's nodes with these ids, without those merged into another."""
+        if not node_ids:
+            return []
+        stmt = select(graph_nodes).where(
+            graph_nodes.c.owner_id == owner_id,
+            graph_nodes.c.id.in_(list(node_ids)),
+            graph_nodes.c.merged_into.is_(None),
+        )
+        with self._engine.connect() as conn:
+            rows = conn.execute(stmt).mappings().all()
+        return [self._row_to_node(dict(r)) for r in rows]
+
     def surrogate_for(self, owner_id: str, node_id: str) -> int | None:
         stmt = select(graph_nodes.c.surrogate).where(
             graph_nodes.c.id == node_id, graph_nodes.c.owner_id == owner_id

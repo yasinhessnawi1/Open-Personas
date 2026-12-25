@@ -570,6 +570,26 @@ class PostgresBackend:
             rows = conn.execute(stmt).mappings().all()
         return [self._row_to_chunk(dict(r), distance=None) for r in rows]
 
+    def current_by_ids(
+        self,
+        *,
+        persona_id: str,
+        store_kinds: Sequence[str],
+        ids: Sequence[str],
+    ) -> list[PersonaChunk]:
+        """The current rows with these ids, in one query by primary key, without the vectors."""
+        if not ids:
+            return []
+        stmt = select(*_COLUMNS_WITHOUT_VECTORS).where(
+            _memory_chunks.c.persona_id == persona_id,
+            _memory_chunks.c.kind.in_(list(store_kinds)),
+            _memory_chunks.c.id.in_(list(ids)),
+            _memory_chunks.c.superseded_by.is_(None),
+        )
+        with self._engine.connect() as conn:
+            rows = conn.execute(stmt).mappings().all()
+        return [self._row_to_chunk(dict(r), distance=None) for r in rows]
+
     def count(
         self,
         *,

@@ -447,6 +447,13 @@ class GraphStore(Protocol):
         """
         ...
 
+    def get_nodes(self, owner_id: str, node_ids: Sequence[str]) -> list[ConceptNode]:
+        """The owner's nodes with these ids, in one read (in no guaranteed order).
+
+        A node that was deleted, or merged into another, is absent.
+        """
+        ...
+
     def flagged_nodes(self, owner_id: str) -> list[ConceptNode]:
         """The owner's wellbeing-tagged nodes — the K4 gate-eligible flagged read.
 

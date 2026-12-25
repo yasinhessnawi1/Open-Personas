@@ -295,3 +295,37 @@ def test_an_edited_fact_survives_a_narrow_window(backend: PostgresBackend) -> No
     assert [c.text for c in got] == ["I drink coffee take 6"]
     chain = store.history("p1", first)
     assert [c.provenance.version for c in chain if c.provenance] == [1, 2, 3, 4, 5, 6]
+
+
+def test_current_by_ids_reads_one_persona_and_only_what_is_current(
+    backend: PostgresBackend, audit: MemoryAuditLogger
+) -> None:
+    def version(chunk_id: str) -> PersonaChunk:
+        return PersonaChunk(
+            id=chunk_id,
+            text=chunk_id,
+            created_at=UTC_NOW,
+            provenance=ChunkProvenance(
+                source=WriteSource.USER, logical_id="lg", version=1, written_at=UTC_NOW
+            ),
+        )
+
+    facts = SelfFactsStore(backend=backend, audit_logger=audit)
+    facts.write("p1", [version("lg::v1")], source=WriteSource.USER)
+    facts.write("p1", [version("lg::v2")], source=WriteSource.USER)
+    episodic = EpisodicStore(backend=backend, audit_logger=audit)
+    episodic.write("p1", [_chunk(chunk_id="e1"), _chunk(chunk_id="e2")], source=WriteSource.SYSTEM)
+    episodic.write("p2", [_chunk(chunk_id="other")], source=WriteSource.SYSTEM)
+
+    def read(persona_id: str, kinds: tuple[str, ...]) -> set[str]:
+        ids = ["lg::v1", "lg::v2", "e1", "other", "never"]
+        found = backend.current_by_ids(persona_id=persona_id, store_kinds=kinds, ids=ids)
+        return {c.id for c in found}
+
+    kinds = ("self_facts", "worldview", "episodic", "episodic_gist")
+    assert read("p1", kinds) == {"lg::v2", "e1"}
+    assert read("p1", ("self_facts",)) == {"lg::v2"}
+    assert read("p2", kinds) == {"other"}
+    episodic.remove_documents("p1", ["e1"])
+    assert read("p1", kinds) == {"lg::v2"}
+    assert backend.current_by_ids(persona_id="p1", store_kinds=kinds, ids=[]) == []
