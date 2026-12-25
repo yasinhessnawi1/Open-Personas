@@ -122,6 +122,7 @@ if TYPE_CHECKING:
     from persona_runtime.initiative.verbs import InitiativeVerbInterpreter
     from persona_runtime.logging import TurnLogWriter
     from persona_runtime.prompt import GraphContext, GraphRecency
+    from persona_runtime.second_search import SecondSearchInterpreter
     from persona_runtime.task_origination import (
         AmendmentInterpreter,
         RescheduleInterpreter,
@@ -1812,6 +1813,30 @@ class RuntimeFactory:
             timeout_seconds=settings.verb_timeout_seconds,
         )
 
+    def _build_second_search_interpreter(self) -> SecondSearchInterpreter | None:
+        """The small model that suggests a second memory search. ``None`` when switched off.
+
+        Typed chat only: voice and the turns it hands over, the agentic loop and the turn
+        preparers do not ask for it.
+        """
+        from persona.recall.config import SecondSearchSettings
+        from persona_runtime.second_search import ModelSecondSearchInterpreter
+
+        settings = SecondSearchSettings()
+        if not settings.enabled or self._tier_registry is None:
+            return None
+        try:
+            # Metered, so the call is priced with the chat turn that made it (R9-317). From
+            # the caller's plan, so a free plan stays on free models.
+            backend = UsageCollectingBackend(self._plan_tier_registry().get(tier_for("background")))
+        except (ProviderError, TierNotConfiguredError, RegistryTierNotConfiguredError) as exc:
+            _logger.warning(
+                "second memory search not wired, small-tier backend unavailable: {error}",
+                error=type(exc).__name__,
+            )
+            return None
+        return ModelSecondSearchInterpreter(backend=backend, timeout_s=settings.timeout_s)
+
     def _build_initiative_pending_provider(
         self, persona_id: str | None
     ) -> Callable[[], str | None] | None:
@@ -2295,7 +2320,9 @@ class RuntimeFactory:
         """
         return self._plan_tier_selection()[0]
 
-    async def build_conversation_loop(self, persona_id: str) -> ConversationLoop:
+    async def build_conversation_loop(
+        self, persona_id: str, *, second_memory_search: bool = True
+    ) -> ConversationLoop:
         """Construct the ConversationLoop for ``persona_id`` (KEYSTONE 1, T08).
 
         Wires the Spec 16 M1a deferred-input-files holder (D-16-2 /
@@ -2304,6 +2331,9 @@ class RuntimeFactory:
         the ``code_execution`` tool's drain-and-clear provider closure.
         The use_skill intercept appends to this list; the next
         ``code_execution`` dispatch drains it.
+
+        ``second_memory_search=False`` leaves the second memory search out whatever the setting
+        says. It is for typed chat, and a job that voice hands over runs on this loop too.
         """
         persona = self._load_persona(persona_id)
         # Spec M4 (T5a): the free-tier no-paid-fallback gate — a FREE caller resolves the
@@ -2417,6 +2447,9 @@ class RuntimeFactory:
             # R9-353: the contract and initiative confirms ask for a live worker before they
             # promise background work; ``None`` when the check is off (confirm as before).
             background_work_gate=self._worker_gate(SCHEDULED_TASK_WORK),
+            second_search_interpreter=(
+                self._build_second_search_interpreter() if second_memory_search else None
+            ),
             # Last: it opens the persona's connections, which the loop closes. Nothing that
             # could still fail comes after it.
             toolbox=await self._build_toolbox(  # type: ignore[arg-type]

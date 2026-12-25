@@ -19,12 +19,15 @@ queried per turn. The text loop never passes it, so its behaviour is unchanged.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
+
+from persona.graph.fusion import fuse_ranked_ids
 
 from persona_runtime.prompt import GraphContext, RetrievedContext
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Mapping, Sequence
 
     from persona.schema.chunks import PersonaChunk
     from persona.stores.protocol import MemoryStore
@@ -39,9 +42,11 @@ _RECALL_ORDER = ("identity", "self_facts", "worldview", "episodic")
 __all__ = [
     "DEFAULT_RETRIEVE_TOP_K",
     "EARLY_RETRIEVE_TOP_K",
+    "EpisodicSearch",
     "dynamic_top_k",
     "reinforce_recalled",
     "retrieve_context",
+    "search_episodic_again",
 ]
 
 #: Floor top-k for the per-turn variable-store queries (the text loop's
@@ -60,6 +65,36 @@ EARLY_RETRIEVE_TOP_K = 8
 #: the previous session surfaces even when the current message is not
 #: semantically near it ("what were we talking about?").
 _MIN_RECENCY = 2
+
+#: The RRF constant that joins two searches of the same store (the value every other fusion
+#: in the repo defaults to).
+_SEARCH_AGAIN_RRF_K = 60
+
+
+@dataclass(frozen=True)
+class EpisodicSearch:
+    """What one episodic search found, before display: what a second search joins.
+
+    Attributes:
+        similar: The similarity hits, best first.
+        recent: The newest chunks that are guaranteed a place (empty without recency).
+        k: The budget of the turn.
+    """
+
+    similar: tuple[PersonaChunk, ...]
+    recent: tuple[PersonaChunk, ...]
+    k: int
+
+    @property
+    def worth_repeating(self) -> bool:
+        """Whether a second search can add something without costing the best first hit.
+
+        Not when there were fewer hits than asked for: then everything stored was seen. An
+        approximate index may also return fewer than are stored, so the second search may be
+        skipped once too often, which does no harm. And not with fewer than two places beside
+        the newest memories: the best first hit needs one of them.
+        """
+        return len(self.similar) >= self.k and self.k - len(self.recent) >= 2
 
 
 def dynamic_top_k(
@@ -97,7 +132,7 @@ def _recall_episodic(
     k: int,
     *,
     recency: bool,
-) -> tuple[list[PersonaChunk], tuple[str, ...]]:
+) -> tuple[EpisodicSearch, list[PersonaChunk], tuple[str, ...]]:
     """Episodic recall for one turn: similarity, optionally recency-augmented.
 
     With ``recency=False`` this is the historical behaviour — the top-``k``
@@ -106,17 +141,31 @@ def _recall_episodic(
     the similarity hits) so cross-session continuity does not depend on the
     current message embedding near a past one. The merged result is returned
     oldest-first so the prompt reads chronologically.
+
+    Returns the search itself, the chunks to show, and the raw ids that were found.
     """
     similar = store.query(persona_id, user_message, k)
     if not recency:
-        found = similar
-    else:
-        n_recent = min(k, max(_MIN_RECENCY, k // 2))
-        recent = store.recent(persona_id, n_recent)
-        seen = {c.id for c in recent}
-        extra = [c for c in similar if c.id not in seen][: max(0, k - len(recent))]
-        found = [*recent, *extra]
-        found.sort(key=lambda c: c.created_at)
+        search = EpisodicSearch(similar=tuple(similar), recent=(), k=k)
+        return search, *_display_found(store, persona_id, similar)
+    recent = store.recent(persona_id, min(k, max(_MIN_RECENCY, k // 2)))
+    search = EpisodicSearch(similar=tuple(similar), recent=tuple(recent), k=k)
+    return search, *_display_found(store, persona_id, _with_recent(similar, recent, k))
+
+
+def _with_recent(
+    ranked: Sequence[PersonaChunk], recent: Sequence[PersonaChunk], k: int
+) -> list[PersonaChunk]:
+    """``recent`` plus the best of ``ranked`` up to ``k`` in all, oldest first."""
+    seen = {c.id for c in recent}
+    extra = [c for c in ranked if c.id not in seen][: max(0, k - len(recent))]
+    return sorted([*recent, *extra], key=lambda c: c.created_at)
+
+
+def _display_found(
+    store: MemoryStore, persona_id: str, found: list[PersonaChunk]
+) -> tuple[list[PersonaChunk], tuple[str, ...]]:
+    """The displayed view of ``found`` and the raw ids behind it."""
     # The FOUND raw ids are recorded before display resolution (reinforcement
     # targets them — a demoted hit must reinforce to re-promote, K8-D-3/5);
     # the returned list is the DISPLAYED view (K8-D-11).
@@ -148,6 +197,44 @@ def _resolve_display(
             "band display resolution failed persona={p}; raw display", p=persona_id
         )
         return chunks
+
+
+def search_episodic_again(
+    store: MemoryStore,
+    persona_id: str,
+    context: RetrievedContext,
+    first: EpisodicSearch,
+    query: str,
+) -> tuple[RetrievedContext, int]:
+    """Search the episodic store once more and join the hits with the first search's.
+
+    The two ranked lists are fused by reciprocal rank and go through the same budget, the
+    same recency guarantee and the same display rules as the first search, so the prompt
+    holds no more pieces than before. On equal scores the first search's hit wins.
+
+    Only ``context``'s episodic part changes: ``query`` can hold words a model wrote, and
+    the knowledge graph must never be asked with those.
+
+    ``persona_id`` is the store's only scope, so this reads exactly the memories the first
+    search could read.
+
+    Returns:
+        The new context, and how many of its found pieces were not in ``context`` before.
+    """
+    again = store.query(persona_id, query, first.k)
+    chunks = {c.id: c for c in (*again, *first.similar)}  # the first search's copy wins
+    fused = fuse_ranked_ids(
+        [([c.id for c in first.similar], 1.0), ([c.id for c in again], 1.0)],
+        rrf_k=_SEARCH_AGAIN_RRF_K,
+    )
+    # Two ids tie only when at least one is a hit of the first search, so its rank settles it.
+    first_rank = {c.id: rank for rank, c in enumerate(first.similar)}
+    fused.sort(key=lambda item: (-item[0], first_rank.get(item[1], len(first_rank))))
+    found = _with_recent([chunks[chunk_id] for _, chunk_id in fused], first.recent, first.k)
+    before = {c.id for c in _with_recent(first.similar, first.recent, first.k)}
+    displayed, found_ids = _display_found(store, persona_id, found)
+    joined = context.model_copy(update={"episodic": displayed, "episodic_recalled_ids": found_ids})
+    return joined, sum(c.id not in before for c in found)
 
 
 def reinforce_recalled(
@@ -203,6 +290,7 @@ def retrieve_context(
     graph_retrieval: Callable[[str], GraphContext] | None = None,
     core_block_provider: Callable[[], str | None] | None = None,
     unified_recall: Callable[[str], UnifiedProjection] | None = None,
+    on_episodic_search: Callable[[EpisodicSearch], None] | None = None,
 ) -> RetrievedContext:
     """Retrieve this turn's conditioning context from the typed stores.
 
@@ -255,6 +343,9 @@ def retrieve_context(
             back into ``episodic`` + ``graph``. When given, it REPLACES the separate episodic
             recall and graph retrieval (identity/self-facts/worldview unchanged); ``None`` (the
             default) ⇒ today's two-path behaviour, byte-identical (K9-D-X-backcompat).
+        on_episodic_search: Handed the episodic search of this call, for a caller that may
+            search again (:func:`search_episodic_again`). Not called when ``unified_recall``
+            is given: that path has no separate episodic search, so there is no second one.
 
     Returns:
         The :class:`RetrievedContext` the prompt builder conditions on.
@@ -274,9 +365,11 @@ def retrieve_context(
         episodic_found_ids = projection.episodic_recalled_ids
         graph_context = projection.graph
     else:
-        episodic_displayed, episodic_found_ids = _recall_episodic(
+        search, episodic_displayed, episodic_found_ids = _recall_episodic(
             stores["episodic"], persona_id, user_message, k, recency=dynamic
         )
+        if on_episodic_search is not None:
+            on_episodic_search(search)
         graph_context = (
             graph_retrieval(user_message) if graph_retrieval is not None else GraphContext()
         )
