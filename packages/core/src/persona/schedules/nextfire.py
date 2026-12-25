@@ -80,24 +80,13 @@ def localize_to_utc(naive_local: datetime, zone: ZoneInfo) -> datetime:
 
 
 def _pattern_string(rule: RecurrenceRule) -> str:
-    """The RFC-5545 RRULE value WITHOUT COUNT/UNTIL — the pure wall-clock pattern.
+    """The rule's own RRULE value without COUNT and UNTIL: the pure wall-clock pattern.
 
-    Bounds are enforced in :func:`next_fire_after` against absolute UTC, so the
-    rrule is the unbounded pattern; ``dateutil`` parses BYDAY ordinals (e.g.
-    ``1MO``) and the rest natively.
+    :func:`next_fire_after` enforces the bounds against absolute UTC. The string comes from
+    the rule itself, so what is stored and what is computed cannot differ: a copy of the
+    field list here once left out BYMONTH, and a yearly routine fired every month (R9-471).
     """
-    parts: list[str] = [f"FREQ={rule.freq.value}"]
-    if rule.interval != 1:
-        parts.append(f"INTERVAL={rule.interval}")
-    if rule.byday:
-        parts.append(f"BYDAY={','.join(rule.byday)}")
-    if rule.bymonthday:
-        parts.append(f"BYMONTHDAY={','.join(str(d) for d in rule.bymonthday)}")
-    if rule.byhour:
-        parts.append(f"BYHOUR={','.join(str(h) for h in rule.byhour)}")
-    if rule.byminute:
-        parts.append(f"BYMINUTE={','.join(str(m) for m in rule.byminute)}")
-    return ";".join(parts)
+    return rule.model_copy(update={"count": None, "until": None}).to_rrule_string()
 
 
 def _build_pattern(rule: RecurrenceRule, dtstart_local: datetime) -> _rrule.rrule:
