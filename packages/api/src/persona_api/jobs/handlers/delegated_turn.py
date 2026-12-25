@@ -51,6 +51,7 @@ from persona.jobs import (
 )
 from persona.logging import get_logger
 from persona.schema.conversation import Conversation, ConversationMessage
+from persona_runtime.held_decision import HELD_QUESTION_KEY
 from persona_runtime.interaction_scope import bind_interaction, reset_interaction
 from persona_runtime.task_origination import ContractDraft, build_task_originated_event
 from sqlalchemy import insert, select, text
@@ -734,6 +735,8 @@ def _pending_contract_proposal(conversation: Conversation) -> ContractDraft | No
     for message in reversed(conversation.messages):
         if message.role != "assistant":
             continue
+        if HELD_QUESTION_KEY in message.metadata:
+            return None  # an older question this turn did not ask, so nobody confirmed it
         raw = message.metadata.get("contract_proposal")
         return ContractDraft.model_validate_json(raw) if isinstance(raw, str) else None
     return None
@@ -770,6 +773,8 @@ def _pending_confirm(conversation: Conversation) -> bool:
     for message in reversed(conversation.messages):
         if message.role != "assistant":
             continue
+        if HELD_QUESTION_KEY in message.metadata:
+            return False
         return bool(
             message.metadata.get("cancel_proposal") or message.metadata.get("reschedule_proposal")
         )

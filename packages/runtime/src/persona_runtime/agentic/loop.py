@@ -357,6 +357,8 @@ class AgenticLoop:
         self._composition = SkillCompositionState(budget=self._injector.TOKEN_BUDGET)
         # S4: the skill texts counted in ``_composition``, to release what a compaction drops.
         self._loaded_skill_texts: list[LoadedSkillText] = []
+        # Set at each run() entry, from the safety check of the task.
+        self._care_directive: str | None = None
 
     async def aclose(self) -> None:
         """Close what this loop's tools keep open (their connections to MCP servers).
@@ -435,6 +437,9 @@ class AgenticLoop:
             self._write_episodic_summary(persona_id, run)
             await self._emit(on_event, RunEvent.finished(run))
             return run
+        # The care directive for a person in distress, for every prompt of this run whose text
+        # they may read. An answer they give during the run can add it.
+        self._care_directive = safety_verdict.soft_directive
         # Spec 24 (D-24-4): per-run skill-composition chain (depth cap + cycle
         # detection + shared budget). Reset each run, like deferred_input_files.
         self._composition = SkillCompositionState(budget=self._injector.TOKEN_BUDGET)
@@ -924,7 +929,7 @@ class AgenticLoop:
         parked = False
         if user_respond is not None:
             answer = await user_respond(question)
-            new_context.append(self._user(answer))
+            new_context = [*self._with_care(new_context, answer), self._user(answer)]
             await self._emit(on_event, RunEvent.user_responded(step_num))
             self._question_registry.record(question, answer)
         elif self._park_on_question:
@@ -942,6 +947,29 @@ class AgenticLoop:
             latency_ms=latency_ms,
         )
         return step, new_context, parked
+
+    def _with_care(
+        self, context: list[ConversationMessage], answer: str
+    ) -> list[ConversationMessage]:
+        """``context``, its floor with the care directive when ``answer`` shows distress.
+
+        The floor is the one message a compaction never touches, so the directive stays for the
+        rest of the run. A clear crisis gets it too: the run is under way and has no fixed reply.
+        The encoder alone does not add it: a plain "no" would then colour every step that follows.
+        """
+        if self._care_directive is not None:
+            return context
+        verdict = classify_user_message(
+            answer,
+            locale=self._persona.identity.language_default,
+            encoder=self._crisis_encoder,
+        )
+        directive = verdict.soft_directive
+        if directive is None or not verdict.in_distress:
+            return context
+        self._care_directive = directive
+        floor, *rest = context
+        return [floor.model_copy(update={"content": f"{floor.content}\n\n{directive}"}), *rest]
 
     # ----- classification (§4.2; markers primary, heuristic fallback) ------
 
@@ -1294,13 +1322,13 @@ class AgenticLoop:
         except TierNotConfiguredError:
             backend = self._tiers.get("mid")
         rendered = "\n".join(f"{m.role}: {m.content}" for m in context)
-        prompt = [
-            self._system(
-                "The task did not complete within the step budget. Summarise what was "
-                "accomplished and what remains, as a best-effort partial result."
-            ),
-            self._user(rendered),
-        ]
+        instruction = (
+            "The task did not complete within the step budget. Summarise what was "
+            "accomplished and what remains, as a best-effort partial result."
+        )
+        if self._care_directive is not None:
+            instruction = f"{instruction}\n\n{self._care_directive}"
+        prompt = [self._system(instruction), self._user(rendered)]
         return backend, await backend.chat(prompt)
 
     # ----- use_skill intercept (D-04-10 / D-06-9) --------------------------
@@ -1659,6 +1687,7 @@ class AgenticLoop:
             skill_index,
             task,
             max_tokens=_DEFAULT_MAX_TOKENS,
+            safety_directive=self._care_directive,
         )
         # built == [system, task_user]; merge the agentic instructions into the
         # system message so the floor is a single context[0].

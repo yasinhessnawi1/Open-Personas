@@ -448,9 +448,14 @@ Per-spec entries are added by the close-out phase of each spec.
   with a clear error instead of being written elsewhere on the machine.
 
 ### Fixed
-- **The answer to someone in distress keeps its safety note in every round.** When a persona had used
-  up its tool calls for a turn, or corrected a refused tool, the last answer was written without the
-  note for sensitive messages and without the person's name.
+- **Someone in distress gets a careful answer from the persona, not a question about a task.** In chat,
+  in the chat apps and in a call, such a message could be answered only with "Want me to keep doing
+  this on a schedule, or just this once?", or be read as an answer about a task. Now the persona
+  answers it with its note for sensitive messages, and offers nothing after it. A decision that was
+  waiting goes on waiting, also when the answer is stopped or fails, and the persona asks about it
+  once more before a later yes counts. A plain "no" or "stop" still means just that. The
+  note is also there in the last answer of a turn that used up its tool calls or corrected a refused
+  tool, which had lost the person's name too, and in every step and closing summary of a longer run.
 - **Five more models on OpenRouter use tools directly** instead of writing the call as text:
   GLM 5.3 and its Flash version, both DeepSeek V4 models, and Qwen3 30B (R9-389).
 - **The web app's packages are up to date with their published security fixes.** Next.js moves to

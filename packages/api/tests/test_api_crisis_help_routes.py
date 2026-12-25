@@ -443,3 +443,53 @@ def _waiting_approval(chat: Chat, persona_id: str, patch: pytest.MonkeyPatch) ->
 
     patch.setattr(chat.state, "build_approval_resolver", _Resolver, raising=False)
     return replies
+
+
+# -- a decision that waits ----------------------------------------------------------------
+
+
+@_ways
+def test_a_waiting_decision_goes_on_waiting_behind_the_help_text(chat: Chat, way: str) -> None:
+    """Without the mark a yes to the help text would find no question, and with the question
+    alone it would approve it."""
+    waiting = {"cancel_proposal": "t1"}
+    MessagesTurnSink(chat.state.rls_engine).open_turn(
+        conversation_id=chat.conversation_id,
+        user_message="cancel the brief",
+        channel=None,
+        images=None,
+        reply="Cancel it?",
+        held=waiting,
+    )
+
+    assert said(_ask(chat, way, _CRISIS)()) == _HELP
+
+    held = {"runtime_metadata": {**waiting, "held_question": "Cancel it?"}}
+    old_reply_between = way == "send"  # the seeded exchange is the last one, and stays
+    assert chat.messages()[-1]["channel"] == (None if old_reply_between else held)
+
+
+def test_a_waiting_suggestion_is_not_decided_by_a_yes_to_the_help_text(
+    chat: Chat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PERSONA_INITIATIVE_ENABLED", "true")
+    monkeypatch.setattr(
+        "persona_api.initiative.store.InitiativeLedger.latest_pending_proposal",
+        lambda *_a, **_k: SimpleNamespace(id="n1"),
+    )
+    assert said(chat.send(_CRISIS)) == _HELP
+    assert "held_question" in chat.messages()[-1]["channel"]["runtime_metadata"]  # type: ignore[index]
+
+
+def test_a_waiting_decision_that_cannot_be_read_does_not_cost_the_save(
+    chat: Chat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _fails(*_a: object, **_k: object) -> None:
+        raise RuntimeError("the ledger is away")
+
+    monkeypatch.setenv("PERSONA_INITIATIVE_ENABLED", "true")
+    monkeypatch.setattr(
+        "persona_api.initiative.store.InitiativeLedger.latest_pending_proposal", _fails
+    )
+    assert said(chat.send(_CRISIS)) == _HELP
+    assert chat.shown()[-1] == ("assistant", _HELP)
