@@ -18,12 +18,14 @@ from persona_api.config import APIConfig
 from persona_api.db.engine import aware_utc
 from persona_api.db.models import credit_transactions as credit_transactions_t
 from persona_api.db.models import jobs as jobs_t
+from persona_api.db.models import subscription as subscription_t
 from persona_api.events import build_event_dispatcher
 from persona_api.jobs.queue import HELD_PRIORITY
 from persona_api.services.background_limit import (
     CATCH_UP_WITHIN,
     STRANDED_REASON,
     BackgroundGate,
+    choose_background_limit,
     month_window,
 )
 from persona_api.services.task_control_service import resume_task
@@ -273,6 +275,38 @@ async def test_the_wait_for_the_month_is_told_only_while_it_lasts(house: _House)
     await house.work(_NEXT_MONTH)
     assert "out of credits" in house.waiting_steps()[0]["last_error"]
     assert _told() is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["the switch", "an upgrade"])
+async def test_a_limit_lifted_while_a_step_was_being_held_does_not_leave_it_waiting(
+    engine: Engine,  # noqa: F811 - the fixture
+    how: str,
+) -> None:
+    """The step asked, the limit was lifted and what waited was started, then the step was
+    held. Nothing would start it, and the routine's next steps are dropped while it waits."""
+    gate = BackgroundGate(engine).held_until
+    asked: list[datetime | None] = []
+
+    def _lifted_meanwhile(owner_id: str, work_id: str) -> datetime | None:
+        asked.append(gate(owner_id, work_id))
+        if len(asked) == 1 and how == "the switch":
+            choose_background_limit(engine, user_id=_OWNER, now=datetime.now(UTC), enabled=False)
+        elif len(asked) == 1:
+            with engine.begin() as conn:
+                conn.execute(
+                    insert(subscription_t).values(user_id=_OWNER, plan_code="plus", status="active")
+                )
+        return asked[-1]
+
+    house = _House(engine, held_until=_lifted_meanwhile)
+    house.top_up()
+    _use_up_the_month(house)
+    await _held_routine(house)
+
+    assert (asked[0] is None, asked[1:]) == (False, [None])
+    assert await house.work() == [JobState.SUCCEEDED]
+    assert len(house.runner.told) == 1
 
 
 @pytest.mark.asyncio

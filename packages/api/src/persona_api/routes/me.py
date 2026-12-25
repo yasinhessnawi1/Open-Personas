@@ -303,7 +303,7 @@ async def get_month_usage(
     query. ``limit`` and what follows it tell where the caller stands with the limit for
     background work, and are null where there is none.
     """
-    return _month_response(request, user_id=user.id, now=datetime.now(UTC))
+    return _month_response(request, user_id=user.id)
 
 
 @router.patch("/background-limit", response_model=MonthUsageResponse)
@@ -324,23 +324,24 @@ async def set_background_limit(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="background work has no limit here"
         )
-    now = datetime.now(UTC)
     choose_background_limit(
         request.app.state.rls_engine,
         user_id=user.id,
-        now=now,
+        now=datetime.now(UTC),
         enabled=body.enabled,
         continue_month=body.continue_month,
     )
-    return _month_response(request, user_id=user.id, now=now)
+    return _month_response(request, user_id=user.id)
 
 
-def _month_response(request: Request, *, user_id: str, now: datetime) -> MonthUsageResponse:
-    """The caller's month as the web app reads it."""
+def _month_response(request: Request, *, user_id: str) -> MonthUsageResponse:
+    """The caller's month as the web app reads it, with the time from before it was read."""
+    now = datetime.now(UTC)
     usage = request.app.state.credits_policy.month_usage(
         rls_engine=request.app.state.rls_engine, user_id=user_id, now=now
     )
     return MonthUsageResponse(
+        as_of=now,
         month_start=usage.month.start,
         month_end=usage.month.end,
         month_credits=usage.month_credits,

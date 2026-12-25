@@ -138,6 +138,7 @@ class Worker:
         title_backfill: UntitledConversationBackfill | None = None,
         title_backfill_interval_seconds: float = 900.0,
         on_drain: Callable[[], None] | None = None,
+        on_held: Callable[[str], None] | None = None,
         maintenance_hooks: Sequence[Callable[[], object]] = (),
     ) -> None:
         self._dispatch_engine = dispatch_engine
@@ -155,6 +156,7 @@ class Worker:
             registry=registry,
             rls_engine=rls_engine,
             worker_id=self._worker_id,
+            on_held=on_held,
         )
         self._concurrency = concurrency
         self._poll_interval = poll_interval_seconds
@@ -769,6 +771,7 @@ def build_worker(
     revival_sweep_builder: Callable[[Engine, Engine], RevivalSweeper | None] | None = None,
     title_backfill_builder: Callable[[Engine], UntitledConversationBackfill | None] | None = None,
     on_drain: Callable[[], None] | None = None,
+    on_held: Callable[[str], None] | None = None,
     maintenance_hooks: Sequence[Callable[[], object]] = (),
 ) -> Worker:
     """Compose a :class:`Worker` from config — the worker's composition root.
@@ -893,5 +896,6 @@ def build_worker(
         archive_after_seconds=config.worker_archive_after_seconds,
         archive_retention_seconds=config.worker_archive_retention_seconds,
         on_drain=on_drain,
+        on_held=on_held,
         maintenance_hooks=maintenance_hooks,
     )

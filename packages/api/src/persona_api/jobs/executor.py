@@ -48,9 +48,12 @@ from persona.jobs import JobState
 from persona.logging import get_logger
 
 from persona_api.jobs.context import WorkerJobContext
+from persona_api.jobs.queue import HELD_PRIORITY
 from persona_api.middleware.rls_context import current_user_id
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from persona.jobs import JobRegistry, JobTypeSpec, LeasePolicy, RetryPolicy
     from sqlalchemy import Engine
 
@@ -81,6 +84,8 @@ class JobExecutor:
         rls_engine: The ``persona_app`` RLS engine handlers' owner-scoped
             connections are built on — NOT the dispatch engine.
         worker_id: This worker's identity (lease ownership checks).
+        on_held: Called with the owner once a job of theirs waits for the next month (R9-094).
+            Only here is the job back in the queue; its handler ended before that.
     """
 
     def __init__(
@@ -90,11 +95,13 @@ class JobExecutor:
         registry: JobRegistry,
         rls_engine: Engine,
         worker_id: str,
+        on_held: Callable[[str], None] | None = None,
     ) -> None:
         self._queue = queue
         self._registry = registry
         self._rls_engine = rls_engine
         self._worker_id = worker_id
+        self._on_held = on_held
 
     async def execute(self, record: JobRecord) -> JobState:
         """Run one claimed job; return its terminal-or-failed state.
@@ -181,6 +188,8 @@ class JobExecutor:
                 reason=exc.message,
                 until=exc.until.isoformat(),
             )
+            if exc.priority == HELD_PRIORITY and self._on_held is not None:
+                self._on_held(record.owner_id)
             return JobState.QUEUED
         except PermanentJobError as exc:
             # The handler declared this failure permanent (non-retryable) → terminal.

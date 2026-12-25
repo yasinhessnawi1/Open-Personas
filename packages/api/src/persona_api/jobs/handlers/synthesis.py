@@ -76,6 +76,7 @@ from persona_api.services.background_billing import (
     bill_background_llm,
     meter_background_free_model,
 )
+from persona_api.services.background_limit import release_if_lifted
 from persona_api.services.conversation_memory_forget import hold_owners
 from persona_api.services.llm_usage_collector import UsageTotals, collect_llm_usage
 
@@ -412,6 +413,13 @@ class SynthesisHandler:
             data = self._repo.read(conn, owner_id=context.owner_id, payload=payload)
         if data is not None and data.synthesised_up_to < len(data.messages):
             self._hold(payload, context, read_up_to=data.synthesised_up_to, until=until)
+            # Lifted while this job was looking? Then no release comes for the one just held.
+            release_if_lifted(
+                self._queue,
+                context.owner_id,
+                held_until=self._held_until,
+                work_id=payload.interaction_id,
+            )
         return True
 
     def _hold(

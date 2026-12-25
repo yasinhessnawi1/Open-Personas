@@ -9,7 +9,7 @@ from __future__ import annotations
 import shutil
 from datetime import UTC, datetime, timedelta
 from functools import cache
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -237,7 +237,8 @@ def test_saying_it_twice_changes_nothing_more(paused: _Person) -> None:
     first = paused.choose(continue_month=start)
     due = paused.due()
 
-    assert paused.choose(continue_month=start) == first
+    again = paused.choose(continue_month=start)
+    assert {**again, "as_of": None} == {**first, "as_of": None}
     assert all(now <= before for now, before in zip(paused.due(), due, strict=True))
     paused.choose(enabled=False)
     assert paused.choose(enabled=False)["limit_enabled"] is False
@@ -304,6 +305,24 @@ def test_work_that_cannot_be_started_leaves_the_choice_unsaved(
 
     assert paused.month()["limit_enabled"] is True
     assert paused.waits()
+
+
+def test_a_job_held_while_the_choice_was_being_stored_is_started_too(
+    paused: _Person, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The look for waiting jobs comes before the commit, and a worker can add one in between."""
+    real, looks = background_limit.release_held_on, []
+
+    def _late_job(*args: Any, **kwargs: Any) -> int:  # noqa: ANN401
+        looks.append(datetime.now(UTC))
+        return 0 if len(looks) == 1 else real(*args, **kwargs)
+
+    monkeypatch.setattr(background_limit, "release_held_on", _late_job)
+    month = paused.choose(enabled=False)
+
+    assert paused.due()[0] <= datetime.now(UTC)
+    # The answer was read after all of it, so the page can tell it from an older one.
+    assert datetime.fromisoformat(str(month["as_of"])) >= looks[-1]
 
 
 def test_the_plans_own_time_stamp_is_left_to_the_billing_webhook(paused: _Person) -> None:

@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     from sqlalchemy import Connection, Engine
 
     from persona_api.approvals.kill_switch import AutonomyPauseCheck
+    from persona_api.jobs.queue import JobQueue
     from persona_api.realtime.channel import UserEventChannel
     from persona_api.schedules.store import ScheduleStore
 
@@ -77,6 +78,7 @@ __all__ = [
     "month_usage",
     "month_window",
     "paused_or_at_limit",
+    "release_if_lifted",
     "unmetered_month",
     "waiting_text",
 ]
@@ -487,6 +489,11 @@ def choose_background_limit(
         if _account(conn, user_id=user_id, now=now).limit_lifted:
             started = release_held_on(conn, user_id, now=now)
             _log.info("their background limit is lifted", owner_id=user_id, jobs=started)
+    # A job can have been held after the look above and have asked before the choice was
+    # stored. Now that it is stored, any later one sees it itself (``release_if_lifted``).
+    with rls_connection(rls_engine, user_id) as conn:
+        if _account(conn, user_id=user_id, now=now).limit_lifted:
+            release_held_on(conn, user_id, now=now, due_after=now + CATCH_UP_WITHIN)
 
 
 def is_background_step(
@@ -515,6 +522,30 @@ def is_background_step(
     except ScheduleNotFoundError:
         return standing
     return schedule.recurrence is not None
+
+
+def release_if_lifted(
+    queue: JobQueue, owner_id: str, *, held_until: HeldUntil, work_id: str = ""
+) -> None:
+    """Start an owner's held work if their background work may go on by now. Never raises.
+
+    For after a plan changed, and for right after a job was held. The limit can be lifted
+    between the moment the job asked and the moment it was held: the release has then already
+    passed, and the job would wait for the next month with everything that waits behind it.
+
+    What comes due within hours keeps its time: at a renewal the new month's credits only come
+    with the paid invoice.
+    """
+    try:
+        if held_until(owner_id, work_id) is not None:
+            return
+        now = datetime.now(UTC)
+        released = queue.release_held(owner_id, now=now, due_after=now + CATCH_UP_WITHIN)
+    except Exception as exc:  # noqa: BLE001 - the work is stored and goes on at its own time
+        _log.warning("held background work was not released: {err}", err=str(exc), user_id=owner_id)
+        return
+    if released:
+        _log.info("held background work goes on", user_id=owner_id, jobs=released)
 
 
 def _account(conn: Connection, *, user_id: str, now: datetime) -> _Account:

@@ -11,22 +11,24 @@ import inspect
 from typing import TYPE_CHECKING
 
 import pytest
+from persona.jobs import JobRegistry
 from persona.jobs.title import TITLE_REFRESH_JOB_TYPE
 from persona_api.approvals.kill_switch import KillSwitchStore
 from persona_api.background import worker_root
 from persona_api.config import APIConfig, Edition
+from persona_api.editions import build_held_release
 from persona_api.events import EVENT_CANDIDATE_JOB_TYPE, build_event_dispatcher
 from persona_api.initiative.deferred_flush import INITIATIVE_DEFERRED_FLUSH_JOB_TYPE
 from persona_api.initiative.handler import INITIATIVE_SCAN_JOB_TYPE
 from persona_api.jobs.handlers.episodic_consolidation import EPISODIC_CONSOLIDATION_JOB_TYPE
 from persona_api.jobs.handlers.synthesis import SYNTHESIS_JOB_TYPE
+from persona_api.jobs.worker import build_worker
 from persona_api.services.background_limit import BackgroundGate, always_open
 from sqlalchemy import create_engine
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-    from persona.jobs import JobRegistry
     from sqlalchemy import Engine
 
 
@@ -136,3 +138,25 @@ def test_the_scheduler_gets_a_gate_on_its_own_engine() -> None:
     passed = {kw.arg: ast.unparse(kw.value) for kw in call.keywords}
     assert passed["background_may_start"].startswith("build_background_gate(config")
     assert "rls_engine=tick_rls_engine" in passed["background_may_start"]
+
+
+def test_the_worker_looks_again_after_it_held_a_step(engine: Engine) -> None:
+    """The step is back in the queue only when the worker put it there, so the worker asks."""
+    tree = ast.parse(inspect.getsource(worker_root.start_in_process_worker))
+    (call,) = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "build_worker"
+    ]
+    passed = {kw.arg: ast.unparse(kw.value) for kw in call.keywords}
+    assert passed["on_held"] == "build_held_release(config, rls_engine=rls_engine)"
+
+    assert build_held_release(_config(), rls_engine=engine) is None
+    release = build_held_release(_config(background_limit_enabled=True), rls_engine=engine)
+    assert release is not None
+    # Community here: the cloud's worker first asks the database who it is.
+    local = APIConfig(database_url="postgresql+psycopg://nobody@localhost/none")
+    worker = build_worker(
+        local.model_copy(update={"edition": Edition.community}), JobRegistry(), on_held=release
+    )
+    assert worker._executor._on_held is release  # noqa: SLF001

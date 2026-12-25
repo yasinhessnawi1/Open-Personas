@@ -7,6 +7,7 @@ selected interface from ``app.state`` — no scattered ``if edition`` checks.
 
 from __future__ import annotations
 
+from functools import partial
 from typing import TYPE_CHECKING
 
 from persona.logging import get_logger
@@ -24,6 +25,8 @@ from persona_api.editions.owner_resolver import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from sqlalchemy import Engine
 
     from persona_api.billing import StripeGateway
@@ -35,6 +38,7 @@ __all__ = [
     "build_background_gate",
     "build_background_hold",
     "build_credits_policy",
+    "build_held_release",
     "build_owner_resolver",
     "build_stripe_gateway",
     "has_background_limit",
@@ -95,6 +99,20 @@ def build_background_hold(
     """
     gate = _the_limit(config, rls_engine=rls_engine, event_channel=event_channel)
     return None if gate is None else gate.held_until
+
+
+def build_held_release(config: APIConfig, *, rls_engine: Engine) -> Callable[[str], None] | None:
+    """What the worker does once it held an owner's job: look if the limit was lifted meanwhile.
+
+    ``None`` where there is no limit, since nothing is held there.
+    """
+    from persona_api.jobs.queue import JobQueue  # noqa: PLC0415
+    from persona_api.services.background_limit import release_if_lifted  # noqa: PLC0415
+
+    held_until = build_background_hold(config, rls_engine=rls_engine)
+    if held_until is None:
+        return None
+    return partial(release_if_lifted, JobQueue(rls_engine), held_until=held_until)
 
 
 def _the_limit(

@@ -29,6 +29,7 @@ from persona_api.db.models import personas
 from persona_api.jobs.held import PROVIDER_ERRORS, PROVIDER_RECHECK, wait_for_the_provider
 from persona_api.jobs.queue import HELD_PRIORITY
 from persona_api.services.background_billing import bill_background_llm
+from persona_api.services.background_limit import release_if_lifted
 from persona_api.services.llm_usage_collector import collect_llm_usage
 
 if TYPE_CHECKING:
@@ -165,6 +166,13 @@ class EpisodicConsolidationHandler:
             payload=payload.model_dump(),
             idempotency_key=f"{prefix}{until:%Y-%m-%d}",
             until=until,
+        )
+        # Lifted while this job was looking? Then no release comes for the one just held.
+        release_if_lifted(
+            self._queue,
+            context.owner_id,
+            held_until=self._held_until,
+            work_id=payload.persona_id,
         )
         return True
 
