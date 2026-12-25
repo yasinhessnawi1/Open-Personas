@@ -476,6 +476,10 @@ Per-spec entries are added by the close-out phase of each spec.
 - **The bell says why a watched event was dropped.** When your daily credit limit stopped
   a persona from reacting to an event, the bell only said that your persona had an update.
   It now says what happened and when it can act again.
+- **A task you picked up again is not stopped by its old failure (R9-294).** For a day
+  after a failure, a check that runs every two minutes could stop the task again while its
+  new attempt was running, and the finished work then ran a second time. A failure that a
+  newer attempt came after no longer counts.
 - **An approved action runs once, however long its result is (R9-417).** What a tool
   answered went whole into the task's notes, which hold a limited amount. An answer of a
   few thousand words did not fit, so nothing recorded that the action had run: the

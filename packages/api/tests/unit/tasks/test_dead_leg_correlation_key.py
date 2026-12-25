@@ -278,3 +278,51 @@ async def test_a_park_with_no_dead_job_is_not_revived_for_an_older_dead_leg(
 
     assert await _sweeper(engine).run_once(now=_NOW) == 0
     assert enqueued == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("newer", ["queued", "running", "succeeded"])
+async def test_a_picked_up_task_is_not_parked_again_for_its_old_dead_leg(
+    engine: Engine, newer: str
+) -> None:
+    """The dead job stays in the table for a day and the sweep looks every two minutes. A tick
+    while the picked-up leg ran parked the task again, so that leg could not finish it and the
+    whole of its work ran once more."""
+    _persona(engine)
+    _active_task_at_head(engine, None)
+    _dead_leg(engine, _key(None))
+    assert await _dead_leg_sweeper(engine).run_once(now=_NOW) == 1
+    _dead_leg(engine, _key(None, retry=1))  # the leg Pick up queued
+    later = _NOW + timedelta(minutes=5)
+    with engine.begin() as conn:
+        conn.execute(
+            update(jobs_t)
+            .where(jobs_t.c.idempotency_key == _key(None, retry=1))
+            .values(state=newer, last_error=None, created_at=later)
+        )
+    store = TaskStore(engine)
+    store.resume(_OWNER, _TASK, now=later)
+
+    assert await _dead_leg_sweeper(engine).run_once(now=later) == 0
+    assert store.get(_OWNER, _TASK).state is TaskState.ACTIVE
+    assert store.complete(_OWNER, _TASK, now=later).state is TaskState.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_a_picked_up_leg_that_dies_too_parks_the_task_once_more(engine: Engine) -> None:
+    _persona(engine)
+    _active_task_at_head(engine, None)
+    _dead_leg(engine, _key(None))
+    assert await _dead_leg_sweeper(engine).run_once(now=_NOW) == 1
+    _dead_leg(engine, _key(None, retry=1))
+    with engine.begin() as conn:
+        conn.execute(
+            update(jobs_t)
+            .where(jobs_t.c.idempotency_key == _key(None, retry=1))
+            .values(created_at=_NOW + timedelta(minutes=5))
+        )
+    store = TaskStore(engine)
+    store.resume(_OWNER, _TASK, now=_NOW)
+
+    assert await _dead_leg_sweeper(engine).run_once(now=_NOW) == 1
+    assert store.get(_OWNER, _TASK).state is TaskState.WAITING

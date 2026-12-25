@@ -121,6 +121,13 @@ class TaskStore:
             raise TaskNotFoundError("task not found", context={"task_id": task_id})
         return row_to_task(row)
 
+    def went_on_after(self, owner_id: str, task_id: str, *, job_id: str) -> bool:
+        """Whether a newer leg was queued for the task after this one of its leg jobs."""
+        from persona_api.tasks.live_legs import latest_legs
+
+        latest = latest_legs(self._engine, owner_id, [task_id]).get(task_id)
+        return latest is not None and latest.id != job_id
+
     def watches_events(self, owner_id: str, task_id: str) -> bool:
         """Whether an event trigger, paused or not, belongs to the task (a standing watch)."""
         with rls_connection(self._engine, owner_id) as conn:

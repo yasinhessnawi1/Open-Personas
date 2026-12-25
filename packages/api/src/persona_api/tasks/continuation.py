@@ -373,6 +373,9 @@ class TaskContinuation:
         or cancel; A3's reminder/auto-pause keeps it from haunting (no zombie). **Idempotent**:
         a dead job processed twice (or for an already-parked/terminal task) is a no-op — the
         ``active``-only guard is the single check (no second exhaustion derivation).
+        A dead job that a newer leg came after is history, not news (R9-294): the task was
+        picked up since, and parking it again would stop the leg that is running now and make
+        finished work run a second time.
 
         ``job_id`` is the dead job parked on. The park records it with the head it parked at
         (R9-219), because a leg that appended its checkpoint and THEN kept failing died keyed
@@ -386,6 +389,8 @@ class TaskContinuation:
         task = self._tasks.get(owner_id, task_id)
         if task.state != TaskState.ACTIVE:
             return None  # already reacted / waiting / terminal — idempotent
+        if job_id is not None and self._tasks.went_on_after(owner_id, task_id, job_id=job_id):
+            return None
         checkpoint = self._latest_checkpoint(owner_id, task_id)
         report = build_stuck_report(task, checkpoint, cause=cause, now=now)
         # R9-163: this park deliberately records NO obstacle checkpoint, and the reason is
