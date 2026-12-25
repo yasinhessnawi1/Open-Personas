@@ -1043,7 +1043,7 @@
         "picture_unreadable": "{filename} can't be read as a picture. Save it again as PNG or JPEG, and attach that.",
         "picture_too_large": "{filename} has too many pixels. Save a smaller copy, and attach that.",
         "not_installed": "This server can't read {filename}, because the software for that format isn't installed on it. Save the text as txt, md or csv, and attach that.",
-        "busy": "Other documents are being read right now. Try again in a minute.",
+        "busy": "{filename} was not read, because other documents are being read right now. Attach it again in a minute.",
         "connection_lost": "The connection was lost before {filename} was uploaded. Check your connection, then try again.",
         "failed": "{filename} couldn't be uploaded. Try again in a minute."
       },

@@ -77,7 +77,11 @@ describe("uploadErrorMessage", () => {
       "too many pixels",
     ],
     [503, refusal("missing_dependency"), "isn't installed"],
-    [503, refusal("documents_busy"), "Other documents are being read"],
+    [
+      503,
+      refusal("documents_busy"),
+      "lease.pdf was not read, because other documents are being read right now. Attach it again in a minute.",
+    ],
     [500, { error: "internal_error" }, "couldn't be uploaded"],
   ])("says what a %i means: %j", (status, body, sentence) => {
     const message = uploadErrorMessage(
