@@ -713,6 +713,84 @@ async def test_a_call_whose_answer_cannot_be_picked_up_is_not_sent_again(
     assert await _left_open(server) == (0, 0)
 
 
+def _members_only(server: InProcessMCPServer, *, signed_in: str) -> Answer:
+    """Answer 401 to everybody but ``signed_in``."""
+
+    async def answer(request: httpx2.Request, message: dict[str, Any]) -> httpx2.Response:
+        if request.headers["authorization"] != signed_in:
+            return httpx2.Response(401)
+        return server.ordinary(message)
+
+    return answer
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("step", ["initialize", "tools/list"])
+@pytest.mark.parametrize("helps", [True, False], ids=["renewing helps", "renewing does not help"])
+async def test_a_sign_in_that_ran_out_before_reconnecting_is_renewed_once(
+    server: InProcessMCPServer, step: str, helps: bool
+) -> None:
+    """A call lost the connection, and the next one opens it again with the old sign-in."""
+    renewals: list[str] = []
+
+    async def renew() -> dict[str, str]:
+        renewals.append("renewed")
+        return {"Authorization": "Bearer new"}
+
+    client = _client(headers={"Authorization": "Bearer old"}, reauth=renew)
+    await client.connect()
+    ping, _ = client.get_tools()
+    server.on["tools/call"] = refuse(500)
+    async with asyncio.timeout(_FOR_EVER):
+        await ping.execute(n=1)
+        del server.on["tools/call"]
+        server.on[step] = _members_only(server, signed_in="Bearer new" if helps else "nobody")
+        out = await ping.execute(n=2)
+        again = await ping.execute(n=3)
+    await client.disconnect()
+
+    assert renewals == ["renewed"]
+    if helps:
+        assert (out.is_error, out.content) == (False, "ping!")
+        assert server.calls == [{"n": 1}, {"n": 2}, {"n": 3}]
+        assert server.sign_ins == ["Bearer old", "Bearer old", "Bearer new"]
+    else:
+        assert (out.is_error, out.content) == (True, "MCP server answered 401 Unauthorized")
+        assert again.is_error
+        assert server.calls == [{"n": 1}]
+        # The one that lost its line, two for the second call, and one for the third.
+        assert server.sign_ins == ["Bearer old", "Bearer old", "Bearer new", "Bearer new"]
+    assert await _left_open(server) == (0, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("short_limits")
+@pytest.mark.parametrize("lost", [_an_answer_to_something_else, drop_the_line, _half_an_answer])
+async def test_a_401_while_opening_is_not_the_answer_to_a_later_call(
+    server: InProcessMCPServer, lost: Answer
+) -> None:
+    """A server may refuse the note that opening is done and still work. The call after it is
+    taken in and its answer is lost: it must not look refused, or it would be sent again."""
+    renewals: list[str] = []
+
+    async def renew() -> dict[str, str]:
+        renewals.append("renewed")
+        return {"Authorization": "Bearer new"}
+
+    server.on = {"notifications/initialized": refuse(401), "GET": refuse(401), "tools/call": lost}
+    client = _client(headers={"Authorization": "Bearer old"}, reauth=renew)
+    await client.connect()
+    async with asyncio.timeout(_FOR_EVER):
+        out = await client.get_tools()[0].execute(q="rent")
+    await client.disconnect()
+
+    assert out.is_error
+    assert "401" not in out.content
+    assert server.calls == [{"q": "rent"}]
+    assert renewals == []
+    assert await _left_open(server) == (0, 0)
+
+
 @pytest.mark.asyncio
 async def test_a_tool_that_failed_with_the_text_401_is_not_called_again(
     server: InProcessMCPServer,

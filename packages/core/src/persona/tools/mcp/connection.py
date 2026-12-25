@@ -194,6 +194,9 @@ class MCPConnection:
         self._calls: asyncio.Queue[_Call | None] = asyncio.Queue()
         self._waiting: set[_Call] = set()
         self._holder: asyncio.Task[None] | None = None
+        #: The library's task for the latest request of opening, and the HTTP error it got.
+        self._opening: asyncio.Task[Any] | None = None
+        self._opening_fault: Exception | None = None
         #: No more calls are taken: closed, lost, or the session is over.
         self._over = False
 
@@ -369,7 +372,9 @@ class MCPConnection:
             )
         self._over = True
         if not self._opened.done():
-            self._opened.set_exception(cause or MCPConnectionError(DISCONNECTED))
+            self._opened.set_exception(
+                self._opening_fault or cause or MCPConnectionError(DISCONNECTED)
+            )
         self._fail_waiting()
 
     def _fail_waiting(self) -> None:
@@ -397,8 +402,11 @@ class MCPConnection:
         message = json.loads(await request.aread())
         if "method" not in message or "id" not in message:
             return  # nothing that is answered; the library has no task of its own for it
-        call = next((c for c in self._waiting if c.request_id == message["id"]), None)
         task = asyncio.current_task()
+        if not self._opened.done():  # no call is taken before that
+            self._opening, self._opening_fault = task, None
+            return
+        call = next((c for c in self._waiting if c.request_id == message["id"]), None)
         if call is None or call.request is not None or task is None:
             return  # not for a call that still waits, or the same request after a redirect
         call.request = task
@@ -413,16 +421,23 @@ class MCPConnection:
         if response.request.method != "POST":
             return
         task = asyncio.current_task()
+        if task is None or not response.is_error:
+            return
+        try:
+            response.raise_for_status()
+        except httpx2.HTTPStatusError as error:
+            fault = error
+        if not self._opened.done():
+            if task is self._opening:
+                self._opening_fault = fault
+            return
         call = next((c for c in self._waiting if c.request is task), None)
-        if call is None or not response.is_error:
+        if call is None:
             return
         call.is_refused = True
         if response.status_code == httpx2.codes.NOT_FOUND or call.is_carried_out:
             return  # the session is gone, or it was not the call that was refused
-        try:
-            response.raise_for_status()
-        except httpx2.HTTPStatusError as error:
-            call.fault = error
+        call.fault = fault
 
     def _request_ended(self, call: _Call, request: asyncio.Task[Any]) -> None:
         """The library is done with ``request``, which it sent for ``call``."""
