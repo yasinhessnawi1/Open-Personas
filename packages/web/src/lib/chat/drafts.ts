@@ -9,10 +9,15 @@ import type { WaitingMessage } from "@/lib/chat/unsent";
  */
 const TEXT = "open-persona:draft:";
 const WAITING = "open-persona:waiting:";
+/** In localStorage, so that the other tabs hear of a sign-out. */
+const SIGNED_OUT = "open-persona:signed-out";
+
+/** After a sign-out a chat that is still on the page keeps nothing any more. */
+let signedOut = false;
 
 function keep(key: string, value: string): void {
   try {
-    if (value) window.sessionStorage.setItem(key, value);
+    if (value && !signedOut) window.sessionStorage.setItem(key, value);
     else window.sessionStorage.removeItem(key);
   } catch {
     // Full or blocked: it is still on the page. What was kept before is older than
@@ -64,8 +69,32 @@ export function forgetDraft(conversationId: string): void {
   keepWaiting(conversationId, []);
 }
 
+/** A chat was opened, so there is a session again. */
+export function allowDrafts(): void {
+  signedOut = false;
+}
+
 /** At sign-out: the next person on this computer starts with nothing. */
 export function clearDrafts(): void {
+  clearThisTab();
+  try {
+    window.localStorage.setItem(SIGNED_OUT, String(Date.now()));
+  } catch {
+    // Blocked: the other tabs do not hear of it.
+  }
+}
+
+/** Clear this tab too when another one signs out. Returns the way to stop. */
+export function clearDraftsWithOtherTabs(): () => void {
+  const onStorage = (event: StorageEvent) => {
+    if (event.key === SIGNED_OUT && event.newValue) clearThisTab();
+  };
+  window.addEventListener("storage", onStorage);
+  return () => window.removeEventListener("storage", onStorage);
+}
+
+function clearThisTab(): void {
+  signedOut = true;
   try {
     for (const key of Object.keys(window.sessionStorage)) {
       if (key.startsWith(TEXT) || key.startsWith(WAITING))

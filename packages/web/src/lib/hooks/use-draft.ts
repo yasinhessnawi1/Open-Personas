@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { keepDraft, keptDraft } from "@/lib/chat/drafts";
+import { allowDrafts, keepDraft, keptDraft } from "@/lib/chat/drafts";
 
 /**
  * The text of the message box, which survives a page that loads anew (R9-432).
@@ -18,6 +18,8 @@ export function useDraft(
     (next: string) => setBox({ conversationId, text: next }),
     [conversationId],
   );
+
+  useEffect(allowDrafts, []);
 
   useEffect(() => {
     const kept = keptDraft(conversationId);

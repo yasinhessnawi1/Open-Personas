@@ -560,8 +560,8 @@ Per-spec entries are added by the close-out phase of each spec.
 - **What you type in a chat survives a page that loads anew (R9-432).** Coming back to the
   window before the network was up made the browser load the page again, and a half-written
   message was gone. The app now waits until you are online. The text in the message box is
-  kept for each conversation in this browser tab until the message is sent, you sign out or
-  you delete the conversation. Pictures and documents still have to be attached again. A
+  kept for each conversation in this browser tab until the message is sent, you sign out (in
+  any tab) or you delete the conversation. Pictures and documents still have to be attached again. A
   message that was on its way comes back in the chat, not in the message box, and only if it
   did not arrive.
 - **A question you answered in a chat stays answered (R9-441).** After a refresh the buttons

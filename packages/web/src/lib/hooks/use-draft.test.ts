@@ -49,6 +49,21 @@ describe("useDraft", () => {
     expect(open().text()).toBe("");
   });
 
+  it("keeps nothing of a chat that is still open after the sign-out", () => {
+    const page = open();
+    page.type("a diary");
+    clearDrafts();
+    page.type("a diary, and more");
+    page.leave();
+    expect(open().text()).toBe("");
+
+    // Signed in again: a chat that is opened keeps what is typed.
+    const next = open();
+    next.type("hello");
+    next.leave();
+    expect(open().text()).toBe("hello");
+  });
+
   it("gives back nothing rather than an older text when the storage is full", () => {
     const page = open();
     page.type("hello");

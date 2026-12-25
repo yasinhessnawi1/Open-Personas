@@ -65,7 +65,7 @@ mirrors only the `persona-web`-touching surface.
 - **What is typed in a chat survives (R9-432)**: `useDraft` keeps the message box per
   conversation in sessionStorage. `useWaitingMessages` keeps sent messages until the first
   frame of their answer, and puts them back as unsent rows, which a reload drops when they
-  arrived (`lib/chat/drafts.ts`). `useDebouncedSidebarRefresh` does nothing while the browser is
+  arrived (`lib/chat/drafts.ts`). A sign-out clears both in every tab. `useDebouncedSidebarRefresh` does nothing while the browser is
   offline, and `MeLiveRefresh` refreshes on `online`.
 - **An answered question shows no buttons after a refresh (R9-441)**: a later message of the
   person decides (`isAnswered`), and "Enable it and retry" sends the message before the
