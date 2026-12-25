@@ -4,7 +4,8 @@
 strictly after it was made. So the confirmed task got a schedule with no fire at all: the person
 read "Done. I've set that up", and nothing ever ran. Replayed here from the judge's reading of the
 message to the job the scheduler queues, with the real event, service, stores (on SQLite) and
-tick. Only the model's reading and the leader lock, which is Postgres only, are stand-ins.
+tick. The model's reading is a stand-in, and so are the two Postgres-only parts, the leader lock
+and the job queue. ``test_task_recurrence_live.py`` runs the same case on Postgres to its end.
 """
 
 from __future__ import annotations
@@ -15,15 +16,15 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from persona.backends.types import ChatResponse, TokenUsage
 from persona_api.db.community import create_community_schema, ensure_owner, make_community_engine
-from persona_api.db.models import jobs as jobs_t
 from persona_api.db.models import personas as personas_t
+from persona_api.jobs.queue import JobQueue
 from persona_api.schedules.store import ScheduleStore
 from persona_api.schedules.tick import SchedulerTick
 from persona_api.services.origination_adapters import ScheduleCreatorAdapter, TaskCreatorAdapter
 from persona_api.services.origination_service import OriginationService, OriginationStatus
 from persona_api.tasks.store import TaskStore
 from persona_runtime.task_origination import ModelStandingIntentJudge, build_task_originated_event
-from sqlalchemy import insert, select
+from sqlalchemy import insert
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -81,6 +82,18 @@ def engine(tmp_path: Path) -> Iterator[Engine]:
     eng.dispose()
 
 
+@pytest.fixture
+def queued(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
+    """The jobs the tick queues, as (type, task id): the real insert is Postgres only."""
+    jobs: list[tuple[str, str]] = []
+
+    def _enqueue(self: JobQueue, **job: Any) -> None:  # noqa: ANN401, ARG001
+        jobs.append((job["type"], job["payload"]["task_id"]))
+
+    monkeypatch.setattr(JobQueue, "enqueue", _enqueue)
+    return jobs
+
+
 async def _agree(
     engine: Engine, monkeypatch: pytest.MonkeyPatch, when: str, *, asked: datetime
 ) -> tuple[str, Schedule]:
@@ -119,7 +132,10 @@ def _minutes_ago(minutes: int) -> datetime:
     "case", ["no time was named", "a cadence that cannot be held", "a time that passed meanwhile"]
 )
 async def test_the_next_tick_queues_exactly_one_run(
-    engine: Engine, monkeypatch: pytest.MonkeyPatch, case: str
+    engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    queued: list[tuple[str, str]],
+    case: str,
 ) -> None:
     when = {
         "no time was named": "",
@@ -134,11 +150,7 @@ async def test_the_next_tick_queues_exactly_one_run(
     yes = datetime.now(UTC)
     ticks = [tick.run_once(now=yes + timedelta(seconds=s)) for s in (30, 60, 90)]
     assert ticks == [1, 0, 0]
-    with engine.connect() as conn:
-        queued = conn.execute(select(jobs_t.c.type, jobs_t.c.payload)).all()
-    assert [(job.type, job.payload["task_id"]) for job in queued] == [
-        ("task_scheduled_fire", task_id)
-    ]
+    assert queued == [("task_scheduled_fire", task_id)]
 
 
 @pytest.mark.asyncio
