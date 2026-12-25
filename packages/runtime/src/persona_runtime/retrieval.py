@@ -20,16 +20,19 @@ queried per turn. The text loop never passes it, so its behaviour is unchanged.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from persona.graph.fusion import fuse_ranked_ids
+from persona.schema.content import TextContent
 
 from persona_runtime.prompt import GraphContext, RetrievedContext
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
+    from datetime import datetime
 
     from persona.schema.chunks import PersonaChunk
+    from persona.schema.conversation import Conversation, ConversationMessage
     from persona.stores.protocol import MemoryStore
 
     from persona_runtime.unified_recall import UnifiedProjection
@@ -43,6 +46,7 @@ __all__ = [
     "DEFAULT_RETRIEVE_TOP_K",
     "EARLY_RETRIEVE_TOP_K",
     "EpisodicSearch",
+    "OwnChat",
     "dynamic_top_k",
     "reinforce_recalled",
     "retrieve_context",
@@ -72,6 +76,60 @@ _SEARCH_AGAIN_RRF_K = 60
 
 
 @dataclass(frozen=True)
+class OwnChat:
+    """The chat a turn belongs to, so its recall can leave out what the prompt already holds.
+
+    A turn is stored as one memory with the id of its conversation, but without its place in
+    it. So a memory of this chat is taken for a turn that stands in the prompt when it opens
+    with the same words of the user and is not older than the message before them. When the same
+    words came twice, the memory of the earlier time is kept.
+
+    Attributes:
+        conversation_id: The chat.
+        standing: For each user message that stands verbatim in the prompt, its text and the
+            time of the message before it (``None`` for the first of the chat).
+    """
+
+    conversation_id: str
+    standing: tuple[tuple[str, datetime | None], ...] = ()
+
+    @classmethod
+    def of(cls, conversation: Conversation, first_verbatim: int) -> OwnChat:
+        """``conversation``, of which the messages from ``first_verbatim`` on stand verbatim."""
+        messages = conversation.messages
+        return cls(
+            conversation_id=conversation.conversation_id,
+            standing=tuple(
+                (_text_of(messages[i]), messages[i - 1].created_at if i else None)
+                for i in range(first_verbatim, len(messages))
+                if messages[i].role == "user"
+            ),
+        )
+
+    @property
+    def spare(self) -> int:
+        """How many extra hits to ask for: a turn answered twice has two memories."""
+        return 2 * len(self.standing)
+
+    def stands(self, chunk: PersonaChunk) -> bool:
+        """Whether ``chunk`` is a turn of this chat that the prompt already holds verbatim."""
+        if chunk.metadata.get("conversation_id", self.conversation_id) != self.conversation_id:
+            return False
+        return any(
+            chunk.text.startswith(f"USER: {text}\nASSISTANT: ")
+            and (before is None or chunk.created_at >= before)
+            for text, before in self.standing
+        )
+
+
+def _text_of(message: ConversationMessage) -> str:
+    """The words of a message, without its pictures."""
+    if isinstance(message.content, str):
+        return message.content
+    return "".join(block.text for block in message.content if isinstance(block, TextContent))
+
+
+@dataclass(frozen=True)
 class EpisodicSearch:
     """What one episodic search found, before display: what a second search joins.
 
@@ -79,16 +137,26 @@ class EpisodicSearch:
         similar: The similarity hits, best first.
         recent: The newest chunks that are guaranteed a place (empty without recency).
         k: The budget of the turn.
+        saw_everything: Fewer hits than asked for: nothing is stored that this search did
+            not return.
+        own_chat: The chat whose standing turns are left out, or ``None`` to leave out none.
     """
 
     similar: tuple[PersonaChunk, ...]
     recent: tuple[PersonaChunk, ...]
     k: int
+    saw_everything: bool
+    own_chat: OwnChat | None = None
 
-    @property
-    def saw_everything(self) -> bool:
-        """Fewer hits than asked for: nothing is stored that this search did not return."""
-        return len(self.similar) < self.k
+
+class _Found(NamedTuple):
+    """What a recall gives the prompt."""
+
+    displayed: list[PersonaChunk]
+    #: The raw ids behind it, to reinforce.
+    found_ids: tuple[str, ...]
+    #: The displayed ids, best first. Empty when nobody asked for the order.
+    best_first: tuple[str, ...] = ()
 
 
 def dynamic_top_k(
@@ -126,7 +194,8 @@ def _recall_episodic(
     k: int,
     *,
     recency: bool,
-) -> tuple[EpisodicSearch, list[PersonaChunk], tuple[str, ...]]:
+    own_chat: OwnChat | None = None,
+) -> tuple[EpisodicSearch, _Found]:
     """Episodic recall for one turn: similarity, optionally recency-augmented.
 
     With ``recency=False`` this is the historical behaviour — the top-``k``
@@ -136,15 +205,51 @@ def _recall_episodic(
     current message embedding near a past one. The merged result is returned
     oldest-first so the prompt reads chronologically.
 
-    Returns the search itself, the chunks to show, and the raw ids that were found.
+    With ``own_chat`` the turns of this chat that the prompt already holds are left out, the
+    next best hits take their places, and the result is oldest-first with or without recency.
+
+    Returns the search itself and what to show of it.
     """
-    similar = store.query(persona_id, user_message, k)
-    if not recency:
-        search = EpisodicSearch(similar=tuple(similar), recent=(), k=k)
-        return search, *_display_found(store, persona_id, similar)
-    recent = store.recent(persona_id, min(k, max(_MIN_RECENCY, k // 2)))
-    search = EpisodicSearch(similar=tuple(similar), recent=tuple(recent), k=k)
-    return search, *_display_found(store, persona_id, _with_recent(similar, recent, k))
+    similar, saw_everything = _query(store, persona_id, user_message, k, own_chat)
+    recent = store.recent(persona_id, min(k, max(_MIN_RECENCY, k // 2))) if recency else []
+    search = EpisodicSearch(
+        similar=tuple(similar),
+        recent=tuple(recent),
+        k=k,
+        saw_everything=saw_everything,
+        own_chat=own_chat,
+    )
+    if not recency and own_chat is None:
+        return search, _display_found(store, persona_id, similar)
+    return search, _show(store, persona_id, similar, search)
+
+
+def _query(
+    store: MemoryStore, persona_id: str, query: str, k: int, own_chat: OwnChat | None
+) -> tuple[list[PersonaChunk], bool]:
+    """The best ``k`` hits the prompt does not hold yet, and whether the store had no more."""
+    asked = k + (own_chat.spare if own_chat is not None else 0)
+    hits = store.query(persona_id, query, asked)
+    fresh = hits if own_chat is None else [c for c in hits if not own_chat.stands(c)]
+    return fresh[:k], len(hits) < asked
+
+
+def _show(
+    store: MemoryStore, persona_id: str, ranked: Sequence[PersonaChunk], search: EpisodicSearch
+) -> _Found:
+    """Fit ``ranked`` and the newest chunks of ``search`` into its budget, and display them."""
+    found = _display_found(store, persona_id, _with_recent(ranked, search.recent, search.k))
+    if search.own_chat is None:
+        return found
+    place: dict[str, int] = {}
+    for chunk in (*search.recent, *ranked):
+        place.setdefault(chunk.id, len(place))
+    best_first = sorted(
+        found.displayed,
+        # A summary that stands for older memories has the place of the best of them.
+        key=lambda c: min(place.get(i, len(place)) for i in (c.id, *(c.member_ids or ()))),
+    )
+    return found._replace(best_first=tuple(c.id for c in best_first))
 
 
 def _with_recent(
@@ -156,15 +261,13 @@ def _with_recent(
     return sorted([*recent, *extra], key=lambda c: c.created_at)
 
 
-def _display_found(
-    store: MemoryStore, persona_id: str, found: list[PersonaChunk]
-) -> tuple[list[PersonaChunk], tuple[str, ...]]:
+def _display_found(store: MemoryStore, persona_id: str, found: list[PersonaChunk]) -> _Found:
     """The displayed view of ``found`` and the raw ids behind it."""
     # The FOUND raw ids are recorded before display resolution (reinforcement
     # targets them — a demoted hit must reinforce to re-promote, K8-D-3/5);
     # the returned list is the DISPLAYED view (K8-D-11).
     found_ids = tuple(c.id for c in found if not c.member_ids)
-    return _resolve_display(store, persona_id, found), found_ids
+    return _Found(_resolve_display(store, persona_id, found), found_ids)
 
 
 def _resolve_display(
@@ -213,7 +316,7 @@ def search_episodic_again(
     Returns:
         The new context, and how many of its found pieces were not in ``context`` before.
     """
-    again = store.query(persona_id, query, first.k)
+    again, _ = _query(store, persona_id, query, first.k, first.own_chat)
     chunks = {c.id: c for c in (*again, *first.similar)}  # the first search's copy wins
     ranked = [
         chunks[chunk_id]
@@ -224,9 +327,26 @@ def search_episodic_again(
     ]
     found = _with_recent(ranked, first.recent, first.k)
     before = {c.id for c in _with_recent(first.similar, first.recent, first.k)}
-    displayed, found_ids = _display_found(store, persona_id, found)
-    joined = context.model_copy(update={"episodic": displayed, "episodic_recalled_ids": found_ids})
+    shown = _show(store, persona_id, ranked, first)
+    joined = context.model_copy(
+        update={
+            "episodic": shown.displayed,
+            "episodic_recalled_ids": shown.found_ids,
+            "episodic_best_first": shown.best_first,
+        }
+    )
     return joined, sum(c.id not in before for c in found)
+
+
+def _without_standing(found: _Found, own_chat: OwnChat) -> _Found:
+    """``found`` of the unified recall, which ranks best first, without the standing turns."""
+    standing = {c.id for c in found.displayed if own_chat.stands(c)}
+    displayed = [c for c in found.displayed if c.id not in standing]
+    return _Found(
+        displayed=displayed,
+        found_ids=tuple(i for i in found.found_ids if i not in standing),
+        best_first=tuple(c.id for c in displayed),
+    )
 
 
 def reinforce_recalled(
@@ -283,6 +403,7 @@ def retrieve_context(
     core_block_provider: Callable[[], str | None] | None = None,
     unified_recall: Callable[[str], UnifiedProjection] | None = None,
     on_episodic_search: Callable[[EpisodicSearch], None] | None = None,
+    own_chat: OwnChat | None = None,
 ) -> RetrievedContext:
     """Retrieve this turn's conditioning context from the typed stores.
 
@@ -338,6 +459,11 @@ def retrieve_context(
         on_episodic_search: Handed the episodic search of this call, for a caller that may
             search again (:func:`search_episodic_again`). Not called when ``unified_recall``
             is given: that path has no separate episodic search, so there is no second one.
+        own_chat: Recall for a prompt that holds this chat itself. The episodic budget is then
+            the same at every length of the chat, a turn that stands verbatim in the prompt
+            is left out, and the newest memories are guaranteed a place only while the chat
+            has no message of its own. The numbers of the other stores do not change.
+            ``unified_recall`` keeps its own budget; what stands in the prompt is left out.
 
     Returns:
         The :class:`RetrievedContext` the prompt builder conditions on.
@@ -353,12 +479,18 @@ def retrieve_context(
     # behaviour, byte-identical (K9-D-X-backcompat).
     if unified_recall is not None:
         projection = unified_recall(user_message)
-        episodic_displayed = projection.episodic
-        episodic_found_ids = projection.episodic_recalled_ids
+        found = _Found(projection.episodic, projection.episodic_recalled_ids)
+        if own_chat is not None:
+            found = _without_standing(found, own_chat)
         graph_context = projection.graph
     else:
-        search, episodic_displayed, episodic_found_ids = _recall_episodic(
-            stores["episodic"], persona_id, user_message, k, recency=dynamic
+        search, found = _recall_episodic(
+            stores["episodic"],
+            persona_id,
+            user_message,
+            k if own_chat is None else EARLY_RETRIEVE_TOP_K,
+            recency=dynamic if own_chat is None else not history_turns,
+            own_chat=own_chat,
         )
         if on_episodic_search is not None:
             on_episodic_search(search)
@@ -370,8 +502,9 @@ def retrieve_context(
         identity=resolved_identity,
         self_facts=stores["self_facts"].query(persona_id, user_message, k),
         worldview=stores["worldview"].query(persona_id, user_message, k),
-        episodic=episodic_displayed,
-        episodic_recalled_ids=episodic_found_ids,
+        episodic=found.displayed,
+        episodic_recalled_ids=found.found_ids,
+        episodic_best_first=found.best_first,
         graph=graph_context,
         core_block=core_block_provider() if core_block_provider is not None else None,
     )

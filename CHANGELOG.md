@@ -48,6 +48,14 @@ Per-spec entries are added by the close-out phase of each spec.
   `PERSONA_MEMORY_SECOND_SEARCH_TIMEOUT_S` (2 seconds), the first result is used. Text chat only,
   and not together with the unified recall. Operators turn it on with
   `PERSONA_MEMORY_SECOND_SEARCH_ENABLED=true`.
+- **Chat prompts can be laid out so the provider reuses them. Off by default.** What the persona
+  recalls then stands in front of the latest message, not in the middle of its instructions, and
+  older messages are summarised in steps, so most of a prompt starts like the one before it and
+  costs less. The persona brings up to 8 memories at every length of a chat, and none that repeat
+  a message still in view. OpenRouter gets an opaque id per chat to stay with one provider, and
+  Claude models get a cache marker. Typed chat only. Operators turn it on with
+  `PERSONA_CACHE_FRIENDLY_PROMPT_ENABLED=true`. The log now shows how many prompt tokens of each
+  answer came from a cache, with or without this setting.
 - **Pictures can be made with OpenAI's GPT Image models through OpenRouter.** Set
   `PERSONA_IMAGEGEN_MODELS=openrouter/openai/gpt-image-2`. They are always asked for at medium
   quality, about 5 cents each, because the quality sets the price.

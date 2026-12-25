@@ -51,6 +51,7 @@ from persona.backends.errors import (
     ProviderError,
     RateLimitError,
 )
+from persona.backends.prompt_cache import PromptCacheHints, read_cache_hints
 from persona.backends.types import (
     ChatResponse,
     StreamChunk,
@@ -693,7 +694,7 @@ class OpenAICompatibleBackend:
             "temperature": temperature,
         }
         if system_text:
-            kwargs["system"] = system_text
+            kwargs["system"] = _anthropic_system(system_text, read_cache_hints(messages))
         if stop:
             kwargs["stop_sequences"] = stop
         # Anthropic supports both nucleus (top_p) and top_k sampling.
@@ -745,7 +746,7 @@ class OpenAICompatibleBackend:
             "temperature": temperature,
         }
         if system_text:
-            kwargs["system"] = system_text
+            kwargs["system"] = _anthropic_system(system_text, read_cache_hints(messages))
         if stop:
             kwargs["stop_sequences"] = stop
         # Anthropic supports both nucleus (top_p) and top_k sampling.
@@ -759,6 +760,8 @@ class OpenAICompatibleBackend:
         usage: TokenUsage | None = None
         prompt_tokens = 0
         completion_tokens = 0
+        cached_tokens: int | None = None
+        cache_write_tokens: int | None = None
         # Anthropic streaming protocol — `content_block_start` carries the
         # tool_use's real id + name once; subsequent `content_block_delta`
         # `input_json_delta` events carry only the *block index* and partial
@@ -831,7 +834,9 @@ class OpenAICompatibleBackend:
             final_message = await stream.get_final_message()
             usage_obj = getattr(final_message, "usage", None)
             if usage_obj is not None:
-                prompt_tokens = getattr(usage_obj, "input_tokens", 0) or 0
+                prompt_tokens, cached_tokens, cache_write_tokens = _anthropic_prompt_tokens(
+                    usage_obj
+                )
                 completion_tokens = (
                     getattr(usage_obj, "output_tokens", completion_tokens) or completion_tokens
                 )
@@ -845,6 +850,8 @@ class OpenAICompatibleBackend:
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             total_tokens=prompt_tokens + completion_tokens,
+            cached_tokens=cached_tokens,
+            cache_write_tokens=cache_write_tokens,
         )
         yield StreamChunk(delta="", is_final=True, usage=usage)
 
@@ -852,7 +859,7 @@ class OpenAICompatibleBackend:
     # OpenAI / DeepSeek / Groq / Together dispatch
     # ------------------------------------------------------------------
 
-    def _openai_extra_body(self) -> dict[str, Any] | None:
+    def _openai_extra_body(self, session_id: str | None = None) -> dict[str, Any] | None:
         """The request ``extra_body``: D-20-3 pass-through + the M2 opt-in.
 
         Spec M2 (D-M2-3): OpenRouter-served requests opt into OpenRouter usage
@@ -866,14 +873,24 @@ class OpenAICompatibleBackend:
         ``"usage"`` itself, so an explicit operator override can disable the
         opt-in. Non-OpenRouter providers get the configured dict unchanged
         (byte-identical requests).
+
+        ``session_id`` names the conversation. OpenRouter keeps a conversation on one
+        provider by it, and a prompt cache only helps there. No other provider gets it.
         """
         configured = self._config.extra_body
         if self._provider != "openrouter":
             return configured
         merged: dict[str, Any] = {"usage": {"include": True}}
+        if session_id is not None:
+            merged["session_id"] = session_id
         if configured:
             merged.update(configured)  # operator keys win (D-20-3)
         return merged
+
+    @property
+    def _takes_cache_marker(self) -> bool:
+        """Whether this OpenAI-shaped model caches only what a marker names (Claude models)."""
+        return self._provider == "openrouter" and self._model.startswith("anthropic/")
 
     async def _chat_openai(
         self,
@@ -909,6 +926,9 @@ class OpenAICompatibleBackend:
         # a defensive invariant guarding future serialisers that lift reasoning
         # into the message payload.
         msgs = _strip_reasoning_for_provider(msgs, self._provider)
+        hints = read_cache_hints(messages)
+        if hints is not None and self._takes_cache_marker:
+            msgs = _with_cache_marker(msgs, hints)
 
         kwargs: dict[str, Any] = {
             "model": self._model,
@@ -925,7 +945,7 @@ class OpenAICompatibleBackend:
             # not 400 on a hallucinated call the model already got an error for.
             kwargs["tools"] = _openai_tools_covering_history(tools, messages)
         # D-20-3 pass-through + Spec M2 D-M2-3 OpenRouter usage-accounting opt-in.
-        extra_body = self._openai_extra_body()
+        extra_body = self._openai_extra_body(hints.session_id if hints is not None else None)
         if extra_body is not None:
             kwargs["extra_body"] = extra_body
 
@@ -979,6 +999,9 @@ class OpenAICompatibleBackend:
 
         # D-20-X-deepseek-reasoning-strip-invariant (mirrors _chat_openai).
         msgs = _strip_reasoning_for_provider(msgs, self._provider)
+        hints = read_cache_hints(messages)
+        if hints is not None and self._takes_cache_marker:
+            msgs = _with_cache_marker(msgs, hints)
 
         kwargs: dict[str, Any] = {
             "model": self._model,
@@ -997,7 +1020,7 @@ class OpenAICompatibleBackend:
             # not 400 on a hallucinated call the model already got an error for.
             kwargs["tools"] = _openai_tools_covering_history(tools, messages)
         # D-20-3 pass-through + Spec M2 D-M2-3 OpenRouter usage-accounting opt-in.
-        extra_body = self._openai_extra_body()
+        extra_body = self._openai_extra_body(hints.session_id if hints is not None else None)
         if extra_body is not None:
             kwargs["extra_body"] = extra_body
 
@@ -1027,6 +1050,8 @@ class OpenAICompatibleBackend:
                     cost_usd=(
                         _usage_cost_usd(chunk_usage) if self._provider == "openrouter" else None
                     ),
+                    cached_tokens=_prompt_detail(chunk_usage, "cached_tokens"),
+                    cache_write_tokens=_prompt_detail(chunk_usage, "cache_write_tokens"),
                 )
             choices = getattr(chunk, "choices", []) or []
             if not choices:
@@ -1240,6 +1265,39 @@ def _split_system(
     ]
     rest = [m for m in messages if m.role != "system"]
     return "\n\n".join(system_parts), rest
+
+
+def _cached_blocks(text: str, stable_chars: int) -> list[dict[str, Any]]:
+    """``text`` as two text blocks, with the cache marker at the end of its stable start.
+
+    Together the blocks hold ``text`` unchanged. An empty block is an error at the provider,
+    so there is one block when nothing follows the stable part.
+    """
+    blocks: list[dict[str, Any]] = [
+        {
+            "type": "text",
+            "text": text[:stable_chars],
+            "cache_control": {"type": "ephemeral"},
+        }
+    ]
+    if rest := text[stable_chars:]:
+        blocks.append({"type": "text", "text": rest})
+    return blocks
+
+
+def _anthropic_system(
+    system_text: str, hints: PromptCacheHints | None
+) -> str | list[dict[str, Any]]:
+    """Anthropic's ``system`` field: plain text, or marked blocks when the prompt has hints."""
+    return system_text if hints is None else _cached_blocks(system_text, hints.stable_chars)
+
+
+def _with_cache_marker(
+    messages: list[dict[str, Any]], hints: PromptCacheHints
+) -> list[dict[str, Any]]:
+    """``messages`` with the marker in the first one, which is the system message."""
+    first, *rest = messages
+    return [{**first, "content": _cached_blocks(first["content"], hints.stable_chars)}, *rest]
 
 
 def _append_shim_instructions(system_text: str, tools: list[ToolSpec]) -> str:
@@ -1689,12 +1747,14 @@ def _parse_anthropic_response(
         tool_calls.extend(parsed)
 
     usage_obj = getattr(response, "usage", None)
-    prompt_tokens = getattr(usage_obj, "input_tokens", 0) if usage_obj else 0
+    prompt_tokens, cached_tokens, cache_write_tokens = _anthropic_prompt_tokens(usage_obj)
     completion_tokens = getattr(usage_obj, "output_tokens", 0) if usage_obj else 0
     usage = TokenUsage(
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
         total_tokens=prompt_tokens + completion_tokens,
+        cached_tokens=cached_tokens,
+        cache_write_tokens=cache_write_tokens,
     )
     return ChatResponse(
         content=content,
@@ -1769,6 +1829,33 @@ def _recover_textual_tool_call(content: str) -> ToolCall | None:
             raw_args = {}
     args = raw_args if isinstance(raw_args, dict) else {}
     return ToolCall(name=name, args=args, call_id="")
+
+
+def _token_count(source: Any, name: str) -> int | None:  # noqa: ANN401 - untyped provider value
+    """A token count a provider reported, from an object or a dict. ``None`` if it is none."""
+    raw = source.get(name) if isinstance(source, dict) else getattr(source, name, None)
+    if not isinstance(raw, int) or isinstance(raw, bool) or raw < 0:
+        return None
+    return raw
+
+
+def _prompt_detail(usage_obj: Any, name: str) -> int | None:  # noqa: ANN401 - SDK type
+    """One count of ``usage.prompt_tokens_details``, which many providers leave out."""
+    return _token_count(getattr(usage_obj, "prompt_tokens_details", None), name)
+
+
+def _anthropic_prompt_tokens(
+    usage_obj: Any,  # noqa: ANN401 - SDK type
+) -> tuple[int, int | None, int | None]:
+    """The whole prompt, the part read from the cache and the part written to it.
+
+    Anthropic's ``input_tokens`` leaves out both cache parts. Every other provider counts them
+    in, and so do our prices, so they are added here.
+    """
+    read = _token_count(usage_obj, "cache_read_input_tokens")
+    written = _token_count(usage_obj, "cache_creation_input_tokens")
+    uncached = (getattr(usage_obj, "input_tokens", 0) or 0) if usage_obj else 0
+    return uncached + (read or 0) + (written or 0), read, written
 
 
 def _usage_cost_usd(usage_obj: Any) -> float | None:  # noqa: ANN401 — SDK extra attr
@@ -1906,6 +1993,8 @@ def _parse_openai_response(
         # Spec M2 (D-M2-3): OpenRouter-only response-side actual (see
         # _usage_cost_usd); every other provider stays None.
         cost_usd=(_usage_cost_usd(usage_obj) if provider == "openrouter" and usage_obj else None),
+        cached_tokens=_prompt_detail(usage_obj, "cached_tokens"),
+        cache_write_tokens=_prompt_detail(usage_obj, "cache_write_tokens"),
     )
     return ChatResponse(
         content=content,

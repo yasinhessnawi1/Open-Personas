@@ -67,6 +67,7 @@ from persona.tools.builtin.schedule_write import SCHEDULE_BOOK_ONCE_TOOL_NAME
 from persona_runtime.activity import dispatch_with_activity
 from persona_runtime.agentic.events import RunEvent
 from persona_runtime.ambiguity import DetectionContext, detect_ambiguity, should_ask
+from persona_runtime.cache_friendly import opaque_session_id
 from persona_runtime.cost import PricedRound, compute_turn_cost, price_rounds
 from persona_runtime.emotional import ConvertMode, FeelingTagConverter, convert_text
 from persona_runtime.errors import (
@@ -90,10 +91,11 @@ from persona_runtime.logging import (
 )
 from persona_runtime.proactive_mcp_gap import build_mcp_gap_question, detect_mcp_gap
 from persona_runtime.proactive_tool_gap import build_tool_gap_question, detect_tool_gap
-from persona_runtime.prompt import DEFAULT_PROMPT_TOKENS
+from persona_runtime.prompt import DEFAULT_PROMPT_TOKENS, CacheFriendlyLayout
 from persona_runtime.question_author import TemplateQuestionAuthor
 from persona_runtime.questions import QuestionRegistry
 from persona_runtime.retrieval import (
+    OwnChat,
     reinforce_recalled,
     retrieve_context,
     search_episodic_again,
@@ -143,7 +145,15 @@ from persona_runtime.task_origination.reschedule_flow import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Sequence
+    from collections.abc import (
+        AsyncIterator,
+        Awaitable,
+        Callable,
+        Coroutine,
+        Iterable,
+        Iterator,
+        Sequence,
+    )
 
     from persona.audit import AuditLogger
     from persona.backends import ChatBackend, StreamChunk, TokenUsage
@@ -360,8 +370,16 @@ def _aggregate_round_usage(round_usages: list[TokenUsage]) -> _AggregatedUsage:
         completion_tokens=completion_tokens,
         total_tokens=prompt_tokens + completion_tokens,
         cost_usd=cost_usd,
+        cached_tokens=_sum_reported(u.cached_tokens for u in round_usages),
+        cache_write_tokens=_sum_reported(u.cache_write_tokens for u in round_usages),
     )
     return _AggregatedUsage(usage=aggregated, mixed_actuals_dropped=mixed)
+
+
+def _sum_reported(counts: Iterable[int | None]) -> int | None:
+    """The sum of the counts that were reported, or ``None`` when none was."""
+    reported = [count for count in counts if count is not None]
+    return sum(reported) if reported else None
 
 
 #: The persona's reply on a confirmed contract (Spec A4). The actual task create happens api-side
@@ -678,6 +696,7 @@ class ConversationLoop:
         cost_source: CostSource | None = None,
         background_work_gate: Callable[[], str | None] | None = None,
         second_search_interpreter: SecondSearchInterpreter | None = None,
+        cache_friendly_prompt: bool = False,
     ) -> None:
         self._persona = persona
         self._stores = stores
@@ -750,6 +769,9 @@ class ConversationLoop:
         # The second memory search (:meth:`_search_again`). ``None`` (the default): a turn
         # searches once, makes no extra model call and no extra query.
         self._second_search_interpreter = second_search_interpreter
+        # Build the prompt for the provider's prompt cache (:mod:`.cache_friendly`). The
+        # history manager must then summarise in steps, which whoever builds the loop sees to.
+        self._cache_friendly_prompt = cache_friendly_prompt
         # K4 (K4-D-3 / K4-D-X-surfacing-recency-seam): the per-category care text that
         # rides K3's surfacing slot for any injected wellbeing-tagged node. ``None`` (the
         # default) is the reserved no-op — the prompt renders no care text, byte-identical.
@@ -1055,6 +1077,11 @@ class ConversationLoop:
             user_message,
             history_turns=conversation.turn_count,
             on_recall=(_note_recall if on_event is not None else None),
+            own_chat=(
+                OwnChat.of(conversation, self._history.boundary(conversation))
+                if self._cache_friendly_prompt
+                else None
+            ),
             on_episodic_search=(
                 searches.append if self._second_search_interpreter is not None else None
             ),
@@ -1683,6 +1710,22 @@ class ConversationLoop:
         if self._self_node_sync is not None:
             self._self_node_sync(user_name)
 
+        # One layout for every round of the turn, so the rounds share their start. The rounds
+        # after the first loop (the forced last one, the refusal retry) then need the same
+        # system message and user message too.
+        cache_layout: CacheFriendlyLayout | None = None
+        closing_content: str | list[MessageContent] = user_message
+        closing_directive: str | None = None
+        closing_name: str | None = None
+        if self._cache_friendly_prompt:
+            cache_layout = CacheFriendlyLayout(
+                nonce=self._nonce_source(),
+                session_id=opaque_session_id(conversation.conversation_id),
+            )
+            closing_content = user_prompt_content
+            closing_directive = safety_directive
+            closing_name = user_name
+
         while True:
             prompt_messages = [
                 *self._builder.build(
@@ -1697,6 +1740,7 @@ class ConversationLoop:
                     graph_surfacing_guidance=self._graph_surfacing_guidance,
                     safety_directive=safety_directive,
                     user_name=user_name,
+                    cache_layout=cache_layout,
                 ),
                 *tool_messages,
             ]
@@ -1864,11 +1908,14 @@ class ConversationLoop:
                         context,
                         history,
                         skill_index,
-                        user_message,
+                        closing_content,
                         max_tokens=max_tokens,
                         matched_skill_content=matched_skill_content,
                         document_context=document_context,
                         graph_surfacing_guidance=self._graph_surfacing_guidance,
+                        safety_directive=closing_directive,
+                        user_name=closing_name,
+                        cache_layout=cache_layout,
                     ),
                     *tool_messages,
                 ]
@@ -1933,11 +1980,14 @@ class ConversationLoop:
                         context,
                         history,
                         skill_index,
-                        user_message,
+                        closing_content,
                         max_tokens=max_tokens,
                         matched_skill_content=matched_skill_content,
                         document_context=document_context,
                         graph_surfacing_guidance=self._graph_surfacing_guidance,
+                        safety_directive=closing_directive,
+                        user_name=closing_name,
+                        cache_layout=cache_layout,
                     ),
                     *tool_messages,
                 ]
@@ -2495,6 +2545,7 @@ class ConversationLoop:
         history_turns: int,
         on_recall: Callable[[str, int], None] | None = None,
         on_episodic_search: Callable[[EpisodicSearch], None] | None = None,
+        own_chat: OwnChat | None = None,
     ) -> RetrievedContext:
         """Retrieve per-turn context using the real store signatures (§4.1).
 
@@ -2506,6 +2557,7 @@ class ConversationLoop:
         forwarded so the chat turn can surface the per-store "thinking /
         remembering" state; ``None`` (the voice turn) keeps retrieval silent.
         ``on_episodic_search`` is handed what a second search needs (:meth:`_search_again`).
+        ``own_chat`` recalls for a prompt that holds this chat itself.
         """
         return retrieve_context(
             self._stores,
@@ -2517,6 +2569,7 @@ class ConversationLoop:
             core_block_provider=self._core_block_provider,
             unified_recall=self._unified_recall,
             on_episodic_search=on_episodic_search,
+            own_chat=own_chat,
         )
 
     async def _search_again(
@@ -2682,7 +2735,7 @@ class ConversationLoop:
         precomputed: str | None = None
         compaction_rounds: tuple[PricedRound, ...] = ()
         if compacted:
-            boundary = conversation.turn_count - self._history.keep_recent
+            boundary = self._history.boundary(conversation)
             new_range = list(conversation.messages[conversation.compacted_up_to : boundary])
             precomputed, compaction_round = await self._summarise(new_range)
             compaction_rounds = (compaction_round,)
@@ -2699,11 +2752,7 @@ class ConversationLoop:
 
         Cross-checked against the real manager in test_loop.py across K-1/K/K+1.
         """
-        turn_count = conversation.turn_count
-        if turn_count <= self._history.compact_every:
-            return False
-        boundary = turn_count - self._history.keep_recent
-        return boundary > conversation.compacted_up_to
+        return self._history.boundary(conversation) > conversation.compacted_up_to
 
     async def _summarise(self, messages: list[ConversationMessage]) -> tuple[str, PricedRound]:
         """Summarise an excerpt on the background tier (the one async summary call).
@@ -3034,6 +3083,16 @@ class ConversationLoop:
                 model=exc.context.get("model", backend.model_name),
             )
         self._open_call = None
+        if outcome.usage is not None:
+            _, model = served_identity(backend, outcome.served)
+            _logger.info(
+                "answer round tokens prompt={prompt} cached={cached} written={written} "
+                "model={model}",
+                prompt=outcome.usage.prompt_tokens,
+                cached=outcome.usage.cached_tokens,
+                written=outcome.usage.cache_write_tokens,
+                model=model,
+            )
 
     async def _stream_round(
         self,

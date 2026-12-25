@@ -39,6 +39,12 @@ class ConversationHistoryManager:
             turns or fewer return verbatim. The spec recommends 10.
         keep_recent: How many of the most recent turns to keep verbatim
             once compaction has fired. The spec recommends 5.
+        in_steps: ``False`` (the default) folds older messages into the summary on every
+            turn past ``compact_every``, so the history starts somewhere else each time.
+            ``True`` waits until more than ``compact_every`` messages stand verbatim and
+            then goes back to ``keep_recent``. In between the history only grows at its
+            end, which a provider's prompt cache needs, and no summary is made. Both read
+            and write the same two fields of the conversation, so a chat can change over.
 
     Raises:
         ValueError: ``compact_every <= 0`` or ``keep_recent <= 0`` or
@@ -46,7 +52,9 @@ class ConversationHistoryManager:
             never compact anything).
     """
 
-    def __init__(self, compact_every: int = 10, keep_recent: int = 5) -> None:
+    def __init__(
+        self, compact_every: int = 10, keep_recent: int = 5, *, in_steps: bool = False
+    ) -> None:
         if compact_every <= 0:
             msg = f"compact_every must be positive; got {compact_every!r}"
             raise ValueError(msg)
@@ -61,6 +69,7 @@ class ConversationHistoryManager:
             raise ValueError(msg)
         self._compact_every = compact_every
         self._keep_recent = keep_recent
+        self._in_steps = in_steps
         self._log = get_logger("history")
 
     @property
@@ -70,6 +79,21 @@ class ConversationHistoryManager:
     @property
     def keep_recent(self) -> int:
         return self._keep_recent
+
+    def boundary(self, conversation: Conversation) -> int:
+        """The index of the first message that stands verbatim in the next prompt.
+
+        Past ``conversation.compacted_up_to`` it means that a summary is due first.
+        """
+        turn_count = conversation.turn_count
+        if turn_count <= self._compact_every:
+            return 0
+        latest = turn_count - self._keep_recent
+        covered = conversation.compacted_up_to
+        # ``covered`` past ``latest``: messages were taken out of the chat since the summary.
+        if self._in_steps and turn_count - covered <= self._compact_every:
+            return min(covered, latest)
+        return latest
 
     def manage(
         self,
@@ -91,12 +115,10 @@ class ConversationHistoryManager:
         Returns:
             The messages the runtime should feed into the next prompt.
         """
-        turn_count = conversation.turn_count
-        if turn_count <= self._compact_every:
+        if conversation.turn_count <= self._compact_every:
             return list(conversation.messages)
 
-        # The boundary is "everything older than the last keep_recent turns".
-        boundary = turn_count - self._keep_recent
+        boundary = self.boundary(conversation)
 
         # Range we need to summarise: from where we last stopped, up to
         # ``boundary`` (exclusive). If we've already covered this range,

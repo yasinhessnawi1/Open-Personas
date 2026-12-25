@@ -61,6 +61,7 @@ from persona.tools.mcp.client import disconnect_all
 from persona.tools.mcp.mirror import load_mirror_catalog
 from persona_runtime.agentic.loop import AgenticLoop
 from persona_runtime.agentic.pruner import ToolResultPruner
+from persona_runtime.cache_friendly import CacheFriendlyPromptSettings
 from persona_runtime.errors import TierNotConfiguredError as RegistryTierNotConfiguredError
 from persona_runtime.loop import ConversationLoop
 from persona_runtime.prompt import PromptBuilder
@@ -2342,6 +2343,7 @@ class RuntimeFactory:
         from persona_api.services.worker_gate import SCHEDULED_TASK_WORK
 
         parts = self._recall_parts(persona_id)
+        cache_friendly = CacheFriendlyPromptSettings().enabled
 
         recognizer, amendment_interpreter, steering_interpreter, reschedule_interpreter = (
             self._build_task_origination()
@@ -2352,7 +2354,7 @@ class RuntimeFactory:
             skill_scanner=scanner,
             skill_injector=self._build_skill_injector(),
             scanned_skills=scanned,  # type: ignore[arg-type]
-            history_manager=ConversationHistoryManager(),
+            history_manager=ConversationHistoryManager(in_steps=cache_friendly),
             prompt_builder=PromptBuilder(),
             # Spec P9 (P9-D-1): the deliberate surface→tier policy — chat
             # resolves frontier every turn (pin still honored at the loop's
@@ -2442,6 +2444,7 @@ class RuntimeFactory:
             # promise background work; ``None`` when the check is off (confirm as before).
             background_work_gate=self._worker_gate(SCHEDULED_TASK_WORK),
             second_search_interpreter=self._build_second_search_interpreter(),
+            cache_friendly_prompt=cache_friendly,
             # Last: it opens the persona's connections, which the loop closes. Nothing that
             # could still fail comes after it.
             toolbox=await self._build_toolbox(  # type: ignore[arg-type]
