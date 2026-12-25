@@ -36,6 +36,7 @@ def _server(name: str) -> dict[str, Any]:
         "oauth_provider": "mcp-native",
         "oauth_client_id": "cid",
         "refresh_token": "refresh",
+        "refresh_token_encrypted": "stored refresh",
         "access_token_expires_at": datetime.now(UTC) + timedelta(seconds=5),
     }
 

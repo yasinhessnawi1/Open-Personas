@@ -295,7 +295,11 @@ async def reauthenticate_server(
         return None
     except MCPOAuthError:
         _log.warning("mcp oauth reauth failed; dropping server to not-connected")
-        mcp_store.clear_oauth_tokens(rls_engine=rls_engine, server_id=server_id)
+        mcp_store.clear_oauth_tokens(
+            rls_engine=rls_engine,
+            server_id=server_id,
+            refused_refresh_token_encrypted=str(ctx["refresh_token_encrypted"]),
+        )
         return None
     _persist_tokens(
         rls_engine=rls_engine,
@@ -328,7 +332,11 @@ async def _refresh_one(*, rls_engine: Engine, config: APIConfig, server: dict[st
         # Fail-closed: the server refused the refresh token, so it is spent or revoked →
         # drop to not-connected so the user re-authorizes (never a silent stale token).
         _log.warning("mcp oauth refresh failed; dropping server to not-connected")
-        mcp_store.clear_oauth_tokens(rls_engine=rls_engine, server_id=server_id)
+        mcp_store.clear_oauth_tokens(
+            rls_engine=rls_engine,
+            server_id=server_id,
+            refused_refresh_token_encrypted=str(server["refresh_token_encrypted"]),
+        )
         return
     _persist_tokens(
         rls_engine=rls_engine,
