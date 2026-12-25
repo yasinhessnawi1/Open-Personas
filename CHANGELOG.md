@@ -685,6 +685,8 @@ Per-spec entries are added by the close-out phase of each spec.
   versions in the order they were saved. If an update finds one, it stops before
   changing anything and names the command; on the community edition it names a
   command that works without the app running.
+- **A yearly routine runs once a year (R9-471).** "Every year on 14 March" ran on the 14th of
+  every month, and each run was charged. The calendar showed the same wrong days.
 - **Rolling a memory back follows the same rules as changing it.** A rollback skipped
   the checks every other change goes through, so a persona could undo a fact without
   the confidence and reason a change of its own needs.
