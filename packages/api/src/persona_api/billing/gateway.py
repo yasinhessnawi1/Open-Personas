@@ -29,6 +29,7 @@ __all__ = [
     "OffSessionAuthenticationRequiredError",
     "OffSessionChargeFailedError",
     "StripeGateway",
+    "list_live_subscriptions",
 ]
 
 _log = get_logger("api.billing.gateway")
@@ -99,6 +100,29 @@ def _invoice_payment_intent_id(invoice: Any) -> str | None:  # noqa: ANN401 (a S
         if isinstance(pi_id, str) and pi_id:
             return pi_id
     return None
+
+
+def list_live_subscriptions(
+    client: stripe.StripeClient | Any,  # noqa: ANN401
+    *,
+    customer_id: str,
+) -> list[Any]:
+    """The customer's Stripe subscriptions that have not ended.
+
+    Lists every status (``status="all"``) and drops only the ended ones, the same rule the
+    account eraser uses, so ``past_due``, ``unpaid``, ``paused`` and ``incomplete`` all
+    count. Any SDK error propagates.
+    """
+    from persona_api.services.subscription_service import (  # noqa: PLC0415
+        ENDED_SUBSCRIPTION_STATUSES,
+    )
+
+    listed = client.subscriptions.list(
+        params={"customer": customer_id, "status": "all", "limit": 100}
+    )
+    return [
+        sub for sub in listed.auto_paging_iter() if sub.status not in ENDED_SUBSCRIPTION_STATUSES
+    ]
 
 
 class StripeGateway:
@@ -290,23 +314,10 @@ class StripeGateway:
 
         Stripe, not the stored row, is the authority on whether a subscribe checkout
         would bill alongside an existing subscription: the row lags the webhooks and can
-        go stale. Lists every status (``status="all"``) and drops only the ended ones,
-        the same rule the account eraser uses, so ``past_due``, ``unpaid``, ``paused``
-        and ``incomplete`` all count. Any SDK error propagates; the route turns it into
-        its 502 and opens no checkout.
+        go stale. Any SDK error propagates; the route turns it into its 502 and opens no
+        checkout.
         """
-        from persona_api.services.subscription_service import (  # noqa: PLC0415
-            ENDED_SUBSCRIPTION_STATUSES,
-        )
-
-        listed = self._client.subscriptions.list(
-            params={"customer": customer_id, "status": "all", "limit": 100}
-        )
-        return [
-            sub.id
-            for sub in listed.auto_paging_iter()
-            if sub.status not in ENDED_SUBSCRIPTION_STATUSES
-        ]
+        return [sub.id for sub in list_live_subscriptions(self._client, customer_id=customer_id)]
 
     def create_portal_session(self, *, customer_id: str, return_url: str) -> str:
         """A Stripe billing-portal session; return its url (Spec M4, T2b).

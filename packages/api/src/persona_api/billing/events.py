@@ -45,8 +45,9 @@ class WebhookContext:
     admin_engine: Engine
     credits_policy: CreditsPolicy
     config: APIConfig
-    # R9-284 T9 (review M4): the Stripe client, to cancel a subscription made for an erased
-    # account's Customer. ``None`` where a caller has none (it then only skips that guard).
+    # The Stripe client: a subscription event stores what Stripe says now (R9-395), and a
+    # subscription made for an erased account's Customer is cancelled (R9-284 T9, review M4).
+    # ``None`` where a caller has none: that guard is skipped, a subscription event raises.
     stripe_client: Any = None
 
 

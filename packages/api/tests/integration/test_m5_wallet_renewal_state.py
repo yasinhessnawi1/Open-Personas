@@ -2,15 +2,15 @@
 
 Both are EXPOSE-ONLY (D-M5-27): ``current_period_end`` / ``cancel_at_period_end`` /
 ``status`` are already columns that the Stripe webhook already writes
-(``customer.subscription.updated`` → ``upsert_subscription``; ``invoice.payment_failed``
-→ ``mark_past_due``). Nothing new is persisted and no webhook changed — the data was
-simply unreadable, so a paying customer could not be told when their plan renews, and a
-``past_due`` customer was never told their payment failed (§1c.10, §1c.14).
+(``subscription_service.store_subscription_state``). Nothing new is persisted and no
+webhook changed: the data was simply unreadable, so a paying customer could not be told
+when their plan renews, and a ``past_due`` customer was never told their payment failed
+(§1c.10, §1c.14).
 
 These tests drive the REAL columns through the REAL route. The ``past_due`` case is
-written to go through ``mark_past_due`` — the actual function the webhook handler calls
-— rather than hand-setting the column, so a change that stops the webhook writing the
-status fails here (the A4/V8 real-trigger rule).
+written to go through ``store_subscription_state``, the actual function the webhook
+handler calls, rather than hand-setting the column, so a change that stops the webhook
+writing the status fails here (the A4/V8 real-trigger rule).
 
 Own file rather than edits to ``test_m4_wallet_surface.py``: M4's suite guards M4's
 contract, and it should keep failing for M4 reasons only.
@@ -186,7 +186,7 @@ def test_cancelling_subscription_is_visible_before_it_lapses(
 def test_a_stale_paid_plan_without_an_id_is_not_a_live_subscription(
     tmp_path: Path, migrated_engine: Engine
 ) -> None:
-    """R9-349: a late subscription.updated after mark_canceled leaves plus/active, no id.
+    """R9-349: a row that says plus/active with no id (webhooks once wrote that).
 
     The Billing page must not read that as a subscription: it would hide every plan
     button and send the user to a portal with nothing to manage.
@@ -211,8 +211,8 @@ def test_past_due_reaches_the_wallet_through_the_real_webhook_write(
 ) -> None:
     """B6 + D-M5-14: the silent failure this closes.
 
-    Drives ``subscription_service.mark_past_due`` — the function the
-    ``invoice.payment_failed`` handler actually calls — rather than hand-setting the
+    Drives ``subscription_service.store_subscription_state``, the function the
+    ``invoice.payment_failed`` handler actually calls, rather than hand-setting the
     column, so this fails if the webhook path stops writing the status. Without the
     exposure a Pro user whose card expires is moved to ``past_due``, their allowance
     quietly stops renewing, and the app never says why they are running dry.
@@ -227,7 +227,19 @@ def test_past_due_reaches_the_wallet_through_the_real_webhook_write(
         assert c.get("/v1/me/wallet", headers=_auth(uid)).json()["subscription_status"] == "active"
 
         # The real webhook-handler call site.
-        subscription_service.mark_past_due(su, user_id=uid)
+        row = subscription_service.get_subscription(su, user_id=uid)
+        assert row is not None
+        assert subscription_service.store_subscription_state(
+            su,
+            user_id=uid,
+            expected_updated_at=row["updated_at"],
+            plan_code="pro",
+            status="past_due",
+            stripe_subscription_id="sub_1",
+            current_period_start=None,
+            current_period_end=None,
+            cancel_at_period_end=False,
+        )
 
         body = c.get("/v1/me/wallet", headers=_auth(uid)).json()
         assert body["subscription_status"] == "past_due"
