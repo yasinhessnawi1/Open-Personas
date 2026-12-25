@@ -579,7 +579,7 @@ class TestGetDocumentText:
         )
         [injection] = context.whole_inject_docs
         assert "could not be read (unreadable)" in injection.full_text
-        assert "ask them to upload it again" in injection.full_text
+        assert "has to upload it again" in injection.full_text
 
     def test_staged_temp_files_are_always_removed(
         self, sandbox_root: Path, document_store: DocumentStore, monkeypatch: pytest.MonkeyPatch

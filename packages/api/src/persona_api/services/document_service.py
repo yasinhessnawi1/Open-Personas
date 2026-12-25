@@ -434,7 +434,7 @@ def build_document_context(
                 text = (
                     f"[This document could not be read "
                     f"({exc.context.get('reason', 'unknown')}), so its text is not "
-                    f"included. Tell the user and ask them to upload it again.]"
+                    f"included. The user has to upload it again.]"
                 )
             if text:
                 whole_inject.append(
