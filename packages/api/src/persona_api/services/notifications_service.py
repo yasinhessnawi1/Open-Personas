@@ -106,8 +106,10 @@ def create_notification(
             params=params or {},
         )
         .on_conflict_do_nothing(constraint="uq_notifications_owner_kind_ref")
+        # The returned row says whether it is new: ``rowcount`` is -1 after an INSERT.
+        .returning(notifications_t.c.id)
     )
-    return conn.execute(stmt).rowcount == 1
+    return conn.execute(stmt).scalar_one_or_none() is not None
 
 
 def upsert_coalesced_notification(

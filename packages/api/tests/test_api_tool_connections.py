@@ -233,7 +233,8 @@ def test_a_run_and_an_approved_action_close_theirs_too(app: _App) -> None:
     assert app.in_the_app(a_run_that_is_over) == 1
     assert app.left_open() == (0, 0, 0)
     assert app.in_the_app(an_approved_action) == "ping!"
-    assert app.left_open() == (0, 0, 0)
+    # Closed in the background, so that a stop cannot lose what the action did.
+    assert _until(lambda: app.left_open() == (0, 0, 0)), app.left_open()
     assert app.server.open_sessions == set()
 
 

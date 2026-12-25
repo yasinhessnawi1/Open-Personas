@@ -45,7 +45,7 @@ class PostgresReceivedEmailStore:
     def take(self, mail: OpenEmail, *, now: datetime) -> bool:
         """Write the mail down; ``False`` when it was written down before."""
         with self._owner_scope(mail.owner_id), self._rls.begin() as conn:
-            result = conn.execute(
+            taken = conn.execute(
                 pg_insert(received_t)
                 .values(
                     owner_id=mail.owner_id,
@@ -56,8 +56,10 @@ class PostgresReceivedEmailStore:
                     subject=mail.subject.replace("\x00", ""),
                 )
                 .on_conflict_do_nothing(index_elements=["owner_id", "message_key"])
-            )
-            return result.rowcount == 1
+                # The returned row says whether it is new: ``rowcount`` is -1 after an INSERT.
+                .returning(received_t.c.message_key)
+            ).scalar_one_or_none()
+            return taken is not None
 
     def finish(self, *, owner_id: str, message_key: str) -> None:
         """Close the mail: nothing more will be sent for it, so its address and subject go."""

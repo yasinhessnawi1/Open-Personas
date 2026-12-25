@@ -38,11 +38,14 @@ def ledger(pg_engine: Engine) -> Engine:
 
 
 def _set_balance(engine: Engine, balance: int) -> None:
+    """Dated this month, or the monthly refresh of the free plan replaces it."""
     with engine.begin() as conn:
         conn.execute(
             text(
-                "INSERT INTO credits (user_id, balance) VALUES (:u, :b) "
-                "ON CONFLICT (user_id) DO UPDATE SET balance = :b"
+                "INSERT INTO credits (user_id, balance, allowance_period) "
+                "VALUES (:u, :b, to_char((now() AT TIME ZONE 'UTC'), 'YYYY-MM')) "
+                "ON CONFLICT (user_id) DO UPDATE SET balance = EXCLUDED.balance, "
+                "allowance_period = EXCLUDED.allowance_period"
             ),
             {"u": _USER, "b": balance},
         )
