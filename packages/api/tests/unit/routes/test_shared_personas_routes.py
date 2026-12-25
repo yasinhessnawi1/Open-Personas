@@ -88,6 +88,9 @@ def on(monkeypatch: pytest.MonkeyPatch) -> tuple[TestClient, dict[str, MagicMock
         calls[name] = MagicMock(return_value=None)
         monkeypatch.setattr(service, name, calls[name])
     calls["accept_invite"].return_value = _PID
+    calls["look_at_invite"].return_value = service.PersonaInvitePreview(
+        persona_name="A", persona_role="r", shared_by="Ada", already_joined=False
+    )
     return _client(shared_personas_enabled=True), calls
 
 

@@ -549,18 +549,15 @@ def shared(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> type[_Shared]:
 _SAVE = {"conversation_id": "c", "turn_id": "t", "message": "m", "reply": "r"}
 
 
-def test_without_sharing_the_list_is_what_it_was(client: TestClient) -> None:
-    [persona] = _call(client, "list_personas")["structuredContent"]["personas"]
-    assert persona == {"id": "p1", "name": "u1", "role": "r", "share_id": None}
-
-
 def test_a_shared_persona_is_listed_with_the_members_id_and_the_share_id(
     shared: type[_Shared],  # noqa: ARG001
     client: TestClient,
 ) -> None:
-    own, copy = _call(client, "list_personas", user="u2")["structuredContent"]["personas"]
-    assert own["share_id"] is None
+    answer = _call(client, "list_personas", user="u2")
+    own, copy = answer["structuredContent"]["personas"]
+    assert own == {"id": "p1", "name": "u2", "role": "r"}, "left out, not null"
     assert (copy["id"], copy["share_id"]) == ("copy_u2", "share_1")
+    assert "null" not in answer["content"][0]["text"]
 
 
 def test_every_turn_asks_whether_the_sharing_still_stands(

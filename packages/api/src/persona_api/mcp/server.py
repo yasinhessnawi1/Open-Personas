@@ -42,7 +42,7 @@ from persona.errors import (
     SigningKeysUnavailableError,
 )
 from persona.logging import get_logger
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SerializerFunctionWrapHandler, model_serializer
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
@@ -161,9 +161,14 @@ class PersonaInfo(BaseModel):
     role: str
     share_id: str | None = Field(
         default=None,
-        description="Set for a shared persona: the same for its owner and everyone it is "
+        description="Only there for a shared persona: the same for its owner and everyone it is "
         "shared with, while id is each person's own.",
     )
+
+    @model_serializer(mode="wrap")
+    def _without_an_empty_share_id(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """Left out instead of null: pages made before sharing read this list."""
+        return {k: v for k, v in handler(self).items() if k != "share_id" or v is not None}
 
 
 class PersonaList(BaseModel):

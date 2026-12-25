@@ -477,7 +477,7 @@ def test_the_same_share_id_for_everyone_and_an_id_of_their_own(world: World) -> 
     found = {}
     for user in (OWNER, ANN, BEN):
         listed = world.tool(user, "list_personas")["structuredContent"]["personas"]
-        [found[user]] = [p for p in listed if p["share_id"]]
+        [found[user]] = [p for p in listed if "share_id" in p]
         assert set(found[user]) == {"id", "name", "role", "share_id"}
     assert len({p["share_id"] for p in found.values()}) == 1
     assert {u: p["id"] for u, p in found.items()} == {OWNER: SOURCE, **world.copies}

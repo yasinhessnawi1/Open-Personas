@@ -8,37 +8,48 @@ fails here until somebody decides what it does with a copy.
 
 from __future__ import annotations
 
-from collections.abc import Iterator  # noqa: TC003 - a fixture annotation
-from pathlib import Path  # noqa: TC003 - a fixture annotation
-from typing import Any
+import sys
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+from unittest.mock import MagicMock
 
 import pytest
-from _erase_seed import OWNER, PERSONA, SIBLING, Seeded, SeedTemplates, legacy_edition
 from fastapi.testclient import TestClient
 from persona.auth import AuthenticatedUser
 from persona_api.app import create_app
 from persona_api.config import APIConfig
+from persona_api.editions.credits_policy import UnlimitedCreditsPolicy
 from persona_api.middleware.rate_limit import InMemoryRateLimitStore, RateLimiter
-from sqlalchemy import text
+from persona_api.services import shared_persona_service as service
+
+sys.path.insert(0, str(Path(__file__).parents[1] / "services"))
+from _shared_seed import MEMBER, OWNER, PERSONA, make_engine, run  # noqa: E402
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+    from sqlalchemy import Engine
 
 _P = "/v1/personas/{persona_id}"
 _A = "/v1/autonomy/personas/{persona_id}"
 _YAML = "schema_version: '1.0'\nidentity: {name: Mine, role: r, background: b}\n"
 _FILE = {"file": ("a.png", b"\x89PNG\r\n\x1a\n", "image/png")}
+_NOBODY = "persona_" + "9" * 32
+_SIGNED_IN = {"Authorization": f"Bearer {MEMBER}"}
 
 #: What each route is sent, so that nothing but the persona can be the reason for a refusal.
 _REFUSED: dict[tuple[str, str], dict[str, Any]] = {
     ("GET", _P): {},
     ("PATCH", _P): {"json": {"yaml": _YAML}},
-    ("PATCH", f"{_P}/consent"): {"json": {"consent": True}},
-    ("POST", f"{_P}/tools"): {"json": {"tool": "web_search"}},
+    ("PATCH", f"{_P}/consent"): {"json": {"granted": True}},
+    ("POST", f"{_P}/tools"): {"json": {"tool_name": "web_search"}},
     ("GET", f"{_P}/memories"): {},
     ("GET", f"{_P}/specialities"): {},
     ("POST", f"{_P}/skills/some_skill/consent"): {"json": {"granted": True}},
     ("POST", f"{_P}/avatar/regenerate"): {},
     ("POST", f"{_P}/hologram"): {},
     ("GET", f"{_P}/artifacts"): {},
-    ("GET", f"{_P}/artifacts/uploads/a.png"): {},
+    ("DELETE", f"{_P}/artifacts/uploads/a.png"): {},
     ("POST", f"{_P}/uploads"): {"files": _FILE},
     ("GET", f"{_P}/uploads/a.png"): {},
     ("POST", f"{_P}/imagegen"): {"json": {"prompt": "a map"}},
@@ -49,35 +60,56 @@ _REFUSED: dict[tuple[str, str], dict[str, Any]] = {
     ("GET", f"{_P}/mcp-connections"): {},
     ("PUT", f"{_P}/mcp-servers/some_server"): {},
     ("DELETE", f"{_P}/mcp-servers/some_server"): {},
-    ("POST", f"{_P}/adopted-apps"): {"json": {"name": "app"}},
+    ("POST", f"{_P}/adopted-apps"): {"json": {"catalog_name": "app"}},
     ("GET", f"{_A}/state"): {},
     ("POST", f"{_A}/suspend"): {},
     ("POST", f"{_A}/resume"): {},
     ("GET", f"{_A}/initiative"): {},
-    ("PUT", f"{_A}/initiative"): {"json": {"dial": "proactive"}},
+    ("PUT", f"{_A}/initiative"): {"json": {"dial": "propose_only"}},
+}
+
+#: Routes that take a persona's id in a query or a body instead.
+_ELSEWHERE = {
+    ("POST", "/v1/me/schedule"),  # refused, below
+    # Filters the caller's own schedules, and a copy can have none.
+    ("GET", "/v1/me/schedule/occurrences"),
+    # What a member told a copy is theirs to read and to delete.
+    ("GET", "/v1/memory/episodic"),
+    ("GET", "/v1/memory/episodic/{gist_id}/members"),
+    ("DELETE", "/v1/memory/episodic/{chunk_id}"),
+    ("POST", "/v1/memory/nodes/{node_id}/forget"),
 }
 
 
-@pytest.fixture
-def seeded(tmp_path: Path, embedder: object, erase_templates: SeedTemplates) -> Iterator[Seeded]:
-    with legacy_edition(tmp_path, embedder, erase_templates) as legacy:  # type: ignore[arg-type]
-        with legacy.engine.begin() as conn:
-            conn.execute(
-                text("UPDATE personas SET shared_from = 'share_x', yaml = :y WHERE id = :p"),
-                {"p": PERSONA, "y": _YAML},
-            )
-            conn.execute(
-                text("UPDATE personas SET yaml = :y WHERE id = :p"), {"p": SIBLING, "y": _YAML}
-            )
-        yield legacy
+@pytest.fixture(scope="module")
+def engine(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Engine]:
+    found = make_engine(tmp_path_factory.mktemp("copy"))
+    run(
+        found,
+        "INSERT INTO user_mcp_servers (id, owner_id, name, url) "
+        "VALUES ('some_server', :o, 's', 'https://mcp.example.test')",
+        o=MEMBER,
+    )
+    yield found
+    found.dispose()
 
 
-@pytest.fixture
-def client(seeded: Seeded) -> TestClient:
+@pytest.fixture(scope="module")
+def copy_id(engine: Engine) -> str:
+    """A copy somebody really joined and can talk to."""
+    service.start_sharing(engine, owner_id=OWNER, persona_id=PERSONA, owner_name="Ada")
+    token = service.create_invite(engine, owner_id=OWNER, persona_id=PERSONA).token
+    return service.accept_invite(engine, token=token, user_id=MEMBER, member_name="Bo")
+
+
+@pytest.fixture(scope="module")
+def client(engine: Engine, tmp_path_factory: pytest.TempPathFactory) -> TestClient:
+    """The app with all a route asks for before it looks at the persona."""
     app = create_app(
         APIConfig(
             database_url="postgresql+psycopg://super@localhost/persona_shell",
             app_database_url="postgresql+psycopg://persona_app@localhost/persona_shell",
+            voice_service_url="http://voice.invalid",
         )
     )
 
@@ -87,13 +119,12 @@ def client(seeded: Seeded) -> TestClient:
     state = app.state
     state.verify_token = _verify
     state.rate_limiter = RateLimiter(InMemoryRateLimitStore(), default_limit=1000)
-    state.rls_engine = state.platform_engine = seeded.engine
-    state.memory_backend = seeded.memory
-    state.audit_logger = seeded.audit
-    state.file_storage = seeded.storage
-    state.workspace_root = seeded.workspace_root
-    state.audit_root = seeded.audit_root
+    state.credits_policy = UnlimitedCreditsPolicy()
+    state.rls_engine = state.platform_engine = engine
+    state.workspace_root = state.audit_root = tmp_path_factory.mktemp("files")
     state.job_queue = state.in_process_worker = None
+    state.embedder = state.memory_backend = state.audit_logger = MagicMock()
+    state.file_storage = state.build_agentic_loop = MagicMock()
     return TestClient(app, raise_server_exceptions=False)
 
 
@@ -118,15 +149,53 @@ def test_every_route_that_names_a_persona_is_decided(client: TestClient) -> None
     assert found - sharing - {("DELETE", _P)} == {(m, _template(p)) for m, p in _REFUSED}
 
 
+def _takes_a_persona_id(schemas: dict[str, Any], node: object, seen: frozenset[str]) -> bool:
+    if isinstance(node, list):
+        return any(_takes_a_persona_id(schemas, n, seen) for n in node)
+    if not isinstance(node, dict):
+        return False
+    name = str(node.get("$ref", "")).rpartition("/")[2]
+    if name and name not in seen:
+        return _takes_a_persona_id(schemas, schemas[name], seen | {name})
+    return "persona_id" in node.get("properties", {}) or _takes_a_persona_id(
+        schemas, list(node.values()), seen
+    )
+
+
+def test_every_route_that_takes_an_id_elsewhere_is_decided(client: TestClient) -> None:
+    app: Any = client.app
+    spec = app.openapi()
+    schemas = spec["components"]["schemas"]
+    found = {
+        (method.upper(), path)
+        for path, operations in spec["paths"].items()
+        for method, operation in operations.items()
+        if ("query", "persona_id")
+        in [(p["in"], p["name"]) for p in operation.get("parameters", [])]
+        or _takes_a_persona_id(schemas, operation.get("requestBody"), frozenset())
+    }
+    assert found == _ELSEWHERE
+
+
 @pytest.mark.parametrize(("method", "path"), _REFUSED, ids=lambda v: str(v))
-def test_a_copy_is_a_404(client: TestClient, method: str, path: str) -> None:
-    sent = _REFUSED[method, path]
-    headers = {"Authorization": f"Bearer {OWNER}"}
-
+def test_a_copy_is_a_404(client: TestClient, copy_id: str, method: str, path: str) -> None:
     def ask(persona_id: str) -> Any:  # noqa: ANN401
-        return client.request(method, path.format(persona_id=persona_id), headers=headers, **sent)
+        url = path.format(persona_id=persona_id)
+        return client.request(method, url, headers=_SIGNED_IN, **_REFUSED[method, path])
 
-    refused = ask(PERSONA)
-    nobodys = ask("persona_" + "9" * 32)
+    refused, nobodys = ask(copy_id), ask(_NOBODY)
     assert refused.status_code == 404, refused.text  # noqa: PLR2004
-    assert refused.text.replace(PERSONA, "") == nobodys.text.replace("persona_" + "9" * 32, "")
+    assert "persona not found" in refused.text, "refused for being a copy, not for anything else"
+    assert refused.text.replace(copy_id, "") == nobodys.text.replace(_NOBODY, "")
+
+
+def test_nothing_can_be_scheduled_for_a_copy(client: TestClient, copy_id: str) -> None:
+    body = {
+        "one_time_at": "2999-01-01T09:00:00Z",
+        "timezone": "UTC",
+        "persona_id": copy_id,
+        "subject": "s",
+        "idempotency_key": "k" * 8,
+    }
+    refused = client.post("/v1/me/schedule", json=body, headers=_SIGNED_IN)
+    assert (refused.status_code, refused.json()["detail"]) == (404, "executor persona not found")

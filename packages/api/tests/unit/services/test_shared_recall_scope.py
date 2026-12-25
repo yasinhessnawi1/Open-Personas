@@ -151,7 +151,7 @@ def test_a_new_definition_replaces_the_old_one_and_nothing_else(seeded: Seeded) 
     take_over(_document("I keep bees.", "I sail."))
     take_over(_document("I sail.", background="Knows the forest."))
     now = stored(COPY)
-    assert now["self_facts"] == {"I sail."}
+    assert now["self_facts"] == {"self_fact: I sail."}
     assert now["worldview"] == set()
     assert "forest" in " ".join(now["identity"])
     assert "harbour" not in " ".join(now["identity"])

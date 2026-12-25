@@ -252,7 +252,7 @@ def _chunks(engine: Engine, persona_id: str) -> list[str]:
 def test_each_person_lists_only_their_own_personas(client: TestClient) -> None:
     for user in ("alice", "bob"):
         listed = _call(client, user, "list_personas")["structuredContent"]["personas"]
-        assert listed == [{"id": f"p_{user}", "name": "Astrid", "role": "guide", "share_id": None}]
+        assert listed == [{"id": f"p_{user}", "name": "Astrid", "role": "guide"}]
 
 
 def test_a_saved_turn_comes_back_in_the_next_one(client: TestClient) -> None:

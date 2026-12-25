@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from typing import TYPE_CHECKING
 
 import yaml
 from persona.errors import PersonaError
@@ -21,6 +22,9 @@ from persona.schema.safety import ensure_safety_constraint
 from pydantic import BaseModel, ConfigDict
 
 from persona_api.yaml_reader import read_yaml
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 __all__ = [
     "NOT_INDEXED",
@@ -33,7 +37,7 @@ __all__ = [
 #: The revision of a copy whose definition has not been taken over yet. Matches no fingerprint.
 NOT_INDEXED = ""
 
-_SHARED = {
+_SHARED: Mapping[str, bool | Mapping[str, bool]] = {
     "schema_version": True,
     "identity": {
         "name": True,
