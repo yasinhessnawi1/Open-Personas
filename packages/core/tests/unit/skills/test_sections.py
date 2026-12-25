@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import subprocess
+import sys
 from typing import TYPE_CHECKING
 
 import pytest
@@ -317,6 +318,25 @@ def test_a_fetched_skills_sections_travel_with_it_under_one_hash(tmp_path: Path)
 def test_the_map_is_the_list_under_its_heading_only() -> None:
     assert mapped_section_names(_BODY) == ("rubric",)
     assert mapped_section_names("- `rubric`: no heading") == ()
+
+
+def test_a_map_entry_and_its_heading_are_each_one_line() -> None:
+    assert mapped_section_names("## Sections\n\n-\n\n`rubric`: not an entry") == ()
+    assert mapped_section_names("##\n\nSections\n\n- `rubric`: no heading") == ()
+    assert mapped_section_names("##  Sections \t\n\n\n \t-\t `rubric`: when") == ("rubric",)
+
+
+def test_a_front_page_of_blank_lines_or_spaces_does_not_hang_the_reader() -> None:
+    """A skill from outside is untrusted. In a process of its own, because a pattern that
+    rescans the blank lines would run for hours and cannot be interrupted."""
+    code = """
+from persona.skills.sections import mapped_section_names as names
+n = 1_000_000
+for blank in ("\\n", " ", "\\t", " \\n", "#\\n", "-\\n", "- `"):
+    for start in ("", "##", "## ", "## Sections", "## Sections\\n", "## Sections\\n-"):
+        names(start + blank * n + "x")
+"""
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=90)
 
 
 def test_a_map_and_its_files_that_disagree_are_reported(tmp_path: Path) -> None:

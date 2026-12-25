@@ -59,9 +59,11 @@ _MAX_SECTION_BYTES = 64 * 1024
 # Section bodies are at most 64 KiB, so the cache holds at most 4 MiB.
 _BODY_CACHE_SIZE = 64
 
-_MAP_HEADING = re.compile(r"^##\s+Sections\s*$", re.MULTILINE)
+# Blanks are ``[ \t]`` and never ``\s``, which also matches line ends: each blank line would
+# then start a new scan over all the others, and one fetched file could take hours.
+_MAP_HEADING = re.compile(r"^##[ \t]+Sections[ \t]*$", re.MULTILINE)
 _NEXT_HEADING = re.compile(r"^#{1,2}\s", re.MULTILINE)
-_MAP_ENTRY = re.compile(r"^\s*[-*]\s+`([^`\n]+)`", re.MULTILINE)
+_MAP_ENTRY = re.compile(r"^[ \t]*[-*][ \t]+`([^`\n]+)`", re.MULTILINE)
 
 
 def list_sections(skill_dir: Path) -> tuple[SkillSection, ...]:
