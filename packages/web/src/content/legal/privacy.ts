@@ -143,12 +143,17 @@ Memory search runs on our own servers. The models that find relevant memories, a
 - **Messaging and email you connect**: Telegram, Discord and Slack get the messages a persona sends there and send us the messages you write there, under their own terms. For the email channel, Postmark carries the emails in both directions. For SMS and WhatsApp, Twilio carries the messages in both directions, and WhatsApp gets its messages under its own terms.
 - **Web search**: when a persona searches the web, the search words it chose go to Tavily.
 - **Web pages**: when a persona reads a web page, our server fetches that page from its website.
+- **Exchange rates**: when a persona converts money, our server asks Frankfurter (frankfurter.dev) for the rate. It gets only the two currencies, nothing about you.
 - **Running code**: when a persona runs code, the code and the files it needs go to E2B.
 - **Pictures**: when a persona makes a picture for you, what the picture should show and the persona's visual style go through OpenRouter to a picture model from OpenAI. If that model is not available, they go to Cloudflare Workers AI instead.
 - **Tools you add**: if you connect a tool or server, it gets what the persona sends it. For example, if you connect GitHub (you sign in to GitHub to allow it), GitHub gets the requests the persona makes there.
 - **Claude**: if you use a persona in Claude, Anthropic gets the persona and what it remembers, under your own Claude account (see "Using a persona in Claude").
 
-**Loaded by your browser.** When you open a PDF in the app, your browser loads the PDF viewer from unpkg.com, which sees your IP address.
+**Loaded by your browser.** Your browser gets some things straight from other websites, and each of them sees your IP address:
+
+- the PDF viewer from unpkg.com, when you open a PDF;
+- the text editor from cdn.jsdelivr.net, when you edit a persona as raw YAML;
+- a picture from another website, when a reply or a file shows one.
 
 **Others.** We share data with authorities only when the law requires it. If the business is sold or merged, your data would move with it under this policy, and we would tell you first.`,
     },
