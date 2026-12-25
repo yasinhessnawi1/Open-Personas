@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Literal
 
 import yaml
 from persona.audit import AuditLogger, JSONLAuditLogger
-from persona.errors import PersonaError, PersonaNotFoundError
+from persona.errors import ChainConflictError, PersonaError, PersonaNotFoundError
 from persona.language_capability import serviceability_warning
 from persona.logging import get_logger
 from persona.registry import PersonaRegistry
@@ -347,6 +347,10 @@ def _remember_voice_by_provider(
     return remembered, remembered_yaml
 
 
+#: How many times one save indexes the memory while newer saves keep landing.
+_INDEX_ROUNDS = 5
+
+
 def _build_registry(
     engine: Engine,
     embedder: Embedder,
@@ -572,8 +576,51 @@ def update_persona(
         if written is None:
             raise PersonaNotFoundError("persona not found", context={"id": persona_id})
     registry = _build_registry(rls_engine, embedder, audit_root, memory_backend, audit_logger)
-    registry.load_persona(persona)
+    _index_saved_text(rls_engine, registry, persona, persona_id=persona_id, owner_id=owner_id)
     return dict(written)
+
+
+def _index_saved_text(
+    rls_engine: Engine,
+    registry: PersonaRegistry,
+    persona: Persona,
+    *,
+    persona_id: str,
+    owner_id: str,
+) -> None:
+    """Index a saved persona, and again while a newer save's text is the stored one (R9-390).
+
+    The index runs after the row's lock is released, so of two saves at once the older text can
+    be indexed last, which would retire what the newer one added. So the stored text is read
+    again afterwards: whoever finishes last sees the newest text and leaves the memory matching
+    it. Two saves with different texts can also keep moving the same chains under each other;
+    that ends here too, because the older one takes the newer text. Bounded, because each round
+    needs another save running at that moment.
+    """
+    for attempt in range(1, _INDEX_ROUNDS + 1):
+        settled = True
+        try:
+            registry.load_persona(persona)
+        except ChainConflictError:
+            if attempt == _INDEX_ROUNDS:
+                raise
+            settled = False
+        with rls_engine.begin() as conn:
+            stored = conn.execute(
+                select(personas_t.c.yaml).where(personas_t.c.id == persona_id)
+            ).scalar_one_or_none()
+        if stored is None:
+            return  # erased meanwhile
+        newest = load_persona_from_yaml(str(stored), persona_id=persona_id, owner_id=owner_id)
+        if settled and _authored_memory(newest) == _authored_memory(persona):
+            return
+        persona = newest
+    _LOG.warning("persona saves kept overtaking the memory index persona={pid}", pid=persona_id)
+
+
+def _authored_memory(persona: Persona) -> tuple[object, ...]:
+    """The parts of a persona's text that are kept in its memory stores and follow a save."""
+    return (persona.self_facts, persona.worldview, persona.episodic)
 
 
 def set_avatar_url(
@@ -635,14 +682,15 @@ def lock_persona_row(
     another grant lost one, and a grant racing a revoke wrote the revoked tool back.
 
     The lock is ``SELECT ... FOR NO KEY UPDATE`` on Postgres, where row level security still
-    scopes the read to the caller's rows. It is the lock the write itself takes: it excludes
-    another YAML writer and a delete, and not ``FOR KEY SHARE``, so a save and an insert of a
-    conversation, a task or a run of this persona never wait for each other (R9-364). On
-    SQLite, which renders no row lock and whose driver begins a transaction only at the
-    first write, ``BEGIN IMMEDIATE`` first, so this must be the transaction's first
-    statement there. The wait is bounded by the engine's ``statement_timeout`` on Postgres
-    and the driver's busy timeout on SQLite. Callers hold it across nothing but local YAML
-    work: no model, network call or user input runs inside the transaction.
+    scopes the read to the caller's rows: the lock the write itself takes, since no caller
+    changes the id or the owner. It holds off every other writer and a delete, but not the
+    insert of a conversation, a task or a run of this persona, which only needs the row to
+    stay (R9-364). On SQLite, which renders no row lock and whose driver begins a transaction
+    only at the first write, it is ``BEGIN IMMEDIATE`` first (as in
+    ``BudgetEnforcer._row_lock``), so this must be the transaction's first statement there.
+    The wait is bounded by the engine's ``statement_timeout`` on Postgres and the driver's
+    busy timeout on SQLite. Callers hold it across nothing but local YAML work: no model,
+    network call or user input runs inside the transaction.
 
     Returns ``None`` when there is no such row (or, with ``only_complete``, its create has
     not finished), and then holds no row lock.

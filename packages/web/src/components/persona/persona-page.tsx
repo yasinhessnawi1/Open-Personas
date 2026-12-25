@@ -247,11 +247,13 @@ export function PersonaPage({
       style={personaIdentityStyle({ id: personaId })}
       data-slot="persona-page"
     >
-      {/* sticky bar: back + the always-visible autosave status (kit) */}
-      <div className="sticky top-0 z-10 -mx-4 flex items-center gap-3 border-border border-b bg-background/90 px-4 py-2.5 backdrop-blur sm:-mx-6 sm:px-6">
+      {/* sticky bar: back + the always-visible autosave status (kit). Always tall
+          enough for the "Try again" button and a message of two lines, so a
+          failed save does not move the page. */}
+      <div className="sticky top-0 z-10 -mx-4 flex min-h-10.5 items-center gap-3 border-border border-b bg-background/90 px-4 py-1.5 backdrop-blur sm:-mx-6 sm:px-6">
         <Link
           href="/personas"
-          className="text-sm text-muted-foreground hover:text-foreground"
+          className="shrink-0 whitespace-nowrap text-sm text-muted-foreground hover:text-foreground"
         >
           ‹ {t("back")}
         </Link>
@@ -269,7 +271,7 @@ export function PersonaPage({
           <span
             aria-hidden="true"
             className={cn(
-              "size-1.5 rounded-full",
+              "size-1.5 shrink-0 rounded-full",
               status === "saved" && "bg-emerald-500",
               status === "saving" && "bg-amber-500",
               status === "error" && "bg-destructive",

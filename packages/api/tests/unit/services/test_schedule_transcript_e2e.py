@@ -81,7 +81,7 @@ _JUDGE_JSON = (
     '{"verdict": "standing", "goal": "check email inbox", '
     '"recurrence_rrule": "FREQ=MINUTELY;INTERVAL=15"}'
 )
-_AMEND_JSON = '{"amends": true, "one_time_at": "2027-07-07T09:30:00"}'
+_AMEND_JSON = '{"amends": true, "one_time_at": "2099-07-07T09:30:00"}'
 
 
 class _StubModelBackend:
@@ -251,7 +251,7 @@ async def test_the_live_transcript_now_runs_correctly_end_to_end(engine: Engine)
     from datetime import datetime
 
     fired_at = datetime.fromisoformat(str(schedule["one_time_at"])).astimezone(UTC)
-    assert fired_at == datetime(2027, 7, 7, 7, 30, tzinfo=UTC)  # 09:30 Oslo = 07:30Z (CEST)
+    assert fired_at == datetime(2099, 7, 7, 7, 30, tzinfo=UTC)  # 09:30 Oslo = 07:30Z (CEST)
     assert chat_backend.chat_stream_calls == 0  # the whole arc ran without one free turn
 
 

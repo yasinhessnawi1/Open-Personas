@@ -343,15 +343,15 @@ def test_a_claimed_resume_finishing_between_the_two_counts_still_leaves_the_repl
 
 
 def _job(engine: Engine, job_id: str, *, task_id: str, kind: str, state: str, key: str) -> None:
-    from persona.tasks import UserReply
+    from persona.tasks import ScheduledFire, UserReply
     from persona_api.db.models import jobs as jobs_t
     from persona_api.tasks.handler import TASK_LEG_JOB_TYPE
 
-    trigger = (
-        Revived(reason="you pressed Resume", revived_at=_NOW)
-        if kind == "revived"
-        else UserReply(reply="an earlier answer")
-    )
+    trigger = {
+        "revived": Revived(reason="you pressed Resume", revived_at=_NOW),
+        "scheduled_fire": ScheduledFire(schedule_id="s1", fire_time=_NOW),
+        "user_reply": UserReply(reply="an earlier answer"),
+    }[kind]
     payload = TaskLegPayload(task_id=task_id, predecessor_seq=0, trigger=trigger)
     with engine.begin() as conn:
         conn.execute(
@@ -398,6 +398,29 @@ def test_a_reply_retires_only_its_own_tasks_queued_resumes(engine: Engine) -> No
     assert _job_state(engine, "job-revived") == "succeeded"
     assert _job_state(engine, "job-other-task") == "queued"
     assert _job_state(engine, "job-other-kind") == "queued"
+
+
+@pytest.mark.parametrize(("state", "after"), [("queued", "succeeded"), ("running", "running")])
+def test_a_reply_is_not_absorbed_by_a_schedules_step_either(
+    engine: Engine, enqueued: list[str], state: str, after: str
+) -> None:
+    """R9-420: a routine's step can wait in the queue for days when there are no credits."""
+    from persona_api.services import task_control_service
+
+    task = _parked_on_its_question(engine)
+    _job(
+        engine,
+        "job-fire",
+        task_id="t1",
+        kind="scheduled_fire",
+        state=state,
+        key="task:t1:after:0",
+    )
+
+    task_control_service.reply_to_task(engine, _OWNER, task, "Grunerlokka, please.", now=_NOW)
+
+    assert _job_state(engine, "job-fire") == after
+    assert enqueued == ["task:t1:after:0:retry:1 user_reply"]
 
 
 def test_a_claimed_resume_at_a_retry_key_is_counted_too(

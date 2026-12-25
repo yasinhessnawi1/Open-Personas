@@ -170,6 +170,7 @@ describe("the verbs act on the task behind the line", () => {
       "task_1",
       "the 14th works",
     );
+    await waitFor(() => expect(screen.queryByRole("textbox")).toBeNull());
   });
 
   it("does not send an empty reply", async () => {

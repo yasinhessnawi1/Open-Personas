@@ -63,10 +63,11 @@ class _FakeExecutor:
     def __init__(self, artifacts: tuple[PersistedArtifact, ...] = ()) -> None:
         self.calls: list[tuple[str, dict]] = []
         self._artifacts = artifacts
+        self.answers = "sent"
 
     async def execute(self, tool_name: str, arguments: Mapping) -> ExecutedAction:
         self.calls.append((tool_name, dict(arguments)))
-        return ExecutedAction(summary="sent", artifacts=self._artifacts)
+        return ExecutedAction(summary=self.answers, artifacts=self._artifacts)
 
 
 class _FakeInterpreter:
@@ -113,6 +114,9 @@ class _FakeQueue:
 
     def count_live_attempts(self, **_: object) -> int:
         return 0
+
+    def bring_forward(self, **_: object) -> bool:
+        return False
 
     def enqueue(self, **kwargs: object) -> None:
         self.enqueued.append(kwargs)
@@ -287,6 +291,31 @@ async def test_approval_replays_exact_payload(migrated_engine: Engine, app_engin
     assert head is not None
     assert any("Approved + executed" in c for c in head.progress_conclusions)
     # Proposal consumed (the at-most-once terminal); the task resumed.
+    assert approvals.get_proposal("user_a", "p1").status is ProposalStatus.CONSUMED
+    assert len(queue.enqueued) == 1
+
+
+async def test_an_answer_postgres_refuses_still_leaves_the_record_that_it_ran(
+    migrated_engine: Engine, app_engine: Engine
+) -> None:
+    """R9-417: JSONB takes no NUL character, so a note holding this answer cannot be saved.
+
+    The action ran all the same: the task is told so in a plain sentence, the proposal is
+    used up, and the next step is queued.
+    """
+    _seed(migrated_engine, "user_a", "persona_a")
+    resolver, approvals, checkpoints, executor, _n, queue = _resolver(app_engine, _approve())
+    executor.answers = "sent\x00 with a stray byte"
+    _waiting_task(TaskStore(app_engine), owner="user_a", persona="persona_a", task_id="t1")
+    approvals.create_proposal(_proposal("user_a", "persona_a", "t1"))
+
+    outcome = await resolver.resolve("user_a", "p1", "yes send it", "telegram", now=_NOW)
+
+    assert (outcome.executed, outcome.resumed, len(executor.calls)) == (True, True, 1)
+    head = checkpoints.get_latest("user_a", "t1")
+    assert head is not None
+    assert head.progress_conclusions[-1].startswith("Approved + executed")
+    assert "`send_email`" in head.progress_conclusions[-1]
     assert approvals.get_proposal("user_a", "p1").status is ProposalStatus.CONSUMED
     assert len(queue.enqueued) == 1
 

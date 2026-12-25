@@ -27,6 +27,8 @@ const h = vi.hoisted(() => ({
   deleteSchedule: vi.fn(async () => undefined),
   applyReschedule: vi.fn(),
   previewReschedule: vi.fn(),
+  previewCreate: vi.fn(),
+  createSchedule: vi.fn(),
   confirm: vi.fn(async (_options: { title: string; tone?: string }) => true),
   notify: vi.fn(),
   refreshSidebar: vi.fn(),
@@ -37,11 +39,26 @@ const h = vi.hoisted(() => ({
   // where Clerk's real useAuth() returns a stable function).
   getToken: vi.fn(async () => "test-token"),
   search: "",
+  savedTimezone: null as string | null,
+  readProfile: vi.fn(),
 }));
 
 vi.mock("next/navigation", () => ({
   useSearchParams: () => new URLSearchParams(h.search),
 }));
+
+vi.mock("@/lib/api/use-api", () => {
+  const api = {
+    GET: async (path: string) => {
+      h.readProfile(path);
+      return {
+        data: { id: "u1", timezone: h.savedTimezone },
+        response: new Response(null, { status: 200 }),
+      };
+    },
+  };
+  return { useApi: () => api };
+});
 
 vi.mock("@/auth", () => ({
   useAuth: () => ({ getToken: h.getToken }),
@@ -64,6 +81,8 @@ vi.mock("@/lib/api/schedule-client", async (importOriginal) => {
     deleteSchedule: h.deleteSchedule,
     applyReschedule: h.applyReschedule,
     previewReschedule: h.previewReschedule,
+    previewCreate: h.previewCreate,
+    createSchedule: h.createSchedule,
   };
 });
 
@@ -120,6 +139,36 @@ describe("CalendarView: the way in from the command palette (R9-372)", () => {
     window.history.replaceState(null, "", "/");
   });
   const locked = () => document.querySelector('[data-slot="locked-executor"]');
+  const goTo = (href: string) => {
+    h.search = href.split("?")[1] ?? "";
+    window.history.replaceState(null, "", href);
+  };
+  /** Mara's form from the palette, confirmed; the answer waits for the returned call. */
+  async function confirmForMara() {
+    h.previewCreate.mockResolvedValue({
+      human_terms: "every day at 09:00",
+      timezone: "Europe/Oslo",
+      next_fire: inTwoDays(),
+      quiet_hours_offer: null,
+    });
+    let answer: () => void = () => {};
+    h.createSchedule.mockReturnValue(
+      new Promise<void>((resolve) => {
+        answer = resolve;
+      }),
+    );
+    h.refreshSidebar.mockReset();
+    goTo("/schedule?new=mara");
+    const view = render(page());
+    fireEvent.change(
+      await screen.findByLabelText(messages.schedule.create.subjectLabel),
+      { target: { value: "send me a morning brief" } },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm" }));
+    await waitFor(() => expect(h.createSchedule).toHaveBeenCalled());
+    return { view, answer: () => answer() };
+  }
 
   it("opens the create dialog for the persona in the address, and closes it for good", async () => {
     h.search = "new=astrid";
@@ -134,6 +183,43 @@ describe("CalendarView: the way in from the command palette (R9-372)", () => {
     expect(locked()).toBeNull();
   });
 
+  it("closes the form and clears the address when the routine is made", async () => {
+    const { view, answer } = await confirmForMara();
+
+    answer();
+
+    await waitFor(() => expect(window.location.search).toBe(""));
+    expect(window.location.pathname).toBe("/schedule");
+    h.search = "";
+    view.rerender(page());
+    expect(locked()).toBeNull();
+  });
+
+  it("leaves a person who went to a chat meanwhile where they are", async () => {
+    const { view, answer } = await confirmForMara();
+    goTo("/chat/c1");
+    view.unmount();
+
+    answer();
+
+    // The last thing the answer does, so the address was looked at before.
+    await waitFor(() => expect(h.refreshSidebar).toHaveBeenCalled());
+    expect(window.location.pathname).toBe("/chat/c1");
+  });
+
+  it("keeps another persona's form that was opened meanwhile", async () => {
+    const { view, answer } = await confirmForMara();
+    goTo("/schedule?new=astrid");
+    view.rerender(page());
+    await waitFor(() => expect(locked()).toHaveTextContent("Astrid"));
+
+    answer();
+
+    await waitFor(() => expect(h.refreshSidebar).toHaveBeenCalled());
+    expect(window.location.search).toBe("?new=astrid");
+    expect(locked()).toHaveTextContent("Astrid");
+  });
+
   it("only shows the calendar for a persona that is not there", async () => {
     h.search = "new=gone";
     render(page());
@@ -141,6 +227,44 @@ describe("CalendarView: the way in from the command palette (R9-372)", () => {
       await screen.findByRole("button", { name: "New routine" }),
     ).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+  });
+});
+
+describe("CalendarView: one zone for what it shows and what it books (R9-422)", () => {
+  beforeEach(() => {
+    h.readProfile.mockReset();
+    h.savedTimezone = null;
+    h.fetchOccurrences.mockReset();
+    const result = resultWith("sched-1");
+    // 09:00 in Tokyo, which no zone west of it calls the same day and hour.
+    result.occurrences[0].fire_at = "2030-08-01T00:00:00Z";
+    h.fetchOccurrences.mockResolvedValue(result);
+  });
+
+  function open(defaultTimezone?: string | null) {
+    render(
+      <NextIntlClientProvider locale="en" messages={messages}>
+        <CalendarView defaultTimezone={defaultTimezone} />
+      </NextIntlClientProvider>,
+    );
+  }
+
+  it("shows and books in the saved zone, not in the browser's", async () => {
+    open("Asia/Tokyo");
+    expect(await screen.findByText("Times in Asia/Tokyo")).toBeInTheDocument();
+    expect(screen.getByText("09:00")).toBeInTheDocument();
+    expect(h.readProfile).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "New routine" }));
+    // The form's daily time names the zone it is booked in.
+    expect(await screen.findByText("Asia/Tokyo")).toBeInTheDocument();
+  });
+
+  it("reads the saved zone itself where the page does not give it", async () => {
+    h.savedTimezone = "Asia/Tokyo";
+    open();
+    expect(await screen.findByText("Times in Asia/Tokyo")).toBeInTheDocument();
+    expect(h.readProfile).toHaveBeenCalledWith("/v1/me/profile");
   });
 });
 

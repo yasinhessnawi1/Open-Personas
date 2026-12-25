@@ -304,3 +304,65 @@ def test_two_different_persona_saves_both_land_and_the_persona_stays_saveable(
     assert {"self_fact: One save", "self_fact: Another save"} <= texts
     registry.load_persona(_saved(base, "A later save"))  # every PATCH used to 500 from here
     assert store.diagnose(_PERSONA).healthy
+
+
+# --- a save retires what left the text (R9-390) ---------------------------------------------
+
+
+def _with_facts(persona: Persona, *facts: str) -> Persona:
+    entry = persona.self_facts[0]
+    made = [entry.model_copy(update={"fact": fact}) for fact in facts]
+    return persona.model_copy(update={"self_facts": made})
+
+
+def _recalled(store: SelfFactsStore) -> list[str]:
+    listed = sorted(c.text for c in store.get_all(_PERSONA))
+    assert sorted(c.text for c in store.query(_PERSONA, "fact", 50)) == listed
+    return [t.removeprefix("self_fact: ") for t in listed]
+
+
+def test_a_removed_fact_is_retired_and_put_back_on_the_real_table(
+    seeded: Engine, embedder: HashEmbedder384
+) -> None:
+    registry, store, base = _registry(seeded, _Gate(embedder))
+    registry.load_persona(_with_facts(base, "A", "B", "C"))
+    before = {c.text: c.id for c in store.get_all(_PERSONA)}
+
+    registry.load_persona(_with_facts(base, "A", "C"))
+    assert _recalled(store) == ["A", "C"]
+    assert {c.id for c in store.get_all(_PERSONA)} == {
+        before["self_fact: A"],
+        before["self_fact: C"],
+    }
+    assert store.diagnose(_PERSONA).healthy
+    assert store.repair(_PERSONA) == 0
+    assert _recalled(store) == ["A", "C"]
+
+    registry.load_persona(_with_facts(base, "A", "B", "C"))
+    assert _recalled(store) == ["A", "B", "C"]
+    assert store.diagnose(_PERSONA).healthy
+
+    registry.load_persona(_with_facts(base))
+    assert _recalled(store) == []
+
+
+def test_two_saves_adding_different_facts_keep_both_rows_and_stay_saveable(
+    seeded: Engine, embedder: HashEmbedder384
+) -> None:
+    gate = _Gate(embedder)
+    registry, store, base = _registry(seeded, gate)
+    registry.load_persona(_with_facts(base, "A"))
+    gate.enabled = True
+
+    errors = _race(
+        lambda: registry.load_persona(_with_facts(base, "A", "X")),
+        lambda: registry.load_persona(_with_facts(base, "A", "Y")),
+    )
+
+    # Which save finished last is the scheduler's choice, and one that keeps losing says so.
+    assert all(isinstance(e, ChainConflictError) for e in errors)
+    stored = {c.text for c in store.get_all(_PERSONA, include_superseded=True)}
+    assert {"self_fact: X", "self_fact: Y"} <= stored, "one save wrote over the other's row"
+    assert store.diagnose(_PERSONA).healthy
+    registry.load_persona(_with_facts(base, "A", "X"))
+    assert _recalled(store) == ["A", "X"]

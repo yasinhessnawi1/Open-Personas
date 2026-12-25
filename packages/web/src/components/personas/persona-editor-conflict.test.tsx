@@ -153,6 +153,7 @@ function standIn(
   const written: PersonaDoc[] = [];
   const holds = new Map<number, Promise<void>>();
   const fails = new Set<number>();
+  const refusals = new Map<number, number>();
   // How many reads of the stored persona are followed at once by another
   // change elsewhere, so the save retried after them is refused again.
   const race = { left: 0 };
@@ -163,6 +164,8 @@ function standIn(
     const hold = holds.get(n);
     if (hold) await hold;
     if (fails.has(n)) throw new Error("network");
+    const refusal = refusals.get(n);
+    if (refusal) return respond(refusal, undefined, { detail: "not now" });
     const { yaml, expected_updated_at, avatar_url } = init.body;
     if (opts.validate && !readIdentity(yamlToDoc(yaml)).name) {
       return respond(422, undefined, {
@@ -170,8 +173,10 @@ function standIn(
         detail: [
           {
             type: "string_too_short",
-            loc: ["body", "yaml"],
-            msg: "the name must not be empty",
+            loc: ["identity", "name"],
+            msg: "String should have at least 1 character",
+            input: "",
+            ctx: { min_length: 1 },
           },
         ],
       });
@@ -227,6 +232,10 @@ function standIn(
     /** PATCH number `n` (1 based) fails as a lost connection does. */
     fail(n: number) {
       fails.add(n);
+    },
+    /** PATCH number `n` (1 based) is answered with this status. */
+    answer(n: number, status: number) {
+      refusals.set(n, status);
     },
     bodies,
     written,
@@ -779,6 +788,114 @@ describe("a save that ends while the user typed (R9-359)", () => {
     expect(server.stored()).toMatchObject({ identity: { name: "Astrid One" } });
   });
 
+  it.each([500, 503, 429])(
+    "a %i can work later, so the page may try the same save again",
+    async (status) => {
+      const server = standIn();
+      server.answer(1, status);
+      const view = renderEditor();
+
+      view.type("name", "Astrid One");
+      await waitFor(
+        () =>
+          expect(view.onSaveStatus).toHaveBeenLastCalledWith(
+            "error",
+            "not now",
+            expect.any(Function),
+          ),
+        LONG,
+      );
+      act(() => (view.onSaveStatus.mock.lastCall?.[2] as () => void)());
+
+      await waitFor(() =>
+        expect(view.onSaveStatus).toHaveBeenLastCalledWith("saved"),
+      );
+      expect(server.bodies).toHaveLength(2);
+    },
+  );
+
+  it.each([400, 403, 404, 409, 422])(
+    "a %i is a refusal: the same save is not offered again",
+    async (status) => {
+      const server = standIn();
+      server.answer(1, status);
+      const view = renderEditor();
+
+      view.type("name", "Astrid One");
+      await waitFor(
+        () =>
+          expect(view.onSaveStatus).toHaveBeenLastCalledWith(
+            "error",
+            "not now",
+          ),
+        LONG,
+      );
+    },
+  );
+
+  it("an empty line says to fill it in, and filling it in saves by itself", async () => {
+    const server = standIn({ validate: true });
+    const view = renderEditor();
+
+    view.type("name", "");
+    await waitFor(
+      () =>
+        expect(view.onSaveStatus).toHaveBeenLastCalledWith(
+          "error",
+          "Not saved. Fill in the empty line.",
+        ),
+      LONG,
+    );
+    view.type("name", "Astrid Filled");
+
+    await waitFor(
+      () => expect(view.onSaveStatus).toHaveBeenLastCalledWith("saved"),
+      LONG,
+    );
+    expect(server.stored()).toMatchObject({
+      identity: { name: "Astrid Filled" },
+    });
+  });
+
+  it("a retry while the raw YAML is invalid says why nothing is sent, and mending it saves", async () => {
+    const server = standIn();
+    server.fail(1);
+    const view = renderEditor();
+    view.type("name", "Astrid One");
+    await waitFor(
+      () =>
+        expect(view.onSaveStatus).toHaveBeenLastCalledWith(
+          "error",
+          copy.saveFailed,
+          expect.any(Function),
+        ),
+      LONG,
+    );
+    const retry = view.onSaveStatus.mock.lastCall?.[2] as () => void;
+    fireEvent.click(view.getByRole("button", { name: copy.editRawYaml }));
+    const area = (await view.findByLabelText(
+      "raw yaml",
+      {},
+      LONG,
+    )) as HTMLTextAreaElement;
+    const valid = area.value;
+    fireEvent.change(area, { target: { value: `${valid}\n: [` } });
+
+    act(() => retry());
+
+    expect(view.onSaveStatus).toHaveBeenLastCalledWith(
+      "error",
+      "Not saved. Fix the raw YAML first.",
+    );
+    expect(server.bodies).toHaveLength(1);
+    fireEvent.change(area, { target: { value: valid } });
+    await waitFor(
+      () => expect(view.onSaveStatus).toHaveBeenLastCalledWith("saved"),
+      LONG,
+    );
+    expect(server.stored()).toMatchObject({ identity: { name: "Astrid One" } });
+  });
+
   it("B. a valid name typed during a save refused for an empty name is sent, and the old error goes", async () => {
     const server = standIn({ validate: true });
     const release = server.hold(1);
@@ -935,6 +1052,37 @@ describe("leaving raw YAML mode (R9-359)", () => {
     expect(view.name()).toBe("Astrid Raw");
     await settle();
     expect(server.bodies).toHaveLength(2);
+    expect(view.queryByText(copy.conflictTitle)).not.toBeInTheDocument();
+  });
+
+  it("while a save is on its way does not bring back a tool switched off elsewhere", async () => {
+    const doc: PersonaDoc = { ...DOC, tools: ["file_read"] };
+    const server = standIn({ doc });
+    const view = renderEditor({}, doc);
+    fireEvent.click(view.getByRole("button", { name: copy.editRawYaml }));
+    const area = await view.findByLabelText("raw yaml", {}, LONG);
+    const typeRaw = (name: string) =>
+      fireEvent.change(area, {
+        target: { value: docToYaml(rename(name)(doc)) },
+      });
+    server.elsewhere(grant("send_email"));
+    typeRaw("Astrid A");
+    await waitFor(() => expect(server.written).toHaveLength(1), LONG);
+    await settle();
+    server.elsewhere((d) => writeStringList(d, "tools", ["file_read"]));
+    const release = server.hold(3);
+    typeRaw("Astrid B");
+    await waitFor(() => expect(server.bodies).toHaveLength(3), LONG);
+
+    fireEvent.click(view.getByRole("button", { name: copy.hideRawYaml }));
+    release();
+
+    await waitFor(() => expect(server.written.length).toBeGreaterThan(1), LONG);
+    await settle();
+    expect(readStringList(server.stored(), "tools")).toEqual(["file_read"]);
+    expect(readIdentity(server.stored()).name).toBe("Astrid B");
+    expect(view.tools()).toBe("file_read");
+    expect(view.name()).toBe("Astrid B");
     expect(view.queryByText(copy.conflictTitle)).not.toBeInTheDocument();
   });
 });

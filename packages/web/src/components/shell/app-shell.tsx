@@ -16,6 +16,7 @@ import { HologramsProvider } from "@/components/hologram/holograms-provider";
 import { ToastProvider } from "@/components/patterns/toast";
 import { NameNudge } from "@/components/profile/name-nudge";
 import { SensitiveDataConsentGate } from "@/components/profile/sensitive-data-consent-gate";
+import { TimezoneSaver } from "@/components/profile/timezone-saver";
 import { ConfirmProvider } from "@/components/providers/confirm-provider";
 import { MeEventsProvider } from "@/components/providers/me-events-provider";
 import { MeLiveRefresh } from "@/components/providers/me-live-refresh";
@@ -117,6 +118,9 @@ export async function AppShell({
                 shown only when our DB has no name for the caller; skippable, no
                 dark pattern; dismissed for the session. */}
                       <NameNudge />
+                      {/* R9-422: headless; saves the browser's time zone when none is saved,
+                so a time said in chat means the user's own time. */}
+                      <TimezoneSaver />
                       {/* Spec V7 D-V7-2: the persistent mini call-bar — hidden until a call is
                 active; binds the hoisted session, never owns a Room. */}
                       <MiniCallBar />

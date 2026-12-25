@@ -169,7 +169,7 @@ services:
       HF_HOME: /var/lib/persona/hf
       HOME: /var/lib/persona/home
       PERSONA_MCP_MIRROR_PATH: /var/lib/persona/mcp-mirror
-      PERSONA_SKILL_MIRROR_PATH: /var/lib/persona/skill-mirror
+      PERSONA_SKILL_MIRROR_PATH: /var/lib/persona/skill-mirror/skill_mirror.json
       # The connector transports run in this process (Spec I1).
       PERSONA_API_EMBED_CONNECTORS: "true"
       # The connector service is this same process (the I1 fold). Where VOICE lives is

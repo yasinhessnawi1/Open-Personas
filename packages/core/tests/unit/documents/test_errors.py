@@ -1,15 +1,14 @@
 """Tests for ``persona.documents.errors`` (spec 14 T02).
 
-Two leaf exceptions flat under ``PersonaError`` (D-03-1 precedent — introduce
-a ``DocumentError`` intermediate only when a third subclass lands). Both
-carry the standard ``context: dict[str, str]`` keyword shape so log lines
-and audit events get structured data.
+Leaf exceptions under ``DocumentError`` (D-03-1 precedent: the parent came with
+the fourth). They carry the standard ``context: dict[str, str]`` keyword shape so
+log lines and audit events get structured data.
 """
 
 from __future__ import annotations
 
 import pytest
-from persona.documents import CorruptDocumentError, UnsupportedFormatError
+from persona.documents import CorruptDocumentError, DocumentError, UnsupportedFormatError
 from persona.errors import PersonaError
 
 
@@ -17,10 +16,8 @@ class TestUnsupportedFormatError:
     def test_is_persona_error_subclass(self) -> None:
         assert issubclass(UnsupportedFormatError, PersonaError)
 
-    def test_is_flat_under_persona_error(self) -> None:
-        # D-03-1 precedent — direct subclass of PersonaError, no
-        # intermediate DocumentError parent yet.
-        assert UnsupportedFormatError.__mro__[1] is PersonaError
+    def test_is_flat_under_document_error(self) -> None:
+        assert UnsupportedFormatError.__mro__[1] is DocumentError
 
     def test_carries_structured_context(self) -> None:
         err = UnsupportedFormatError(
@@ -55,8 +52,8 @@ class TestCorruptDocumentError:
     def test_is_persona_error_subclass(self) -> None:
         assert issubclass(CorruptDocumentError, PersonaError)
 
-    def test_is_flat_under_persona_error(self) -> None:
-        assert CorruptDocumentError.__mro__[1] is PersonaError
+    def test_is_flat_under_document_error(self) -> None:
+        assert CorruptDocumentError.__mro__[1] is DocumentError
 
     def test_carries_format_reason_filename_context(self) -> None:
         err = CorruptDocumentError(
@@ -87,7 +84,7 @@ class TestCorruptDocumentError:
             )
 
     def test_two_subclasses_are_distinct(self) -> None:
-        # Both are leaves under PersonaError but not under each other —
+        # Both are leaves under DocumentError but not under each other:
         # callers can disambiguate the failure mode (4xx for unsupported;
         # 4xx with different code or 5xx for corrupt).
         assert not issubclass(CorruptDocumentError, UnsupportedFormatError)

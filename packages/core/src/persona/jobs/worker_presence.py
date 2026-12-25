@@ -45,6 +45,7 @@ __all__ = [
     "PRESENCE_REFRESH_SECONDS",
     "PUBLISH_SQL",
     "SEEN_RECENTLY_SQL",
+    "SQLITE_NO_WORKER_NOTE",
     "TASK_NOT_SET_UP_SPOKEN_INSTRUCTION",
     "WORKER_JOB_TYPES_TABLE",
     "WorkerReadiness",
@@ -85,6 +86,14 @@ SEEN_RECENTLY_SQL = text(
 NO_LIVE_WORKER_NOTE = (
     "Background work can't run right now, so I couldn't start that. "
     "Please try again a little later."
+)
+
+#: The same on SQLite, the database a self-hosted install starts with (R9-469). The worker runs
+#: on Postgres only, so trying again later never helps there: this says what does.
+SQLITE_NO_WORKER_NOTE = (
+    "Background work needs a Postgres database, so I couldn't start that on SQLite. "
+    "The app can bring its own: set PERSONA_COMMUNITY_DB_MODE=auto and restart it. "
+    "Your data is moved for you."
 )
 
 #: What the user is told when they approved an action while no worker runs task legs (R9-358).

@@ -438,7 +438,7 @@ def test_the_retained_subscription_is_the_claims_snapshot(billing_engine: Engine
             )
         )
     erasure = ae.begin_account_erasure(billing_engine, owner_id=_OWNER, origin=ae.ORIGIN_ROUTE)
-    with billing_engine.begin() as conn:  # the webhook's mark_canceled, after our cancel
+    with billing_engine.begin() as conn:  # the webhook's write, after our cancel
         conn.execute(update(subscription).values(plan_code="free", status="canceled"))
 
     first = ae.retained_subscription(erasure)

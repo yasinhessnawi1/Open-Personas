@@ -239,7 +239,6 @@ describe("upload.ts — uploadDocument (Spec 14 branch)", () => {
       page_count: 12,
       sheet_names: null,
       size_bytes: 50000,
-      images: [],
     };
     let captured!: FakeXhr;
     ({ restore } = installFakeXhr((xhr) => {
