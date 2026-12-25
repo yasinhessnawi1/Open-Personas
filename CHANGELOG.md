@@ -331,6 +331,8 @@ Per-spec entries are added by the close-out phase of each spec.
   GLM 5.3 and its Flash version, both DeepSeek V4 models, and Qwen3 30B (R9-389).
 - **A long persona name stays inside its Message button** on the persona page; it ends in dots
   instead of running over the edge.
+- **The same turn saved twice in the same moment from Claude is stored once, without an error.**
+  One of the two calls could answer "Something went wrong on our side" although the turn was saved.
 - **One slow free model no longer holds up a chat reply.** On the free plan, a model that has
   not started its reply after 20 seconds is passed over for the next one; the last one may take
   its time. Paid plans, and work that does not stream such as agent runs, are unchanged. Four free models on OpenRouter now use tools directly instead

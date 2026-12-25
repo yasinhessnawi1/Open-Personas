@@ -218,11 +218,10 @@ class PostgresBackend:
         rows = self._embedded_rows(persona_id, store_kind, chunks)
         # The returned row says who won. ``rowcount`` cannot: SQLAlchemy closes the cursor of an
         # insert, and psycopg then answers -1.
-        claim = (
-            insert(_memory_chunks)
-            .on_conflict_do_nothing(index_elements=["id"])
-            .returning(_memory_chunks.c.id)
-        )
+        # No column is named: a second unique rule (one current version per memory) covers the
+        # same row, and with only ``id`` named Postgres can report that one as an error when two
+        # callers write at the same moment.
+        claim = insert(_memory_chunks).on_conflict_do_nothing().returning(_memory_chunks.c.id)
         try:
             with self._engine.begin() as conn:
                 if conn.execute(claim, rows[0]).first() is None:
