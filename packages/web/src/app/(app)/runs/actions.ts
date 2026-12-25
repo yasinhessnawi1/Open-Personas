@@ -2,10 +2,11 @@
 
 import { redirect, unstable_rethrow } from "next/navigation";
 import { getTranslations } from "next-intl/server";
-import { unwrap } from "@/lib/api";
+import type { Notice } from "@/components/patterns/refusal-text";
+import { ApiError, unwrap } from "@/lib/api";
 import { isAnswerLost } from "@/lib/api/lost-answer";
+import { readRefusal } from "@/lib/api/refusal";
 import { serverApi } from "@/lib/api/server";
-import { type Refusal, readRefusal } from "@/lib/refusal";
 
 /** One attached file as the hand-off dialog posts it (issue #16). */
 interface AttachmentField {
@@ -57,7 +58,7 @@ function readAttachments(raw: FormDataEntryValue | null): AttachmentField[] {
  */
 export async function startTask(
   formData: FormData,
-): Promise<Refusal | undefined> {
+): Promise<Notice | undefined> {
   const personaId = String(formData.get("persona_id") ?? "").trim();
   const task = String(formData.get("task") ?? "").trim();
   if (!personaId || !task) return; // the form disables submit on empty input.
@@ -74,6 +75,9 @@ export async function startTask(
     taskId = dispatched.task_id;
   } catch (e) {
     unstable_rethrow(e); // an erased account is on its way to the goodbye page
+    if (e instanceof ApiError && e.code === "background_work_unavailable") {
+      return { message: String(e.detail) }; // written for people (R9-363)
+    }
     const t = await getTranslations("tasks");
     const refusal = readRefusal(e, t("dispatchTooMany"));
     if (refusal) return refusal;

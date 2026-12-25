@@ -7,8 +7,8 @@ import { useAuth } from "@/auth";
 import { RefusalText } from "@/components/patterns/refusal-text";
 import { buttonVariants } from "@/components/ui/button";
 import { createApiClient, unwrap } from "@/lib/api/client";
+import { type Refusal, readRefusal } from "@/lib/api/refusal";
 import type { components } from "@/lib/api/schema";
-import { type Refusal, readRefusal } from "@/lib/refusal";
 import { cn } from "@/lib/utils";
 
 const TEMPLATE = process.env.NEXT_PUBLIC_CLERK_JWT_TEMPLATE;

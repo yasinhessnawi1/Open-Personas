@@ -2,7 +2,6 @@
 
 import Link from "next/link";
 import { useTranslations } from "next-intl";
-import type { Refusal } from "@/lib/refusal";
 
 const PAGES = {
   billing: "/settings/billing",
@@ -10,11 +9,18 @@ const PAGES = {
   personas: "/personas",
 } as const;
 
+/** Words for the person and the page that helps: a refusal of the API (`Refusal`), or an
+ * outcome the app words itself. */
+export interface Notice {
+  message: string;
+  see?: keyof typeof PAGES;
+}
+
 /**
  * The words of a refusal (R9-430) and a link to the page that helps. It opens in a new
  * tab, so the text or draft on this page is still there afterwards.
  */
-export function RefusalText({ refusal }: { refusal: Refusal }) {
+export function RefusalText({ refusal }: { refusal: Notice }) {
   const t = useTranslations("refusal");
   return (
     <>

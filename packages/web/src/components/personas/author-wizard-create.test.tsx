@@ -86,7 +86,7 @@ beforeEach(() => {
 });
 
 it("gives the editor back with every edit when the API refuses the persona", async () => {
-  createPersona.mockResolvedValueOnce({ error: "That name is too long." });
+  createPersona.mockResolvedValueOnce({ message: "That name is too long." });
   await editAndCreate();
   expect(screen.getByRole("alert")).toHaveTextContent("That name is too long.");
   expectEditorAsItWasLeft();

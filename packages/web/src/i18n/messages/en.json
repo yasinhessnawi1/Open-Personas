@@ -807,6 +807,8 @@
     "directSubtitle": "Edit any field, then create. No authoring wait, because your edits become the persona directly.",
     "safetyConstraintLocked": "Required safety constraint (always kept)",
     "createValidationFailed": "Fix these fields before creating: {fields}",
+    "createFailed": "Couldn't create your persona. Try again in a moment. Everything you entered is still here.",
+    "createTooMany": "Too many requests in a short time. Wait a moment and try again. Everything you entered is still here.",
     "createUnknown": "The connection broke, so your persona may have been created. Check your personas before you try again. Everything you entered is still here.",
     "quickEyebrow": "Editable draft",
     "editableChip": "editable",
@@ -838,7 +840,8 @@
       "categoryVoices": "Voices & characters"
     },
     "generate": "Generate persona",
-    "authorError": "Authoring failed. Try rephrasing your description.",
+    "authorError": "The draft didn't come through. Try again, or use other words.",
+    "authorLost": "The connection broke before the draft was done. Try again. What you wrote is still here.",
     "rateLimited": "Too many authoring requests. Wait a moment and try again.",
     "loadingTitle": "Authoring your persona",
     "loadingStep1": "Shaping identity and voice…",

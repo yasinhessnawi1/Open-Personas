@@ -9,7 +9,7 @@ import { useFormStatus } from "react-dom";
 
 import { useAuth } from "@/auth";
 import { MicDictation } from "@/components/chat/mic-dictation";
-import { RefusalText } from "@/components/patterns/refusal-text";
+import { type Notice, RefusalText } from "@/components/patterns/refusal-text";
 import { ExecutorPicker } from "@/components/persona/executor-picker";
 import {
   HandOffAttachButton,
@@ -19,7 +19,6 @@ import {
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { createSchedule } from "@/lib/api/schedule-client";
-import type { Refusal } from "@/lib/refusal";
 import { cn } from "@/lib/utils";
 
 /**
@@ -51,9 +50,7 @@ export interface NewTaskPersona {
 /** The dispatch server action (the /runs `startTask` door), passed down from a
  * server page — same pattern as `NewTaskForm` — so this client component never
  * imports server-only modules. */
-export type NewTaskAction = (
-  formData: FormData,
-) => Promise<Refusal | undefined>;
+export type NewTaskAction = (formData: FormData) => Promise<Notice | undefined>;
 
 function SubmitButton({ disabled }: { disabled: boolean }) {
   const { pending } = useFormStatus();
@@ -89,7 +86,7 @@ function DialogBody({
   const files = useHandOffAttachments(personaId);
   const [when, setWhen] = useState("");
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<Refusal | null>(null);
+  const [error, setError] = useState<Notice | null>(null);
   const [idempotencyKey] = useState(() => crypto.randomUUID());
 
   const ready = goal.trim().length > 0 && personaId.length > 0 && !files.busy;

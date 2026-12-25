@@ -460,7 +460,8 @@ Per-spec entries are added by the close-out phase of each spec.
   refining a persona asked you to try other words, asking for suggested tools only said that
   it had failed, and starting a task replaced the whole app with an error page. Now you read
   the reason, with a link to billing that opens in a new tab, and what you typed stays. Too
-  many requests in a short time are named as such as well. A page that cannot be loaded keeps
+  many requests in a short time are named as such as well, and a persona that could not be
+  drafted or created says so in plain words instead of "save_failed". A page that cannot be loaded keeps
   the menu and offers to try again, and "Try again" asks the server again instead of drawing
   the same error once more.
 - **In the web chat and on Telegram and the other connected channels, the persona tells you

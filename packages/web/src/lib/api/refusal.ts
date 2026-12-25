@@ -1,10 +1,10 @@
-import { ApiError } from "@/lib/api/client";
+import { ApiError } from "./client";
 
 /** Why the API would not do something, in words for the person who asked (R9-430). */
 export interface Refusal {
   message: string;
   /** The page that helps, linked beside the words. */
-  see?: "billing" | "tasks" | "personas";
+  see?: "billing";
 }
 
 /** Refusals whose `detail` is written for people. In the others it is a technical
@@ -12,7 +12,8 @@ export interface Refusal {
 const WRITTEN_FOR_PEOPLE = new Set([
   "credits_exhausted",
   "daily_spend_cap_exceeded",
-  "background_work_unavailable",
+  "turn_already_active",
+  "concurrency_capped",
   "brief_too_long",
 ]);
 

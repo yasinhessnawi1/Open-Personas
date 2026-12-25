@@ -7,13 +7,15 @@ import { useEffect, useRef, useState } from "react";
 import { MicDictation } from "@/components/chat/mic-dictation";
 import { Stack } from "@/components/layout";
 import { SkeletonLine } from "@/components/patterns/loading";
-import { RefusalText } from "@/components/patterns/refusal-text";
+import { type Notice, RefusalText } from "@/components/patterns/refusal-text";
 import { buttonVariants } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Textarea } from "@/components/ui/textarea";
 import { DICTATION_LOCALES } from "@/i18n/config";
 import { accountKey } from "@/lib/account-storage";
 import type { AuthoringDraft } from "@/lib/api";
+import { isAnswerLost } from "@/lib/api/lost-answer";
+import { readRefusal } from "@/lib/api/refusal";
 import {
   chosenHologram,
   type Hologram,
@@ -33,7 +35,6 @@ import {
 import type { PersonaExample } from "@/lib/persona-examples";
 import { ensureSafetyConstraint } from "@/lib/persona-safety";
 import { validatePersonaDoc } from "@/lib/persona-schema";
-import { type Refusal, readRefusal } from "@/lib/refusal";
 import { cn } from "@/lib/utils";
 import { ExampleGallery } from "./example-gallery";
 import { PersonaEditor } from "./persona-editor";
@@ -169,7 +170,7 @@ export function AuthorWizard({
   const [streamText, setStreamText] = useState("");
   const [streamRetrying, setStreamRetrying] = useState(false);
   const [editorKey, setEditorKey] = useState(0);
-  const [error, setError] = useState<Refusal | null>(null);
+  const [error, setError] = useState<Notice | null>(null);
   // The avatar identity-colour seed for the quick-edit card (the starter id, or
   // "scratch") — kept stable while the name is edited; also the gallery's
   // selected-card signal.
@@ -239,10 +240,13 @@ export function AuthorWizard({
     }
   }
 
-  // R9-430: a refusal says why (no credits left, too many requests). Only an attempt
-  // that failed asks for other words.
+  // R9-430: a refusal says why (no credits left, too many requests), and a broken
+  // connection is named. Only a draft that did not come through asks for other words.
   function showFailedDraft(e: unknown) {
-    setError(readRefusal(e, t("rateLimited")) ?? { message: t("authorError") });
+    const failed = {
+      message: t(isAnswerLost(e) ? "authorLost" : "authorError"),
+    };
+    setError(readRefusal(e, t("rateLimited")) ?? failed);
   }
 
   async function generate() {
@@ -320,7 +324,7 @@ export function AuthorWizard({
     try {
       parsed = yamlToDoc(yaml);
     } catch {
-      return { error: t("authorError") };
+      return { error: t("saveFailed") };
     }
     const guarded = ensureSafetyConstraint(parsed);
     const validation = validatePersonaDoc(guarded);
@@ -331,8 +335,8 @@ export function AuthorWizard({
     setCreating(true);
     setError(null);
     try {
-      const result = await createPersona(docToYaml(guarded));
-      if (result?.error) setError({ message: result.error });
+      const refused = await createPersona(docToYaml(guarded));
+      if (refused) setError(refused);
     } catch (e) {
       if (isCreated(e)) setDescription(""); // the next persona starts empty
       unstable_rethrow(e); // the way to its page, or to sign in

@@ -53,8 +53,9 @@ mirrors only the `persona-web`-touching surface.
 - **Out of credits is said as such (R9-430)**: the persona wizard, "Suggest capabilities" and
   the new-task dialog show the API's own sentence with a link to billing (`readRefusal`,
   `RefusalText`), and name too many requests; `startTask` hands its refusal back instead of
-  throwing. `(app)/error.tsx` keeps the shell when a page fails. It and `global-error.tsx`
-  retry with `unstable_retry`, which asks the server again.
+  throwing, and `createPersona` answers in words instead of codes. `(app)/error.tsx` keeps
+  the shell when a page fails. It and `global-error.tsx` retry with `unstable_retry`, which
+  asks the server again.
 - **The bell's own notices are kept per account (R9-435)**: `NotificationProvider` takes the
   signed-in `accountId` from `AppShell` and keeps them under that account's key
   (`lib/account-storage.ts`); signing out clears everything kept that way. The key all

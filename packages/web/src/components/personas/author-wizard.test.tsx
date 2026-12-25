@@ -434,6 +434,13 @@ describe("AuthorWizard: a refused draft says why (R9-430)", () => {
     await findByText(messages.author.authorError);
     expect(queryByRole("link", { name: /open billing/i })).toBeNull();
   });
+
+  it("does not ask for other words when the connection broke", async () => {
+    author.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    const { container, findByText } = renderWizard();
+    describeAndGenerate(container);
+    await findByText(messages.author.authorLost);
+  });
 });
 
 describe("AuthorWizard: what was typed is not lost (R9-432)", () => {
