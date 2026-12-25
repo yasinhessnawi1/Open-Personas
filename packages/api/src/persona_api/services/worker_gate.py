@@ -19,9 +19,14 @@ The task page's own actions ask too (R9-363): a new task, and pickup, reply, res
 (:data:`TASK_LEG_WORK`, one gate built in ``app.py``).
 
 Each asks only when it is about to queue work, never on every turn. A check that fails (a
-database error, the table missing on an old deployment, the community edition without it)
+database error, the table missing on an old deployment)
 lets the work queue as before and logs one warning: the check must never be the reason a
 working system refuses work.
+
+R9-469: on SQLite there is nothing to check. No worker can run there, so the answer is always
+"no worker", and the sentence says which database to use instead of "try again later". Three
+routes ask only that, before they store anything (:func:`require_worker_database`): handing a
+task to a persona, turning an answer into a file and making a schedule (R9-476).
 
 R9-358: one more door reads the same check, the other way round. An approval answered in the
 web chat or on the inbox card runs the approved action and queues the task's next leg; that
@@ -38,14 +43,17 @@ from collections.abc import Callable
 from functools import partial
 from typing import TYPE_CHECKING
 
+from persona.errors import BackgroundWorkUnavailableError
 from persona.jobs.worker_presence import (
     NO_LIVE_WORKER_NOTE,
     PRESENCE_FRESHNESS_SECONDS,
+    SQLITE_NO_WORKER_NOTE,
     WorkerReadiness,
     worker_readiness,
 )
 from persona.logging import get_logger
 
+from persona_api.jobs.queue import worker_can_take_jobs
 from persona_api.tasks.handler import TASK_LEG_JOB_TYPE
 from persona_api.tasks.scheduled_fire import TASK_SCHEDULED_FIRE_JOB_TYPE
 
@@ -63,6 +71,7 @@ __all__ = [
     "no_live_worker_refusal",
     "queued_leg_gate",
     "queued_leg_note",
+    "require_worker_database",
     "worker_gate",
 ]
 
@@ -90,7 +99,9 @@ DECLINE_KEPT_NO_LIVE_WORKER = "declined_no_worker"
 
 
 def _no_live_worker(engine: Engine, job_types: Sequence[str]) -> bool:
-    """Whether the check worked and found no live worker for ``job_types`` (fails open)."""
+    """Whether no live worker runs ``job_types``: always on SQLite, else the check (fails open)."""
+    if not worker_can_take_jobs(engine):
+        return True
     return worker_readiness(engine, job_types) is WorkerReadiness.NOT_SEEN
 
 
@@ -98,8 +109,11 @@ def no_live_worker_refusal(engine: Engine, job_types: Sequence[str]) -> str | No
     """:data:`NO_LIVE_WORKER_NOTE` when no live worker carries ``job_types``, else ``None``.
 
     ``None`` also when the check itself failed (``worker_readiness`` logged it): the work
-    queues as before. A refusal is logged once here, with no user content in it.
+    queues as before. A refusal is logged once here, with no user content in it. On SQLite it
+    is :data:`SQLITE_NO_WORKER_NOTE`, every time and with no query or log line.
     """
+    if not worker_can_take_jobs(engine):
+        return SQLITE_NO_WORKER_NOTE
     if not _no_live_worker(engine, job_types):
         return None
     _log.warning(
@@ -138,3 +152,18 @@ def queued_leg_note(engine: Engine) -> str | None:
 def queued_leg_gate(engine: Engine) -> Callable[[], str | None]:
     """The resolver's after-approval check bound to ``engine``; it queries only when called."""
     return partial(queued_leg_note, engine)
+
+
+def require_worker_database(engine: Engine, job_types: Sequence[str]) -> None:
+    """Refuse work on a database no worker can ever take it from (R9-469).
+
+    A route asks before it stores anything. Never refuses on Postgres, with or without a worker.
+
+    Raises:
+        BackgroundWorkUnavailableError: The database is SQLite. The message is the sentence the
+            user reads (503 ``background_work_unavailable``).
+    """
+    if not worker_can_take_jobs(engine):
+        raise BackgroundWorkUnavailableError(
+            SQLITE_NO_WORKER_NOTE, context={"job_types": ",".join(job_types)}
+        )

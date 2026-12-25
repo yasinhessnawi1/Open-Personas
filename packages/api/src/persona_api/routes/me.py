@@ -49,6 +49,7 @@ from persona_api.services import (
     schedule_delete_service,
     subscription_service,
     user_service,
+    worker_gate,
 )
 from persona_api.services.calendar_reschedule_service import ReschedulePreview
 from persona_api.services.occurrences_service import OccurrencesResult
@@ -509,7 +510,8 @@ async def create_schedule(
     CAS door + the A2 task path underneath (one mechanism, A10-D-9). The named persona is
     the executor; the user is the originator. Idempotent on the client-minted
     ``idempotency_key`` (a double-click converges; two deliberate submits stay distinct).
-    422 on a never-firing cadence; 404 on an executor persona that isn't the caller's.
+    422 on a never-firing cadence; 404 on an executor persona that isn't the caller's; 503
+    ``background_work_unavailable`` on SQLite, where no worker can run (R9-476).
     """
     _reschedule_body(body)
     from datetime import UTC, datetime
@@ -517,6 +519,8 @@ async def create_schedule(
     from persona_api.tasks.store import TaskStore
 
     engine = request.app.state.rls_engine
+    # R9-476: SQLite has no worker, so the schedule would never fire.
+    worker_gate.require_worker_database(engine, worker_gate.SCHEDULED_TASK_WORK)
     try:
         result = schedule_create_service.create_user_schedule(
             engine,

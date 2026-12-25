@@ -464,6 +464,8 @@ class _RecordingQueue:
     returns ``None`` (the ``ON CONFLICT`` no-op).
     """
 
+    can_be_worked = True
+
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
         self._keys: set[str] = set()

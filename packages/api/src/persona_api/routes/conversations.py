@@ -26,6 +26,7 @@ from persona_api.jobs.handlers.conversation_memory_forget import (
     conversation_memory_forget_queue_available,
 )
 from persona_api.jobs.handlers.file_extract import (
+    FILE_EXTRACT_JOB_TYPE,
     enqueue_file_extract,
     file_extract_queue_ready,
 )
@@ -52,6 +53,7 @@ from persona_api.services import (
     forget_conversation_graph,
     memory_service,
     notifications_service,
+    worker_gate,
 )
 
 if TYPE_CHECKING:
@@ -818,7 +820,8 @@ async def turn_message_into_file(
     REPLY as a file," not the user's own words. 503 if the feature isn't
     configured (no model backend / no sandbox pool composed) — the
     ``file_extract_queue_ready`` gate mirrors ``avatar_queue_ready``'s R9-013
-    lesson: never enqueue into a handler-less worker.
+    lesson: never enqueue into a handler-less worker. 503 ``background_work_unavailable`` on
+    SQLite, where no worker can run (R9-469).
     """
     conv = chat_service.get_conversation(
         rls_engine=request.app.state.rls_engine, conversation_id=conversation_id
@@ -858,6 +861,8 @@ async def turn_message_into_file(
                 "reason": "turn-into-file is not configured on this deployment",
             },
         )
+
+    worker_gate.require_worker_database(request.app.state.rls_engine, (FILE_EXTRACT_JOB_TYPE,))
 
     record = enqueue_file_extract(
         job_queue,
