@@ -91,7 +91,7 @@ class CrisisHelp:
         """The help text for an edited message. It takes the old message's place.
 
         If ``message_id`` is no longer the last message, the edit is saved as a new one. The same
-        edit sent twice is saved once.
+        edit sent twice is saved once, which its ``edited_from`` tells.
         """
         if not await self._is_clear_crisis(message, user_id):
             return None
@@ -190,7 +190,7 @@ class CrisisHelp:
                 channel=channel,
                 images=images,
                 persist_user_message=retry_of is None,
-                edited_from=edit_of if replaced else None,
+                edited_from=edit_of,
                 reply=text,
             )
             for message_id in replaced:

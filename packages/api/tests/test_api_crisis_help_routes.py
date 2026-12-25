@@ -229,6 +229,17 @@ def test_an_edit_that_is_sent_twice_is_saved_once(chat: Chat) -> None:
     assert chat.shown() == [("user", _CRISIS), ("assistant", _HELP)]
 
 
+def test_a_late_edit_that_is_sent_twice_is_saved_once(chat: Chat) -> None:
+    user_id, _reply_id = chat.seed("hello")
+    chat.seed("and another thing")
+    before = chat.shown()
+
+    assert said(chat.edit(user_id, _CRISIS)) == _HELP
+    assert said(chat.edit(user_id, _CRISIS)) == _HELP
+
+    assert chat.shown() == [*before, ("user", _CRISIS), ("assistant", _HELP)]
+
+
 def test_an_edit_that_is_sent_twice_at_once_is_saved_once(chat: Chat) -> None:
     user_id, _reply_id = chat.seed("hello")
     edit = {
