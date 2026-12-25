@@ -279,7 +279,15 @@ def remove_member(engine: Engine, *, owner_id: str, persona_id: str, membership_
     """Take the persona away from one member. One already gone is no error."""
     with engine.begin() as conn:
         share_id = _lock_own_share(conn, owner_id=owner_id, persona_id=persona_id)
-        _end_memberships(conn, and_(_members.id == membership_id, _members.share_id == share_id))
+        this_one = and_(_members.id == membership_id, _members.share_id == share_id)
+        if _end_memberships(conn, this_one):
+            audit_service.record_in(
+                conn,
+                user_id=owner_id,
+                action="persona.unshare_member",
+                target=persona_id,
+                metadata={"membership": membership_id},
+            )
 
 
 # --- the invited person ---------------------------------------------------------------------
@@ -343,9 +351,10 @@ def accept_invite(engine: Engine, *, token: str, user_id: str, member_name: str)
         if _count(conn, _members.share_id, share_id) >= MAX_MEMBERS:
             raise ShareLimitError("this persona is shared with as many people as it can be")
         copy_id = _open_copy(conn, share_id=share_id, user_id=user_id, source=share.yaml)
+        membership_id = f"member_{uuid.uuid4().hex}"
         conn.execute(
             insert(persona_share_members).values(
-                id=f"member_{uuid.uuid4().hex}",
+                id=membership_id,
                 share_id=share_id,
                 member_id=user_id,
                 copy_id=copy_id,
@@ -353,7 +362,13 @@ def accept_invite(engine: Engine, *, token: str, user_id: str, member_name: str)
                 invite_hash=token_hash,
             )
         )
-        audit_service.record_in(conn, user_id=user_id, action="shared_persona.join", target=copy_id)
+        audit_service.record_in(
+            conn,
+            user_id=user_id,
+            action="shared_persona.join",
+            target=copy_id,
+            metadata={"membership": membership_id},
+        )
     return copy_id
 
 
@@ -412,10 +427,11 @@ def leave(engine: Engine, *, user_id: str, copy_id: str) -> None:
         ).first()
         if mine is None:
             raise SharedPersonaNotFoundError("no shared persona with this id")
-        _end_memberships(conn, and_(_members.copy_id == copy_id, _members.member_id == user_id))
-        audit_service.record_in(
-            conn, user_id=user_id, action="shared_persona.leave", target=copy_id
-        )
+        my_own = and_(_members.copy_id == copy_id, _members.member_id == user_id)
+        if _end_memberships(conn, my_own):
+            audit_service.record_in(
+                conn, user_id=user_id, action="shared_persona.leave", target=copy_id
+            )
 
 
 def answered_sensitive_data(engine: Engine, user_id: str) -> bool:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import uuid
 from itertools import count
@@ -356,6 +357,31 @@ def test_ending_it_again_finds_nothing_to_do(engine: Engine) -> None:
     service.leave(engine, user_id=MEMBER, copy_id=copy_id)
     [mine] = service.list_shared_with(engine, user_id=MEMBER)
     assert (mine.id, mine.active, mine.name) == (copy_id, False, "Astrid")
+
+
+def test_each_end_is_on_record_once_with_ids_only(engine: Engine) -> None:
+    """In the log of the person who did it. Doing it a second time changes nothing."""
+    copy_id, other_copy = _join(engine), _join(engine, OTHER, "Cy")
+    owners = {"owner_id": OWNER, "persona_id": PERSONA}
+    [bo] = [m for m in _share(engine).members if m.name == "Bo"]
+    for _ in range(2):
+        service.remove_member(engine, **owners, membership_id=bo.id)
+        service.leave(engine, user_id=OTHER, copy_id=other_copy)
+    for _ in range(2):
+        service.stop_sharing(engine, **owners)
+
+    def recorded(column: str, action: str, user: str) -> object:
+        query = f"SELECT group_concat({column}) FROM audit_log WHERE action = :a AND user_id = :u"
+        return scalar(engine, query, a=action, u=user)
+
+    assert recorded("target", "persona.unshare_member", OWNER) == PERSONA
+    assert recorded("target", "shared_persona.leave", OTHER) == other_copy
+    assert recorded("target", "persona.unshare", OWNER) == PERSONA
+    # The same id at both ends says whose access it was; the owner's entry holds nothing else.
+    assert recorded("target", "shared_persona.join", MEMBER) == copy_id
+    removed = recorded("metadata", "persona.unshare_member", OWNER)
+    assert removed == recorded("metadata", "shared_persona.join", MEMBER)
+    assert json.loads(str(removed)) == {"membership": bo.id}
 
 
 def test_only_the_member_can_leave(engine: Engine) -> None:
