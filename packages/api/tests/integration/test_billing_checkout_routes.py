@@ -350,22 +350,26 @@ def _subscribe(engine: Engine, client: TestClient, gateway: _FakeGateway, uid: s
         == 200
     )
     gateway.live[f"cus_{uid}"] = [f"sub_{uid}"]
-    subscription_service.bind_subscription(
-        engine, user_id=uid, stripe_subscription_id=f"sub_{uid}", status="active"
-    )
+    _store(engine, uid=uid, plan_code="plus", status="active", subscription_id=f"sub_{uid}")
 
 
-def _plan_lands(engine: Engine, *, status: str, cancel_at_period_end: bool = False) -> None:
-    """customer.subscription.updated: the plan, status and period reach the row."""
-    start = datetime(2026, 12, 1, tzinfo=UTC)
-    subscription_service.apply_subscription_update(
+def _store(
+    engine: Engine, *, uid: str = "u1", plan_code: str, status: str, subscription_id: str | None
+) -> None:
+    """What the webhook writes to the row once it has asked Stripe."""
+    row = subscription_service.get_subscription(engine, user_id=uid)
+    assert row is not None
+    start = datetime(2026, 12, 1, tzinfo=UTC) if subscription_id else None
+    assert subscription_service.store_subscription_state(
         engine,
-        user_id="u1",
-        plan_code="plus",
+        user_id=uid,
+        expected_updated_at=row["updated_at"],
+        plan_code=plan_code,
         status=status,
+        stripe_subscription_id=subscription_id,
         current_period_start=start,
-        current_period_end=start + timedelta(days=31),
-        cancel_at_period_end=cancel_at_period_end,
+        current_period_end=start + timedelta(days=31) if start else None,
+        cancel_at_period_end=False,
     )
 
 
@@ -381,7 +385,6 @@ def test_a_subscriber_cannot_check_out_a_second_plan(migrated_engine: Engine) ->
     client = _make_client(migrated_engine, gateway=gateway)
     _seed_user(migrated_engine, "u1")
     _subscribe(migrated_engine, client, gateway)
-    _plan_lands(migrated_engine, status="active")
 
     resp = client.post(
         "/v1/billing/checkout", headers=_auth("u1"), json={"plan_code": "pro", **_YES}
@@ -418,7 +421,6 @@ def test_a_stale_row_does_not_lock_the_user_out(migrated_engine: Engine) -> None
     client = _make_client(migrated_engine, gateway=gateway)
     _seed_user(migrated_engine, "u1")
     _subscribe(migrated_engine, client, gateway)
-    _plan_lands(migrated_engine, status="active")
     gateway.live["cus_u1"] = []  # ended at Stripe; the .deleted webhook never arrived
 
     resp = client.post(
@@ -434,9 +436,8 @@ def test_checkout_opens_again_once_the_subscription_has_ended(migrated_engine: E
     client = _make_client(migrated_engine, gateway=gateway)
     _seed_user(migrated_engine, "u1")
     _subscribe(migrated_engine, client, gateway)
-    _plan_lands(migrated_engine, status="active")
     gateway.live["cus_u1"] = []
-    subscription_service.mark_canceled(migrated_engine, user_id="u1")  # .deleted
+    _store(migrated_engine, plan_code="free", status="canceled", subscription_id=None)  # .deleted
 
     resp = client.post(
         "/v1/billing/checkout", headers=_auth("u1"), json={"plan_code": "pro", **_YES}
@@ -480,7 +481,6 @@ def test_a_subscriber_can_still_buy_a_pack(migrated_engine: Engine) -> None:
     client = _make_client(migrated_engine, gateway=gateway)
     _seed_user(migrated_engine, "u1")
     _subscribe(migrated_engine, client, gateway)
-    _plan_lands(migrated_engine, status="active")
 
     resp = client.post("/v1/billing/checkout/pack", headers=_auth("u1"), json={"pack": "5", **_YES})
 

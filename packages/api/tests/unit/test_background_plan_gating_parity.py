@@ -612,7 +612,7 @@ def _set_plan_with_status(eng: Engine, plan_code: str, status: str) -> None:
 
 @pytest.mark.asyncio
 async def test_a_past_due_subscriber_is_served_the_free_models(engine: Engine) -> None:
-    """The defect: ``mark_past_due`` leaves plan_code='pro' and the gate read only plan_code,
+    """The defect: a failed payment leaves plan_code='pro' and the gate read only plan_code,
     so a subscriber whose payment failed kept every paid model."""
     _set_plan_with_status(engine, "pro", "past_due")
     paid, free = _RecordingBackend("paid-model"), _RecordingBackend("free-model")
