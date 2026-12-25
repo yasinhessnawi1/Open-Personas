@@ -143,9 +143,11 @@ class TestMaterialization:
         file = mirror.parent / "workspace" / "someone" / "report.txt"
         file.parent.mkdir(parents=True)
         file.write_text("theirs", encoding="utf-8")
+        own_skill = _make_checkout(mirror.parent, "", "hand_written") / "hand_written"
         for source in (self._openclaw_with_refs(tmp_path), None):
             sync_skill_mirror(mirror_path=mirror, anthropic=None, openclaw=source)
             assert file.read_text(encoding="utf-8") == "theirs"
+            assert (own_skill / "SKILL.md").is_file()
         assert not (mirror.parent / "weather").exists()
 
     def test_a_skill_never_writes_into_a_folder_that_is_not_a_skill(self, tmp_path: Path) -> None:
