@@ -78,7 +78,8 @@ __all__ = ["STUCK_AUDIT_ACTION", "CheckpointStore", "TaskStore"]
 
 _log = get_logger("api.tasks.store")
 
-#: The audit action a stuck park writes (R9-219): which dead job it parked on, at which head.
+#: The audit action a stuck park writes (R9-219): which dead job it parked on, at which head,
+#: or a null job when no job died and trying again cannot help (R9-294).
 #: The revival sweep reads it when the dead job's own key no longer matches the head, which
 #: is what a leg leaves behind when it appended its checkpoint and then kept failing.
 STUCK_AUDIT_ACTION = "task.stuck"
@@ -247,8 +248,10 @@ class TaskStore:
         )
         return True
 
-    def record_stuck(self, owner_id: str, task_id: str, *, head: str, job_id: str) -> None:
+    def record_stuck(self, owner_id: str, task_id: str, *, head: str, job_id: str | None) -> None:
         """Record that a stuck park parked on dead job ``job_id`` at head ``head`` (R9-219).
+
+        ``job_id`` is ``None`` when the park has no dead job behind it (R9-294).
 
         Written on the owner's scope explicitly: the dead-leg sweep runs with no ambient
         tenant, so the audit service's ambient-scope write would be refused by RLS and

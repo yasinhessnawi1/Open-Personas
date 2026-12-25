@@ -126,7 +126,7 @@ def test_a_free_id_is_claimed_and_the_rest_follows() -> None:
     engine = _Engine(taken=False)
     assert _insert_once(engine) is True
     claim, rest = engine.statements
-    assert "ON CONFLICT (id) DO NOTHING RETURNING" in claim
+    assert "ON CONFLICT DO NOTHING RETURNING" in claim
     # A clash after the claim must fail the whole write, not be skipped.
     assert "ON CONFLICT" not in rest
     assert [row["id"] for row in engine.sent[1]] == ["t_0", "t_1"]
