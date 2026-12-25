@@ -820,8 +820,10 @@ def _older_copy(root: Path, filename: str, original: bytes | None) -> Path | Non
         sidecar = resolve_sandbox_path(root, f"uploads/{name}{SIDECAR_SUFFIX}")
     except SandboxViolationError:
         return None
-    # Anything there, a link too, means the file is somebody's own.
-    if os.path.lexists(sidecar) or not is_regular_file_nofollow(target, root=root):
+    # A link in the sidecar's place counts as none: the file list does not read one either.
+    if is_regular_file_nofollow(sidecar, root=root):
+        return None
+    if not is_regular_file_nofollow(target, root=root):
         return None
     return target if read_nofollow_bytes(target, root=root) == original else None
 
@@ -834,7 +836,7 @@ def _delete_copy(target: Path, *, root: Path) -> None:
     """
     if delete_regular_file_nofollow(target, root=root):
         return
-    if target.is_file() and not target.is_symlink():
+    if is_regular_file_nofollow(target, root=root):
         raise PermissionError("the file tools' copy could not be removed")
 
 
