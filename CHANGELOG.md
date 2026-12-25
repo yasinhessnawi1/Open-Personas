@@ -102,7 +102,9 @@ Per-spec entries are added by the close-out phase of each spec.
   skill's approval covers its sections: if one changes, you are asked again, and a file that is
   not the approved one is never read. Skills without sections are unchanged and need no new
   approval. Front pages and sections together may use 6,000 tokens in a turn; past that the
-  model is told what was not loaded.
+  model is told what was not loaded. In chat the sections come on top of the usual size of a
+  prompt, so a turn that reads them costs more, and no earlier message or memory is left out
+  to make room for them.
 - **`persona.logging.looks_like_secret()` is new public API in persona-core
   (MIT).** It answers whether a string contains a recognisable credential, from
   the same list `redact_secrets` masks with. Use it to decide not to print

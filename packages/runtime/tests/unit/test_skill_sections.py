@@ -7,6 +7,7 @@ sent. That the tool was called proves nothing about what arrived.
 from __future__ import annotations
 
 import hashlib
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 import pytest
@@ -15,7 +16,8 @@ from persona.audit import AuditAction, MemoryAuditLogger
 from persona.backends import BackendConfig, ChatResponse
 from persona.backends.types import TokenUsage
 from persona.history import ConversationHistoryManager
-from persona.schema.conversation import Conversation
+from persona.schema.chunks import PersonaChunk
+from persona.schema.conversation import Conversation, ConversationMessage
 from persona.schema.persona import Persona, PersonaIdentity
 from persona.schema.skills import SkillSpec, SkillTrust
 from persona.schema.tools import ToolCall
@@ -31,7 +33,7 @@ from persona.skills.sources.ingest import ingest_external_skill
 from persona.tools import Toolbox
 from persona_runtime.agentic.loop import AgenticLoop
 from persona_runtime.logging import MemoryTurnLogWriter
-from persona_runtime.loop import ConversationLoop
+from persona_runtime.loop import ConversationLoop, _backend_max_tokens
 from persona_runtime.prompt import PromptBuilder
 from persona_runtime.router import Router
 from persona_runtime.tier import TierConfig, TierRegistry
@@ -40,12 +42,11 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from pathlib import Path
 
-    from persona.schema.conversation import ConversationMessage
-
     _Runner = Callable[..., Awaitable["_Run"]]
 
 _CFG = BackendConfig(provider="anthropic", model="m", api_key=None)  # type: ignore[arg-type]
 _NONCE = "testnonce"
+_NOW = datetime(2026, 1, 1, tzinfo=UTC)
 _Args = dict[str, str]
 
 
@@ -109,19 +110,25 @@ async def _turn(
     consent: object = None,
     *,
     native_tools: bool = False,
+    earlier: tuple[ConversationMessage, ...] = (),
+    remembered: str | None = None,
 ) -> _Run:
     """One chat turn whose model plays ``rounds`` and then answers."""
     backend = ScriptedBackend(
         [*rounds, ScriptedRound(text="done")], supports_native_tools=native_tools
     )
     audit, writer = MemoryAuditLogger(), MemoryTurnLogWriter()
+    common = _common(backend, skills, consent, audit)
+    if remembered is not None:
+        fact = PersonaChunk(id="f1", text=remembered, created_at=_NOW)
+        common["stores"]["episodic"] = FakeStore(query_results=[fact])  # type: ignore[index]
     loop = ConversationLoop(
-        **_common(backend, skills, consent, audit),  # type: ignore[arg-type]
+        **common,  # type: ignore[arg-type]
         skill_scanner=SkillScanner([]),
-        history_manager=ConversationHistoryManager(compact_every=10, keep_recent=5),
+        history_manager=ConversationHistoryManager(compact_every=100, keep_recent=50),
         turn_log_writer=writer,
     )
-    conversation = Conversation(conversation_id="c1", persona_id="astrid")
+    conversation = Conversation(conversation_id="c1", persona_id="astrid", messages=earlier)
     async for _ in loop.turn(conversation, "research X"):
         pass
     messages = backend.last_stream_messages
@@ -348,6 +355,54 @@ async def test_a_section_already_in_the_prompt_is_not_sent_twice(
     out = await run([spec], calls, _Consent(_hash(spec)))
     assert out.prompt.count("THE RUBRIC") == 1
     assert "already loaded above" in out.prompt
+
+
+# --- the rest of the prompt ----------------------------------------------------
+
+
+@pytest.mark.parametrize("words", [10, 250], ids=["all of it fits", "part of it fits"])
+@pytest.mark.asyncio
+async def test_reading_sections_costs_no_earlier_message_and_no_memory(words: int) -> None:
+    """The prompt has the conversation and the memory it has with the front page alone."""
+    [spec] = SkillScanner([BUILTIN_ROOT]).scan(["web_research"])
+    earlier = tuple(
+        ConversationMessage(
+            role="user" if i % 2 == 0 else "assistant",
+            content=f"EARLIER {i} " + "word " * words,
+            created_at=_NOW,
+        )
+        for i in range(12)
+    )
+    fact = "The user has a budget of 900 euros."
+
+    def rounds(*sections: str) -> list[ScriptedRound]:
+        page = {"skill_name": "web_research"}
+        asked = [page, *({**page, "section": s} for s in sections)]
+        return [ScriptedRound(calls=[("use_skill", args)]) for args in asked]
+
+    async def run(*sections: str) -> _Run:
+        return await _turn([spec], rounds(*sections), earlier=earlier, remembered=fact)
+
+    def kept(out: _Run) -> list[str]:
+        return [str(m.content) for m in out.messages if str(m.content).startswith("EARLIER")]
+
+    page = await run()
+    read = await run("sources", "scoping", "writing")
+    for section in ("sources", "scoping", "writing"):
+        assert (BUILTIN_ROOT / "web_research" / "sections" / f"{section}.md").read_text(
+            "utf-8"
+        ) in read.prompt
+    assert kept(read) == kept(page)
+    assert (len(kept(page)) == len(earlier)) is (words == 10)
+    assert kept(page)
+    assert (fact in page.prompt, fact in read.prompt) == (words == 10,) * 2
+
+
+def test_a_window_the_backend_states_is_not_raised_for_sections() -> None:
+    class _Stated(ScriptedBackend):
+        max_tokens = 5000
+
+    assert _backend_max_tokens(_Stated([]), section_tokens=1000) == 5000
 
 
 # --- several calls in one round ----------------------------------------------

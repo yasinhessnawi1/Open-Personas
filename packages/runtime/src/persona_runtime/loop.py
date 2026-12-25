@@ -189,15 +189,23 @@ _SUMMARISE_INSTRUCTION = (
 _NO_VISIBLE_TEXT_MARKER = "(No response was generated for this turn.)"
 
 
-def _backend_max_tokens(backend: ChatBackend) -> int:
+def _backend_max_tokens(backend: ChatBackend, *, section_tokens: int = 0) -> int:
     """Best-effort context budget for the prompt builder.
 
     The ``ChatBackend`` Protocol does not expose ``max_tokens`` (it's on the
     backend's ``BackendConfig``), so we read it opportunistically and fall back
     to a safe default. The prompt builder treats this as the whole-prompt window.
+
+    ``section_tokens`` is what the skill sections read this turn take up (Spec S4). It comes
+    on top of the default: the builder never drops skill text, so inside that limit every
+    section would push the memory and the earlier messages out. The skill budget
+    (``SKILL_TOTAL_TOKEN_BUDGET``) bounds it. A window a backend states is a real one and
+    is not raised.
     """
     value = getattr(backend, "max_tokens", None)
-    return value if isinstance(value, int) and value > 0 else DEFAULT_PROMPT_TOKENS
+    if isinstance(value, int) and value > 0:
+        return value
+    return DEFAULT_PROMPT_TOKENS + section_tokens
 
 
 _ROUTING_SUMMARY_AXES: tuple[str, ...] = ("cost", "quality", "latency")
@@ -1476,6 +1484,8 @@ class ConversationLoop:
         if decision.model_fallback_reason == "preferred_model":
             backend = self._front_preferred_backend(backend, decision.model)
         max_tokens = _backend_max_tokens(backend)
+        # S4: the prompt tokens of the sections read this turn, their guard included.
+        section_tokens = 0
 
         # Mutable per-turn state for the generation sub-loop. ``tool_messages``
         # accumulates the tool-result / system messages appended across rounds;
@@ -1692,6 +1702,12 @@ class ConversationLoop:
                             if composed.message is not None:
                                 skill_messages.append(self._system_message(composed.message))
                             if composed.content is not None:
+                                section_tokens += count_tokens(composed.content) - count_tokens(
+                                    matched_skill_content or ""
+                                )
+                                max_tokens = _backend_max_tokens(
+                                    backend, section_tokens=section_tokens
+                                )
                                 matched_skill_content = composed.content
                             if composed.record is not None:
                                 skills_invoked.append(composed.record)
