@@ -45,7 +45,7 @@ vi.mock("@/components/persona/persona-memories-modal", () => ({
 it("shows that no worker is running and keeps what the person typed", async () => {
   const newTaskAction = vi
     .fn()
-    .mockResolvedValue("Background work can't run right now.");
+    .mockResolvedValue({ message: "Background work can't run right now." });
   render(
     <NextIntlClientProvider locale="en" messages={messages}>
       <PersonaPage

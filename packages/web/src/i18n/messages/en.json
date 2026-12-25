@@ -608,6 +608,8 @@
     "ctaBody": "Delegate a goal to a persona. They'll work in the background.",
     "noPersonas": "Create a persona first to dispatch a task.",
     "dispatchError": "Couldn't start the task. Try again.",
+    "dispatchTooMany": "You started several tasks in a short time. Wait a minute and try again.",
+    "dispatchUnknown": "The connection broke, so the task may have started. Check your tasks before you try again.",
     "previous": "Previous tasks",
     "empty": "No tasks yet",
     "emptyHint": "Dispatch one above and it'll appear here.",
@@ -1883,6 +1885,15 @@
       "off": "Off",
       "consentWarning": "Turning this off stops future automatic tasks only. Tasks already running or completed are not affected. You'll be asked again the next time this persona wants to start a task, and every task appears in the activity log."
     }
+  },
+  "appError": {
+    "title": "This page could not be loaded",
+    "body": "Try again in a moment, or pick another page from the menu.",
+    "retry": "Try again"
+  },
+  "refusal": {
+    "billing": "Open billing in a new tab",
+    "tasks": "Open your tasks in a new tab"
   },
   "authError": {
     "title": "Sign-in didn't load",

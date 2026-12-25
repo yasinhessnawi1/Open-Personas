@@ -456,6 +456,13 @@ Per-spec entries are added by the close-out phase of each spec.
   there to carry them out. Now nothing changes and you are told right away, with your text
   still in its box. An approval you decline is kept, and you are told the task carries on once
   background work is running again.
+- **The app says when your credits have run out (R9-430).** Without credits, drafting or
+  refining a persona asked you to try other words, asking for suggested tools only said that
+  it had failed, and starting a task replaced the whole app with an error page. Now you read
+  the reason, with a link to billing that opens in a new tab, and what you typed stays. Too
+  many requests in a short time are named as such as well. A page that cannot be loaded keeps
+  the menu and offers to try again, and "Try again" asks the server again instead of drawing
+  the same error once more.
 - **In the web chat and on Telegram and the other connected channels, the persona tells you
   right away when background work cannot run (R9-353).** It used to confirm a task, book a
   one-off on your calendar, accept one of its own proposals, or pick up or resume a task

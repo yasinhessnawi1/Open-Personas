@@ -6,12 +6,12 @@ import { useEffect, useRef, useState } from "react";
 import { MicDictation } from "@/components/chat/mic-dictation";
 import { Stack } from "@/components/layout";
 import { SkeletonLine } from "@/components/patterns/loading";
+import { RefusalText } from "@/components/patterns/refusal-text";
 import { buttonVariants } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Textarea } from "@/components/ui/textarea";
 import { DICTATION_LOCALES } from "@/i18n/config";
 import type { AuthoringDraft } from "@/lib/api";
-import { ApiError } from "@/lib/api/client";
 import {
   chosenHologram,
   type Hologram,
@@ -30,6 +30,7 @@ import {
 import type { PersonaExample } from "@/lib/persona-examples";
 import { ensureSafetyConstraint } from "@/lib/persona-safety";
 import { validatePersonaDoc } from "@/lib/persona-schema";
+import { type Refusal, readRefusal } from "@/lib/refusal";
 import { cn } from "@/lib/utils";
 import { ExampleGallery } from "./example-gallery";
 import { PersonaEditor } from "./persona-editor";
@@ -72,6 +73,11 @@ function hologramIn(yaml: string): Hologram | null {
   }
 }
 
+/** The review's error stands above the editor: bring it to whoever pressed Apply below. */
+function showError(notice: HTMLElement | null) {
+  notice?.scrollIntoView?.({ block: "center" });
+}
+
 /**
  * AuthorWizard — the new-persona flow (Spec 36 + Spec F2 T29 presentation).
  *
@@ -92,7 +98,7 @@ function hologramIn(yaml: string): Hologram | null {
  * DO NOT TOUCH (per audit.md §authoring.plumbing):
  *   - `useAuthor()` hook, `MAX_REFINE_ROUNDS`, `createPersona`, the
  *     `applyDraft` / `generate` / `answerQuestion` drafter state machine,
- *     `ApiError.isRateLimited` handling, and `<PersonaEditor>` composition.
+ *     the `readRefusal` handling, and `<PersonaEditor>` composition.
  */
 export function AuthorWizard({
   tools,
@@ -147,7 +153,7 @@ export function AuthorWizard({
   const [streamText, setStreamText] = useState("");
   const [streamRetrying, setStreamRetrying] = useState(false);
   const [editorKey, setEditorKey] = useState(0);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<Refusal | null>(null);
   // The avatar identity-colour seed for the quick-edit card (the starter id, or
   // "scratch") — kept stable while the name is edited; also the gallery's
   // selected-card signal.
@@ -186,7 +192,7 @@ export function AuthorWizard({
   async function createFromQuick() {
     if (!doc) return;
     const result = await handleCreate(docToYaml(doc));
-    if (result?.error) setError(result.error);
+    if (result?.error) setError({ message: result.error });
   }
 
   // Bring the quick-edit card into view when a starter/scratch is first picked
@@ -212,9 +218,15 @@ export function AuthorWizard({
       setDraft(next);
       return true;
     } catch {
-      setError(t("authorError"));
+      setError({ message: t("authorError") });
       return false;
     }
+  }
+
+  // R9-430: a refusal says why (no credits left, too many requests). Only an attempt
+  // that failed asks for other words.
+  function showFailedDraft(e: unknown) {
+    setError(readRefusal(e, t("rateLimited")) ?? { message: t("authorError") });
   }
 
   async function generate() {
@@ -251,11 +263,7 @@ export function AuthorWizard({
     } catch (e) {
       // An aborted stream (unmount / supersede) is not a user-facing error.
       if (e instanceof Error && e.name === "AbortError") return;
-      setError(
-        e instanceof ApiError && e.isRateLimited
-          ? t("rateLimited")
-          : t("authorError"),
-      );
+      showFailedDraft(e);
       setPhase("describe");
     } finally {
       generatingRef.current = false;
@@ -277,11 +285,7 @@ export function AuthorWizard({
         setEditorKey((k) => k + 1);
       }
     } catch (e) {
-      setError(
-        e instanceof ApiError && e.isRateLimited
-          ? t("rateLimited")
-          : t("authorError"),
-      );
+      showFailedDraft(e);
     } finally {
       setRefining(false);
     }
@@ -316,7 +320,7 @@ export function AuthorWizard({
     setError(null);
     const result = await createPersona(docToYaml(guarded));
     if (result?.error) {
-      setError(result.error);
+      setError({ message: result.error });
       setPhase(origin);
     }
     return result;
@@ -342,8 +346,8 @@ export function AuthorWizard({
           ) : null}
         </header>
         {error ? (
-          <p className="type-ui text-destructive" role="alert">
-            {error}
+          <p ref={showError} className="type-ui text-destructive" role="alert">
+            <RefusalText refusal={error} />
           </p>
         ) : null}
         <PersonaEditor
@@ -442,7 +446,7 @@ export function AuthorWizard({
             role="alert"
             data-slot="author-wizard-error"
           >
-            {error}
+            <RefusalText refusal={error} />
           </p>
         ) : null}
 

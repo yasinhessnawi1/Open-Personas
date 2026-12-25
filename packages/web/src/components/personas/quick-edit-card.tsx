@@ -3,6 +3,7 @@
 import { Plus, Settings2, ShieldCheck, Sparkles, X } from "lucide-react";
 import { useTranslations } from "next-intl";
 import type { CSSProperties } from "react";
+import { RefusalText } from "@/components/patterns/refusal-text";
 import { PersonaAvatar } from "@/components/persona/persona-avatar";
 import { buttonVariants } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -17,6 +18,7 @@ import {
   writeWorldview,
 } from "@/lib/persona-draft";
 import { SAFETY_CONSTRAINT } from "@/lib/persona-safety";
+import type { Refusal } from "@/lib/refusal";
 import { cn } from "@/lib/utils";
 
 /**
@@ -49,7 +51,7 @@ export function QuickEditCard({
   onCreate: () => void;
   onOpenFullEditor: () => void;
   creating: boolean;
-  error: string | null;
+  error: Refusal | null;
 }) {
   const t = useTranslations("author");
   const identity = readIdentity(doc);
@@ -192,7 +194,7 @@ export function QuickEditCard({
               role="alert"
               data-slot="quick-edit-error"
             >
-              {error}
+              <RefusalText refusal={error} />
             </p>
           ) : null}
           <button

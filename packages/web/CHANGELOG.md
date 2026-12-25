@@ -48,6 +48,14 @@ mirrors only the `persona-web`-touching surface.
 - **i18n**: `notifications.{run.*,persona.ready,personaFallback,lowBalance.*}` keys;
   server rows carry a locale-neutral `message_key` + `params`, resolved at render.
 
+### Fixed
+
+- **Out of credits is said as such (R9-430)**: the persona wizard, "Suggest capabilities" and
+  the new-task dialog show the API's own sentence with a link to billing (`readRefusal`,
+  `RefusalText`), and name too many requests; `startTask` hands its refusal back instead of
+  throwing. `(app)/error.tsx` keeps the shell when a page fails. It and `global-error.tsx`
+  retry with `unstable_retry`, which asks the server again.
+
 ---
 
 ## [0.15.0]: 2026-06-07
