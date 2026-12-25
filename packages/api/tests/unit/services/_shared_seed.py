@@ -7,7 +7,10 @@ is in ``tests/integration/test_shared_personas_postgres.py``.
 
 from __future__ import annotations
 
+import tempfile
 from datetime import UTC, datetime
+from functools import lru_cache
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import yaml
@@ -21,8 +24,6 @@ from persona_api.sensitive_data import CURRENT_SENSITIVE_DATA_VERSION
 from sqlalchemy import text
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from sqlalchemy import Engine
 
 OWNER, MEMBER, OTHER = "user_owner", "user_member", "user_other"
@@ -36,7 +37,24 @@ def document(**changes: object) -> str:
 
 
 def make_engine(tmp_path: Path) -> Engine:
-    engine = make_community_engine(tmp_path / "shared.db")
+    """A database of its own for one test, from a copy of the seeded one."""
+    path = tmp_path / "shared.db"
+    path.write_bytes(_seeded())
+    return make_community_engine(path)
+
+
+@lru_cache(maxsize=1)
+def _seeded() -> bytes:
+    """Made once: creating every table takes longer than a test does."""
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "seed.db"
+        engine = make_community_engine(path)
+        _seed(engine)
+        engine.dispose()  # the last connection to close writes everything into the one file
+        return path.read_bytes()
+
+
+def _seed(engine: Engine) -> None:
     create_community_schema(engine)
     with engine.begin() as conn:
         for table in (persona_shares, persona_share_members, persona_share_invites):
@@ -67,7 +85,6 @@ def make_engine(tmp_path: Path) -> Engine:
                 ),
                 {"p": pid, "o": owner, "y": document()},
             )
-    return engine
 
 
 def scalar(engine: Engine, sql: str, **values: object) -> object:
