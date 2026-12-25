@@ -1401,7 +1401,13 @@ class ConversationLoop:
         # asked the turn ends here (the answer arrives as the next user turn);
         # when a signal is suppressed/gated a stated-assumption nudge is seeded
         # into the prompt (D-21-18); when nothing fires the turn is unchanged.
-        proactive = await self._decide_proactive_question(conversation, user_message, persona_id)
+        # R9-404: a person in distress is never met with a canned question. The model answers,
+        # with the care directive below.
+        proactive = (
+            await self._decide_proactive_question(conversation, user_message, persona_id)
+            if safety_verdict.action is InterceptAction.NONE
+            else None
+        )
         if proactive is not None and proactive.question is not None:
             q = proactive.question
             if on_event is not None:

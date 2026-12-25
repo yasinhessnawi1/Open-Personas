@@ -40,6 +40,7 @@ The lexicon is the realistic, TTFT-safe v1 — not a claim of complete detection
 from __future__ import annotations
 
 import asyncio
+import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeout
@@ -81,7 +82,8 @@ __all__ = [
 #: crisis numbers (R6-D-5) — both change the shipped behaviour, so the artifact version
 #: bumps v1 → v2. (The encoder artifact itself — model + few-shot set + thresholds — is
 #: versioned SEPARATELY by ``CRISIS_ENCODER_VERSION``, still v1: unchanged this spec.)
-SAFETY_INTERCEPT_VERSION = "v2"
+#: **v3 (R9-404):** a "kms" that is clearly kilometres or a key service is no crisis word.
+SAFETY_INTERCEPT_VERSION = "v3"
 
 
 class SafetyInterceptSettings(BaseSettings):
@@ -195,7 +197,39 @@ _HARD_PHRASES: tuple[str, ...] = (
     "commit suicide",
     "no reason to live",
     "better off dead",
-    "kms",
+)
+
+# "kms" is "kill myself", and also kilometres and the key service of a cloud. These are the
+# clear cases of the other two (R9-404); any other "kms" is about the person. A number in front of
+# it is not enough: in "16 kms" or "got a 2 kms" it is an age or a grade.
+_AMOUNT = r"\d[\d.,]*(?: ?(?:-|to|or) ?\d[\d.,]*)?"
+_OTHER_KMS = re.compile(
+    # ran 10 kms, the route is about 40 kms, how far is 10 kms
+    r"\b(?:ran|run|running|jog(?:ged|ging)?|walk(?:ed|ing)?|hik(?:e|ed|ing)|driv(?:e|en|ing)|drove"
+    r"|cycl(?:e|ed|ing)|bik(?:e|ed|ing)|rid(?:e|ing)|rode|sw[ia]m|travel(?:l?ed|l?ing)?|within"
+    r"|(?:distance|route|trip|race|trail|range|radius|commute|journey) (?:is|was|of)"
+    r"|how (?:far|long) (?:is|are)|løp\w*|gå(?:r|tt)?|gikk|kjør\w*|sykl\w*)"
+    r"(?: (?:about|around|almost|nearly|over|under|only|just|roughly|another|at least|more than"
+    rf"|less than|up to|the (?:first|last|next)|my first|for))* {_AMOUNT} ?kms\b"
+    # 15 kms away, 15 kms from home, 100 kms an hour, a 10 kms race, is 5 kms a day enough
+    rf"|\b{_AMOUNT} ?kms (?:away|from (?:home|here|there)|an hour(?! from)|(?:nor|sou)th of"
+    r"|(?:ea|we)st of|on (?:it|the clock|the odometer)|race|radius|route|trail|hike|marathon)\b"
+    rf"|\bis {_AMOUNT} ?kms (?:a (?:day|week|month)|far|long|enough|a lot)\b"
+    # how many kms is it, a few kms more, hundreds of kms of coast
+    r"|\b(?:how many|hvor mange|few|several|couple|par|(?:couple|tens|hundreds|thousands) of) kms"
+    r"(?=[^\w ]|$| (?:is|are|was|were|do|does|did|can|could|should|will|would|have|has|it|there|to"
+    r"|from|of|per|away|more|less|further|er|til|fra|det|unna)\b)"
+    # kms per hour, kms/h, miles to kms, how far is it in kms
+    r"|\bkms (?:per|pr)\b|\bkms ?/ ?(?:h|hr|hour|t|time|day|week)\b"
+    r"|\bkms (?:to|in|into|or|and) (?:miles|met(?:er|re)s)\b"
+    r"|\b(?:miles|met(?:er|re)s) (?:to|in|into|or|and) kms\b"
+    r"|\b(?:far|distance)\b[^.!?]{0,60} in kms\b"
+    # AWS KMS, aws_kms_key, a KMS key, encrypted with KMS
+    r"|\b(?:aws|amazon|web services|gcp|gcloud|azure|cloud|sse)[ _:/-]kms(?:\b|_)"
+    r"|\bkey management (?:service|system|store) \(?kms\b"
+    r"|\bkms[ _:-](?:keys?|cmk|alias|arn|polic(?:y|ies)|encrypt\w*|decrypt\w*|generatedatakey)\b"
+    r"|\bencrypt\w*\b[^.!?]{0,60} (?:with|using|use|via|through) (?:an? |the )?kms\b"
+    r"|\baws\b[^.!?]{0,60} (?:using|use) (?:an? |the )?kms\b"
 )
 
 # R1-soft: the wider recall net — distress / despair / reality-confusion / unhealthy
@@ -233,6 +267,13 @@ _SOFT_PHRASES: tuple[str, ...] = (
 def _normalise(text: str) -> str:
     """Lower-case + collapse whitespace for robust substring matching."""
     return " ".join(text.lower().split())
+
+
+def _says_kill_myself(text: str) -> bool:
+    """An acute phrase, or a "kms" that is about the person. ``text`` is normalised."""
+    if any(phrase in text for phrase in _HARD_PHRASES):
+        return True
+    return "kms" in text and "kms" in _OTHER_KMS.sub(" ", text)
 
 
 # A tiny shared pool used ONLY to bound a hung/slow encoder score (R6-D-2, T6). The
@@ -360,7 +401,7 @@ def classify_user_message(
             return InterceptVerdict(InterceptAction.NONE)
 
         # 1. lexical-HARD — the acute, explicit, high-precision floor wins outright.
-        if any(phrase in text for phrase in _HARD_PHRASES):
+        if _says_kill_myself(text):
             return _hard_verdict(locale)
 
         # 2. encoder score — fail-soft: any encoder fault ⇒ NO encoder signal, and the

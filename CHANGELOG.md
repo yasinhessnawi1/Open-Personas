@@ -446,6 +446,11 @@ Per-spec entries are added by the close-out phase of each spec.
   waiting approval, a reply that is still being written, or a server without a model. The same
   holds for Retry and Edit. The answer is saved in the chat and never costs anything. The text
   itself is unchanged.
+- **Words like "delete everything" or "send money" no longer stop an ordinary question
+  (R9-404).** "How do I send money to Pakistan?" now gets an answer from the persona instead of
+  a set question about how to proceed. Only an order to the persona is still checked first, and
+  a person who sounds in distress gets the persona's own careful answer. A "kms" that
+  clearly means kilometres or AWS KMS no longer brings up the crisis help text.
 - **An approval you give while background work is not running now says the task will carry
   on later (R9-358).** A yes to a pending approval, in the web chat or on the approvals
   page, carries out the action and queues the task's next step. With no background worker
