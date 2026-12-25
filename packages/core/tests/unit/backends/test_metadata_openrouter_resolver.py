@@ -60,6 +60,27 @@ class TestOpenRouterResolver:
         assert md.cost_output_per_1k_tokens == pytest.approx(1.50)
         assert md.context_length == 200000
 
+    @pytest.mark.parametrize(
+        ("published", "cents"),
+        [({"input_cache_read": "0.0000003"}, 0.03), ({}, None), ({"input_cache_read": "-1"}, None)],
+        ids=["published", "absent", "sentinel"],
+    )
+    def test_maps_the_cached_input_price_when_there_is_one(
+        self, published: dict[str, str], cents: float | None
+    ) -> None:
+        """TC0. It is optional, so a sentinel leaves the model priced, only without it."""
+        entry = {
+            "id": "good/model",
+            "context_length": 128000,
+            "pricing": {"prompt": "0.000003", "completion": "0.000015", **published},
+        }
+        md = OpenRouterModelMetadataResolver(_client({"data": [entry]})).resolve("good/model")
+        assert md is not None
+        assert md.cost_input_per_1k_tokens == pytest.approx(0.30)
+        assert md.cost_cached_input_per_1k_tokens == (
+            None if cents is None else pytest.approx(cents)
+        )
+
     def test_maps_capability_flags(self) -> None:
         resolver = OpenRouterModelMetadataResolver(_client())
         sonnet = resolver.resolve("anthropic/claude-3.5-sonnet")

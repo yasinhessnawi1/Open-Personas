@@ -97,6 +97,12 @@ class ChainedModelMetadataResolver:
             return self._openrouter.resolve(model_id)
         return None
 
+    def resolve_catalog(self, model_id: str) -> ModelMetadata | None:
+        """What the OpenRouter catalog alone says about ``model_id``, never fetching (TC0)."""
+        no_fetch = getattr(self._openrouter, "resolve_no_fetch", None)
+        hit: ModelMetadata | None = no_fetch(model_id) if callable(no_fetch) else None
+        return hit
+
     def resolve_with_source(
         self, model_id: str, *, allow_fetch: bool = True
     ) -> tuple[ModelMetadata, MetadataSource] | None:
@@ -122,11 +128,11 @@ class ChainedModelMetadataResolver:
             if static_hit is not None:
                 return static_hit, "static"
         if self._openrouter is not None:
-            if allow_fetch:
-                catalog_hit = self._openrouter.resolve(model_id)
-            else:
-                no_fetch = getattr(self._openrouter, "resolve_no_fetch", None)
-                catalog_hit = no_fetch(model_id) if callable(no_fetch) else None
+            catalog_hit = (
+                self._openrouter.resolve(model_id)
+                if allow_fetch
+                else self.resolve_catalog(model_id)
+            )
             if catalog_hit is not None:
                 return catalog_hit, "catalog"
         return None

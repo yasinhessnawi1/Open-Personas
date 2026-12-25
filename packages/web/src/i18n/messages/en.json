@@ -964,6 +964,14 @@
   "chat": {
     "placeholder": "Message {name}…",
     "send": "Send",
+    "stop": {
+      "button": "Stop the answer",
+      "stopping": "Stopping",
+      "failed": "Couldn't stop the answer. Try again",
+      "label": "Stopped",
+      "labelAfterTool": "Stopped. Anything a tool already did is not undone.",
+      "tool": "Stopped while using {tool}"
+    },
     "thinking": "{name} is thinking…",
     "recalling": "Recalling from {store} memory",
     "you": "You",

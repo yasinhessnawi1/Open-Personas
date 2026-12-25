@@ -586,6 +586,56 @@ def _load_conversation(conn: Connection, conversation_id: str) -> Conversation:
     )
 
 
+#: What the model reads in place of a reply stopped before its first word (TC0). The row
+#: stays in the prompt rather than being left out, for two reasons: ``compacted_up_to`` is an
+#: index into this list, and some local chat templates refuse two user messages in a row.
+_STOPPED_REPLY_MARKER = "(This reply was stopped before any text was written.)"
+
+
+def _stopped_tools_note(events: object) -> str:
+    """What the tools of a stopped reply did, from its saved event log; ``""`` without any.
+
+    The saved text need not mention them, so without this the model would send the same mail
+    again. A call without a saved result may or may not have acted.
+    """
+    waiting: list[str] = []
+    finished: list[str] = []
+    failed: list[str] = []
+    for event in events if isinstance(events, list) else []:
+        data = event.get("data") if isinstance(event, dict) else None
+        if not isinstance(data, dict):
+            continue
+        if event.get("type") == "tool_calling":
+            waiting.extend(str(call.get("name")) for call in data.get("tool_calls") or [])
+        elif event.get("type") == "tool_result":
+            name = str(data.get("tool_name"))
+            if name in waiting:
+                waiting.remove(name)
+            (failed if data.get("is_error") else finished).append(name)
+    groups = (
+        ("Tools that finished", finished),
+        ("Tools that failed", failed),
+        ("Tools whose result is unknown, they may have acted", waiting),
+    )
+    return " ".join(f"{label}: {', '.join(names)}." for label, names in groups if names)
+
+
+def _prompt_content(row: dict[str, object]) -> str:
+    """The text a message row gives the model: its own content, except for a stopped reply.
+
+    A turn cancelled before any text saves an empty assistant row, and a backend sends that
+    on as an empty assistant message, which a provider may refuse. A stopped reply that used
+    tools says so (:func:`_stopped_tools_note`).
+    """
+    content = str(row["content"])
+    if row.get("streaming_status") != "cancelled":
+        return content
+    tools = _stopped_tools_note(row.get("stream_events"))
+    if content.strip():
+        return f"{content}\n\n(This reply was stopped. {tools})" if tools else content
+    return f"{_STOPPED_REPLY_MARKER[:-1]} {tools})" if tools else _STOPPED_REPLY_MARKER
+
+
 def _to_message(row: dict[str, object]) -> ConversationMessage:
     """Build a ConversationMessage from a DB row. ``role`` is constrained to the
     valid set by the ``messages_role_check`` DB CHECK, so the cast is sound."""
@@ -599,7 +649,7 @@ def _to_message(row: dict[str, object]) -> ConversationMessage:
     # Legacy / connector / A9-delegation channel shapes degrade to {} (fail-soft).
     metadata = metadata_from_channel(row.get("channel"))
     return ConversationMessage(
-        role=role, content=str(row["content"]), created_at=created_at, metadata=metadata
+        role=role, content=_prompt_content(row), created_at=created_at, metadata=metadata
     )
 
 
@@ -1266,6 +1316,8 @@ async def stream_turn(handle: ChatTurnHandle) -> AsyncIterator[bytes]:
     while True:
         item = await handle.events.get()
         if item is None:  # end-of-stream sentinel
+            # A second tab on the same turn drains the same queue, so it must find it too.
+            handle.events.put_nowait(None)
             break
         kind, payload = item
         if kind == "event":

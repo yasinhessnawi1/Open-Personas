@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowUp } from "lucide-react";
+import { ArrowUp, Square } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useAuth } from "@/auth";
@@ -17,6 +17,7 @@ import { buttonVariants } from "@/components/ui/button";
 import { DocumentChip } from "@/components/ui/document-chip";
 import { Textarea } from "@/components/ui/textarea";
 import type { ApiError } from "@/lib/api/client";
+import { CHAT_STOP_ENABLED } from "@/lib/chat/stop-switch";
 import {
   isLastAssistantMessage,
   isLastUserMessage,
@@ -121,6 +122,8 @@ export function ChatWindow({
   const {
     messages,
     streaming,
+    stopping,
+    stop,
     error,
     turnError,
     send,
@@ -129,6 +132,15 @@ export function ChatWindow({
     regenerate,
     editAndRerun,
   } = useChat(conversationId, initialMessages, persona.id);
+  // TC0: a stopped turn stays busy until its saved state is shown, so a message
+  // sent at once cannot be overwritten by that reload.
+  const busy = streaming || stopping;
+  const handleStop = async () => {
+    // The button is about to be disabled or replaced; keep the keyboard's place.
+    textareaRef.current?.focus();
+    if (!(await stop()))
+      notify({ level: "error", title: t("stop.failed"), persist: false });
+  };
   // R9-025 leg C — retry: a REAL server-side regenerate (supersedes the old
   // reply, re-runs on the SAME preceding user turn) — see the retry-seam
   // decision note in message-element.tsx and use-chat.ts's `regenerate`.
@@ -288,7 +300,7 @@ export function ChatWindow({
 
   async function submit() {
     const value = input.trim();
-    if (!value || streaming) return;
+    if (!value || busy) return;
     // D-OWNER-12-10-b ruling 8: nothing is sent before the sensitive-data answer is known.
     if (!sensitiveDataReady) return;
     if (attachmentsBlockSend(attach.attachedImages)) return;
@@ -343,7 +355,7 @@ export function ChatWindow({
   const retryAllowed = turnRetryAllowed(turnError);
 
   const sendBlocked =
-    streaming ||
+    busy ||
     !sensitiveDataReady ||
     !input.trim() ||
     attachmentsBlockSend(attach.attachedImages);
@@ -424,13 +436,13 @@ export function ChatWindow({
                         ? handleRetryMessage
                         : undefined
                     }
-                    retryDisabled={streaming}
+                    retryDisabled={busy}
                     onEditMessage={
                       isLastUserMessage(messages, i)
                         ? handleEditMessage
                         : undefined
                     }
-                    editDisabled={streaming}
+                    editDisabled={busy}
                     onTurnIntoFile={handleTurnIntoFile}
                     turnIntoFileDisabled={streaming}
                   />
@@ -526,14 +538,29 @@ export function ChatWindow({
                   rows={1}
                   className="max-h-40 min-h-10 flex-1 resize-none field-sizing-content"
                 />
-                <button
-                  type="submit"
-                  disabled={sendBlocked}
-                  aria-label={t("send")}
-                  className={cn(buttonVariants({ size: "icon" }))}
-                >
-                  <ArrowUp className="size-4" />
-                </button>
+                {CHAT_STOP_ENABLED && busy ? (
+                  <button
+                    type="button"
+                    disabled={stopping}
+                    aria-label={t(stopping ? "stop.stopping" : "stop.button")}
+                    // A double click on Send must not stop the answer it started.
+                    onClick={(e) => {
+                      if (e.detail < 2) void handleStop();
+                    }}
+                    className={cn(buttonVariants({ size: "icon" }))}
+                  >
+                    <Square className="size-3.5 fill-current" />
+                  </button>
+                ) : (
+                  <button
+                    type="submit"
+                    disabled={sendBlocked}
+                    aria-label={t("send")}
+                    className={cn(buttonVariants({ size: "icon" }))}
+                  >
+                    <ArrowUp className="size-4" />
+                  </button>
+                )}
               </div>
 
               {/* Spec 35: the editorial composer hint — the send-key affordance,

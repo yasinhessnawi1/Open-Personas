@@ -63,10 +63,14 @@ if TYPE_CHECKING:
     from persona.approvals import ProposalStatus
 
     from persona_api.approvals.resolver import ResolutionOutcome
+    from persona_api.background.chat_turn_worker import ChatTurnHandle
 
 _log = get_logger("api.conversations")
 
 router = APIRouter(prefix="/v1", tags=["conversations"])
+
+#: On every chat stream: the id of the message the turn writes, for ``active-turn/cancel``.
+TURN_MESSAGE_ID_HEADER = "X-Turn-Message-Id"
 
 
 @router.post(
@@ -226,7 +230,7 @@ async def delete_conversation(
 
     A turn still streaming in this conversation is cancelled first (R9-316), the way
     persona erasure cancels its live work: it ends ``cancelled``, stops calling the
-    model, and is not charged, like any user cancel. Without this it ran on, failed
+    model, and is not charged. Without this it ran on, failed
     at its write-back once the row was gone, and ended as an error.
 
     404 if not the caller's conversation (RLS-scoped).
@@ -573,17 +577,19 @@ async def post_message(
     return StreamingResponse(
         chat_service.stream_turn(handle),
         media_type="text/event-stream",
-        headers=_turn_response_headers(request),
+        headers=_turn_response_headers(request, handle),
     )
 
 
-def _turn_response_headers(request: Request) -> dict[str, str]:
-    """The rate-limit headers a chat-turn-shaped route copies onto its SSE response
+def _turn_response_headers(request: Request, handle: ChatTurnHandle) -> dict[str, str]:
+    """The id of the message this turn writes (TC0: a stop names it), and
+    the rate-limit headers a chat-turn-shaped route copies onto its SSE response
     (FastAPI doesn't auto-merge a dependency's headers into a route-built
     ``StreamingResponse`` — shared by ``post_message`` / ``regenerate_message`` /
     ``edit_message``)."""
     decision = getattr(request.state, "rate_limit_decision", None)
-    return decision.headers() if decision is not None else {}
+    headers = decision.headers() if decision is not None else {}
+    return {**headers, TURN_MESSAGE_ID_HEADER: handle.assistant_message_id}
 
 
 @router.post(
@@ -639,7 +645,7 @@ async def regenerate_message(
     return StreamingResponse(
         chat_service.stream_turn(handle),
         media_type="text/event-stream",
-        headers=_turn_response_headers(request),
+        headers=_turn_response_headers(request, handle),
     )
 
 
@@ -694,7 +700,7 @@ async def edit_message(
     return StreamingResponse(
         chat_service.stream_turn(handle),
         media_type="text/event-stream",
-        headers=_turn_response_headers(request),
+        headers=_turn_response_headers(request, handle),
     )
 
 
@@ -792,19 +798,27 @@ async def stream_active_turn_events(
 async def cancel_active_turn(
     conversation_id: str,
     request: Request,
+    message_id: str | None = None,
     user: AuthenticatedUser = Depends(get_current_user),
 ) -> dict[str, str]:
     """Explicitly cancel a live chat turn (mirrors ``/runs/{id}/cancel``; P1, T4).
 
-    Flips the turn's task cancel (``ChatTurnRegistry.request_cancel``): the worker
-    finalizes the partial as ``cancelled`` and does NOT bill (D-P1-billing-contract).
+    Flips the turn's task cancel (``ChatTurnRegistry.request_stop``): the worker
+    finalizes the partial as ``cancelled`` and charges the part already used, once.
+    A turn stopped before it used anything is not charged.
+    With ``message_id`` (the ``X-Turn-Message-Id`` of the turn's stream) only the turn
+    writing that message is stopped, so a late stop cannot end the next answer.
     RLS-scoped → 404 if the conversation isn't the caller's; 404 if no live turn.
     """
     chat_service.get_conversation(
         rls_engine=request.app.state.rls_engine, conversation_id=conversation_id
     )
     registry = getattr(request.app.state, "chat_turn_registry", None)
-    cancelled = registry.request_cancel(conversation_id) if registry is not None else False
+    cancelled = (
+        registry.request_stop(conversation_id, message_id=message_id)
+        if registry is not None
+        else False
+    )
     if not cancelled:
         raise TurnNotActiveError("no active turn", context={"conversation_id": conversation_id})
     audit_service.record(
