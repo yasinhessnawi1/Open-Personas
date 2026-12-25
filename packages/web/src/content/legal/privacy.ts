@@ -34,8 +34,8 @@ For any question about your data, or to use any of your rights, write to [[OWNER
 - your conversations: the messages you write and the replies you get;
 - your personas' memory: facts, events and summaries they keep from your conversations, the links between them, and earlier versions of a memory you corrected. The facts and links are shared between your own personas, never with other users;
 - files you upload and files your personas create. We remove the location and camera data (EXIF) from images you upload;
-- tasks, schedules and reminders, the results of runs, and the approvals you give or refuse;
-- the services you connect, and the messages a persona reads or sends through them;
+- tasks, schedules and reminders, with the time zone they run in, the results of runs, and the approvals you give or refuse;
+- the services you connect, the id, phone number or email address you use on a chat app you connect, and the messages a persona reads or sends through them;
 - if you use a persona in Claude, the turns and facts that Claude sends back to be saved (see "Using a persona in Claude").
 
 **Voice.** Voice is not available yet. When it launches and you use it, your speech is turned into text and the persona's reply is turned into speech. We keep the text of what was said, not the recording. See "Voice" below.
@@ -133,14 +133,14 @@ Memory search runs on our own servers. The models that find relevant memories, a
 | Tavily | Web search, when a persona searches the web | The search words the persona chose | United States |
 | E2B | Runs code in an isolated sandbox, when a persona runs code | The code and the files it needs | United States |
 | Postmark | Carries email, if you connect the email channel | Sender, recipient, subject and text of each email | United States |
-| Twilio | Will carry SMS and WhatsApp messages, once those channels open (they show as coming soon today) | The messages a persona sends there and the messages you write there, with your phone number | United States |
+| Twilio | Carries SMS and WhatsApp messages, if you use a persona there. The app still shows both as coming soon | The messages a persona sends there and the messages you write there, with your phone number | United States |
 | Microsoft Azure | Will host our voice server, when voice launches | The audio and text of a voice call while it runs, and the persona, memories and conversation the call needs, read from our database over an encrypted link | EU (Belgium Central) |
 | Gladia | Will turn speech into text, when voice launches | The audio of what you say | France (EU), and other countries where it operates |
 | ElevenLabs | Will turn replies into speech, when voice launches | The text of the persona's spoken replies | United States |
 
 **Only when you use them.** Apart from hosting, sign-in, payments and the AI models, the companies above get data only when you use the feature they serve. In more detail:
 
-- **Messaging and email you connect**: Telegram, Discord and Slack get the messages a persona sends there and send us the messages you write there, under their own terms. For the email channel, Postmark carries the emails in both directions.
+- **Messaging and email you connect**: Telegram, Discord and Slack get the messages a persona sends there and send us the messages you write there, under their own terms. For the email channel, Postmark carries the emails in both directions. For SMS and WhatsApp, Twilio carries the messages in both directions, and WhatsApp gets its messages under its own terms.
 - **Web search**: when a persona searches the web, the search words it chose go to Tavily.
 - **Web pages**: when a persona reads a web page, our server fetches that page from its website.
 - **Running code**: when a persona runs code, the code and the files it needs go to E2B.
@@ -155,7 +155,7 @@ Memory search runs on our own servers. The models that find relevant memories, a
     {
       id: "transfers",
       heading: "Data sent outside the EEA",
-      body: `Our servers and database are in the EU. Some processors above are based in the United States or reach it, mainly OpenRouter and the AI model companies, Clerk, Cloudflare, Tavily, E2B, Postmark and, when voice launches, ElevenLabs. The processors we use today work for us under a data processing agreement, except Tavily and E2B: they give theirs on request, and we do not have it in place yet. Tavily gets data only when a persona searches the web, and E2B only when a persona runs code. When data goes to a country without an EU adequacy decision, the transfer relies on the EU-US Data Privacy Framework where the company is certified under it, and otherwise on the European Commission's Standard Contractual Clauses in our data processing agreement with that company. For Tavily and E2B that safeguard comes with the agreement we do not have yet.
+      body: `Our servers and database are in the EU. Some processors above are based in the United States or reach it, mainly OpenRouter and the AI model companies, Clerk, Cloudflare, Tavily, E2B, Postmark, Twilio and, when voice launches, ElevenLabs. The processors we use today work for us under a data processing agreement, except Tavily and E2B: they give theirs on request, and we do not have it in place yet. Tavily gets data only when a persona searches the web, and E2B only when a persona runs code. When data goes to a country without an EU adequacy decision, the transfer relies on the EU-US Data Privacy Framework where the company is certified under it, and otherwise on the European Commission's Standard Contractual Clauses in our data processing agreement with that company. For Tavily and E2B that safeguard comes with the agreement we do not have yet.
 
 - **Data Privacy Framework**: Oracle, Vercel, Clerk, Stripe, Cloudflare, Microsoft, Postmark, Twilio and ElevenLabs state that they are certified under it.
 - **Standard Contractual Clauses**: OpenRouter, and any company above when its certification does not cover a transfer.
@@ -167,7 +167,8 @@ You can ask us for a copy of the safeguards that apply.`,
       heading: "How long we keep it",
       body: `| Data | How long |
 | --- | --- |
-| Your account, personas, conversations, memory, files, tasks and connected services | Until you delete them, or delete your account |
+| Your account, personas, conversations, memory, files, tasks and the tools you added | Until you delete them, or delete your account. "Deleting your data" says what can stay longer |
+| The id, phone number or email address you used on a chat app you connected | Until you delete your account, also after you disconnect the app |
 | A memory you tell a persona to forget | Removed when you forget it |
 | Per-turn usage records | Until you delete the conversation, the persona or your account |
 | Activity records | Until you delete your account. After that they are kept with no end date, without their content and with your account id replaced |
@@ -187,6 +188,8 @@ You can ask us for a copy of the safeguards that apply.`,
 **Forget what was saved from Claude.** These turns are in Memory, under Episodic, marked "Saved from Claude". You can forget a whole turn, which removes its facts too, or a single fact. Memory lists the newest 1,000 turns for each persona. To remove older ones, delete the persona or write to us.
 
 **Delete a conversation.** Deleting a conversation removes its messages. You can also tick the option to forget the conversation's memory. That also removes the facts a persona learned only from that conversation, and removes the conversation as a source of facts that something else in Memory also supports; the dialog shows how many facts go before you confirm. A fact that stays because something else also supports it can still contain wording from the deleted conversation. Correct or forget it in Memory to remove that too.
+
+**Disconnect a chat app.** Your personas can no longer be reached there. We still keep the id, phone number or email address you used there until you delete your account.
 
 **Delete a persona.** Deleting a persona removes it at once, with its conversations, its files, its tasks, its wellbeing markers and the memories that came only from it. Memories your other personas also hold stay with them, without the deleted persona's part. Activity records about it (without their content) stay until you delete your account. It cannot be undone.
 
