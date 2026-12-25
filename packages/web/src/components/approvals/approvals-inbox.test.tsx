@@ -373,4 +373,22 @@ describe("ApprovalsInbox", () => {
     expect(document.body.textContent).toContain("kari@example.com");
     expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
   });
+
+  it("says plainly Approved when nothing was changed after all (R9-431)", async () => {
+    api.decideApproval.mockResolvedValue({
+      outcome: "approve",
+      executed: true,
+      note: "",
+      status: "consumed",
+    });
+    await approveChanged("Hi", "Hi");
+
+    expect(await screen.findByText("Approved.")).toBeTruthy();
+    expect(screen.queryByText("Approved with your edits.")).toBeNull();
+    // Still sent as it stands on screen, so the server can compare it.
+    expect(api.decideApproval).toHaveBeenCalledWith("test-token", "p1", {
+      decision: "modify",
+      edited_arguments: { to: "bjorn@example.com", body: "Hi" },
+    });
+  });
 });

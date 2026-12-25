@@ -32,15 +32,24 @@ const ASKED_AGAIN: CardResolution = {
   note: "reconfirm",
 };
 
+/** Whether the arguments that were sent are the ones of this version of the action. */
+function isUnchanged(
+  approval: ApprovalOut,
+  { edited_arguments: sent }: ApprovalDecisionRequest,
+): boolean {
+  return Object.entries(sent ?? {}).every(
+    ([key, value]) =>
+      JSON.stringify(approval.arguments[key]) === JSON.stringify(value),
+  );
+}
+
 /** Whether the edit that was just sent is the version the record holds now. */
 function holdsEdit(
   recorded: ApprovalOut,
-  { edited_arguments: sent }: ApprovalDecisionRequest,
+  req: ApprovalDecisionRequest,
 ): boolean {
-  if (!sent || !recorded.edited) return false;
-  return Object.entries(sent).every(
-    ([key, value]) =>
-      JSON.stringify(recorded.arguments[key]) === JSON.stringify(value),
+  return (
+    req.decision === "modify" && recorded.edited && isUnchanged(recorded, req)
   );
 }
 
@@ -120,7 +129,8 @@ export function ApprovalsInbox({
   );
 
   const onDecide = useCallback(
-    async (proposalId: string, req: ApprovalDecisionRequest) => {
+    async (approval: ApprovalOut, req: ApprovalDecisionRequest) => {
+      const proposalId = approval.proposal_id;
       setBusy((b) => ({ ...b, [proposalId]: true }));
       let result: ApprovalDecisionResult | null = null;
       let arrived = true;
@@ -141,7 +151,8 @@ export function ApprovalsInbox({
           );
         } else {
           // approve / deny / already-handled — reflect the DURABLE outcome (A6-D-3), never error.
-          const edited = req.decision === "modify" && result.executed;
+          // Pressing "Approve with my changes" without a change is a plain approval.
+          const edited = result.executed && !isUnchanged(approval, req);
           setResolutions((r) => ({
             ...r,
             [proposalId]: { outcome, status, note, edited },
@@ -189,7 +200,7 @@ export function ApprovalsInbox({
       resolution={resolutions[approval.proposal_id] ?? null}
       busy={busy[approval.proposal_id] ?? false}
       unread={unread[approval.proposal_id] ?? false}
-      onDecide={(req) => onDecide(approval.proposal_id, req)}
+      onDecide={(req) => onDecide(approval, req)}
     />
   );
 

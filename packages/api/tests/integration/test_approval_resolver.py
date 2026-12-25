@@ -774,3 +774,27 @@ async def test_the_structured_inbox_edit_lands_modified_too(
 
     assert executor.status_during_replay is ProposalStatus.MODIFIED
     assert approvals.get_proposal("user_a", "p1").status is ProposalStatus.CONSUMED
+
+
+async def test_an_inbox_edit_that_changes_nothing_is_a_plain_approval(
+    migrated_engine: Engine, app_engine: Engine
+) -> None:
+    """R9-431: neither the status nor the trail a reopened card reads may claim an edit."""
+    _seed(migrated_engine, "user_a", "persona_a")
+    resolver, approvals, executor, _n, _cp = _probe_resolver(app_engine, _approve())
+    _waiting_task(TaskStore(app_engine), owner="user_a", persona="persona_a", task_id="t1")
+    approvals.create_proposal(_proposal("user_a", "persona_a", "t1"))
+
+    await resolver.resolve_structured(
+        "user_a",
+        "p1",
+        decision=InboxDecision.MODIFY,
+        edited_arguments=dict(_ARGS),
+        verbatim_reply="modify",
+        channel="web",
+        now=_NOW,
+    )
+
+    assert executor.calls == [("send_email", _ARGS)]
+    assert executor.status_during_replay is ProposalStatus.APPROVED
+    assert approvals.list_edited_proposal_ids("user_a", ["p1"]) == frozenset()
