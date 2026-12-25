@@ -833,7 +833,7 @@ still an image that has 075:
 
 ```bash
 # on the host, as deploy, in /opt/open-persona/repo/deploy/server
-bin/compose.sh run --rm -w /app/packages/api migrate alembic downgrade 073_worker_job_types
+bin/compose.sh run --rm -w /app/packages/api migrate alembic downgrade 074_approval_asked_in
 ```
 
 Then start the old api and the old voice in the same sitting: a newer one reads columns that are

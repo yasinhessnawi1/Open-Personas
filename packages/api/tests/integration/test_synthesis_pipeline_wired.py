@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -40,6 +41,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from persona.stores.embedder import Embedder
+    from persona_api.services.background_limit import HeldUntil
     from sqlalchemy.engine import Engine
 
 pytestmark = pytest.mark.integration
@@ -131,7 +133,12 @@ def seeded(migrated_engine: Engine) -> Engine:
 
 
 def _build_worker(
-    *, dispatch_engine: Engine, app_engine: Engine, embedder: Embedder, audit_root: Path
+    *,
+    dispatch_engine: Engine,
+    app_engine: Engine,
+    embedder: Embedder,
+    audit_root: Path,
+    held_until: HeldUntil | None = None,
 ) -> Worker:
     """Compose the worker exactly as ``worker_root.build_worker_registry`` does."""
     graph_backend = PostgresGraphBackend(engine=app_engine, persona_guard=False, node_releaser=None)
@@ -149,7 +156,13 @@ def _build_worker(
         graph_store=graph_store, registry=entity_registry, backend=_CheapBackend()
     )
     registry = JobRegistry()
-    register_synthesis_handler(registry, runner=synthesizer, repository=PgSynthesisRepository())
+    register_synthesis_handler(
+        registry,
+        runner=synthesizer,
+        repository=PgSynthesisRepository(),
+        queue=JobQueue(app_engine),
+        held_until=held_until,
+    )
     return Worker(
         dispatch_engine=dispatch_engine,
         rls_engine=app_engine,
@@ -226,6 +239,43 @@ def test_wired_handler_advances_marker_and_writes_graph(
             text("SELECT state FROM jobs WHERE id = :i"), {"i": job.id}
         ).scalar_one()
     assert state == "succeeded"
+
+
+def test_a_chat_at_the_limit_is_read_once_its_owner_has_room_again(
+    seeded: Engine, app_engine: Engine, embedder: Embedder, tmp_path: Path
+) -> None:
+    """R9-094, with the rights the worker and the webhook have: the held job is written, moved
+    and read as the app role."""
+    now = datetime.now(UTC)
+    worker = _build_worker(
+        dispatch_engine=seeded,
+        app_engine=app_engine,
+        embedder=embedder,
+        audit_root=tmp_path / "audit",
+        held_until=lambda _owner, _chat: now + timedelta(days=20),
+    )
+    payload = SynthesisJobPayload(
+        interaction_kind="conversation",
+        interaction_id=_CONVO,
+        persona_id=_PERSONA,
+        high_water_mark=2,
+    )
+    JobQueue(seeded).enqueue(
+        type="synthesis",
+        owner_id=_OWNER,
+        payload=payload.model_dump(),
+        idempotency_key=synthesis_idempotency_key(payload),
+    )
+
+    assert asyncio.run(worker.run_once()) == 1  # the turn's job leaves the held one
+    assert asyncio.run(worker.run_once()) == 0
+    assert _marker(seeded, _OWNER) is None
+
+    assert JobQueue(app_engine).release_held("another_user", now=now) == 0
+    assert JobQueue(app_engine).release_held(_OWNER, now=now) == 1
+    assert asyncio.run(worker.run_once()) == 1
+    assert _marker(seeded, _OWNER) == 2
+    assert _graph_node_count(seeded, _OWNER) == 1
 
 
 def test_redelivery_is_a_marker_noop_no_duplicate_graph_write(

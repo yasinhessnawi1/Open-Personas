@@ -158,6 +158,9 @@ class _RecordingQueue:
     def bring_forward(self, **_: object) -> bool:
         return False
 
+    def mark_asked_for(self, **_: object) -> int:
+        return 0
+
     def enqueue(self, **kwargs: object) -> None:
         self.enqueued.append(kwargs)
 
@@ -348,7 +351,16 @@ class _NoQueueResume:
         self.triggers: list[object] = []
 
     def bring_forward(self, **_: object) -> bool:
-        return False  # no step with an answer waits
+        return False
+
+    def mark_asked_for(self, **_: object) -> int:
+        return 0
+
+    def retire_queued(self, **_: object) -> int:
+        return 0
+
+    def count_live_attempts(self, **_: object) -> int:
+        return 0
 
     def count_spent_attempts(self, **_: object) -> int:
         return 0

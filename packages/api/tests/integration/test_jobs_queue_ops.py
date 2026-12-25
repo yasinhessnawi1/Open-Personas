@@ -199,6 +199,72 @@ def test_complete_rejects_non_owner(queue: JobQueue) -> None:
     assert not queue.complete(job_id=jid, worker_id="w2")
 
 
+# --- work that waits for the next month (R9-094) -----------------------------
+
+
+def test_what_a_person_asked_for_is_claimed_before_work_that_waited(queue: JobQueue) -> None:
+    """Thirty chats catch up, all due before the file somebody just sent."""
+    due = datetime.now(UTC) - timedelta(hours=1)
+    for n in range(30):
+        queue.hold(
+            type="synthesis", owner_id="user_a", payload={}, idempotency_key=f"held:{n}", until=due
+        )
+    _enqueue(queue, "file")
+
+    assert [job.idempotency_key for job in queue.claim(worker_id="w1", lease_seconds=30)] == [
+        "file"
+    ]
+
+
+def test_released_work_starts_a_few_seconds_apart_and_only_this_owners(
+    queue: JobQueue, migrated_engine: Engine
+) -> None:
+    now = datetime.now(UTC)
+    with migrated_engine.begin() as conn:
+        conn.execute(text("INSERT INTO users (id, email) VALUES ('user_b','b@example.com')"))
+    for owner in ("user_a", "user_b"):
+        for days in (0, 10, 20):
+            queue.hold(
+                type="synthesis",
+                owner_id=owner,
+                payload={},
+                idempotency_key=f"held:{days}",
+                until=now + timedelta(days=days, hours=1),
+            )
+    _enqueue(queue, "tomorrow", scheduled_at=now + timedelta(days=1))
+
+    assert queue.release_held("user_a", now=now, due_after=now + timedelta(hours=9)) == 2
+
+    with migrated_engine.begin() as conn:
+        rows = conn.execute(text("SELECT owner_id, idempotency_key, scheduled_at FROM jobs")).all()
+    due = {(row.owner_id, row.idempotency_key): row.scheduled_at - now for row in rows}
+    assert due == {
+        ("user_a", "held:0"): timedelta(hours=1),
+        ("user_a", "held:10"): timedelta(0),
+        ("user_a", "held:20"): timedelta(seconds=20),
+        ("user_a", "tomorrow"): timedelta(days=1),
+        ("user_b", "held:0"): timedelta(hours=1),
+        ("user_b", "held:10"): timedelta(days=10, hours=1),
+        ("user_b", "held:20"): timedelta(days=20, hours=1),
+    }
+
+
+def test_a_postponed_job_keeps_its_place_unless_it_is_given_another(queue: JobQueue) -> None:
+    now = datetime.now(UTC)
+    _enqueue(queue, "k1")
+    for priority, place in ((-1, -1), (None, -1)):
+        (job,) = queue.claim(worker_id="w1", lease_seconds=30)
+        queue.mark_running(job_id=job.id, worker_id="w1")
+        assert queue.postpone(
+            job_id=job.id, worker_id="w1", reason="later", until=now, priority=priority
+        )
+        latest = queue.latest(
+            owner_id="user_a", job_type="avatar_generation", idempotency_key_prefix="k1"
+        )
+        assert latest is not None
+        assert latest.priority == place
+
+
 # --- reclaim_expired ---------------------------------------------------------
 
 

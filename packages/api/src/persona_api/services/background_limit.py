@@ -8,25 +8,29 @@ started by itself. This module is the one place that says
 * when a person's month begins (:func:`month_window`),
 * what was spent in it, and how much of that was background work (:func:`month_usage`),
 * whether a task step is background work (:func:`is_background_step`),
-* whether background work may still start this month (:class:`BackgroundGate`).
+* whether background work may still start this month, and when it goes on if it may not
+  (:class:`BackgroundGate`).
 
 The sums are read from the ledger every time. There is no counter that could drift from it.
 """
 
 from __future__ import annotations
 
+import zlib
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
+from zoneinfo import ZoneInfo
 
 from dateutil.relativedelta import relativedelta
 from persona.billing.plans import Plan, default_plan, entitled_plan_code, get_plan
 from persona.errors import ScheduleNotFoundError
 from persona.logging import get_logger
 from persona.tasks import Revived, TaskKind, UserDispatch, UserReply
+from persona.timezone import resolve_timezone
 from sqlalchemy import func, select
 
 from persona_api.db.engine import aware_utc, rls_connection
@@ -50,21 +54,27 @@ if TYPE_CHECKING:
 __all__ = [
     "BACKGROUND_LIMIT",
     "BACKGROUND_STEP_REASON",
+    "CATCH_UP_WITHIN",
     "LEDGER_GROUPS",
+    "MONTH_WAIT_REASON",
     "PERSONA_STARTED_PREFIX",
     "STEP_REASON",
+    "STRANDED_REASON",
     "BackgroundGate",
+    "HeldUntil",
     "LedgerGroup",
     "MayStart",
     "Month",
     "MonthUsage",
     "SourceSpend",
     "always_open",
+    "catch_up_at",
     "is_background_step",
     "month_usage",
     "month_window",
     "paused_or_at_limit",
     "unmetered_month",
+    "waiting_text",
 ]
 
 _log = get_logger("api.background_limit")
@@ -76,6 +86,18 @@ BACKGROUND_LIMIT: Final = "background_limit"
 #: Asks whether background work may start for an owner now. ``False`` means the work is left out.
 MayStart = Callable[[str], bool]
 
+#: Asks, for an owner and the id of a task or a chat, when work that may not start now goes on.
+#: ``None`` means that it may start now. For work that must not be left out.
+HeldUntil = Callable[[str, str], datetime | None]
+
+#: When work that waited goes on after the month turned: not at once, because the credits of a
+#: paid month come with the invoice and not with the date, and not all together.
+_CATCH_UP_AFTER: Final = timedelta(hours=2)
+_SPREAD_OVER_PEOPLE: Final = timedelta(hours=6)
+_SPREAD_OVER_WORK: Final = timedelta(hours=1)
+#: By how long after the month turned everything that waited has come due.
+CATCH_UP_WITHIN: Final = _CATCH_UP_AFTER + _SPREAD_OVER_PEOPLE + _SPREAD_OVER_WORK
+
 #: The ledger reason of a task step the person asked for, and of one that ran by itself.
 STEP_REASON: Final = "task_leg"
 BACKGROUND_STEP_REASON: Final = "task_leg_background"
@@ -83,6 +105,17 @@ BACKGROUND_STEP_REASON: Final = "task_leg_background"
 #: How the id of a task begins that came from a persona's own suggestion. Such a task is booked
 #: for one time too, so only its id tells it from a booking the person made.
 PERSONA_STARTED_PREFIX: Final = "itask_"
+
+#: What a step is told that was put back because nothing was running it. The person's Resume
+#: uses the same kind of trigger, so only this text tells the two apart.
+STRANDED_REASON: Final = "nothing was running it, so it was put back where it stopped"
+
+#: Why a step waits for the next month, as its job's row says it. The task page knows by this
+#: text that the step waits for the month and not for credits or for the end of a pause.
+MONTH_WAIT_REASON: Final = "background work used its credits for this month"
+
+#: The longest a paid period of one month can be. A longer period holds several months.
+_ONE_MONTH_AT_MOST: Final = timedelta(days=31)
 
 #: What :attr:`SourceSpend.cost_basis` says when the rows of one source were priced differently.
 _MIXED_BASIS: Final = "mixed"
@@ -181,19 +214,30 @@ class MonthUsage:
     background_used: int
 
 
-def month_window(period_start: datetime | None, *, now: datetime) -> Month:
+def month_window(
+    period_start: datetime | None, *, now: datetime, period_end: datetime | None = None
+) -> Month:
     """The month ``now`` falls in.
 
     Without ``period_start`` (Free) it is the calendar month in UTC, like the free credits.
-    With one it runs from the last monthly return of that day. The returns are counted from
-    ``period_start`` itself, so a plan bought on the 31st comes back to the 31st after a short
-    month, and a renewal event that never arrived does not stretch the month.
+    With one it is the paid period as it is stored, for as long as that period lasts. The end
+    cannot be worked out from the start: a plan bought on the 31st has a period from 28
+    February to 31 March, and one month after the 28th is three days too early.
+
+    When the period is over and the renewal event has not arrived, or its end is not known,
+    the month runs from the last monthly return of the day the period ended (or began). So a
+    missing event does not stretch the month.
     """
     now = now.astimezone(UTC)
     if period_start is None:
         start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
         return Month(start=start, end=start + relativedelta(months=1))
     anchor = period_start.astimezone(UTC)
+    if period_end is not None and period_end - period_start <= _ONE_MONTH_AT_MOST:
+        end = period_end.astimezone(UTC)
+        if now < end:
+            return Month(start=anchor, end=end)
+        anchor = end
     months = (now.year - anchor.year) * 12 + now.month - anchor.month
     if anchor + relativedelta(months=months) > now:
         months -= 1
@@ -240,9 +284,18 @@ class BackgroundGate:
         self._event_channel = event_channel
 
     def may_start(self, owner_id: str) -> bool:
-        """Whether background work may start for this owner now. Never raises.
+        """Whether background work may start for this owner now. Never raises."""
+        return self._paused_month(owner_id) is None
 
-        The person is told once a month before the limit (at 80 percent) and once when the work
+    def held_until(self, owner_id: str, work_id: str) -> datetime | None:
+        """When this work goes on, or ``None`` when it may start now. Never raises."""
+        month = self._paused_month(owner_id)
+        return None if month is None else catch_up_at(month.end, owner_id, work_id)
+
+    def _paused_month(self, owner_id: str) -> Month | None:
+        """The month in which background work is paused, or ``None`` when it is not.
+
+        The person is told once a month before a limit (at 80 percent) and once when the work
         pauses. When the month cannot be read the work runs: a broken check must not silence
         every routine.
         """
@@ -251,7 +304,7 @@ class BackgroundGate:
             with rls_connection(self._engine, owner_id) as conn:
                 account = _account(conn, user_id=owner_id, now=now)
                 if account.limit_lifted:
-                    return True
+                    return None
                 used = _background_used(_spent(conn, user_id=owner_id, since=account.month.start))
         except Exception as exc:  # noqa: BLE001 - see above
             _log.warning(
@@ -259,19 +312,39 @@ class BackgroundGate:
                 err=str(exc),
                 owner_id=owner_id,
             )
-            return True
+            return None
         limit = account.plan.included_allowance_credits // 2
         if used >= limit:
             _log.info("background work is paused for this month", owner_id=owner_id)
-            self._tell(owner_id, "paused", account.month, used=used, limit=limit)
-            return False
+            self._tell(
+                owner_id,
+                "paused",
+                "notifications.backgroundLimit.paused",
+                account.month,
+                used=used,
+                limit=limit,
+            )
+            return account.month
         if used * 5 >= limit * 4:
-            self._tell(owner_id, "warning", account.month, used=used, limit=limit)
-        return True
+            self._tell(
+                owner_id,
+                "warning",
+                "notifications.backgroundLimit.warning",
+                account.month,
+                used=used,
+                limit=limit,
+            )
+        return None
 
-    def _tell(self, owner_id: str, what: str, month: Month, *, used: int, limit: int) -> None:
-        """Say it in the bell, once a month: the month is in the key. Never raises."""
-        ref_id = f"{what}:{month.start.isoformat()}"
+    def _tell(
+        self, owner_id: str, what: str, message_key: str, month: Month, *, used: int, limit: int
+    ) -> None:
+        """Say it in the bell, once a month for each limit. Never raises.
+
+        Both are in the key: after an upgrade the same month has a new limit, and reaching
+        that one is news again.
+        """
+        ref_id = f"{what}:{month.start.isoformat()}:{limit}"
         try:
             with rls_connection(self._engine, owner_id) as conn:
                 is_new = create_notification(
@@ -280,7 +353,7 @@ class BackgroundGate:
                     kind=BACKGROUND_LIMIT,
                     ref_id=ref_id,
                     level="warning",
-                    message_key=f"notifications.backgroundLimit.{what}",
+                    message_key=message_key,
                     # Credits and an instant: the page writes them as dollars and a local date.
                     params={
                         "used": str(used),
@@ -294,6 +367,26 @@ class BackgroundGate:
                 )
         except Exception as exc:  # noqa: BLE001 - the answer stands whether or not it was told
             _log.warning("could not tell the owner about their limit: {err}", err=str(exc))
+
+
+def catch_up_at(month_end: datetime, owner_id: str, work_id: str) -> datetime:
+    """When work that waited for ``month_end`` goes on. The same ids give the same time."""
+
+    def share(of: timedelta, name: str) -> timedelta:
+        return timedelta(seconds=zlib.crc32(name.encode()) % int(of.total_seconds()))
+
+    return (
+        month_end
+        + _CATCH_UP_AFTER
+        + share(_SPREAD_OVER_PEOPLE, owner_id)
+        + share(_SPREAD_OVER_WORK, work_id)
+    )
+
+
+def waiting_text(until: datetime, *, timezone: str | None) -> str:
+    """Why a task's next step waits, for its owner, with the date in their own time zone."""
+    day = until.astimezone(ZoneInfo(resolve_timezone(timezone, default="UTC")))
+    return f"Waiting until {day.day} {day:%B}. Background work used its credits for this month."
 
 
 def paused_or_at_limit(pause_check: AutonomyPauseCheck, may_start: MayStart) -> AutonomyPauseCheck:
@@ -327,13 +420,16 @@ def is_background_step(
 ) -> bool:
     """Whether this step of ``task`` is work nobody asked for at that moment.
 
-    A step the person set going (their answer, their dispatch, Resume) never is. For any other
+    A step the person set going (their answer, their dispatch, Resume) never is. One the sweep
+    put back is not theirs, though it carries the same trigger as Resume. For any other
     the schedule decides, since an edit in the calendar changes that and not the task's kind,
     and a booking made before kinds were told apart is standing: a routine is background work,
     a booking for one time is not. The kind decides where there is no schedule (a watch), and
     for a task a persona started by itself, which runs once like a booking.
     """
-    if isinstance(trigger, (UserReply, UserDispatch, Revived)):
+    if isinstance(trigger, (UserReply, UserDispatch)):
+        return False
+    if isinstance(trigger, Revived) and trigger.reason != STRANDED_REASON:
         return False
     standing = task.kind is TaskKind.STANDING
     if standing and task.id.startswith(PERSONA_STARTED_PREFIX):
@@ -354,13 +450,18 @@ def _account(conn: Connection, *, user_id: str, now: datetime) -> _Account:
             subscription_t.c.plan_code,
             subscription_t.c.status,
             subscription_t.c.current_period_start,
+            subscription_t.c.current_period_end,
             subscription_t.c.background_limit_off_at,
             subscription_t.c.background_continue_month,
         ).where(subscription_t.c.user_id == user_id)
     ).first()
-    plan_code, status, period_start, off_at, continue_month = row or (None,) * 5
+    plan_code, status, period_start, period_end, off_at, continue_month = row or (None,) * 6
     plan = _entitled_plan(plan_code, status)
-    month = month_window(None if plan.is_default else aware_utc(period_start), now=now)
+    month = (
+        month_window(None, now=now)
+        if plan.is_default
+        else month_window(aware_utc(period_start), now=now, period_end=aware_utc(period_end))
+    )
     return _Account(
         plan=plan,
         month=month,

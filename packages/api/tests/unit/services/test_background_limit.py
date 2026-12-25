@@ -32,6 +32,9 @@ if TYPE_CHECKING:
 _OWNER = "user_month"
 _OTHER = "user_other"
 _NOW = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+#: A paid period of a plan bought on 31 January, as Stripe reports it.
+_FEB_28 = datetime(2027, 2, 28, tzinfo=UTC)
+_MAR_31 = datetime(2027, 3, 31, tzinfo=UTC)
 _FIRST = datetime(2026, 12, 1, tzinfo=UTC)
 
 
@@ -99,6 +102,47 @@ def test_the_month_begins_on_the_first_or_on_the_day_the_paid_period_began(
     assert (month.start, month.end) == (start, end)
 
 
+@pytest.mark.parametrize(
+    ("now", "start", "end"),
+    [
+        # Bought on 31 January: the second paid period is 28 February to 31 March. One month
+        # after its start is the 28th, and the month must not turn over there.
+        (datetime(2027, 3, 29, tzinfo=UTC), _FEB_28, _MAR_31),
+        (_MAR_31 - timedelta(microseconds=1), _FEB_28, _MAR_31),
+        # The renewal event is late: the month turns on the day the period ended.
+        (_MAR_31, _MAR_31, datetime(2027, 4, 30, tzinfo=UTC)),
+        (
+            datetime(2027, 5, 2, tzinfo=UTC),
+            datetime(2027, 4, 30, tzinfo=UTC),
+            datetime(2027, 5, 31, tzinfo=UTC),
+        ),
+    ],
+)
+def test_a_paid_month_ends_when_the_stored_period_ends(
+    now: datetime, start: datetime, end: datetime
+) -> None:
+    month = month_window(_FEB_28, now=now, period_end=_MAR_31)
+    assert (month.start, month.end) == (start, end)
+
+
+def test_the_stored_period_is_the_month_that_is_added_up(ledger: _Ledger) -> None:
+    ledger.subscribe("plus", _FEB_28, period_end=_MAR_31)
+    ledger.book("synthesis:estimate_static", -7, at=datetime(2027, 3, 2, tzinfo=UTC))
+    usage = ledger.month(datetime(2027, 3, 29, tzinfo=UTC))
+    assert (usage.month.start, usage.month.end) == (_FEB_28, _MAR_31)
+    assert usage.background_used == 7
+
+
+def test_a_period_longer_than_a_month_still_has_months() -> None:
+    month = month_window(
+        datetime(2026, 9, 10, tzinfo=UTC),
+        now=_NOW,
+        period_end=datetime(2027, 9, 10, tzinfo=UTC),
+    )
+    assert month.start == datetime(2026, 12, 10, tzinfo=UTC)
+    assert month.end == datetime(2027, 1, 10, tzinfo=UTC)
+
+
 # --- what was spent in it -----------------------------------------------------------------
 
 
@@ -142,7 +186,12 @@ class _Ledger:
             )
 
     def subscribe(
-        self, plan_code: str, period_start: datetime | None, *, status: str = "active"
+        self,
+        plan_code: str,
+        period_start: datetime | None,
+        *,
+        status: str = "active",
+        period_end: datetime | None = None,
     ) -> None:
         with self._engine.begin() as conn:
             conn.execute(
@@ -151,6 +200,7 @@ class _Ledger:
                     plan_code=plan_code,
                     status=status,
                     current_period_start=period_start,
+                    current_period_end=period_end,
                 )
             )
 

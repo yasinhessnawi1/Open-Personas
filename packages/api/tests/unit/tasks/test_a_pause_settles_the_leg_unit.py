@@ -120,6 +120,9 @@ class _DedupQueue:
     def bring_forward(self, **_: object) -> bool:
         return False
 
+    def mark_asked_for(self, **_: object) -> int:
+        return 0
+
     def enqueue(self, **kwargs: object) -> None:
         key = str(kwargs["idempotency_key"])
         if key in self._held:

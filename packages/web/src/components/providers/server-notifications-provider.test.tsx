@@ -176,6 +176,34 @@ describe("ServerNotificationsProvider", () => {
     expect(entry).toHaveAttribute("data-href", "/settings/billing");
   });
 
+  it("says what background work used in dollars, and until when it pauses (R9-094)", async () => {
+    const params = {
+      used: "155",
+      limit: "150",
+      until: "2027-01-15T12:00:00+00:00",
+    };
+    currentRows = [
+      row("b1", "background_limit", "warning:2026-12-15:150", {
+        level: "warning",
+        message_key: "notifications.backgroundLimit.warning",
+        params,
+      }),
+      row("b2", "background_limit", "paused:2026-12-15:150", {
+        level: "warning",
+        message_key: "notifications.backgroundLimit.paused",
+        params,
+      }),
+    ];
+    renderProvider(en);
+    const warning = await screen.findByTestId("entry-b1");
+    const title = warning.getAttribute("data-title");
+    expect(title).toContain("used $1.55 of their $1.50 this month");
+    expect(title).toMatch(/pause until .*January/);
+    expect(screen.getByTestId("entry-b2").getAttribute("data-title")).toMatch(
+      /^Background work is paused until .*January.*\$1\.50 for this month\.$/,
+    );
+  });
+
   it("does not toast on the first poll (silent baseline)", async () => {
     currentRows = [row("n1", "run_terminal", "abc")];
     renderProvider();

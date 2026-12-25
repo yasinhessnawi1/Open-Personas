@@ -411,10 +411,10 @@ def test_a_message_the_check_did_not_score_is_scored_in_its_turn(
 def test_a_counter_that_fails_does_not_cost_the_help(
     chat: Chat, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def _fails(*_a: object) -> int:
+    def _fails(*_a: object, **_k: object) -> int:
         raise RuntimeError("no database")
 
-    monkeypatch.setattr(InMemoryRateLimitStore, "incr", _fails)
+    monkeypatch.setattr(InMemoryRateLimitStore, "take", _fails)
 
     assert said(chat.send(CRISIS_FOR_THE_ENCODER)) == _HELP
 

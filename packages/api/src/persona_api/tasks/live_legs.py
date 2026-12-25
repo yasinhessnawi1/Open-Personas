@@ -8,6 +8,8 @@ All filter a task's own leg jobs, and differ only in which of them count:
   (:func:`has_queued_leg`, R9-420);
 - the revival sweep (R9-148) asks whether ANY leg is still going to run, running included,
   so it never revives a task something is already working on (:func:`live_task_leg_ids`);
+- the task detail asks whether a leg waits for the next month, and until when, to say so
+  (:func:`held_leg_until`, R9-094);
 - the task detail asks whether the NEXT leg is about to start, so the page can say
   "Starting" between a Resume and the worker picking the leg up (:func:`has_starting_leg`).
   A leg queued for later (a timed continuation, a retry backing off) is not starting, so
@@ -32,9 +34,10 @@ from sqlalchemy import Text, and_, bindparam, exists, literal_column, or_, selec
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql.expression import ColumnElement
 
-from persona_api.db.engine import rls_connection
+from persona_api.db.engine import aware_utc, rls_connection
 from persona_api.db.models import jobs as jobs_t
 from persona_api.db.models import runs as runs_t
+from persona_api.services.background_limit import MONTH_WAIT_REASON
 from persona_api.tasks.handler import TASK_LEG_JOB_TYPE
 
 if TYPE_CHECKING:
@@ -50,6 +53,7 @@ __all__ = [
     "LegJob",
     "has_queued_leg",
     "has_starting_leg",
+    "held_leg_until",
     "latest_legs",
     "live_task_leg_ids",
     "starting_task_leg_ids",
@@ -188,6 +192,26 @@ def has_queued_leg(engine: Engine, owner_id: str, task_id: str) -> bool:
     )
     with rls_connection(engine, owner_id) as conn:
         return bool(conn.execute(select(exists(legs))).scalar_one())
+
+
+def held_leg_until(
+    engine: Engine, owner_id: str, task_id: str, *, now: datetime
+) -> datetime | None:
+    """When the task's step goes on that waits for the next month (R9-094), else ``None``."""
+    legs = (
+        _task_legs(task_id)
+        .with_only_columns(jobs_t.c.scheduled_at)
+        .where(
+            jobs_t.c.owner_id == owner_id,
+            jobs_t.c.state == _literal("queued"),
+            # The row's reason is the last one: after the month it can wait for credits too.
+            jobs_t.c.last_error.startswith(MONTH_WAIT_REASON, autoescape=True),
+            jobs_t.c.scheduled_at > now,
+        )
+        .limit(1)
+    )
+    with rls_connection(engine, owner_id) as conn:
+        return aware_utc(conn.execute(legs).scalar_one_or_none())
 
 
 def has_starting_leg(engine: Engine, owner_id: str, task_id: str, *, now: datetime) -> bool:

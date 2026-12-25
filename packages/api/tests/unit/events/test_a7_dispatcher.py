@@ -67,9 +67,13 @@ class FireClaimStub:
 class _FakeQueue:
     def __init__(self) -> None:
         self.enqueued: list[dict[str, Any]] = []
+        self.absorbs = False  # a job at this key is there already
 
-    def enqueue(self, **kwargs: Any) -> None:  # noqa: ANN401
+    def enqueue(self, **kwargs: Any) -> object | None:  # noqa: ANN401
+        if self.absorbs:
+            return None
         self.enqueued.append(kwargs)
+        return object()
 
 
 class _FakeTaskStore:

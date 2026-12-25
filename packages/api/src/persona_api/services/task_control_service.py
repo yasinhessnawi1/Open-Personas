@@ -245,7 +245,8 @@ def resume_task(
     is rescued by its next fire, an ad hoc one never is. The resume therefore rides the
     continuation's resume seam from the salvaged head, whose key carries the spent-attempt
     suffix (D-W1-29), so the consumed row at that head cannot absorb it. A task waiting on the
-    user or on the clock only needs the overlay cleared: its own trigger resumes it. The chat
+    user or on the clock only needs the overlay cleared: its own trigger resumes it. One whose
+    step waits for the next month's share runs now (R9-094). The chat
     verb and the route share this one function.
 
     ``worker_gate`` (R9-353, R9-363: the chat verb and the route pass one) is asked only when
@@ -285,6 +286,9 @@ def resume_task(
         else ""
     )
     if unpaused.state is TaskState.WAITING:
+        if unpaused.wait_kind is not WaitKind.ON_USER:
+            # R9-094: what it waits for can be the next month's share for background work.
+            _continuation(engine, queue).let_the_waiting_step_run(owner_id, task.id, now=now)
         return ControlOutcome(task=unpaused, changed=True, note=note, owner_paused=owner_paused)
     if unpaused.state is TaskState.DEFINED:
         unpaused = store.start(owner_id, task.id, now=now)

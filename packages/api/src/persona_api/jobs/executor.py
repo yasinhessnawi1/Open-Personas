@@ -145,6 +145,9 @@ class JobExecutor:
             job_id=record.id,
             job_type=record.type,
             attempt=record.attempt,
+            idempotency_key=record.idempotency_key,
+            priority=record.priority,
+            last_error=record.last_error,
         )
 
         # THE CHOKE POINT — bind the job owner's RLS scope for the whole handler
@@ -169,6 +172,7 @@ class JobExecutor:
                 reason=str(exc),
                 until=exc.until,
                 gives_way_to=exc.gives_way_to,
+                priority=exc.priority,
             )
             _log.info(
                 "job postponed",

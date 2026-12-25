@@ -133,6 +133,9 @@ mirrors only the `persona-web`-touching surface.
   The cleaning is unchanged.
 - **The bell says when background work is paused for credits (R9-420)**: the new row
   `notifications.credits.paused` opens the billing page, and so do the auto top-up rows.
+- **The bell has texts for the limit on background work (R9-094)**: a warning and a note, with
+  the credits as dollars and the end of the month as a date. The server sends them only with
+  the limit switched on, which is off by default.
 - **Usage shows the whole month in dollars (R9-094)**: on a metered install the card reads
   `GET /v1/me/usage/month` instead of the newest 50 rows of the ledger, with a line for
   what background work took. `surfaceKey` learned every reason that ended in "Other", and

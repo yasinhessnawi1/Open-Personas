@@ -223,6 +223,9 @@ def test_the_boot_sweep_lifts_the_statement_timeout_before_its_scans() -> None:
     class _Result:
         rowcount = 0
 
+        def all(self) -> list[object]:
+            return []
+
     class _Conn:
         dialect = type("D", (), {"name": "postgresql"})()
 

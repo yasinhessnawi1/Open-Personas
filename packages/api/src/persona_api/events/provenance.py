@@ -85,6 +85,8 @@ EVENT_TRIGGER_DEPTH_EXCEEDED: Final = "event_trigger.depth_exceeded"
 EVENT_TRIGGER_TASK_MISSING: Final = "event_trigger.task_missing"
 #: A door-b match had no citable conversation/task grounding (e.g. a link event; A7-D-7).
 EVENT_TRIGGER_UNGROUNDABLE: Final = "event_trigger.ungroundable"
+#: Door a's task already had a step in this place, so this event added none (R9-094).
+EVENT_TRIGGER_FOLDED: Final = "event_trigger.folded"
 
 #: The CLOSED set of audit actions A7 writes. A6 renders these or falls back generically; a NEW
 #: action is a contract change (the shape test asserts every emitted action is in this set).
@@ -100,6 +102,7 @@ EVENT_TRIGGER_AUDIT_ACTIONS: Final[frozenset[str]] = frozenset(
         EVENT_TRIGGER_DEPTH_EXCEEDED,
         EVENT_TRIGGER_TASK_MISSING,
         EVENT_TRIGGER_UNGROUNDABLE,
+        EVENT_TRIGGER_FOLDED,
     }
 )
 
@@ -115,6 +118,8 @@ LOOP_REFUSED_METADATA_KEYS: Final[frozenset[str]] = frozenset({"event_id", "chai
 STORM_DROPPED_METADATA_KEYS: Final[frozenset[str]] = frozenset({"reason", "coalesced_count"})
 #: ``event_trigger.background_limit``: the event that was skipped.
 BACKGROUND_LIMIT_METADATA_KEYS: Final[frozenset[str]] = frozenset({"event_id"})
+#: ``event_trigger.folded``: the event that started nothing, and why.
+FOLDED_METADATA_KEYS: Final[frozenset[str]] = frozenset({"trigger_id", "event_id", "reason"})
 #: ``event_trigger.candidate_wellbeing_dropped`` — ``grounding`` is ``{kind}/{ref}``.
 CANDIDATE_WELLBEING_DROPPED_METADATA_KEYS: Final[frozenset[str]] = frozenset(
     {"event_id", "grounding"}

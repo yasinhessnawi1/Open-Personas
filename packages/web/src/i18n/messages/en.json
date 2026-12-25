@@ -1495,6 +1495,10 @@
     "credits": {
       "paused": "Reminders and tasks are paused: you're out of credits. Add credits and they carry on by themselves."
     },
+    "backgroundLimit": {
+      "warning": "Routines, memory and other background work used {used} of their {limit} this month. At {limit} they pause until {until}. Chat and calls go on.",
+      "paused": "Background work is paused until {until}, so your credits stay for chat and calls. It used its {limit} for this month."
+    },
     "autoTopup": {
       "requiresAction": "Your bank needs to approve the top-up. Add credits once and your card is confirmed.",
       "noCustomer": "Auto top-up is on, but there is no card saved yet. Add credits once to set one up."

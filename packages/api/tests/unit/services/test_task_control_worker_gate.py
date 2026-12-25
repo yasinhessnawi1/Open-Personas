@@ -76,6 +76,9 @@ class _RecordingQueue:
     def bring_forward(self, **_: object) -> bool:
         return False
 
+    def mark_asked_for(self, **_: object) -> int:
+        return 0
+
     def retire_queued(self, **_: object) -> int:
         return 0
 

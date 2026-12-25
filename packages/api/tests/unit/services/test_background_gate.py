@@ -16,7 +16,9 @@ from persona_api.db.models import credit_transactions as credit_transactions_t
 from persona_api.db.models import notifications as notifications_t
 from persona_api.db.models import subscription as subscription_t
 from persona_api.services.background_limit import (
+    CATCH_UP_WITHIN,
     BackgroundGate,
+    catch_up_at,
     month_window,
     paused_or_at_limit,
 )
@@ -70,7 +72,14 @@ class _Account:
                 )
             )
 
-    def subscribe(self, plan_code: str, *, status: str = "active", **lifted: datetime) -> None:
+    def subscribe(
+        self,
+        plan_code: str,
+        *,
+        status: str = "active",
+        period_start: datetime | None = None,
+        **lifted: datetime,
+    ) -> None:
         with self.engine.begin() as conn:
             conn.execute(delete(subscription_t).where(subscription_t.c.user_id == _OWNER))
             conn.execute(
@@ -78,7 +87,7 @@ class _Account:
                     user_id=_OWNER,
                     plan_code=plan_code,
                     status=status,
-                    current_period_start=datetime.now(UTC) - timedelta(hours=3),
+                    current_period_start=period_start or datetime.now(UTC) - timedelta(hours=3),
                     **lifted,
                 )
             )
@@ -120,6 +129,24 @@ def test_work_starts_one_credit_below_half_of_the_month_and_not_at_it(
 
     account.spend(1)
     assert account.may_start() is False
+
+
+def test_work_that_has_to_wait_goes_on_after_the_month_turned(account: _Account) -> None:
+    """Not at once: the credits of a paid month come with the invoice. And always the same time,
+    or a retry would move it."""
+    start = datetime.now(UTC) - timedelta(days=3)
+    account.subscribe("plus", period_start=start)
+    assert account.gate.held_until(_OWNER, "c1") is None
+
+    account.spend(1000)
+    ends = month_window(start, now=datetime.now(UTC)).end
+    times = [account.gate.held_until(_OWNER, f"c{n}") for n in range(50)]
+    assert times == [account.gate.held_until(_OWNER, f"c{n}") for n in range(50)]
+    due = [time for time in times if time is not None]
+    assert timedelta(0) < max(due) - min(due) < timedelta(hours=1)
+    people = [catch_up_at(ends, f"user{n}", "c1") for n in range(200)]
+    assert ends + timedelta(hours=2) <= min(people) < max(people) <= ends + CATCH_UP_WITHIN
+    assert max(people) - min(people) > timedelta(hours=5)
 
 
 def test_somebody_without_a_subscription_row_is_free(account: _Account) -> None:
@@ -213,6 +240,22 @@ def test_the_note_comes_once_and_says_how_much_and_until_when(account: _Account)
     assert note.kind == "background_limit"
     assert month.start.isoformat() in note.ref_id
     assert note.params == {"used": "155", "limit": "150", "until": month.end.isoformat()}
+
+
+def test_each_limit_is_told_once_so_a_pause_after_an_upgrade_is_told_too(
+    account: _Account,
+) -> None:
+    began = datetime.now(UTC) - timedelta(hours=3)
+    account.subscribe("plus", period_start=began)
+    account.spend(1000)
+    for _ in range(2):
+        assert account.may_start() is False
+    account.subscribe("pro", period_start=began)
+    account.spend(2000)
+    for _ in range(2):
+        assert account.may_start() is False
+
+    assert account.bell() == [_PAUSED, _PAUSED]
 
 
 def test_a_step_that_crosses_both_gets_only_the_note(account: _Account) -> None:

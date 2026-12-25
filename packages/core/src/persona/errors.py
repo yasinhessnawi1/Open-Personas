@@ -639,6 +639,7 @@ class JobPostponedError(PersonaError):
         until: When to try again (timezone-aware).
         gives_way_to: The trigger kind of a job of the same type and task that does this
             one's work: when one is there, this job is retired instead of waiting beside it.
+        priority: The job's place in the queue from now on. ``None`` keeps the one it has.
         context: Structured context for the log line.
     """
 
@@ -648,11 +649,13 @@ class JobPostponedError(PersonaError):
         *,
         until: datetime,
         gives_way_to: str | None = None,
+        priority: int | None = None,
         context: dict[str, str] | None = None,
     ) -> None:
         super().__init__(message, context=context)
         self.until = until
         self.gives_way_to = gives_way_to
+        self.priority = priority
 
 
 class MemoryOwnerMissingError(PermanentJobError):
