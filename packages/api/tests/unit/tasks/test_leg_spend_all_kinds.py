@@ -416,7 +416,7 @@ async def test_in_a_real_leg_the_owner_is_charged_for_the_sandbox_exactly_once(
         credits_policy=leg_policy,
         rls_engine=object(),  # type: ignore[arg-type]
     )
-    await handler._bill_leg("user_a", "t1", 0, cost)  # noqa: SLF001
+    await handler._bill_leg("user_a", _task(), _TRIGGER, 0, cost)  # noqa: SLF001
 
     leg_policy.capture_up_to_idempotent.assert_called_once()
     charged = leg_policy.capture_up_to_idempotent.call_args.kwargs
@@ -449,7 +449,7 @@ async def test_a_leg_that_only_ran_the_sandbox_is_still_billed(
         credits_policy=leg_policy,
         rls_engine=object(),  # type: ignore[arg-type]
     )
-    await handler._bill_leg("user_a", "t1", 0, cost)  # noqa: SLF001
+    await handler._bill_leg("user_a", _task(), _TRIGGER, 0, cost)  # noqa: SLF001
 
     leg_policy.capture_up_to_idempotent.assert_called_once()
     assert leg_policy.capture_up_to_idempotent.call_args.kwargs["amount"] >= 1

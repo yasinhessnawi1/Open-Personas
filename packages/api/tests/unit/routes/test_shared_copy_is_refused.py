@@ -21,6 +21,7 @@ from persona_api.config import APIConfig
 from persona_api.editions.credits_policy import UnlimitedCreditsPolicy
 from persona_api.middleware.rate_limit import InMemoryRateLimitStore, RateLimiter
 from persona_api.services import shared_persona_service as service
+from persona_api.services import worker_gate
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "services"))
 from _shared_seed import MEMBER, MEMBERS_OWN, OWNER, PERSONA, make_engine, run  # noqa: E402
@@ -104,8 +105,11 @@ def copy_id(engine: Engine) -> str:
 
 
 @pytest.fixture(scope="module")
-def client(engine: Engine, tmp_path_factory: pytest.TempPathFactory) -> TestClient:
+def client(engine: Engine, tmp_path_factory: pytest.TempPathFactory) -> Iterator[TestClient]:
     """The app with all a route asks for before it looks at the persona."""
+    # The engine here is SQLite, which is refused on its own before (R9-469).
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(worker_gate, "require_worker_database", lambda *_a, **_k: None)
     app = create_app(
         APIConfig(
             database_url="postgresql+psycopg://super@localhost/persona_shell",
@@ -126,7 +130,8 @@ def client(engine: Engine, tmp_path_factory: pytest.TempPathFactory) -> TestClie
     state.job_queue = state.in_process_worker = None
     state.embedder = state.memory_backend = state.audit_logger = MagicMock()
     state.file_storage = state.build_agentic_loop = MagicMock()
-    return TestClient(app, raise_server_exceptions=False)
+    yield TestClient(app, raise_server_exceptions=False)
+    monkeypatch.undo()
 
 
 def _template(path: str) -> str:
