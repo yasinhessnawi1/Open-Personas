@@ -344,13 +344,13 @@ def handle_subscription_updated(event: stripe.Event, context: WebhookContext) ->
 
 
 def handle_subscription_created(event: stripe.Event, context: WebhookContext) -> None:
-    """``customer.subscription.created``: only the erased-account guard (R9-284 T9 M4).
+    """``customer.subscription.created``: the same look at Stripe as for an update.
 
-    A created subscription is stored by ``checkout.session.completed``; this event matters
-    only when the Customer belongs to an erased account, where it is cancelled at once.
+    A subscription made by hand in the Stripe dashboard has no checkout session, so this can
+    be the only event that says it is there. Made for an erased account's Customer, it is
+    cancelled at once (R9-284 T9 M4).
     """
-    sub = _obj(event)
-    _cancelled_for_an_erased_account(context, sub, str(_field(sub, "id") or ""))
+    handle_subscription_updated(event, context)
 
 
 def handle_subscription_deleted(event: stripe.Event, context: WebhookContext) -> None:

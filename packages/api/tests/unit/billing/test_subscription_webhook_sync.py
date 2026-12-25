@@ -216,6 +216,9 @@ class _World:
             },
         )
 
+    def created(self, sub: dict[str, Any]) -> None:
+        self.deliver("customer.subscription.created", sub)
+
     def updated(self, sub: dict[str, Any]) -> None:
         self.deliver("customer.subscription.updated", sub)
 
@@ -375,6 +378,42 @@ def test_checkout_completed_alone_applies_the_plan(world: _World) -> None:
     world.checkout_completed("sub_1")
 
     assert world.state == ("pro", "active", "sub_1")
+
+
+def test_a_subscription_made_by_hand_in_stripe_gives_its_plan(world: _World) -> None:
+    """No checkout session and no stamp of ours: ``created`` is the only event about it."""
+    sub = {**_sub("sub_1", price=_PRO), "metadata": {}}
+    world.stripe.hold(sub)
+
+    world.created(sub)
+
+    assert world.state == ("pro", "active", "sub_1")
+    assert world.row["current_period_end"] == datetime(2026, 2, 1)  # noqa: DTZ001
+
+
+def test_created_before_the_first_payment_gives_no_plan_yet(world: _World) -> None:
+    unpaid = _sub("sub_1", status="incomplete")
+    world.stripe.hold(unpaid)
+
+    world.created(unpaid)
+    before = world.state
+    world.stripe.hold(_sub("sub_1"))
+    world.updated(_sub("sub_1"))
+
+    assert before == _FREE
+    assert world.state == ("plus", "active", "sub_1")
+
+
+def test_a_late_created_after_the_end_does_not_give_the_plan_back(world: _World) -> None:
+    sub = _sub("sub_1")
+    world.stripe.hold(sub)
+    late = dict(sub)
+    world.stripe.end("sub_1")
+
+    world.created(late)
+
+    assert late["status"] == "active", "the late event itself still says active"
+    assert world.state == _FREE
 
 
 def test_a_plan_change_on_the_same_subscription_is_applied(world: _World) -> None:

@@ -369,6 +369,10 @@ Per-spec entries are added by the close-out phase of each spec.
   subscriptions for one customer are an ERROR, both with ids only. A subscription made for an
   account that has been erased is now really cancelled: that check failed on the Stripe SDK's
   own Customer object. Prices and credit amounts are unchanged.
+- **A subscription made by hand in the Stripe dashboard gives its plan at once (R9-395).** It has
+  no checkout session, and the webhook did not look at `customer.subscription.created`, so the
+  customer paid and got the credits but stayed on the free plan until a later subscription
+  event. That event is now a reason to ask Stripe like the others.
 - **An erased persona's tool audit no longer comes back when one of its avatar jobs ends late
   (R9-383).** A persona erased while its avatar was being generated got one tool audit line
   back after the erasure, recreating `{persona}.tools.jsonl` in the audit root for good (or a
