@@ -112,6 +112,10 @@ FIXED_VALUES = {
     "20",
     # The web's origins on Vercel (owner, 2026-11-07): api.env and voice.env CORS.
     "https://openpersonas.si,https://app.openpersonas.si,https://www.openpersonas.si",
+    # api.env, the Claude connector: its own address, the Clerk issuer and Clerk's public keys.
+    "https://api.openpersonas.si/mcp",
+    "https://clerk.openpersonas.si",
+    "https://clerk.openpersonas.si/.well-known/jwks.json",
 }
 
 
@@ -1107,6 +1111,8 @@ def _run_erasure_check(
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     shutil.copy(KIT / "bin" / "erasurecheck.sh", bin_dir / "erasurecheck.sh")
+    (bin_dir / "lib").mkdir()
+    shutil.copy(KIT / "bin" / "lib" / "alert.sh", bin_dir / "lib" / "alert.sh")
     (bin_dir / "compose.sh").write_bytes(_ERASURE_STUB)
     (bin_dir / "compose.sh").chmod(0o755)
     env = {

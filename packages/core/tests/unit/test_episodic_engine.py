@@ -29,6 +29,10 @@ from persona.graph.models import NodeKind
 from persona.graph.protocol import UpdateIntent
 from persona.schema.chunks import ChunkProvenance, PersonaChunk, WriteSource, mint_chunk_id
 from persona.schema.conversation import ORIGINATED_METADATA_KEY
+from persona.stores.connector_chunks import (
+    CLAUDE_CONNECTOR_CHUNK_SOURCE,
+    recent_summarisable,
+)
 from persona.stores.engine import EpisodicConsolidationEngine, _episode_label
 from persona.stores.guarded import guarded_batch
 from persona.stores.lifecycle import EpisodicSettings
@@ -541,3 +545,47 @@ def test_a_window_of_unstamped_chunks_names_no_conversation() -> None:
     candidate = _the_candidate(backend)
     assert candidate.provenance.conversation_ids is None
     assert candidate.provenance.interaction_id is None, "a window is not one interaction"
+
+
+# --- turns from the Claude connector are never paid for --------------------------
+
+
+def _connector_chunk(hours_ago: float) -> PersonaChunk:
+    return _chunk(
+        hours_ago=hours_ago,
+        text="USER: CONNECTOR\nASSISTANT: noted",
+        metadata={"source": CLAUDE_CONNECTOR_CHUNK_SOURCE},
+    )
+
+
+def test_connector_turns_never_reach_the_summarizer() -> None:
+    """Alone they form no window; between normal turns only the normal ones are summarised."""
+    backend = _SpyBackend()
+    for hours in (3.05, 2.95, 2.85):
+        backend.seed_raw("p1", _connector_chunk(hours))
+    summarizer = _RecordingSummarizer()
+    engine, pyramid, graph = _engine(backend, summarizer=summarizer)
+
+    report = asyncio.run(engine.run("u1", "p1", now=_NOW))
+    assert report.chunks_considered == 0
+    assert summarizer.contents == []
+
+    _seed_two_sessions(backend)
+    report = asyncio.run(engine.run("u1", "p1", now=_NOW))
+    assert report.gists_written == 2  # noqa: PLR2004
+    assert not any("CONNECTOR" in content for content in summarizer.contents)
+    members = {m for g in pyramid.gists("p1") for m in g.member_ids}
+    assert len(members) == 5  # noqa: PLR2004 - the five normal turns, no connector turn
+    assert len(graph.candidates) == 2  # noqa: PLR2004
+
+
+def test_a_backend_without_the_source_filter_is_read_once_and_bounded() -> None:
+    backend = _SpyBackend()
+    normal = _chunk(hours_ago=5)
+    backend.seed_raw("p1", normal)
+    for n in range(3):
+        backend.seed_raw("p1", _connector_chunk(1 + n))
+
+    found = recent_summarisable(backend, persona_id="p1", limit=4)  # type: ignore[arg-type]
+    assert [c.id for c in found] == [normal.id]
+    assert backend.touches == [("recent", "episodic")]

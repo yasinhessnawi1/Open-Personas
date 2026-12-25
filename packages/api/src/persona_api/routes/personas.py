@@ -12,35 +12,22 @@ import asyncio
 import json
 import secrets
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, cast, get_args
+from typing import TYPE_CHECKING, cast
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
-from persona.backends import (
-    BackendConfig,
-    Provider,
-    ProviderCredentialMissingError,
-    ProviderCredentialResolver,
-    load_backend,
-)
-from persona.backends.credentials import is_free_openrouter_slot
-from persona.backends.errors import ProviderError
-from persona.backends.multi_model import single_backend_chain
-from persona.backends.openrouter_data_policy import (
-    paid_data_policy_enabled,
-    with_paid_data_policy,
-)
 from persona.billing import BillingConfig, credits_charged
 from persona.errors import PersonaError
 from persona.imagegen import (
     ContentRejectedError,
     ImageGenError,
+    ImageGenUnavailableError,
     SyntheticPersonaHasNoPortraitError,
     craft_avatar_prompt,
     wants_generated_portrait,
 )
 from persona.logging import get_logger
-from persona.schema.persona import PersonaPresentation
+from persona.schema.persona import PersonaHologram, PersonaPresentation
 from persona.tools.audit import JSONLToolAuditLogger, ToolAuditEvent
 from persona_runtime.routing import tier_for
 from pydantic import ValidationError
@@ -48,7 +35,11 @@ from pydantic import ValidationError
 from persona_api.auth import AuthenticatedUser, get_current_user
 from persona_api.config import Edition
 from persona_api.db.engine import rls_connection
-from persona_api.errors import RefinementLimitError
+from persona_api.errors import (
+    ModelBackendUnavailableError,
+    RateLimitExceededError,
+    RefinementLimitError,
+)
 from persona_api.imagegen import service as imagegen_service
 from persona_api.jobs.handlers.avatar import (
     AVATAR_JOB_TYPE,
@@ -56,6 +47,12 @@ from persona_api.jobs.handlers.avatar import (
     avatar_queue_available,
     avatar_status_from_job,
     enqueue_avatar_generation,
+)
+from persona_api.jobs.handlers.hologram import (
+    enqueue_hologram_create,
+    enqueue_hologram_remake,
+    hologram_queue_available,
+    hologram_status,
 )
 from persona_api.middleware.rate_limit import rate_limit
 from persona_api.middleware.rls_context import current_user_id
@@ -67,6 +64,7 @@ from persona_api.schemas import (
     AvatarRegenerateResult,
     CreatePersonaRequest,
     GrantToolRequest,
+    HologramDesignAccepted,
     PersonaCapabilities,
     PersonaDetail,
     PersonaErasureAccepted,
@@ -86,6 +84,7 @@ from persona_api.services import (
     catalog_service,
     consent_service,
     erasure_start,
+    hologram_design_service,
     memory_service,
     notifications_service,
     persona_service,
@@ -94,8 +93,10 @@ from persona_api.services import (
     voice_assignment_service,
 )
 from persona_api.services.llm_usage_collector import UsageCollectingBackend, collect_llm_usage
+from persona_api.services.model_override import build_override_backend
 from persona_api.services.provenance import avatar_ai_generated_from_source
 from persona_api.services.recommender_billing import recommender_cost
+from persona_api.yaml_reader import read_yaml
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
@@ -106,6 +107,7 @@ if TYPE_CHECKING:
     from persona_runtime.tier import TierRegistry
 
     from persona_api.jobs.handlers.avatar import AvatarStatus
+    from persona_api.jobs.handlers.hologram import HologramStatus
     from persona_api.schemas.responses import ToolRecommendation
 
 # The 3-round refinement cap (D-10-5): the UI owns the counter, the server is
@@ -180,7 +182,7 @@ def _tools_from_yaml(yaml_str: str) -> list[str]:
     import yaml
 
     try:
-        data = yaml.safe_load(yaml_str)
+        data = read_yaml(yaml_str)
     except yaml.YAMLError:
         return []
     if not isinstance(data, dict):
@@ -224,7 +226,7 @@ def _presentation_from_yaml(yaml_str: str) -> PersonaPresentation | None:
     import yaml
 
     try:
-        identity = yaml.safe_load(yaml_str).get("identity")
+        identity = read_yaml(yaml_str).get("identity")
     except (AttributeError, yaml.YAMLError):
         return None
     if not isinstance(identity, dict) or not isinstance(identity.get("presentation"), dict):
@@ -243,6 +245,7 @@ def _persona_detail(
     tasks_run_count: int = 0,
     memory_count: int = 0,
     avatar_status: AvatarStatus | None = None,
+    hologram_status: HologramStatus | None = None,
 ) -> PersonaDetail:
     avatar = row.get("avatar_url")
     consent = row.get("consent_to_auto_dispatch")
@@ -262,6 +265,8 @@ def _persona_detail(
         avatar_ai_generated=avatar_ai_generated,
         avatar_status=avatar_status,
         presentation=_presentation_from_yaml(yaml_str),
+        hologram=persona_service.hologram_from_yaml(yaml_str),
+        hologram_status=hologram_status,
         capabilities=_capabilities_from_registry(tier_registry),
         consent_to_auto_dispatch=bool(consent) if consent is not None else None,
         consent_updated_at=row.get("consent_updated_at"),  # type: ignore[arg-type]
@@ -584,8 +589,10 @@ async def create_persona(
     # one. ONE predicate feeds all three decisions below: three independently
     # derived answers is how the avatar and the voice came to disagree in the
     # first place.
-    wants_portrait = body.avatar_url is None and _wants_portrait(
-        body.yaml, persona_id=persona_id, owner_id=user.id
+    wants_portrait = (
+        body.avatar_url is None
+        and _avatar_generation_enabled(request)
+        and _wants_portrait(body.yaml, persona_id=persona_id, owner_id=user.id)
     )
     queue_avatar = wants_portrait and _avatar_queue_available(request)
     background_tasks.add_task(
@@ -609,6 +616,10 @@ async def create_persona(
                 pid=persona_id,
                 err=type(exc).__name__,
             )
+    # After the portrait: background tasks run in order, and a design can take minutes.
+    hologram_pending = _start_hologram_after_create(
+        request, background_tasks, owner_id=user.id, persona_id=persona_id, yaml_str=body.yaml
+    )
     row = persona_service.get_persona(rls_engine=state.rls_engine, persona_id=persona_id)
     # "pending" only when something will actually draw: the queue, or the inline
     # hook with an image backend to call. Without either, saying pending would
@@ -620,7 +631,14 @@ async def create_persona(
         row,
         tier_registry=_tier_registry(request),
         avatar_status="pending" if avatar_pending else None,
+        hologram_status="pending" if hologram_pending else None,
     )
+
+
+def _avatar_generation_enabled(request: Request) -> bool:
+    """Whether this deployment draws persona portraits (``avatar_generation_enabled``)."""
+    config = getattr(request.app.state, "config", None)
+    return getattr(config, "avatar_generation_enabled", True)
 
 
 def _avatar_queue_available(request: Request) -> bool:
@@ -651,6 +669,173 @@ def _avatar_status(request: Request, *, owner_id: str, persona_id: str) -> Avata
     )
 
 
+def _hologram_generation_enabled(request: Request) -> bool:
+    """Whether this deployment makes holograms (``hologram_generation_enabled``)."""
+    config = getattr(request.app.state, "config", None)
+    return getattr(config, "hologram_generation_enabled", True)
+
+
+def _hologram_queue_available(request: Request) -> bool:
+    """Whether this process may enqueue a hologram design right now."""
+    state = request.app.state
+    return hologram_queue_available(
+        job_queue=getattr(state, "job_queue", None),
+        in_process_worker=getattr(state, "in_process_worker", None),
+    )
+
+
+def _require_hologram_model(request: Request) -> None:
+    """Raise the 503 unless a design for this caller has a model to run on."""
+    config = getattr(request.app.state, "config", None)
+    if hologram_design_service.hologram_override(config) is None:
+        require_plan_model_backend(request, getattr(config, "hologram_tier", "mid"))
+
+
+def _hologram_status(
+    request: Request, *, owner_id: str, persona_id: str, yaml_str: str
+) -> HologramStatus | None:
+    """The persona's ``hologram_status``: from the latest durable job, or from this process.
+
+    ``failed`` is told only while the persona still has the hologram that was to be replaced.
+    An inline failure is remembered in this process only, so a restart forgets it.
+    """
+    state = request.app.state
+    stored = persona_service.hologram_fingerprint(yaml_str)
+    if _hologram_queue_available(request):
+        return hologram_status(
+            state.job_queue,
+            owner_id=owner_id,
+            persona_id=persona_id,
+            stored=stored,
+        )
+    inline = getattr(state, "inline_holograms", None)
+    if inline is None:
+        return None
+    if inline.active(persona_id):
+        return "pending"
+    return "failed" if inline.failed(persona_id, stored=stored) else None
+
+
+def _count_hologram(request: Request, *, owner_id: str) -> None:
+    """Count one design toward the user's day; raise the 429 when the day is used up."""
+    state = request.app.state
+    per_day = getattr(getattr(state, "config", None), "hologram_daily_limit", 20)
+    hologram_design_service.HologramDailyCap(state.rls_engine, per_day=per_day).take(owner_id)
+
+
+def _start_hologram_after_create(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    *,
+    owner_id: str,
+    persona_id: str,
+    yaml_str: str,
+) -> bool:
+    """Give a new persona that names no hologram one; say whether one is being made.
+
+    A persona recorded as human and feminine gets the library's person at once, with no model
+    call. Any other gets a design, made in the background. Never raises: the persona exists by
+    now, and without a hologram it shows the web's default figure.
+    """
+    if not _hologram_generation_enabled(request):
+        return False
+    state = request.app.state
+    try:
+        identity = persona_service.load_persona_from_yaml(
+            yaml_str, persona_id=persona_id, owner_id=owner_id
+        ).identity
+        if identity.hologram is not None:
+            return False
+        if hologram_design_service.wants_person_figure(identity):
+            with state.rls_engine.begin() as conn:
+                persona_service.set_hologram(
+                    conn,
+                    persona_id=persona_id,
+                    hologram=PersonaHologram(figure="person"),
+                    replaces=persona_service.NO_HOLOGRAM,
+                )
+            return False
+        _require_hologram_model(request)
+        _count_hologram(request, owner_id=owner_id)
+        if _hologram_queue_available(request):
+            enqueue_hologram_create(state.job_queue, owner_id=owner_id, persona_id=persona_id)
+            return True
+        return _start_hologram_inline(
+            request,
+            background_tasks,
+            owner_id=owner_id,
+            persona_id=persona_id,
+            replaces=persona_service.NO_HOLOGRAM,
+        )
+    except (ModelBackendUnavailableError, RateLimitExceededError):
+        return False  # no model here, or the user's day is used up: nothing went wrong
+    except Exception as exc:  # noqa: BLE001 - logged; the persona stands without a hologram
+        _LOG.warning(
+            "hologram not started after create persona={pid} error={err}",
+            pid=persona_id,
+            err=type(exc).__name__,
+        )
+        return False
+
+
+def _start_hologram_inline(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    *,
+    owner_id: str,
+    persona_id: str,
+    replaces: str,
+) -> bool:
+    """Make a design in this process after the response; ``False`` when one is being made."""
+    if not request.app.state.inline_holograms.claim(persona_id):
+        return False
+    background_tasks.add_task(
+        _make_hologram_inline,
+        request,
+        owner_id=owner_id,
+        persona_id=persona_id,
+        replaces=replaces,
+    )
+    return True
+
+
+async def _make_hologram_inline(
+    request: Request, *, owner_id: str, persona_id: str, replaces: str
+) -> None:
+    """The in-request design, under the owner's RLS scope (see ``_regenerate_avatar_inline``)."""
+    state = request.app.state
+    if not _hologram_generation_enabled(request):
+        state.inline_holograms.release(persona_id)
+        return
+    config = getattr(state, "config", None)
+    cloud = getattr(config, "edition", None) is Edition.cloud
+    reset_token = current_user_id.set(owner_id) if cloud else None
+    try:
+        await hologram_design_service.make_hologram(
+            connect=state.rls_engine.begin,
+            backend=hologram_design_service.hologram_backend(
+                config=config,
+                rls_engine=state.rls_engine,
+                paid_tier_registry=state.tier_registry,
+                free_tier_registry=getattr(state, "free_tier_registry", None),
+            ),
+            owner_id=owner_id,
+            persona_id=persona_id,
+            replaces=replaces,
+        )
+    except Exception as exc:  # noqa: BLE001 - logged; the persona keeps what it had
+        state.inline_holograms.fail(persona_id, replaces=replaces)
+        _LOG.warning(
+            "hologram design failed persona={pid} error={err}",
+            pid=persona_id,
+            err=type(exc).__name__,
+        )
+    finally:
+        state.inline_holograms.release(persona_id)
+        if reset_token is not None:
+            current_user_id.reset(reset_token)
+
+
 def _sse(event: str, data: dict[str, object]) -> bytes:
     """Frame one SSE event (mirrors the chat/runs streaming framing; D-P0-sse-reuse)."""
     return f"event: {event}\ndata: {json.dumps(data)}\n\n".encode()
@@ -667,63 +852,9 @@ def _rate_limit_headers(request: Request) -> dict[str, str]:
     return decision.headers() if decision is not None else {}
 
 
-#: Valid backend provider symbols (the ``Provider`` Literal), for validating the
-#: ``PERSONA_AUTHORING_MODEL`` override's ``provider/model`` string (T2c).
-_VALID_PROVIDERS: frozenset[str] = frozenset(get_args(Provider))
-
-
 def _build_authoring_override_backend(model_str: str) -> ChatBackend | None:
-    """Construct a backend for the ``PERSONA_AUTHORING_MODEL`` override (Spec M3, T2c).
-
-    ``model_str`` is a ``provider/model`` string (e.g. ``anthropic/claude-sonnet-5``
-    or an OpenRouter slug). Reuses the tier machinery — resolve the provider's
-    credentials (``ProviderCredentialResolver``) then :func:`load_backend` over a
-    :class:`BackendConfig`. **Fail-soft:** a malformed string, an unknown provider,
-    or a missing/empty API key returns ``None`` (the caller falls back to the
-    authoring tier) — the override never 500s persona authoring. The provider is
-    split on the FIRST ``/`` so OpenRouter slugs (``openrouter/z-ai/glm-4.6``)
-    keep their embedded slashes in the model. The backend sits behind a one-member
-    model chain (R9-336): with the provider SDK's own retries off, the chain is its
-    only retry layer.
-    """
-    provider_str, _, model = model_str.partition("/")
-    if not provider_str or not model or provider_str not in _VALID_PROVIDERS:
-        _LOG.warning(
-            "PERSONA_AUTHORING_MODEL malformed or unknown provider; using the authoring tier",
-            authoring_model=model_str,
-        )
-        return None
-    provider = cast("Provider", provider_str)
-    try:
-        creds = ProviderCredentialResolver().resolve(provider)
-        # The override serves every plan and is usually a paid model, so it takes the paid
-        # data policy when it goes through OpenRouter (D-OWNER-12-10-b item 15). A free
-        # model there would mostly 404 under the policy, so that case is warned about.
-        policy_on = paid_data_policy_enabled()
-        if policy_on and is_free_openrouter_slot(provider, model):
-            _LOG.warning(
-                "PERSONA_AUTHORING_MODEL names a free OpenRouter model while the paid data "
-                "policy is on; its providers mostly keep or train on prompts, so its "
-                "requests will likely 404 and authoring will fail. Name a paid model, or "
-                "turn the policy off with PERSONA_OPENROUTER_PAID_DENY_DATA_COLLECTION",
-                authoring_model=model_str,
-            )
-        config = with_paid_data_policy(
-            BackendConfig(
-                provider=provider,
-                model=model,
-                api_key=creds.api_key,
-                base_url=creds.base_url or None,
-            ),
-            enabled=policy_on,
-        )
-        return single_backend_chain(load_backend(config))
-    except (ProviderError, ProviderCredentialMissingError) as exc:
-        _LOG.warning(
-            "PERSONA_AUTHORING_MODEL backend unavailable; using the authoring tier: {err}",
-            err=str(exc),
-        )
-        return None
+    """The backend ``PERSONA_AUTHORING_MODEL`` names, or ``None`` to use the authoring tier."""
+    return build_override_backend(model_str, setting="PERSONA_AUTHORING_MODEL")
 
 
 def _authoring_backend(request: Request) -> ChatBackend:
@@ -1210,6 +1341,9 @@ async def get_persona(
         memory_count=_memory_count(request, user.id, persona_id),
         # The durable record: a failed avatar job is visible on a reopened page.
         avatar_status=_avatar_status(request, owner_id=user.id, persona_id=persona_id),
+        hologram_status=_hologram_status(
+            request, owner_id=user.id, persona_id=persona_id, yaml_str=str(row["yaml"])
+        ),
     )
 
 
@@ -1285,6 +1419,13 @@ async def regenerate_avatar(
             "Change its presentation to a person if you want a drawn avatar.",
             context={"persona_id": persona_id},
         )
+    # Portraits switched off: answer 503 before anything is queued or charged, for the same
+    # reason as above. A 202 here would leave the owner polling for a picture nobody draws.
+    if not _avatar_generation_enabled(request):
+        raise ImageGenUnavailableError(
+            "Portrait drawing is switched off on this deployment. Upload an image instead.",
+            context={"persona_id": persona_id},
+        )
     # A regeneration is its own generation: a per-request token keys both the
     # durable job (never deduped against the create job, which the create key
     # would have done) and the owner charge (a new portrait costs real money).
@@ -1331,6 +1472,58 @@ async def _regenerate_avatar_inline(
     finally:
         if reset_token is not None:
             current_user_id.reset(reset_token)
+
+
+@router.post(
+    "/{persona_id}/hologram",
+    response_model=HologramDesignAccepted,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(rate_limit("author"))],
+)
+async def make_persona_hologram(
+    persona_id: PersonaIdPath,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    user: AuthenticatedUser = Depends(get_current_user),
+) -> HologramDesignAccepted:
+    """Make a new hologram from the persona's identity, even if it has one.
+
+    Always in the background: read the persona for ``hologram_status`` and the new
+    ``hologram``. 404 for a missing or foreign persona, 503 when this deployment makes none
+    or has no model for the caller. The user is never charged, so there is no credit check;
+    the limits are one design at a time per persona, the user's designs per day (429, shared
+    with the automatic ones) and the authoring rate limit. A hologram the owner chooses while
+    this is being made wins over it.
+    """
+    state = request.app.state
+    row = persona_service.get_persona(rls_engine=state.rls_engine, persona_id=persona_id)
+    if not _hologram_generation_enabled(request):
+        raise ModelBackendUnavailableError(
+            "Making holograms is switched off on this deployment.",
+            context={"persona_id": persona_id},
+        )
+    _require_hologram_model(request)
+    stored_yaml = str(row["yaml"])
+    pending = _hologram_status(
+        request, owner_id=user.id, persona_id=persona_id, yaml_str=stored_yaml
+    )
+    if pending == "pending":  # before the count: a second press costs nothing
+        return HologramDesignAccepted(started=False)
+    _count_hologram(request, owner_id=user.id)
+    replaces = persona_service.hologram_fingerprint(stored_yaml)
+    if _hologram_queue_available(request):
+        started = enqueue_hologram_remake(
+            state.job_queue, owner_id=user.id, persona_id=persona_id, replaces=replaces
+        )
+    else:
+        started = _start_hologram_inline(
+            request,
+            background_tasks,
+            owner_id=user.id,
+            persona_id=persona_id,
+            replaces=replaces,
+        )
+    return HologramDesignAccepted(started=started)
 
 
 @router.patch("/{persona_id}", response_model=PersonaDetail)

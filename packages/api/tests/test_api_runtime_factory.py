@@ -215,3 +215,42 @@ def test_filesystem_scope_root_falls_back_to_flat_root_on_cli_path() -> None:
     assert factory._resolve_filesystem_scope_root("personaA") == (
         factory._core_config.tools_sandbox_root
     )
+
+
+def test_a_prepared_turn_uses_the_same_crisis_encoder(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without it the Claude connector would only catch what the word list catches."""
+    from persona.schema.persona import Persona, PersonaIdentity
+
+    persona = Persona(
+        persona_id="p", identity=PersonaIdentity(name="A", role="r", background="b", constraints=[])
+    )
+    monkeypatch.setattr(RuntimeFactory, "_load_persona", lambda _self, _id: persona)
+    factory = RuntimeFactory(
+        rls_engine=object(),  # type: ignore[arg-type]
+        embedder=_FakeEmbedder(),  # type: ignore[arg-type]
+        tier_registry=_SpyTierRegistry(),  # type: ignore[arg-type]
+        turn_log_writer=object(),  # type: ignore[arg-type]
+        audit_root=Path("/tmp/persona-audit-test"),
+        crisis_encoder=_CertainScorer(),  # type: ignore[arg-type]
+    )
+    prepared = factory.build_turn_preparer("p").prepare("I do not want to wake up tomorrow")
+    assert prepared.fixed_reply is not None
+    assert prepared.instructions is None
+
+
+class _CertainScorer:
+    def score(self, _text: str) -> float:
+        return 1.0
+
+
+def test_the_episodic_store_is_only_handed_out_for_a_persona_of_the_caller(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from persona.errors import PersonaNotFoundError
+
+    def not_yours(_self: RuntimeFactory, _persona_id: str) -> None:
+        raise PersonaNotFoundError("persona not found")
+
+    monkeypatch.setattr(RuntimeFactory, "_load_persona", not_yours)
+    with pytest.raises(PersonaNotFoundError):
+        _factory().episodic_store_for("p")

@@ -36,6 +36,12 @@ const GIST_KIND = "concept";
 const MEMBER_KIND = "entity";
 const MEMBERSHIP_LINK = "entity";
 
+/**
+ * `source` of a turn saved through the Claude connector. Nothing summarises it,
+ * so it stands where a gist would, with its facts as its members.
+ */
+const SAVED_FROM_CLAUDE = "claude_connector";
+
 /** Collapse a memory's free text into a short, single-line canvas label. */
 function truncateLabel(text: string, max = 42): string {
   const oneLine = text.replace(/\s+/g, " ").trim();
@@ -47,6 +53,7 @@ interface SelectedGist {
   readonly id: string;
   readonly text: string;
   readonly createdAt: string;
+  readonly saved: boolean;
   readonly memberCount: number;
   readonly expanded: boolean;
 }
@@ -56,9 +63,35 @@ interface SelectedMember {
   readonly id: string;
   readonly text: string;
   readonly createdAt: string;
+  /** From a turn saved through the Claude connector, so a fact of it. */
+  readonly saved: boolean;
 }
 
 type Selected = SelectedGist | SelectedMember;
+
+/** What forgetting this node asks first: a saved turn and a fact take other things along. */
+function forgetCopy(node: Selected) {
+  if (node.saved) {
+    return node.kind === "gist"
+      ? ({
+          title: "episodicForgetSavedTitle",
+          body: "episodicForgetSavedBody",
+        } as const)
+      : ({
+          title: "episodicForgetFactTitle",
+          body: "episodicForgetFactBody",
+        } as const);
+  }
+  return node.kind === "gist"
+    ? ({
+        title: "episodicForgetGistTitle",
+        body: "episodicForgetGistBody",
+      } as const)
+    : ({
+        title: "episodicForgetMemberTitle",
+        body: "episodicForgetMemberBody",
+      } as const);
+}
 
 /**
  * Spec K11 (T4, D-K11-5) — the episodic browser: gist cluster-nodes by default
@@ -205,14 +238,11 @@ export function EpisodicGraph({
   }, []);
 
   const forget = useCallback(
-    async (nodeId: string, isGist: boolean) => {
+    async (node: Selected) => {
+      const copy = forgetCopy(node);
       const ok = await confirm({
-        title: t(
-          isGist ? "episodicForgetGistTitle" : "episodicForgetMemberTitle",
-        ),
-        description: t(
-          isGist ? "episodicForgetGistBody" : "episodicForgetMemberBody",
-        ),
+        title: t(copy.title),
+        description: t(copy.body),
         confirmLabel: t("episodicForgetConfirm"),
         tone: "danger",
       });
@@ -221,8 +251,8 @@ export function EpisodicGraph({
       try {
         await api.DELETE("/v1/memory/episodic/{chunk_id}", {
           params: {
-            path: { chunk_id: nodeId },
-            query: { persona_id: personaId, is_gist: isGist },
+            path: { chunk_id: node.id },
+            query: { persona_id: personaId, is_gist: node.kind === "gist" },
           },
         });
         notify({ level: "success", title: t("episodicForgotten") });
@@ -248,11 +278,12 @@ export function EpisodicGraph({
         id: gist.id,
         text: gist.text,
         createdAt: gist.created_at,
+        saved: gist.source === SAVED_FROM_CLAUDE,
         memberCount: gist.member_ids.length,
         expanded: Boolean(members[gist.id]),
       };
     }
-    for (const ms of Object.values(members)) {
+    for (const [parentId, ms] of Object.entries(members)) {
       const member = ms.find((m) => m.id === selectedId);
       if (member) {
         return {
@@ -260,6 +291,8 @@ export function EpisodicGraph({
           id: member.id,
           text: member.text,
           createdAt: member.created_at,
+          saved:
+            gists.find((g) => g.id === parentId)?.source === SAVED_FROM_CLAUDE,
         };
       }
     }
@@ -326,9 +359,7 @@ export function EpisodicGraph({
               onClose={() => setSelectedId(null)}
               onExpand={() => selected && expand(selected.id)}
               onCollapse={() => selected && collapse(selected.id)}
-              onForget={() =>
-                selected && forget(selected.id, selected.kind === "gist")
-              }
+              onForget={() => selected && forget(selected)}
               busy={busy}
             />
           </>
@@ -383,8 +414,8 @@ function EpisodicDetailPanel({
           <div className="flex-1 overflow-y-auto px-5 pt-6">
             <p className="type-caption text-muted-foreground">
               {node.kind === "gist"
-                ? t("episodicKindGist")
-                : t("episodicKindMember")}
+                ? t(node.saved ? "episodicKindSaved" : "episodicKindGist")
+                : t(node.saved ? "episodicKindFact" : "episodicKindMember")}
             </p>
             <p className="mt-3 whitespace-pre-wrap text-sm leading-relaxed">
               {node.text}
@@ -396,20 +427,24 @@ function EpisodicDetailPanel({
             </p>
             {node.kind === "gist" ? (
               <p className="type-caption mt-1 normal-case tracking-normal text-muted-foreground">
-                {t("episodicMemberCount", { count: node.memberCount })}
+                {t(node.saved ? "episodicFactCount" : "episodicMemberCount", {
+                  count: node.memberCount,
+                })}
               </p>
             ) : null}
           </div>
 
           <div className="flex gap-2.5 border-t px-5 py-4">
-            {node.kind === "gist" ? (
+            {node.kind === "gist" && !(node.saved && node.memberCount === 0) ? (
               <Button
                 variant="outline"
                 className="flex-1"
                 onClick={node.expanded ? onCollapse : onExpand}
                 disabled={busy}
               >
-                {node.expanded ? t("episodicCollapse") : t("episodicExpand")}
+                {node.expanded
+                  ? t(node.saved ? "episodicCollapseFacts" : "episodicCollapse")
+                  : t(node.saved ? "episodicExpandFacts" : "episodicExpand")}
               </Button>
             ) : null}
             <Button

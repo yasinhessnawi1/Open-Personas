@@ -94,6 +94,18 @@ const messages = {
     episodicForgetMemberTitle: "Forget this raw memory?",
     episodicForgetMemberBody:
       "This also removes the compressed memory it belongs to (it can't summarise nothing). This can't be undone.",
+    episodicKindSaved: "Saved from Claude",
+    episodicKindFact: "Fact saved with a turn",
+    episodicFactCount:
+      "{count, plural, =0 {no facts} one {# fact} other {# facts}}",
+    episodicExpandFacts: "Show facts",
+    episodicCollapseFacts: "Hide facts",
+    episodicForgetSavedTitle: "Forget this saved turn?",
+    episodicForgetSavedBody:
+      "This removes the turn and the facts saved with it. This can't be undone.",
+    episodicForgetFactTitle: "Forget this fact?",
+    episodicForgetFactBody:
+      "The turn it was saved with stays. This can't be undone.",
     episodicForgetConfirm: "Forget",
   },
 };
@@ -233,6 +245,78 @@ describe("EpisodicGraph", () => {
     // The cascade (D-K11-6) means the client re-fetches rather than
     // reconciling locally — the initial load + the post-forget refetch.
     await waitFor(() => expect(h.get).toHaveBeenCalledTimes(2));
+  });
+
+  describe("a turn saved from Claude", () => {
+    const SAVED = {
+      id: "astrid::episodic::claude_1",
+      text: "USER: I moved to Oslo.",
+      member_ids: ["astrid::episodic::claude_1_0"],
+      created_at: "2026-01-02T10:00:00Z",
+      source: "claude_connector",
+    };
+    const FACT = {
+      id: SAVED.member_ids[0],
+      text: "Lives in Oslo.",
+      created_at: SAVED.created_at,
+    };
+
+    beforeEach(() => {
+      h.get.mockImplementation(async (path: string) =>
+        path === "/v1/memory/episodic"
+          ? { data: { available: true, gists: [SAVED, GIST] } }
+          : { data: { members: [FACT] } },
+      );
+    });
+
+    it("says where it came from and what forgetting it removes", async () => {
+      renderGraph();
+      fireEvent.click(await screen.findByText(SAVED.text));
+      expect(await screen.findByText("Saved from Claude")).toBeInTheDocument();
+      expect(screen.getByText("1 fact")).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole("button", { name: /Forget/ }));
+      await waitFor(() => expect(h.del).toHaveBeenCalledTimes(1));
+      expect(h.confirm).toHaveBeenCalledWith(
+        expect.objectContaining({ title: "Forget this saved turn?" }),
+      );
+      expect(h.del).toHaveBeenCalledWith(
+        "/v1/memory/episodic/{chunk_id}",
+        expect.objectContaining({
+          params: {
+            path: { chunk_id: SAVED.id },
+            query: { persona_id: "astrid", is_gist: true },
+          },
+        }),
+      );
+    });
+
+    it("lets one fact be forgotten alone", async () => {
+      renderGraph();
+      fireEvent.click(await screen.findByText(SAVED.text));
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Show facts" }),
+      );
+      fireEvent.click(await screen.findByText(FACT.text));
+      expect(
+        await screen.findByText("Fact saved with a turn"),
+      ).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole("button", { name: /Forget/ }));
+      await waitFor(() => expect(h.del).toHaveBeenCalledTimes(1));
+      expect(h.confirm).toHaveBeenCalledWith(
+        expect.objectContaining({ title: "Forget this fact?" }),
+      );
+      expect(h.del).toHaveBeenCalledWith(
+        "/v1/memory/episodic/{chunk_id}",
+        expect.objectContaining({
+          params: {
+            path: { chunk_id: FACT.id },
+            query: { persona_id: "astrid", is_gist: false },
+          },
+        }),
+      );
+    });
   });
 
   it("does not call DELETE when the forget confirm is declined", async () => {

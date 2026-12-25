@@ -1,8 +1,9 @@
 """Tests for ``persona.imagegen.openrouter_image`` (Spec 22 T09a).
 
 Mirrors ``tests/unit/imagegen/test_openai_image.py`` per the Spec 15
-decisions gate paragraph #1. OpenRouter has no ``/images/generations``
-route — image generation rides ``chat.completions.create`` and the image
+decisions gate paragraph #1. This file covers the
+chat-completions route, which serves every model but GPT Image (see
+``test_openrouter_image_api.py``): ``chat.completions.create``, whose image
 comes back as a base64 data URL inside the assistant message's untyped
 ``images`` extra (R-22-3). The openai SDK is mocked at the adapter
 boundary; real provider calls live behind ``@pytest.mark.external``.

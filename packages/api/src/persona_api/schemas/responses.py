@@ -12,7 +12,10 @@ from datetime import datetime  # noqa: TC003 — Pydantic needs it at runtime
 from typing import Literal
 
 from persona.schedules import RecurrencePattern  # noqa: TC001 — a runtime Pydantic field type
-from persona.schema.persona import PersonaPresentation  # noqa: TC001 — runtime Pydantic field type
+from persona.schema.persona import (  # noqa: TC001 - runtime Pydantic field types
+    PersonaHologram,
+    PersonaPresentation,
+)
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 __all__ = [
@@ -25,6 +28,7 @@ __all__ = [
     "BudgetExtendResult",
     "BudgetOut",
     "GrantOut",
+    "HologramDesignAccepted",
     "LedgerOut",
     "TaskAuditEntryOut",
     "TaskCheckpointOut",
@@ -112,6 +116,8 @@ class PersonaSummary(_Output):
     # bit it needs to render the right thing travels as a field. ``None`` is
     # "the persona did not say", which renders exactly as it does today.
     form: Literal["human", "synthetic"] | None = None
+    # The persona's 3D figure, for the same reason. ``None``: not chosen, or unreadable.
+    hologram: PersonaHologram | None = None
     # Spec 35 — capability/identity glance for the library card (all free):
     language: str = "en"
     # "Apps & tools": the persona's tool allow-list length, which already folds
@@ -189,6 +195,18 @@ class AvatarRegenerateResult(BaseModel):
     queued: bool
 
 
+class HologramDesignAccepted(BaseModel):
+    """The answer to asking for a new hologram; it appears on a later read of the persona.
+
+    ``started`` is false when one was already being made for this persona, so this request
+    began nothing.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    started: bool
+
+
 class PersonaDetail(_Output):
     """A persona's full detail (YAML + metadata).
 
@@ -223,6 +241,11 @@ class PersonaDetail(_Output):
     # so the editor does not have to parse it again to show or change it.
     # ``None`` for every persona authored before the field existed.
     presentation: PersonaPresentation | None = None
+    # The persona's 3D figure, parsed from the stored YAML. ``None``: not chosen, or unreadable.
+    hologram: PersonaHologram | None = None
+    # ``pending`` while a hologram is being made, ``failed`` when the last one failed and
+    # nothing was chosen since, else ``None``. Read like ``avatar_status``.
+    hologram_status: Literal["pending", "failed"] | None = None
     capabilities: PersonaCapabilities | None = None
     # Spec 21 T09 (D-21-7): tri-state auto-dispatch consent surfaced to the
     # settings UI. None = never asked / revoked-to-ask, True = granted,
@@ -1440,12 +1463,16 @@ class EpisodicGistView(_Output):
     gist cluster-nodes by default (scale), drillable to raw members via
     ``GET .../episodic/{id}/members``. ``member_ids`` are the raw chunk ids the gist
     summarises (K8-D-2) — the drill-down pointers, not embedded content.
+
+    A turn saved through the Claude connector is never summarised, so it is an entry of its
+    own: ``source`` is ``claude_connector``, ``text`` is the turn and ``member_ids`` its facts.
     """
 
     id: str
     text: str
     member_ids: list[str]
     created_at: datetime
+    source: str | None = None
 
 
 class EpisodicWindowResponse(_Output):

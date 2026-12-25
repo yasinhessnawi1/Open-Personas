@@ -118,22 +118,30 @@ def test_unpriced_falls_to_the_floor_and_refunds() -> None:
 def test_a_registry_priced_image_bills_its_real_cost_not_the_floor() -> None:
     """The headline defect: only the OpenRouter backend sets ``cost_usd``, so every other
     image priced at 0.0 and billed the 1-credit floor. 50 pre-deducted, 49 refunded, a
-    roughly 4 cent image recovered as 1 cent. With the registry consulted, the same result
+    roughly 5 cent image recovered as 1 cent. With the registry consulted, the same result
     with NO provider-reported cost bills the row's price."""
     policy = _RecordingPolicy()
-    _trueup(policy, _result(provider="openrouter", model="gpt-image-2", cost_usd=None), ceiling=50)
+    _trueup(
+        policy,
+        _result(provider="openrouter", model="openai/gpt-image-2", cost_usd=None),
+        ceiling=50,
+    )
 
     method, kw = policy.calls[-1]
     assert method == "refund"
-    assert kw["cost_cents"] == pytest.approx(4.0), "the image was not priced from the registry"
+    assert kw["cost_cents"] == pytest.approx(5.28), "the image was not priced from the registry"
     assert kw["cost_basis"] == "estimate_catalog"
-    assert kw["amount"] == 46, "refunded as though the image had cost the floor"
+    assert kw["amount"] == 44, "refunded as though the image had cost the floor"
 
 
 def test_a_provider_reported_actual_still_wins_over_the_registry() -> None:
     """What we actually paid beats a catalog estimate; the registry is the fallback only."""
     policy = _RecordingPolicy()
-    _trueup(policy, _result(provider="openrouter", model="gpt-image-2", cost_usd=0.09), ceiling=50)
+    _trueup(
+        policy,
+        _result(provider="openrouter", model="openai/gpt-image-2", cost_usd=0.09),
+        ceiling=50,
+    )
 
     _, kw = policy.calls[-1]
     assert kw["cost_cents"] == pytest.approx(9.0)
@@ -255,7 +263,7 @@ _REGISTRY_PRICED = [
     pytest.param("openai", "gpt-image-1", 4.2, id="openai"),
     pytest.param("fal", "fal-ai/flux-pro/v1.1", 4.0, id="fal"),
     pytest.param("cloudflare", "@cf/black-forest-labs/flux-1-schnell", 0.06336, id="cloudflare"),
-    pytest.param("openrouter", "gpt-image-2", 4.0, id="openrouter-row"),
+    pytest.param("openrouter", "openai/gpt-image-2", 5.28, id="openrouter-row"),
 ]
 
 
@@ -320,7 +328,7 @@ def test_a_provider_reported_actual_for_a_two_image_call_is_not_doubled() -> Non
     """OpenRouter's ``usage.cost`` is what the whole request cost us, however many images it
     carried. Multiplying it by the count would charge a person twice for one bill."""
     policy = _RecordingPolicy()
-    two = _n_images(_result(provider="openrouter", model="gpt-image-2", cost_usd=0.09), 2)
+    two = _n_images(_result(provider="openrouter", model="openai/gpt-image-2", cost_usd=0.09), 2)
     _trueup(policy, two, ceiling=100)
 
     _, kw = policy.calls[-1]

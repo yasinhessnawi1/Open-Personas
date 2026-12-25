@@ -41,6 +41,7 @@ from sqlalchemy import (
     Text,
     delete,
     func,
+    or_,
     select,
     text,
 )
@@ -59,7 +60,7 @@ from persona.stores.guarded import check_requires_kinds
 from persona.stores.orphans import OrphanSweep, role_sees_every_tenant
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Collection, Mapping, Sequence
 
     from sqlalchemy import Connection, Engine
 
@@ -175,19 +176,7 @@ class PostgresBackend:
         if not chunks and not supersedes:
             return
         check_requires_kinds(requires, requires_kinds)
-        # Before the embedder: a stale chunk must not be paid for, and must not land (R9-210).
-        for chunk in chunks:
-            verify_content_hash(chunk)
-        embeddings = self._embedder.encode([c.text for c in chunks]) if chunks else []
-        rows: list[dict[str, Any]] = []
-        for chunk, embedding in zip(chunks, embeddings, strict=True):
-            if len(embedding) != EMBEDDING_DIM:
-                msg = (
-                    f"embedding dim {len(embedding)} != expected {EMBEDDING_DIM} "
-                    f"for chunk {chunk.id!r}"
-                )
-                raise ValueError(msg)
-            rows.append(self._chunk_to_row(persona_id, store_kind, chunk, embedding))
+        rows = self._embedded_rows(persona_id, store_kind, chunks)
         # INSERT ... ON CONFLICT (id) DO UPDATE: upsert by chunk id, matching
         # ChromaBackend.upsert's replace-on-same-id semantics.
         stmt = insert(_memory_chunks)
@@ -216,6 +205,59 @@ class PostgresBackend:
                 raise
             # Rolled back whole. The store reads again and retries, as for any conflict.
             raise _chain_conflict(persona_id, store_kind) from None
+
+    def insert_once(self, *, persona_id: str, store_kind: str, chunks: list[PersonaChunk]) -> bool:
+        """Insert ``chunks`` in one transaction, unless the first one's id is already stored.
+
+        The first chunk is the claim. When its id exists nothing is written and the answer is
+        ``False``; a second caller racing the first waits on that id and gets the same answer.
+        Nothing is ever overwritten, which is the difference from :meth:`upsert`.
+        """
+        if not chunks:
+            return False
+        rows = self._embedded_rows(persona_id, store_kind, chunks)
+        # The returned row says who won. ``rowcount`` cannot: SQLAlchemy closes the cursor of an
+        # insert, and psycopg then answers -1.
+        claim = (
+            insert(_memory_chunks)
+            .on_conflict_do_nothing(index_elements=["id"])
+            .returning(_memory_chunks.c.id)
+        )
+        try:
+            with self._engine.begin() as conn:
+                if conn.execute(claim, rows[0]).first() is None:
+                    return False
+                if rows[1:]:
+                    # No conflict clause: a clash fails and takes the claim back with it, so
+                    # the caller is never told "stored" about a chunk that was skipped.
+                    conn.execute(insert(_memory_chunks), rows[1:])
+        except IntegrityError as exc:
+            if _is_owner_guard_refusal(exc):
+                raise MemoryOwnerMissingError(
+                    "the persona or conversation this memory belongs to no longer exists",
+                    context={"store_kind": store_kind},
+                ) from None
+            raise
+        return True
+
+    def _embedded_rows(
+        self, persona_id: str, store_kind: str, chunks: list[PersonaChunk]
+    ) -> list[dict[str, Any]]:
+        """The rows for ``chunks``, embedded. Called before the transaction, so no lock waits."""
+        # Before the embedder: a stale chunk must not be paid for, and must not land (R9-210).
+        for chunk in chunks:
+            verify_content_hash(chunk)
+        embeddings = self._embedder.encode([c.text for c in chunks]) if chunks else []
+        rows: list[dict[str, Any]] = []
+        for chunk, embedding in zip(chunks, embeddings, strict=True):
+            if len(embedding) != EMBEDDING_DIM:
+                msg = (
+                    f"embedding dim {len(embedding)} != expected {EMBEDDING_DIM} "
+                    f"for chunk {chunk.id!r}"
+                )
+                raise ValueError(msg)
+            rows.append(self._chunk_to_row(persona_id, store_kind, chunk, embedding))
+        return rows
 
     def reinforce(
         self,
@@ -570,6 +612,38 @@ class PostgresBackend:
                 _memory_chunks.c.persona_id == persona_id,
                 _memory_chunks.c.kind == store_kind,
                 _memory_chunks.c.superseded_by.is_(None),
+            )
+            .order_by(_memory_chunks.c.created_at.desc(), _memory_chunks.c.id.desc())
+            .limit(limit)
+        )
+        with self._engine.connect() as conn:
+            rows = conn.execute(stmt).mappings().all()
+        return [self._row_to_chunk(dict(r), distance=None) for r in rows]
+
+    def recent_by_source(
+        self,
+        *,
+        persona_id: str,
+        store_kind: str,
+        sources: Collection[str],
+        exclude: bool,
+        limit: int,
+    ) -> list[PersonaChunk]:
+        """:meth:`recent`, only from ``sources`` or (``exclude``) from anything but them.
+
+        The filter is on ``metadata["source"]``; a chunk without one is not from ``sources``.
+        """
+        if limit <= 0:
+            return []
+        source = _memory_chunks.c.metadata["source"].astext
+        wanted = or_(source.is_(None), source.not_in(sources)) if exclude else source.in_(sources)
+        stmt = (
+            select(*_COLUMNS_WITHOUT_VECTORS)
+            .where(
+                _memory_chunks.c.persona_id == persona_id,
+                _memory_chunks.c.kind == store_kind,
+                _memory_chunks.c.superseded_by.is_(None),
+                wanted,
             )
             .order_by(_memory_chunks.c.created_at.desc(), _memory_chunks.c.id.desc())
             .limit(limit)

@@ -72,6 +72,7 @@ from persona_api.jobs import JobQueue
 from persona_api.mcp.fly import HttpxFlyMachinesClient
 from persona_api.mcp.fly_runtime import FlyPerTenantMCPRuntime
 from persona_api.mcp.runtime_config import FlyRuntimeConfig
+from persona_api.mcp.server import SAVE_RATE_LIMIT_KEY, mount_mcp_server, serve_mcp
 from persona_api.middleware.rate_limit import (
     InMemoryRateLimitStore,
     PostgresRateLimitStore,
@@ -120,6 +121,7 @@ from persona_api.services.chat_turn_sink import MessagesTurnSink
 from persona_api.services.erasure_ledger import ErasureLedger
 from persona_api.services.flag_report import log_effective_flags
 from persona_api.services.free_model_usage import FreeModelDailyCounter
+from persona_api.services.hologram_design_service import InlineDesigns
 from persona_api.services.model_tiers import build_free_tier_registry
 from persona_api.services.origination_delivery import ChannelDeliverers
 from persona_api.services.runtime_factory import RuntimeFactory
@@ -376,6 +378,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Spec 29 D-29-3: the wall-clock bound the create hook applies to
     # build-time avatar generation (env: PERSONA_API_AVATAR_GEN_TIMEOUT_S).
     app.state.avatar_gen_timeout_s = config.avatar_gen_timeout_s
+    # The hologram designs running in this process's request path (one per persona).
+    app.state.inline_holograms = InlineDesigns()
     # Rate limiter (§6, D-08-5). Postgres-backed when a non-RLS engine is
     # available; in-memory otherwise. The buckets table is NOT under RLS, so the
     # Postgres store uses a plain (non-listener) engine.
@@ -1171,7 +1175,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.skill_summary_task = skill_summary_task
 
     try:
-        yield
+        async with serve_mcp(app, runtime_factory):
+            yield
     finally:
         # R9-313: the whole teardown spends ONE budget (PERSONA_API_SHUTDOWN_BUDGET_SECONDS, 20 s),
         # so it fits inside the container's 30 s stop grace after uvicorn's own 5 s. Every wait
@@ -1360,6 +1365,7 @@ def create_app(config: APIConfig | None = None) -> FastAPI:
     # T11 runs, T12 me/health, T13 tools). Kept as an explicit include list so
     # the surface is visible in one place.
     _register_routers(app)
+    mount_mcp_server(app, config)
 
     return app
 
@@ -1371,6 +1377,7 @@ def _build_rate_limiter(config: APIConfig, rls_engine: Engine | None) -> RateLim
         "messages": config.rate_limit_messages,
         "runs": config.rate_limit_runs,
         "author": config.rate_limit_author,
+        SAVE_RATE_LIMIT_KEY: config.rate_limit_messages,
     }
     store: RateLimitStore
     if config.rate_limit_backend == "postgres" and rls_engine is not None:

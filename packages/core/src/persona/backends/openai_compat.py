@@ -120,13 +120,29 @@ _NATIVE_TOOLS_CAPABILITY: dict[str, frozenset[str] | Literal["all"]] = {
             "nvidia/nemotron-3-ultra-550b-a55b",
         }
     ),
-    # Spec 22 D-22-10f: the OpenRouter row ships EMPTY. OpenRouter model
-    # strings are full slugs (``anthropic/claude-3.5-sonnet:free``); this row
-    # is a pure positive-override hook for operators (an exact-slug entry
-    # forces tools=True). Routine capability comes from catalog metadata
-    # (tier 2, layered by T10/T11) or underlying-model inference (tier 3,
-    # below) — never from pre-seeded entries here that would go stale.
-    "openrouter": frozenset(),
+    # Spec 22 D-22-10f: exact-slug entries that force tools=True. OpenRouter model
+    # strings are full slugs (``anthropic/claude-3.5-sonnet:free``). Everything absent
+    # goes through underlying-model inference (tier 3, below), which answers False for
+    # every ``:free`` slug and every author without a row. R9-386: that sent the free
+    # plan's tool calls down the text shim, so these are listed. Each did a full round
+    # trip (call, result, answer) three times out of three on 2026-12-24; add one only
+    # after the same test.
+    "openrouter": frozenset(
+        {
+            "nvidia/nemotron-3.5-super-vl:free",
+            "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+            "nvidia/nemotron-3.5-lightning:free",
+            # Picks a random free model, and only one that takes tools when tools are sent.
+            "openrouter/free",
+            # R9-389: the paid plans' models, same test (streamed) on 2026-12-24. Not listed
+            # yet: ``google/gemini-2.5-flash-lite``, two passes and then rate limited.
+            "z-ai/glm-5.3",
+            "z-ai/glm-5.3-flash",
+            "deepseek/deepseek-v4-pro-0813",
+            "deepseek/deepseek-v4-flash-0731",
+            "qwen/qwen3-30b-a3b-instruct-2507",
+        }
+    ),
     # Cloudflare Workers AI: the OpenAI-compatible endpoint emits native
     # ``tool_calls`` (verified live against ``@cf/zai-org/glm-5.2``). Model ids
     # keep their ``@cf/<vendor>/<model>`` slash-format verbatim; only the

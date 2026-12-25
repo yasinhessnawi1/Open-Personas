@@ -12,7 +12,9 @@ import { CallRecap } from "@/components/voice/call-recap";
 import { unwrap } from "@/lib/api";
 import { serverApi } from "@/lib/api/server";
 import { persistedToView } from "@/lib/chat/reduce-chat-event";
+import { hologramFor } from "@/lib/hologram/figure";
 import { parsePersonaYaml } from "@/lib/persona";
+import { yamlToDoc } from "@/lib/persona-draft";
 import { personaIdentityStyle } from "@/lib/persona-identity";
 
 /**
@@ -155,6 +157,9 @@ export default async function ChatPage({
       <ChatWindow
         conversationId={conversationId}
         persona={personaForDisplay}
+        hologram={hologramFor(
+          personaRes.data ? yamlToDoc(personaRes.data.yaml) : {},
+        )}
         initialMessages={initialMessages}
         // F3 (T19) — D-F3-X-capabilities-prop-drill-shape: prop drill from
         // PersonaDetail → ChatWindow → ComposerAttachControl. NOT context,

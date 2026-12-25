@@ -32,6 +32,21 @@ export type EditorSaveResult =
   | { error: string; conflict?: boolean; raced?: boolean }
   | undefined;
 
+export interface VersionedSaver {
+  (yaml: string, avatarUrl?: string | null): Promise<EditorSaveResult>;
+  /** The version the next save will name. */
+  head(): SaveBase | null;
+  /** The page took in a version it did not save itself. */
+  follow(version: SaveBase): void;
+}
+
+/** HG0: the server stored something for this persona by itself (its hologram).
+ * `read` gets the stored version as it is now. */
+export interface Arrival {
+  read: () => Promise<SaveBase | null>;
+  saver: Pick<VersionedSaver, "head" | "follow">;
+}
+
 /**
  * Wrap a save so each one sends the version the previous save stored (the
  * loaded one first). A refused save leaves the version as it was. The editor
@@ -47,14 +62,20 @@ export function versionedSaver(
     base: SaveBase | null,
   ) => Promise<InlineSaveResult>,
   loaded: SaveBase | null,
-): (yaml: string, avatarUrl?: string | null) => Promise<EditorSaveResult> {
+): VersionedSaver {
   let head = loaded;
   let versioned = true;
-  return async (yaml, avatarUrl) => {
+  const saver = async (yaml: string, avatarUrl?: string | null) => {
     const result = await save(yaml, avatarUrl ?? null, versioned ? head : null);
     if (!("saved" in result)) return result;
     if (result.unversioned) versioned = false;
     head = result.saved;
     return { stored: result.saved.yaml, sent: result.sent };
   };
+  return Object.assign(saver, {
+    head: () => head,
+    follow: (version: SaveBase) => {
+      head = version;
+    },
+  });
 }

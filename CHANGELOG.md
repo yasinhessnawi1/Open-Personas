@@ -23,6 +23,44 @@ Per-spec entries are added by the close-out phase of each spec.
 
 ### Added
 - **A Privacy Policy and Terms of Service for the hosted service.** `/legal/privacy` and `/legal/terms` render the two documents from one content module each (`packages/web/src/content/legal/`). The sign-up line already pointed at those paths and now lands on real pages; the account menu links both in the cloud edition. `MAINTAINING.md` next to the text lists the code and decisions each section depends on, and `pnpm check:copy` gates the text like the message catalogue. A fact only the owner can give stays a visible `[[OWNER: ...]]` placeholder until supplied.
+- **A persona has a 3D hologram, made from who it is.** A new persona gets its own figure, designed
+  from its identity: a lighthouse for a lighthouse keeper, an owl for a night tutor. Make another at
+  any time, or pick a person, a robot, an oak or a star. It is drawn live on your device in the
+  persona's own colour. It stands on the persona's page, beside the chat on a wide screen, where it
+  thinks and speaks along with the reply, and in every place the persona's avatar appears. In the
+  record it is `identity.hologram`. Holograms replace the picture dialog on the persona page;
+  pictures you already have stay stored. Without 3D the picture or the initials are shown, and
+  reduced motion gives a still figure.
+- **A persona's hologram can be made from who it is.** When a new persona names no hologram, a
+  language model picks one thing that fits it (a lighthouse, an owl, a soup pot) and describes
+  it in simple shapes, stored as `identity.hologram` with the figure `made`. It is made in the
+  background and never costs credits. `POST /v1/personas/{persona_id}/hologram` makes a new one,
+  and personas now report `hologram` and `hologram_status`. A hologram you choose yourself is
+  never replaced by one that was still being made. Operators can switch it off with
+  `PERSONA_API_HOLOGRAM_GENERATION_ENABLED=false`, set its tier with
+  `PERSONA_API_HOLOGRAM_TIER`, or name one model for all plans with `PERSONA_HOLOGRAM_MODEL`.
+  A user gets at most 20 a day (`PERSONA_API_HOLOGRAM_DAILY_LIMIT`). **Upgrading:** older code
+  cannot load a persona that has one, so ship this version with it switched off and turn it on
+  once the voice service and the image you would roll back to have this version too.
+- **Pictures can be made with OpenAI's GPT Image models through OpenRouter.** Set
+  `PERSONA_IMAGEGEN_MODELS=openrouter/openai/gpt-image-2`. They are always asked for at medium
+  quality, about 5 cents each, because the quality sets the price.
+- **Server alerts can arrive as a Discord message.** `deploy/server/bin/alert_discord.py` sends a
+  failed backup, disk or erasure check to one person through the app's own bot. Set it as
+  `OP_ALERT_CMD` in `alert.env` and prove it with `bin/alert.sh --test`.
+- **An operator can switch off drawn persona portraits.** With
+  `PERSONA_API_AVATAR_GENERATION_ENABLED=false`, new personas keep their default mark, asking
+  for a new portrait says it is off, and nobody is charged for one. Uploaded avatars and the
+  "Create an image" tool keep working. On by default; off on the hosted service.
+- **A page on claude.ai can talk as your persona.** Open Persona can be added to Claude as a
+  custom connector. You sign in with your own account, the page gets the persona's instructions
+  with what it remembers, Claude answers on your own plan, and the turn is saved to the
+  persona's memory. Preparing and saving a turn uses no credits and calls no model on our side.
+  These turns are not summarised, are not added to the knowledge graph and are not in your chat
+  list. You find them under Memory, Episodic, marked "Saved from Claude", and can delete a turn
+  with its facts or one fact; a deleted turn does not come back. The newest 1,000 turns are
+  listed. Off by default, hosted edition only
+  (`PERSONA_API_MCP_SERVER_ENABLED`).
 - **Before your first conversation, the web app asks once about sensitive information.** It
   says in plain words what counts as sensitive (your health, beliefs, political opinions,
   sex life or orientation, ethnic origin, union membership, genetic or biometric data),
@@ -290,6 +328,34 @@ Per-spec entries are added by the close-out phase of each spec.
   with a clear error instead of being written elsewhere on the machine.
 
 ### Fixed
+- **Five more models on OpenRouter use tools directly** instead of writing the call as text:
+  GLM 5.3 and its Flash version, both DeepSeek V4 models, and Qwen3 30B (R9-389).
+- **A long persona name stays inside its Message button** on the persona page; it ends in dots
+  instead of running over the edge.
+- **One slow free model no longer holds up a chat reply.** On the free plan, a model that has
+  not started its reply after 20 seconds is passed over for the next one; the last one may take
+  its time. Paid plans, and work that does not stream such as agent runs, are unchanged. Four free models on OpenRouter now use tools directly instead
+  of writing the call as text.
+- **A picture request gives its credits back when every image model fails.** With more than
+  one model in `PERSONA_IMAGEGEN_MODELS`, `POST` image requests kept the reserved credits.
+- **A refusal from an OpenRouter image model is always reported as a refusal.** It is now read
+  from OpenRouter's own error type, so the prompt is not passed on to the next model.
+- **Server kit: a failed backup or disk check now reaches the owner and says what is wrong
+  (R9-380).** Seven nightly backups and seven disk checks once failed in a row unseen.
+  `bin/deploy.sh` now warns about unacknowledged alerts, with the last lines of the marker,
+  at its start and again at its end (it never refuses: the deploy may be the fix).
+  `bin/preflight.sh` warns while `OP_ALERT_CMD` is empty. The alert line carries the failed
+  unit's own last error line (for example `diskcheck: / is 91% full (limit 85%)`), read
+  from the journal by priority and the unit's own prefix only, on one line, printable ASCII,
+  at most 200 characters; an alert is recorded and sent even when the journal cannot say.
+  `bin/alert.sh` reads `OP_ALERT_CMD` unquoted, single-quoted or double-quoted, as
+  `render_env.py` writes it (`''` and `""` are not a notifier), and `bin/alert.sh --test`
+  sends one marked test line through the notifier to prove delivery. `bin/alert.sh` needs
+  no `bin/lib` file. A backup or disk-check step that fails without its own line is named
+  (`backup: FAILED at the database dump (exit 3)`). An existing host gets the new
+  `open-persona-alert@.service` by re-running `provision.sh`, or by copying it to
+  `/etc/systemd/system` and running `systemctl daemon-reload`; until then `bin/preflight.sh`
+  warns, and the old unit still records and sends its alerts, without a reason.
 - **An erased persona's tool audit no longer comes back when one of its avatar jobs ends late
   (R9-383).** A persona erased while its avatar was being generated got one tool audit line
   back after the erasure, recreating `{persona}.tools.jsonl` in the audit root for good (or a

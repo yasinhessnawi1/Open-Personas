@@ -329,7 +329,9 @@ async def generate(
         # deduct call) — re-raise unchanged. The ``with`` already exited
         # and the lock auto-released on rollback.
         raise
-    except (ContentRejectedError, ImageGenError):
+    except Exception:
+        # Every failure, not a list of types: a chain whose models all failed raises
+        # AllModelsFailedError, which is not an ImageGenError, and kept the credits.
         # Backend-failure path: the deduct committed (own transaction),
         # the cap lock auto-released on rollback. Refund the credits in
         # a fresh transaction so the ledger captures both legs of the

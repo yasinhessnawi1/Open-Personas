@@ -20,6 +20,7 @@
  * the ranking is unit-testable in isolation.
  */
 
+import type { Holograms } from "@/components/hologram/holograms-provider";
 import type { AvatarPersona } from "@/components/persona/persona-avatar";
 
 /** Minimum persona shape the sidebar + ranking need (a `PersonaSummary` superset). */
@@ -139,6 +140,8 @@ export interface SidebarData {
    * Memory row by availability, not by hardcoded edition.
    */
   readonly memoryAvailable: boolean;
+  /** HG0: the hologram of every persona, by id, for its avatar. */
+  readonly holograms: Holograms;
 }
 
 /**

@@ -55,6 +55,10 @@ export function sameValue(a: unknown, b: unknown): boolean {
   return false;
 }
 
+/** HG0: a figure and its design belong together, so this is one value. One chosen
+ * here wins over one the server made meanwhile, which is the server's rule too. */
+const HOLOGRAM = "identity.hologram";
+
 function mergeAt(
   path: DocPath,
   base: unknown,
@@ -63,7 +67,8 @@ function mergeAt(
   taken: DocPath[],
   conflicts: DocPath[],
 ): unknown {
-  if (isMapping(base) && isMapping(mine) && isMapping(theirs)) {
+  const hologram = path.join(".") === HOLOGRAM;
+  if (!hologram && isMapping(base) && isMapping(mine) && isMapping(theirs)) {
     const out: Mapping = {};
     const keys = [...Object.keys(mine)];
     for (const k of Object.keys(theirs)) if (!keys.includes(k)) keys.push(k);
@@ -86,6 +91,7 @@ function mergeAt(
     return theirs;
   }
   if (sameValue(theirs, base) || sameValue(mine, theirs)) return mine;
+  if (hologram) return mine;
   conflicts.push(path);
   return mine;
 }

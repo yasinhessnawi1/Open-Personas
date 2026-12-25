@@ -257,6 +257,33 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v1/personas/{persona_id}/hologram": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Make Persona Hologram
+     * @description Make a new hologram from the persona's identity, even if it has one.
+     *
+     *     Always in the background: read the persona for ``hologram_status`` and the new
+     *     ``hologram``. 404 for a missing or foreign persona, 503 when this deployment makes none
+     *     or has no model for the caller. The user is never charged, so there is no credit check;
+     *     the limits are one design at a time per persona, the user's designs per day (429, shared
+     *     with the automatic ones) and the authoring rate limit. A hologram the owner chooses while
+     *     this is being made wins over it.
+     */
+    post: operations["make_persona_hologram_v1_personas__persona_id__hologram_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v1/personas/{persona_id}/consent": {
     parameters: {
       query?: never;
@@ -3877,6 +3904,9 @@ export interface components {
      *     gist cluster-nodes by default (scale), drillable to raw members via
      *     ``GET .../episodic/{id}/members``. ``member_ids`` are the raw chunk ids the gist
      *     summarises (K8-D-2) — the drill-down pointers, not embedded content.
+     *
+     *     A turn saved through the Claude connector is never summarised, so it is an entry of its
+     *     own: ``source`` is ``claude_connector``, ``text`` is the turn and ``member_ids`` its facts.
      */
     EpisodicGistView: {
       /** Id */
@@ -3890,6 +3920,8 @@ export interface components {
        * Format: date-time
        */
       created_at: string;
+      /** Source */
+      source?: string | null;
     };
     /**
      * EpisodicMemberView
@@ -4037,6 +4069,92 @@ export interface components {
     HTTPValidationError: {
       /** Detail */
       detail?: components["schemas"]["ValidationError"][];
+    };
+    /**
+     * HologramDesign
+     * @description A figure made for one persona, written down as simple parts (Spec HG0).
+     *
+     *     Attributes:
+     *         name: What it is, in a few words: ``"an old lighthouse"``.
+     *         parts: The solids it is built from.
+     */
+    HologramDesign: {
+      /** Name */
+      name: string;
+      /** Parts */
+      parts: components["schemas"]["HologramPart"][];
+    };
+    /**
+     * HologramDesignAccepted
+     * @description The answer to asking for a new hologram; it appears on a later read of the persona.
+     *
+     *     ``started`` is false when one was already being made for this persona, so this request
+     *     began nothing.
+     */
+    HologramDesignAccepted: {
+      /** Started */
+      started: boolean;
+    };
+    /**
+     * HologramPart
+     * @description One simple solid of a made hologram (Spec HG0).
+     *
+     *     Attributes:
+     *         shape: What it is. ``lathe`` turns ``profile`` around the upright axis; ``tube``
+     *             runs along ``path``.
+     *         at: Its centre, or for ``lathe`` and ``tube`` where their own zero goes.
+     *         size: Full width, height and depth. Needed except for ``lathe`` and ``tube``.
+     *         turn: Degrees around x, y and z.
+     *         profile: ``lathe`` only: radius and height, from bottom to top.
+     *         path: ``tube`` only: the points it runs through.
+     *         thick: ``tube`` only: its radius.
+     *         glow: How bright it is.
+     *         mirror: Also drawn on the other side, left to right.
+     *         around: How many times it is repeated around the middle.
+     *         move: How it moves, if it does. ``talk`` moves with the persona's voice.
+     */
+    HologramPart: {
+      /**
+       * Shape
+       * @enum {string}
+       */
+      shape: "ball" | "box" | "cylinder" | "cone" | "ring" | "lathe" | "tube";
+      /**
+       * At
+       * @default [
+       *       0,
+       *       0,
+       *       0
+       *     ]
+       */
+      at: [number, number, number];
+      /** Size */
+      size?: [number, number, number] | null;
+      /** Turn */
+      turn?: [number, number, number] | null;
+      /** Profile */
+      profile?: [number, number][] | null;
+      /** Path */
+      path?: [number, number, number][] | null;
+      /** Thick */
+      thick?: number | null;
+      /**
+       * Glow
+       * @default 1
+       */
+      glow: number;
+      /**
+       * Mirror
+       * @default false
+       */
+      mirror: boolean;
+      /**
+       * Around
+       * @default 1
+       */
+      around: number;
+      /** Move */
+      move?: ("spin" | "sway" | "bob" | "flap" | "pulse" | "talk") | null;
     };
     /**
      * ImageContent
@@ -5153,6 +5271,9 @@ export interface components {
       /** Avatar Status */
       avatar_status?: ("pending" | "failed") | null;
       presentation?: components["schemas"]["PersonaPresentation"] | null;
+      hologram?: components["schemas"]["PersonaHologram"] | null;
+      /** Hologram Status */
+      hologram_status?: ("pending" | "failed") | null;
       capabilities?: components["schemas"]["PersonaCapabilities"] | null;
       /** Consent To Auto Dispatch */
       consent_to_auto_dispatch?: boolean | null;
@@ -5196,6 +5317,28 @@ export interface components {
     PersonaErasureAccepted: {
       /** Erasure Id */
       erasure_id: string;
+    };
+    /**
+     * PersonaHologram
+     * @description Which 3D figure stands for this persona (Spec HG0).
+     *
+     *     A figure is one from the library we made, or ``made``: a :class:`HologramDesign` of
+     *     simple solids a language model wrote from the persona's identity. Neither can carry a
+     *     picture, a link or a description for a generator, so no real person can be copied
+     *     through it. Like :class:`PersonaPresentation` it is never derived from a name.
+     *
+     *     Attributes:
+     *         figure: The library figure's id, or ``made``. A figure is only ever added here,
+     *             never renamed or removed: stored personas name it.
+     *         design: The made figure. Needed when ``figure`` is ``made``, refused otherwise.
+     */
+    PersonaHologram: {
+      /**
+       * Figure
+       * @enum {string}
+       */
+      figure: "person" | "robot" | "oak" | "star" | "made";
+      design?: components["schemas"]["HologramDesign"] | null;
     };
     /**
      * PersonaMemoriesResponse
@@ -5357,6 +5500,7 @@ export interface components {
       updated_at: string;
       /** Form */
       form?: ("human" | "synthetic") | null;
+      hologram?: components["schemas"]["PersonaHologram"] | null;
       /**
        * Language
        * @default en
@@ -6833,6 +6977,38 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["AvatarRegenerateResult"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  make_persona_hologram_v1_personas__persona_id__hologram_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
+        persona_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      202: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HologramDesignAccepted"];
         };
       };
       /** @description Validation Error */

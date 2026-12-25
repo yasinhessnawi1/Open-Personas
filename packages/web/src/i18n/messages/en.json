@@ -778,7 +778,37 @@
     "answerOnTask": "This one is waiting for you. Answer on its task page.",
     "answerOnTaskLink": "Open the task"
   },
+  "hologram": {
+    "label": "Hologram of {name}: {figure}",
+    "ofPersona": "Hologram of {name}",
+    "title": "{name}'s hologram",
+    "choose": "Choose a hologram",
+    "change": "Change",
+    "automatic": "Automatic",
+    "madeForIt": "Made for this persona",
+    "make": "Make one",
+    "makeAnother": "Make another",
+    "making": "Making…",
+    "makeHint": "Have one made from who this persona is. It takes a minute or two, and you can leave the page.",
+    "problems": {
+      "off": "Making holograms is switched off right now. You can pick one below.",
+      "failed": "That didn't work this time. Try again, or pick one below.",
+      "limit": "That is as many as you can make for now. Try again later, or pick one below.",
+      "slow": "It is taking longer than usual. Open this page again in a while to see it."
+    },
+    "done": "Done",
+    "hide": "Hide hologram",
+    "show": "Show hologram",
+    "figures": {
+      "person": "Person",
+      "robot": "Robot",
+      "oak": "Oak tree",
+      "star": "Star"
+    }
+  },
   "author": {
+    "figure": "Hologram",
+    "figureHint": "The 3D figure people see. Leave it on automatic, and one is made from who the persona is.",
     "describeByline": "New persona",
     "describeTitle": "Describe your persona",
     "describeHint": "One or two sentences. The frontier model drafts the identity, worldview, and constraints. You refine from there.",
@@ -924,7 +954,7 @@
     "avatarUploadError": "Couldn't upload that image. Try a different file.",
     "creatingTitle": "Creating your persona",
     "creatingStep1": "Saving your persona…",
-    "creatingStep2": "Generating identity image…",
+    "creatingStep2": "Setting up its identity…",
     "creatingStep3": "Bringing your persona to life…",
     "epistemicLabel": "Epistemic marker",
     "epistemic": {
@@ -1638,6 +1668,15 @@
     "episodicForgetGistBody": "This removes every raw memory it summarises. This can't be undone.",
     "episodicForgetMemberTitle": "Forget this raw memory?",
     "episodicForgetMemberBody": "This also removes the compressed memory it belongs to (it can't summarise nothing). This can't be undone.",
+    "episodicKindSaved": "Saved from Claude",
+    "episodicKindFact": "Fact saved with a turn",
+    "episodicFactCount": "{count, plural, =0 {no facts} one {# fact} other {# facts}}",
+    "episodicExpandFacts": "Show facts",
+    "episodicCollapseFacts": "Hide facts",
+    "episodicForgetSavedTitle": "Forget this saved turn?",
+    "episodicForgetSavedBody": "This removes the turn and the facts saved with it. This can't be undone.",
+    "episodicForgetFactTitle": "Forget this fact?",
+    "episodicForgetFactBody": "The turn it was saved with stays. This can't be undone.",
     "episodicForgetConfirm": "Forget",
     "episodicManagerTitle": "What they've recalled",
     "forgetDialogTitle": "Also forget these {count, plural, one {# memory} other {# memories}}?",
@@ -1834,20 +1873,6 @@
     "tasksRun": "Tasks run",
     "filesTitle": "{name}'s files",
     "filesEmpty": "Nothing here yet. Files this persona produces or you share with it will show up here.",
-    "avatar": {
-      "edit": "Edit avatar",
-      "title": "Avatar",
-      "replace": "Replace image",
-      "uploading": "Uploading…",
-      "regenerate": "Regenerate",
-      "regenerating": "Regenerating…",
-      "regenHint": "Regenerating drafts a new portrait from the persona's identity. It takes a moment, and the new image appears when it's ready.",
-      "regenTimeout": "Still working. Check back in a moment.",
-      "regenFailed": "Couldn't start regeneration. Try again.",
-      "regenGaveUp": "We couldn't draw a new portrait this time. Try again in a bit, or upload your own image.",
-      "uploadFailed": "Couldn't upload that image. Try another file.",
-      "done": "Done"
-    },
     "memoriesModal": {
       "title": "Memories",
       "openGraph": "Open the graph",

@@ -84,6 +84,7 @@ from persona_runtime.logging import (
 )
 from persona_runtime.proactive_mcp_gap import build_mcp_gap_question, detect_mcp_gap
 from persona_runtime.proactive_tool_gap import build_tool_gap_question, detect_tool_gap
+from persona_runtime.prompt import DEFAULT_PROMPT_TOKENS
 from persona_runtime.question_author import TemplateQuestionAuthor
 from persona_runtime.questions import QuestionRegistry
 from persona_runtime.retrieval import reinforce_recalled, retrieve_context
@@ -173,7 +174,6 @@ __all__ = ["ConversationLoop"]
 
 _logger = get_logger("runtime.loop")
 
-_DEFAULT_MAX_TOKENS = 4096
 _MAX_TOOL_ROUNDS_NUDGE = (
     "You have used the maximum number of tool calls for this turn. "
     "Please provide your response based on the information gathered so far."
@@ -196,7 +196,7 @@ def _backend_max_tokens(backend: ChatBackend) -> int:
     to a safe default. The prompt builder treats this as the whole-prompt window.
     """
     value = getattr(backend, "max_tokens", None)
-    return value if isinstance(value, int) and value > 0 else _DEFAULT_MAX_TOKENS
+    return value if isinstance(value, int) and value > 0 else DEFAULT_PROMPT_TOKENS
 
 
 _ROUTING_SUMMARY_AXES: tuple[str, ...] = ("cost", "quality", "latency")
@@ -2661,6 +2661,8 @@ class ConversationLoop:
                 )
                 self._preferred_provider_none_logged = True
             return backend
+        if isinstance(backend, MultiModelChatBackend):
+            return backend.with_backends([passthrough, *subs])
         return MultiModelChatBackend([passthrough, *subs], tier_name=tier_name)
 
     async def _stream_round_tolerating_empty(

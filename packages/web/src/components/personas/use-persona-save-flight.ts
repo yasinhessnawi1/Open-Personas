@@ -32,7 +32,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { docToYaml, type PersonaDoc, yamlToDoc } from "@/lib/persona-draft";
 import { followSaved, type RebaseResult } from "@/lib/persona-rebase";
-import type { EditorSaveResult } from "@/lib/persona-save-version";
+import type { Arrival, EditorSaveResult } from "@/lib/persona-save-version";
 
 /** How one round of saving ended. */
 export type SaveOutcome =
@@ -51,6 +51,8 @@ type Waiting = { sentScreen: string; sent: string; stored: string };
 export const RACE_RETRY_MS = 1000;
 const RACE_RETRIES = 2;
 const AUTOSAVE_MS = 800;
+/** How often to read again when a save got in between. */
+const ARRIVAL_TRIES = 5;
 
 const SAVED: SaveOutcome = { kind: "saved", stored: true };
 const NOTHING_SENT: SaveOutcome = { kind: "saved", stored: false };
@@ -329,6 +331,34 @@ export function usePersonaSaveFlight(opts: {
     [t],
   );
 
+  // HG0: the server stored a hologram by itself. Its version is taken in like
+  // the result of a save, and nothing is sent. A hologram chosen here meanwhile
+  // wins, any other clash is a real conflict, and raw YAML is left alone.
+  const followArrival = useCallback(
+    async ({ read, saver }: Arrival) => {
+      for (let tries = 0; tries < ARRIVAL_TRIES; tries++) {
+        if (flight.current) await flight.current;
+        const base = saver.head();
+        const stored = await read().catch(() => null);
+        if (!base || !stored || stored.updatedAt === base.updatedAt) return;
+        // A save ran while it was read, so it may be old already.
+        if (flight.current || saver.head() !== base) continue;
+        const screen = docs.yamlRef.current;
+        const known = screen === savedScreen.current;
+        const outcome = followStored({
+          sentScreen:
+            waiting.current?.sentScreen ?? (known ? screen : base.yaml),
+          sent: stored.yaml,
+          stored: stored.yaml,
+        });
+        saver.follow(stored);
+        if (outcome.kind === "conflict") settle(outcome);
+        return;
+      }
+    },
+    [docs.yamlRef, followStored, settle],
+  );
+
   // A race tries again by itself after a short delay, twice at most in a row;
   // then it is the plain error, and the next edit tries again.
   const requestRef = useRef<() => Promise<SaveOutcome>>(async () => SAVED);
@@ -450,6 +480,7 @@ export function usePersonaSaveFlight(opts: {
     yamlError: docs.yamlError,
     editDoc: docs.editDoc,
     updateDoc: docs.updateDoc,
+    followArrival,
     editYaml: docs.editYaml,
     showYaml,
     toggleRaw,

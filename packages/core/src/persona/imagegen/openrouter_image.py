@@ -1,8 +1,12 @@
 """OpenRouter image-generation backend (Spec 22 T09a).
 
 Concrete :class:`persona.imagegen.protocol.ImageBackend` for OpenRouter
-image generation. **OpenRouter has no ``/images/generations`` route** —
-image generation rides the chat-completions surface: a
+image generation, over one of two routes picked by the model:
+
+* OpenAI's GPT Image models (``openai/gpt-image-*``) output images only and are
+  served by OpenRouter's Image API, ``POST {base_url}/images/generations``. It has a
+  quality setting, which this backend pins to medium (:data:`_GPT_IMAGE_QUALITY`).
+* Every other model rides the chat-completions surface: a
 ``POST {base_url}/chat/completions`` call with a ``modalities`` param, and
 the generated image comes back as a base64 **data URL** embedded inside
 the assistant message. The backend uses the ``openai`` SDK's
@@ -34,7 +38,7 @@ from __future__ import annotations
 
 import base64
 import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import openai
 
@@ -67,6 +71,32 @@ _LOG = get_logger("imagegen.openrouter")
 # ``config.DEFAULT_BASE_URLS`` (the config Literal does not yet carry
 # ``"openrouter"`` — that is the separate T09b task).
 _OPENROUTER_IMAGE_BASE_URL = "https://openrouter.ai/api/v1/"
+
+
+# The models OpenRouter serves through its Image API only (see the module docstring).
+_IMAGE_API_MODEL_PREFIX = "openai/gpt-image-"
+
+# The one quality a GPT Image request is made at, whatever ``ImageGenOptions.quality``
+# says. Quality sets the price: ``high`` costs about four times ``medium``, and left out
+# the provider picks. The chat model fills in that option, so honouring it would let the
+# model choose what a person pays.
+_GPT_IMAGE_QUALITY: Literal["medium"] = "medium"
+
+
+# How a refusal is named: OpenRouter's ``error_type`` values, then the upstream codes.
+_REFUSAL_CODES = frozenset(
+    {
+        "content_policy_violation",
+        "image_content_policy_violation",
+        "refusal",
+        "moderation_blocked",
+        "moderation",
+        "flagged",
+    }
+)
+
+# The wording to look for when no code came with it. "safety system" is OpenAI's.
+_REFUSAL_PHRASES = ("moderation", "flagged", "safety system", "content policy", "content_policy")
 
 
 # Neutral ``ImageGenOptions.size`` → OpenRouter ``image_config`` coercion
@@ -211,16 +241,50 @@ def _is_moderation_blocked(exc: openai.APIStatusError) -> bool:
     invariant a moderation 400/403 is :class:`ContentRejectedError`, never
     :class:`ImageProviderError`.
     """
-    moderation_codes = {"moderation_blocked", "moderation", "flagged"}
-    if getattr(exc, "code", None) in moderation_codes:
+    if getattr(exc, "code", None) in _REFUSAL_CODES:
         return True
+    # The SDK keeps the inner ``error`` object as ``body``; older versions kept the envelope.
     body = getattr(exc, "body", None)
-    if isinstance(body, dict):
-        error = body.get("error")
-        if isinstance(error, dict) and error.get("code") in moderation_codes:
-            return True
+    if _is_refusal_error(body):
+        return True
+    if isinstance(body, dict) and _is_refusal_error(body.get("error")):
+        return True
     message = str(exc).lower()
-    return "moderation" in message or "flagged" in message
+    return any(marker in message for marker in _REFUSAL_PHRASES)
+
+
+def _is_refusal_error(error: Any) -> bool:  # noqa: ANN401 (untyped JSON)
+    """Whether an OpenRouter ``error`` object says the request was refused.
+
+    ``error_type`` is OpenRouter's own classification and the reliable signal; it comes in
+    ``metadata`` or beside ``code``. The message can be as neutral as "Provider returned
+    error".
+    """
+    if not isinstance(error, dict):
+        return False
+    metadata = error.get("metadata")
+    kinds = [error.get("code"), error.get("error_type")]
+    if isinstance(metadata, dict):
+        kinds.append(metadata.get("error_type"))
+        if "flagged_input" in metadata:
+            return True
+    return any(isinstance(kind, str) and kind in _REFUSAL_CODES for kind in kinds)
+
+
+def _raise_if_refused(response: Any, model: str) -> None:  # noqa: ANN401 (SDK type)
+    """Raise when a 200 reply carries only a refusal, which is not a failure to retry."""
+    error = getattr(response, "error", None)
+    if not isinstance(error, dict) or not _is_refusal_error(error):
+        return
+    raise ContentRejectedError(
+        str(error.get("message") or "the image model refused this request"),
+        context={
+            "provider": "openrouter",
+            "model": model,
+            "reason": "provider_moderation",
+            "stage": "input",
+        },
+    )
 
 
 def _moderation_stage(exc: openai.APIStatusError) -> str:
@@ -240,8 +304,8 @@ def _moderation_stage(exc: openai.APIStatusError) -> str:
 class OpenRouterImageBackend:
     """Async image-generation backend for OpenRouter (chat-completions surface).
 
-    Implements :class:`persona.imagegen.protocol.ImageBackend`. OpenRouter
-    has no dedicated images route, so :meth:`generate` calls
+    Implements :class:`persona.imagegen.protocol.ImageBackend`. GPT Image models
+    go to the Image API; for every other model :meth:`generate` calls
     ``chat.completions.create`` with ``modalities=["image", "text"]`` and
     unpacks the base64 data URL from the assistant message's untyped
     ``images`` extra (R-22-3). Construction fails fast
@@ -311,7 +375,7 @@ class OpenRouterImageBackend:
         *,
         options: ImageGenOptions | None = None,
     ) -> GenerationResult:
-        """Single-shot image generation against OpenRouter chat-completions.
+        """Single-shot image generation against OpenRouter.
 
         Args:
             prompt: The (already merged with ``visual_style`` by T11) text
@@ -359,6 +423,10 @@ class OpenRouterImageBackend:
             )
 
         image_config = _SIZE_TO_IMAGE_CONFIG.get(opts.size, _SIZE_TO_IMAGE_CONFIG["1024x1024"])
+        if self._model.startswith(_IMAGE_API_MODEL_PREFIX):
+            return await self._generate_via_image_api(
+                prompt, size=opts.size, aspect_ratio=image_config["aspect_ratio"]
+            )
         # ``quality`` has no OpenRouter dial — no-op + debug log (D-22-19).
         _LOG.debug(
             "quality has no openrouter dial; ignored",
@@ -390,6 +458,44 @@ class OpenRouterImageBackend:
 
         latency_ms = (time.perf_counter() - started) * 1000.0
         return self._parse_response(response, opts.size, latency_ms)
+
+    async def _generate_via_image_api(
+        self, prompt: str, *, size: str, aspect_ratio: str
+    ) -> GenerationResult:
+        """One image from OpenRouter's Image API, at :data:`_GPT_IMAGE_QUALITY`.
+
+        ``usage.cost`` comes back without being asked for. Errors map as they do on the
+        chat route.
+        """
+        extra_body: dict[str, Any] = {"aspect_ratio": aspect_ratio}
+        if self._deny_data_collection:
+            extra_body = with_data_policy_body(extra_body)
+
+        started = time.perf_counter()
+        try:
+            response = await self._client.images.generate(
+                model=self._model,
+                prompt=prompt,
+                n=1,
+                quality=_GPT_IMAGE_QUALITY,
+                output_format="png",
+                extra_body=extra_body,
+            )
+        except Exception as exc:  # noqa: BLE001 (adapter boundary; classified below)
+            self._reraise(exc)
+
+        latency_ms = (time.perf_counter() - started) * 1000.0
+        _raise_if_refused(response, self._model)
+        entry = next(iter(getattr(response, "data", None) or []), None)
+        encoded = getattr(entry, "b64_json", None)
+        if not isinstance(encoded, str) or not encoded:
+            raise ImageProviderError(
+                "openrouter image api returned no image",
+                context={"provider": "openrouter", "model": self._model, "reason": "transient"},
+            )
+        raw_type = getattr(entry, "media_type", None)
+        media_type = raw_type if isinstance(raw_type, str) else "image/png"
+        return self._build_result(f"data:{media_type};base64,{encoded}", response, size, latency_ms)
 
     async def edit(
         self,
@@ -438,6 +544,7 @@ class OpenRouterImageBackend:
         Returns:
             :class:`GenerationResult` with exactly one image.
         """
+        _raise_if_refused(response, self._model)
         choices = getattr(response, "choices", None) or []
         if not choices:
             raise ImageProviderError(
@@ -482,7 +589,17 @@ class OpenRouterImageBackend:
                 },
             )
 
-        image_bytes, media_type = _decode_data_url(url, self._model)
+        return self._build_result(url, response, requested_size, latency_ms)
+
+    def _build_result(
+        self,
+        data_url: str,
+        response: Any,  # noqa: ANN401 (SDK return type)
+        requested_size: str,
+        latency_ms: float,
+    ) -> GenerationResult:
+        """The one-image result both routes return: decoded bytes plus the usage actuals."""
+        image_bytes, media_type = _decode_data_url(data_url, self._model)
         width, height = _parse_size(requested_size)
         generated = GeneratedImage(
             image_bytes=image_bytes,

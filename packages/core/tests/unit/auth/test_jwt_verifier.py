@@ -225,3 +225,25 @@ def test_audience_enforced_when_set() -> None:
         algorithm="HS256",
     )
     assert asyncio.run(verify(token_ok)).id == "u1"
+
+
+@pytest.mark.parametrize("audience", ["https://app.example", None])
+@pytest.mark.parametrize("typ", ["at+jwt", "AT+JWT", "application/at+jwt"])
+def test_an_oauth_access_token_is_refused(audience: str | None, typ: str) -> None:
+    """Signed with the right key, and still not a session. Without ``aud`` too."""
+    priv_pem, pub_pem = _rsa_keypair()
+    verify = make_jwt_verifier(
+        _cfg(public_key=pub_pem, algorithms=["RS256"], audience="https://app.example")
+    )
+    claims: dict[str, object] = {"sub": "u1", "exp": int(time.time()) + 60}
+    if audience is not None:
+        claims["aud"] = audience
+
+    access = jwt.encode(claims, priv_pem, algorithm="RS256", headers={"typ": typ})
+    with pytest.raises(AuthenticationError, match="token type not allowed"):
+        asyncio.run(verify(access))
+
+    # The same claims as a session token pass, with or without an audience: python-jose skips
+    # the audience check when there is no ``aud``, which is why the type is checked.
+    session = jwt.encode(claims, priv_pem, algorithm="RS256")
+    assert asyncio.run(verify(session)).id == "u1"

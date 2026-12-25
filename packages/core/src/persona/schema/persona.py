@@ -9,15 +9,17 @@ from __future__ import annotations
 
 from datetime import datetime  # noqa: TC003 — Pydantic needs runtime access
 from pathlib import Path  # noqa: TC003 — Pydantic needs runtime access
-from typing import Literal
+from typing import Annotated, Literal
 
 import yaml
 from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    SerializerFunctionWrapHandler,
     ValidationError,
     field_validator,
+    model_serializer,
     model_validator,
 )
 from yaml import YAMLError
@@ -29,10 +31,13 @@ __all__ = [
     "CatalogueVoice",
     "EmbeddingConfig",
     "EpisodicEntry",
+    "HologramDesign",
+    "HologramPart",
     "IntelligentRoutingConfig",
     "ModelScoringWeights",
     "Persona",
     "PersonaIdentity",
+    "PersonaHologram",
     "PersonaPresentation",
     "RoutingBudgetConfig",
     "RoutingConfig",
@@ -190,6 +195,136 @@ class PersonaPresentation(BaseModel):
         return self
 
 
+# The limits of a made hologram. The web reads the same record with the same limits
+# (``packages/web/src/lib/hologram/design.ts``): change both or neither.
+_Place = Annotated[float, Field(strict=True, ge=-1.5, le=1.5, allow_inf_nan=False)]
+_Length = Annotated[float, Field(strict=True, ge=0.005, le=3.0, allow_inf_nan=False)]
+_Degrees = Annotated[float, Field(strict=True, ge=-360.0, le=360.0, allow_inf_nan=False)]
+_Radius = Annotated[float, Field(strict=True, ge=0.0, le=1.5, allow_inf_nan=False)]
+
+
+class _HologramRecord(BaseModel):
+    """Base of the hologram records: strict, frozen, and dumped without what was not set."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    # No return annotation on purpose: with one, pydantic would describe every record as a
+    # plain object in the API's schema and the web would lose its types.
+    @model_serializer(mode="wrap")
+    def _only_what_was_set(self, handler: SerializerFunctionWrapHandler):  # type: ignore[no-untyped-def]  # noqa: ANN202
+        """Leave out unset and empty fields, so a stored design stays small."""
+        return {
+            key: value
+            for key, value in handler(self).items()
+            if key in self.model_fields_set and value is not None
+        }
+
+
+class HologramPart(_HologramRecord):
+    """One simple solid of a made hologram (Spec HG0).
+
+    Attributes:
+        shape: What it is. ``lathe`` turns ``profile`` around the upright axis; ``tube``
+            runs along ``path``.
+        at: Its centre, or for ``lathe`` and ``tube`` where their own zero goes.
+        size: Full width, height and depth. Needed except for ``lathe`` and ``tube``.
+        turn: Degrees around x, y and z.
+        profile: ``lathe`` only: radius and height, from bottom to top.
+        path: ``tube`` only: the points it runs through.
+        thick: ``tube`` only: its radius.
+        glow: How bright it is.
+        mirror: Also drawn on the other side, left to right.
+        around: How many times it is repeated around the middle.
+        move: How it moves, if it does. ``talk`` moves with the persona's voice.
+    """
+
+    shape: Literal["ball", "box", "cylinder", "cone", "ring", "lathe", "tube"]
+    at: tuple[_Place, _Place, _Place] = (0.0, 0.0, 0.0)
+    size: tuple[_Length, _Length, _Length] | None = None
+    turn: tuple[_Degrees, _Degrees, _Degrees] | None = None
+    profile: tuple[tuple[_Radius, _Place], ...] | None = Field(
+        default=None, min_length=2, max_length=16
+    )
+    path: tuple[tuple[_Place, _Place, _Place], ...] | None = Field(
+        default=None, min_length=2, max_length=12
+    )
+    thick: float | None = Field(default=None, strict=True, ge=0.004, le=0.4, allow_inf_nan=False)
+    glow: float = Field(default=1.0, strict=True, ge=0.3, le=2.6, allow_inf_nan=False)
+    mirror: bool = Field(default=False, strict=True)
+    around: int = Field(default=1, strict=True, ge=1, le=16)
+    move: Literal["spin", "sway", "bob", "flap", "pulse", "talk"] | None = None
+
+    @model_validator(mode="after")
+    def _fields_fit_the_shape(self) -> HologramPart:
+        """Require what the shape is drawn from, and refuse what it cannot use."""
+        if self.shape == "lathe" and self.profile is None:
+            msg = "a lathe needs a profile"
+            raise ValueError(msg)
+        if self.shape == "tube" and self.path is None:
+            msg = "a tube needs a path"
+            raise ValueError(msg)
+        if self.shape not in ("lathe", "tube") and self.size is None:
+            msg = f"a {self.shape} needs a size"
+            raise ValueError(msg)
+        if self.shape != "lathe" and self.profile is not None:
+            msg = "only a lathe has a profile"
+            raise ValueError(msg)
+        if self.shape != "tube" and (self.path is not None or self.thick is not None):
+            msg = "only a tube has a path and thick"
+            raise ValueError(msg)
+        return self
+
+
+class HologramDesign(_HologramRecord):
+    """A figure made for one persona, written down as simple parts (Spec HG0).
+
+    Attributes:
+        name: What it is, in a few words: ``"an old lighthouse"``.
+        parts: The solids it is built from.
+    """
+
+    name: str = Field(min_length=1, max_length=60)
+    parts: tuple[HologramPart, ...] = Field(min_length=3, max_length=40)
+
+    @field_validator("name", mode="after")
+    @classmethod
+    def _name_is_not_blank(cls, value: str) -> str:
+        """Refuse a name of spaces only."""
+        if not value.strip():
+            msg = "name must not be blank"
+            raise ValueError(msg)
+        return value
+
+
+class PersonaHologram(_HologramRecord):
+    """Which 3D figure stands for this persona (Spec HG0).
+
+    A figure is one from the library we made, or ``made``: a :class:`HologramDesign` of
+    simple solids a language model wrote from the persona's identity. Neither can carry a
+    picture, a link or a description for a generator, so no real person can be copied
+    through it. Like :class:`PersonaPresentation` it is never derived from a name.
+
+    Attributes:
+        figure: The library figure's id, or ``made``. A figure is only ever added here,
+            never renamed or removed: stored personas name it.
+        design: The made figure. Needed when ``figure`` is ``made``, refused otherwise.
+    """
+
+    figure: Literal["person", "robot", "oak", "star", "made"]
+    design: HologramDesign | None = None
+
+    @model_validator(mode="after")
+    def _only_a_made_figure_has_a_design(self) -> PersonaHologram:
+        """Keep ``figure`` and ``design`` saying the same thing."""
+        if self.figure == "made" and self.design is None:
+            msg = "a made figure needs a design"
+            raise ValueError(msg)
+        if self.figure != "made" and self.design is not None:
+            msg = "only a made figure has a design"
+            raise ValueError(msg)
+        return self
+
+
 class PersonaIdentity(BaseModel):
     """Who the persona is. Immutable at runtime; edit the YAML to change.
 
@@ -235,6 +370,10 @@ class PersonaIdentity(BaseModel):
             behaviour it has today, because a default here would be the very
             guess this field exists to remove. The runtime prompt builder does
             not read it.
+        hologram: Optional :class:`PersonaHologram` (Spec HG0): the 3D figure the
+            client draws. Additive per D-01-12; ``None`` means nobody has chosen, and
+            the client then picks a neutral one. The runtime prompt builder does not
+            read it.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -248,6 +387,7 @@ class PersonaIdentity(BaseModel):
     voice: VoiceSpec | None = None
     voice_by_provider: dict[str, str] | None = None
     presentation: PersonaPresentation | None = None
+    hologram: PersonaHologram | None = None
 
     @field_validator("voice", mode="before")
     @classmethod

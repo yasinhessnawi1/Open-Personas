@@ -12,10 +12,10 @@ import {
 } from "@/components/activity/new-task-dialog";
 import type { ArtifactListResponse } from "@/components/artifacts/artifact-gallery";
 import { ArtifactGallery } from "@/components/artifacts/artifact-gallery";
+import { useShowHologram } from "@/components/hologram/holograms-provider";
+import { PersonaHologramHero } from "@/components/hologram/persona-hologram-hero";
 import { EpisodicManagerModal } from "@/components/memory/episodic-manager-modal";
-import { AvatarModal } from "@/components/persona/avatar-modal";
 import { PersonaMemoriesModal } from "@/components/persona/persona-memories-modal";
-import { useAvatarEdits } from "@/components/persona/use-avatar-edits";
 import type { McpConnectionStatus } from "@/components/personas/mcp-connection-label";
 import { PersonaEditor } from "@/components/personas/persona-editor";
 import {
@@ -28,6 +28,11 @@ import { useNotify } from "@/components/providers/notification-provider";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { useApi } from "@/lib/api/use-api";
+import {
+  chosenHologram,
+  type Hologram,
+  hologramFor,
+} from "@/lib/hologram/figure";
 import { renameInIdentity } from "@/lib/persona";
 import {
   savePersonaInline,
@@ -35,7 +40,11 @@ import {
 } from "@/lib/persona-actions";
 import { type PersonaDoc, readIdentity } from "@/lib/persona-draft";
 import { personaIdentityStyle } from "@/lib/persona-identity";
-import { type SaveBase, versionedSaver } from "@/lib/persona-save-version";
+import {
+  type Arrival,
+  type SaveBase,
+  versionedSaver,
+} from "@/lib/persona-save-version";
 import { cn } from "@/lib/utils";
 
 type SaveStatus = "saved" | "saving" | "error";
@@ -71,6 +80,7 @@ export function PersonaPage({
   initialArtifacts,
   newTaskAction,
   initialVersion = null,
+  hologramPending = false,
 }: {
   personaId: string;
   initialDoc: PersonaDoc;
@@ -93,6 +103,8 @@ export function PersonaPage({
    * stamp of the version it edits, so a save over a change made elsewhere
    * (a tool allowed in chat, a new voice) is refused, not applied. */
   initialVersion?: SaveBase | null;
+  /** HG0: a hologram is being made for this persona right now. */
+  hologramPending?: boolean;
 }) {
   const t = useTranslations("personaPage");
   // next-intl's formatter is pinned to the active locale on both server + client,
@@ -105,10 +117,6 @@ export function PersonaPage({
   const { notify } = useNotify();
 
   const [identity, setIdentity] = useState(() => readIdentity(initialDoc));
-  // R9-359: an uploaded avatar rides the editor's save; a regenerated one is
-  // already stored, so it is shown, never sent, and replaces a pending upload.
-  const avatar = useAvatarEdits(initialAvatarUrl);
-  const avatarUrl = avatar.shown;
   const [status, setStatus] = useState<SaveStatus>("saved");
   const [saveError, setSaveError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -121,9 +129,36 @@ export function PersonaPage({
     ),
   );
 
-  const onDocChange = useCallback((doc: PersonaDoc) => {
-    setIdentity(readIdentity(doc));
-  }, []);
+  const showHologram = useShowHologram();
+  const [hologram, setHologram] = useState(() => hologramFor(initialDoc));
+  const [hologramEdit, setHologramEdit] = useState<Hologram | null>(null);
+  const [arrival, setArrival] = useState<Arrival | null>(null);
+  // The one made for this persona stays on offer while another is chosen.
+  const [made, setMade] = useState<Hologram | null>(null);
+  if (hologram.figure === "made" && hologram !== made) setMade(hologram);
+  const onDocChange = useCallback(
+    (doc: PersonaDoc) => {
+      setIdentity(readIdentity(doc));
+      setHologram(hologramFor(doc));
+      showHologram(personaId, chosenHologram(doc));
+    },
+    [personaId, showHologram],
+  );
+
+  // The server stored it already: the editor takes that version in.
+  const takeInMade = useCallback(
+    () =>
+      setArrival({
+        saver: savePersonaVersioned,
+        read: async () => {
+          const { data } = await api.GET("/v1/personas/{persona_id}", {
+            params: { path: { persona_id: personaId } },
+          });
+          return data ? { yaml: data.yaml, updatedAt: data.updated_at } : null;
+        },
+      }),
+    [api, personaId, savePersonaVersioned],
+  );
 
   const onSaveStatus = useCallback((s: SaveStatus, error?: string) => {
     setStatus(s);
@@ -133,7 +168,7 @@ export function PersonaPage({
   const dialogPersona: NewTaskPersona = {
     id: personaId,
     name: identity.name,
-    avatar_url: avatarUrl,
+    avatar_url: initialAvatarUrl,
   };
 
   async function duplicate() {
@@ -230,13 +265,18 @@ export function PersonaPage({
         </span>
       </div>
 
-      {/* hero: avatar + live name/role + the three doors (kit) */}
-      <header className="flex flex-wrap items-start gap-5 py-6">
-        <AvatarModal
+      {/* hero: hologram + live name/role + the three doors (kit) */}
+      <header className="flex flex-col gap-5 py-6 sm:flex-row sm:items-center sm:gap-8">
+        <PersonaHologramHero
           personaId={personaId}
-          name={identity.name}
-          avatarUrl={avatarUrl}
-          onChange={avatar.onChange}
+          name={identity.name || t("unnamed")}
+          hologram={hologram}
+          made={made}
+          pending={hologramPending}
+          saving={status === "saving"}
+          onChange={setHologramEdit}
+          onMade={takeInMade}
+          className="h-72 w-full shrink-0 sm:h-80 sm:w-64 lg:w-80"
         />
         <div className="min-w-0 flex-1">
           <h1 className="truncate font-heading text-3xl font-semibold tracking-tight">
@@ -299,8 +339,9 @@ export function PersonaPage({
           nav={false}
           sectionsOpen
           hideAvatar
-          avatarUrlOverride={avatar.edit}
-          storedAvatarUrl={avatar.stored}
+          hologramEdit={hologramEdit}
+          arrival={arrival}
+          initialAvatarUrl={initialAvatarUrl}
           onDocChange={onDocChange}
           onSaveStatus={onSaveStatus}
           initialConsent={initialConsent}
@@ -374,7 +415,9 @@ export function PersonaPage({
               <form action={startChat.bind(null, personaId)}>
                 <Button type="submit" className="w-full gap-1.5">
                   <MessageSquare className="size-4" aria-hidden="true" />
-                  {t("messageName", { name: identity.name })}
+                  <span className="min-w-0 truncate">
+                    {t("messageName", { name: identity.name })}
+                  </span>
                 </Button>
               </form>
               <form action={startVoice.bind(null, personaId)}>

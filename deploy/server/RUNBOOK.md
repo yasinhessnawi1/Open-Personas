@@ -718,9 +718,60 @@ backup refused for lack of free space (`OP_BACKUP_MIN_FREE_GB` in the profile, 2
 Oracle) is never silent: the unit's `OnFailure=` runs `bin/alert.sh`, which
 
 1. appends a line to `/var/lib/open-persona/alerts/ALERTS`, shown on every SSH login (the
-   banner) and failed by `bin/preflight.sh` until acknowledged with `bin/alert.sh --ack`;
+   banner), failed by `bin/preflight.sh` and warned about by `bin/deploy.sh` (at its start
+   and again at its end; a warning, never a refusal, since the deploy may be the fix) until
+   acknowledged with `bin/alert.sh --ack`;
 2. runs `OP_ALERT_CMD` from `alert.env` if the owner set one (a webhook or a mail command;
    examples in `env/alert.env.example`). The marker never depends on it.
+
+**Set a notifier, and prove it.** With `OP_ALERT_CMD` empty an alert never leaves the host:
+in December 2026 seven nightly backups and seven disk checks failed in a row unseen, because
+nobody logged in and the deploys never looked at the marker. `bin/preflight.sh` (both
+runs, so every deploy) warns while no notifier is set, and `bin/alert.sh` says so in the
+journal each time. The value may be unquoted, `'...'` or `"..."` (the way `render_env.py`
+writes it; `''` and `""` count as not set). After setting it, on the host:
+
+```bash
+# on the host, as deploy
+/opt/open-persona/repo/deploy/server/bin/alert.sh --test
+```
+
+It sends one line marked `TEST` through the notifier, writes nothing to the marker, and
+exits non-zero with a plain message when no notifier is set or the command fails. Check
+that the line arrived where you expect it.
+
+**Alerts as a Discord message.** `bin/alert_discord.py <Discord user id> "$1"` sends the line
+as a direct message from the app's own bot. It reads the bot token from `api.env`, so there
+is no second copy, and it runs on the host itself, so it works while the api is down. The
+receiver has to share a server with the bot. It exits non-zero when Discord refuses, which
+`bin/alert.sh` records in the marker. For the core host only: the voice host has no `api.env`.
+
+**What an alert line says.** `<UTC time> <host> <unit>: systemd unit <unit> failed:
+<reason>; see: journalctl -u <unit>`. The reason is the failed run's last error line in the
+unit's own prefix, for example `diskcheck: / is 91% full (limit 85%)` or `backup: REFUSED:
+3 GB free under /srv/open-persona/backups, need 20 GB`: the checks write their failure lines
+with the journal's error priority, and `bin/alert.sh` reads only those, only in the prefix
+of the unit that failed (`diskcheck:`, `backup:`, `erasurecheck:`), printable ASCII only and
+at most 200 characters. Nothing else from the journal leaves the host: a tool's output or a
+traceback could hold a secret or user content. When the journal has no such line (a step
+failed without one, `journalctl` is missing or does not answer within 10 seconds), the line
+says `no reason in its journal` and the alert is recorded and sent all the same; read the
+unit's journal on the host.
+
+**A host provisioned before R9-380 needs the new alert unit.** Only `provision.sh` installs
+units, so the host keeps the old `open-persona-alert@.service` (its alerts are still recorded
+and sent, but carry no reason) until it is copied again. `bin/preflight.sh` warns while the
+installed unit differs from the kit's, so a deploy shows it. Re-run `provision.sh`, or:
+
+```bash
+# on the host, as ubuntu
+sudo install -m 0644 /opt/open-persona/repo/deploy/server/systemd/open-persona-alert@.service /etc/systemd/system/
+sudo systemctl daemon-reload
+```
+
+Every failure of a check has a reason: a backup step that fails without its own line (a
+missing block volume, the dump, the archive, the off-site copy) is named in fixed words, for
+example `backup: FAILED at the database dump (exit 3)`; never the command or its output.
 
 ## Backups off the host
 
@@ -768,6 +819,11 @@ not refresh that table, so within five minutes voice answers every delegated tas
 "could not set it up" line and enqueues nothing, although the old worker would run the job.
 When an api rollback goes back past 073 while voice runs code that has R9-347, roll voice
 back in the same sitting ('Rolling back voice', below).
+
+**With made holograms:** a persona whose hologram was made (`figure: made`) cannot be loaded
+by code from before them. Never roll the api or voice back past that version once
+`PERSONA_API_HOLOGRAM_GENERATION_ENABLED` has been on ('Turning on made holograms', below).
+Turning the setting off stops new ones; it does not remove those already stored.
 
 **Losing the host:** a new instance, the block volume reattached (or a new one), steps 2 to
 6 with the newest off-site nightly backup as `--backup-dir`. A nightly backup carries
@@ -819,6 +875,38 @@ back in the same sitting ('Rolling back voice', below).
   hardened, and the built-in MCP servers run as the same uid. So open it with a cleared
   env, `bin/compose.sh exec api env -i HOME=/tmp PATH=/opt/venv/bin:/usr/bin:/bin bash`
   (add only the one variable you need with `NAME=value`), or keep it short.
+
+## The Claude connector
+
+Lets a page on claude.ai use a persona through `https://api.openpersonas.si/mcp`. Off until
+`PERSONA_API_MCP_SERVER_ENABLED=true` in `api.env`; the address answers 404 while it is off.
+
+First, in the Clerk dashboard, on the production instance, under OAuth applications (the owner
+does this):
+
+1. Turn on **Publish CIMD support**, so Claude can introduce itself without open registration.
+2. Turn on **Include Audience**. Without it a token does not say which server it is for, and
+   every sign-in ends in a 401.
+3. Set access tokens to **JWT**.
+
+Claude's callback address, where Clerk asks for one: `https://claude.ai/api/mcp/auth_callback`.
+
+Then set the flag, check that the three `PERSONA_API_MCP_SERVER_*` addresses in `api.env` are
+right, and restart the api. It refuses to start when one is missing. Check from outside:
+
+```bash
+# on the PC
+curl -s https://api.openpersonas.si/.well-known/oauth-protected-resource/mcp
+curl -si -X POST https://api.openpersonas.si/mcp | grep -i -e '^HTTP' -e www-authenticate
+```
+
+The first names the server address and the Clerk issuer. The second is a 401 with
+`resource_metadata`. Claude calls from 160.79.104.0/21, so no firewall rule may block that range.
+In Claude, add a custom connector with the address `https://api.openpersonas.si/mcp`.
+
+To turn it off, set the flag to false and restart. An access token works until it expires (up to
+a day), also after the person takes the access back in Clerk, so the flag is the fast way to stop
+everyone.
 
 ## Sizing and the host profile
 
@@ -1074,6 +1162,24 @@ On the VM, as deploy, in `/opt/open-persona/repo/deploy/server`, unless it says 
 | A15 | `sudo reboot` (or, by the infra session, a simulated Spot eviction); then `bin/preflight_voice.sh` and `bin/compose.sh ps` | the tunnel, voice, livekit and caddy back with no manual step; A4 and A8 pass again |
 | A16 | `bin/compose.sh exec voice curl -sS -m 3 http://169.254.169.254/`; `bin/compose.sh exec voice curl -sS -m 3 http://168.63.129.16/` | both fail (preflight_voice checks them too; `bin/container_firewall.sh` drops the WireServer's 80 and 32526, DNS on 53 stays) |
 | A17 | after A8: `bin/compose.sh logs caddy 2>&1 \| grep -ciE 'access_token\|authorization'` | `0` |
+
+### Turning on made holograms
+
+The first deploy of the version that can make holograms keeps
+`PERSONA_API_HOLOGRAM_GENERATION_ENABLED=false` in `api.env`, because older code refuses a
+persona that has one, and that persona then cannot be opened at all. With it off nothing
+makes one: not a create, not the button (503), not a job that was already queued.
+
+Set it to `true` and run `bin/compose.sh up -d api` only when both are true:
+
+1. The voice service runs this version or a later one, and so does every other service that
+   loads personas (connectors).
+2. The images a rollback would start have it too: `open-persona/api:previous` on the core
+   and `open-persona/voice:previous` on the voice VM. That is so after a second deploy of
+   each.
+
+`PERSONA_API_HOLOGRAM_DAILY_LIMIT` (default 20 per user and UTC day) bounds what they cost,
+above all once `PERSONA_HOLOGRAM_MODEL` names a paid model.
 
 ### Rolling back voice
 
