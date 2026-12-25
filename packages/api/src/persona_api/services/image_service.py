@@ -623,7 +623,10 @@ def _maybe_downscale(
             boundary.
     """
     try:
-        with Image.open(BytesIO(file_bytes)) as img:
+        # Only the decoder for the type that was just checked: Pillow otherwise offers the
+        # bytes to every format it knows.
+        pil_format = _PIL_FORMAT_BY_MEDIA_TYPE[media_type]
+        with Image.open(BytesIO(file_bytes), formats=[pil_format]) as img:
             img.load()
             width, height = img.size
             long_edge = max(width, height)
@@ -653,7 +656,6 @@ def _maybe_downscale(
             new_size = (round(width * scale), round(height * scale))
             resized = img.resize(new_size, Image.Resampling.LANCZOS)
 
-            pil_format = _PIL_FORMAT_BY_MEDIA_TYPE[media_type]
             save_kwargs: dict[str, object] = {}
             if pil_format in {"JPEG", "WEBP"}:
                 save_kwargs["quality"] = 90

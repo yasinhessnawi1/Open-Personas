@@ -71,13 +71,14 @@ _CUE_RE = re.compile(
 
 # The clean-negative mirror of A4's affirmative floor: the WHOLE reply is a
 # decline (plus trailing punctuation) — "no but move it to 9" is NOT a clean
-# decline (it carries an instruction; fall through to ordinary handling).
+# decline (it carries an instruction; fall through to ordinary handling). The tail is one
+# character class, here and in the turn-off: see ``task_origination.confirm``.
 _DECLINE_RE = re.compile(
     r"^\s*(?:"
     r"no|nope|no\s+thanks|not\s+now|leave\s+it|don'?t|skip\s+it|"  # English
     r"nei|nei\s+takk|la\s+det\s+være|ikke\s+nå|dropp\s+det|"  # Norwegian
     r"لا|لا\s+شكرا|اتركه|ليس\s+الآن"  # Arabic
-    r")\s*[!.…]*\s*$",
+    r")[\s!.…]*$",
     re.IGNORECASE | re.UNICODE,
 )
 
@@ -97,7 +98,7 @@ _TURN_OFF_RE = re.compile(
     r"|slutt\s+å\s+(?:foreslå|komme\s+med\s+forslag)(?:\s+ting)?"  # Norwegian
     r"|ingen\s+flere\s+forslag"
     r"|توقف\s+عن\s+الاقتراحات"  # Arabic
-    r")(?:\s+please)?\s*[!.…]*\s*$",
+    r")(?:\s+please)?[\s!.…]*$",
     re.IGNORECASE | re.UNICODE,
 )
 
