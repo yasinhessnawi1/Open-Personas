@@ -183,13 +183,9 @@ export function ApprovalCard({
         }
       }
     }
-    // Nothing changed: a plain yes, so the record does not speak of edits.
-    const changed = args.some(([k, v]) => editedArgs[k] !== v);
-    onDecide(
-      changed
-        ? { decision: "modify", edited_arguments: editedArgs }
-        : { decision: "approve" },
-    );
+    // Sent as it stands on screen, also when nothing was edited: the server compares it with
+    // what it holds, so a card that is out of date never runs a version nobody saw.
+    onDecide({ decision: "modify", edited_arguments: editedArgs });
     setModifying(false);
   }
 

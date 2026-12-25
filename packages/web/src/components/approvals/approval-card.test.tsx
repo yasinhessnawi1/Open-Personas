@@ -118,12 +118,16 @@ describe("ApprovalCard", () => {
     expect(document.body.textContent).not.toMatch(/re-confirm/i);
   });
 
-  it("sends the edited action, and a plain yes when nothing was edited (R9-431)", () => {
+  it("sends the action as it stands on screen, edited or not (R9-431)", () => {
     const { getByText, getByDisplayValue, onDecide } = renderCard();
     fireEvent.click(getByText("Review the request"));
     fireEvent.click(getByText("Change"));
     fireEvent.click(getByText("Approve with my changes"));
-    expect(onDecide).toHaveBeenLastCalledWith({ decision: "approve" });
+    // Not a plain yes: that would run whatever the server holds by now, seen or not.
+    expect(onDecide).toHaveBeenLastCalledWith({
+      decision: "modify",
+      edited_arguments: APPROVAL.arguments,
+    });
 
     fireEvent.click(getByText("Change"));
     fireEvent.change(getByDisplayValue("the deposit"), {
