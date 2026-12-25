@@ -48,6 +48,7 @@ __all__ = [
     "JobQueue",
     "JobRecord",
     "enqueue_on",
+    "release_held_on",
     "upkeep_queue",
     "worker_can_take_jobs",
 ]
@@ -556,32 +557,8 @@ class JobQueue:
         ``due_after`` leaves alone what comes due by then anyway. One that a worker takes
         meanwhile is left to it, and none is made to wait longer than it had to.
         """
-        now = _utcnow(now)
-        held = (
-            select(jobs.c.id, jobs.c.scheduled_at)
-            .where(
-                jobs.c.owner_id == owner_id,
-                jobs.c.state == JobState.QUEUED.value,
-                jobs.c.priority == HELD_PRIORITY,
-                jobs.c.scheduled_at > (due_after or now),
-            )
-            .order_by(jobs.c.scheduled_at, jobs.c.id)
-        )
-        released = 0
         with rls_connection(self._engine, owner_id) as conn:
-            for place, row in enumerate(conn.execute(held).all()):
-                due = now + place * _RELEASED_APART
-                stmt = (
-                    update(jobs)
-                    .where(
-                        jobs.c.id == row.id,
-                        jobs.c.state == JobState.QUEUED.value,
-                        jobs.c.scheduled_at > due,
-                    )
-                    .values(scheduled_at=due, last_error=None)
-                )
-                released += conn.execute(stmt).rowcount
-        return released
+            return release_held_on(conn, owner_id, now=_utcnow(now), due_after=due_after)
 
     def _retire_beside(self, job_id: str, *, trigger_kind: str) -> None:
         """Retire a queued job when one of ``trigger_kind`` does the work of the same task.
@@ -874,6 +851,39 @@ class JobQueue:
             return conn.execute(
                 _PURGE_ARCHIVE_SQL, {"older_than": older_than, "limit": limit}
             ).rowcount
+
+
+def release_held_on(
+    conn: Connection, owner_id: str, *, now: datetime, due_after: datetime | None = None
+) -> int:
+    """:meth:`JobQueue.release_held` inside a transaction of the caller, in the owner's scope.
+
+    For a change that must not be stored without the work it starts.
+    """
+    held = (
+        select(jobs.c.id, jobs.c.scheduled_at)
+        .where(
+            jobs.c.owner_id == owner_id,
+            jobs.c.state == JobState.QUEUED.value,
+            jobs.c.priority == HELD_PRIORITY,
+            jobs.c.scheduled_at > (due_after or now),
+        )
+        .order_by(jobs.c.scheduled_at, jobs.c.id)
+    )
+    released = 0
+    for place, row in enumerate(conn.execute(held).all()):
+        due = now + place * _RELEASED_APART
+        stmt = (
+            update(jobs)
+            .where(
+                jobs.c.id == row.id,
+                jobs.c.state == JobState.QUEUED.value,
+                jobs.c.scheduled_at > due,
+            )
+            .values(scheduled_at=due, last_error=None)
+        )
+        released += conn.execute(stmt).rowcount
+    return released
 
 
 def upkeep_queue(queue: JobQueue | None) -> JobQueue | None:

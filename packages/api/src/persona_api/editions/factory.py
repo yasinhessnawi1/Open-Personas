@@ -37,6 +37,7 @@ __all__ = [
     "build_credits_policy",
     "build_owner_resolver",
     "build_stripe_gateway",
+    "has_background_limit",
 ]
 
 _log = get_logger("api.editions.factory")
@@ -59,8 +60,15 @@ def build_credits_policy(config: APIConfig) -> CreditsPolicy:
     the cap never applies to a self-host install.
     """
     if config.edition is Edition.cloud:
-        return MeteredCreditsPolicy(daily_cap=config.credits_max_per_day)
+        return MeteredCreditsPolicy(
+            daily_cap=config.credits_max_per_day, background_limit=has_background_limit(config)
+        )
     return UnlimitedCreditsPolicy()
+
+
+def has_background_limit(config: APIConfig) -> bool:
+    """Whether this install limits background work: cloud, and switched on (R9-094)."""
+    return config.edition is Edition.cloud and config.background_limit_enabled
 
 
 def build_background_gate(
@@ -92,7 +100,7 @@ def build_background_hold(
 def _the_limit(
     config: APIConfig, *, rls_engine: Engine, event_channel: UserEventChannel | None
 ) -> BackgroundGate | None:
-    if config.edition is not Edition.cloud or not config.background_limit_enabled:
+    if not has_background_limit(config):
         return None
     from persona_api.services.background_limit import BackgroundGate  # noqa: PLC0415
 

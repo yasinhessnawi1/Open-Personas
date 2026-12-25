@@ -11,7 +11,15 @@ from datetime import datetime  # noqa: TC003 — a runtime Pydantic field type
 from typing import Literal
 
 from persona.schedules import RecurrencePattern  # noqa: TC001 — a runtime Pydantic field type
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    field_validator,
+    model_validator,
+)
 
 __all__ = [
     "ApprovalDecisionRequest",
@@ -596,6 +604,20 @@ class AutoTopupRequest(_Input):
         if self.enabled and not self.immediate_start_consent:
             raise ValueError(_IMMEDIATE_START_REQUIRED)
         return self
+
+
+class BackgroundLimitRequest(_Input):
+    """What the caller decides about their limit for background work (R9-094).
+
+    PATCH semantics: an omitted field, or ``null``, leaves that choice as it is. ``enabled``
+    switches the limit on or off until it is changed again. ``continue_month`` lets background
+    work go on for the rest of one month, named by its start as ``GET /v1/me/usage/month``
+    gave it. Naming the month keeps a page left open over the turn of the month from lifting
+    the next month's limit too.
+    """
+
+    enabled: bool | None = None
+    continue_month: AwareDatetime | None = None
 
 
 class CheckoutRequest(_Input):

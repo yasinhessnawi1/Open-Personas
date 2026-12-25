@@ -284,8 +284,10 @@ class MeteredCreditsPolicy:
     default) leaves behaviour byte-identical to pre-R7.
     """
 
-    def __init__(self, *, daily_cap: int = 0) -> None:
+    def __init__(self, *, daily_cap: int = 0, background_limit: bool = False) -> None:
         self._daily_cap = daily_cap
+        #: Whether this install limits background work; the month then says so (R9-094).
+        self._background_limit = background_limit
 
     def _refresh_free_allowance(self, *, rls_engine: Engine, user_id: str) -> None:
         """Spec M4 T6: self-heal a free user's monthly allowance on access (cloud only).
@@ -571,7 +573,7 @@ class MeteredCreditsPolicy:
         # Imported here: persona_api.services imports modules that import this one.
         from persona_api.services.background_limit import month_usage  # noqa: PLC0415
 
-        return month_usage(rls_engine, user_id=user_id, now=now)
+        return month_usage(rls_engine, user_id=user_id, now=now, limited=self._background_limit)
 
     def list_usage(
         self, *, rls_engine: Engine, user_id: str, limit: int, offset: int

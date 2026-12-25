@@ -9,7 +9,8 @@ started by itself. This module is the one place that says
 * what was spent in it, and how much of that was background work (:func:`month_usage`),
 * whether a task step is background work (:func:`is_background_step`),
 * whether background work may still start this month, and when it goes on if it may not
-  (:class:`BackgroundGate`).
+  (:class:`BackgroundGate`),
+* what the person decided about that limit (:func:`choose_background_limit`).
 
 The sums are read from the ledger every time. There is no counter that could drift from it.
 """
@@ -31,15 +32,17 @@ from persona.errors import ScheduleNotFoundError
 from persona.logging import get_logger
 from persona.tasks import Revived, TaskKind, UserDispatch, UserReply
 from persona.timezone import resolve_timezone
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
 from persona_api.db.engine import aware_utc, rls_connection
 from persona_api.db.models import credit_transactions as credit_transactions_t
 from persona_api.db.models import subscription as subscription_t
+from persona_api.jobs.queue import release_held_on
 from persona_api.services.notifications_service import (
     create_notification,
     publish_notification_created,
 )
+from persona_api.services.subscription_service import ensure_subscription
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
@@ -69,6 +72,7 @@ __all__ = [
     "SourceSpend",
     "always_open",
     "catch_up_at",
+    "choose_background_limit",
     "is_background_step",
     "month_usage",
     "month_window",
@@ -206,12 +210,20 @@ class SourceSpend:
 
 @dataclass(frozen=True, slots=True)
 class MonthUsage:
-    """One person's month. ``month_credits`` is ``None`` where nothing is metered."""
+    """One person's month. ``month_credits`` is ``None`` where nothing is metered.
+
+    The last three are about the limit for background work, and ``None`` where there is none:
+    the limit in credits, whether the person has it switched on, and when a pause ends.
+    ``paused_until`` is ``None`` too while nothing is paused.
+    """
 
     month: Month
     month_credits: int | None
     spent: tuple[SourceSpend, ...]
     background_used: int
+    limit: int | None = None
+    limit_enabled: bool | None = None
+    paused_until: datetime | None = None
 
 
 def month_window(
@@ -260,8 +272,20 @@ class _Account:
 
     plan: Plan
     month: Month
-    #: They switched the limit off, or let the work go on this month.
-    limit_lifted: bool
+    #: They switched the limit off, for good.
+    limit_off: bool
+    #: They let the work go on, in this month only.
+    continued: bool
+
+    @property
+    def limit(self) -> int:
+        """What background work may use in a month: half of the plan's credits."""
+        return self.plan.included_allowance_credits // 2
+
+    @property
+    def limit_lifted(self) -> bool:
+        """Whether background work may go on whatever it used."""
+        return self.limit_off or self.continued
 
 
 def always_open(_owner_id: str) -> bool:
@@ -313,7 +337,7 @@ class BackgroundGate:
                 owner_id=owner_id,
             )
             return None
-        limit = account.plan.included_allowance_credits // 2
+        limit = account.limit
         if used >= limit:
             _log.info("background work is paused for this month", owner_id=owner_id)
             self._tell(
@@ -398,21 +422,71 @@ def paused_or_at_limit(pause_check: AutonomyPauseCheck, may_start: MayStart) -> 
     return check
 
 
-def month_usage(rls_engine: Engine, *, user_id: str, now: datetime) -> MonthUsage:
+def month_usage(
+    rls_engine: Engine, *, user_id: str, now: datetime, limited: bool = False
+) -> MonthUsage:
     """What ``user_id`` spent since their month began, by source.
 
     The month and its credits follow the plan the person is entitled to now: after a failed
-    payment that is Free, whatever the subscription row still names.
+    payment that is Free, whatever the subscription row still names. ``limited`` says that
+    this install limits background work, so that the answer tells where the person stands.
     """
     with rls_connection(rls_engine, user_id) as conn:
         account = _account(conn, user_id=user_id, now=now)
         spent = _spent(conn, user_id=user_id, since=account.month.start)
+    used = _background_used(spent)
+    paused = limited and not account.limit_lifted and used >= account.limit
     return MonthUsage(
         month=account.month,
         month_credits=account.plan.included_allowance_credits,
         spent=spent,
-        background_used=_background_used(spent),
+        background_used=used,
+        limit=account.limit if limited else None,
+        limit_enabled=not account.limit_off if limited else None,
+        paused_until=account.month.end if paused else None,
     )
+
+
+def choose_background_limit(
+    rls_engine: Engine,
+    *,
+    user_id: str,
+    now: datetime,
+    enabled: bool | None = None,
+    continue_month: datetime | None = None,
+) -> None:
+    """Store what the person decided about their limit, and start what waited if it is lifted.
+
+    ``enabled`` switches the limit on or off until they change it again. ``continue_month``
+    lets background work go on in the month that began then. It names the month the person
+    was looking at: a page left open over the turn of the month must not lift the new month's
+    limit too, so any other month changes nothing. ``None`` leaves a choice as it is.
+
+    Both are written with the waiting jobs in one transaction, so a choice that is stored has
+    also started them. Saying the same twice changes nothing more. Switching the limit on
+    holds nothing back: work that was started keeps its time.
+
+    ``updated_at`` stays: the billing webhook reads it to see whether another webhook changed
+    the plan meanwhile, and nothing of the plan changes here.
+    """
+    ensure_subscription(rls_engine, user_id=user_id)
+    with rls_connection(rls_engine, user_id) as conn:
+        choice: dict[str, datetime | None] = {}
+        if enabled is not None:
+            choice["background_limit_off_at"] = None if enabled else now
+        if (
+            continue_month is not None
+            and continue_month == _account(conn, user_id=user_id, now=now).month.start
+        ):
+            choice["background_continue_month"] = continue_month
+        if not choice:
+            return
+        conn.execute(
+            update(subscription_t).where(subscription_t.c.user_id == user_id).values(choice)
+        )
+        if _account(conn, user_id=user_id, now=now).limit_lifted:
+            started = release_held_on(conn, user_id, now=now)
+            _log.info("their background limit is lifted", owner_id=user_id, jobs=started)
 
 
 def is_background_step(
@@ -465,7 +539,8 @@ def _account(conn: Connection, *, user_id: str, now: datetime) -> _Account:
     return _Account(
         plan=plan,
         month=month,
-        limit_lifted=off_at is not None or aware_utc(continue_month) == month.start,
+        limit_off=off_at is not None,
+        continued=aware_utc(continue_month) == month.start,
     )
 
 

@@ -21,6 +21,7 @@ from persona_api.editions.factory import (
     build_credits_policy,
     build_owner_resolver,
     build_stripe_gateway,
+    has_background_limit,
 )
 from persona_api.editions.gateway_guard import check_gateway_edition_posture
 from persona_api.editions.guard import check_public_noauth_guard
@@ -47,4 +48,5 @@ __all__ = [
     "check_gateway_edition_posture",
     "check_per_tenant_mcp_posture",
     "check_public_noauth_guard",
+    "has_background_limit",
 ]
