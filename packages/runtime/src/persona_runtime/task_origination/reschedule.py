@@ -54,7 +54,8 @@ class RescheduleIntent(BaseModel):
     task_id: str
     #: An A1-shaped RRULE candidate the same parser as create validates (XOR ``one_time_at``).
     recurrence_rrule: str | None = None
-    #: A one-time future instant (XOR ``recurrence_rrule``).
+    #: A one-time moment (XOR ``recurrence_rrule``). One without an offset is wall-clock time in
+    #: the zone the echo names; the echo makes the instant of it.
     one_time_at: datetime | None = None
     #: "skip tomorrow's" — suppress exactly the next occurrence, no cadence change (A8-D-2).
     skip_next: bool = False

@@ -26,7 +26,11 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 from persona.backends import AllModelsFailedError
-from persona.errors import CreditsExhaustedError, GatedActionProposedError
+from persona.errors import (
+    CreditsExhaustedError,
+    GatedActionProposedError,
+    JobPostponedError,
+)
 from persona.tasks import Contract, ScheduledFire, SpendKind, Task
 from persona_api.db.community import (
     create_community_schema,
@@ -414,6 +418,8 @@ async def test_a_leg_does_not_run_when_the_owner_is_out_of_credits(
     billed nothing -- production showed 61 legs in 24h against balance=0, each
     capturing 0 and consuming provider quota anyway. The chat path has gated on
     require_credits all along.
+
+    Since R9-420 it does not end the job either: the step asks to be tried again.
     """
     runner = _Runner(_completed_run())
     policy = _ExhaustedPolicy()
@@ -424,7 +430,8 @@ async def test_a_leg_does_not_run_when_the_owner_is_out_of_credits(
         rls_engine=engine,
         credits_policy=policy,  # type: ignore[arg-type]
     )
-    await handler.handle(_payload(), _Context())
+    with pytest.raises(JobPostponedError):
+        await handler.handle(_payload(), _Context())
     assert policy.checked is True, "the leg must consult the credit gate before running"
     assert runner.calls == 0, "an owner at zero must not have work executed on their behalf"
     assert _run_rows(engine) == [], "no run record either -- the leg never started"

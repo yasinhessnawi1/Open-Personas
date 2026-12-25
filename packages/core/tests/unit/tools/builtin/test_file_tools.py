@@ -56,6 +56,42 @@ class TestFileReadHappyPath:
         assert "invalid" in result.content
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("name", "kind"),
+        [
+            ("report.pdf", "a PDF file"),
+            ("plan.docx", "a Word file"),
+            ("SHEET.XLSX", "an Excel file"),
+            ("photo.png", "a picture"),
+            ("photo.jpg", "a picture"),
+            ("photo.jpeg", "a picture"),
+            ("photo.webp", "a picture"),
+            ("photo.gif", "a picture"),
+        ],
+    )
+    async def test_a_file_that_is_not_plain_text_is_named_and_never_decoded(
+        self, tmp_path: Path, name: str, kind: str
+    ) -> None:
+        """R9-426: its bytes came back as pages of noise, marked as a success."""
+        (tmp_path / name).write_bytes(b"PK\x03\x04\xff\xfe packed")
+        tool_inst = make_file_read_tool(sandbox_root=tmp_path)
+        result = await tool_inst.execute(path=name)
+        assert result.is_error is True
+        assert result.content == (
+            f"Nothing was read: {name} is {kind}, and file_read can only read plain text, "
+            "so do not guess what is in it."
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_document_that_is_not_there_is_reported_as_missing(
+        self, tmp_path: Path
+    ) -> None:
+        tool_inst = make_file_read_tool(sandbox_root=tmp_path)
+        result = await tool_inst.execute(path="gone.pdf")
+        assert result.is_error is True
+        assert result.content == "FileNotFoundError: gone.pdf"
+
+    @pytest.mark.asyncio
     async def test_truncates_large_files(self, tmp_path: Path) -> None:
         target = tmp_path / "big.txt"
         # 2 MB of 'x' — larger than the 1 MB cap.

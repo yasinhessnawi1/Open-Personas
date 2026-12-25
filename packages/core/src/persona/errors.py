@@ -17,6 +17,10 @@ rationale and ``docs/specs/spec_01/spec_01_core.md`` §11.7.
 from __future__ import annotations
 
 import errno
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from datetime import datetime
 
 __all__ = [
     "AuditWriteError",
@@ -38,6 +42,7 @@ __all__ = [
     "InvalidRecurrenceRuleError",
     "InvalidScheduleScopeError",
     "InvalidTimezoneError",
+    "JobPostponedError",
     "JobStateError",
     "MCPBuiltinServerError",
     "MCPConnectionError",
@@ -604,8 +609,9 @@ class BackgroundWorkUnavailableError(PersonaError):
 
     The worker publishes the job types it runs (``persona.jobs.worker_presence``); a door
     that finds none of them live refuses before it writes anything. The message is the
-    sentence the user is told (``NO_LIVE_WORKER_NOTE``); ``context`` carries the
-    ``job_types`` the door asked about. A failed check never raises this: it fails open.
+    sentence the user is told (``NO_LIVE_WORKER_NOTE``, or ``SQLITE_NO_WORKER_NOTE`` on a
+    database no worker can run on); ``context`` carries the ``job_types`` the door asked
+    about. A failed check never raises this: it fails open.
     """
 
 
@@ -618,6 +624,35 @@ class PermanentJobError(PersonaError):
     input, a permanent provider rejection) — the executor moves the job straight
     to the terminal ``failed`` state, no retries. ``context`` carries the cause.
     """
+
+
+class JobPostponedError(PersonaError):
+    """Raised by a job handler whose work cannot start yet: try the same job again later (R9-420).
+
+    Neither a failure nor a success. The executor returns the job to the queue, due at
+    ``until``, and gives back the attempt, because nothing ran: a job may wait as often as
+    it has to and keeps every retry it had. It stays the same job, so its idempotency key
+    still absorbs a duplicate while it waits. Raise it before the first side effect.
+
+    Args:
+        message: Why the work cannot start now, kept in ``jobs.last_error``.
+        until: When to try again (timezone-aware).
+        gives_way_to: The trigger kind of a job of the same type and task that does this
+            one's work: when one is there, this job is retired instead of waiting beside it.
+        context: Structured context for the log line.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        until: datetime,
+        gives_way_to: str | None = None,
+        context: dict[str, str] | None = None,
+    ) -> None:
+        super().__init__(message, context=context)
+        self.until = until
+        self.gives_way_to = gives_way_to
 
 
 class MemoryOwnerMissingError(PermanentJobError):

@@ -8,7 +8,7 @@
  *     empty; resolved against live data, never a stale ghost row.
  *   · PERSONA DRILL-IN — Enter/→ on a persona row scopes the palette to that
  *     persona (chip in the input, Backspace/Esc pops): Open chat / Call / Open /
- *     Edit / Files + that persona's conversations. Chat + Call ride the REAL
+ *     Files / New routine + that persona's conversations. Chat + Call ride the REAL
  *     doors (the `startChat` / `startVoice` server actions — the same ones the
  *     library card and pickers use).
  *   · MATCH HIGHLIGHT — the matched substring reads emphasised.
@@ -242,6 +242,13 @@ export function CommandPalette({ data }: { data: SidebarData }) {
           label: t("actionFiles", { name: p.name }),
           icon: FolderOpen,
           run: () => go(`/personas/${p.id}/files`),
+        },
+        {
+          id: "p-routine",
+          group: "groupPersona",
+          label: t("actionRoutine", { name: p.name }),
+          icon: CalendarClock,
+          run: () => go(`/schedule?new=${encodeURIComponent(p.id)}`),
         },
       ];
       const convs: CommandItem[] = data.conversations

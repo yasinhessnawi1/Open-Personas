@@ -232,7 +232,7 @@ async def test_reschedule_flows_through_the_real_composition_root_and_fires(
     try:
         loop = await factory.build_conversation_loop(persona_id)
         assert loop._reschedule_interpreter is not None  # the T6 activation, proven wired
-        assert loop._timezone_provider is not None
+        assert loop._schedule_timezone_provider is not None
         services = compose_task_origination_services(
             rls_engine=rls_engine,
             memory_backend=memory_backend,

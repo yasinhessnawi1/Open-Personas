@@ -1,23 +1,24 @@
 # shellcheck shell=bash
 # Open Persona: where Docker keeps its images, how much room is left there, and the safe
-# prune (R9-379). Sourced by deploy.sh and diskcheck.sh, never run.
+# prune (R9-379). Sourced by deploy.sh, deploy_voice.sh and diskcheck.sh, never run.
 #
 # Docker on the kit's hosts uses the containerd image store: image layers live under
 # containerd's root (/srv/containerd on Oracle, see lib/containerd_root.sh), not under
 # Docker's data-root. A check of the data-root alone measures the wrong place as soon as the
 # two are on different filesystems, so every check here asks where the images really are.
 #
-# The safe prune removes only what nothing needs: the kit's own api images that are neither
+# The safe prune removes only what nothing needs: the kit's own images that are neither
 # :current nor :previous (nor OP_IMAGE_TAG) nor used by any container, and the build cache.
 # It never forces a removal, never touches a third-party image (postgres, caddy, haproxy:
 # pulled, so tagged under their own names and never labelled with this compose project),
-# nor one of the voice kit (open-persona/voice, open-persona/livekit, compose project
-# open-persona-voice), never a volume, and never fails its caller: a prune that fails only
-# warns.
+# nor one of the other kit (the core's open-persona/api, the voice host's open-persona/voice
+# and open-persona/livekit), never a volume, and never fails its caller: a prune that fails
+# only warns.
 
 # The repositories this compose project builds (docker-compose.yml), space separated, and
 # the project's name, which compose writes into every image it builds as the label
-# com.docker.compose.project. Only these images are ever removed.
+# com.docker.compose.project. Only these images are ever removed. The core's; the voice
+# host's deploy_voice.sh sets its own after sourcing this file (R9-382).
 DISK_KIT_REPOSITORIES="open-persona/api"
 DISK_KIT_PROJECT="open-persona"
 
@@ -78,16 +79,68 @@ free_gb() {
   echo "$(( 10#${bytes} / 1073741824 ))"
 }
 
+# require_build_space
+# Stops the calling deploy (its `die`) unless OP_DEPLOY_MIN_FREE_GB (default 15) GB are free
+# for a build. On 2026-12-19 a build filled /srv, which holds the images AND the Postgres
+# volume: the image export failed ('failed to extract layer') and Postgres, unable to write
+# its lock file, restarted in a loop. Measured where the images really are
+# (image_store_root: containerd's root under the containerd image store, not Docker's
+# data-root) AND on OP_DATA_DIR, the data's disk; the smaller counts, so a wrong guess at the
+# image root can never let the data's disk fill. When Docker cannot say where its images are,
+# there is no build. Short of room, the safe prune runs once and the space is measured again:
+# a disk that only holds old images and build cache needs no human. The prune keeps :current,
+# :previous (which the caller tagged from the running container) and every image a container
+# uses, so a refused deploy still serves and still rolls back.
+require_build_space() {
+  local need="${OP_DEPLOY_MIN_FREE_GB:-15}" store free="" where="" tried=""
+  case "${need}" in
+    [0-9] | [0-9][0-9] | [0-9][0-9][0-9] | [0-9][0-9][0-9][0-9]) ;;
+    *) die "OP_DEPLOY_MIN_FREE_GB must be a whole number of GB (1 to 4 digits), not '${need}'" ;;
+  esac
+  store="$(image_store_root)" \
+    || die "\`docker info\` failed, so where Docker keeps its images is unknown; nothing was built"
+  _disk_measure_free
+  if [ "${free}" -lt "${need}" ]; then
+    _disk_say "only ${free} GB free on ${where}, need ${need} GB to build: removing old images and the build cache once"
+    prune_old_images
+    prune_build_cache
+    tried=" after one try at removing old images and the build cache (see the lines above)"
+    _disk_measure_free
+  fi
+  if [ "${free}" -lt "${need}" ]; then
+    die "only ${free} GB free on ${where}, need ${need} GB (OP_DEPLOY_MIN_FREE_GB)" \
+      "to build${tried}. See what holds the space with \`docker system df\`" \
+      "and \`sudo du -xsh ${where%/*}/*\`, drop the build cache with \`docker builder prune -a -f\`," \
+      "then deploy again (RUNBOOK.md, 'Disk')." \
+      "Nothing was built or restarted: the running containers still serve."
+  fi
+  _disk_say "${free} GB free on ${where} (images under ${store}; need ${need} GB)"
+}
+
+# _disk_measure_free: sets require_build_space's free (GB) and where (the path with the
+# least free space), from its store.
+_disk_measure_free() {
+  local path gb
+  free=""; where=""
+  for path in "${store}" "${OP_DATA_DIR}"; do
+    gb="$(free_gb "${path}")"
+    [ -n "${gb}" ] || die "could not measure the free space on ${path} (df); nothing was built"
+    if [ -z "${free}" ] || [ "${gb}" -lt "${free}" ]; then
+      free="${gb}"; where="${path}"
+    fi
+  done
+}
+
 # prune_old_images
-# Removes the kit's api images nothing needs. Kept, whatever else holds:
+# Removes the kit's images nothing needs. Kept, whatever else holds:
 #   * every image a container uses, running or stopped (the serving api, a stopped one that
 #     a rollback restarts, postgres, caddy);
 #   * :current, :previous and :${OP_IMAGE_TAG} of the kit's repositories (the next start and
 #     the rollback);
-#   * every image with a tag outside DISK_KIT_REPOSITORIES (third-party, the voice kit's
-#     open-persona/voice and open-persona/livekit, whoever pulled or built it);
+#   * every image with a tag outside DISK_KIT_REPOSITORIES (third-party, the other kit's,
+#     whoever pulled or built it);
 #   * an untagged image not built by this compose project (label com.docker.compose.project
-#     exactly DISK_KIT_PROJECT: the voice kit's open-persona-voice is not).
+#     exactly DISK_KIT_PROJECT: open-persona-voice is not open-persona).
 # Removed: other tags of the kit's repositories, and untagged images this project built
 # (each deploy's build leaves the image :current pointed at before untagged: 28 of them on
 # 2026-12-19).

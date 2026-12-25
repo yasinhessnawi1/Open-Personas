@@ -14,6 +14,7 @@ faked.
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -43,7 +44,7 @@ def _built_resolver_kwargs(
 
     monkeypatch.setattr(approval_resolution_service, "ApprovalResolver", _record)
     service = ApprovalResolutionService(
-        engine=object(),  # type: ignore[arg-type]
+        engine=SimpleNamespace(dialect=SimpleNamespace(name="postgresql")),  # type: ignore[arg-type]
         factory=_Factory(),  # type: ignore[arg-type]
         edition=Edition.community,
         memory_backend=object(),  # type: ignore[arg-type]

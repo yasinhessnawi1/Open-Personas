@@ -205,6 +205,24 @@ describe("CreateReminderDialog", () => {
     expect(retimed.pattern?.minute).toBe(0);
   });
 
+  it.each([
+    ["background_work_unavailable", "Background work needs Postgres."],
+    ["internal_error", messages.schedule.create.createFailed],
+  ])("a create refused with %s says: %s (R9-476)", async (code, shown) => {
+    client.createSchedule.mockRejectedValueOnce(
+      Object.assign(new Error("Background work needs Postgres."), { code }),
+    );
+    const { onCreated } = makeDialog();
+    await fillRequired();
+    fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm" }));
+    expect(await screen.findByText(shown)).toBeInTheDocument();
+    expect(onCreated).not.toHaveBeenCalled();
+    expect(screen.getByLabelText(/what should i do for you/i)).toHaveValue(
+      "send me a morning brief",
+    );
+  });
+
   it("invalidates the preview when the cadence changes (confirm only a fresh echo)", async () => {
     makeDialog();
     await fillRequired();
@@ -225,23 +243,47 @@ describe("applyQuietEdge", () => {
       pattern: { kind: "daily", hour: 9, minute: 0 },
       one_time_at: null,
     };
-    const out = applyQuietEdge(cadence, "06:30");
+    const out = applyQuietEdge(cadence, "06:30", "Europe/Oslo");
     expect(out.pattern).toMatchObject({ hour: 6, minute: 30 });
   });
 
-  it("re-times a one-time instant to the edge on the same day", async () => {
-    const at = new Date();
-    at.setHours(9, 0, 0, 0);
+  it("re-times a one-time instant to the edge on its day in the named zone", async () => {
+    // 01:00 on the 2nd in Tokyo is still the 1st in UTC and further west.
     const out = applyQuietEdge(
-      { pattern: null, one_time_at: at.toISOString() },
+      { pattern: null, one_time_at: "2026-08-01T16:00:00Z" },
       "06:30",
+      "Asia/Tokyo",
     );
-    const retimed = new Date(out.one_time_at as string);
-    expect([retimed.getHours(), retimed.getMinutes()]).toEqual([6, 30]);
+    expect(out.one_time_at).toBe("2026-08-01T21:30:00.000Z"); // the 2nd, 06:30 in Tokyo
   });
 });
 
 describe("RecurrenceBuilder one-time kind (A10-D-5)", () => {
+  it.each([
+    ["Europe/Oslo", "2026-08-01T07:00:00.000Z"],
+    ["Asia/Tokyo", "2026-08-01T00:00:00.000Z"],
+  ])(
+    "a typed moment is a time in the zone the form names: %s",
+    async (timezone, instant) => {
+      // R9-422: it was read in the browser's zone while the form named the saved one.
+      const { RecurrenceBuilder } = await import("./recurrence-builder");
+      const seen: CadenceInput[] = [];
+      render(
+        <NextIntlClientProvider locale="en" messages={messages}>
+          <RecurrenceBuilder
+            timezone={timezone}
+            onChange={(c) => seen.push(c)}
+            initial={{ pattern: null, one_time_at: instant }}
+          />
+        </NextIntlClientProvider>,
+      );
+      const input = document.querySelector("#recur-once") as HTMLInputElement;
+      expect(input.value).toBe("2026-08-01T09:00");
+      expect(screen.getByText(`(time in ${timezone})`)).toBeInTheDocument();
+      expect(seen.at(-1)?.one_time_at).toBe(instant);
+    },
+  );
+
   it("emits one_time_at (never a pattern) for Once, at…", async () => {
     const { RecurrenceBuilder } = await import("./recurrence-builder");
     const seen: CadenceInput[] = [];
@@ -261,6 +303,6 @@ describe("RecurrenceBuilder one-time kind (A10-D-5)", () => {
     );
     const last = seen.at(-1);
     expect(last?.pattern).toBeNull();
-    expect(last?.one_time_at).toMatch(/^\d{4}-\d{2}-\d{2}T.*Z$/); // an ISO UTC instant
+    expect(last?.one_time_at).toBe("2026-08-01T07:00:00.000Z"); // 09:00 in Oslo
   });
 });

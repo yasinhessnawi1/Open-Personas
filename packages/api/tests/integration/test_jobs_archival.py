@@ -37,14 +37,20 @@ def seeded(migrated_engine: Engine) -> Engine:
     return migrated_engine
 
 
-def _insert_job(engine: Engine, jid: str, *, state: str, age_seconds: float) -> None:
+def _insert_job(
+    engine: Engine, jid: str, *, state: str, age_seconds: float, due_seconds: float | None = None
+) -> None:
+    """A job made ``age_seconds`` ago, and last due then too unless ``due_seconds`` says when."""
+    due = age_seconds if due_seconds is None else due_seconds
     with engine.begin() as conn:
         conn.execute(
             text(
-                "INSERT INTO jobs (id, type, owner_id, idempotency_key, state, created_at) "
-                "VALUES (:id, 't', 'user_a', :k, :state, now() - make_interval(secs => :age))"
+                "INSERT INTO jobs "
+                "(id, type, owner_id, idempotency_key, state, created_at, scheduled_at) "
+                "VALUES (:id, 't', 'user_a', :k, :state, now() - make_interval(secs => :age), "
+                "now() - make_interval(secs => :due))"
             ),
-            {"id": jid, "k": jid, "state": state, "age": age_seconds},
+            {"id": jid, "k": jid, "state": state, "age": age_seconds, "due": due},
         )
 
 
@@ -74,13 +80,24 @@ def test_archive_terminal_moves_only_old_terminal_jobs(seeded: Engine) -> None:
     assert archived == {"old_done", "old_dead"}
 
 
+def test_a_job_that_waited_for_days_and_then_died_stays_for_a_while(seeded: Engine) -> None:
+    """The archive looks every 30 seconds and the sweep for dead steps every two minutes: moved
+    at once, the task would never be told that its step died (R9-420)."""
+    _insert_job(seeded, "waited", state="dead", age_seconds=3 * 86_400, due_seconds=5)
+
+    JobQueue(seeded).archive_terminal(older_than=datetime.now(UTC) - timedelta(days=1))
+
+    assert _counts(seeded) == (1, 0)
+
+
 def test_archive_preserves_row_fields(seeded: Engine) -> None:
     with seeded.begin() as conn:
         conn.execute(
             text(
                 "INSERT INTO jobs (id, type, owner_id, idempotency_key, state, last_error, "
-                "created_at) VALUES "
-                "('j','avatar','user_a','k','dead','boom', now()-interval '1 hour')"
+                "created_at, scheduled_at) VALUES "
+                "('j','avatar','user_a','k','dead','boom', "
+                "now()-interval '1 hour', now()-interval '1 hour')"
             )
         )
     JobQueue(seeded).archive_terminal(older_than=datetime.now(UTC) - timedelta(seconds=60))

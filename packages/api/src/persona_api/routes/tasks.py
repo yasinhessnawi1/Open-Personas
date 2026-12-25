@@ -38,6 +38,7 @@ from persona_api.db.models import audit_log as audit_log_t
 from persona_api.db.models import task_checkpoints as checkpoints_t
 from persona_api.errors import WorkBriefTooLongError
 from persona_api.jobs.queue import JobQueue
+from persona_api.routes._runtime_guard import task_leg_gate
 from persona_api.schedules.store import ScheduleStore
 from persona_api.schemas.requests import BudgetExtendRequest, TaskReplyRequest
 from persona_api.schemas.responses import (
@@ -416,7 +417,9 @@ async def resume_task(
     # Spec W1 (R9-146, D-W1-30): the ONE resume every door shares. It clears the overlay AND
     # puts the next leg back on the worker from the salvaged head; the chat verb rides the
     # same function through ``TaskControlMutator``.
-    outcome = task_control_service.resume_task(engine, user.id, task, now=datetime.now(UTC))
+    outcome = task_control_service.resume_task(
+        engine, user.id, task, now=datetime.now(UTC), worker_gate=task_leg_gate(request)
+    )
     return _command_result(
         store.get(user.id, task_id),
         changed=outcome.changed,
@@ -470,7 +473,9 @@ async def pickup_task(
         task = store.get(user.id, task_id)
     except TaskNotFoundError as exc:
         raise HTTPException(status_code=404, detail="task not found") from exc
-    outcome = task_control_service.pickup_task(engine, user.id, task, now=datetime.now(UTC))
+    outcome = task_control_service.pickup_task(
+        engine, user.id, task, now=datetime.now(UTC), worker_gate=task_leg_gate(request)
+    )
     if outcome.changed:
         audit_service.record(engine=engine, user_id=user.id, action="task.pickup", target=task_id)
     return _command_result(
@@ -505,7 +510,12 @@ async def reply_to_task(
             context={"max_chars": str(MAX_REPLY_CHARS), "chars": str(len(reply))},
         )
     outcome = task_control_service.reply_to_task(
-        engine, user.id, task, reply, now=datetime.now(UTC)
+        engine,
+        user.id,
+        task,
+        reply,
+        now=datetime.now(UTC),
+        worker_gate=task_leg_gate(request),
     )
     if outcome.changed:
         audit_service.record(engine=engine, user_id=user.id, action="task.reply", target=task_id)
@@ -533,7 +543,9 @@ async def retry_task(
         task = store.get(user.id, task_id)
     except TaskNotFoundError as exc:
         raise HTTPException(status_code=404, detail="task not found") from exc
-    outcome = task_control_service.retry_task(engine, user.id, task, now=datetime.now(UTC))
+    outcome = task_control_service.retry_task(
+        engine, user.id, task, now=datetime.now(UTC), worker_gate=task_leg_gate(request)
+    )
     if outcome.successor is not None:
         audit_service.record(
             engine=engine, user_id=user.id, action="task.retry", target=outcome.successor.id

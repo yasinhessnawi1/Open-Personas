@@ -93,6 +93,38 @@ function openPage() {
   );
 }
 
+describe("PersonaPage save status (R9-367)", () => {
+  type Report = (status: string, error?: string, retry?: () => void) => void;
+  const report: Report = (...args) =>
+    act(() => (editor.onSaveStatus as Report)(...args));
+
+  it("announces each change, a failed save included", () => {
+    openPage();
+    const status = screen.getByText("All changes saved");
+    expect(status).toHaveRole("status");
+    report("saving");
+    expect(status).toHaveTextContent("Saving…");
+    report("error", "The connection was lost");
+    expect(status).toHaveTextContent("The connection was lost");
+  });
+
+  it("offers to try again after a failed save, and keeps focus on the status", () => {
+    openPage();
+    const retry = vi.fn(() => report("saving"));
+    report("error", "The connection was lost", retry);
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(retry).toHaveBeenCalledOnce();
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+    expect(screen.getByText("Saving…")).toHaveFocus();
+  });
+
+  it("offers no retry for a conflict, which has its own choice", () => {
+    openPage();
+    report("error", "Changed somewhere else");
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  });
+});
+
 describe("PersonaPage hologram", () => {
   it("shows the neutral figure, then the one just picked", () => {
     openPage();

@@ -5,9 +5,13 @@
 #   1. preflight_voice --env-only (env files complete and private, the DSN is persona_voice
 #      through the tunnel, the LiveKit key pair agrees)
 #   2. the voice link: the tunnel carries this host's address and pglink answers
-#   3. keep the images the running voice and livekit containers use as :previous (rollback)
-#   4. build natively on the host, then prune the build cache. A build competes with live
-#      calls for CPU: deploy outside call hours, and a deploy drops the calls in progress
+#   3. keep the images the running voice and livekit containers use as :previous (the
+#      rollback), each only when that service answers: after a failed deploy :previous stays
+#      the last good image
+#   4. refuse to build without OP_DEPLOY_MIN_FREE_GB (default 15) free where Docker keeps its
+#      images and on OP_DATA_DIR, after one safe prune (R9-382, as bin/deploy.sh); then build
+#      natively on the host. A build competes with live calls for CPU: deploy outside call
+#      hours, and a deploy drops the calls in progress
 #   5. the core host's schema is this checkout's: the core migrates BEFORE voice deploys
 #      (RUNBOOK.md, rulings), so a newer voice never reads a column that is not there yet
 #   6. validate Caddyfile.voice, up -d
@@ -15,6 +19,7 @@
 #      livekit (200 on 127.0.0.1:7880)
 #   8. smoke through Caddy: https://<voice host>/v1/voices answers 401, https://<livekit
 #      host>/ answers 200
+#   9. only now that the new containers serve: remove the old images and the build cache
 #
 # Nothing here touches the core host: its database is migrated by its own bin/deploy.sh.
 # Compose is reached through bin/lib/compose.sh with the host profile (hosts/azure.env),
@@ -39,6 +44,13 @@ say() { echo "deploy_voice: $*" >&2; }
 . "${SCRIPT_DIR}/lib/compose.sh"
 # shellcheck source=lib/voicelink.sh
 . "${SCRIPT_DIR}/lib/voicelink.sh"
+# shellcheck source=lib/disk.sh
+. "${SCRIPT_DIR}/lib/disk.sh"
+# What docker-compose.voice.yml builds, and its project name: all the prune may remove here.
+# shellcheck disable=SC2034 # read by lib/disk.sh
+DISK_KIT_REPOSITORIES="open-persona/voice open-persona/livekit"
+# shellcheck disable=SC2034 # read by lib/disk.sh
+DISK_KIT_PROJECT="open-persona-voice"
 require_role voice
 # Every `compose exec` and `compose run` here reads from /dev/null: it reads stdin otherwise,
 # and would swallow the rest of a script fed to bash on stdin.
@@ -56,22 +68,40 @@ say "voice link: pglink answers through the tunnel"
 
 # --- 3 ------------------------------------------------------------------------------
 # :previous is the image the RUNNING container uses (see bin/deploy.sh for why). Only a
-# build replaces :current, so --skip-build leaves :previous alone.
+# build replaces :current, so --skip-build leaves :previous alone. And only a service that
+# answers is worth rolling back to: after a failed swap the running image is the broken
+# build, and tagging it would untag the last good one, which the prune then removes for good
+# (R9-382, as R9-379 on the core).
+# Voice has no unauthenticated route: any HTTP status (a 401) proves the listener.
+voice_answers() {
+  local code
+  code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 4 http://127.0.0.1:8001/v1/voices || true)"
+  [ -n "${code}" ] && [ "${code}" != 000 ]
+}
+livekit_answers() { curl -fsS --max-time 4 http://127.0.0.1:7880/ >/dev/null 2>&1; }
 if [ "${SKIP_BUILD}" = 0 ]; then
   for svc in voice livekit; do
     cid="$(compose ps -q "${svc}" 2>/dev/null || true)"
     [ -n "${cid}" ] || continue
     running="$(docker inspect --format '{{.Image}}' "${cid}")"
+    if ! "${svc}_answers"; then
+      say "WARNING: the running ${svc} (${running:7:12}) does not answer:" \
+        "keeping the existing open-persona/${svc}:previous as the rollback." \
+        "After a failed deploy, roll back first (RUNBOOK.md, 'Rolling back voice')."
+      continue
+    fi
     docker image tag "${running}" "open-persona/${svc}:previous"
     say "rollback image for ${svc}: ${running:7:12}"
   done
 fi
 
 # --- 4 ------------------------------------------------------------------------------
+# Free space first (lib/disk.sh require_build_space): this host has one disk for everything.
+# The build cache goes in step 9, with the old images, once the new containers serve.
 if [ "${SKIP_BUILD}" = 0 ]; then
+  require_build_space
   say "building $(git -C "${KIT_DIR}" rev-parse --short HEAD)"
   compose build
-  docker builder prune -f >/dev/null || say "WARNING: could not prune the build cache"
 fi
 
 # --- 5 ------------------------------------------------------------------------------
@@ -107,18 +137,12 @@ wait_for() {
   done
   return 1
 }
-# Voice has no unauthenticated route: any HTTP status (a 401) proves the listener. Its boot
-# blocks until the embedder is warm, minutes on a cold model cache.
-voice_answers() {
-  local code
-  code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 4 http://127.0.0.1:8001/v1/voices || true)"
-  [ -n "${code}" ] && [ "${code}" != 000 ]
-}
+# Voice's boot blocks until the embedder is warm, minutes on a cold model cache.
 wait_for "voice on 127.0.0.1:8001" 600 voice_answers || die "voice did not answer (bin/compose.sh logs voice)"
 # LiveKit runs here unless the profiles leave it out (the LiveKit Cloud fallback).
 case ",${OP_COMPOSE_PROFILES:-}," in
   *,selfhosted-livekit,*)
-    wait_for "livekit on 127.0.0.1:7880" 120 curl -fsS --max-time 4 http://127.0.0.1:7880/ \
+    wait_for "livekit on 127.0.0.1:7880" 120 livekit_answers \
       || die "livekit did not answer (bin/compose.sh logs livekit)"
     ;;
   *) say "livekit: not run here (LiveKit Cloud)" ;;
@@ -139,5 +163,13 @@ if wait_for "caddy -> voice (401)" 120 caddy_says "${OP_VOICE_HOST}" /v1/voices 
 else
   say "WARNING: Caddy did not serve ${OP_VOICE_HOST} and ${OP_LIVEKIT_HOST} yet (DNS or the certificate). The services are up."
 fi
+
+# --- 9 ------------------------------------------------------------------------------
+# The swap succeeded (voice and livekit answered; every failure above died first), so what is
+# old can go (R9-382): the image each build leaves untagged, old tags, and the build cache.
+# Kept: :current, :previous, every image a container uses and every other repository's; never
+# a volume. A prune that fails warns and never fails the deploy.
+prune_old_images
+prune_build_cache
 
 say "deployed $(git -C "${KIT_DIR}" rev-parse --short HEAD). Rollback: RUNBOOK.md, 'Phase B: the voice host', 'Rolling back voice'."

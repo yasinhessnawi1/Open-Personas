@@ -166,7 +166,11 @@ export function PersonaEditor({
   /** R11-B6 — the consolidated persona page: debounced save-on-change replaces
    * the Save button; status streams to the page's sticky bar. */
   autosave?: boolean;
-  onSaveStatus?: (status: "saving" | "saved" | "error", error?: string) => void;
+  onSaveStatus?: (
+    status: "saving" | "saved" | "error",
+    error?: string,
+    retry?: () => void,
+  ) => void;
   /** Live doc echo for the page hero (name/role follow edits instantly). */
   onDocChange?: (doc: PersonaDoc) => void;
   /** HG0: the page hosts the hologram; one chosen there is written here. */

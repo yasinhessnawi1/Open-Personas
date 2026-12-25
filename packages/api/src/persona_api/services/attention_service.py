@@ -23,19 +23,20 @@ from typing import TYPE_CHECKING
 
 from persona.tasks import TaskState, WaitKind
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import select
 
 from persona_api.approvals.store import ApprovalStore
-from persona_api.db.engine import rls_connection
-from persona_api.db.models import jobs as jobs_t
-from persona_api.tasks.handler import TASK_LEG_JOB_TYPE
+from persona_api.tasks.handler import leg_anchor
+from persona_api.tasks.live_legs import latest_legs
 from persona_api.tasks.reader import APITaskStateReader
 from persona_api.tasks.store import CheckpointStore, TaskStore
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from persona.tasks import Task, TaskCheckpoint
     from sqlalchemy import Engine
+
+    from persona_api.tasks.live_legs import LegJob
 
 __all__ = [
     "TERMINAL_WINDOW",
@@ -99,42 +100,50 @@ class AttentionItem(BaseModel):
     since: datetime
 
 
-def _dead_leg_causes(engine: Engine, owner_id: str, task_ids: Sequence[str]) -> dict[str, str]:
-    """The real cause per task whose leg dead-lettered (``jobs.last_error``), one query.
+def _dead_legs(engine: Engine, owner_id: str, task_ids: Sequence[str]) -> dict[str, LegJob]:
+    """The dead leg behind each task that stands still because of one (``last_error``).
 
     A task the dead-leg sweep parked carries no checkpoint of its own for the stop (the
     sweep voices a report, it does not append one), but the dead job row is durable and
-    owner-scoped, so the cause is read from there. Newest dead attempt wins.
+    owner-scoped, so the cause is read from there. Only the task's NEWEST leg can be why it
+    stands still now: a dead one that a later leg came after is history.
     """
-    if not task_ids:
-        return {}
-    stmt = (
-        select(
-            jobs_t.c.payload["task_id"].as_string().label("task_id"),
-            jobs_t.c.last_error,
-        )
-        .where(
-            jobs_t.c.type == TASK_LEG_JOB_TYPE,
-            jobs_t.c.state == "dead",
-            jobs_t.c.payload["task_id"].as_string().in_(list(task_ids)),
-        )
-        .order_by(jobs_t.c.created_at.asc())
-    )
-    causes: dict[str, str] = {}
-    with rls_connection(engine, owner_id) as conn:
-        for row in conn.execute(stmt):
-            if row.last_error:
-                causes[str(row.task_id)] = str(row.last_error)  # later rows overwrite: newest
-    return causes
+    return {
+        task_id: leg
+        for task_id, leg in latest_legs(engine, owner_id, task_ids).items()
+        if leg.state == "dead" and leg.last_error
+    }
 
 
-def _waiting_reason(*, cause: str | None, open_question: str | None) -> tuple[AttentionReason, str]:
-    """Why this task waits, and the one line to show for it."""
-    if cause:
-        return AttentionReason.STUCK, cause
-    if open_question:
-        return AttentionReason.QUESTION, open_question
+def _waiting_reason(
+    task: Task, checkpoint: TaskCheckpoint | None, dead: LegJob | None
+) -> tuple[AttentionReason, str]:
+    """Why this task waits, and the one line to show for it.
+
+    An open question comes before a dead leg's cause, because only an answer moves it on. The
+    one exception is a leg that died working from this very checkpoint: the question in it was
+    answered, or carried along, and the failure is what stopped the task.
+    """
+    if dead is not None and dead.last_error and _started_from_the_head(dead, task):
+        return AttentionReason.STUCK, dead.last_error
+    if checkpoint is not None and checkpoint.blocked_on:
+        return AttentionReason.STUCK, checkpoint.blocked_on
+    if checkpoint is not None and checkpoint.open_questions:
+        # Spec W1 (D-W1-35): the question the task is parked on is the LAST one asked, not
+        # the first one it ever asked. A reply clears what it answered, so at a parked head
+        # this is normally the only entry; taking the newest keeps the line honest even if an
+        # older one lingers, because asking the user to answer a question they already
+        # answered is worse than saying nothing.
+        return AttentionReason.QUESTION, checkpoint.open_questions[-1]
+    if dead is not None and dead.last_error:
+        return AttentionReason.STUCK, dead.last_error
     return AttentionReason.WAITING, ""
+
+
+def _started_from_the_head(leg: LegJob, task: Task) -> bool:
+    """Whether the leg was queued at the task's current head (its key names it, R9-173)."""
+    key = f"task:{task.id}:after:{leg_anchor(task.head_checkpoint_seq)}"
+    return leg.idempotency_key == key or leg.idempotency_key.startswith(f"{key}:retry:")
 
 
 def list_attention(engine: Engine, *, owner_id: str, now: datetime) -> list[AttentionItem]:
@@ -174,22 +183,10 @@ def list_attention(engine: Engine, *, owner_id: str, now: datetime) -> list[Atte
         ),
         key=lambda t: t.updated_at,
     )
-    causes = _dead_leg_causes(engine, owner_id, [t.id for t in waiting])
+    dead_legs = _dead_legs(engine, owner_id, [t.id for t in waiting])
     for task in waiting:
-        checkpoint = reader.get_latest_checkpoint(task.id)
-        blocked = checkpoint.blocked_on if checkpoint is not None else None
-        # Spec W1 (D-W1-35): the question the task is parked on is the LAST one asked, not
-        # the first one it ever asked. A reply clears what it answered, so at a parked head
-        # this is normally the only entry; taking the newest keeps the line honest even if an
-        # older one lingers, because asking the user to answer a question they already
-        # answered is worse than saying nothing.
-        question = (
-            checkpoint.open_questions[-1]
-            if checkpoint is not None and checkpoint.open_questions
-            else None
-        )
         reason, detail = _waiting_reason(
-            cause=causes.get(task.id) or blocked, open_question=question
+            task, reader.get_latest_checkpoint(task.id), dead_legs.get(task.id)
         )
         items.append(
             AttentionItem(
@@ -208,10 +205,11 @@ def list_attention(engine: Engine, *, owner_id: str, now: datetime) -> list[Atte
     failed = [
         t for t in reader.list_recent_terminal(limit=TERMINAL_WINDOW) if t.state is TaskState.FAILED
     ]
-    failed_causes = _dead_leg_causes(engine, owner_id, [t.id for t in failed])
+    failed_legs = _dead_legs(engine, owner_id, [t.id for t in failed])
     for task in failed:
         checkpoint = reader.get_latest_checkpoint(task.id)
         blocked = checkpoint.blocked_on if checkpoint is not None else None
+        dead = failed_legs.get(task.id)
         items.append(
             AttentionItem(
                 kind=AttentionKind.FAILED,
@@ -220,7 +218,7 @@ def list_attention(engine: Engine, *, owner_id: str, now: datetime) -> list[Atte
                 task_id=task.id,
                 proposal_id=None,
                 title=task.contract.goal,
-                detail=failed_causes.get(task.id) or blocked or "",
+                detail=(dead.last_error if dead is not None else None) or blocked or "",
                 actions=_ACTIONS[(AttentionKind.FAILED, AttentionReason.STUCK)],
                 since=task.updated_at,
             )
