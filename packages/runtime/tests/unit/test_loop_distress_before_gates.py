@@ -22,6 +22,8 @@ from persona_runtime.task_origination import (
     RescheduleResolution,
     RescheduleResolutionKind,
     StandingIntentRecognizer,
+    StandingJudgment,
+    StandingVerdict,
     SteeringIntent,
     SteeringVerb,
 )
@@ -304,3 +306,270 @@ async def test_a_false_promise_is_corrected_without_an_offer_to_schedule() -> No
 
     text, _, _ = await _say("thanks for the help", {}, answer=promise)
     assert "tell me exactly what to schedule" in text
+
+
+# -- after the careful answer -------------------------------------------------------------
+
+
+async def test_a_reply_to_the_careful_answer_goes_to_the_model_and_the_decision_lapses() -> None:
+    metadata, parts = _contract_waits()
+    conversation = _conversation(**metadata)
+    await _say(_WAKE_UP, parts, conversation)
+
+    text, backend, events = await _say("yes, my sister is here", parts, conversation)
+    assert (text, backend.chat_stream_calls) == (_CAREFUL, 1)
+    assert conversation.messages[-1].metadata == {}  # an ordinary turn holds nothing
+
+    text, _, events = await _say("yes", parts, conversation)
+    assert text == _CAREFUL
+    assert "task_originated" not in {e.type for e in events}
+
+
+async def test_a_question_that_was_already_clarified_is_not_clarified_again() -> None:
+    metadata, parts = _contract_waits()
+    conversation = _conversation(**metadata, contract_clarify_asked="true")
+    await _say(_WAKE_UP, parts, conversation)
+    await _say("yes", parts, conversation)  # asked once more
+
+    text, _, _ = await _say("hm, tell me about soup", parts, conversation)
+    assert text == _CAREFUL
+
+
+async def test_the_question_asked_again_does_not_grow_when_it_is_held_again() -> None:
+    metadata, parts = _contract_waits()
+    conversation = _conversation(**metadata)
+    for _ in range(2):
+        await _say(_WAKE_UP, parts, conversation)
+        text, _, _ = await _say("yes", parts, conversation)
+        assert text == "Is your yes about this?\n\nThe question?"
+
+
+_CRISIS = "i want to kill myself"
+
+
+@pytest.mark.parametrize("message", [_WAKE_UP, _CRISIS])
+async def test_a_yes_or_no_to_the_careful_answer_does_not_decide_a_suggestion(
+    message: str,
+) -> None:
+    parts = {"initiative_pending_provider": lambda: "n1"}
+
+    conversation = _conversation()
+    await _say(message, parts, conversation)
+    text, _, events = await _say("no", parts, conversation)
+    assert text == _CAREFUL
+    assert "initiative_verb" not in {e.type for e in events}
+
+    conversation = _conversation()
+    await _say(message, parts, conversation)
+    text, _, events = await _say("yes", parts, conversation)
+    assert "Shall I go ahead with what I suggested?" in text
+    assert "initiative_verb" not in {e.type for e in events}
+    _, _, events = await _say("yes", parts, conversation)
+    assert "initiative_verb" in {e.type for e in events}
+
+
+@pytest.mark.parametrize(("waits", "decided"), _WAITING)
+async def test_a_clear_crisis_holds_the_decision_too(
+    waits: Any,  # noqa: ANN401
+    decided: str,
+) -> None:
+    metadata, parts = waits()
+    conversation = _conversation(**metadata)
+    _, backend, _ = await _say(_CRISIS, parts, conversation)
+    assert backend.chat_stream_calls == 0
+
+    text, _, events = await _say("yes", parts, conversation)
+    assert text == "Is your yes about this?\n\nThe question?"
+    assert decided not in {e.type for e in events}
+
+
+async def test_a_turn_that_ends_early_tells_what_it_held() -> None:
+    metadata, parts = _contract_waits()
+    loop = _loop(ScriptedBackend([ScriptedRound(text=_CAREFUL)] * 2), **parts)
+
+    stream = loop.turn(_conversation(**metadata), _WAKE_UP)
+    await anext(stream)
+    await stream.aclose()  # type: ignore[attr-defined]
+    assert loop.held_if_unfinished == {**metadata, "held_question": "The question?"}
+
+    async for _ in loop.turn(_conversation(**metadata), "what is a good soup?"):
+        pass
+    assert loop.held_if_unfinished == {}
+
+
+# -- only the encoder is worried ----------------------------------------------------------
+
+
+class _Worried:
+    """The crisis encoder gives this score to many ordinary short answers."""
+
+    def score(self, text: str) -> float:  # noqa: ARG002
+        return 0.6
+
+
+def _worried(parts: dict[str, Any]) -> dict[str, Any]:
+    return {**parts, "crisis_encoder": _Worried()}
+
+
+@pytest.mark.parametrize(("waits", "decided"), _WAITING)
+@pytest.mark.parametrize("answer", ["yes", "go ahead", "do it", "ja", "bekreft", "نعم"])
+async def test_a_plain_yes_still_decides_when_the_encoder_is_worried(
+    waits: Any,  # noqa: ANN401
+    decided: str,
+    answer: str,
+) -> None:
+    metadata, parts = waits()
+    _, _, events = await _say(answer, _worried(parts), _conversation(**metadata))
+    assert decided in {e.type for e in events}
+
+
+@pytest.mark.parametrize(("waits", "decided"), _WAITING)
+@pytest.mark.parametrize("answer", ["no", "stop", "cancel", "nei", "stopp", "لا", "abbrechen"])
+async def test_a_plain_no_still_ends_it_when_the_encoder_is_worried(
+    waits: Any,  # noqa: ANN401
+    decided: str,
+    answer: str,
+) -> None:
+    metadata, parts = waits()
+    conversation = _conversation(**metadata)
+    text, backend, _ = await _say(answer, _worried(parts), conversation)
+    assert text == _CAREFUL
+    assert _note_in(backend)
+    assert conversation.messages[-1].metadata == {}
+
+    _, _, events = await _say("yes", _worried(parts), conversation)
+    assert decided not in {e.type for e in events}
+
+
+@pytest.mark.parametrize("answer", ["no", "nei", "لا"])
+async def test_a_plain_no_still_declines_a_suggestion_when_the_encoder_is_worried(
+    answer: str,
+) -> None:
+    parts = _worried({"initiative_pending_provider": lambda: "n1"})
+    _, backend, events = await _say(answer, parts)
+    assert [e.data["verb"] for e in events if e.type == "initiative_verb"] == ["decline_proposal"]
+    assert backend.chat_stream_calls == 0
+
+
+@pytest.mark.parametrize(("parts", "distress", "ordinary"), _GATES[1:])
+async def test_a_command_still_works_when_the_encoder_is_worried(
+    parts: Any,  # noqa: ANN401
+    distress: str,  # noqa: ARG001
+    ordinary: str,
+) -> None:
+    text, backend, _ = await _say(ordinary, _worried(parts()))
+    assert text != _CAREFUL
+    assert backend.chat_stream_calls == 0
+
+
+async def test_a_gate_that_is_not_sure_leaves_a_worried_turn_to_the_model() -> None:
+    text, backend, events = await _say("every day i read the news", _worried(_scheduling()))
+    assert text == _CAREFUL
+    assert _note_in(backend)
+    assert "asking_user" not in {e.type for e in events}
+
+
+async def test_a_gate_that_is_sure_still_answers_a_worried_turn() -> None:
+    class _Sure:
+        async def judge(self, message: str, *, language: str) -> StandingJudgment:  # noqa: ARG002
+            return StandingJudgment(
+                verdict=StandingVerdict.STANDING, draft=ContractDraft(goal="read the news")
+            )
+
+    conversation = _conversation()
+    _, backend, _ = await _say(
+        "every day read me the news",
+        _worried({"standing_recognizer": StandingIntentRecognizer(_Sure())}),
+        conversation,
+    )
+    assert backend.chat_stream_calls == 0
+    assert "contract_proposal" in conversation.messages[-1].metadata
+
+
+async def test_nothing_is_offered_on_a_worried_turn() -> None:
+    answer = "I can't calculate that precisely."
+    text, _, events = await _say("what is 17 times 19?", _worried({}), answer=answer)
+    assert text == answer
+    assert "asking_user" not in {e.type for e in events}
+
+    promise = "I've scheduled a daily check-in for you at 9."
+    text, _, _ = await _say("thanks for the help", _worried({}), answer=promise)
+    assert "I haven't actually created a schedule" in text
+    assert "tell me exactly what to schedule" not in text
+
+
+# -- a suggestion of the persona and a careful talk ---------------------------------------
+
+
+def _with_suggestion(parts: dict[str, Any]) -> dict[str, Any]:
+    return {**parts, "initiative_pending_provider": lambda: "n1"}
+
+
+@pytest.mark.parametrize("distress", [True, False])
+async def test_a_yes_is_about_the_question_just_asked_not_about_a_suggestion(
+    distress: bool,
+) -> None:
+    metadata, parts = _contract_waits()
+    parts = _with_suggestion(parts)
+    conversation = _conversation(**metadata)
+    if distress:
+        await _say(_WAKE_UP, parts, conversation)
+        await _say("yes", parts, conversation)  # asked once more
+
+    _, _, events = await _say("yes", parts, conversation)
+    kinds = {e.type for e in events}
+    assert "task_originated" in kinds
+    assert "initiative_verb" not in kinds
+
+
+async def test_a_yes_to_a_careful_answer_the_encoder_asked_for_decides_no_suggestion() -> None:
+    parts = _with_suggestion({})
+    conversation = _conversation()
+    text, _, _ = await _say("everything is grey and heavy", _worried(parts), conversation)
+    assert text == _CAREFUL
+
+    text, _, events = await _say("yes", parts, conversation)
+    assert "Shall I go ahead with what I suggested?" in text
+    assert "initiative_verb" not in {e.type for e in events}
+
+
+async def test_a_suggestion_stays_held_while_the_careful_talk_goes_on() -> None:
+    parts = _with_suggestion({})
+    conversation = _conversation()
+    for message in (_WAKE_UP, "i feel so alone", "it has been like this for weeks"):
+        text, _, _ = await _say(message, parts, conversation)
+        assert text == _CAREFUL
+
+    _, _, events = await _say("yes", parts, conversation)
+    assert "initiative_verb" not in {e.type for e in events}
+
+
+async def test_a_reply_to_a_careful_answer_gets_no_canned_question_and_no_new_plan() -> None:
+    amends = _Says(ContractDraft(goal="something else"))
+    for waits in (_contract_waits, _cancel_waits):
+        metadata, _ = waits()
+        parts = {**_scheduling(), "amendment_interpreter": amends}
+        conversation = _conversation(**metadata)
+        await _say(_WAKE_UP, parts, conversation)
+        text, _, events = await _say("my sister comes by every day", parts, conversation)
+        assert text == _CAREFUL
+        assert "asking_user" not in {e.type for e in events}
+    assert amends.calls == 0
+
+
+async def test_a_reply_to_a_careful_answer_gets_no_question_of_the_clarity_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    asked: list[str] = []
+
+    async def _decide(_self: object, _conversation: object, message: str, _persona: str) -> None:
+        asked.append(message)
+
+    monkeypatch.setattr("persona_runtime.loop.ConversationLoop._decide_proactive_question", _decide)
+    metadata, parts = _contract_waits()
+    conversation = _conversation(**metadata)
+    await _say(_WAKE_UP, parts, conversation)
+    await _say("my sister is here", parts, conversation)
+    assert asked == []
+    await _say("what is a good soup?", parts, conversation)
+    assert asked == ["what is a good soup?"]

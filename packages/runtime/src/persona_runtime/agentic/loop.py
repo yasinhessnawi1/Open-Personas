@@ -955,15 +955,17 @@ class AgenticLoop:
 
         The floor is the one message a compaction never touches, so the directive stays for the
         rest of the run. A clear crisis gets it too: the run is under way and has no fixed reply.
+        The encoder alone does not add it: a plain "no" would then colour every step that follows.
         """
         if self._care_directive is not None:
             return context
-        directive = classify_user_message(
+        verdict = classify_user_message(
             answer,
             locale=self._persona.identity.language_default,
             encoder=self._crisis_encoder,
-        ).soft_directive
-        if directive is None:
+        )
+        directive = verdict.soft_directive
+        if directive is None or not verdict.in_distress:
             return context
         self._care_directive = directive
         floor, *rest = context

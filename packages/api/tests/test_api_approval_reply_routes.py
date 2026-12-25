@@ -718,3 +718,18 @@ def test_an_ordinary_unclear_no_is_still_asked_back(
 
     assert chat.loop.asked == []
     assert action.done == []
+
+
+@pytest.mark.parametrize("answer", ["no", "nei"])
+def test_a_plain_no_still_refuses_when_only_the_encoder_is_worried(
+    chat: Chat, persona_id: str, action: _Action, monkeypatch: pytest.MonkeyPatch, answer: str
+) -> None:
+    """The encoder is worried by many short answers. The door in front of the turn asks it."""
+    monkeypatch.setattr(chat.state.crisis_help, "_encoder", SimpleNamespace(score=lambda _t: 0.6))
+    proposal_id = ask_approval(chat, persona_id)
+
+    chat.answer(answer)
+
+    assert chat.loop.asked == []
+    assert action.done == []
+    assert _record(chat, proposal_id)[0] is ProposalStatus.DENIED

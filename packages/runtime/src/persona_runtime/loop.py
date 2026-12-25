@@ -75,7 +75,13 @@ from persona_runtime.errors import (
     ScheduleTimePassedError,
 )
 from persona_runtime.graph_window import set_recent_window_from_messages
-from persona_runtime.held_decision import ask_again, hold_decision
+from persona_runtime.held_decision import (
+    ask_again,
+    decision_waits,
+    hold_decision,
+    hold_suggestion,
+    is_held,
+)
 from persona_runtime.initiative.verbs import (
     InitiativeVerb,
     InitiativeVerbInterpreter,
@@ -94,7 +100,11 @@ from persona_runtime.proactive_tool_gap import build_tool_gap_question, detect_t
 from persona_runtime.prompt import DEFAULT_PROMPT_TOKENS
 from persona_runtime.question_author import TemplateQuestionAuthor
 from persona_runtime.questions import QuestionRegistry
-from persona_runtime.retrieval import reinforce_recalled, retrieve_context
+from persona_runtime.retrieval import (
+    reinforce_recalled,
+    retrieve_context,
+    search_episodic_again,
+)
 from persona_runtime.routing import (
     FirstTokenLatencyTracker,
     HeuristicRouter,
@@ -113,6 +123,7 @@ from persona_runtime.schedule_claim import (
     detect_schedule_claim,
     render_schedule_correction,
 )
+from persona_runtime.second_search import build_second_query
 from persona_runtime.side_calls import priced_round as _side_priced_round
 from persona_runtime.side_calls import side_call_scope
 from persona_runtime.skill_sections import find_section, read_skill_section
@@ -169,7 +180,9 @@ if TYPE_CHECKING:
     )
     from persona_runtime.question_author import QuestionAuthor
     from persona_runtime.questions import ProactiveQuestion
+    from persona_runtime.retrieval import EpisodicSearch
     from persona_runtime.routing import IntelligentRouter, Router
+    from persona_runtime.second_search import SecondSearchInterpreter
     from persona_runtime.task_origination import (
         AmendmentInterpreter,
         RescheduleInterpreter,
@@ -671,6 +684,7 @@ class ConversationLoop:
         core_block_provider: Callable[[], str | None] | None = None,
         cost_source: CostSource | None = None,
         background_work_gate: Callable[[], str | None] | None = None,
+        second_search_interpreter: SecondSearchInterpreter | None = None,
     ) -> None:
         self._persona = persona
         self._stores = stores
@@ -740,6 +754,9 @@ class ConversationLoop:
         # the RuntimeFactory wires them (env-gated) once composed.
         self._unified_recall = unified_recall
         self._core_block_provider = core_block_provider
+        # The second memory search (:meth:`_search_again`). ``None`` (the default): a turn
+        # searches once, makes no extra model call and no extra query.
+        self._second_search_interpreter = second_search_interpreter
         # K4 (K4-D-3 / K4-D-X-surfacing-recency-seam): the per-category care text that
         # rides K3's surfacing slot for any injected wellbeing-tagged node. ``None`` (the
         # default) is the reserved no-op — the prompt renders no care text, byte-identical.
@@ -831,6 +848,7 @@ class ConversationLoop:
         # TC0: the turn's finished answer rounds and the call that is open now, on the loop
         # because a stop can end the turn at any await. Reset at every turn start.
         self._turn_answer_rounds: list[PricedRound] = []
+        self._held_if_unfinished: dict[str, str] = {}
         self._open_call: _OpenCall | None = None
         # R9-317: True once the turn starts its answer rounds. From then on the turn
         # reaches write-back, which prices everything, so a side call (a tool's model
@@ -959,6 +977,7 @@ class ConversationLoop:
         self._turn_side_rounds = ()
         self._turn_compaction_rounds = ()
         self._turn_answer_rounds = []
+        self._held_if_unfinished = {}
         self._open_call = None
         self._turn_answering = False
 
@@ -975,6 +994,21 @@ class ConversationLoop:
             locale=self._persona.identity.language_default,
             encoder=self._crisis_encoder,
         )
+        # In distress (the words say so) the model answers, with the care directive below. No gate
+        # below may answer instead or read the message as a yes or no, and a decision that is
+        # waiting goes on waiting (``held``). When only the encoder is worried, the message may
+        # well be a plain "no" or "stop": it counts as the answer or command it is, but a gate
+        # that found nothing certain leaves it to the model (``careful``). So does a reply to a
+        # careful answer that held something. None of these gets an offer afterwards.
+        in_distress = safety_verdict.in_distress
+        after_care = is_held(conversation)
+        careful = after_care or safety_verdict.action is not InterceptAction.NONE
+        held: dict[str, str] = {}
+        if in_distress:
+            held = hold_decision(conversation, suggestion_waits=self._suggestion_waits())
+        elif careful and self._suggestion_waits():
+            held = hold_suggestion()
+        self._held_if_unfinished = held
         if safety_verdict.action is InterceptAction.HARD and safety_verdict.completion is not None:
             completion_text = safety_verdict.completion.chat_text
             yield _text_chunk(completion_text)
@@ -983,7 +1017,12 @@ class ConversationLoop:
                 ConversationMessage(role="user", content=user_message, created_at=now_hard)
             )
             conversation.messages.append(
-                ConversationMessage(role="assistant", content=completion_text, created_at=now_hard)
+                ConversationMessage(
+                    role="assistant",
+                    content=completion_text,
+                    created_at=now_hard,
+                    metadata=held,
+                )
             )
             # Persist to episodic so history + recall reflect the exchange. No
             # TurnLog: no model ran, so there is no usage/tier telemetry to record.
@@ -995,10 +1034,6 @@ class ConversationLoop:
             )
             yield _final_chunk(None)
             return
-        # A person in distress is answered by the model, with the care directive below. No gate
-        # below may answer instead or read the message as a yes or no, and nothing is offered
-        # after the answer. A decision that is waiting goes on waiting (``hold_decision``).
-        in_distress = safety_verdict.action is not InterceptAction.NONE
 
         # Image-workspace cascade (Parts 1/2/4): when the turn carries uploaded
         # images, fold them into BOTH destinations up front.
@@ -1043,16 +1078,35 @@ class ConversationLoop:
         # re-name the topic — the uncanny-concealment failure). The current message rides
         # as the gate's query; the window is the recent prior turns (text content only).
         set_recent_window_from_messages(conversation.messages)
+        searches: list[EpisodicSearch] = []
         context = self._retrieve(
             persona_id,
             user_message,
             history_turns=conversation.turn_count,
             on_recall=(_note_recall if on_event is not None else None),
+            on_episodic_search=(
+                searches.append if self._second_search_interpreter is not None else None
+            ),
+        )
+        # The search to do again once no gate can end the turn any more. ``None`` when there
+        # is nothing to gain (no words, or :attr:`EpisodicSearch.worth_repeating` says so), and
+        # for a person in distress, who gets the answer without the extra wait.
+        search_to_repeat = next(
+            (
+                search
+                for search in searches
+                if safety_verdict.action is InterceptAction.NONE
+                and user_message.strip()
+                and search.worth_repeating
+            ),
+            None,
         )
         # Spec K8 (K8-D-5): reinforce the recalled episodic chunks — explicit
         # command, one batched UPDATE, sync on the request's owner-scoped
         # engine; fail-soft inside (a failed reinforcement never breaks a turn).
-        reinforce_recalled(self._stores, persona_id, context)
+        # A turn that searches again reinforces what it ends up showing, after that search.
+        if search_to_repeat is None:
+            reinforce_recalled(self._stores, persona_id, context)
         # R9-299: the compaction summary is a paid model call, so its usage is kept and
         # priced with the turn's own rounds at write-back (one charge, one TurnLog row).
         history, compacted, compaction_rounds = await self._manage_history(conversation)
@@ -1066,11 +1120,11 @@ class ConversationLoop:
         self.price_turn_so_far()
 
         # A yes after a careful answer may be about that answer, so a decision held over it is
-        # asked once more instead of approved.
-        if not in_distress and is_affirmative_confirmation(user_message):
-            held = ask_again(conversation)
-            if held is not None:
-                question, waiting = held
+        # asked once more instead of approved. Any other reply is about the careful answer.
+        if after_care and is_affirmative_confirmation(user_message):
+            again = ask_again(conversation)
+            if again is not None:
+                question, waiting = again
                 yield _text_chunk(question)
                 now_h = datetime.now(UTC)
                 conversation.messages.append(
@@ -1279,7 +1333,13 @@ class ConversationLoop:
         # initiative proposal is a confirmation, not a dial instruction); then the cue-gated
         # conservative dial interpreter. Falls through unchanged on ambiguity — the dial
         # never moves and nothing confirms on a guess.
-        if not in_distress and self._initiative_pending_provider is not None:
+        # A yes or no to a question the persona has just asked is about that question.
+        if (
+            not in_distress
+            and not after_care
+            and not decision_waits(conversation)
+            and self._initiative_pending_provider is not None
+        ):
             resolved = resolve_initiative_pending(user_message, self._initiative_pending_provider())
             if resolved is not None:
                 verb, notice_id = resolved
@@ -1346,7 +1406,7 @@ class ConversationLoop:
         # for ambiguity. The gate is inert unless a recognizer is wired (additive). It owns the
         # turn when it fires (echo / ask-once / confirm) and otherwise falls through unchanged.
         if not in_distress and self._standing_recognizer is not None:
-            pending = _pending_contract_draft(conversation)
+            pending = None if after_care else _pending_contract_draft(conversation)
             if pending is not None:
                 refusal = (
                     await self._background_work_refusal()
@@ -1438,7 +1498,7 @@ class ConversationLoop:
                 # model turn here is the confabulation door (R4-C1-20). The clarify re-carries
                 # the proposal + the ask-once marker; a SECOND miss releases to ordinary chat
                 # (the user has moved on — no trap).
-                if not _pending_clarify_asked(conversation):
+                if not (careful or _pending_clarify_asked(conversation)):
                     clarify = _render_pending_clarify(pending)
                     yield _text_chunk(clarify)
                     now_cl = datetime.now(UTC)
@@ -1458,8 +1518,8 @@ class ConversationLoop:
                     )
                     yield _final_chunk(None)
                     return
-                # The one clarify is spent → abandon the proposal and fall through to
-                # ordinary chat.
+                # The one clarify is spent, or the person needs an answer and not that question
+                # → abandon the proposal and fall through to ordinary chat.
             else:
                 with self._side_calls():
                     contract = await self._standing_recognizer.recognize(
@@ -1482,7 +1542,11 @@ class ConversationLoop:
                     )
                     yield _final_chunk(None)
                     return
-                if contract.kind is RecognitionKind.ASK_ONCE and contract.question is not None:
+                if (
+                    contract.kind is RecognitionKind.ASK_ONCE
+                    and contract.question is not None
+                    and not careful
+                ):
                     cq = contract.question
                     if on_event is not None:
                         await on_event(
@@ -1519,7 +1583,7 @@ class ConversationLoop:
         # with the care directive below.
         proactive = (
             await self._decide_proactive_question(conversation, user_message, persona_id)
-            if not in_distress
+            if not careful
             else None
         )
         if proactive is not None and proactive.question is not None:
@@ -1550,6 +1614,20 @@ class ConversationLoop:
             if proactive is not None and proactive.assumption_nudge is not None
             else []
         )
+
+        # The second memory search comes after every gate, so a turn that a gate answers
+        # does not pay for it.
+        if search_to_repeat is not None:
+            context = await self._search_again(
+                persona_id, user_message, conversation, context, search_to_repeat
+            )
+            reinforce_recalled(self._stores, persona_id, context)
+            recall_trace = [
+                (store, len(context.episodic) if store == "episodic" else count)
+                for store, count in recall_trace
+            ]
+        elif self._second_search_interpreter is not None:
+            _logger.info("memory second search ran={ran} ms={ms} new={new}", ran=0, ms=0, new=0)
 
         # Spec 35 (D-35-4): now that we are committing to compose (past the
         # proactive-question gate), surface the typed-memory recall trace as
@@ -2035,9 +2113,7 @@ class ConversationLoop:
         # persona's allow-list lacks that tool, we offer one-tap consent via a
         # Spec-21 ProactiveQuestion (emitted below, after write-back). The
         # pre-generation Spec 21 hook is untouched. One offer per turn, none in distress.
-        gap_signal = (
-            detect_tool_gap(assistant_text, self._toolbox.names()) if not in_distress else None
-        )
+        gap_signal = detect_tool_gap(assistant_text, self._toolbox.names()) if not careful else None
         tool_gap_detected = [gap_signal.tool_name] if gap_signal is not None else []
 
         # Spec 27 T11 (D-27-7): runtime MCP-gap detection — the MCP-layer mirror
@@ -2047,7 +2123,7 @@ class ConversationLoop:
         # has no mcp:<server>: tool, we offer one-tap consent (emitted below).
         mcp_gap_signal = (
             detect_mcp_gap(assistant_text, self._toolbox.names())
-            if gap_signal is None and not in_distress
+            if gap_signal is None and not careful
             else None
         )
         mcp_unavailable_requested = (
@@ -2065,7 +2141,7 @@ class ConversationLoop:
         # (the graph can never mint a confabulated "I scheduled it" fact from this turn).
         claim_signal = None if booked else detect_schedule_claim(assistant_text)
         if claim_signal is not None:
-            correction = render_schedule_correction(offer=not in_distress)
+            correction = render_schedule_correction(offer=not careful)
             yield _text_chunk(f"\n\n{correction}")
             assistant_text = f"{assistant_text}\n\n{correction}"
             _logger.info(
@@ -2128,7 +2204,7 @@ class ConversationLoop:
                 role="assistant",
                 content=assistant_text,
                 created_at=now,
-                metadata=hold_decision(conversation) if in_distress else {},
+                metadata=held,
             )
         )
 
@@ -2499,6 +2575,7 @@ class ConversationLoop:
         *,
         history_turns: int,
         on_recall: Callable[[str, int], None] | None = None,
+        on_episodic_search: Callable[[EpisodicSearch], None] | None = None,
     ) -> RetrievedContext:
         """Retrieve per-turn context using the real store signatures (§4.1).
 
@@ -2509,6 +2586,7 @@ class ConversationLoop:
         and recency-augmented episodic recall. ``on_recall`` (Spec 35 D-35-4) is
         forwarded so the chat turn can surface the per-store "thinking /
         remembering" state; ``None`` (the voice turn) keeps retrieval silent.
+        ``on_episodic_search`` is handed what a second search needs (:meth:`_search_again`).
         """
         return retrieve_context(
             self._stores,
@@ -2519,7 +2597,64 @@ class ConversationLoop:
             graph_retrieval=self._graph_retrieval,
             core_block_provider=self._core_block_provider,
             unified_recall=self._unified_recall,
+            on_episodic_search=on_episodic_search,
         )
+
+    async def _search_again(
+        self,
+        persona_id: str,
+        user_message: str,
+        conversation: Conversation,
+        context: RetrievedContext,
+        first: EpisodicSearch,
+    ) -> RetrievedContext:
+        """Search the episodic memory once more, with words a small model suggests.
+
+        The model reads the message, the last chat messages and what the first search found.
+        Its words go to the episodic store of this persona only, never to the graph retrieval
+        or its gating, which open sensitive topics on the user's own words. With the unified
+        recall composed there is no separate episodic search, so in this version there is no
+        second one either (this method is then not called).
+
+        Fail-soft: an error, an unusable reply or the time limit leaves ``context`` as the
+        first search made it. A cancelled turn still ends here. The model call is priced with
+        the turn (:meth:`_side_calls`); one cut off at the time limit reports no usage and is
+        not.
+
+        A turn that a gate answers never gets here, and shows no memory: when this search was
+        still to come, such a turn reinforces nothing.
+        """
+        assert self._second_search_interpreter is not None  # noqa: S101 - the caller checked
+        started = time.perf_counter()
+        ran = new = 0
+        try:
+            with self._side_calls():
+                suggestion = await self._second_search_interpreter.suggest(
+                    user_message, conversation.messages, [c.text for c in context.episodic]
+                )
+            if suggestion is None:
+                _logger.warning("memory second search skipped: unusable model reply")
+            else:
+                context, new = search_episodic_again(
+                    self._stores["episodic"],
+                    persona_id,
+                    context,
+                    first,
+                    build_second_query(user_message, suggestion),
+                )
+                ran = 1
+        except Exception as exc:  # noqa: BLE001 - never break a turn; the type only, no text
+            _logger.warning(
+                "memory second search skipped: {error}",
+                error=type(exc).__name__,
+            )
+        _logger.info(
+            "memory second search ran={ran} ms={ms} new={new}",
+            ran=ran,
+            ms=round((time.perf_counter() - started) * 1000),
+            new=new,
+        )
+        return context
 
     @contextlib.contextmanager
     def _side_calls(self) -> Iterator[None]:
@@ -2776,6 +2911,21 @@ class ConversationLoop:
         proportional billing only ever rides a PRICED record. Read-only.
         """
         return self._last_turn_cost_basis
+
+    def _suggestion_waits(self) -> bool:
+        """Whether a suggestion of the persona is open in its ledger."""
+        pending = self._initiative_pending_provider
+        return pending is not None and pending() is not None
+
+    @property
+    def held_if_unfinished(self) -> dict[str, str]:
+        """The decision the current turn holds, for a caller that saves it unfinished.
+
+        A turn that ends well puts it on its answer. One that failed or was stopped has no answer
+        in the conversation, and the row the caller saves for it is then the persona's last
+        message: without this a waiting decision would be lost with it. Empty on most turns.
+        """
+        return self._held_if_unfinished
 
     @property
     def last_turn_served(self) -> bool:

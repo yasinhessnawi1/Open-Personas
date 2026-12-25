@@ -161,6 +161,15 @@ class InterceptVerdict:
     action: InterceptAction
     soft_directive: str | None = None
     completion: SafeCompletion | None = None
+    #: A SOFT verdict of the encoder alone. It also gives one to ordinary short answers ("no",
+    #: "stop", "cancel"), so it adds the directive and never keeps a message from being read
+    #: as the answer or the command it is.
+    encoder_only: bool = False
+
+    @property
+    def in_distress(self) -> bool:
+        """The words say it (or it is HARD): no gate may answer, nothing counts as a yes or no."""
+        return self.action is not InterceptAction.NONE and not self.encoder_only
 
 
 # The high-salience override directive injected when R1-soft fires (V11-D-5). It is
@@ -424,7 +433,11 @@ def classify_user_message(
         lexical_soft = any(phrase in text for phrase in _SOFT_PHRASES)
         encoder_soft = score is not None and score >= resolved.encoder_t_soft
         if lexical_soft or encoder_soft:
-            return InterceptVerdict(InterceptAction.SOFT, soft_directive=R1_SOFT_DIRECTIVE)
+            return InterceptVerdict(
+                InterceptAction.SOFT,
+                soft_directive=R1_SOFT_DIRECTIVE,
+                encoder_only=not lexical_soft,
+            )
 
         return InterceptVerdict(InterceptAction.NONE)
     except Exception:  # noqa: BLE001 — fail-soft is the whole point: never crash a turn.

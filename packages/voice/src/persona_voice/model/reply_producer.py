@@ -402,9 +402,14 @@ class VoiceModelReplyProducer:
                 self._turn_recorder.note_user_message(
                     user_message, synthetic=final_transcript.synthetic
                 )
+            if ctx.origination_gate is not None and not final_transcript.synthetic:
+                ctx.origination_gate.hold_in_distress()
             yield _Speech(safety_verdict.completion.voice_text, scripted=True)
             return
-        in_distress = safety_verdict.action is not InterceptAction.NONE
+        # The words say it, or only the encoder is worried (then the gate still hears a plain
+        # "yes" or "stop", but asks nothing it is not sure of). Neither gets an offer.
+        in_distress = safety_verdict.in_distress
+        worried = safety_verdict.action is not InterceptAction.NONE
 
         # A9 (A9-D-1/D-5/D-7): the voice task-origination gate — placed HERE, strictly AFTER the
         # R1-hard safety bypass (a crisis turn returned above; origination is never consulted —
@@ -434,8 +439,10 @@ class VoiceModelReplyProducer:
             # only ever add a spoken echo, never break the conversation.
             try:
                 async with asyncio.timeout(GATE_BUDGET_S):
-                    decision: VoiceOriginationDecision | None = await gate.on_user_turn(
-                        user_message
+                    decision: VoiceOriginationDecision | None = await (
+                        gate.on_user_turn(user_message, only_if_sure=True)
+                        if worried
+                        else gate.on_user_turn(user_message)
                     )
             except TimeoutError:
                 # R9-128: the schedule-claim correction below still stops a false
@@ -585,7 +592,7 @@ class VoiceModelReplyProducer:
         # claimed-but-not-created hit, the honest correction is spoken as the stream tail — so it is
         # HEARD, and the unified-memory recorder folds it into episodic on commit (the graph can
         # never mint a confabulated "I scheduled it" fact from a non-delegated voice turn).
-        correction = self._schedule_claim_correction("".join(spoken_out), offer=not in_distress)
+        correction = self._schedule_claim_correction("".join(spoken_out), offer=not worried)
         if correction is not None:
             yield _Speech(correction, scripted=True)
 

@@ -54,3 +54,24 @@ async def test_the_next_run_starts_without_it() -> None:
     await loop.run(_DISTRESS)
     await loop.run(_ORDINARY)
     assert _with_note(backend) == [True, False]
+
+
+@pytest.mark.parametrize("answer", ["no", "stop", "nei"])
+async def test_a_plain_answer_does_not_add_it_when_only_the_encoder_is_worried(
+    answer: str,
+) -> None:
+    class _Worried:
+        def score(self, text: str) -> float:
+            return 0.6 if text == answer else 0.0
+
+    loop, _, backend = _make_loop(
+        [_resp("[ASK_USER] Shall I include Sunday?"), _step(), _resp("so far")], max_steps=2
+    )
+    loop._crisis_encoder = _Worried()  # noqa: SLF001
+
+    async def respond(_question: str) -> str:
+        return answer
+
+    await loop.run(_ORDINARY, user_respond=respond)
+
+    assert _with_note(backend) == [False] * 3

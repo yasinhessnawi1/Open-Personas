@@ -104,6 +104,9 @@ class _FakeGate:
         self.calls.append(transcript)
         return self._decision
 
+    def hold_in_distress(self) -> None:
+        return None
+
     def note_spoken_turn_committed(self, *, truncated: bool) -> None:
         return None
 
@@ -386,4 +389,99 @@ async def test_a_false_promise_to_a_caller_in_distress_is_corrected_without_an_o
     )
     spoken = "".join(await _drain(VoiceModelReplyProducer(_context(backend)), "i can't go on"))
     assert "I haven't actually created a schedule" in spoken
+    assert "tell me exactly what to schedule" not in spoken
+
+
+def _real_gate(judge: Any) -> Any:
+    from persona_runtime.task_origination import StandingIntentRecognizer
+    from persona_voice.model.origination_gate import VoiceOriginationGate
+
+    return VoiceOriginationGate(
+        recognizer=StandingIntentRecognizer(judge), amendment_interpreter=None, language="en"
+    )
+
+
+class _JudgeSure:
+    async def judge(self, message: str, *, language: str) -> Any:
+        from persona_runtime.task_origination import (
+            ContractDraft,
+            StandingJudgment,
+            StandingVerdict,
+        )
+
+        return StandingJudgment(
+            verdict=StandingVerdict.STANDING, draft=ContractDraft(goal="read the news")
+        )
+
+
+class _Worried:
+    def score(self, text: str) -> float:
+        return 0.6
+
+
+@pytest.mark.parametrize("said", ["i can't go on", "i want to kill myself"])
+async def test_a_caller_in_distress_or_crisis_does_not_confirm_with_the_next_yes(
+    said: str,
+) -> None:
+    intents: list[DelegatedTurnIntent] = []
+    gate = _real_gate(_JudgeSure())
+    backend = _ScriptedBackend([StreamChunk(delta="I'm here."), _final()])
+    producer = VoiceModelReplyProducer(
+        _context(backend, gate=gate), delegation_listener=intents.append
+    )
+    for words in ("read me the news every morning", said):
+        await _drain(producer, words)
+        gate.note_spoken_turn_committed(truncated=False)
+
+    assert "Is your yes about this?" in "".join(await _drain(producer, "yes"))
+    assert intents == []
+    gate.note_spoken_turn_committed(truncated=False)
+    await _drain(producer, "yes")
+    assert [i.verbatim_ask for i in intents] == ["read me the news every morning"]
+
+
+@pytest.mark.parametrize("said", ["i can't go on", "i want to kill myself"])
+async def test_words_the_caller_did_not_speak_never_hold_a_proposal(said: str) -> None:
+    gate = _real_gate(_JudgeSure())
+    backend = _ScriptedBackend([StreamChunk(delta="Here you go."), _final()])
+    producer = VoiceModelReplyProducer(_context(backend, gate=gate))
+    await _drain(producer, "read me the news every morning")
+    gate.note_spoken_turn_committed(truncated=False)
+
+    stream = await producer(Transcript(is_final=True, text=said, confidence=1.0, synthetic=True))
+    async for _ in stream:
+        pass
+
+    assert "Is your yes about this?" not in "".join(await _drain(producer, "yes"))
+
+
+async def test_a_plain_yes_or_command_still_counts_when_only_the_encoder_is_worried() -> None:
+    import dataclasses
+
+    intents: list[DelegatedTurnIntent] = []
+    gate = _real_gate(_JudgeSure())
+    backend = _ScriptedBackend([StreamChunk(delta="I'm here."), _final()])
+    ctx = dataclasses.replace(_context(backend, gate=gate), crisis_encoder=_Worried())
+    producer = VoiceModelReplyProducer(ctx, delegation_listener=intents.append)
+
+    await _drain(producer, "read me the news every morning")
+    gate.note_spoken_turn_committed(truncated=False)
+    await _drain(producer, "yes")
+    await _drain(producer, "pause that")
+
+    assert [i.verbatim_ask for i in intents] == ["read me the news every morning", "pause that"]
+    assert not backend.called
+
+
+async def test_an_unsure_gate_leaves_a_worried_caller_to_the_model() -> None:
+    import dataclasses
+
+    backend = _ScriptedBackend(
+        [StreamChunk(delta="I've scheduled a daily check-in for you at 9."), _final()]
+    )
+    ctx = dataclasses.replace(
+        _context(backend, gate=_real_gate(_JudgeDown())), crisis_encoder=_Worried()
+    )
+    spoken = "".join(await _drain(VoiceModelReplyProducer(ctx), "every day i read the news"))
+    assert backend.called
     assert "tell me exactly what to schedule" not in spoken

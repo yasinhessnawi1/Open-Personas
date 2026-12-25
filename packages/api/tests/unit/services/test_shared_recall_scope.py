@@ -8,6 +8,7 @@ that uses none of them would prove nothing.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 from collections.abc import Iterator  # noqa: TC003 - a fixture annotation
 from pathlib import Path  # noqa: TC003 - a fixture annotation
@@ -158,3 +159,16 @@ def test_a_new_definition_replaces_the_old_one_and_nothing_else(seeded: Seeded) 
     for kind in ("episodic", "episodic_gist", "core_memory"):
         assert now[kind] == mine[kind] != set()
     assert stored(OWN) == own
+
+
+def test_a_copy_never_gets_the_chat_loop_so_no_model_reads_its_memories(
+    seeded: Seeded, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The second memory search lives in the chat loop only. A copy is refused there, and
+    what it is given instead prepares its turn with no model at all in the factory."""
+    monkeypatch.setenv("PERSONA_MEMORY_SECOND_SEARCH_ENABLED", "true")
+    factory = _factory(seeded)
+    with pytest.raises(PersonaNotFoundError):
+        asyncio.run(factory.build_conversation_loop(COPY))
+    said = factory.build_shared_turn_preparer(COPY).prepare(SECRET).instructions or ""
+    assert SECRET in said

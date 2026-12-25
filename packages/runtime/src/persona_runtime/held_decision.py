@@ -5,7 +5,13 @@ and only the last message counts. A message in distress gets a careful answer fr
 instead of a gate, so that answer takes the decision over: it is neither approved nor lost.
 
 A yes after the careful answer may be about that answer ("is someone with you?"), so it does not
-approve either. The persona first asks its own question once more (:func:`ask_again`).
+approve either. The persona first asks its own question once more (:func:`ask_again`). Any other
+reply is about the careful answer: the model answers it, and the decision lapses as it always does
+when the person talks about something else.
+
+A suggestion of the persona waits in its own ledger, not on a message, so it does not lapse. There
+the mark alone is held (:func:`hold_suggestion`), for as long as the careful talk goes on, so that
+no yes or no in it decides the suggestion.
 """
 
 from __future__ import annotations
@@ -15,7 +21,15 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from persona.schema.conversation import Conversation
 
-__all__ = ["HELD_QUESTION_KEY", "ask_again", "hold_decision"]
+__all__ = [
+    "HELD_QUESTION_KEY",
+    "ask_again",
+    "decision_waits",
+    "hold",
+    "hold_decision",
+    "hold_suggestion",
+    "is_held",
+]
 
 #: What a waiting decision is made of. The same names the gates of the loop write.
 _DECISION_KEYS = (
@@ -29,6 +43,9 @@ _DECISION_KEYS = (
 #: asked. It names the decision, never why it was held: the row must not say what a message was.
 HELD_QUESTION_KEY = "held_question"
 
+_IS_IT_ABOUT = "Is your yes about this?\n\n"
+_SUGGESTION_QUESTION = "Shall I go ahead with what I suggested?"
+
 
 def _last_said(conversation: Conversation) -> tuple[str, dict[str, str]]:
     """The text and the metadata of the persona's last message."""
@@ -39,13 +56,35 @@ def _last_said(conversation: Conversation) -> tuple[str, dict[str, str]]:
     return "", {}
 
 
-def hold_decision(conversation: Conversation) -> dict[str, str]:
+def hold(text: str, metadata: dict[str, str], *, suggestion_waits: bool = False) -> dict[str, str]:
+    """The metadata for a careful answer that follows a message with ``text`` and ``metadata``."""
+    waiting = {key: metadata[key] for key in _DECISION_KEYS if key in metadata}
+    if waiting:
+        question = metadata.get(HELD_QUESTION_KEY, text).removeprefix(_IS_IT_ABOUT)
+        return {**waiting, HELD_QUESTION_KEY: question}
+    return hold_suggestion() if suggestion_waits else {}
+
+
+def hold_decision(conversation: Conversation, *, suggestion_waits: bool = False) -> dict[str, str]:
     """The metadata for the careful answer: the decision that waits, or nothing."""
     text, metadata = _last_said(conversation)
-    waiting = {key: metadata[key] for key in _DECISION_KEYS if key in metadata}
-    if not waiting:
-        return {}
-    return {**waiting, HELD_QUESTION_KEY: metadata.get(HELD_QUESTION_KEY, text)}
+    return hold(text, metadata, suggestion_waits=suggestion_waits)
+
+
+def hold_suggestion() -> dict[str, str]:
+    """The metadata for a careful answer while only a suggestion of the persona waits."""
+    return {HELD_QUESTION_KEY: _SUGGESTION_QUESTION}
+
+
+def decision_waits(conversation: Conversation) -> bool:
+    """Whether the persona's last message asked for a decision, so a yes or no is about that."""
+    metadata = _last_said(conversation)[1]
+    return any(key in metadata for key in _DECISION_KEYS)
+
+
+def is_held(conversation: Conversation) -> bool:
+    """Whether the persona's last message was a careful answer that held a decision."""
+    return HELD_QUESTION_KEY in _last_said(conversation)[1]
 
 
 def ask_again(conversation: Conversation) -> tuple[str, dict[str, str]] | None:
@@ -58,4 +97,4 @@ def ask_again(conversation: Conversation) -> tuple[str, dict[str, str]] | None:
     if question is None:
         return None
     waiting = {key: metadata[key] for key in _DECISION_KEYS if key in metadata}
-    return f"Is your yes about this?\n\n{question}", waiting
+    return f"{_IS_IT_ABOUT}{question}", waiting

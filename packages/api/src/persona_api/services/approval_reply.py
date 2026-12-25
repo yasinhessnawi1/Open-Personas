@@ -16,7 +16,8 @@ message that asked it, never by its text. In every other case nothing is done an
 On a channel outside ``APPROVING_CHANNELS`` (email, SMS, WhatsApp) nothing is ever approved: the
 persona points to the Approvals page.
 
-A message of a person in distress is never the answer, however it begins.
+A message whose words show distress is never the answer, however it begins. The crisis encoder
+alone does not count here: it is also worried by a plain "no", which must refuse.
 
 Anything else is an ordinary message. The question stays open, on the Approvals page too, and an
 ordinary message never counts toward a refusal.
@@ -36,7 +37,7 @@ from persona.jobs.worker_presence import (
     APPROVAL_DONE_NO_LIVE_WORKER_NOTE,
     DECLINE_KEPT_NO_LIVE_WORKER_NOTE,
 )
-from persona_runtime.safety_intercept import InterceptAction, classify_user_message
+from persona_runtime.safety_intercept import classify_user_message
 from sqlalchemy import select
 
 from persona_api.approvals.resolver import ACTION_CHANGED, ResolutionOutcome
@@ -138,7 +139,7 @@ async def answer_approval(
         return None
     # "no, i can't go on" opens like an answer. A person in distress gets the model's careful
     # answer, and the question stays open.
-    if classify_user_message(reply).action is not InterceptAction.NONE:
+    if classify_user_message(reply).in_distress:
         return None
     newest = _said_last(engine, owner_id, conversation_id)
     if newest is None:

@@ -41,6 +41,13 @@ Per-spec entries are added by the close-out phase of each spec.
   A user gets at most 20 a day (`PERSONA_API_HOLOGRAM_DAILY_LIMIT`). **Upgrading:** older code
   cannot load a persona that has one, so ship this version with it switched off and turn it on
   once the voice service and the image you would roll back to have this version too.
+- **Chat can search a persona's memory a second time. Off by default.** After the first search a
+  small model reads what was found and suggests other words, and the memory of past conversations
+  is searched once more with them. The prompt holds as many memories as before. It costs one small
+  model call per message, priced with the turn; if that call fails or takes longer than
+  `PERSONA_MEMORY_SECOND_SEARCH_TIMEOUT_S` (2 seconds), the first result is used. Typed chat only,
+  while a chat has fewer than 5 earlier messages, and not together with the unified recall. Operators turn it on with
+  `PERSONA_MEMORY_SECOND_SEARCH_ENABLED=true`.
 - **Pictures can be made with OpenAI's GPT Image models through OpenRouter.** Set
   `PERSONA_IMAGEGEN_MODELS=openrouter/openai/gpt-image-2`. They are always asked for at medium
   quality, about 5 cents each, because the quality sets the price.
@@ -434,7 +441,8 @@ Per-spec entries are added by the close-out phase of each spec.
   in the chat apps and in a call, such a message could be answered only with "Want me to keep doing
   this on a schedule, or just this once?", or be read as an answer about a task. Now the persona
   answers it with its note for sensitive messages, and offers nothing after it. A decision that was
-  waiting goes on waiting, and the persona asks about it once more before a later yes counts. The
+  waiting goes on waiting, also when the answer is stopped or fails, and the persona asks about it
+  once more before a later yes counts. A plain "no" or "stop" still means just that. The
   note is also there in the last answer of a turn that used up its tool calls or corrected a refused
   tool, which had lost the person's name too, and in every step and closing summary of a longer run.
 - **Five more models on OpenRouter use tools directly** instead of writing the call as text:

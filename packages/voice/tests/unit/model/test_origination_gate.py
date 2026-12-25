@@ -345,3 +345,62 @@ async def test_holding_with_nothing_armed_arms_nothing() -> None:
     gate.hold_in_distress()
     gate.note_spoken_turn_committed(truncated=False)
     assert (await gate.on_user_turn("yes")).spoken is None
+
+
+async def test_only_a_held_proposal_gets_a_new_window_when_a_turn_is_spoken() -> None:
+    gate, _, _, clock = _gate()
+    await gate.on_user_turn("brief me every morning")
+    gate.note_spoken_turn_committed(truncated=False)
+    clock.advance(80)
+    gate.note_spoken_turn_committed(truncated=False)  # not held
+    clock.advance(80)
+    assert (await gate.on_user_turn("yes")).spoken is None
+
+
+async def test_the_window_of_a_held_proposal_starts_anew_when_it_is_held() -> None:
+    gate, _, _, clock = _gate()
+    await gate.on_user_turn("brief me every morning")
+    gate.note_spoken_turn_committed(truncated=False)
+    clock.advance(80)
+    gate.hold_in_distress()
+    clock.advance(80)  # nothing was spoken in between
+    assert "Is your yes about this?" in ((await gate.on_user_turn("yes")).spoken or "")
+
+
+async def test_a_held_proposal_keeps_its_spent_amendment_round() -> None:
+    gate, _, _, _ = _gate(amended=_draft("brief me on the weather too"), max_rounds=1)
+    await gate.on_user_turn("brief me every morning")
+    gate.note_spoken_turn_committed(truncated=False)
+    await gate.on_user_turn("also include the weather")  # the one round
+    gate.note_spoken_turn_committed(truncated=False)
+    gate.hold_in_distress()
+    gate.note_spoken_turn_committed(truncated=False)
+    await gate.on_user_turn("yes")
+    gate.note_spoken_turn_committed(truncated=False)
+
+    assert "chat" in ((await gate.on_user_turn("and the calendar")).spoken or "").lower()
+
+
+async def test_only_if_sure_drops_the_question_and_keeps_the_rest() -> None:
+    unsure, _, _, _ = _gate(verdict=RuntimeError("the judge is down"))
+    assert (await unsure.on_user_turn("brief me every morning")).owns_turn
+    assert not (await unsure.on_user_turn("brief me every morning", only_if_sure=True)).owns_turn
+
+    gate, _, _, _ = _gate()
+    assert (await gate.on_user_turn("pause that", only_if_sure=True)).verbatim_ask == "pause that"
+    assert (await gate.on_user_turn("brief me every morning", only_if_sure=True)).owns_turn
+    gate.note_spoken_turn_committed(truncated=False)
+    assert (await gate.on_user_turn("yes", only_if_sure=True)).confirmed_draft is not None
+
+
+async def test_a_reply_to_the_careful_words_is_no_change_to_the_held_proposal() -> None:
+    gate, judge, amendment, _ = _gate(amended=_draft("something else"))
+    await gate.on_user_turn("brief me every morning")
+    gate.note_spoken_turn_committed(truncated=False)
+    gate.hold_in_distress()
+    gate.note_spoken_turn_committed(truncated=False)
+    judge._judgment = RuntimeError("the judge is down")  # noqa: SLF001
+
+    assert not (await gate.on_user_turn("no, every morning is the worst")).owns_turn
+    assert amendment.calls == 0
+    assert not (await gate.on_user_turn("yes")).owns_turn  # it lapsed
