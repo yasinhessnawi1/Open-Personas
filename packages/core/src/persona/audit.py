@@ -107,6 +107,9 @@ class AuditAction(StrEnum):
     # that a write. The new value needs no migration -- ``store_audit_events.action`` is plain
     # TEXT with no CHECK constraint, which is how the skill and voice actions above arrived.
     REPAIR = "repair"
+    # R9-390: the owner took a fact or view out of the persona's text, so it is no longer
+    # current. Nothing is deleted. Plain TEXT in the database too, so no migration.
+    RETIRE = "retire"
 
 
 class AuditEvent(BaseModel):

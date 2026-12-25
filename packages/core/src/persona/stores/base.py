@@ -42,6 +42,7 @@ from persona.stores.versioning import (
     link_supersedes,
     plan_raced_resolution,
     plan_relink,
+    retired_version,
     validate_chain,
 )
 
@@ -185,6 +186,63 @@ class TypedStore:
             logical_ids=[c.provenance.logical_id for c in prepared if c.provenance is not None],
         )
 
+    def replace_versions(
+        self,
+        persona_id: str,
+        *,
+        existing: list[PersonaChunk],
+        writes: Sequence[PersonaChunk],
+        retire: Sequence[PersonaChunk],
+        source: WriteSource,
+        written_by: str | None = None,
+        reason: str | None = None,
+        force: bool = False,
+    ) -> None:
+        """Append ``writes`` and retire ``retire``, all or nothing, once (R9-390).
+
+        For a caller that decided both from one read of the store, ``existing``. Retiring makes a
+        current version stop being current with nothing in its place: its row and its history
+        stay, nothing is embedded, and a later write or rollback to the chain revives it.
+
+        Raises:
+            ChainConflictError: Another writer moved one of these chains since ``existing`` was
+                read. Nothing landed. The caller reads and decides again; it is not retried
+                here, because the decision itself is what went stale.
+        """
+        if not writes and not retire:
+            return
+        evaluate_write_policy(
+            policy=self._POLICY,
+            source=source,
+            force=force,
+            chunks=[*writes, *retire],
+            reason=reason,
+            store_kind=self.STORE_KIND,
+            persona_id=persona_id,
+        )
+        prepared = self._append_versions(
+            persona_id,
+            list(writes),
+            existing=existing,
+            source=source,
+            written_by=written_by,
+            reason=reason,
+            retire=retire,
+        )
+        for action, chunks in ((AuditAction.WRITE, prepared), (AuditAction.RETIRE, list(retire))):
+            if chunks:
+                self._emit_audit(
+                    persona_id=persona_id,
+                    action=action,
+                    source=source,
+                    written_by=written_by,
+                    reason=reason,
+                    chunk_ids=[c.id for c in chunks],
+                    logical_ids=[
+                        c.provenance.logical_id for c in chunks if c.provenance is not None
+                    ],
+                )
+
     def _read_chains(self, persona_id: str, chunks: list[PersonaChunk]) -> list[PersonaChunk]:
         """Every version of the chains ``chunks`` belong to, for the versioned append.
 
@@ -271,6 +329,7 @@ class TypedStore:
         written_by: str | None,
         reason: str | None,
         requires: Sequence[str] = (),
+        retire: Sequence[PersonaChunk] = (),
     ) -> list[PersonaChunk]:
         """Commit ``chunks`` as new versions, in one transport call, and return what was written.
 
@@ -332,6 +391,9 @@ class TypedStore:
             for c in supersede_updates
             if c.id in on_disk and c.provenance is not None and c.provenance.superseded_by
         }
+        # A retired version is its own successor. It goes through the same guarded move, so it is
+        # refused if another writer touched the chain since it was read.
+        moved.update({c.id: (c.provenance.version, c.id) for c in retire if c.provenance})
         guard: dict[str, Any] = {}
         if moved:
             guard["supersedes"] = moved
@@ -410,7 +472,8 @@ class TypedStore:
                         )
                     }
                 )
-            head = current_version(existing, logical_id)
+            # A retired chain has no head, and the version that ended it is what this follows.
+            head = current_version(existing, logical_id) or retired_version(existing, logical_id)
             if head is not None:
                 supersedes = link_supersedes(head, prepared.id)
         return prepared, supersedes
