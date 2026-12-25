@@ -6,6 +6,7 @@
   "outputDirectory": ".next",
   "regions": ["fra1"],
   "github": { "silent": true },
+  "git": { "deploymentEnabled": { "feat/**": false, "fix/**": false } },
   "headers": [
     {
       "source": "/(.*)",
