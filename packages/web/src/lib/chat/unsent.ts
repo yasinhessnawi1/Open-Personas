@@ -105,3 +105,20 @@ export function stillUnsent(
     return unsent ? [{ ...m, unsent }] : [];
   });
 }
+
+/**
+ * The words of the messages the server has not accepted, as far as this page
+ * knows: unsent ones, and one whose answer has not begun.
+ */
+export function wordsNotAccepted(shown: readonly ChatMessageView[]): string[] {
+  return shown.flatMap((m, i) => {
+    if (m.role !== "user") return [];
+    const reply = shown[i + 1];
+    const opening =
+      isOwnId(m.id) &&
+      reply?.streaming &&
+      !reply.content &&
+      !reply.events?.length;
+    return m.unsent || opening ? [m.content] : [];
+  });
+}

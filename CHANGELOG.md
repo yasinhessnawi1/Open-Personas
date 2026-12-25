@@ -531,6 +531,11 @@ Per-spec entries are added by the close-out phase of each spec.
 - **The Back button shows the whole conversation (R9-437).** Going back to a chat from another
   page could show it without its latest messages, as if they were lost, and Retry on the old
   last answer was refused. A chat now reads the saved messages once when it opens.
+- **What you type in a chat survives a page that loads anew (R9-432).** Coming back to the
+  window before the network was up made the browser load the page again, and a half-written
+  message was gone. The app now waits until you are online. The text in the message box is
+  kept for each conversation in this browser tab until the message is sent, you sign out or
+  you delete the conversation. Pictures and documents still have to be attached again.
 - **A voice graph query that fails after its turn dropped it still says why (R9-324).** On a
   voice call the graph query runs beside the turn's store read and is dropped if it is not
   ready in time. A query already running when it was dropped, and that then failed, was

@@ -23,6 +23,7 @@
  * - `sidebar.changed` — the generic cross-device ping from the mutation routes
  *   (persona/conversation create+delete, schedule create).
  * - `resync` — the channel could not replay; refetch everything.
+ * - back online: a refresh that fell due while offline was left out (R9-432).
  * - window focus — the fail-soft floor: with the channel down, a returning tab
  *   still catches up on focus (never broken, never spinning).
  *
@@ -65,7 +66,11 @@ export function MeLiveRefresh() {
   useEffect(() => {
     const onFocus = () => refresh();
     window.addEventListener("focus", onFocus);
-    return () => window.removeEventListener("focus", onFocus);
+    window.addEventListener("online", onFocus);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("online", onFocus);
+    };
   }, [refresh]);
 
   return null;

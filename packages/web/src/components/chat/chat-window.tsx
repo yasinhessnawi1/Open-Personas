@@ -27,6 +27,7 @@ import type { Hologram } from "@/lib/hologram/figure";
 import { useChat } from "@/lib/hooks/use-chat";
 import { notifyConversationFilesChanged } from "@/lib/hooks/use-conversation-artifacts";
 import { useConversationDocuments } from "@/lib/hooks/use-conversation-documents";
+import { useDraft } from "@/lib/hooks/use-draft";
 import { useTurnIntoFile } from "@/lib/hooks/use-turn-into-file";
 import type { DocumentRef } from "@/lib/upload";
 import { cn } from "@/lib/utils";
@@ -175,7 +176,8 @@ export function ChatWindow({
   }, [streaming, reload]);
   useMeEvent("message.delivered", onMessageDelivered);
   useMeEvent("resync", onResync);
-  const [input, setInput] = useState("");
+  // R9-432: what is typed survives a page that loads anew.
+  const [input, setInput] = useDraft(conversationId, messages);
   const [sendError, setSendError] = useState<ApiError | null>(null);
   // Spec 35: documents attached for the NEXT message (so they ride that turn's
   // bubble as chips). Distinct from `documents` (the conversation's full doc

@@ -10,6 +10,7 @@ import {
   loadCachedImage,
   peekCachedImage,
 } from "@/lib/authed-image-cache";
+import { keepDraft, keptDraft } from "@/lib/chat/drafts";
 
 const clerkSignOut = vi.fn();
 vi.mock("@clerk/nextjs", () => ({
@@ -38,5 +39,14 @@ describe("useAccount (cloud) sign out", () => {
     expect(peekCachedImage(key)).toBeNull();
     expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:portrait");
     expect(clerkSignOut).toHaveBeenCalled();
+  });
+
+  it("forgets what was typed in a chat and not sent (R9-432)", () => {
+    keepDraft("c1", { text: "a diary", waiting: [] });
+    // Before the session ends: signing out may leave the page at once.
+    clerkSignOut.mockImplementation(() => expect(keptDraft("c1")).toBeNull());
+    const { result } = renderHook(() => useAccount());
+    result.current.signOut?.();
+    expect(clerkSignOut).toHaveBeenCalledOnce();
   });
 });

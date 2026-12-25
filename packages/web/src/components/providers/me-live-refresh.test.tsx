@@ -104,3 +104,25 @@ describe("MeLiveRefresh (R9-012)", () => {
     expect(refresh).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("MeLiveRefresh without a network (R9-432)", () => {
+  const online = vi.spyOn(window.navigator, "onLine", "get");
+  afterEach(() => online.mockReset());
+
+  it("leaves the page alone on focus, and refreshes when it is back", () => {
+    online.mockReturnValue(false);
+    render(<MeLiveRefresh />);
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+      vi.advanceTimersByTime(SIDEBAR_REFRESH_DEBOUNCE_MS);
+    });
+    expect(refresh).not.toHaveBeenCalled();
+
+    online.mockReturnValue(true);
+    act(() => {
+      window.dispatchEvent(new Event("online"));
+      vi.advanceTimersByTime(SIDEBAR_REFRESH_DEBOUNCE_MS);
+    });
+    expect(refresh).toHaveBeenCalledTimes(1);
+  });
+});

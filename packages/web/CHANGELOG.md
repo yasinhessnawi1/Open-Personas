@@ -61,6 +61,10 @@ mirrors only the `persona-web`-touching surface.
   own sentence through `readRefusal` (`lib/api/refusal.ts`), with a link to billing on a 402.
 - **The Back button shows the whole conversation (R9-437)**: `useChat` reads the saved messages
   once when it opens and no turn is running. A message sent in the meantime wins.
+- **What is typed in a chat survives (R9-432)**: `useDraft` keeps the message box per
+  conversation in sessionStorage, with sent messages the server has not accepted
+  (`lib/chat/drafts.ts`). `useDebouncedSidebarRefresh` does nothing while the browser is
+  offline, and `MeLiveRefresh` refreshes on `online`.
 
 ---
 
