@@ -2388,8 +2388,8 @@ class ConversationLoop:
         """Ask OpenRouter once for the real cost of the call a stop cut off (TC0).
 
         An answer replaces the estimate in :meth:`price_turn_so_far`; without one the
-        estimate stays and the question can be asked again. A call that wrote nothing and
-        cost nothing used nothing.
+        estimate stays and the question can be asked again. A call that wrote no text and
+        cost nothing used nothing, so it is dropped.
         """
         call = self._open_call
         if call is None or not self.stopped_call_cost_unknown:
@@ -2400,7 +2400,8 @@ class ConversationLoop:
             return
         if cost > 0 or outcome.text:
             outcome.usage = _estimated_usage(call).model_copy(update={"cost_usd": cost})
-        outcome.generation_id = None
+        else:
+            self._open_call = None
 
     def _stopped_call_round(self) -> PricedRound | None:
         """The answer call a stop cut off, as a round to price; ``None`` if it does not count.

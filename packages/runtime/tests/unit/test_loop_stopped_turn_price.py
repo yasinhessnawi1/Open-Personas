@@ -520,6 +520,21 @@ async def test_a_call_that_wrote_nothing_pays_only_what_openrouter_reports(
     assert not loop.stopped_call_cost_unknown
 
 
+async def test_a_tool_call_that_cost_nothing_adds_nothing_to_the_finished_call() -> None:
+    model = _Routed([_CALL, _CALL], [0.0], hold=(1, 2), usd=(0.001, 0.005))
+    loop = _loop(model)
+    estimate = await _stop(loop, model.held)
+    [first] = model.reported
+    assert first.cost_usd is not None
+    assert estimate is not None
+    assert estimate > first.cost_usd * 100
+
+    await loop.ask_stopped_call_cost()
+    loop.price_turn_so_far()
+    assert loop.last_turn_cost_cents == pytest.approx(first.cost_usd * 100)
+    assert not loop.stopped_call_cost_unknown
+
+
 async def test_the_model_that_served_the_call_is_asked() -> None:
     first = _Routed([[]], [9.0], model="vendor/other")
     second = _Routed([["The answer is"]], [0.02], hold=(0, 1))
