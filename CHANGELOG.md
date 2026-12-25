@@ -473,6 +473,9 @@ Per-spec entries are added by the close-out phase of each spec.
   that switched event triggers on: when such a turn needed a second step, an answer or an
   approval, the task was finished for good and the next event did nothing. It now waits for
   the next event.
+- **The bell says why a watched event was dropped.** When your daily credit limit stopped
+  a persona from reacting to an event, the bell only said that your persona had an update.
+  It now says what happened and when it can act again.
 - **An approved action runs once, however long its result is (R9-417).** What a tool
   answered went whole into the task's notes, which hold a limited amount. An answer of a
   few thousand words did not fit, so nothing recorded that the action had run: the

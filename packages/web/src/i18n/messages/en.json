@@ -1366,6 +1366,9 @@
       "executor_missing": "A reminder was paused because its persona is no longer available",
       "taskPaused": "A reminder was paused because its schedule was removed"
     },
+    "event_trigger": {
+      "dropped": "Something your persona watches for happened, but it couldn't act: your daily credit limit was reached. It can act again the next day."
+    },
     "credits": {
       "paused": "Reminders and tasks are paused: you're out of credits. Add credits and they carry on by themselves."
     },
