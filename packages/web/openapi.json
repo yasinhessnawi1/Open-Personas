@@ -1924,6 +1924,26 @@
         }
       }
     },
+    "/v1/me/usage/month": {
+      "get": {
+        "tags": ["me"],
+        "summary": "Get Month Usage",
+        "description": "What the caller spent in their current month, by source (R9-094).\n\nEvery charge since the month began counts, where ``/v1/me/usage/ledger`` returns the\nnewest rows only. Self-hosted meters nothing: the month comes back empty, without a\nquery.",
+        "operationId": "get_month_usage_v1_me_usage_month_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MonthUsageResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/me/nav-counts": {
       "get": {
         "tags": ["me"],
@@ -9062,6 +9082,96 @@
         "required": ["models", "source", "stale"],
         "title": "ModelsResponse",
         "description": "``GET /v1/models`` response envelope.\n\nAttributes:\n    models: The filtered, ordered entries for the requested ``scope``.\n    source: Always ``\"openrouter\"`` \u2014 the sole catalog source today.\n    stale: ``True`` when the catalog could not be fetched (fail-open \u2014\n        ``models`` is then empty/partial, never a 500)."
+      },
+      "MonthSpend": {
+        "properties": {
+          "source": {
+            "type": "string",
+            "title": "Source"
+          },
+          "credits": {
+            "type": "integer",
+            "title": "Credits"
+          },
+          "events": {
+            "type": "integer",
+            "title": "Events"
+          },
+          "cost_cents": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost Cents"
+          },
+          "cost_basis": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost Basis"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["source", "credits", "events"],
+        "title": "MonthSpend",
+        "description": "What one source cost in the month: a chat, a routine's steps, a voice call (R9-094).\n\n* ``source`` is the ledger reason without its price basis, such as ``\"chat_turn\"``.\n* ``credits`` is what was spent. A refund has a source of its own and is below zero.\n* ``cost_cents`` is what the providers charged; ``None`` when no row recorded it.\n* ``cost_basis`` is how it was priced, or ``\"mixed\"`` when that differs between rows."
+      },
+      "MonthUsageResponse": {
+        "properties": {
+          "month_start": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Month Start"
+          },
+          "month_end": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Month End"
+          },
+          "month_credits": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Month Credits"
+          },
+          "spent": {
+            "items": {
+              "$ref": "#/components/schemas/MonthSpend"
+            },
+            "type": "array",
+            "title": "Spent"
+          },
+          "background_used": {
+            "type": "integer",
+            "title": "Background Used"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "month_start",
+          "month_end",
+          "month_credits",
+          "spent",
+          "background_used"
+        ],
+        "title": "MonthUsageResponse",
+        "description": "The caller's current month: what was spent, by source, and on background work (R9-094).\n\nThe month runs from ``month_start`` up to ``month_end``: the calendar month in UTC on\nFree, the monthly return of the day the paid period began on a plan. ``month_credits`` is\nwhat the plan includes for a month, and ``None`` where nothing is metered (self-hosted).\n``background_used`` is the part of ``spent`` that went to work nobody asked for at that\nmoment: routines, memory, and personas that speak first."
       },
       "MorningDigest": {
         "properties": {

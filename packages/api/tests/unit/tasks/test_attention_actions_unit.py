@@ -642,9 +642,12 @@ def test_retry_of_a_task_whose_persona_is_gone_is_refused_with_the_sentence(
     assert store.list_for_owner(_OWNER) == []  # no successor was created
 
 
-def test_retry_dispatches_the_successor_through_the_shared_seam(engine: Engine) -> None:
+@pytest.mark.parametrize("kind", list(TaskKind))
+def test_retry_dispatches_the_successor_through_the_shared_seam(
+    engine: Engine, kind: TaskKind
+) -> None:
     store = TaskStore(engine)
-    _task(store, "t1", kind=TaskKind.AD_HOC)
+    _task(store, "t1", kind=kind)
     store.fail(_OWNER, "t1", now=_NOW)
     queue = _NoQueueResume()
     outcome = task_control_service.retry_task(
@@ -657,7 +660,7 @@ def test_retry_dispatches_the_successor_through_the_shared_seam(engine: Engine) 
     assert outcome.changed is True
     assert outcome.successor is not None
     assert outcome.successor.state is TaskState.ACTIVE
-    assert outcome.successor.kind is TaskKind.AD_HOC
+    assert outcome.successor.kind is TaskKind.AD_HOC  # one run the person asked for (R9-094)
     assert queue.resumed == [f"task:{outcome.successor.id}:after:init"]
 
 

@@ -51,10 +51,11 @@ from persona.initiative import address_user
 from persona.initiative.envelope import EnvelopeAction
 from persona.logging import get_logger
 from persona.schedules import MissedFirePolicy, RecurrenceRule, Schedule
-from persona.tasks import Contract, Task, TaskState, WaitKind
+from persona.tasks import Contract, Task, TaskKind, TaskState, WaitKind
 
 from persona_api.approvals.cadence import MessagePriority
 from persona_api.schedules.reschedule import propose_reschedule
+from persona_api.services.background_limit import PERSONA_STARTED_PREFIX
 from persona_api.tasks.scheduled_fire import TASK_SCHEDULED_FIRE_JOB_TYPE
 
 if TYPE_CHECKING:
@@ -82,7 +83,7 @@ _log = get_logger("api.initiative.delivery")
 
 def implicit_task_id(notice_id: str) -> str:
     """The deterministic implicit-task id — one notice, one task (replay-safe)."""
-    return f"itask_{notice_id}"
+    return f"{PERSONA_STARTED_PREFIX}{notice_id}"
 
 
 def _implicit_schedule_id(notice_id: str) -> str:
@@ -211,7 +212,8 @@ class InitiativeDeliveryExecutor:
                 _log.warning("delivery for an unknown notice; skipping id={nid}", nid=notice_id)
                 return False
             if action is EnvelopeAction.ACT:
-                return self._create_implicit_task(owner_id, notice)
+                # The persona starts this by itself, so it is background work.
+                return self._create_implicit_task(owner_id, notice, kind=TaskKind.STANDING)
             if notice.candidate.schedule_change is not None:
                 return self._propose_via_a8_door(owner_id, notice)
             return await self._send_proposal(owner_id, notice)
@@ -219,7 +221,7 @@ class InitiativeDeliveryExecutor:
             _log.warning("initiative delivery failed; notice stays held (fail-soft)")
             return False
 
-    def _create_implicit_task(self, owner_id: str, notice: NoticeRecord) -> bool:
+    def _create_implicit_task(self, owner_id: str, notice: NoticeRecord, *, kind: TaskKind) -> bool:
         """Task + run-once-NOW schedule, deterministic ids, replay-convergent."""
         candidate = notice.candidate
         task_id = implicit_task_id(notice.id)
@@ -251,6 +253,7 @@ class InitiativeDeliveryExecutor:
             owner_id=owner_id,
             persona_id=notice.persona_id,  # the ARBITRATED voicer works it (A5-D-6)
             contract=_build_contract(candidate),
+            kind=kind,
             schedule_id=schedule_id,
             state=TaskState.WAITING,  # dormant until the first (only) fire resumes it
             wait_kind=WaitKind.UNTIL_TIME,
@@ -282,7 +285,8 @@ class InitiativeDeliveryExecutor:
                 return False
             change = notice.candidate.schedule_change
             if change is None:
-                return self._create_implicit_task(owner_id, notice)
+                # The person said yes, so it is work they asked for.
+                return self._create_implicit_task(owner_id, notice, kind=TaskKind.AD_HOC)
             return self._apply_confirmed_reschedule(owner_id, notice)
         except Exception:  # noqa: BLE001 — a failed apply is a no-op, never a crash
             _log.warning("confirmed-proposal execution failed (fail-soft)")

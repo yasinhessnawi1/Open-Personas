@@ -61,6 +61,7 @@ from persona.tasks import (
     Revived,
     ScheduledFire,
     SpendKind,
+    TaskKind,
     TaskState,
     UserReply,
     WaitKind,
@@ -86,7 +87,13 @@ from persona_runtime.legs import (
     render_milestone_summary,
 )
 
+from persona_api.schedules.store import ScheduleStore
 from persona_api.services import run_record
+from persona_api.services.background_limit import (
+    BACKGROUND_STEP_REASON,
+    STEP_REASON,
+    is_background_step,
+)
 from persona_api.services.llm_usage_collector import collect_llm_usage
 from persona_api.services.user_facing_errors import owner_on_free_plan, user_facing_error_message
 from persona_api.tasks.drain import LegDrainSignal
@@ -814,11 +821,32 @@ class TaskLegHandler:
             if credits_policy is not None and rls_engine is not None
             else None
         )
+        # Whether a task repeats is read off its schedule, which an edit changes.
+        self._schedules = ScheduleStore(rls_engine) if rls_engine is not None else None
 
     def _billing_enabled(self) -> bool:
         return self._credits_policy is not None and self._rls_engine is not None
 
-    async def _bill_leg(self, owner: str, task_id: str, seq: int, cost: _LegCost) -> None:
+    def _ledger_reason(self, task: Task, trigger: ResumeTrigger) -> str:
+        """Which ledger reason this step is booked under: asked for, or background work.
+
+        A schedule that cannot be read never costs the charge: the step is then booked by
+        the kind the task was made with.
+        """
+        try:
+            background = is_background_step(task, trigger, schedules=self._schedules)
+        except Exception as exc:  # noqa: BLE001 - naming the charge must not lose it
+            _log.warning(
+                "could not tell whether a step is background work task_id={tid}: {err}",
+                tid=task.id,
+                err=str(exc),
+            )
+            background = task.kind is TaskKind.STANDING
+        return BACKGROUND_STEP_REASON if background else STEP_REASON
+
+    async def _bill_leg(
+        self, owner: str, task: Task, trigger: ResumeTrigger, seq: int, cost: _LegCost
+    ) -> None:
         """Owner-bill a committed leg's real cost, CAS-ridden idempotent (Spec M3, T4b, D-M3-R5).
 
         Called ONLY when the leg's checkpoint CAS-append committed (disposition
@@ -862,15 +890,15 @@ class TaskLegHandler:
                 rls_engine=self._rls_engine,
                 user_id=owner,
                 amount=charge,
-                reason=f"task_leg:{effective_basis}",
-                billing_key=f"{task_id}:leg:{seq}",
+                reason=f"{self._ledger_reason(task, trigger)}:{effective_basis}",
+                billing_key=f"{task.id}:leg:{seq}",
                 cost_cents=cost_cents,
                 cost_basis=effective_basis,
             )
         except Exception as exc:  # noqa: BLE001 — billing must never fail a committed leg
             _log.warning(
                 "task-leg owner-billing failed (fail-soft) task_id={tid} seq={seq}: {err}",
-                tid=task_id,
+                tid=task.id,
                 seq=seq,
                 err=str(exc),
             )
@@ -1166,7 +1194,7 @@ class TaskLegHandler:
             LegDisposition.COMPLETED,
             LegDisposition.WAITING_USER,
         ):
-            await self._bill_leg(owner, payload.task_id, seq, cost)
+            await self._bill_leg(owner, task, payload.trigger, seq, cost)
         # Spec A2 (T10, D-A2-4): what the persona will REMEMBER of this leg. At the same
         # boundary as the spend accounting and before the continuation, because a FAILED
         # outcome raises out of ``apply`` and a failure the persona cannot recall is the one

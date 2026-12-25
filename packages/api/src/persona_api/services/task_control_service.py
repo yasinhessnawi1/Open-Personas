@@ -550,7 +550,7 @@ def retry_task(
     """Run a finished task again as a NEW task with the same contract (Spec W1, T6).
 
     A FAILED (or cancelled) task is terminal by the state machine; the honest retry is a
-    fresh task of the same kind and contract, dispatched through the ONE dispatch
+    fresh task with the same contract, dispatched through the ONE dispatch
     composition the one-off door uses (``work_dispatch_service.dispatch_task``), so it gets
     its own runs, checkpoints and budget, and a persona deleted since the failure is refused
     with a sentence before anything is written. The old task stays as the record.
@@ -559,7 +559,7 @@ def retry_task(
     import uuid
 
     from persona.tasks import Task as TaskEntity
-    from persona.tasks import is_terminal
+    from persona.tasks import TaskKind, is_terminal
 
     from persona_api.services.work_dispatch_service import PERSONA_GONE_MESSAGE, dispatch_task
 
@@ -576,7 +576,9 @@ def retry_task(
         owner_id=owner_id,
         persona_id=task.persona_id,
         contract=task.contract,
-        kind=task.kind,
+        # The person asks for this one run, also when the task that failed was a routine: the
+        # schedule stays with the old task (R9-094).
+        kind=TaskKind.AD_HOC,
         conversation_id=task.conversation_id,
         created_at=now,
         updated_at=now,

@@ -8,10 +8,10 @@ import { creditShare } from "@/lib/usage-surfaces";
 /**
  * Spec M3 — all-surface usage breakdown.
  *
- * Renders the `GET /v1/me/usage/ledger` ledger folded by surface: one row per
- * surface with the credits charged, a proportional spend bar (its share of the
- * period's total — the card's one signature element), the event count, and the
- * cost provenance + summed provider cost. A bold total closes the list.
+ * Renders what was spent, folded by surface: one row per surface with the
+ * amount, a proportional spend bar (its share of the total, the card's one signature
+ * element), the event count, and the cost provenance + summed provider cost. A bold
+ * total closes the list.
  *
  * Pure presentational, following the `<LowBalanceWarningCard>` precedent:
  * strings + number formatting are pre-resolved by the (server) settings page,
@@ -24,7 +24,7 @@ export interface UsageBreakdownCopy {
   readonly basis: (basis: string | null) => string;
   /** Localised, pluralised event count, e.g. `3 → "3 events"`. */
   readonly events: (count: number) => string;
-  /** Format a credits amount (locale-pinned integer). */
+  /** Format an amount given in credits: dollars where they are bought, else a number. */
   readonly credits: (amount: number) => string;
   /** Format a provider cost, given cents. */
   readonly cost: (cents: number) => string;

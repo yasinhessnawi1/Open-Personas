@@ -6,6 +6,8 @@ impls, and the public-no-auth safety guard.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 import pytest
 from persona_api.config import APIConfig, Edition
 from persona_api.editions import (
@@ -75,6 +77,14 @@ def test_unlimited_credits_policy_is_a_noop() -> None:
     assert policy.refund(rls_engine=eng, user_id="x", amount=1000, reason="t") > 0  # type: ignore[arg-type]
     assert policy.list_usage(rls_engine=eng, user_id="x", limit=10, offset=0) == []  # type: ignore[arg-type]
     assert policy.list_turn_usage(rls_engine=eng, limit=10, offset=0) == []  # type: ignore[arg-type]
+    # Nothing is metered, so nothing was spent and there is no amount to compare it with.
+    month = policy.month_usage(
+        rls_engine=eng,  # type: ignore[arg-type]
+        user_id="x",
+        now=datetime(2026, 12, 25, 12, 0, tzinfo=UTC),
+    )
+    assert (month.month_credits, month.spent, month.background_used) == (None, (), 0)
+    assert month.month.start == datetime(2026, 12, 1, tzinfo=UTC)
 
 
 @pytest.mark.parametrize(

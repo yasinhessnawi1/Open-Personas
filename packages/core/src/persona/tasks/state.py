@@ -30,10 +30,11 @@ __all__ = [
 class TaskKind(StrEnum):
     """What kind of work a task is (Spec W1, D-W1-2).
 
-    ``STANDING`` is the A4/A8 shape: a contract the user confirmed, usually with a
-    schedule or an event trigger behind it. ``AD_HOC`` is a one-off "just run this"
-    dispatch: the same entity with a degenerate contract, so a bare run belongs to a task
-    and is reachable from the work list (D-W1-1). The kind never changes after create.
+    ``STANDING`` goes on by itself: a routine, an event watch, or work a persona started
+    on its own. ``AD_HOC`` is one piece of work the person asked for: a "just run this"
+    dispatch, a one-time booking, or a suggestion they said yes to. A bare run belongs to a
+    task too, so it is reachable from the work list (D-W1-1). The kind never changes after
+    create, also not when a one-time booking is edited into a routine.
     """
 
     STANDING = "standing"

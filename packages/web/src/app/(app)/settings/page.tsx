@@ -16,6 +16,8 @@ import { usdFromCredits } from "@/lib/money";
 import {
   aggregateBySurface,
   type LedgerEntry,
+  ledgerRow,
+  monthRow,
   type SurfaceKey,
   totalsOf,
 } from "@/lib/usage-surfaces";
@@ -35,6 +37,9 @@ import {
  * and carries no spending hint. Metered is decided by the EDITION the build selected
  * (`@/auth/server`), not by whether Stripe billing is configured: a cloud install with
  * billing off still meters, and its balance is still money.
+ *
+ * R9-094: on a metered install Usage shows the whole month, in dollars, from
+ * `/v1/me/usage/month`. Self-hosted keeps the ledger view it had.
  *
  * Spec M5 (T6) — ADDITIVE ONLY. Both credit warnings on this page used to state
  * the problem and stop (§1c.2, §1c.3): a user was told they were running out, or
@@ -65,28 +70,39 @@ export default async function SettingsPage() {
   // see conversation-list.tsx / R9-044.
   const format = await getFormatter();
   const api = await serverApi();
-  const [user, credits, usage, ledger] = await Promise.all([
+  // Community is unmetered and reports a sentinel balance: never show it as money.
+  const metered = EDITION !== "community";
+  const [user, credits, usage, month, ledger] = await Promise.all([
     currentUser(),
     api.GET("/v1/me/credits").then(unwrap),
     api.GET("/v1/me/usage").then(unwrap),
-    // Spec M3 — the ALL-surface ledger. Additive + fail-soft: a ledger error (or
-    // the community edition's empty list) degrades to an empty breakdown, never a
-    // crashed settings page (keeps the DO-NOT-TOUCH credits/usage plumbing intact).
-    api
-      .GET("/v1/me/usage/ledger")
-      .then(unwrap)
-      .catch(() => [] as LedgerEntry[]),
+    // R9-094: where money is spent, the whole month. Null when it could not be read;
+    // the card then says so, since the newest charges alone would look like a month.
+    metered
+      ? api
+          .GET("/v1/me/usage/month")
+          .then(unwrap)
+          .catch(() => null)
+      : null,
+    // Spec M3: the ALL-surface ledger, for the self-hosted view. Fail-soft: an error
+    // (or its empty list) degrades to an empty breakdown, never a crashed page.
+    metered
+      ? ([] as LedgerEntry[])
+      : api
+          .GET("/v1/me/usage/ledger")
+          .then(unwrap)
+          .catch(() => [] as LedgerEntry[]),
   ]);
-  // Community is unmetered and reports a sentinel balance: never show it as money.
-  const metered = EDITION !== "community";
 
   const email = user?.primaryEmailAddress?.emailAddress ?? "";
   const name =
     [user?.firstName, user?.lastName].filter(Boolean).join(" ") || email;
   const exhausted = credits.balance === 0;
 
-  // Spec M3 — fold the raw ledger into an ordered per-surface breakdown.
-  const surfaceGroups = aggregateBySurface(ledger);
+  // Fold what was spent into an ordered per-surface breakdown.
+  const surfaceGroups = aggregateBySurface(
+    metered ? (month?.spent.map(monthRow) ?? []) : ledger.map(ledgerRow),
+  );
   const ledgerTotals = totalsOf(surfaceGroups);
   const surfaceNames: Record<SurfaceKey, string> = {
     chat: t("surfaceChat"),
@@ -95,6 +111,8 @@ export default async function SettingsPage() {
     voice: t("surfaceVoice"),
     agentic: t("surfaceAgentic"),
     task: t("surfaceTask"),
+    files: t("surfaceFiles"),
+    messages: t("surfaceMessages"),
     background: t("surfaceBackground"),
     sandbox: t("surfaceSandbox"),
     other: t("surfaceOther"),
@@ -113,12 +131,21 @@ export default async function SettingsPage() {
     basis: (basis: string | null) =>
       basis == null ? t("basisNone") : (basisNames[basis] ?? basis),
     events: (count: number) => t("eventCount", { count }),
-    credits: (amount: number) => format.number(amount),
+    credits: (amount: number) =>
+      metered ? usdFromCredits(amount) : format.number(amount),
     cost: (cents: number) => `$${(cents / 100).toFixed(4)}`,
-    creditsLabel: t("colCredits"),
+    creditsLabel: metered ? t("colSpent") : t("colCredits"),
     costLabel: t("colProviderCost"),
     totalLabel: t("usageTotal"),
   };
+  const monthFailed = metered && month === null;
+  // The month turns at a moment in UTC, so its days are named in UTC.
+  const day = (at: string) =>
+    format.dateTime(new Date(at), {
+      month: "long",
+      day: "numeric",
+      timeZone: "UTC",
+    });
 
   return (
     <PageBody>
@@ -277,9 +304,39 @@ export default async function SettingsPage() {
               {t("usage")}
             </h2>
 
-            {/* Spec M3 — the ALL-surface breakdown (chat, images, voice, runs,
-                tasks, background, sandbox). Headline view when the ledger has
-                rows; the cloud editions meter here. */}
+            {monthFailed ? (
+              <p
+                className="type-ui text-muted-foreground"
+                data-slot="settings-usage-month-failed"
+              >
+                {t("usageMonthFailed")}
+              </p>
+            ) : null}
+            {month !== null && month.month_credits !== null ? (
+              <div
+                className="type-ui flex flex-col gap-1 text-muted-foreground"
+                data-slot="settings-usage-month"
+              >
+                <p>
+                  {t("usageMonth", {
+                    spent: usdFromCredits(ledgerTotals.creditsCharged),
+                    start: day(month.month_start),
+                    included: usdFromCredits(month.month_credits),
+                    end: day(month.month_end),
+                  })}
+                </p>
+                {month.background_used > 0 ? (
+                  <p data-slot="settings-usage-background">
+                    {t("usageMonthBackground", {
+                      used: usdFromCredits(month.background_used),
+                    })}
+                  </p>
+                ) : null}
+              </div>
+            ) : null}
+
+            {/* The ALL-surface breakdown (chat, images, voice, runs, tasks,
+                background work, sandbox), once something was spent. */}
             {surfaceGroups.length > 0 ? (
               <UsageBreakdown
                 groups={surfaceGroups}
@@ -356,7 +413,9 @@ export default async function SettingsPage() {
               </div>
             ) : null}
 
-            {surfaceGroups.length === 0 && usage.length === 0 ? (
+            {surfaceGroups.length === 0 &&
+            usage.length === 0 &&
+            !monthFailed ? (
               <p className="type-ui text-muted-foreground">{t("usageEmpty")}</p>
             ) : null}
           </Card>

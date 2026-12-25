@@ -883,6 +883,39 @@ class LedgerEntry(_Output):
     created_at: datetime
 
 
+class MonthSpend(_Output):
+    """What one source cost in the month: a chat, a routine's steps, a voice call (R9-094).
+
+    * ``source`` is the ledger reason without its price basis, such as ``"chat_turn"``.
+    * ``credits`` is what was spent. A refund has a source of its own and is below zero.
+    * ``cost_cents`` is what the providers charged; ``None`` when no row recorded it.
+    * ``cost_basis`` is how it was priced, or ``"mixed"`` when that differs between rows.
+    """
+
+    source: str
+    credits: int
+    events: int
+    cost_cents: float | None = None
+    cost_basis: str | None = None
+
+
+class MonthUsageResponse(_Output):
+    """The caller's current month: what was spent, by source, and on background work (R9-094).
+
+    The month runs from ``month_start`` up to ``month_end``: the calendar month in UTC on
+    Free, the monthly return of the day the paid period began on a plan. ``month_credits`` is
+    what the plan includes for a month, and ``None`` where nothing is metered (self-hosted).
+    ``background_used`` is the part of ``spent`` that went to work nobody asked for at that
+    moment: routines, memory, and personas that speak first.
+    """
+
+    month_start: datetime
+    month_end: datetime
+    month_credits: int | None
+    spent: list[MonthSpend]
+    background_used: int
+
+
 # -- profile (Spec K6, K6-D-1) ----------------------------------------------
 
 
@@ -1630,7 +1663,8 @@ class TaskSummaryOut(_Output):
     task_id: str
     persona_id: str
     goal: str
-    #: ``standing`` (confirmed, usually scheduled) or ``ad_hoc`` (a one-off; Spec W1, D-W1-2).
+    #: ``standing`` (goes on by itself) or ``ad_hoc`` (a one-off; Spec W1, D-W1-2). With a
+    #: schedule, that says which: it can be edited, the task's stored kind cannot.
     kind: str
     status: str  # IntrospectionStatus (just_created/progressing/waiting_on_user/scheduled/…)
     paused: bool
