@@ -1214,7 +1214,8 @@ def _build_budget_gate(
 
     Returns an async gate the leg handler consults before enqueueing a CONTINUE's next leg: over
     cap ⇒ the task is paused (the A2 overlay, so no new legs) and the "budget reached; extend?"
-    account is originated on the task's conversation. When no memory backend is present (community
+    account is originated on the task's conversation, or on a new one for a routine made in the
+    calendar, which has none (R9-423). When no memory backend is present (community
     without C0), the pause still holds — only the voiced ask degrades to the persist-only floor
     (the Tasks surface still shows the budget-paused "extend?" affordance). The pause emits a
     ``task.updated`` ping through ``emit_task_updated`` (A11) so the surface refetches live.
@@ -1256,7 +1257,7 @@ def _build_budget_gate(
         if not budget.enforce(owner, task, now=now):
             return False  # within cap — the leg continues
         # Paused at cap. Voice the "extend?" ask (best-effort; persist-only floor with no backend).
-        if notifier is not None and task.conversation_id is not None:
+        if notifier is not None:
             try:
                 persona = resolve_persona_tag(rls_engine, task.persona_id)
                 if persona is not None:
@@ -1269,7 +1270,7 @@ def _build_budget_gate(
                         account,
                         persona=persona,
                         owner_id=owner,
-                        conversation_id=task.conversation_id,
+                        conversation_id=task.conversation_id or "",
                     )
             except Exception:  # noqa: BLE001 — the ask is additive; never fail the paused leg
                 _log.warning("budget extend ask voicing failed", task_id=task.id)
@@ -1810,6 +1811,7 @@ def start_in_process_worker(
             dispatch_engine=dispatch_engine,
             approvals=ApprovalStore(worker_rls_engine),
             tasks=TaskStore(worker_rls_engine),
+            rls_engine=worker_rls_engine,
             remind_after=timedelta(hours=config.approval_remind_after_hours),
             expire_after=timedelta(hours=config.approval_expire_after_hours),
         )
