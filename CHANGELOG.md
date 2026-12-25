@@ -496,6 +496,12 @@ Per-spec entries are added by the close-out phase of each spec.
   was dropped: the persona said it was on it, and nothing ran and nothing was charged. The
   worker now sets it up whenever it can run chat turns, whatever the initiative setting.
   Nothing changes when initiative is on.
+- **Smaller gaps in the web app are closed.** A tool or skill you add on a persona's page is
+  kept together with one added somewhere else, instead of asking you to choose (R9-366). A
+  screen reader hears whether the page is saving, saved or not saved, and when a hologram could
+  not be made; a failed save has a "Try again" button (R9-367). In a chat, a new routine shows
+  the persona's own picture (R9-374), a file's created date follows the app's language (R9-375),
+  and the command palette has "New routine for" the persona you picked (R9-372).
 - **"The answer above was delivered" survives a refresh and a dropped stream (R9-333).**
   When a web turn streams its whole answer and only saving it fails, the chat says the
   answer was delivered and offers no Retry, because a retry is a new turn and is charged
