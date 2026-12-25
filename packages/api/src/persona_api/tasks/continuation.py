@@ -46,6 +46,7 @@ from persona_runtime.legs import LegDisposition, TaskMilestone, render_milestone
 
 from persona_api.tasks.handler import (
     TASK_LEG_JOB_TYPE,
+    USER_REPLY_KIND,
     TaskLegPayload,
     enqueue_task_leg,
     leg_anchor,
@@ -76,11 +77,6 @@ TaskStateSignal = Callable[[str, str, str], None]
 __all__ = ["TaskContinuation", "TaskStateSignal"]
 
 _log = get_logger("api.tasks.continuation")
-
-
-#: A person's answer (``persona.tasks.UserReply``), as A0 stores it in a job's payload. It
-#: takes the place of any other step still queued for the task (R9-239, R9-420).
-_REPLY_KIND = "user_reply"
 
 
 class TaskContinuation:
@@ -319,7 +315,7 @@ class TaskContinuation:
             owner_id=owner_id,
             job_type=TASK_LEG_JOB_TYPE,
             task_id=task_id,
-            trigger_kind=_REPLY_KIND,
+            trigger_kind=USER_REPLY_KIND,
             idempotency_key=base,
             due=now,
         ):
@@ -336,13 +332,7 @@ class TaskContinuation:
             #
             # R9-420: the same goes for a schedule's step, or any other the person did not
             # write, now that one can wait in the queue for days. The answer's step does its work.
-            self._queue.retire_queued(
-                owner_id=owner_id,
-                job_type=TASK_LEG_JOB_TYPE,
-                task_id=task_id,
-                keep_trigger_kind=_REPLY_KIND,
-                reason="retired: the user answered before this step ran",
-            )
+            self._retire_what_the_answer_replaces(owner_id, task_id)
         # Live BEFORE spent (the review's N1): a claimed step that its guard consumes
         # between the two counts is then seen by one or both, never by neither. Counted
         # twice, the suffix skips a number, which is harmless; counted by neither, the reply
@@ -351,7 +341,7 @@ class TaskContinuation:
             self._queue.count_live_attempts(
                 owner_id=owner_id,
                 idempotency_key=base,
-                except_trigger_kind=_REPLY_KIND,
+                except_trigger_kind=USER_REPLY_KIND,
             )
             if isinstance(trigger, UserReply)
             else 0
@@ -365,7 +355,20 @@ class TaskContinuation:
             trigger=trigger,
             retry=retry,
         )
+        if isinstance(trigger, UserReply):
+            # Again, now that the answer's step is there: one a worker held at the first look
+            # may have gone back to waiting since, and it did not find this step yet.
+            self._retire_what_the_answer_replaces(owner_id, task_id)
         _log.info("task resume enqueued", task_id=task_id, trigger=trigger.kind, retry=retry)
+
+    def _retire_what_the_answer_replaces(self, owner_id: str, task_id: str) -> None:
+        self._queue.retire_queued(
+            owner_id=owner_id,
+            job_type=TASK_LEG_JOB_TYPE,
+            task_id=task_id,
+            keep_trigger_kind=USER_REPLY_KIND,
+            reason="retired: the user answered before this step ran",
+        )
 
     # --- failure (A0 dead-letter → waiting(on_user)) + cancellation ---------
 

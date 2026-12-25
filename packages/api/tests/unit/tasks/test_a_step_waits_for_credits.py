@@ -538,6 +538,55 @@ async def test_a_reminder_that_comes_due_adds_no_step_beside_a_waiting_answer(
     assert [step["payload"]["trigger"]["kind"] for step in house.waiting_steps()] == ["user_reply"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("the_step_goes_back", ["after the answer is queued", "before it is"])
+async def test_an_answer_given_while_a_worker_holds_the_step_leaves_one_step(
+    house: _House, engine: Engine, monkeypatch: pytest.MonkeyPatch, the_step_goes_back: str
+) -> None:
+    """The worker holds the reminder's step to look at the credits. The answer cannot retire a
+    held step, and both started from the same notes: one would be thrown away, and paid for."""
+    task_id, schedule_id = house.remind()
+    _ask(house, task_id)
+    house.come_due(schedule_id)
+    fire = house._claim(datetime.now(UTC) + _NOW)
+    assert fire is not None
+    await house._executor.execute(fire)
+    step = house._claim(datetime.now(UTC) + _NOW)
+    assert step is not None
+
+    def _answer() -> None:
+        task = house.tasks.get(_OWNER, task_id)
+        reply_to_task(engine, _OWNER, task, "Two glasses, please.", now=datetime.now(UTC))
+
+    if the_step_goes_back == "before it is":
+        enqueue = JobQueue.enqueue
+        house.queue.mark_running(job_id=step.id, worker_id="w1")
+
+        def _just_before(self: JobQueue, **kwargs: Any) -> object:  # noqa: ANN401
+            house.queue.postpone(
+                job_id=step.id,
+                worker_id="w1",
+                reason="out of credits",
+                until=datetime.now(UTC) + _LATER,
+                gives_way_to="user_reply",
+            )
+            return enqueue(self, **kwargs)
+
+        monkeypatch.setattr(JobQueue, "enqueue", _just_before)
+        _answer()
+    else:
+        postpone = JobQueue.postpone
+
+        def _just_after(self: JobQueue, **kwargs: Any) -> bool:  # noqa: ANN401
+            _answer()
+            return postpone(self, **kwargs)
+
+        monkeypatch.setattr(JobQueue, "postpone", _just_after)
+        await house._executor.execute(step)
+
+    assert [s["payload"]["trigger"]["kind"] for s in house.waiting_steps()] == ["user_reply"]
+
+
 # --- a pause while a step waits ---------------------------------------------------------------
 
 

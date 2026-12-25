@@ -627,14 +627,22 @@ class JobPostponedError(PersonaError):
     Args:
         message: Why the work cannot start now, kept in ``jobs.last_error``.
         until: When to try again (timezone-aware).
+        gives_way_to: The trigger kind of a job of the same type and task that does this
+            one's work: when one is there, this job is retired instead of waiting beside it.
         context: Structured context for the log line.
     """
 
     def __init__(
-        self, message: str, *, until: datetime, context: dict[str, str] | None = None
+        self,
+        message: str,
+        *,
+        until: datetime,
+        gives_way_to: str | None = None,
+        context: dict[str, str] | None = None,
     ) -> None:
         super().__init__(message, context=context)
         self.until = until
+        self.gives_way_to = gives_way_to
 
 
 class MemoryOwnerMissingError(PermanentJobError):

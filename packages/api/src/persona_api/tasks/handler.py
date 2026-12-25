@@ -124,6 +124,7 @@ MilestoneHook = "Callable[[LegOutcome, datetime], Awaitable[None]]"
 
 __all__ = [
     "TASK_LEG_JOB_TYPE",
+    "USER_REPLY_KIND",
     "LegRunnerBuilder",
     "RunnableGuard",
     "TaskLegHandler",
@@ -134,6 +135,10 @@ __all__ = [
 ]
 
 TASK_LEG_JOB_TYPE = "task_leg"
+
+#: A person's answer (``persona.tasks.UserReply``), as A0 stores it in a job's payload. It
+#: takes the place of any other step still queued for the task (R9-239, R9-420).
+USER_REPLY_KIND: Final = "user_reply"
 
 _log = get_logger("api.tasks.handler")
 
@@ -924,7 +929,10 @@ class TaskLegHandler:
         ):
             if self._lost_without_this_step(owner, task, payload.trigger, now=now):
                 raise JobPostponedError(
-                    "paused", until=now + PAUSE_RECHECK, context={"task_id": task.id}
+                    "paused",
+                    until=now + PAUSE_RECHECK,
+                    gives_way_to=USER_REPLY_KIND,
+                    context={"task_id": task.id},
                 )
             _log.info("task leg skipped (paused)", task_id=task.id)
             return
@@ -949,7 +957,12 @@ class TaskLegHandler:
             wait = self._start.wait(owner, now=now)
             if wait is not None:
                 self._start.tell(owner, wait)
-                raise JobPostponedError(wait.reason, until=wait.until, context={"task_id": task.id})
+                raise JobPostponedError(
+                    wait.reason,
+                    until=wait.until,
+                    gives_way_to=USER_REPLY_KIND,
+                    context={"task_id": task.id},
+                )
         # The job firing IS the trigger arriving: resume a waiting task (one resume point).
         if task.state == TaskState.WAITING:
             task = self._tasks.resume(owner, payload.task_id, now=now)

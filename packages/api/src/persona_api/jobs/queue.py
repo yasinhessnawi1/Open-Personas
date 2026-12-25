@@ -33,7 +33,7 @@ from typing import TYPE_CHECKING, Any
 
 from persona.jobs import JobState
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import func, select, text, update
+from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from persona_api.db.engine import rls_connection
@@ -444,12 +444,25 @@ class JobQueue:
         with self._engine.begin() as conn:
             return conn.execute(stmt).rowcount == 1
 
-    def postpone(self, *, job_id: str, worker_id: str, reason: str, until: datetime) -> bool:
+    def postpone(
+        self,
+        *,
+        job_id: str,
+        worker_id: str,
+        reason: str,
+        until: datetime,
+        gives_way_to: str | None = None,
+    ) -> bool:
         """Return a job whose work could not start to ``queued``, due at ``until`` (R9-420).
 
         Unlike :meth:`retry` nothing was tried, so the attempt this claim counted is given
         back: however often a job waits, its retries and the crash-loop cap stay whole.
         ``reason`` lands in ``last_error``. Owner-checked.
+
+        ``gives_way_to`` names the trigger kind that replaces this job. One queued while the
+        worker held this job could not retire it (:meth:`retire_queued` leaves a held job
+        alone), so this looks for it, in a transaction of its own: whichever of the two
+        commits last then sees the other.
         """
         stmt = (
             update(jobs)
@@ -468,7 +481,54 @@ class JobQueue:
             )
         )
         with self._engine.begin() as conn:
-            return conn.execute(stmt).rowcount == 1
+            postponed = conn.execute(stmt).rowcount == 1
+        if postponed and gives_way_to is not None:
+            self._retire_beside(job_id, trigger_kind=gives_way_to)
+        return postponed
+
+    def _retire_beside(self, job_id: str, *, trigger_kind: str) -> None:
+        """Retire a queued job when one of ``trigger_kind`` does the work of the same task.
+
+        A queued one always does. One that a worker holds only counts when it started from the
+        same place: otherwise this job may be the step that follows it.
+        """
+        other = jobs.alias("other")
+        kind = ("trigger", "kind")
+        replaced = (
+            select(other.c.id)
+            .where(
+                other.c.owner_id == jobs.c.owner_id,
+                other.c.type == jobs.c.type,
+                other.c.payload["task_id"].as_string() == jobs.c.payload["task_id"].as_string(),
+                other.c.payload[kind].as_string() == trigger_kind,
+                or_(
+                    other.c.state == JobState.QUEUED.value,
+                    and_(
+                        other.c.state.in_((JobState.CLAIMED.value, JobState.RUNNING.value)),
+                        other.c.payload["predecessor_seq"]
+                        .as_string()
+                        .is_not_distinct_from(jobs.c.payload["predecessor_seq"].as_string()),
+                    ),
+                ),
+            )
+            .correlate(jobs)
+            .exists()
+        )
+        stmt = (
+            update(jobs)
+            .where(
+                jobs.c.id == job_id,
+                jobs.c.state == JobState.QUEUED.value,
+                jobs.c.payload[kind].as_string() != trigger_kind,
+                replaced,
+            )
+            .values(
+                state=JobState.SUCCEEDED.value,
+                last_error=f"retired: a {trigger_kind} job took over",
+            )
+        )
+        with self._engine.begin() as conn:
+            conn.execute(stmt)
 
     def mark_dead(self, *, job_id: str, worker_id: str, error: str) -> bool:
         """Dead-letter a job (retries exhausted) — terminal ``dead`` with cause."""
