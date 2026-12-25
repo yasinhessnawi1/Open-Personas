@@ -464,6 +464,11 @@ Per-spec entries are added by the close-out phase of each spec.
   conversation if there is none, and the schedule is paused with the task. Raise cap starts
   both again. A task paused because an approval expired pauses its schedule too, and the
   message says that it is paused. The limit and what counts toward it are the same.
+- **A reminder that ends with a question is done, and a real question reaches you
+  (R9-421).** A short final answer such as "Time for your pills. Did you sleep well?" was
+  taken for a question, so the task stopped and waited, and its message was never sent. It
+  now finishes. When a task does stop on a question, your persona writes to you with the
+  question and says where to answer it. Before, you had to find it on the Activity page.
 - **An approved action runs once, however long its result is (R9-417).** What a tool
   answered went whole into the task's notes, which hold a limited amount. An answer of a
   few thousand words did not fit, so nothing recorded that the action had run: the

@@ -172,7 +172,7 @@ if TYPE_CHECKING:
     from persona.imagegen.protocol import ImageBackend
     from persona.stores.backend import Backend
     from persona.stores.embedder import Embedder
-    from persona.tasks import ResumeTrigger, StuckReport, Task
+    from persona.tasks import ResumeTrigger, StuckReport, Task, TaskCheckpoint
     from persona_runtime.legs import CheckpointWriter, LegOutcome
     from persona_runtime.tier import TierRegistry
     from sqlalchemy import Engine
@@ -1471,7 +1471,9 @@ def _build_milestone_hook(
     Maps a settled leg outcome onto the update's milestone/completion flags, resolves the persona
     tag, and publishes through the granularity filter (:class:`TaskUpdatePublisher`) on the real C0
     sender. Completion + timed-wait are milestones; a plain continuation is progress (delivered only
-    under an ``every_leg`` contract). ``memory_backend``/``edition`` absent → no digest (``None``).
+    under an ``every_leg`` contract). A leg that stopped on a question sends the question, in the
+    class that always passes: the task stands still until it is answered (R9-421).
+    ``memory_backend``/``edition`` absent → no digest (``None``).
     """
     if memory_backend is None or edition is None:
         return None
@@ -1518,14 +1520,19 @@ def _build_milestone_hook(
         completed = is_terminal(settled.state)
         occurrence = outcome.disposition is LegDisposition.COMPLETED and not completed
         waiting = outcome.disposition is LegDisposition.CONTINUE and outcome.resume_at is not None
-        content = _render_digest(
-            task.contract.goal, completed=completed, occurrence=occurrence, waiting=waiting
+        asks = outcome.disposition is LegDisposition.WAITING_USER and not completed
+        content = (
+            _render_question(task.contract.goal, outcome.checkpoint)
+            if asks
+            else _render_digest(
+                task.contract.goal, completed=completed, occurrence=occurrence, waiting=waiting
+            )
         )
         await publisher.publish(
             task=task,
             persona=tag,
-            priority=MessagePriority.PROGRESS,
-            is_milestone=completed or occurrence or waiting,
+            priority=MessagePriority.APPROVAL if asks else MessagePriority.PROGRESS,
+            is_milestone=completed or occurrence or waiting or asks,
             is_completion=completed,
             content=content,
             now=now,
@@ -1543,6 +1550,21 @@ def _render_digest(goal: str, *, completed: bool, occurrence: bool, waiting: boo
     if waiting:
         return f'Progress on "{goal}". I\'ve paused until the next scheduled check.'
     return f'I\'ve made progress on "{goal}".'
+
+
+def _render_question(goal: str, checkpoint: TaskCheckpoint | None) -> str:
+    """The question a task stopped on, and where to answer it (a chat reply does not reach it).
+
+    The newest open question, the same one the review page shows.
+    """
+    if checkpoint is None or not checkpoint.open_questions:
+        return (
+            f'I need an answer from you before I can go on with "{goal}". It\'s on the task page.'
+        )
+    return (
+        f'I have a question about "{goal}":\n\n{checkpoint.open_questions[-1]}\n\n'
+        "Answer it on the task page and I'll carry on."
+    )
 
 
 # R9-093: a crashed worker loop is RESTARTED, not left dead. Mirrors the connector
