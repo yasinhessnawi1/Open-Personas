@@ -417,6 +417,44 @@ class TestScannedPdfLimits:
             width, height = int.from_bytes(header[:4], "big"), int.from_bytes(header[4:], "big")
             assert (width - 1) * (height - 1) <= 10_000  # each side is rounded up
 
+    def test_a_scan_of_exactly_the_allowed_pages_is_stored(
+        self, sandbox_root: Path, document_store: DocumentStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(document_service, "MAX_SCANNED_PAGES", 3)
+
+        assert len(_upload_scan(sandbox_root, document_store).images) == 3
+
+    def test_pdfium_is_only_used_while_its_lock_is_held(
+        self, sandbox_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """PDFium is not thread safe and uploads run in threads: two at once can crash it."""
+        import pypdfium2
+
+        held: list[bool] = []
+        real_open, real_scale = pypdfium2.PdfDocument, document_service._page_scale  # noqa: SLF001
+
+        def _open(path: str) -> Any:  # noqa: ANN401
+            held.append(document_service._PDFIUM_LOCK.locked())  # noqa: SLF001
+            return real_open(path)
+
+        def _scale(width: float, height: float, dpi: int) -> float:
+            held.append(document_service._PDFIUM_LOCK.locked())  # noqa: SLF001
+            return real_scale(width, height, dpi)
+
+        monkeypatch.setattr(pypdfium2, "PdfDocument", _open)
+        monkeypatch.setattr(document_service, "_page_scale", _scale)
+        document_service._rasterise_and_persist_pages(  # noqa: SLF001
+            file_storage=LocalFileStorage(sandbox_root),
+            owner_id="owner",
+            persona_id="astrid",
+            conversation_id="conv1",
+            doc_ref="scan-1a2b3c4d",
+            pdf_path=FIXTURE_DIR / "scanned-like.pdf",
+        )
+
+        assert held == [True] * 4  # the open, and each of the three pages
+        assert not document_service._PDFIUM_LOCK.locked()  # noqa: SLF001
+
     def test_a_scan_with_too_many_pages_is_refused_and_nothing_is_stored(
         self, sandbox_root: Path, document_store: DocumentStore, monkeypatch: pytest.MonkeyPatch
     ) -> None:

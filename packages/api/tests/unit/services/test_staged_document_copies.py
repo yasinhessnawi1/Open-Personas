@@ -146,6 +146,28 @@ def test_the_copy_of_an_earlier_version_goes_only_when_it_is_the_document(
     assert _persona_files(tmp_path) == {"unrelated.md", *kept}
 
 
+@pytest.mark.parametrize("stored_name", ["..", "a:b.md"])
+def test_a_document_with_a_name_that_is_refused_can_still_be_removed(
+    tmp_path: Path, stored_name: str
+) -> None:
+    """A document of an earlier version can carry one (the second is refused on Windows)."""
+    doc_ref = _attach_and_take_a_turn(tmp_path, "conv_a", "letter.md", b"private")
+    (sidecar,) = tmp_path.rglob("*.meta.json")
+    ref = document_service.DocumentRef.model_validate_json(sidecar.read_bytes())
+    sidecar.write_text(ref.model_copy(update={"filename": stored_name}).model_dump_json())
+    _attach_and_take_a_turn(tmp_path, "conv_a", "other.md", b"kept")
+
+    document_service.remove_document(
+        **_scope(tmp_path, "conv_a"),
+        doc_ref=doc_ref,
+        document_store=_STORE,
+        workspace_root=tmp_path,
+    )
+
+    left = document_service.list_for_conversation(**_scope(tmp_path, "conv_a"))
+    assert [document.filename for document in left] == ["other.md"]
+
+
 def test_removing_a_document_that_was_never_staged_is_fine(tmp_path: Path) -> None:
     ref = document_service.upload(
         **_scope(tmp_path, "conv_a"),
