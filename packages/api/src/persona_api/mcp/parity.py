@@ -12,8 +12,10 @@ this list with the running app, the built-in tools and the MCP server, and fails
 Nothing reads the list at run time.
 
 A place is a decision about who may do what, so choose it with care. The model that calls our
-tools must never say yes for the person: whatever gives a persona a permission or raises a spending
-limit belongs to ``CL3``, where only the person can answer.
+tools must never say yes for the person: whatever gives a persona a permission, a tool or more
+freedom to act by itself, or raises a spending limit, belongs to ``CL3``, where only the person can
+answer. Making and changing a persona is ``CL6``, but its definition names its tools too: a new tool
+in it needs the same yes.
 """
 
 from __future__ import annotations
@@ -94,7 +96,7 @@ class ConnectorTool:
 
 #: The persona itself answers: messages, results, stop, retry.
 _CL2 = Planned("CL2")
-#: Yes or no: approvals, permissions, spending limits and the persona's questions.
+#: Yes or no: approvals, permissions, tools, freedom to act, spending limits, a persona's questions.
 _CL3 = Planned("CL3")
 #: Tasks, runs, routines, notifications and initiative.
 _CL4 = Planned("CL4")
@@ -207,7 +209,8 @@ OPERATIONS: tuple[Operation, ...] = (
     Operation("GET", "/v1/personas/{persona_id}/artifacts", _CL5),
     Operation("DELETE", "/v1/personas/{persona_id}/artifacts/{ref}", _CL5),
     Operation("GET", "/v1/mcp-servers", _CL6),
-    # To add, change or adopt a server is CL6. Its key is typed in our app, never given to a tool.
+    # To add or change a server is CL6; to give it to a persona is CL3.
+    # Its key is typed in our app, never given to a tool.
     Operation("POST", "/v1/mcp-servers", _CL6),
     Operation(
         "POST",
@@ -225,9 +228,9 @@ OPERATIONS: tuple[Operation, ...] = (
     Operation("POST", "/v1/mcp-servers/{server_id}/test", _CL6),
     Operation("GET", "/v1/personas/{persona_id}/mcp-servers", _CL6),
     Operation("GET", "/v1/personas/{persona_id}/mcp-connections", _CL6),
-    Operation("PUT", "/v1/personas/{persona_id}/mcp-servers/{server_id}", _CL6),
+    Operation("PUT", "/v1/personas/{persona_id}/mcp-servers/{server_id}", _CL3),
     Operation("DELETE", "/v1/personas/{persona_id}/mcp-servers/{server_id}", _CL6),
-    Operation("POST", "/v1/personas/{persona_id}/adopted-apps", _CL6),
+    Operation("POST", "/v1/personas/{persona_id}/adopted-apps", _CL3),
     Operation("GET", "/v1/memory/graph", _CL5),
     Operation("GET", "/v1/memory/nodes/{node_id}", _CL5),
     Operation("PATCH", "/v1/memory/nodes/{node_id}", _CL5),
@@ -248,12 +251,12 @@ OPERATIONS: tuple[Operation, ...] = (
     Operation("GET", "/v1/autonomy/review", _CL4),
     Operation("GET", "/v1/autonomy/state", _CL4),
     Operation("POST", "/v1/autonomy/pause", _CL4),
-    Operation("POST", "/v1/autonomy/resume", _CL4),
+    Operation("POST", "/v1/autonomy/resume", _CL3),
     Operation("GET", "/v1/autonomy/personas/{persona_id}/state", _CL4),
     Operation("POST", "/v1/autonomy/personas/{persona_id}/suspend", _CL4),
-    Operation("POST", "/v1/autonomy/personas/{persona_id}/resume", _CL4),
+    Operation("POST", "/v1/autonomy/personas/{persona_id}/resume", _CL3),
     Operation("GET", "/v1/autonomy/personas/{persona_id}/initiative", _CL4),
-    Operation("PUT", "/v1/autonomy/personas/{persona_id}/initiative", _CL4),
+    Operation("PUT", "/v1/autonomy/personas/{persona_id}/initiative", _CL3),
     Operation("POST", "/v1/autonomy/initiatives/{notice_id}/decline", _CL4),
     Operation("GET", "/v1/tasks", _CL4),
     Operation("GET", "/v1/tasks/{task_id}", _CL4),
