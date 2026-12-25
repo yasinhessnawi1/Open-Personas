@@ -9,8 +9,11 @@ to extract nothing than to crash an off-critical-path synthesis pass.
 R9-254: "parsed and held no candidates" and "could not be parsed" are different
 results. :func:`parse_extraction` says which one it was (``ParsedExtraction.parsed``),
 so the extractor can report unreadable output as a failure instead of an empty answer
-and synthesis does not mark an unread window as synthesised. :func:`parse_candidates`
-keeps the old lenient shape for callers that only want the candidates.
+and synthesis does not mark an unread window as synthesised. R9-357 draws that line by
+what the reply says, not by its form: one plain sentence saying there is nothing to extract
+is an empty answer, and JSON that holds something under another name than ``candidates`` is
+not. :func:`parse_candidates` keeps the old lenient shape for callers that only want the
+candidates.
 
 The grounded-extraction invariant rides for free: ``ExtractionCandidate`` requires
 a non-empty ``evidence_span`` at construction, so an ungrounded item raises
@@ -20,6 +23,7 @@ a non-empty ``evidence_span`` at construction, so an ungrounded item raises
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -33,6 +37,31 @@ from pydantic import ValidationError
 __all__ = ["ParsedExtraction", "parse_candidates", "parse_extraction"]
 
 _logger = get_logger("extraction.parse")
+
+#: What there is none of, with at most two words saying it would be worth keeping.
+_KEEPABLE = (
+    r"(?:(?:durable|lasting|memorable|extractable|candidate) ){0,2}"
+    r"(?:candidates?|facts?|knowledge|information)"
+)
+
+#: The whole reply is one short sentence saying there is nothing to extract (R9-357). Narrow
+#: on purpose: a reply it does not know is retried, a wrong match would lose a window for good.
+#: So no colon, comma or second sentence may follow, where a fact could stand; only words
+#: about remembering may stand before the noun ("no prior coding knowledge" is a fact); and
+#: nothing a refusal could say matches: "can't", "unable to", "won't", "could not extract".
+_NOTHING = re.compile(
+    r"(?:sorry,? )?"
+    r"(?:none|nothing"
+    r"|(?:there (?:is|are|was|were) |i (?:found|see) )?"
+    rf"(?:nothing|no {_KEEPABLE})"
+    r"(?: (?:to extract|to remember|to record|found|here))?"
+    rf"|i (?:could not|couldn't|did not|didn't) find (?:anything|any {_KEEPABLE})"
+    r")[.!]?",
+    re.IGNORECASE,
+)
+
+#: Keys only a candidate has: an object with one is a candidate outside its list.
+_CANDIDATE_KEYS = frozenset({"concept_name", "content", "evidence_span"})
 
 
 def _strip_code_fences(text: str) -> str:
@@ -144,8 +173,9 @@ class ParsedExtraction:
     """What the parser made of the extractor's output (R9-254).
 
     Attributes:
-        parsed: ``True`` when the output was JSON, whatever it held. ``False`` when it
-            was empty or not JSON, which includes JSON cut off part way through.
+        parsed: ``True`` when the output held candidates or said there are none. ``False``
+            when it was empty, not JSON (which includes JSON cut off part way through), or
+            JSON with content that is not in a list of candidates.
         candidates: The well-formed candidates; always empty when ``parsed`` is false.
     """
 
@@ -167,17 +197,46 @@ def _build_all(raw_items: list[Any]) -> tuple[ExtractionCandidate, ...]:
     return tuple(built)
 
 
+def _holds_something_else(loaded: object) -> bool:
+    """Whether JSON without a candidates list still carries content (R9-357).
+
+    ``{"facts": [...]}`` or one bare candidate does: reading it as "no candidates" would mark
+    the window synthesised and lose it. ``{}`` and ``{"notes": "nothing here"}`` do not.
+    """
+    if not isinstance(loaded, dict):
+        return False
+    return not _CANDIDATE_KEYS.isdisjoint(loaded) or any(
+        isinstance(value, dict | list) and value for value in loaded.values()
+    )
+
+
+def _reports_an_error(loaded: object) -> bool:
+    """Whether the reply is an error object, such as ``{"error": "I cannot ..."}`` (R9-357).
+
+    A refusal in JSON read nothing. Only an error whose text says there is nothing to extract
+    is an answer; an empty ``error`` is none at all.
+    """
+    error = loaded.get("error") if isinstance(loaded, dict) else None
+    if isinstance(error, str):
+        error = error.strip()
+        return bool(error) and _NOTHING.fullmatch(error) is None
+    return bool(error)
+
+
 def parse_extraction(text: str) -> ParsedExtraction:
     """Parse the extractor's JSON output, saying whether it could be read. Never raises.
 
     Accepts ``{"candidates": [...]}`` (preferred) or a bare top-level array.
     Markdown code fences are stripped. Malformed candidates are dropped. Empty or
-    non-JSON output is ``parsed=False``; valid JSON of any other shape is a readable
-    answer that held no candidates (``parsed=True``, as before R9-254).
+    non-JSON output is ``parsed=False``, except one sentence saying there is nothing to
+    extract. Valid JSON of another shape is a readable answer that held no candidates,
+    unless it carries content somewhere else or reports an error (``parsed=False``, R9-357).
     """
     body = _strip_code_fences(text)
     if not body:
         return _UNPARSED
+    if _NOTHING.fullmatch(body):
+        return ParsedExtraction(parsed=True)
     try:
         loaded: Any = json.loads(body)
     except (json.JSONDecodeError, ValueError):
@@ -189,9 +248,12 @@ def parse_extraction(text: str) -> ParsedExtraction:
         raw_items = loaded
     else:
         raw_items = None
+    candidates = _build_all(raw_items) if isinstance(raw_items, list) else ()
+    if not candidates and _reports_an_error(loaded):
+        return _UNPARSED
     if not isinstance(raw_items, list):
-        return ParsedExtraction(parsed=True)
-    return ParsedExtraction(parsed=True, candidates=_build_all(raw_items))
+        return ParsedExtraction(parsed=not _holds_something_else(loaded))
+    return ParsedExtraction(parsed=True, candidates=candidates)
 
 
 def parse_candidates(text: str) -> tuple[ExtractionCandidate, ...]:

@@ -335,6 +335,12 @@ Per-spec entries are added by the close-out phase of each spec.
   is off by default, so nothing was lost.
 - **A long persona name stays inside its Message button** on the persona page; it ends in dots
   instead of running over the edge.
+- **Self-hosted: a search no longer leaves out a stored memory now and then.** The local vector
+  index is approximate and skipped a row in about one of 300 searches, even with only five
+  stored. What a short answer left out is now read directly. A search also works when the
+  connectors, running as their own process, have added or deleted memories in the meantime.
+- **The same turn saved twice in the same moment from Claude is stored once, without an error.**
+  One of the two calls could answer "Something went wrong on our side" although the turn was saved.
 - **A message with a very long run of spaces is read in one pass.** Three patterns (a clear yes, a
   clear no, and "stop suggesting things") tried every way to split the spaces.
 - **One slow free model no longer holds up a chat reply.** On the free plan, a model that has
@@ -361,10 +367,35 @@ Per-spec entries are added by the close-out phase of each spec.
   `open-persona-alert@.service` by re-running `provision.sh`, or by copying it to
   `/etc/systemd/system` and running `systemctl daemon-reload`; until then `bin/preflight.sh`
   warns, and the old unit still records and sends its alerts, without a reason.
+- **A paid plan is applied whatever Stripe event version or order the webhook gets (R9-391,
+  R9-395).** The webhook read only the event shape from before Stripe API 2025-03-31. With an
+  endpoint on that version or later, a subscription was paid but neither its plan nor its
+  allowance arrived, and nothing was logged. Both shapes are now read. A subscription event no
+  longer writes what it says: the webhook asks Stripe for the customer's subscriptions and
+  stores the one that is live and paid. So a late event cannot give an ended plan back, and the
+  end of an old subscription does not touch a newer one. When Stripe cannot be asked, the
+  webhook answers with an error and Stripe sends the event again. A customer deleted at Stripe
+  has no subscription left, but only when Stripe itself says that it was deleted: "no such
+  customer" alone, which a key for the wrong mode also gets, never ends a plan. A
+  subscription stamped for another user is never stored. A paid subscription that matches no
+  configured plan, or has no period, is now a WARNING, and two live subscriptions for one
+  customer are an ERROR, both with ids only. A subscription made for an account that has been
+  erased is now really cancelled: that check failed on the Stripe SDK's own Customer object.
+  Prices and credit amounts are unchanged.
+- **A subscription made by hand in the Stripe dashboard gives its plan at once (R9-395).** It has
+  no checkout session, and the webhook did not look at `customer.subscription.created`, so the
+  customer paid and got the credits but stayed on the free plan until a later subscription
+  event. That event is now a reason to ask Stripe like the others.
 - **The server's packages are up to date with their published security fixes.** Starlette,
   python-multipart, Pillow, pypdf, cryptography, certifi, aiohttp, urllib3, the MCP SDK and
   others move to a fixed version, and an uploaded picture is only offered to the decoder for its
   own type. **Upgrading:** rebuild your images, or run `uv sync`.
+- **A customer deleted by hand in the Stripe dashboard can buy again (R9-453).** The account kept
+  the deleted customer's id, so every checkout and the billing portal answered with an error, for
+  good. When Stripe says that the customer was deleted, the account now gets a new one and goes
+  to the free plan, since Stripe ended the old subscription with the customer.
+  Credits paid for before that are still granted when Stripe reports the payment late; a
+  payment that cannot be matched to its buyer for certain is an ERROR in the log.
 - **An erased persona's tool audit no longer comes back when one of its avatar jobs ends late
   (R9-383).** A persona erased while its avatar was being generated got one tool audit line
   back after the erasure, recreating `{persona}.tools.jsonl` in the audit root for good (or a
@@ -459,8 +490,14 @@ Per-spec entries are added by the close-out phase of each spec.
   queued, so a worker that comes back picks it up. Afterwards the same record the other
   checks read (`worker_job_types`) is asked, and when no worker that runs task steps was seen
   in the last five minutes you are also told the action is done and the task will carry on
-  once background work is running again. If the check fails, nothing extra is said. A
-  declined approval and an ordinary message ask nothing, and nothing you pay changes.
+  once background work is running again. If the check fails, nothing extra is said. An
+  ordinary message asks nothing, and nothing you pay changes.
+- **The task page says so when background work is not running (R9-363).** Starting a task,
+  answering its question, Resume, Pick up and Retry used to look done while no worker was there
+  to carry them out. Now nothing changes and you are told right away, with your text still in
+  its box, and an answer you are typing on the Activity page never moves to another task when
+  the list changes. An approval you decline is kept, and you are told the task carries on once
+  background work is running again.
 - **In the web chat and on Telegram and the other connected channels, the persona tells you
   right away when background work cannot run (R9-353).** It used to confirm a task, book a
   one-off on your calendar, accept one of its own proposals, or pick up or resume a task
@@ -660,6 +697,13 @@ Per-spec entries are added by the close-out phase of each spec.
   moved, so a forget that landed in between was undone and the deleted text came back. A
   forget that renumbered the versions left a gap the history then refused to read. The write
   now lands only if what it read is still there (R9-271).
+- **A message, document or web page with a mark like `<|endoftext|>` in it no longer ends the
+  chat (R9-475).** Counting the length of such a text failed, so every later answer in that chat
+  failed too. It is now counted as the ordinary text it is.
+- **The rate limit holds across the turn of a minute (R9-362).** Requests were counted per clock
+  minute, so a burst just before and just after the turn reached twice the limit. A used up
+  limit now comes back evenly over the next minute instead of all at once, and a refused request
+  is not counted. The limits themselves, the headers and the settings are unchanged.
 - **A memory summary or a gist written from something you forget during its model call no
   longer appears.** Both are written by a model call that takes seconds, and a forget inside
   it could leave a summary of what was forgotten in the prompt, in recall and in the episodic
@@ -681,6 +725,10 @@ Per-spec entries are added by the close-out phase of each spec.
   voice on a separate host the api's dictation proxy goes through that edge, so the
   dictation route (`/v1/stt`) now allows 12 MB. Every other voice route stays at 1 MB,
   because a large unauthenticated body would stall the voice service while it is read.
+- **Deleting a conversation while it is being summarised for memory leaves nothing behind
+  (R9-352).** In a window of a few milliseconds the background job could still store its progress
+  mark (the conversation's id and a message count, no content) after the delete, where it stayed
+  until the account was erased. The delete now waits for that write and removes it.
 - **Forgetting something now also forgets the summary written from it.** A persona
   keeps a short summary of what it knows about you, rebuilt in the background from
   its memories. When you deleted a conversation and asked it to forget, the
@@ -700,6 +748,13 @@ Per-spec entries are added by the close-out phase of each spec.
   versions in the order they were saved. If an update finds one, it stops before
   changing anything and names the command; on the community edition it names a
   command that works without the app running.
+- **Learning from a conversation asks the model again only when it has to (R9-357).** An answer
+  in words that there is nothing to remember was taken for a broken one and asked twice more,
+  each time using a request of the free models' daily limit. And facts the model sent under the
+  wrong name were taken for "nothing to remember" and lost; now it is asked again. What a
+  conversation costs you does not change: it is charged once, as before.
+- **A yearly routine runs once a year (R9-471).** "Every year on 14 March" ran on the 14th of
+  every month, and each run was charged. The calendar showed the same wrong days.
 - **Rolling a memory back follows the same rules as changing it.** A rollback skipped
   the checks every other change goes through, so a persona could undo a fact without
   the confidence and reason a change of its own needs.
