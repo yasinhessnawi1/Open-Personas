@@ -1,7 +1,7 @@
 """An MCP server inside the test process: the shipped client and library, no network.
 
-Everything from ``MCPClient`` down to ``httpx`` is the real code; only the last step, the
-socket, is an ``httpx.MockTransport``. A fake session that raises cannot show how the library
+Everything from ``MCPClient`` down to ``httpx2`` is the real code; only the last step, the
+socket, is an ``httpx2.MockTransport``. A fake session that raises cannot show how the library
 behaves when a server fails, because the library does not raise there: it ends the task that
 opened the connection (R9-408).
 """
@@ -13,13 +13,13 @@ import json
 import weakref
 from typing import TYPE_CHECKING, Any
 
-import httpx
+import httpx2
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 
     #: How the server answers one request, given the message in it.
-    Answer = Callable[[httpx.Request, dict[str, Any]], Awaitable[httpx.Response]]
+    Answer = Callable[[httpx2.Request, dict[str, Any]], Awaitable[httpx2.Response]]
 
 URL = "https://tools.example/mcp?key=secret-in-the-address"
 
@@ -41,7 +41,7 @@ class InProcessMCPServer:
         self.calls: list[dict[str, Any]] = []
         #: The ``Authorization`` header of each session that was asked for.
         self.sign_ins: list[str | None] = []
-        self._clients: weakref.WeakSet[httpx.AsyncClient] = weakref.WeakSet()
+        self._clients: weakref.WeakSet[httpx2.AsyncClient] = weakref.WeakSet()
         self._sessions = 0
 
     @property
@@ -52,12 +52,12 @@ class InProcessMCPServer:
     def http_client(
         self,
         headers: Mapping[str, str] | None = None,
-        timeout: httpx.Timeout | None = None,
-        auth: httpx.Auth | None = None,
-    ) -> httpx.AsyncClient:
+        timeout: httpx2.Timeout | None = None,
+        auth: httpx2.Auth | None = None,
+    ) -> httpx2.AsyncClient:
         """The library's client factory, with this server at the other end."""
-        client = httpx.AsyncClient(
-            transport=httpx.MockTransport(self._answer),
+        client = httpx2.AsyncClient(
+            transport=httpx2.MockTransport(self._answer),
             headers=headers,
             timeout=timeout,
             auth=auth,
@@ -66,15 +66,15 @@ class InProcessMCPServer:
         self._clients.add(client)
         return client
 
-    async def _answer(self, request: httpx.Request) -> httpx.Response:
+    async def _answer(self, request: httpx2.Request) -> httpx2.Response:
         if request.method != "POST":
             special = self.on.get(request.method)
             if special is not None:
                 return await special(request, {})
             if request.method == "DELETE":
                 self.open_sessions.discard(request.headers["mcp-session-id"])
-                return httpx.Response(200)
-            return httpx.Response(405)  # no stream of its own
+                return httpx2.Response(200)
+            return httpx2.Response(405)  # no stream of its own
         message = json.loads(request.content)
         method = message["method"]
         if method == "initialize":
@@ -86,14 +86,14 @@ class InProcessMCPServer:
             return await special(request, message)
         return self.ordinary(message)
 
-    def ordinary(self, message: dict[str, Any]) -> httpx.Response:
+    def ordinary(self, message: dict[str, Any]) -> httpx2.Response:
         """The answer of a server that works."""
         method = message["method"]
         if method == "initialize":
             self._sessions += 1
             session = f"session-{self._sessions}"
             self.open_sessions.add(session)
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 json=reply(
                     message,
@@ -110,16 +110,16 @@ class InProcessMCPServer:
                 {"name": name, "description": name, "inputSchema": {"type": "object"}}
                 for name in self.tools
             ]
-            return httpx.Response(200, json=reply(message, {"tools": tools}))
+            return httpx2.Response(200, json=reply(message, {"tools": tools}))
         if method == "tools/call":
-            return httpx.Response(200, json=reply(message, text(f"{message['params']['name']}!")))
-        return httpx.Response(202)  # a notification
+            return httpx2.Response(200, json=reply(message, text(f"{message['params']['name']}!")))
+        return httpx2.Response(202)  # a notification
 
 
 def serve(monkeypatch: Any, server: InProcessMCPServer) -> None:  # noqa: ANN401
     """Have every MCP client of this process reach ``server``, the pinned ones too."""
     monkeypatch.setattr("mcp.shared._httpx_utils.create_mcp_http_client", server.http_client)
-    monkeypatch.setattr("persona.tools.mcp.ssrf.pinned_httpx_client_factory", server.http_client)
+    monkeypatch.setattr("persona.tools.mcp.ssrf.pinned_mcp_client_factory", server.http_client)
 
 
 # What a server can send back.
@@ -143,26 +143,26 @@ def event(data: dict[str, Any] | None = None, *, event_id: str = "", retry: int 
     return ("event: message\n" + "\n".join(lines) + "\n\n").encode()
 
 
-def stream(events: AsyncIterator[bytes]) -> httpx.Response:
+def stream(events: AsyncIterator[bytes]) -> httpx2.Response:
     """An answer that is sent piece by piece."""
-    return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=events)
+    return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=events)
 
 
 def refuse(status: int) -> Answer:
     """Answer with an HTTP error."""
 
-    async def answer(_request: httpx.Request, _message: dict[str, Any]) -> httpx.Response:
-        return httpx.Response(status, text="no")
+    async def answer(_request: httpx2.Request, _message: dict[str, Any]) -> httpx2.Response:
+        return httpx2.Response(status, text="no")
 
     return answer
 
 
-async def drop_the_line(request: httpx.Request, _message: dict[str, Any]) -> httpx.Response:
+async def drop_the_line(request: httpx2.Request, _message: dict[str, Any]) -> httpx2.Response:
     """Lose the connection before anything was sent back."""
-    raise httpx.ReadError("the line dropped", request=request)
+    raise httpx2.ReadError("the line dropped", request=request)
 
 
-async def never_answer(_request: httpx.Request, _message: dict[str, Any]) -> httpx.Response:
+async def never_answer(_request: httpx2.Request, _message: dict[str, Any]) -> httpx2.Response:
     """Keep the line open and send nothing."""
     await asyncio.Event().wait()
     raise AssertionError("unreachable")

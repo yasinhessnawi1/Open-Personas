@@ -12,7 +12,7 @@ import gc
 import weakref
 from typing import TYPE_CHECKING, Any
 
-import httpx
+import httpx2
 import pytest
 from persona.config import PersonaCoreConfig
 from persona.errors import MCPServerUnavailableError
@@ -84,33 +84,44 @@ async def _until(condition: Callable[[], object]) -> None:
 # Answers of a server that fails.
 
 
-async def _half_an_answer(_request: httpx.Request, _message: dict[str, Any]) -> httpx.Response:
+async def _half_an_answer(_request: httpx2.Request, _message: dict[str, Any]) -> httpx2.Response:
     async def events() -> AsyncIterator[bytes]:
         yield b"event: message\ndata: {"
-        raise httpx.ReadError("the line dropped")
+        raise httpx2.ReadError("the line dropped")
 
     return stream(events())
 
 
 async def _an_answer_without_a_result(
-    _request: httpx.Request, _message: dict[str, Any]
-) -> httpx.Response:
+    _request: httpx2.Request, _message: dict[str, Any]
+) -> httpx2.Response:
     async def events() -> AsyncIterator[bytes]:
         yield b": hello\n\n"
 
     return stream(events())
 
 
-async def _broken_json(_request: httpx.Request, _message: dict[str, Any]) -> httpx.Response:
-    return httpx.Response(200, content=b"{", headers={"content-type": "application/json"})
+async def _an_answer_to_something_else(
+    _request: httpx2.Request, _message: dict[str, Any]
+) -> httpx2.Response:
+    """The library drops it and tells nobody."""
+    return httpx2.Response(200, json=reply({"id": 4711}, text("not for this call")))
 
 
-async def _a_web_page(_request: httpx.Request, _message: dict[str, Any]) -> httpx.Response:
-    return httpx.Response(200, html="<h1>Maintenance</h1>")
+async def _broken_json(_request: httpx2.Request, _message: dict[str, Any]) -> httpx2.Response:
+    return httpx2.Response(200, content=b"{", headers={"content-type": "application/json"})
 
 
-async def _not_a_tool_result(_request: httpx.Request, message: dict[str, Any]) -> httpx.Response:
-    return httpx.Response(200, json=reply(message, {"content": "nonsense"}))
+async def _moved_elsewhere(_request: httpx2.Request, _message: dict[str, Any]) -> httpx2.Response:
+    return httpx2.Response(307, headers={"location": "https://other.example/mcp?key=secret"})
+
+
+async def _a_web_page(_request: httpx2.Request, _message: dict[str, Any]) -> httpx2.Response:
+    return httpx2.Response(200, html="<h1>Maintenance</h1>")
+
+
+async def _not_a_tool_result(_request: httpx2.Request, message: dict[str, Any]) -> httpx2.Response:
+    return httpx2.Response(200, json=reply(message, {"content": "nonsense"}))
 
 
 _NO_RESULT = "MCP server ended its answer without a result"
@@ -124,6 +135,8 @@ _FAILURES = [
     pytest.param(drop_the_line, "MCP server disconnected", id="the line drops"),
     pytest.param(_half_an_answer, _NO_RESULT, id="the line drops in the middle"),
     pytest.param(_an_answer_without_a_result, _NO_RESULT, id="an answer without a result"),
+    pytest.param(_an_answer_to_something_else, _NO_RESULT, id="an answer to something else"),
+    pytest.param(_moved_elsewhere, _NO_RESULT, id="moved to another server"),
     pytest.param(refuse(202), _NO_RESULT, id="accepted and never answered"),
     pytest.param(_broken_json, _NO_RESULT, id="broken json"),
     pytest.param(_a_web_page, _NO_RESULT, id="a web page"),
@@ -197,6 +210,33 @@ async def test_a_server_that_does_not_open_is_left_out_and_leaves_nothing(
     assert await _left_open(server) == (0, 0)
 
 
+@pytest.mark.asyncio
+async def test_a_tool_with_a_loose_schema_does_not_cost_the_whole_server(
+    server: InProcessMCPServer,
+) -> None:
+    """The protocol wants ``"type": "object"`` in a schema, and not every server says it."""
+
+    async def loose(_request: httpx2.Request, message: dict[str, Any]) -> httpx2.Response:
+        properties = {"properties": {"q": {"type": "string"}}}
+        tools = [
+            {"name": "ping", "inputSchema": {}},
+            {"name": "search", "inputSchema": {"type": "object", **properties}},
+            {"name": "find", "inputSchema": properties},
+        ]
+        return httpx2.Response(200, json=reply(message, {"tools": tools}))
+
+    server.on["tools/list"] = loose
+    client = _client()
+    await client.connect()
+    ping, search, find = client.get_tools()
+    out = await ping.execute()
+    await client.disconnect()
+
+    assert (out.is_error, out.content) == (False, "ping!")
+    assert find.parameters_schema == search.parameters_schema
+    assert await _left_open(server) == (0, 0)
+
+
 # The limits.
 
 
@@ -208,7 +248,7 @@ async def test_a_server_that_starts_on_demand_is_there_for_the_next_message(
     """It needs longer than a person should wait, and goes on starting when nobody waits."""
     running = asyncio.Event()
 
-    async def start_first(_request: httpx.Request, message: dict[str, Any]) -> httpx.Response:
+    async def start_first(_request: httpx2.Request, message: dict[str, Any]) -> httpx2.Response:
         if len(server.sign_ins) == 1:
             asyncio.get_running_loop().call_later(1.0, running.set)
         await running.wait()
@@ -233,7 +273,7 @@ async def test_a_server_that_starts_on_demand_is_there_for_the_next_message(
 async def test_a_tool_that_works_for_long_is_not_cut_off(server: InProcessMCPServer) -> None:
     """Neither the limits for opening nor the check for a lost answer bound a call."""
 
-    async def slow(_request: httpx.Request, message: dict[str, Any]) -> httpx.Response:
+    async def slow(_request: httpx2.Request, message: dict[str, Any]) -> httpx2.Response:
         async def events() -> AsyncIterator[bytes]:
             yield event({"jsonrpc": "2.0", "method": "notifications/progress", "params": _PROGRESS})
             await asyncio.sleep(1.7)  # past every limit here but the one for a call
@@ -260,7 +300,7 @@ async def test_a_call_has_a_limit_however_lively_the_server_is(
 ) -> None:
     monkeypatch.setattr(f"{_LIMITS}.CALL_LIMIT_S", 0.5)
 
-    async def busy(_request: httpx.Request, _message: dict[str, Any]) -> httpx.Response:
+    async def busy(_request: httpx2.Request, _message: dict[str, Any]) -> httpx2.Response:
         async def events() -> AsyncIterator[bytes]:
             while True:
                 yield b": still here\n\n"
@@ -305,7 +345,7 @@ async def test_an_answer_the_library_picks_up_again_is_waited_for(
     """A dropped answer that can be resumed is resumed, and takes longer than the check."""
     asked: list[dict[str, Any]] = []
 
-    async def drops(_request: httpx.Request, message: dict[str, Any]) -> httpx.Response:
+    async def drops(_request: httpx2.Request, message: dict[str, Any]) -> httpx2.Response:
         asked.append(message)
 
         async def events() -> AsyncIterator[bytes]:
@@ -313,9 +353,9 @@ async def test_an_answer_the_library_picks_up_again_is_waited_for(
 
         return stream(events())
 
-    async def resumes(request: httpx.Request, _message: dict[str, Any]) -> httpx.Response:
+    async def resumes(request: httpx2.Request, _message: dict[str, Any]) -> httpx2.Response:
         if request.headers.get("last-event-id") != "1":
-            return httpx.Response(405)
+            return httpx2.Response(405)
 
         async def events() -> AsyncIterator[bytes]:
             yield event(reply(asked[0], text("picked up")), event_id="2")
@@ -341,7 +381,7 @@ async def test_the_requests_of_the_installed_library_are_seen(
     every call still works, and only a lost answer holds a chat for the ten minutes a call may
     take. That happened between mcp 1.27 and 1.30, so an update has to pass here."""
     monkeypatch.setattr(f"{_LIMITS}.NO_ANSWER_CHECKS", 1)
-    server.on["tools/call"] = _an_answer_without_a_result
+    server.on["tools/call"] = _an_answer_to_something_else
     client = _client(enforce_ssrf=pinned)
     await client.connect()
     try:
@@ -363,11 +403,11 @@ async def test_a_lost_answer_is_noticed_whatever_became_of_another_call(
 ) -> None:
     """A voice call gives a slow tool up and goes on with the same connection. The server may
     work on that request for minutes, and a later call must not wait along."""
-    answers = [never_answer, _an_answer_without_a_result]
+    answers = [never_answer, _an_answer_to_something_else]
 
     async def one_after_the_other(
-        request: httpx.Request, message: dict[str, Any]
-    ) -> httpx.Response:
+        request: httpx2.Request, message: dict[str, Any]
+    ) -> httpx2.Response:
         return await answers.pop(0)(request, message)
 
     server.on["tools/call"] = one_after_the_other
@@ -451,9 +491,9 @@ def test_a_process_that_ends_takes_an_open_connection_along(server: InProcessMCP
 async def test_a_sign_in_that_ran_out_is_renewed_once_for_every_tool(
     server: InProcessMCPServer,
 ) -> None:
-    async def for_members(request: httpx.Request, message: dict[str, Any]) -> httpx.Response:
+    async def for_members(request: httpx2.Request, message: dict[str, Any]) -> httpx2.Response:
         if request.headers["authorization"] != "Bearer new":
-            return httpx.Response(401)
+            return httpx2.Response(401)
         return server.ordinary(message)
 
     renewals: list[str] = []
@@ -483,12 +523,12 @@ async def test_only_the_call_that_was_refused_is_sent_again(server: InProcessMCP
     not known: a message that was sent must not be sent twice."""
 
     async def one_at_work_one_refused(
-        request: httpx.Request, message: dict[str, Any]
-    ) -> httpx.Response:
+        request: httpx2.Request, message: dict[str, Any]
+    ) -> httpx2.Response:
         if request.headers["authorization"] == "Bearer new":
             return server.ordinary(message)
         if message["params"]["name"] == "search":
-            return httpx.Response(401)
+            return httpx2.Response(401)
         return await never_answer(request, message)
 
     async def renew() -> dict[str, str]:
@@ -541,10 +581,10 @@ async def test_a_call_that_was_carried_out_is_not_sent_again(server: InProcessMC
     to that question must not look like a refusal of the call."""
 
     async def signed_out_after_the_call(
-        request: httpx.Request, message: dict[str, Any]
-    ) -> httpx.Response:
+        request: httpx2.Request, message: dict[str, Any]
+    ) -> httpx2.Response:
         if len(server.calls) == 2 and request.headers["authorization"] == "Bearer old":
-            return httpx.Response(401)
+            return httpx2.Response(401)
         return server.ordinary(message)
 
     async def renew() -> dict[str, str]:
@@ -573,9 +613,9 @@ async def test_a_server_that_sends_us_on_to_another_address_works(
 ) -> None:
     """Many servers answer /mcp with a redirect to /mcp/."""
 
-    async def moved(request: httpx.Request, message: dict[str, Any]) -> httpx.Response:
+    async def moved(request: httpx2.Request, message: dict[str, Any]) -> httpx2.Response:
         if request.url.path == "/mcp":
-            return httpx.Response(307, headers={"location": address})
+            return httpx2.Response(307, headers={"location": address})
         return server.ordinary(message)
 
     for method in ("initialize", "notifications/initialized", "tools/list", "tools/call"):
@@ -613,10 +653,10 @@ async def test_every_call_that_waits_is_answered_when_the_connection_is_lost(
     server: InProcessMCPServer,
 ) -> None:
     async def only_the_last_fails(
-        request: httpx.Request, message: dict[str, Any]
-    ) -> httpx.Response:
+        request: httpx2.Request, message: dict[str, Any]
+    ) -> httpx2.Response:
         if message["params"]["arguments"] == {"n": 4}:
-            raise httpx.ReadError("the line dropped", request=request)
+            raise httpx2.ReadError("the line dropped", request=request)
         return await never_answer(request, message)
 
     server.on["tools/call"] = only_the_last_fails
@@ -674,7 +714,7 @@ async def _build(folder: Path, **kwargs: Any) -> object:  # noqa: ANN401 - hande
 async def test_a_stop_while_several_servers_are_opened_closes_those_that_are_open(
     server: InProcessMCPServer, tmp_path: Path, opening: Callable[[Path], Awaitable[object]]
 ) -> None:
-    async def only_the_first(request: httpx.Request, message: dict[str, Any]) -> httpx.Response:
+    async def only_the_first(request: httpx2.Request, message: dict[str, Any]) -> httpx2.Response:
         if len(server.sign_ins) > 1:
             return await never_answer(request, message)
         return server.ordinary(message)
@@ -719,12 +759,12 @@ async def test_closing_goes_on_when_the_one_who_closes_is_cancelled(
     clients = await load_mcp_clients({"one": URL, "two": URL})
     told: list[str] = []
 
-    async def slowly(request: httpx.Request, _message: dict[str, Any]) -> httpx.Response:
+    async def slowly(request: httpx2.Request, _message: dict[str, Any]) -> httpx2.Response:
         session = request.headers["mcp-session-id"]
         told.append(session)
         await asyncio.sleep(0.1)
         server.open_sessions.discard(session)
-        return httpx.Response(200)
+        return httpx2.Response(200)
 
     server.on["DELETE"] = slowly
     closing = asyncio.create_task(disconnect_all(clients))
@@ -765,8 +805,8 @@ async def test_many_good_and_bad_turns_leave_nothing_behind(server: InProcessMCP
     """Sixty turns: a third good, the rest refused, dropped, stopped or unreachable."""
 
     async def a_stream_of_its_own(
-        _request: httpx.Request, _message: dict[str, Any]
-    ) -> httpx.Response:
+        _request: httpx2.Request, _message: dict[str, Any]
+    ) -> httpx2.Response:
         async def events() -> AsyncIterator[bytes]:
             yield b": hello\n\n"
             await asyncio.Event().wait()

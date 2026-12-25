@@ -56,7 +56,10 @@ dependencies = [
     "anthropic>=0.30,<1",
     "openai>=1.30,<2",
     "trafilatura>=2.0,<3",
-    "mcp>=1.0,<2",
+    "mcp>=2.4,<3",
+    # The HTTP client library of `mcp` 2: the clients we hand to it are of this type. Direct,
+    # because the address checks build on it (`persona.tools.mcp.ssrf`).
+    "httpx2>=2.10,<3",
     # Spec 15 T07 FalImageBackend — fal.ai Python SDK for the Flux 1.1
     # [pro] image-generation backend (D-15-1). Apache-2.0; transitive
     # surface (httpx, httpx-sse, websockets, asyncstdlib, msgpack,

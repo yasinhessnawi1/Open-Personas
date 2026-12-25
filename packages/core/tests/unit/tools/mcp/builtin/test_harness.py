@@ -17,15 +17,15 @@ from persona.tools.mcp.builtin._harness import (
 
 
 class _FakeServer:
-    """Stand-in FastMCP: records the transport it was run with."""
+    """Stand-in server: records how it was run."""
 
-    def __init__(self, host: str, port: int) -> None:
-        self.host = host
-        self.port = port
+    def __init__(self) -> None:
+        self.host: str | None = None
+        self.port: int | None = None
         self.ran_transport: str | None = None
 
-    def run(self, *, transport: str) -> None:
-        self.ran_transport = transport
+    def run(self, *, transport: str, host: str, port: int) -> None:
+        self.ran_transport, self.host, self.port = transport, host, port
 
 
 def test_default_bind_host_is_loopback() -> None:
@@ -39,8 +39,8 @@ def test_streamable_http_is_the_only_transport() -> None:
 
 
 def test_run_streamable_http_selects_the_transport() -> None:
-    server = _FakeServer("127.0.0.1", 9000)
-    run_streamable_http(server)  # type: ignore[arg-type]
+    server = _FakeServer()
+    run_streamable_http(server, host="127.0.0.1", port=9000)  # type: ignore[arg-type]
     assert server.ran_transport == "streamable-http"
 
 
@@ -49,8 +49,8 @@ def test_serve_builds_then_runs_a_registered_server(
 ) -> None:
     built: dict[str, Any] = {}
 
-    def _builder(host: str, port: int) -> _FakeServer:
-        server = _FakeServer(host, port)
+    def _builder() -> _FakeServer:
+        server = _FakeServer()
         built["server"] = server
         return server
 
@@ -63,15 +63,10 @@ def test_serve_builds_then_runs_a_registered_server(
 
 
 def test_serve_defaults_host_to_loopback(monkeypatch: pytest.MonkeyPatch) -> None:
-    captured: dict[str, Any] = {}
-
-    def _builder(host: str, port: int) -> _FakeServer:
-        captured["host"] = host
-        return _FakeServer(host, port)
-
-    monkeypatch.setitem(builtin.SERVER_BUILDERS, "fake", _builder)  # type: ignore[arg-type]
+    server = _FakeServer()
+    monkeypatch.setitem(builtin.SERVER_BUILDERS, "fake", lambda: server)  # type: ignore[arg-type,return-value]
     serve("fake", port=9124)
-    assert captured["host"] == "127.0.0.1"
+    assert server.host == "127.0.0.1"
 
 
 def test_serve_unknown_server_raises() -> None:

@@ -25,14 +25,13 @@ exist read the same. Persona text, messages, facts and tokens are never logged.
 from __future__ import annotations
 
 import asyncio
-import logging
 from contextlib import asynccontextmanager, nullcontext
 from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeVar
 from urllib.parse import urlsplit
 
 import httpx
-from mcp.server.fastmcp import Context, FastMCP
-from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from persona.auth import make_jwks_verifier
@@ -142,11 +141,6 @@ def _origin(url: str) -> str:
     return f"{parts.scheme}://{parts.netloc}"
 
 
-def _quotes_no_input(record: logging.LogRecord) -> bool:
-    """Drop the MCP library's root log line that quotes the values of a malformed request."""
-    return not str(record.msg).startswith("Failed to validate")
-
-
 # --- the tools ------------------------------------------------------------------------------
 
 _Id = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")]
@@ -198,7 +192,7 @@ class SavedTurnResult(BaseModel):
     status: Literal["saved", "already_saved"]
 
 
-def _user_of(ctx: Context[Any, Any, Any]) -> str:
+def _user_of(ctx: Context[Any, Any]) -> str:
     """The signed-in user of the request this call came in on. A missing one is an error."""
     request = ctx.request_context.request
     if not isinstance(request, Request):
@@ -243,38 +237,34 @@ async def _as_user(user_id: str, work: Callable[[], _T]) -> _T:
 
 
 def _build_server(
-    config: APIConfig,
     *,
     engine: Engine,
     factory: service.TurnSource,
     limiter: RateLimiter,
     shared: SharedTurns | None = None,
-) -> FastMCP:
+) -> MCPServer:
     def source_for(user_id: str, persona_id: str) -> AbstractContextManager[service.TurnSource]:
         if shared is None:
             return nullcontext(factory)
         return shared.source_for(user_id, persona_id)
 
-    server = FastMCP(
+    server = MCPServer(
         "Open Personas",
         instructions=(
             "Talk as one of the user's personas. Call prepare_turn before each answer and "
             "save_turn after it."
         ),
-        stateless_http=True,
-        json_response=True,
-        # Building a FastMCP sets up the root logger. WARNING is the level it has anyway; INFO
+        # Building an MCPServer sets up the root logger. WARNING is the level it has anyway; INFO
         # would print every library's requests, addresses included.
         log_level="WARNING",
-        transport_security=TransportSecuritySettings(
-            allowed_hosts=[urlsplit(config.mcp_server_url).netloc],
-            allowed_origins=[_origin(config.mcp_server_url), *_CLAUDE_ORIGINS],
-        ),
+        # Nothing here changes while a client listens, and each listener would hold a connection
+        # open that the rate limit counts as one request.
+        subscriptions=False,
     )
-    reads = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
+    reads = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 
     @server.tool(title="List personas", annotations=reads)
-    async def list_personas(ctx: Context[Any, Any, Any]) -> PersonaList:
+    async def list_personas(ctx: Context[Any, Any]) -> PersonaList:
         """List the personas this user can talk to, with id, name and role."""
         user_id = _user_of(ctx)
 
@@ -288,7 +278,7 @@ def _build_server(
 
     @server.tool(title="Prepare a turn", annotations=reads)
     async def prepare_turn(
-        ctx: Context[Any, Any, Any],
+        ctx: Context[Any, Any],
         persona_id: Annotated[_Id, Field(description="An id from list_personas.")],
         message: Annotated[_Text, Field(description="The user's new message.")],
         earlier_turns: Annotated[
@@ -323,11 +313,14 @@ def _build_server(
     @server.tool(
         title="Save a turn",
         annotations=ToolAnnotations(
-            readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
         ),
     )
     async def save_turn(
-        ctx: Context[Any, Any, Any],
+        ctx: Context[Any, Any],
         persona_id: Annotated[_Id, Field(description="An id from list_personas.")],
         conversation_id: Annotated[_Id, Field(description="Your id for this chat.")],
         turn_id: Annotated[
@@ -384,7 +377,7 @@ class _McpEndpoint:
         self._owners = CloudOwnerResolver()
         #: Set while the app runs (:func:`serve_mcp`).
         self.verify: Callable[[str], Awaitable[AuthenticatedUser]] | None = None
-        self.server: FastMCP | None = None
+        self.server: MCPServer | None = None
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         request = Request(scope, receive)
@@ -495,9 +488,17 @@ async def serve_mcp(app: FastAPI, factory: TurnFactory | None) -> AsyncIterator[
         else None
     )
     server = _build_server(
-        config, engine=engine, factory=factory, limiter=app.state.rate_limiter, shared=shared
+        engine=engine, factory=factory, limiter=app.state.rate_limiter, shared=shared
     )
-    server.streamable_http_app()  # builds the session manager; its routes are not used
+    # Builds the session manager; its routes are not used.
+    server.streamable_http_app(
+        stateless_http=True,
+        json_response=True,
+        transport_security=TransportSecuritySettings(
+            allowed_hosts=[urlsplit(config.mcp_server_url).netloc],
+            allowed_origins=[_origin(config.mcp_server_url), *_CLAUDE_ORIGINS],
+        ),
+    )
     async with httpx.AsyncClient(timeout=_JWKS_TIMEOUT_S) as http:
 
         async def fetch_jwks() -> dict[str, Any]:
@@ -515,11 +516,9 @@ async def serve_mcp(app: FastAPI, factory: TurnFactory | None) -> AsyncIterator[
         )
         async with server.session_manager.run():
             endpoint.server = server
-            logging.getLogger().addFilter(_quotes_no_input)
             _log.info("MCP server on at {url}", url=config.mcp_server_url)
             try:
                 yield
             finally:
-                logging.getLogger().removeFilter(_quotes_no_input)
                 endpoint.server = None
                 endpoint.verify = None

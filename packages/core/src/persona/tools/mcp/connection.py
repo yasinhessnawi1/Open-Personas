@@ -19,6 +19,8 @@ from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, Final
 
+import httpx2
+
 from persona.errors import MCPConnectionError
 from persona.logging import get_logger
 
@@ -26,7 +28,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from contextlib import AbstractAsyncContextManager
 
-    import httpx
     from mcp import ClientSession
     from mcp.shared._httpx_utils import McpHttpClientFactory
     from mcp.shared.message import SessionMessage
@@ -69,6 +70,21 @@ DISCONNECTED: Final = "MCP server disconnected"
 _SESSION_OVER_TEXTS: Final = ("Session terminated", "Connection closed")
 _SESSION_OVER_TYPES: Final = ("ClosedResourceError", "BrokenResourceError")
 
+#: What a caller is told when the server is done with a call and gave no result.
+_NO_RESULT: Final = "MCP server ended its answer without a result"
+
+#: How the library's own errors begin when an answer ended without a result or cannot be read.
+#: They are not passed on as they are worded: some quote what the server sent.
+_NO_RESULT_TYPES: Final = ("MCPError", "ConnectionClosedError")
+_NO_RESULT_TEXTS: Final = (
+    "Redirect to",
+    "SSE stream ended",
+    "SSE stream failed",
+    "Failed to parse",
+    "Unexpected content type",
+    "server answered a request with 202",
+)
+
 _logger = get_logger("tools.mcp.connection")
 
 
@@ -94,6 +110,11 @@ def _session_is_over(exc: Exception) -> bool:
     return type(exc).__name__ in _SESSION_OVER_TYPES or str(exc) in _SESSION_OVER_TEXTS
 
 
+def _has_no_result(exc: Exception) -> bool:
+    """Whether the library says that the answer ended without a result it can read."""
+    return type(exc).__name__ in _NO_RESULT_TYPES and str(exc).startswith(_NO_RESULT_TEXTS)
+
+
 @dataclass(eq=False)
 class _Call:
     """A tool call that was handed in, and the future its caller waits for."""
@@ -111,6 +132,8 @@ class _Call:
     is_carried_out: bool = False
     #: What went wrong with this call's own request, when that ended the connection.
     fault: Exception | None = None
+    #: The server answered a request of this call with an HTTP error.
+    is_refused: bool = False
 
     def is_sent_as(self, request_id: RequestId) -> None:
         """Note a new request for this call. The library may need more than one: to check a
@@ -148,7 +171,7 @@ class _Outbox:
 
     async def send(self, item: SessionMessage) -> None:
         call = _RUNNING.get(None)
-        request_id = getattr(item.message.root, "id", None)
+        request_id = getattr(item.message, "id", None)
         if call is not None and request_id is not None:
             call.is_sent_as(request_id)
         await self._stream.send(item)
@@ -181,7 +204,7 @@ class MCPConnection:
 
     async def open(
         self,
-        transport: AbstractAsyncContextManager[tuple[Any, Any, Any]],
+        transport: AbstractAsyncContextManager[tuple[Any, Any]],
         session_class: Callable[..., AbstractAsyncContextManager[ClientSession]],
     ) -> None:
         """Open the connection in a task of its own and list the server's tools.
@@ -232,24 +255,28 @@ class MCPConnection:
     def watch(self, make_client: McpHttpClientFactory) -> McpHttpClientFactory:
         """``make_client``, with a look at the requests the library has under way.
 
-        The library tells nobody when an answer ends without a result (the line drops in the
-        middle of it, the text cannot be read), and the call would wait for its full limit. But
-        it works on each request in a task of its own, and that task ends only when it is done
-        with the request, its own attempts to pick up a dropped answer included. So when a call
-        still waits and the task for its request has ended, no answer is coming.
+        The library does not tell every time an answer brings no result (an answer to another
+        request is dropped), and the call would wait for its full limit. But it works on each
+        request in a task of its own, and that task ends only when it is done with the request,
+        its own attempts to pick up a dropped answer included. So when a call still waits and
+        the task for its request has ended, no answer is coming.
 
-        ``httpx`` tells its request hook about every request, whichever of its methods the
-        library uses. That differs: 1.27 calls ``stream``, 1.30 calls ``send``.
+        ``httpx2`` tells its request hook about every request, whichever of its methods the
+        library uses. The hook for the answers is there because the library reduces an HTTP
+        error to a text without its status, and a 401 has to be known as one.
         """
 
         def make(
             headers: dict[str, str] | None = None,
-            timeout: httpx.Timeout | None = None,
-            auth: httpx.Auth | None = None,
-        ) -> httpx.AsyncClient:
+            timeout: httpx2.Timeout | None = None,
+            auth: httpx2.Auth | None = None,
+        ) -> httpx2.AsyncClient:
             client = make_client(headers=headers, timeout=timeout, auth=auth)
             hooks = client.event_hooks
-            client.event_hooks = {**hooks, "request": [*hooks["request"], self._note_request]}
+            client.event_hooks = {
+                "request": [*hooks["request"], self._note_request],
+                "response": [*hooks["response"], self._note_response],
+            }
             return client
 
         return make
@@ -258,7 +285,7 @@ class MCPConnection:
 
     async def _hold(
         self,
-        transport: AbstractAsyncContextManager[tuple[Any, Any, Any]],
+        transport: AbstractAsyncContextManager[tuple[Any, Any]],
         session_class: Callable[..., AbstractAsyncContextManager[ClientSession]],
     ) -> None:
         """Open the connection, run the calls, close it. The only task the library sees."""
@@ -266,7 +293,7 @@ class MCPConnection:
         try:
             async with (
                 asyncio.timeout(None) as closing,
-                transport as (read, write, _),
+                transport as (read, write),
                 session_class(read, _Outbox(write)) as session,
             ):
                 try:
@@ -304,9 +331,11 @@ class MCPConnection:
                 result = await session.call_tool(call.name, arguments=call.arguments)
         except Exception as exc:  # noqa: BLE001 - whatever it is, the caller gets it
             error = exc
-            if _session_is_over(exc):
+            if call.is_refused or _session_is_over(exc):
                 error = call.fault or MCPConnectionError(DISCONNECTED)
                 self._end()
+            elif _has_no_result(exc):
+                error = MCPConnectionError(_NO_RESULT)
             if not call.answer.done():
                 call.answer.set_exception(error)
         else:
@@ -360,7 +389,7 @@ class MCPConnection:
 
     # Noticing that no answer is coming (see `watch`).
 
-    async def _note_request(self, request: httpx.Request) -> None:
+    async def _note_request(self, request: httpx2.Request) -> None:
         """Hear of a request that is about to be sent, in the task that sends it."""
         if request.method != "POST":  # the server's own stream, or the end of the session
             return
@@ -374,6 +403,20 @@ class MCPConnection:
             return  # not for a call that still waits, or the same request after a redirect
         call.request = task
         task.add_done_callback(lambda task: self._request_ended(call, task))
+
+    async def _note_response(self, response: httpx2.Response) -> None:
+        """Hear of an HTTP error, in the task that sent the request."""
+        task = asyncio.current_task()
+        call = next((c for c in self._waiting if c.request is task), None)
+        if call is None or not response.is_error:
+            return
+        call.is_refused = True
+        if response.status_code == httpx2.codes.NOT_FOUND or call.is_carried_out:
+            return  # the session is gone, or it was not the call that was refused
+        try:
+            response.raise_for_status()
+        except httpx2.HTTPStatusError as error:
+            call.fault = error
 
     def _request_ended(self, call: _Call, request: asyncio.Task[Any]) -> None:
         """The library is done with ``request``, which it sent for ``call``."""
@@ -390,9 +433,7 @@ class MCPConnection:
         if call.answer.done():
             return
         if not checks_left:
-            call.answer.set_exception(
-                MCPConnectionError("MCP server ended its answer without a result")
-            )
+            call.answer.set_exception(MCPConnectionError(_NO_RESULT))
             return
         call.check = asyncio.get_running_loop().call_later(
             1.0, self._look_for_answer, call, checks_left - 1

@@ -15,6 +15,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import httpx
+import httpx2
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -23,6 +24,8 @@ from fastapi.testclient import TestClient
 from jose import jwt
 from jose.backends.cryptography_backend import CryptographyRSAKey
 from loguru import logger as _loguru_logger
+from mcp import Client
+from mcp.client.streamable_http import streamable_http_client
 from persona.errors import PersonaError, PersonaNotFoundError
 from persona_api.app import _build_rate_limiter, create_app
 from persona_api.config import APIConfig, Edition
@@ -51,6 +54,8 @@ _PEM = _KEY.private_bytes(
 ).decode()
 _REAL_ASYNC_CLIENT = httpx.AsyncClient
 _HEADERS = {"Accept": "application/json, text/event-stream"}
+#: The two ways to speak to us: with a handshake first, and since 2026-07-28 without one.
+_OLD, _NEW = "2025-06-18", "2026-07-28"
 
 
 def _config(**changes: Any) -> APIConfig:  # noqa: ANN401
@@ -147,12 +152,32 @@ def client(app: FastAPI) -> Iterator[TestClient]:
 
 
 def _rpc(
-    client: TestClient, method: str, params: dict[str, Any], *, token: str | None = None
+    client: TestClient,
+    method: str,
+    params: dict[str, Any],
+    *,
+    token: str | None = None,
+    protocol: str = _OLD,
+    **headers: str,
 ) -> httpx.Response:
+    headers = {
+        **_HEADERS,
+        "Authorization": f"Bearer {token or _token()}",
+        "MCP-Protocol-Version": protocol,
+        **headers,
+    }
+    if protocol == _NEW:
+        # Each request says for itself what the handshake used to say.
+        about = "io.modelcontextprotocol"
+        meta = {f"{about}/protocolVersion": _NEW, f"{about}/clientCapabilities": {}}
+        params = {**params, "_meta": meta}
+        headers |= {"Mcp-Method": method} | (
+            {"Mcp-Name": params["name"]} if "name" in params else {}
+        )
     return client.post(
         "/mcp",
         json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
-        headers={**_HEADERS, "Authorization": f"Bearer {token or _token()}"},
+        headers=headers,
     )
 
 
@@ -216,6 +241,82 @@ def test_the_app_can_start_twice(app: FastAPI) -> None:
     for _ in range(2):
         with TestClient(app, base_url="https://api.example.test") as client:
             assert _rpc(client, "tools/list", {}).status_code == 200  # noqa: PLR2004
+
+
+# --- both protocols at the one address --------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("mode", "spoken"),
+    [
+        pytest.param("legacy", "2025-11-25", id="an old client"),
+        pytest.param(_NEW, _NEW, id="a new client"),
+        pytest.param("auto", _NEW, id="a client that asks first"),
+    ],
+)
+def test_old_and_new_clients_list_and_call_the_tools(app: FastAPI, mode: str, spoken: str) -> None:
+    """The library's own client, as Claude and others use one, against the running app."""
+
+    async def talk() -> None:
+        async with (
+            mcp_server.serve_mcp(app, _Factory()),  # type: ignore[arg-type]
+            httpx2.AsyncClient(
+                transport=httpx2.ASGITransport(app=app),
+                headers={"Authorization": f"Bearer {_token()}"},
+            ) as http,
+            Client(streamable_http_client(_URL, http_client=http), mode=mode) as client,
+        ):
+            listed = await client.list_tools()
+            assert {tool.name for tool in listed.tools} == {
+                "list_personas",
+                "prepare_turn",
+                "save_turn",
+            }
+            personas = await client.call_tool("list_personas")
+            assert personas.structured_content == {
+                "personas": [{"id": "p1", "name": "u1", "role": "r"}]
+            }
+            turn = await client.call_tool("prepare_turn", {"persona_id": "p1", "message": "Hey"})
+            assert turn.structured_content == {
+                "crisis": False,
+                "instructions": "u1:Hey:0",
+                "fixed_reply": None,
+            }
+            saved = await client.call_tool("save_turn", {"persona_id": "p1", **_SAVE})
+            assert saved.structured_content == {"status": "saved"}
+            refused = await client.call_tool("prepare_turn", {"persona_id": "no", "message": "Hey"})
+            assert refused.is_error
+            assert client.protocol_version == spoken
+
+    asyncio.run(talk())
+
+
+def test_both_protocols_are_told_the_same(client: TestClient) -> None:
+    def tools(protocol: str) -> object:
+        return _rpc(client, "tools/list", {}, protocol=protocol).json()["result"]["tools"]
+
+    assert tools(_OLD) == tools(_NEW)
+
+
+@pytest.mark.parametrize("protocol", [_OLD, _NEW])
+@pytest.mark.parametrize("method", ["initialize", "server/discover", "tools/list", "tools/call"])
+def test_without_a_token_both_protocols_get_the_same_401(
+    client: TestClient, factory: _Factory, method: str, protocol: str
+) -> None:
+    params = {"name": "list_personas", "arguments": {}} if method == "tools/call" else {}
+    response = _rpc(client, method, params, protocol=protocol, Authorization="")
+    assert response.status_code == 401  # noqa: PLR2004
+    assert response.headers["www-authenticate"] == (
+        f'Bearer resource_metadata="https://api.example.test{_METADATA}"'
+    )
+    assert factory.seen == []
+
+
+def test_nobody_can_hold_a_connection_open(client: TestClient) -> None:
+    """The new protocol lets a client listen for changes; one request would last for ever."""
+    listen = {"notifications": {"toolsListChanged": True}}
+    response = _rpc(client, "subscriptions/listen", listen, protocol=_NEW)
+    assert response.status_code == 404  # noqa: PLR2004
 
 
 # --- sign-in --------------------------------------------------------------------------------
@@ -300,12 +401,10 @@ def test_a_first_sign_in_gets_a_users_row_and_an_erased_account_is_refused(
 # --- the HTTP edge --------------------------------------------------------------------------
 
 
-def test_another_host_or_origin_is_refused(client: TestClient) -> None:
-    headers = {**_HEADERS, "Authorization": f"Bearer {_token()}"}
-    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
-
+@pytest.mark.parametrize("protocol", [_OLD, _NEW])
+def test_another_host_or_origin_is_refused(client: TestClient, protocol: str) -> None:
     def status(**extra: str) -> int:
-        return client.post("/mcp", json=body, headers={**headers, **extra}).status_code
+        return _rpc(client, "tools/list", {}, protocol=protocol, **extra).status_code
 
     assert status(Host="evil.test") == 421  # noqa: PLR2004
     assert status(Origin="https://evil.test") == 403  # noqa: PLR2004
@@ -327,10 +426,11 @@ def test_a_huge_body_is_refused(client: TestClient) -> None:
     assert response.status_code == 413  # noqa: PLR2004
 
 
-def test_requests_are_limited_per_user(app: FastAPI, client: TestClient) -> None:
+@pytest.mark.parametrize("protocol", [_OLD, _NEW])
+def test_requests_are_limited_per_user(app: FastAPI, client: TestClient, protocol: str) -> None:
     app.state.rate_limiter = RateLimiter(InMemoryRateLimitStore(), default_limit=1)
-    assert _rpc(client, "tools/list", {}).status_code == 200  # noqa: PLR2004
-    limited = _rpc(client, "tools/list", {})
+    assert _rpc(client, "tools/list", {}, protocol=protocol).status_code == 200  # noqa: PLR2004
+    limited = _rpc(client, "tools/list", {}, protocol=protocol)
     assert limited.status_code == 429  # noqa: PLR2004
     assert "retry-after" in limited.headers
     assert _rpc(client, "tools/list", {}, token=_token("u2")).status_code == 200  # noqa: PLR2004
@@ -452,7 +552,9 @@ def test_the_user_is_unbound_again_also_when_the_tool_raises(
     assert after == [None, None]
 
 
-def test_errors_and_logs_give_nothing_away(client: TestClient, factory: _Factory) -> None:
+def test_errors_and_logs_give_nothing_away(
+    client: TestClient, factory: _Factory, caplog: pytest.LogCaptureFixture
+) -> None:
     unknown = _call(client, "prepare_turn", persona_id="nope", message="m")["content"][0]["text"]
     assert "No persona with this id" in unknown
     assert "nope" not in unknown
@@ -469,22 +571,23 @@ def test_errors_and_logs_give_nothing_away(client: TestClient, factory: _Factory
     finally:
         _loguru_logger.remove(sink)
     assert failed["isError"] is True
-    logged = "".join(lines)
+    logged = "".join(lines) + caplog.text
     assert "RuntimeError" in logged
     for private in ("my secret", "my message"):
         assert private not in failed["content"][0]["text"]
         assert private not in logged
 
 
+@pytest.mark.parametrize("protocol", [_OLD, _NEW])
 def test_a_malformed_call_is_not_quoted_in_the_log(
-    client: TestClient, caplog: pytest.LogCaptureFixture
+    client: TestClient, caplog: pytest.LogCaptureFixture, protocol: str
 ) -> None:
-    """The MCP library itself logs the values of a request it cannot read."""
+    """The MCP library has its own log, and version 1 quoted the values of such a request there."""
     for params in (
         {"name": "save_turn", "arguments": "my secret"},
         {"name": "save_turn", "arguments": {"message": {"my secret": 1}}},
     ):
-        _rpc(client, "tools/call", params)
+        assert "my secret" not in _rpc(client, "tools/call", params, protocol=protocol).text
     assert "my secret" not in caplog.text
 
 

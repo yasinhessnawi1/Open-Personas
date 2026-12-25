@@ -232,7 +232,7 @@ turn logging), compose `persona-core` with
   `text_diff`, `text_summarize`, and `render_diagram`. A `TOOL_CATALOG` enumerates
   the full set for persona driven tool selection.
 - **MCP.** A Streamable HTTP MCP client and adapter, plus built in MCP servers
-  (`time` / `calculator` / `filesystem` / `weather`) as thin FastMCP subprocesses,
+  (`time` / `calculator` / `filesystem` / `weather`) as thin MCP server subprocesses,
   indexed by a declarative `mcp_catalog.toml`.
 - **Skills.** Four built in packs: `web_research`, `data_analysis`,
   `document_generation` (one parameterized skill spanning docx, pdf, pptx, xlsx, md,

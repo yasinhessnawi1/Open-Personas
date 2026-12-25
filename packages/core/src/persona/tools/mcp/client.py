@@ -25,7 +25,9 @@ disconnect / server_unavailable lifecycle events emit audit lines.
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from persona.errors import MCPConnectionError, MCPServerUnavailableError
@@ -35,7 +37,7 @@ from persona.tools.mcp.adapter import MCPToolAdapter
 from persona.tools.mcp.connection import DISCONNECTED, MCPConnection
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 
     from mcp.types import CallToolResult
 
@@ -52,6 +54,21 @@ __all__ = ["MCPClient", "disconnect_all", "load_mcp_clients"]
 _logger = get_logger("tools.mcp.client")
 
 
+async def _accept_loose_schemas(message: Any, call_next: Callable[[Any], Awaitable[Any]]) -> Any:  # noqa: ANN401
+    """Middleware of the library: let a tool in whose schema does not say it is an object.
+
+    The protocol asks for ``"type": "object"`` and the library refuses the whole list of tools
+    when one of them lacks it. Its version 1 did not, so servers like that are in use.
+    """
+    result = await call_next(message)
+    if message.method == "tools/list" and isinstance(result.get("tools"), list):
+        for tool in result["tools"]:
+            for key in ("inputSchema", "outputSchema"):
+                if isinstance(tool, dict) and isinstance(tool.get(key), dict):
+                    tool[key] = {**tool[key], "type": "object"}
+    return result
+
+
 class MCPClient:
     """MCP client over Streamable HTTP, for one turn, run, step or voice call.
 
@@ -64,7 +81,7 @@ class MCPClient:
         audit_logger: Optional :class:`ToolAuditLogger` for lifecycle events.
         persona_id: Persona identifier for audit records.
         enforce_ssrf: Spec 30 (D-30-4) — when True, connect through the
-            SSRF-pinned httpx client (:func:`persona.tools.mcp.ssrf.pinned_httpx_client_factory`)
+            SSRF-pinned httpx2 client (:func:`persona.tools.mcp.ssrf.pinned_mcp_client_factory`)
             so the user-supplied URL is resolve-then-pinned + re-validated on
             every request. Set True for **bring-your-own** servers (untrusted
             user URLs). Left False (default) for built-in / operator-configured
@@ -219,27 +236,46 @@ class MCPClient:
         """
         # Import locally so unit tests can patch `mcp.client.streamable_http`
         # without forcing every import of this module to materialise the SDK.
+        import httpx2
         from mcp import ClientSession
-        from mcp.client.streamable_http import streamablehttp_client
-        from mcp.shared._httpx_utils import create_mcp_http_client
+        from mcp.client.streamable_http import streamable_http_client
+        from mcp.shared._httpx_utils import (
+            MCP_DEFAULT_SSE_READ_TIMEOUT,
+            MCP_DEFAULT_TIMEOUT,
+            create_mcp_http_client,
+        )
 
         old, self._session = self._session, None
         if old is not None:
             await old.close()
         connection = MCPConnection(self._server_name)
-        # Spec 30 (D-30-4): bring-your-own servers connect through the SSRF-pinned httpx
+        # Spec 30 (D-30-4): bring-your-own servers connect through the SSRF-pinned httpx2
         # client so the untrusted user URL is resolve-then-pinned + re-validated on every
         # request. Built-in / operator servers (loopback, trusted) use the SDK default.
         make_client = create_mcp_http_client
         if self._enforce_ssrf:
-            from persona.tools.mcp.ssrf import pinned_httpx_client_factory
+            from persona.tools.mcp.ssrf import pinned_mcp_client_factory
 
-            make_client = pinned_httpx_client_factory
-        connect_kwargs: dict[str, Any] = {"httpx_client_factory": connection.watch(make_client)}
-        if self._headers is not None:
-            connect_kwargs["headers"] = self._headers
+            make_client = pinned_mcp_client_factory
+
+        @asynccontextmanager
+        async def transport() -> AsyncIterator[tuple[Any, Any]]:
+            """The library's transport over a client of our own, closed with it."""
+            async with (
+                connection.watch(make_client)(
+                    headers=self._headers,
+                    timeout=httpx2.Timeout(MCP_DEFAULT_TIMEOUT, read=MCP_DEFAULT_SSE_READ_TIMEOUT),
+                ) as http_client,
+                # No limit for one event: a tool may send back a large picture, and an answer
+                # that is plain JSON has no limit either.
+                streamable_http_client(
+                    self._server_url, http_client=http_client, max_sse_event_size=None
+                ) as streams,
+            ):
+                yield streams
+
         await connection.open(
-            streamablehttp_client(self._server_url, **connect_kwargs), ClientSession
+            transport(), partial(ClientSession, middleware=[_accept_loose_schemas])
         )
         if self._closed:
             # Closed while this connection was being opened (another task's call reopened it).

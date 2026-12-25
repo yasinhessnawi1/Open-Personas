@@ -19,12 +19,12 @@ from persona.tools.mcp.client import MCPClient
 
 
 def _tool_def(name: str = "do_thing") -> SimpleNamespace:
-    return SimpleNamespace(name=name, description="d", inputSchema={"type": "object"})
+    return SimpleNamespace(name=name, description="d", input_schema={"type": "object"})
 
 
 def _result(text: str) -> SimpleNamespace:
     return SimpleNamespace(
-        content=[SimpleNamespace(text=text, type="text")], isError=False, structuredContent=None
+        content=[SimpleNamespace(text=text, type="text")], is_error=False, structured_content=None
     )
 
 
