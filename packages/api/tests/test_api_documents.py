@@ -207,6 +207,26 @@ class TestDeleteDocument:
         )
         assert refs == []
 
+    def test_deletes_the_copy_staged_for_the_file_tools(
+        self, client: TestClient, sandbox_root: Path, document_store: DocumentStore
+    ) -> None:
+        client.app.state.workspace_root = sandbox_root  # type: ignore[attr-defined]
+        ref = document_service.upload(
+            file_storage=LocalFileStorage(sandbox_root),
+            owner_id="u1",
+            persona_id="astrid",
+            conversation_id="conv_u1",
+            file_bytes=b"hello",
+            filename="memo.txt",
+            document_store=document_store,
+        )
+        copy = sandbox_root / "u1/astrid/uploads/conv_u1/memo.txt"
+        copy.parent.mkdir(parents=True)
+        copy.write_bytes(b"hello")
+        resp = client.delete(f"/v1/conversations/conv_u1/documents/{ref.doc_ref}", headers=_auth())
+        assert resp.status_code == 204
+        assert not copy.exists()
+
     def test_idempotent_on_unknown_ref(self, client: TestClient) -> None:
         resp = client.delete(
             "/v1/conversations/conv_u1/documents/never-existed",

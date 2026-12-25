@@ -17,6 +17,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 from persona.approvals import is_decision_cue
 from persona.graph.errors import GraphNodeBusyError
+from persona.logging import get_logger
 from persona.stores.episodic import EpisodicStore
 
 from persona_api.approvals import ApprovalStore
@@ -62,6 +63,8 @@ if TYPE_CHECKING:
     from persona.approvals import ProposalStatus
 
     from persona_api.approvals.resolver import ResolutionOutcome
+
+_log = get_logger("api.conversations")
 
 router = APIRouter(prefix="/v1", tags=["conversations"])
 
@@ -263,14 +266,18 @@ async def delete_conversation(
     # failure leaves the conversation in place and the delete can be retried.
     file_storage = getattr(request.app.state, "file_storage", None)
     build_document_store = getattr(request.app.state, "build_document_store", None)
+    remove_documents = None
     if file_storage is not None and build_document_store is not None:
-        document_service.remove_all_for_conversation(
+        remove_documents = functools.partial(
+            document_service.remove_all_for_conversation,
             file_storage=file_storage,
             owner_id=user.id,
             persona_id=persona_id,
             conversation_id=conversation_id,
             document_store=build_document_store(),
+            workspace_root=getattr(request.app.state, "workspace_root", None),
         )
+        remove_documents()
 
     # R9-311: how the episodic forget is kept from being stranded by a failure. Durable when a
     # worker here runs the forget job; otherwise the forget runs before the row delete.
@@ -321,6 +328,19 @@ async def delete_conversation(
             "this conversation's memory is being reorganised, try again",
             context={"conversation_id": conversation_id},
         ) from exc
+
+    # An upload that ended between the two steps above has stored its document again. One that
+    # ends from here on finds the row gone and removes its own (routes/uploads.py). The delete
+    # has happened, so a failure is logged and does not answer 500.
+    if remove_documents is not None:
+        try:
+            await asyncio.to_thread(remove_documents)
+        except Exception as exc:  # noqa: BLE001 - logged; the row cannot come back
+            _log.warning(
+                "documents of a deleted conversation may be left; conversation={cid} error={err}",
+                cid=conversation_id,
+                err=type(exc).__name__,
+            )
 
     # (Spec 13 T12 inserts its image-workspace-cascade here when it lands.)
 
@@ -497,7 +517,10 @@ async def post_message(
             conversation_id=conversation_id,
         )
         persona_id_for_docs = str(conversation_row["persona_id"])
-        document_context = document_service.build_document_context(
+        # In a thread, so other requests go on: it embeds the message for the documents that
+        # are searched, and parses one that was stored before its text was.
+        document_context = await asyncio.to_thread(
+            document_service.build_document_context,
             file_storage=request.app.state.file_storage,
             owner_id=user.id,
             persona_id=persona_id_for_docs,

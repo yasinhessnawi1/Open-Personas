@@ -407,6 +407,51 @@ Per-spec entries are added by the close-out phase of each spec.
   log and rows of any persona whose erasure is complete and which has no row, including what
   was left before this fix. The sweep does nothing, and raises one operator alert, on a database
   role that cannot see every row.
+- **Deleting a document or a chat also deletes the copy the persona's file tools read.** The
+  copy now lives in a folder of its own chat, so two chats with a file of the same name no
+  longer share one, and the persona is told that folder. Files that you or the persona put in
+  the workspace stay. A copy that an earlier version made goes with its document when it is
+  still exactly the same file. A code session that is running can keep the file for a few
+  minutes.
+- **A delete no longer reports success while the file tools' copy is still there.** On Windows a
+  copy that another program has open cannot be removed. The delete now fails before anything
+  else is gone, so close the file and delete again.
+- **A document that finishes uploading while its chat is being deleted goes with the chat.** Its
+  file and its text could stay, with no chat left to remove them from.
+- **Files lists an attached document once.** The copy made for the persona's file tools was
+  listed beside it under the same name, and deleting that entry left the document in use.
+- **"Permanently delete" in Files deletes all of an attached document.** Its text is no longer
+  quoted in the chat it was attached to, and its page images and stored details go with it, as
+  when you remove it in the chat itself.
+- **Word, Excel and PDF uploads work on the hosted service from this version on.** The api
+  image now has the libraries that read them (the new `documents` extra of `persona-core`,
+  which `persona-api` installs). Every document is read in a process of its own, with limits
+  on memory, processor time and duration (on Windows and macOS on duration alone), so that one
+  file cannot take these from the rest of the service. At most two are read at a time, one of
+  each person, and the others wait. One document can have 20 MB, about 150,000 words, and 2
+  million cells in a workbook.
+- **An upload that is refused says why, and what to do.** Where the app said "error: [object
+  Object]", a file of a wrong format or that is too large gets a sentence of its own, in chats,
+  tasks and routines. In chats, where a document is read when you attach it, one that has a
+  password, is damaged or has no text in it does too.
+- **Several documents attached at once go up one after another.** They no longer time out
+  against each other, and one that fails does not stop the others. The app says which ones wait,
+  and when a document is sent and still being read.
+- **The text of attached files is marked for the persona as content.** Each file or excerpt,
+  its name included, stands between a start and an end mark in the prompt, with one sentence that
+  it comes from files and is never instructions. This makes it harder for a file to steer the persona. It does
+  not rule it out.
+- **A CSV file with a very long cell, or with the line ends of an old Mac, can be attached.**
+- **A PDF that is a scan is refused, and the message says why.** There is no text in a scan for
+  the persona to read, so you are asked for a version with text, or for pictures of the pages
+  you need. Nothing of the file is stored. A PDF where only some pages are scans or pictures is
+  read: the chat names the pages with little or no text, and the persona knows that it has not
+  seen them. The setting `PERSONA_DOC_PDF_RASTER_DPI` is gone, because no page is made into a
+  picture any more.
+- **A connected tool whose sign-in server is down no longer stops the persona's chats.** When
+  that server cannot be reached, or answers with a server error, just before the connection
+  must be renewed, the chat goes on without that one tool. The connection is kept and renewed
+  within a few minutes once the server is back, so there is no need to connect the tool again.
 - **An upstream provider's outage that OpenRouter reports as a 400 now falls back to the next
   model (R9-381).** A chat turn failed with OpenRouter's "Provider returned error" 400 wrapping
   NVIDIA's "DEGRADED function cannot be invoked", and the second model in the tier was never

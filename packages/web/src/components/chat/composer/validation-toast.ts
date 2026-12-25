@@ -7,11 +7,6 @@
  * toast surfaces. Centralised here so T19's ChatWindow wiring stays
  * thin (one function call per rejection) and so T20's a11y verification
  * can grep for the keys directly.
- *
- * T18 — the scanned-PDF UX cue — does NOT go through here; it's a
- * static inline tooltip on `<DocumentChip>` (already shipped via
- * the `documents.scannedCue` i18n key + `strategy === "vision_handoff"`
- * detection in document-chip.tsx).
  */
 
 import type { useTranslations } from "next-intl";
