@@ -131,7 +131,7 @@ Memory search runs on our own servers. The models that find relevant memories, a
 | AI model companies, through OpenRouter | Write the replies and do the other work listed above. OpenAI also makes the pictures a persona makes for you | The content of each model request | Mostly United States, some elsewhere |
 | Cloudflare (Workers AI) | Makes a picture when OpenAI's picture model is not available | What the picture should show, and the persona's visual style | The United States and other countries where Cloudflare operates |
 | Tavily | Web search, when a persona searches the web | The search words the persona chose | United States |
-| E2B | Runs code in an isolated sandbox, when a persona runs code | The code and the files it needs | United States |
+| E2B | Runs code in an isolated sandbox, when a persona runs code or makes a file | The code, and the files that go with it (see "Running code" below) | United States |
 | Postmark | Carries email, if you connect the email channel | Sender, recipient, subject and text of each email | United States |
 | Twilio | Carries SMS and WhatsApp messages, if you use a persona there. The app still shows both as coming soon | The messages a persona sends there and the messages you write there, with your phone number | United States |
 | Microsoft Azure | Will host our voice server, when voice launches | The audio and text of a voice call while it runs, and the persona, memories and conversation the call needs, read from our database over an encrypted link | EU (Belgium Central) |
@@ -144,7 +144,7 @@ Memory search runs on our own servers. The models that find relevant memories, a
 - **Web search**: when a persona searches the web, the search words it chose go to Tavily.
 - **Web pages**: when a persona reads a web page, our server fetches that page from its website.
 - **Exchange rates**: when a persona converts money, our server asks Frankfurter (frankfurter.dev) for the rate. It gets only the two currencies, nothing about you.
-- **Running code**: when a persona runs code, the code and the files it needs go to E2B.
+- **Running code**: when a persona runs code, the code goes to E2B, with the documents attached to that conversation, the pictures in your message and the persona's own working files. Files a persona makes, such as a PDF, are made there too.
 - **Pictures**: when a persona makes a picture for you, what the picture should show and the persona's visual style go through OpenRouter to a picture model from OpenAI. If that model is not available, they go to Cloudflare Workers AI instead.
 - **Tools you add**: if you connect a tool or server, it gets what the persona sends it. For example, if you connect GitHub (you sign in to GitHub to allow it), GitHub gets the requests the persona makes there.
 - **Claude**: if you use a persona in Claude, Anthropic gets the persona and what it remembers, under your own Claude account (see "Using a persona in Claude").
