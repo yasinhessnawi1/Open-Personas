@@ -113,10 +113,14 @@ class _Stripe:
     def __init__(self) -> None:
         self.held: dict[str, dict[str, Any]] = {}
         self.fails = False
+        #: The answers to "list the subscriptions" and "retrieve the customer" when it is gone.
+        self.list_error: stripe.StripeError | None = None
+        self.customer: dict[str, Any] | stripe.StripeError = {"id": "cus_1", "object": "customer"}
         self.calls: list[dict[str, Any]] = []
         #: Runs after the answer is taken and before the handler gets it.
         self.meanwhile: Callable[[], None] | None = None
         self.subscriptions = SimpleNamespace(list=self._list)
+        self.customers = SimpleNamespace(retrieve=self._retrieve_customer)
 
     def hold(self, *subs: dict[str, Any]) -> None:
         self.held.update({s["id"]: s for s in subs})
@@ -128,6 +132,8 @@ class _Stripe:
         self.calls.append(params)
         if self.fails:
             raise stripe.APIConnectionError("stripe is down")
+        if self.list_error is not None:
+            raise self.list_error
         assert params["customer"] == "cus_1"
         answer = stripe.ListObject.construct_from(
             {"object": "list", "has_more": False, "data": list(self.held.values())}, "sk_test_x"
@@ -135,6 +141,12 @@ class _Stripe:
         if self.meanwhile is not None:
             self.meanwhile()
         return answer
+
+    def _retrieve_customer(self, customer_id: str) -> Any:
+        assert customer_id == "cus_1"
+        if isinstance(self.customer, stripe.StripeError):
+            raise self.customer
+        return stripe.Customer.construct_from(self.customer, "sk_test_x")
 
 
 class _Policy:
@@ -504,6 +516,65 @@ def test_a_failed_read_raises_and_leaves_the_row_alone(world: _World) -> None:
 
     with pytest.raises(stripe.APIConnectionError):
         world.deleted(sub)
+
+    assert world.row == before
+
+
+def _no_such_customer() -> stripe.InvalidRequestError:
+    return stripe.InvalidRequestError(
+        "No such customer: 'cus_1'", param="customer", code="resource_missing", http_status=400
+    )
+
+
+def test_a_customer_deleted_at_stripe_has_no_subscription_left(world: _World) -> None:
+    sub = _sub("sub_1")
+    world.stripe.hold(sub)
+    world.checkout_completed("sub_1")
+    world.stripe.list_error = _no_such_customer()
+    world.stripe.customer = {"id": "cus_1", "object": "customer", "deleted": True}
+
+    world.deleted(sub)
+
+    assert world.state == _FREE
+
+
+@pytest.mark.parametrize(
+    "customer",
+    [
+        pytest.param(_no_such_customer(), id="missing-too-as-with-a-key-for-the-wrong-mode"),
+        pytest.param({"id": "cus_1", "object": "customer"}, id="still-there"),
+        pytest.param(
+            {"id": "cus_1", "object": "customer", "deleted": False}, id="says-it-is-not-deleted"
+        ),
+        pytest.param(stripe.APIConnectionError("stripe is down"), id="no-answer"),
+        pytest.param(stripe.AuthenticationError("bad key"), id="key-refused"),
+    ],
+)
+def test_a_missing_customer_that_stripe_does_not_call_deleted_keeps_the_plan(
+    world: _World, customer: dict[str, Any] | stripe.StripeError
+) -> None:
+    sub = _sub("sub_1")
+    world.stripe.hold(sub)
+    world.checkout_completed("sub_1")
+    before = world.row
+    world.stripe.list_error = _no_such_customer()
+    world.stripe.customer = customer
+
+    with pytest.raises(stripe.StripeError):
+        world.updated(sub)
+
+    assert world.row == before
+    assert world.state == ("plus", "active", "sub_1")
+
+
+def test_a_deleted_customer_does_not_excuse_another_failure(world: _World) -> None:
+    """Only "no such customer" leads to the question; a refused key never does."""
+    world.stripe.list_error = stripe.AuthenticationError("bad key", http_status=401)
+    world.stripe.customer = {"id": "cus_1", "object": "customer", "deleted": True}
+    before = world.row
+
+    with pytest.raises(stripe.AuthenticationError):
+        world.updated(_sub("sub_1"))
 
     assert world.row == before
 

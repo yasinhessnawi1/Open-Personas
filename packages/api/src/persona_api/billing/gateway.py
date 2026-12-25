@@ -111,18 +111,33 @@ def list_live_subscriptions(
 
     Lists every status (``status="all"``) and drops only the ended ones, the same rule the
     account eraser uses, so ``past_due``, ``unpaid``, ``paused`` and ``incomplete`` all
-    count. Any SDK error propagates.
+    count. A customer that was deleted at Stripe has none left. Any other SDK error
+    propagates.
     """
     from persona_api.services.subscription_service import (  # noqa: PLC0415
         ENDED_SUBSCRIPTION_STATUSES,
     )
 
-    listed = client.subscriptions.list(
-        params={"customer": customer_id, "status": "all", "limit": 100}
-    )
-    return [
-        sub for sub in listed.auto_paging_iter() if sub.status not in ENDED_SUBSCRIPTION_STATUSES
-    ]
+    try:
+        listed = client.subscriptions.list(
+            params={"customer": customer_id, "status": "all", "limit": 100}
+        )
+        return [
+            sub
+            for sub in listed.auto_paging_iter()
+            if sub.status not in ENDED_SUBSCRIPTION_STATUSES
+        ]
+    except Exception as exc:
+        # The code alone proves nothing: a key for the wrong mode gets it for every customer,
+        # and "none left" puts a payer on the free plan. Only Stripe saying "deleted" counts.
+        if _is_resource_missing(exc) and _is_deleted_customer(client, customer_id):
+            return []
+        raise
+
+
+def _is_deleted_customer(client: stripe.StripeClient | Any, customer_id: str) -> bool:  # noqa: ANN401
+    """Whether Stripe itself says the customer was deleted. Any SDK error propagates."""
+    return getattr(client.customers.retrieve(customer_id), "deleted", None) is True
 
 
 class StripeGateway:

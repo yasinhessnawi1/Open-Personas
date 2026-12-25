@@ -362,11 +362,13 @@ Per-spec entries are added by the close-out phase of each spec.
   longer writes what it says: the webhook asks Stripe for the customer's subscriptions and
   stores the one that is live and paid. So a late event cannot give an ended plan back, and the
   end of an old subscription does not touch a newer one. When Stripe cannot be asked, the
-  webhook answers with an error and Stripe sends the event again. A paid subscription that
-  matches no configured plan, or has no period, is now a WARNING, and two live subscriptions
-  for one customer are an ERROR, both with ids only. A subscription made for an account that
-  has been erased is now really cancelled: that check failed on the Stripe SDK's own Customer
-  object. Prices and credit amounts are unchanged.
+  webhook answers with an error and Stripe sends the event again. A customer deleted at Stripe
+  has no subscription left, but only when Stripe itself says that it was deleted: "no such
+  customer" alone, which a key for the wrong mode also gets, never ends a plan. A paid
+  subscription that matches no configured plan, or has no period, is now a WARNING, and two live
+  subscriptions for one customer are an ERROR, both with ids only. A subscription made for an
+  account that has been erased is now really cancelled: that check failed on the Stripe SDK's
+  own Customer object. Prices and credit amounts are unchanged.
 - **An erased persona's tool audit no longer comes back when one of its avatar jobs ends late
   (R9-383).** A persona erased while its avatar was being generated got one tool audit line
   back after the erasure, recreating `{persona}.tools.jsonl` in the audit root for good (or a
