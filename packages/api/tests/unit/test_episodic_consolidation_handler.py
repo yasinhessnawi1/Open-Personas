@@ -102,6 +102,7 @@ def test_handler_runs_the_engine_owner_scoped_and_meters() -> None:
     metered: list[dict[str, object]] = []
     context = SimpleNamespace(
         owner_id="u1",
+        idempotency_key="episodic_consolidation:p1:1",
         meter=lambda **kwargs: metered.append(kwargs),
         connection=_persona_found,
     )

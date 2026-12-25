@@ -83,6 +83,14 @@ class _Context:
     def job_id(self) -> str:
         return "job-1"
 
+    @property
+    def idempotency_key(self) -> str:
+        return "the-key-of-job-1"
+
+    @property
+    def priority(self) -> int:
+        return 0
+
     @contextmanager
     def connection(self) -> Iterator[Any]:
         self.connections += 1

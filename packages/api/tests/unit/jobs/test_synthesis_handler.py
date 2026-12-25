@@ -47,6 +47,14 @@ class _FakeContext:
     def job_id(self) -> str:
         return "job-1"
 
+    @property
+    def idempotency_key(self) -> str:
+        return synthesis_idempotency_key(_payload())
+
+    @property
+    def priority(self) -> int:
+        return 0
+
     @contextlib.contextmanager
     def connection(self) -> Iterator[object]:
         yield object()

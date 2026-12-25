@@ -49,6 +49,7 @@ def build_window(
     interaction_id: str,
     persona_id: str,
     channel: str = "chat",
+    max_messages: int | None = None,
 ) -> Window | None:
     """Window an interaction for synthesis, or ``None`` if nothing is new.
 
@@ -60,12 +61,15 @@ def build_window(
         interaction_kind / interaction_id / persona_id: provenance material.
         channel: The originating surface (``chat`` / ``voice``, Spec V13) → the
             minted node's provenance channel. Defaults to ``chat``.
+        max_messages: Read at most this many new messages. The high-water-mark is then the
+            end of that piece, so the rest is still new to the next call. ``None``: all.
     """
     total = len(messages)
     if total <= synthesised_up_to:
         return None  # nothing new past the marker — the idempotency skip
 
-    tail = messages[synthesised_up_to:]
+    end = total if max_messages is None else min(total, synthesised_up_to + max_messages)
+    tail = messages[synthesised_up_to:end]
     transcript = "\n".join(f"{role}: {content}" for role, content in tail)
 
     parts: list[str] = []
@@ -82,5 +86,5 @@ def build_window(
             content=content,
             channel=channel,
         ),
-        high_water_mark=total,
+        high_water_mark=end,
     )

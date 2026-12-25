@@ -32,16 +32,26 @@ run too would charge the window twice. A provider error bills nothing either, so
 kinds of failed run are treated alike. An unbilled run still counts on the free-model
 daily meter, because it was a real request. A run that finds its conversation deleted
 after the model call is billed like any other closing run, without advancing the marker.
+
+**At the limit for background work the chat waits, and is read later in pieces (R9-094).** The
+job then queues ONE held job for the conversation and ends; while that one waits, the jobs of
+later turns end at once, because it reads whatever is there when it runs. A held job never asks
+the limit again. It reads at most :data:`HELD_PIECE` messages, so that a month of chat does not
+go through one call that keeps eight facts, and queues the next piece itself. Every piece has a
+key of its own, and so a charge of its own.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, Final, Protocol, runtime_checkable
 
+from persona.errors import JobPostponedError
 from persona.extraction import InteractionKind
 from persona.jobs import (
     MEDIUM_LEASE,
     SYNTHESIS_JOB_TYPE,
+    JobState,
     JobTypeSpec,
     RetryPolicy,
     SynthesisJobPayload,
@@ -56,6 +66,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from persona_api.db.models import conversations, messages, synthesis_markers
+from persona_api.jobs.queue import HELD_PRIORITY
 from persona_api.services.background_billing import (
     bill_background_llm,
     meter_background_free_model,
@@ -75,12 +86,14 @@ if TYPE_CHECKING:
 
     from persona_api.editions.credits_policy import CreditsPolicy
     from persona_api.jobs.queue import JobQueue
+    from persona_api.services.background_limit import HeldUntil
 
 # ``SYNTHESIS_JOB_TYPE`` / ``SynthesisJobPayload`` / ``synthesis_idempotency_key`` are
 # re-exported from ``persona.jobs`` (V13 D-4-amended: the ONE canonical synthesis
 # contract lives in core so the api + voice writers cannot drift). Kept in ``__all__``
 # so existing ``from persona_api.jobs.handlers.synthesis import ...`` imports still work.
 __all__ = [
+    "HELD_PIECE",
     "SYNTHESIS_JOB_TYPE",
     "SYNTHESIS_RETRY",
     "InteractionData",
@@ -103,6 +116,19 @@ _TRANSCRIPT_ROLES = ("user", "assistant")
 #: dead-letters on ``is_exhausted(attempt)``; the handler reads the same policy to give up
 #: on an unreadable window on that last run rather than raise (R9-254).
 SYNTHESIS_RETRY = RetryPolicy(max_attempts=3)
+
+#: How many messages one held job reads. Only held jobs: reading every long chat in pieces
+#: would raise what people pay for it.
+HELD_PIECE: Final = 20
+
+#: How soon a turn's job looks again while a worker is reading an earlier piece of its chat.
+_BEHIND_A_PIECE: Final = timedelta(minutes=1)
+
+
+def _held_key(interaction_id: str, read_up_to: int | None = None) -> str:
+    """The key of the held job that reads on from ``read_up_to``; without it, their prefix."""
+    prefix = f"synthesis:held:{interaction_id}:"
+    return prefix if read_up_to is None else f"{prefix}{read_up_to}"
 
 
 class InteractionData(BaseModel):
@@ -175,7 +201,15 @@ class SynthesisHandler:
         cost_source: CostSource | None = None,
         floor: int = 1,
         retry: RetryPolicy = SYNTHESIS_RETRY,
+        queue: JobQueue | None = None,
+        held_until: HeldUntil | None = None,
     ) -> None:
+        """``held_until`` is the limit for background work (``None``: there is none).
+
+        Work that waits goes to ``queue``; without one a held job reads everything at once.
+        """
+        self._queue = queue
+        self._held_until = held_until
         self._runner = runner
         self._retry = retry
         self._repo = repository
@@ -200,6 +234,9 @@ class SynthesisHandler:
         billable: UsageTotals | None = None
         unreadable: ExtractionOutputError | None = None
         retry_later = False
+        held = self._queue is not None and context.priority == HELD_PRIORITY
+        if not held and self._leave_for_later(payload, context):
+            return
         with context.connection() as conn:
             data = self._repo.read(conn, owner_id=context.owner_id, payload=payload)
             if data is None:
@@ -212,6 +249,7 @@ class SynthesisHandler:
                 interaction_id=payload.interaction_id,
                 persona_id=payload.persona_id,
                 channel=payload.channel,
+                max_messages=HELD_PIECE if held else None,
             )
             if window is None:
                 return  # nothing new past the marker — the idempotency no-op.
@@ -291,7 +329,7 @@ class SynthesisHandler:
                 cost_usd=billable.cost_usd,
                 failed_tries=billable.failed_tries,
                 surface="synthesis",
-                billing_key=synthesis_idempotency_key(payload),
+                billing_key=context.idempotency_key,
                 cost_source=self._cost_source,
                 floor=self._floor,
             )
@@ -299,6 +337,11 @@ class SynthesisHandler:
         # R9-254: an unreadable window is retried by the executor, unbilled (see above).
         if unreadable is not None and retry_later:
             raise unreadable
+
+        # R9-094: the rest of a chat that waited. After the charge: if this fails, the retry
+        # reads on from the marker, and the next piece is read without one.
+        if held and window.high_water_mark < len(data.messages):
+            self._hold(payload, context, read_up_to=window.high_water_mark, until=datetime.now(UTC))
 
         # Synthesis-tail consolidation trigger (K7-D-5): only when knowledge was
         # written (the graph got dirty). Outside the job transaction — a best-effort
@@ -308,6 +351,51 @@ class SynthesisHandler:
                 self._enqueue_consolidation(context.owner_id)
             except Exception:  # noqa: BLE001 — the enqueue is best-effort, off the critical path
                 _logger.warning("consolidation enqueue failed", owner_id=context.owner_id)
+
+    def _leave_for_later(self, payload: SynthesisJobPayload, context: JobContext) -> bool:
+        """Whether a held job reads this turn instead: one that waits already, or a new one.
+
+        Raises:
+            JobPostponedError: A worker is reading an earlier piece of this chat. It may have
+                looked before this turn was there, so this job looks again when it is done.
+        """
+        if self._queue is None or self._held_until is None:
+            return False
+        waiting = self._queue.latest(
+            owner_id=context.owner_id,
+            job_type=SYNTHESIS_JOB_TYPE,
+            idempotency_key_prefix=_held_key(payload.interaction_id),
+        )
+        if waiting is not None and waiting.state is JobState.QUEUED:
+            return True
+        if waiting is not None and waiting.state in (JobState.CLAIMED, JobState.RUNNING):
+            raise JobPostponedError(
+                "an earlier part of this chat is being read",
+                until=datetime.now(UTC) + _BEHIND_A_PIECE,
+                context={"interaction_id": payload.interaction_id},
+            )
+        until = self._held_until(context.owner_id, payload.interaction_id)
+        if until is None:
+            return False
+        with context.connection() as conn:
+            data = self._repo.read(conn, owner_id=context.owner_id, payload=payload)
+        if data is not None and data.synthesised_up_to < len(data.messages):
+            self._hold(payload, context, read_up_to=data.synthesised_up_to, until=until)
+        return True
+
+    def _hold(
+        self, payload: SynthesisJobPayload, context: JobContext, *, read_up_to: int, until: datetime
+    ) -> None:
+        """Queue the held job that reads on from ``read_up_to``, with today's payload."""
+        if self._queue is None:  # pragma: no cover - both callers have one
+            return
+        self._queue.hold(
+            type=SYNTHESIS_JOB_TYPE,
+            owner_id=context.owner_id,
+            payload=payload.model_dump(),
+            idempotency_key=_held_key(payload.interaction_id, read_up_to),
+            until=until,
+        )
 
     def _retry_later(
         self,
@@ -439,6 +527,8 @@ def register_synthesis_handler(
     rls_engine: Engine | None = None,
     cost_source: CostSource | None = None,
     floor: int = 1,
+    queue: JobQueue | None = None,
+    held_until: HeldUntil | None = None,
 ) -> None:
     """Register the synthesis handler (A0's second tenant) with its declared idempotency.
 
@@ -457,6 +547,8 @@ def register_synthesis_handler(
                 rls_engine=rls_engine,
                 cost_source=cost_source,
                 floor=floor,
+                queue=queue,
+                held_until=held_until,
             ),
             idempotency_key=synthesis_idempotency_key,
             retry=SYNTHESIS_RETRY,

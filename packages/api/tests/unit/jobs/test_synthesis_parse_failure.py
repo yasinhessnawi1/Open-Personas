@@ -120,8 +120,9 @@ def _runner(backend: _ScriptedBackend, store: _MemoryStore) -> Synthesizer:
 
 
 class _Context:
-    def __init__(self, *, attempt: int) -> None:
+    def __init__(self, *, attempt: int, turn: int = 3) -> None:
         self._attempt = attempt
+        self._turn = turn
         self.meters: list[Mapping[str, str] | None] = []
 
     @property
@@ -131,6 +132,14 @@ class _Context:
     @property
     def job_id(self) -> str:
         return "job-1"
+
+    @property
+    def idempotency_key(self) -> str:
+        return synthesis_idempotency_key(_payload_at(self._turn))
+
+    @property
+    def priority(self) -> int:
+        return 0
 
     @property
     def attempt(self) -> int:
@@ -553,7 +562,7 @@ async def test_a_later_turns_job_does_not_charge_the_unread_window_again() -> No
     with pytest.raises(ExtractionOutputError):
         await handler.handle(_payload_at(3), _Context(attempt=1))
     repo.transcript = (*repo.transcript, ("user", "next turn"), ("assistant", "sure"))
-    await handler.handle(_payload_at(5), _Context(attempt=1))
+    await handler.handle(_payload_at(5), _Context(attempt=1, turn=5))
     await handler.handle(_payload_at(3), _Context(attempt=2))  # A's retry: nothing left
 
     assert repo.advanced == [5]

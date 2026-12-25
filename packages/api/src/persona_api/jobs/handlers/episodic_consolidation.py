@@ -20,11 +20,12 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
-from persona.jobs import MEDIUM_LEASE, JobPayload, JobTypeSpec, RetryPolicy
+from persona.jobs import MEDIUM_LEASE, JobPayload, JobState, JobTypeSpec, RetryPolicy
 from persona.logging import get_logger
 from sqlalchemy import select
 
 from persona_api.db.models import personas
+from persona_api.jobs.queue import HELD_PRIORITY
 from persona_api.services.background_billing import bill_background_llm
 from persona_api.services.llm_usage_collector import collect_llm_usage
 
@@ -41,6 +42,7 @@ if TYPE_CHECKING:
 
     from persona_api.editions.credits_policy import CreditsPolicy
     from persona_api.jobs.queue import JobQueue
+    from persona_api.services.background_limit import HeldUntil
 
 __all__ = [
     "EPISODIC_CONSOLIDATION_JOB_TYPE",
@@ -94,8 +96,14 @@ class EpisodicConsolidationHandler:
         rls_engine: Engine | None = None,
         cost_source: CostSource | None = None,
         floor: int = 1,
+        queue: JobQueue | None = None,
+        held_until: HeldUntil | None = None,
     ) -> None:
         self._engine = engine
+        # R9-094: the limit for background work (``None``: there is none), and where a pass
+        # that has to wait for the next month is queued.
+        self._queue = queue
+        self._held_until = held_until
         # K9 (K9-D-10): the always-in-context core block is refreshed on THIS background
         # cadence — never the turn path (acceptance-7). ``None`` ⇒ no refresh (byte-identical);
         # a refresh failure must NOT fail the consolidation job (fail-soft below).
@@ -119,6 +127,40 @@ class EpisodicConsolidationHandler:
             ).first()
         return row is not None
 
+    def _leave_for_later(
+        self, payload: EpisodicConsolidationJobPayload, context: JobContext
+    ) -> bool:
+        """Whether one held pass does this one's work later (R9-094).
+
+        One per persona: a pass takes in everything new since the last one, so while one waits
+        no other is needed.
+        """
+        if (
+            self._queue is None
+            or self._held_until is None
+            or context.priority == HELD_PRIORITY  # it waited already
+        ):
+            return False
+        prefix = f"{EPISODIC_CONSOLIDATION_JOB_TYPE}:held:{payload.persona_id}:"
+        waiting = self._queue.latest(
+            owner_id=context.owner_id,
+            job_type=EPISODIC_CONSOLIDATION_JOB_TYPE,
+            idempotency_key_prefix=prefix,
+        )
+        if waiting is not None and waiting.state is JobState.QUEUED:
+            return True
+        until = self._held_until(context.owner_id, payload.persona_id)
+        if until is None:
+            return False
+        self._queue.hold(
+            type=EPISODIC_CONSOLIDATION_JOB_TYPE,
+            owner_id=context.owner_id,
+            payload=payload.model_dump(),
+            idempotency_key=f"{prefix}{until:%Y-%m-%d}",
+            until=until,
+        )
+        return True
+
     async def handle(self, payload: EpisodicConsolidationJobPayload, context: JobContext) -> None:
         # This job is queued with an idle delay, so a persona deleted soon after a turn always
         # leaves one to run. Stop before any model call or graph merge (R9-284): the database
@@ -129,6 +171,8 @@ class EpisodicConsolidationHandler:
                 owner_id=context.owner_id,
                 persona_id=payload.persona_id,
             )
+            return
+        if self._leave_for_later(payload, context):
             return
         # The engine is async end-to-end (summarizer awaits; the sync graph
         # merge is to_thread'd inside) — the RLS contextvar the executor bound
@@ -158,7 +202,7 @@ class EpisodicConsolidationHandler:
             cost_usd=totals.cost_usd,
             failed_tries=totals.failed_tries,
             surface="episodic_consolidation",
-            billing_key=episodic_consolidation_idempotency_key(payload),
+            billing_key=context.idempotency_key,
             cost_source=self._cost_source,
             floor=self._floor,
         )
@@ -230,6 +274,8 @@ def register_episodic_consolidation_handler(
     rls_engine: Engine | None = None,
     cost_source: CostSource | None = None,
     floor: int = 1,
+    queue: JobQueue | None = None,
+    held_until: HeldUntil | None = None,
 ) -> None:
     """Register the sleep-time engine tenant (Spec K8, K8-D-8; K9-D-10 core-block refresh)."""
     registry.register(
@@ -243,6 +289,8 @@ def register_episodic_consolidation_handler(
                 rls_engine=rls_engine,
                 cost_source=cost_source,
                 floor=floor,
+                queue=queue,
+                held_until=held_until,
             ),
             idempotency_key=episodic_consolidation_idempotency_key,
             retry=RetryPolicy(max_attempts=2),

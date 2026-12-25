@@ -415,7 +415,11 @@ def _persona_found() -> Iterator[MagicMock]:
 
 def _ctx(owner_id: str) -> object:
     return SimpleNamespace(
-        owner_id=owner_id, job_id="j1", meter=lambda **_k: None, connection=_persona_found
+        owner_id=owner_id,
+        job_id="j1",
+        idempotency_key="episodic_consolidation:p1:b1",
+        meter=lambda **_k: None,
+        connection=_persona_found,
     )
 
 
