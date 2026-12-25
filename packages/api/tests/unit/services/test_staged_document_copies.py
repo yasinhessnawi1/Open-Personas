@@ -9,6 +9,7 @@ the copy and nothing else.
 
 from __future__ import annotations
 
+import sys
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -132,3 +133,48 @@ def test_removing_a_document_that_was_never_staged_is_fine(tmp_path: Path) -> No
         workspace_root=tmp_path,
     )
     assert document_service.list_for_conversation(**_scope(tmp_path, "conv_a")) == []
+
+
+@pytest.mark.parametrize("whole_conversation", [False, True])
+def test_a_copy_that_cannot_be_removed_stops_the_delete_before_anything_is_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, whole_conversation: bool
+) -> None:
+    doc_ref = _attach_and_take_a_turn(tmp_path, "conv_a", "letter.md", b"private")
+
+    def _delete() -> None:
+        scope = {**_scope(tmp_path, "conv_a"), "document_store": _STORE, "workspace_root": tmp_path}
+        if whole_conversation:
+            document_service.remove_all_for_conversation(**scope)
+        else:
+            document_service.remove_document(**scope, doc_ref=doc_ref)
+
+    def _files() -> list[Path]:
+        return sorted(p for p in tmp_path.rglob("*") if p.is_file())
+
+    before = _files()
+    with monkeypatch.context() as patch:
+        # What Windows answers for a file that another program has open.
+        patch.setattr(document_service, "delete_regular_file_nofollow", lambda *_a, **_kw: False)
+        with pytest.raises(PermissionError, match="could not be removed"):
+            _delete()
+    assert _files() == before
+
+    _delete()
+    assert _files() == []
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="an open file can be deleted elsewhere")
+def test_a_copy_open_in_another_program_stops_the_delete_on_windows(tmp_path: Path) -> None:
+    doc_ref = _attach_and_take_a_turn(tmp_path, "conv_a", "letter.md", b"private")
+    copy = tmp_path / _OWNER / _PERSONA / "uploads" / "conv_a" / "letter.md"
+
+    with copy.open("rb"), pytest.raises(PermissionError):
+        document_service.remove_document(
+            **_scope(tmp_path, "conv_a"),
+            doc_ref=doc_ref,
+            document_store=_STORE,
+            workspace_root=tmp_path,
+        )
+
+    assert copy.exists()
+    assert len(document_service.list_for_conversation(**_scope(tmp_path, "conv_a"))) == 1

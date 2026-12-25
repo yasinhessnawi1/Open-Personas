@@ -736,6 +736,9 @@ def _remove_staged_copies(
     Only the exact paths staging writes are deleted, never the folder: the persona can
     keep its own files beside them. Runs BEFORE the documents are removed, because their
     sidecars hold the names, so a failure here can be retried.
+
+    Raises:
+        OSError: a copy could not be removed.
     """
     if workspace_root is None:
         return
@@ -753,7 +756,19 @@ def _remove_staged_copies(
             target = resolve_sandbox_path(root, path)
         except SandboxViolationError:
             continue  # a name the staging refused too, so there is no copy
-        delete_regular_file_nofollow(target, root=root)
+        _delete_copy(target, root=root)
+
+
+def _delete_copy(target: Path, *, root: Path) -> None:
+    """Delete one copy, or raise ``OSError`` if the file is still there.
+
+    On Windows a file that is open in another program is not deleted, and that is reported
+    by the return value only.
+    """
+    if delete_regular_file_nofollow(target, root=root):
+        return
+    if target.is_file() and not target.is_symlink():
+        raise PermissionError("the file tools' copy could not be removed")
 
 
 #: T21 — DPI for PDF page rasterisation (R-14-2 lean: 150 — sweet spot for

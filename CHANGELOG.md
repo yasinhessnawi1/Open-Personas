@@ -370,6 +370,9 @@ Per-spec entries are added by the close-out phase of each spec.
   copy now lives in a folder of its own chat, so two chats with a file of the same name no
   longer share one, and the persona is told that folder. Files that you or the persona put in
   the workspace stay. Copies made before this version are not removed.
+- **A delete no longer reports success while the file tools' copy is still there.** On Windows a
+  copy that another program has open cannot be removed. The delete now fails before anything
+  else is gone, so close the file and delete again.
 - **"Permanently delete" in Files deletes all of an attached document.** Its text is no longer
   quoted in the chat it was attached to, and its page images and stored details go with it, as
   when you remove it in the chat itself.
