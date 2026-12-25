@@ -1,7 +1,7 @@
 """A tool grant serialises on the persona row with every other writer, on Postgres (R9-272).
 
 The grant reads the persona's YAML and writes it back in one transaction holding
-``SELECT ... FOR UPDATE`` on the row (``persona_service.lock_persona_yaml``). These hold that
+``SELECT ... FOR NO KEY UPDATE`` on the row (``persona_service.lock_persona_yaml``). These hold that
 row lock in a second connection, commit a competing change to the YAML (a revoke, another
 grant), and run the grant in a thread on the non-superuser RLS engine meanwhile. The
 assertions are on the durable YAML: a slow thread makes a test pass trivially, never fail.
