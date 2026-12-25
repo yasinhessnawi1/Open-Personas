@@ -451,6 +451,16 @@ Per-spec entries are added by the close-out phase of each spec.
   in the last five minutes you are also told the action is done and the task will carry on
   once background work is running again. If the check fails, nothing extra is said. A
   declined approval and an ordinary message ask nothing, and nothing you pay changes.
+- **A task or a routine can now read the text files you attach to it (R9-426).** A step of a task
+  had no folder, so every attempt to read a file was refused, also for a file attached to
+  that very task. A step now works in its own persona's folder, the one your chats with it
+  use, and reaches no other. A PDF, a Word or Excel file and a picture still cannot be read
+  there: the persona is told that nothing was read, in chats too, instead of getting
+  unreadable bytes. Text files the persona writes, diagrams and pictures from a step are
+  saved in that folder. Files made by code that a step runs (`code_execution`) are not
+  saved, and that code cannot open the attached files. A file a task reads counts as input
+  and is paid on every run that reads it, like a file read in a chat, and at most the first
+  1 MB of it is read. Prices do not change.
 - **In the web chat and on Telegram and the other connected channels, the persona tells you
   right away when background work cannot run (R9-353).** It used to confirm a task, book a
   one-off on your calendar, accept one of its own proposals, or pick up or resume a task
@@ -462,6 +472,15 @@ Per-spec entries are added by the close-out phase of each spec.
   sets it up. If the check itself fails, the work goes ahead as before. The check runs only
   when a turn is about to hand work over, never on an ordinary message, and nothing you pay
   changes.
+- **A task you agree to without naming a time now runs (R9-425).** The persona offered to run
+  it once, you said yes, it said the task was set up, and nothing ever ran: the moment it
+  had written down was the minute of the question, already past. The same happened when the
+  rhythm you asked for could not be set, and when the time you named passed before your yes.
+  Such a task now starts right after your yes, and the plan says "once, as soon as you say
+  yes" instead of a time that has gone. When the time you named had already passed, the plan
+  says that too. The persona is also given your current date and time when it writes the
+  plan, so "tomorrow at 9" is the right day. A task you agreed to before this update does
+  not start by itself: ask for it again.
 - **When nothing can run a task you ask for on a voice call, the persona tells you right away
   (R9-347).** Voice used to queue the task and say it was being set up, even when no
   background worker was running to carry it out, so it waited in the queue for ever. Every
@@ -506,6 +525,36 @@ Per-spec entries are added by the close-out phase of each spec.
   the app's language and writes the month as a word (R9-375), and the command palette has "New
   routine for" the persona you picked. The "New routine" form now takes the keyboard when it
   opens, closes on Escape and gives the focus back (R9-372).
+- **A time you say in chat or on a call now means your own time (R9-422).** Nothing ever
+  saved your time zone, so "every morning at 8" was read in the server's default
+  (Europe/Oslo unless `PERSONA_DEFAULT_TIMEZONE` says otherwise), and moving a reminder in
+  chat also moved it out of the zone it was made in. The web app now saves your browser's
+  time zone when none is saved, and never replaces a saved one. A change said in chat is
+  read in your saved zone, or in the zone that schedule already has when you have none. The
+  plan spoken on a call uses your zone too, instead of UTC, and every confirmation names the
+  zone it used. Schedules you already have keep their zone until you change them.
+- **You can see and change your time zone in Settings (R9-422).** The zone saved from your
+  browser stayed for good, also after you moved. Settings now shows it under Preferences.
+  When your browser is in another zone it says so and offers to switch with one press; it
+  never switches by itself. The calendar shows its times in your saved zone, and a routine
+  you make there or a task you schedule for later is booked in that same zone, also one that
+  runs once.
+- **Moving a task to one moment works in chat (R9-422).** "Move it to tomorrow at 9" was
+  turned down, or read as 9 in UTC, because the persona was given neither your time zone nor
+  the date. It now counts from your own local time. A moment that has already passed is
+  refused, both when you name it and when your yes comes too late, and nothing changes.
+  Before, the persona said it had moved the task, and a routine became a single run that
+  never came.
+- **"Make it every 2 hours" works in chat (R9-424).** Changing a task or a reminder to a rhythm
+  shorter than a day ended in an error, because the rule was read a second time in a form
+  that cannot be stored. The persona now asks you back with the new rhythm, and your yes
+  stores it. A rhythm like "every 2 hours on weekdays" or "every 2 hours from 9 to 17"
+  keeps its days and hours, for new tasks as well: it used to run around the clock, every
+  day. A limit that cannot be kept, such as "only in summer", is turned down. The plan you
+  confirm names every minute it runs at and the true number of runs a day; it could say
+  "every hour" for a task that ran twice an hour. An end such as "until 10 July" is your
+  own day. "Every 2 hours, 5 times" for a task that is already set up is turned down with
+  the advice to name an end date: it was accepted and then never ran.
 - **"The answer above was delivered" survives a refresh and a dropped stream (R9-333).**
   When a web turn streams its whole answer and only saving it fails, the chat says the
   answer was delivered and offers no Retry, because a retry is a new turn and is charged

@@ -148,6 +148,18 @@ async def test_one_time_retiming_applies_via_parse_one_time() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_new_moment_that_has_passed_says_so() -> None:
+    amended = await _amend('{"amends": true, "one_time_at": "2020-01-02T09:30:00"}')
+    assert amended is not None
+    assert amended.schedule is not None
+    assert "has already passed" in amended.schedule.cadence_note  # R9-425
+    ahead = await _amend('{"amends": true, "one_time_at": "2099-01-02T09:30:00"}')
+    assert ahead is not None
+    assert ahead.schedule is not None
+    assert ahead.schedule.cadence_note == ""
+
+
+@pytest.mark.asyncio
 async def test_one_time_bad_iso_is_skipped_not_coerced() -> None:
     # An unparseable instant must not corrupt the draft; nothing else changed → None.
     assert await _amend('{"amends": true, "one_time_at": "half past nine"}') is None

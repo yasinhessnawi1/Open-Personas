@@ -36,6 +36,7 @@ import {
   type ReschedulePreview,
 } from "@/lib/api/schedule-client";
 import { personaIdentityStyle } from "@/lib/persona-identity";
+import { fromWallClock, toWallClock } from "@/lib/timezone";
 import { type CadenceInput, RecurrenceBuilder } from "./recurrence-builder";
 
 export interface ReminderPersona {
@@ -57,10 +58,11 @@ export interface CreateReminderDialogProps {
   onCreated: () => Promise<void>;
 }
 
-/** Re-time a cadence to a quiet-hours edge ("HH:MM") — the accept-the-edge action. */
+/** Re-time a cadence to a quiet-hours edge ("HH:MM" in `timezone`): the accept-the-edge action. */
 export function applyQuietEdge(
   cadence: CadenceInput,
   edge: string,
+  timezone: string,
 ): CadenceInput {
   const [h, m] = edge.split(":").map((s) => Number.parseInt(s, 10));
   if (cadence.pattern) {
@@ -70,9 +72,11 @@ export function applyQuietEdge(
     };
   }
   if (cadence.one_time_at) {
-    const at = new Date(cadence.one_time_at);
-    at.setHours(h, m, 0, 0); // the edge is a local wall-clock time
-    return { pattern: null, one_time_at: at.toISOString() };
+    const day = toWallClock(cadence.one_time_at, timezone).slice(0, 10);
+    return {
+      pattern: null,
+      one_time_at: fromWallClock(`${day}T${edge}`, timezone),
+    };
   }
   return cadence;
 }
@@ -134,7 +138,7 @@ export function CreateReminderDialog({
 
   function acceptEdge(edge: string) {
     if (!cadence) return;
-    const retimed = applyQuietEdge(cadence, edge);
+    const retimed = applyQuietEdge(cadence, edge, defaultTimezone);
     setCadence(retimed);
     void runPreview(retimed); // re-preview at the edge — the user confirms the new truth
   }

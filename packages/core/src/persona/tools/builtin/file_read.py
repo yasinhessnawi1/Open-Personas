@@ -4,6 +4,9 @@ Path resolution goes through :func:`persona.tools._sandbox.resolve_sandbox_path`
 which rejects `..`, absolute paths, NULL bytes, symlinks escaping the
 sandbox, and pathological inputs (D-03-13..D-03-15).
 
+A PDF, a Word or Excel file and a picture are answered with one sentence that says
+nothing was read, never with their bytes (R9-426).
+
 UTF-8 with ``errors="replace"`` (D-03-17 — no chardet in v0.1). Files
 larger than 1 MB are truncated and the result's ``truncated`` flag is set
 (D-03-3, D-03-16). Per the T09 security-reviewer recommendation, the open
@@ -20,6 +23,7 @@ D-03-21).
 from __future__ import annotations
 
 import os
+from typing import Final
 
 from persona.errors import SandboxViolationError, WorkspaceLinkRefusedError
 from persona.logging import get_logger
@@ -37,6 +41,38 @@ __all__ = ["make_file_read_tool"]
 _logger = get_logger("tools.file_read")
 
 _MAX_BYTES = 1_048_576  # 1 MB (D-03-16)
+
+#: The kinds of file people attach whose bytes are not plain text. Decoded they are noise, a
+#: small Word file already tens of thousands of tokens of it, and it used to come back as a
+#: success, so a model could take it for the content.
+_NOT_PLAIN_TEXT: Final[dict[str, str]] = {
+    ".pdf": "a PDF file",
+    ".docx": "a Word file",
+    ".xlsx": "an Excel file",
+    ".png": "a picture",
+    ".jpg": "a picture",
+    ".jpeg": "a picture",
+    ".webp": "a picture",
+    ".gif": "a picture",
+}
+
+
+def _answer_for_other_kinds(path: str, suffix: str) -> ToolResult | None:
+    """The answer for a file that is not plain text, or ``None`` for one that is.
+
+    The one place that decides this: a reader for one of these kinds is plugged in here.
+    """
+    kind = _NOT_PLAIN_TEXT.get(suffix.lower())
+    if kind is None:
+        return None
+    return ToolResult(
+        tool_name="file_read",
+        content=(
+            f"Nothing was read: {path} is {kind}, and file_read can only read plain text, "
+            "so do not guess what is in it."
+        ),
+        is_error=True,
+    )
 
 
 def make_file_read_tool(*, sandbox_root: SandboxRootProvider) -> AsyncTool:
@@ -124,6 +160,9 @@ def make_file_read_tool(*, sandbox_root: SandboxRootProvider) -> AsyncTool:
             )
 
         try:
+            other = _answer_for_other_kinds(path, resolved.suffix)
+            if other is not None:
+                return other
             raw = os.read(fd, _MAX_BYTES + 1)  # read one extra byte to detect overflow
         finally:
             os.close(fd)

@@ -808,12 +808,12 @@ class TaskLegHandler:
 
         Prices the leg's MODEL cost plus its SANDBOX spend. The sandbox execution inside a
         leg is NOT billed by the tool: the tool bills only outside a leg (it defers the
-        moment a leg is listening), because the task worker binds no request context and
-        because one charge per leg, keyed to the checkpoint, is the retry story that
-        matches the rest of this handler. Until 2026-09-19 this priced the model alone on
-        the belief the tool had charged it, while the tool skipped its deduct on the
-        matching belief, so sandbox work inside a task leg was free. An EXTERNAL call's
-        infra is still subsumed by this deduct's floor (M3 T7) and is not added.
+        moment a leg is listening), because one charge per leg, keyed to the checkpoint, is
+        the retry story that matches the rest of this handler. Until 2026-09-19 this priced
+        the model alone on the belief the tool had charged it, while the tool skipped its
+        deduct on the matching belief, so sandbox work inside a task leg was free. An
+        EXTERNAL call's infra is still subsumed by this deduct's floor (M3 T7) and is not
+        added.
 
         Sandbox rides ``infra_flat_cents``, not ``provider_cents``: it is a per-execution
         infra charge, which is what that parameter of the one credit formula is for.

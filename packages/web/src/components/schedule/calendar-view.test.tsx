@@ -39,11 +39,26 @@ const h = vi.hoisted(() => ({
   // where Clerk's real useAuth() returns a stable function).
   getToken: vi.fn(async () => "test-token"),
   search: "",
+  savedTimezone: null as string | null,
+  readProfile: vi.fn(),
 }));
 
 vi.mock("next/navigation", () => ({
   useSearchParams: () => new URLSearchParams(h.search),
 }));
+
+vi.mock("@/lib/api/use-api", () => {
+  const api = {
+    GET: async (path: string) => {
+      h.readProfile(path);
+      return {
+        data: { id: "u1", timezone: h.savedTimezone },
+        response: new Response(null, { status: 200 }),
+      };
+    },
+  };
+  return { useApi: () => api };
+});
 
 vi.mock("@/auth", () => ({
   useAuth: () => ({ getToken: h.getToken }),
@@ -212,6 +227,44 @@ describe("CalendarView: the way in from the command palette (R9-372)", () => {
       await screen.findByRole("button", { name: "New routine" }),
     ).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+  });
+});
+
+describe("CalendarView: one zone for what it shows and what it books (R9-422)", () => {
+  beforeEach(() => {
+    h.readProfile.mockReset();
+    h.savedTimezone = null;
+    h.fetchOccurrences.mockReset();
+    const result = resultWith("sched-1");
+    // 09:00 in Tokyo, which no zone west of it calls the same day and hour.
+    result.occurrences[0].fire_at = "2030-08-01T00:00:00Z";
+    h.fetchOccurrences.mockResolvedValue(result);
+  });
+
+  function open(defaultTimezone?: string | null) {
+    render(
+      <NextIntlClientProvider locale="en" messages={messages}>
+        <CalendarView defaultTimezone={defaultTimezone} />
+      </NextIntlClientProvider>,
+    );
+  }
+
+  it("shows and books in the saved zone, not in the browser's", async () => {
+    open("Asia/Tokyo");
+    expect(await screen.findByText("Times in Asia/Tokyo")).toBeInTheDocument();
+    expect(screen.getByText("09:00")).toBeInTheDocument();
+    expect(h.readProfile).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "New routine" }));
+    // The form's daily time names the zone it is booked in.
+    expect(await screen.findByText("Asia/Tokyo")).toBeInTheDocument();
+  });
+
+  it("reads the saved zone itself where the page does not give it", async () => {
+    h.savedTimezone = "Asia/Tokyo";
+    open();
+    expect(await screen.findByText("Times in Asia/Tokyo")).toBeInTheDocument();
+    expect(h.readProfile).toHaveBeenCalledWith("/v1/me/profile");
   });
 });
 

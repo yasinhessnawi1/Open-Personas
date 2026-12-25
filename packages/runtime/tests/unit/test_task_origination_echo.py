@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+from zoneinfo import ZoneInfo
+
+import pytest
 from persona.schedules import RecurrenceFreq, RecurrenceRule
 from persona.tasks import UpdateGranularity, UpdatePreference
 from persona.tools.categories import ActionCategory
@@ -11,11 +15,13 @@ from persona_runtime.task_origination import (
     ECHO_PROMPT_VERSION,
     Clause,
     ContractDraft,
+    EchoMode,
     GrantSpec,
     ParsedSchedule,
     amend_goal,
     amend_schedule,
     clear_grant,
+    parse_one_time,
     render_clause,
     render_echo,
     set_grant,
@@ -98,6 +104,33 @@ def test_render_clause_one_time_states_runs_once_and_invites_recurrence() -> Non
     assert "once," in line  # runs once — honest
     assert "Europe/Oslo" in line
     assert "Want it recurring?" in line  # the now-honest upgrade invite (schedule-attach works)
+
+
+@pytest.mark.parametrize("mode", list(EchoMode))
+def test_a_moment_that_is_not_ahead_is_never_promised(mode: EchoMode) -> None:
+    """R9-425: "run it once" was echoed as the minute it was said in, already gone at the yes."""
+    said = datetime.now(UTC)
+    schedule = parse_one_time(said, "Europe/Oslo")
+    assert f"at {said.astimezone(ZoneInfo('Europe/Oslo')):%H:%M}" in schedule.human_terms
+
+    line = render_clause(ContractDraft(goal="g", schedule=schedule), Clause.SCHEDULE, mode)
+
+    assert line.startswith("When: once, as soon as you say yes. ")
+    assert schedule.human_terms not in line
+    assert "recurring" in line  # the upgrade invite stays
+
+
+@pytest.mark.parametrize("mode", list(EchoMode))
+def test_a_note_about_the_time_is_said_with_a_moment_that_has_passed(mode: EchoMode) -> None:
+    said = datetime.now(UTC)
+    schedule = parse_one_time(said, "Europe/Oslo", now=said)
+
+    line = render_clause(ContractDraft(goal="g", schedule=schedule), Clause.SCHEDULE, mode)
+
+    assert line == (
+        "When: once, as soon as you say yes. The time I understood has already passed. "
+        "If you meant a later one, tell me when."
+    )
 
 
 def test_render_clause_schedule_unset_states_one_off_and_promises_no_cadence() -> None:

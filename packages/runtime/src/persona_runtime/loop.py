@@ -67,7 +67,11 @@ from persona_runtime.agentic.events import RunEvent
 from persona_runtime.ambiguity import DetectionContext, detect_ambiguity, should_ask
 from persona_runtime.cost import PricedRound, compute_turn_cost, price_rounds
 from persona_runtime.emotional import ConvertMode, FeelingTagConverter, convert_text
-from persona_runtime.errors import ScheduleParseError
+from persona_runtime.errors import (
+    ScheduleCountOnChangeError,
+    ScheduleParseError,
+    ScheduleTimePassedError,
+)
 from persona_runtime.graph_window import set_recent_window_from_messages
 from persona_runtime.initiative.verbs import (
     InitiativeVerb,
@@ -125,7 +129,10 @@ from persona_runtime.task_origination import (
     render_echo,
     steering_reply,
 )
-from persona_runtime.task_origination.reschedule_flow import assemble_reschedule_echo
+from persona_runtime.task_origination.reschedule_flow import (
+    assemble_reschedule_echo,
+    change_has_passed,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
@@ -355,9 +362,25 @@ _STEER_FAILED_TEXT = "I couldn't change that task just now. Try again from its t
 #: Reschedule acknowledgements (Spec A8, T6). The actual retime/rerule happens api-side off the
 #: emitted event, through the CAS-guarded door; this is the immediate honest ack.
 _RESCHEDULE_APPLIED_TEXT = "Done. I've moved it. The next run is at the new time."
+_RESCHEDULE_PASSED_TEXT = (
+    "That time has already passed, so nothing has changed. Ask me again with a later time."
+)
+_RESCHEDULE_COUNT_TEXT = (
+    "I can't limit a task that is already set up to a number of runs, so nothing has changed. "
+    "Ask me again with an end date instead."
+)
 _RESCHEDULE_DECLINE_TEXT = (
     "I couldn't set that cadence reliably. Want to try a fixed daily or weekly time instead?"
 )
+
+
+def _reschedule_refusal(exc: ScheduleParseError) -> str:
+    """What to say about a change that cannot be made: what is wrong, and what to ask instead."""
+    if isinstance(exc, ScheduleTimePassedError):
+        return _RESCHEDULE_PASSED_TEXT
+    if isinstance(exc, ScheduleCountOnChangeError):
+        return _RESCHEDULE_COUNT_TEXT
+    return _RESCHEDULE_DECLINE_TEXT
 
 
 def _pending_cancel_task_id(conversation: Conversation) -> str | None:
@@ -606,7 +629,7 @@ class ConversationLoop:
         task_reader_provider: Callable[[], TaskStateReader | None] | None = None,
         task_steering_port_provider: Callable[[], TaskSteeringPort | None] | None = None,
         reschedule_interpreter: RescheduleInterpreter | None = None,
-        timezone_provider: Callable[[], str] | None = None,
+        schedule_timezone_provider: Callable[[str], str] | None = None,
         quiet_hours_provider: Callable[[], QuietHours | None] | None = None,
         initiative_verb_interpreter: InitiativeVerbInterpreter | None = None,
         initiative_pending_provider: Callable[[], str | None] | None = None,
@@ -648,7 +671,10 @@ class ConversationLoop:
         # asks), re-echo the FULL new clause in the user's tz (+ a quiet-hours warn), and a clean
         # confirm emits ``task_rescheduled`` for the worker to apply through the CAS door.
         self._reschedule_interpreter = reschedule_interpreter
-        self._timezone_provider = timezone_provider
+        # R9-422: asked with the task's id, because the answer can be the zone that task's own
+        # schedule was made in (a user with no saved zone). The re-echo names it and the confirm
+        # carries it, so what was said is what is booked. ``None`` (not wired) reads times in UTC.
+        self._schedule_timezone_provider = schedule_timezone_provider
         self._quiet_hours_provider = quiet_hours_provider
         # Spec A5 (T10): the initiative-verb family on the same steering seam. Both ``None`` →
         # the gate is inert (additive). The pending provider is a LEDGER read bound to
@@ -1067,17 +1093,17 @@ class ConversationLoop:
             pending_r = _pending_reschedule_event(conversation)
             if pending_r is not None:
                 if is_affirmative_confirmation(user_message):
-                    if on_event is not None:
-                        await on_event(RunEvent.task_rescheduled(**pending_r))  # type: ignore[arg-type]
-                    yield _text_chunk(_RESCHEDULE_APPLIED_TEXT)
                     now_r = datetime.now(UTC)
+                    passed = change_has_passed(pending_r, now=now_r)
+                    ack_r = _RESCHEDULE_PASSED_TEXT if passed else _RESCHEDULE_APPLIED_TEXT
+                    if on_event is not None and not passed:
+                        await on_event(RunEvent.task_rescheduled(**pending_r))  # type: ignore[arg-type]
+                    yield _text_chunk(ack_r)
                     conversation.messages.append(
                         ConversationMessage(role="user", content=user_message, created_at=now_r)
                     )
                     conversation.messages.append(
-                        ConversationMessage(
-                            role="assistant", content=_RESCHEDULE_APPLIED_TEXT, created_at=now_r
-                        )
+                        ConversationMessage(role="assistant", content=ack_r, created_at=now_r)
                     )
                     yield _final_chunk(None)
                     return
@@ -1111,7 +1137,11 @@ class ConversationLoop:
                         resolution.kind is RescheduleResolutionKind.RESOLVED
                         and resolution.intent is not None
                     ):
-                        tz = self._timezone_provider() if self._timezone_provider else "UTC"
+                        tz = (
+                            self._schedule_timezone_provider(resolution.intent.task_id)
+                            if self._schedule_timezone_provider
+                            else "UTC"
+                        )
                         quiet = self._quiet_hours_provider() if self._quiet_hours_provider else None
                         goal = next(
                             (s.goal for s in summaries if s.task_id == resolution.intent.task_id),
@@ -1126,8 +1156,9 @@ class ConversationLoop:
                                 quiet_hours=quiet,
                                 now=now_re,
                             )
-                        except ScheduleParseError:
-                            yield _text_chunk(_RESCHEDULE_DECLINE_TEXT)
+                        except ScheduleParseError as exc:
+                            decline = _reschedule_refusal(exc)
+                            yield _text_chunk(decline)
                             conversation.messages.append(
                                 ConversationMessage(
                                     role="user", content=user_message, created_at=now_re
@@ -1136,7 +1167,7 @@ class ConversationLoop:
                             conversation.messages.append(
                                 ConversationMessage(
                                     role="assistant",
-                                    content=_RESCHEDULE_DECLINE_TEXT,
+                                    content=decline,
                                     created_at=now_re,
                                 )
                             )
