@@ -7,6 +7,7 @@ covered by the integration tests); discovery and refresh are the real code over 
 from __future__ import annotations
 
 import socket
+import threading
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -263,6 +264,25 @@ async def test_a_name_that_does_not_resolve_keeps_the_tokens(
     await _refresh()
     assert store.cleared == []
     assert store.rotated == []
+
+
+@pytest.mark.asyncio
+async def test_names_are_looked_up_off_the_event_loop(
+    wire: Callable[..., _Store], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A slow DNS server must not hold up everybody else's requests."""
+    store = wire(healthy=_healthy)
+    threads: list[int] = []
+
+    def lookup(*_a: Any, **_kw: Any) -> list[Any]:  # noqa: ANN401
+        threads.append(threading.get_ident())
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("1.1.1.1", 443))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+    await _refresh()
+    assert store.rotated == ["healthy"]
+    assert threads
+    assert threading.get_ident() not in threads
 
 
 @pytest.mark.asyncio
