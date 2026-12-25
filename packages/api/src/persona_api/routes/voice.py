@@ -48,6 +48,7 @@ than that this one input was too big.
 
 from __future__ import annotations
 
+import sys
 from typing import TYPE_CHECKING, Any, cast
 
 import httpx
@@ -60,12 +61,19 @@ from pydantic import BaseModel, ConfigDict, Field
 from persona_api.auth import AuthenticatedUser, get_current_user
 from persona_api.errors import VoiceServiceUnavailableError
 from persona_api.middleware.rate_limit import rate_limit
+from persona_api.routes._params import PersonaIdPath
 from persona_api.services import persona_service
 
 if TYPE_CHECKING:
     from persona.schema.persona import CatalogueVoice
 
 router = APIRouter(prefix="/v1", tags=["voice"])
+
+#: Spec WIN T5 (D-VOICE-vendor-only): the voice service runs on Linux and macOS only.
+VOICE_UNAVAILABLE_ON_WINDOWS = (
+    "Voice is not available on Windows. The voice service runs on Linux and macOS; "
+    "to use voice, run it on a Linux or macOS machine and set PERSONA_VOICE_SERVICE_URL."
+)
 
 # One-shot synthesis / transcription can legitimately take a few seconds
 # (Cartesia synthesis of up to ~4k chars; Deepgram prerecorded transcription
@@ -122,6 +130,11 @@ def _voice_service_base(request: Request) -> str:
     effective = getattr(config, "effective_voice_service_url", None)
     raw = effective() if callable(effective) else getattr(config, "voice_service_url", "")
     base = str(raw or "").rstrip("/")
+    if not base and sys.platform == "win32":
+        # Spec WIN T5 (D-VOICE-vendor-only): say why, rather than "not configured".
+        raise VoiceServiceUnavailableError(
+            VOICE_UNAVAILABLE_ON_WINDOWS, context={"reason": "unsupported_platform"}
+        )
     if not base:
         raise VoiceServiceUnavailableError(
             "the voice service is not configured", context={"reason": "not_configured"}
@@ -191,7 +204,7 @@ def _extract_persona_voice(persona_row: dict[str, object]) -> CatalogueVoice | N
     dependencies=[Depends(rate_limit("default"))],
 )
 async def post_persona_tts(
-    persona_id: str,
+    persona_id: PersonaIdPath,
     body: PersonaTTSRequest,
     request: Request,
     user: AuthenticatedUser = Depends(get_current_user),  # noqa: ARG001 — RLS via contextvar

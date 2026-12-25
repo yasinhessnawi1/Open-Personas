@@ -363,20 +363,22 @@ def test_deleting_a_persona_takes_every_file_and_its_bytes(world: _World) -> Non
     paths = [p for f in world.files() for p in f["paths"]]
     storage = world.client.app.state.file_storage  # type: ignore[attr-defined]
     deleted: list[str] = []
-    real_delete = storage.delete
+    real_delete = storage.delete_prefix
 
-    def _recording(key: str) -> bool:
-        deleted.append(key)
-        return bool(real_delete(key))
+    def _recording(prefix: str) -> int:
+        deleted.append(prefix)
+        return int(real_delete(prefix))
 
-    object.__setattr__(storage, "delete", _recording)
+    object.__setattr__(storage, "delete_prefix", _recording)
     try:
         r = world.client.delete(f"/v1/personas/{pid}", headers=world.auth())
     finally:
-        object.__delattr__(storage, "delete")
-    assert r.status_code == 204, r.text
+        object.__delattr__(storage, "delete_prefix")
+    # Accepted, then erased in the background, which the test client waits for (R9-284).
+    assert r.status_code == 202, r.text
     assert world.files() == []
-    assert {f"{_A}/{pid}/{p}" for p in paths} <= set(deleted)
+    assert paths
+    assert f"{_A}/{pid}" in deleted
     assert not any(world.on_disk(pid, p) for p in paths)
 
 

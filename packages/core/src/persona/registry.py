@@ -6,20 +6,23 @@ constructs and injects them) — it just orchestrates the loading step.
 
 Per spec 01 §10: ``load(path)`` is idempotent. Re-loading the same YAML
 into the same stores must not produce duplicate chunks. We achieve this by
-keying each author-time chunk on a deterministic ``logical_id`` derived
-from the source field + index, so a second load sees the existing logical
-id and short-circuits via :func:`current_version`.
+comparing what the text holds with what is stored. Facts and views are
+matched by content (:meth:`PersonaRegistry.sync_authored`), which also
+retires the ones the text no longer holds. Pre-loaded episodic entries are
+keyed on a deterministic ``logical_id`` (field + index) and only ever added
+to or updated.
 """
 
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
-from persona.errors import StoreNotFoundError
+from persona.errors import ChainConflictError, StoreNotFoundError
 from persona.logging import get_logger
 from persona.schema.chunks import ChunkProvenance, PersonaChunk, WriteSource, make_chunk_id
 from persona.schema.persona import Persona
+from persona.stores.authored import AUTHORED_REASON, plan_authored
 from persona.stores.versioning import current_version
 
 if TYPE_CHECKING:
@@ -31,6 +34,10 @@ if TYPE_CHECKING:
 __all__ = ["PersonaRegistry"]
 
 _REQUIRED_STORE_KINDS: tuple[str, ...] = ("identity", "self_facts", "worldview", "episodic")
+
+#: How many times one save plans and writes. The first round does the work and the second finds
+#: nothing left; the rest are for other saves of the same persona running at that moment.
+_SYNC_ATTEMPTS = 5
 
 
 class PersonaRegistry:
@@ -103,10 +110,54 @@ class PersonaRegistry:
         # Identity is immutable at runtime; the registry indexes it directly
         # via the backend on first load.
         self._index_identity_if_first_load(persona)
-        self._index_versioned("self_facts", persona)
-        self._index_versioned("worldview", persona)
+        self.sync_authored("self_facts", persona)
+        self.sync_authored("worldview", persona)
         self._index_versioned("episodic", persona)
         return persona
+
+    def sync_authored(
+        self, store_kind: Literal["self_facts", "worldview"], persona: Persona
+    ) -> None:
+        """Make the stored authored entries of one kind match the persona's text (R9-390).
+
+        Afterwards the current authored entries are exactly those in ``persona``. New ones are
+        added, changed ones become a new version, and ones the text no longer holds are retired:
+        out of recall, with their history kept. An unchanged entry is not written at all.
+        Everything that was not authored stays as it is (:mod:`persona.stores.authored` says how
+        that is told). Calling it again with the same text does nothing.
+
+        It reads the store again after writing, and goes round until nothing is left to do,
+        because the write is only guarded on the chains it moves: another save can retire an
+        entry this one keeps, or add one this one has never seen. So the save that finishes last
+        leaves its own text. Whether that is the newest text only the caller can know: one whose
+        text can change meanwhile must read it again afterwards, and repeat if it moved.
+
+        Raises:
+            ChainConflictError: Other writers kept moving the same chains. Nothing of the last
+                attempt landed, and the next save starts from what is stored.
+        """
+        store = self._stores[store_kind]
+        persona_id = persona.persona_id or ""
+        wanted = self._build_versioned_chunks(store_kind, persona)
+        for attempt in range(1, _SYNC_ATTEMPTS + 1):
+            # Heads, hashes and links only, so without vectors (R9-208).
+            existing = store.get_all(persona_id, include_superseded=True, include_embeddings=False)
+            plan = plan_authored(existing, wanted, persona_id=persona_id, store_kind=store_kind)
+            if plan.is_empty:
+                return
+            try:
+                store.replace_versions(
+                    persona_id,
+                    existing=existing,
+                    writes=plan.writes,
+                    retire=plan.retire,
+                    source=WriteSource.USER,
+                    written_by=persona.owner_id or "author",
+                    reason=AUTHORED_REASON,
+                )
+            except ChainConflictError:
+                if attempt == _SYNC_ATTEMPTS:
+                    raise
 
     # ----- helpers ---------------------------------------------------------
 
@@ -119,7 +170,8 @@ class PersonaRegistry:
         """
         store = self._stores["identity"]
         persona_id = persona.persona_id or ""
-        existing = store.get_all(persona_id, include_superseded=True)
+        # An existence check: no vectors needed (R9-208).
+        existing = store.get_all(persona_id, include_superseded=True, include_embeddings=False)
         if existing:
             return
         identity_chunks = self._build_identity_chunks(persona)
@@ -172,6 +224,7 @@ class PersonaRegistry:
         return chunks
 
     def _index_versioned(self, store_kind: str, persona: Persona) -> None:
+        """Add or update the entries the text pre-loads. Never retires (episodic only)."""
         store = self._stores[store_kind]
         persona_id = persona.persona_id or ""
         chunks_to_write = list(self._build_versioned_chunks(store_kind, persona))
@@ -180,8 +233,9 @@ class PersonaRegistry:
 
         # Idempotency: skip chunks whose logical_id already has a head with
         # identical content_hash. We rely on the store's existing state to
-        # decide.
-        existing = store.get_all(persona_id, include_superseded=True)
+        # decide. Only heads and hashes are compared, and what is written is built from the
+        # persona, never from these rows, so they are read without vectors (R9-208).
+        existing = store.get_all(persona_id, include_superseded=True, include_embeddings=False)
 
         deduped: list[PersonaChunk] = []
         for chunk in chunks_to_write:
@@ -201,7 +255,7 @@ class PersonaRegistry:
             deduped,
             source=WriteSource.USER,
             written_by=persona.owner_id or "author",
-            reason="initial persona load",
+            reason=AUTHORED_REASON,
         )
 
     def _build_versioned_chunks(self, store_kind: str, persona: Persona) -> list[PersonaChunk]:
@@ -273,6 +327,6 @@ class PersonaRegistry:
                 version=1,
                 written_at=now,
                 written_by="author",
-                reason="initial persona load",
+                reason=AUTHORED_REASON,
             ),
         )

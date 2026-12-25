@@ -14,6 +14,7 @@ already use.
 
 from __future__ import annotations
 
+import sys
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -28,10 +29,40 @@ from persona_runtime.legs.semantic_distiller import DEFAULT_DISTILL_TIMEOUT_S
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from persona_api.db.connection_bounds import (
+    DEFAULT_CONNECT_TIMEOUT_S,
+    DEFAULT_KEEPALIVES_COUNT,
+    DEFAULT_KEEPALIVES_IDLE_S,
+    DEFAULT_KEEPALIVES_INTERVAL_S,
+    DEFAULT_POOL_TIMEOUT_S,
+    DEFAULT_STATEMENT_TIMEOUT_MS,
+    DbConnectionBounds,
+)
+
 if TYPE_CHECKING:
     from persona.skills.sources.github import GithubRepoSpec
 
-__all__ = ["APIConfig", "Edition"]
+__all__ = [
+    "DEFAULT_CHAT_TURN_SHUTDOWN_TIMEOUT_S",
+    "DEFAULT_RUN_SHUTDOWN_TIMEOUT_S",
+    "DEFAULT_SHUTDOWN_BUDGET_S",
+    "DEFAULT_WORKER_DRAIN_SECONDS",
+    "APIConfig",
+    "Edition",
+]
+
+# R9-313: shutdown fits inside the api container's 30 s stop grace (the server kit's
+# docker-compose.yml; Fly's kill_timeout was 30 s too). Uvicorn takes up to 5 s
+# (--timeout-graceful-shutdown), then the whole lifespan teardown gets one 20 s budget, which
+# leaves 5 s for the process to exit. persona_api.background.shutdown has the reasoning.
+#: The lifespan teardown's one budget.
+DEFAULT_SHUTDOWN_BUDGET_S = 20.0
+#: How long the worker lets in-flight jobs finish before cancelling them (lease reclaim).
+DEFAULT_WORKER_DRAIN_SECONDS = 12.0
+#: How long shutdown waits for cancelled chat turns before giving up on them.
+DEFAULT_CHAT_TURN_SHUTDOWN_TIMEOUT_S = 10.0
+#: How long shutdown waits for cancelled agentic runs before giving up on them.
+DEFAULT_RUN_SHUTDOWN_TIMEOUT_S = 10.0
 
 
 class Edition(StrEnum):
@@ -186,9 +217,12 @@ class APIConfig(BaseSettings):
     )
     # Spec A0 worker runtime knobs (all config-driven — D-A0-3 concurrency, D-A0-5
     # drain). Poll uses a jittered interval so N workers don't thunder the claim
-    # query in lockstep. ``worker_drain_seconds`` must be < Fly's ``kill_timeout``
-    # (300s); default 270 leaves a ~30s safety margin (D-A0-5). The claim lease is
-    # a bootstrap; per-job-type heartbeat (D-A0-1) extends it during execution.
+    # query in lockstep. ``worker_drain_seconds`` must fit inside the shutdown budget
+    # (R9-313: 12 s, inside the closers' share of the 20 s budget, itself inside the
+    # container's 30 s stop grace). It was 270, sized for a 300 s Fly kill_timeout that no
+    # deploy has had since, so SIGKILL always cut it short. A job the drain cancels is
+    # requeued when its lease lapses. The claim lease is a bootstrap; per-job-type heartbeat
+    # (D-A0-1) extends it during execution.
     worker_concurrency: int = Field(default=4, ge=1, validation_alias="WORKER_CONCURRENCY")
     worker_poll_interval_seconds: float = Field(
         default=1.0, gt=0, validation_alias="WORKER_POLL_INTERVAL_SECONDS"
@@ -200,7 +234,7 @@ class APIConfig(BaseSettings):
         default=90, gt=0, validation_alias="WORKER_CLAIM_LEASE_SECONDS"
     )
     worker_drain_seconds: float = Field(
-        default=270.0, gt=0, validation_alias="WORKER_DRAIN_SECONDS"
+        default=DEFAULT_WORKER_DRAIN_SECONDS, gt=0, validation_alias="WORKER_DRAIN_SECONDS"
     )
     # Claim-time fairness caps (D-A0-6). ``per_user`` (default 3) stops one user's
     # flood from starving others — a user already at the cap has their queued jobs
@@ -229,6 +263,15 @@ class APIConfig(BaseSettings):
     max_concurrent_long_ops_per_user: int = Field(
         default=3, ge=0, validation_alias="MAX_CONCURRENT_LONG_OPS_PER_USER"
     )
+    # R9-318: this api process's name. Every long-op slot records it, and the boot sweep
+    # frees only this name's slots from earlier boots, so the invariant is one name per api
+    # PROCESS: ``uvicorn --workers N`` would run N processes under one name, and each one's
+    # boot would free the others' live slots. The api Dockerfile pins ``--workers 1``. One
+    # process (production today) keeps this default, the only one: every layer below takes
+    # the name as a required argument.
+    instance_id: str = Field(
+        default="api", min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_.:-]+$"
+    )
     # Spec M4 (T2a) — Stripe payments. M4 ships DARK: the billing surface is
     # constructed ONLY when the edition is ``cloud`` AND this flag is on AND a secret
     # key is present (see :meth:`stripe_billing_active`). Community / flag-off construct
@@ -239,6 +282,22 @@ class APIConfig(BaseSettings):
     )
     stripe_secret_key: str = Field(default="", validation_alias="PERSONA_STRIPE_SECRET_KEY")
     stripe_webhook_secret: str = Field(default="", validation_alias="PERSONA_STRIPE_WEBHOOK_SECRET")
+    # R9-284 T9 (D-R9-284-account-erase): how long an erased account's paid billing rows are
+    # kept in ``retained_billing_records``. Five years until the owner confirms the period with
+    # an accountant; one value, so the change is one setting.
+    billing_retention_years: int = Field(
+        default=5, ge=1, le=20, validation_alias="PERSONA_BILLING_RETENTION_YEARS"
+    )
+    # R9-284 T9: Clerk's Backend API secret key, for deleting the Clerk user of an account
+    # erased through our route. Owner-supplied; never logged.
+    clerk_secret_key: SecretStr | None = Field(
+        default=None, repr=False, validation_alias="PERSONA_CLERK_SECRET_KEY"
+    )
+    # R9-284 T9: the Svix signing secret (``whsec_...``) of the Clerk webhook endpoint that
+    # receives ``user.deleted``. Owner-supplied from the Clerk dashboard; never logged.
+    clerk_webhook_secret: SecretStr | None = Field(
+        default=None, repr=False, validation_alias="PERSONA_CLERK_WEBHOOK_SECRET"
+    )
     stripe_publishable_key: str = Field(
         default="", validation_alias="PERSONA_STRIPE_PUBLISHABLE_KEY"
     )
@@ -396,6 +455,33 @@ class APIConfig(BaseSettings):
     avatar_inline_only: bool = Field(
         default=False, validation_alias="PERSONA_API_AVATAR_INLINE_ONLY"
     )
+    # Whether the app draws persona portraits at all. Off: a new persona keeps its default
+    # mark, regenerate answers 503, and nobody is charged for a portrait. Uploaded avatars
+    # and the ``generate_image`` tool are separate and keep working; the tool follows the
+    # PERSONA_IMAGEGEN_* settings alone.
+    avatar_generation_enabled: bool = Field(
+        default=True, validation_alias="PERSONA_API_AVATAR_GENERATION_ENABLED"
+    )
+    # Whether a language model makes 3D holograms from personas' identities. Off: a new
+    # persona gets none, asking for one answers 503, a queued job ends without a model call,
+    # and stored ones keep showing. The user is never charged for a hologram, on or off.
+    # Code from before ``figure: made`` cannot load a persona that has one, so a deployment
+    # turns this on only when voice and its rollback image know it (deploy/server/RUNBOOK.md).
+    hologram_generation_enabled: bool = Field(
+        default=True, validation_alias="PERSONA_API_HOLOGRAM_GENERATION_ENABLED"
+    )
+    # The tier a hologram is designed on, resolved against the owner's plan like the voice
+    # pick: a free plan uses the free models.
+    hologram_tier: str = Field(default="mid", validation_alias="PERSONA_API_HOLOGRAM_TIER")
+    # One ``provider/model`` for every hologram on every plan, instead of the tier. We pay for
+    # it, free users included, and still charge nobody. Unset: the tier above. A value that
+    # cannot be used is logged and the tier is used.
+    hologram_model: str | None = Field(default=None, validation_alias="PERSONA_HOLOGRAM_MODEL")
+    # Designs started per user and UTC day, after a create and on request together. We pay for
+    # them, so this is what stops a loop of creates. 0 means no limit.
+    hologram_daily_limit: int = Field(
+        default=20, ge=0, validation_alias="PERSONA_API_HOLOGRAM_DAILY_LIMIT"
+    )
 
     # Spec K2 (T8d) — the synthesis-pipeline activation flags. The deploy is a
     # single uvicorn process (D-08-5), so the durable A0 worker + A1 scheduler tick
@@ -424,6 +510,13 @@ class APIConfig(BaseSettings):
     embed_connectors: bool | None = Field(
         default=None, validation_alias="PERSONA_API_EMBED_CONNECTORS"
     )
+    # The Claude connector: serve MCP at /mcp, so a page on claude.ai can talk as a persona.
+    # Cloud only. On, the three addresses are needed and the api refuses to start without
+    # them (persona_api.mcp.server). The server URL is the public address and ends in /mcp.
+    mcp_server_enabled: bool = False
+    mcp_server_url: str = ""
+    mcp_server_issuer: str = ""
+    mcp_server_jwks_url: str = ""
     # R9-081 / R9-120: may a persona SPEAK FIRST on a connector, or only reply there?
     # ON by default, because the capability is the point and a flag that ships off is how
     # sixteen capabilities once ran dark here. It exists because the only other off switch
@@ -570,6 +663,26 @@ class APIConfig(BaseSettings):
     # Connection pool (research §5 — roomy pool removes store/CRUD contention).
     db_pool_size: int = 5
 
+    # R9-313: bounds on every api Postgres connection (persona_api.db.connection_bounds has
+    # the reasoning and the sizing). Zero switches the statement, connect and keepalive bounds
+    # off. The statement timeout sits well above the longest lock wait any statement takes
+    # (the erasure backstop's 60 s); a value set in the DSN itself wins over these.
+    db_statement_timeout_ms: int = Field(default=DEFAULT_STATEMENT_TIMEOUT_MS, ge=0)
+    db_pool_timeout_seconds: float = Field(default=DEFAULT_POOL_TIMEOUT_S, gt=0)
+    db_connect_timeout_seconds: int = Field(default=DEFAULT_CONNECT_TIMEOUT_S, ge=0)
+    db_keepalives_idle_seconds: int = Field(default=DEFAULT_KEEPALIVES_IDLE_S, ge=0)
+    db_keepalives_interval_seconds: int = Field(default=DEFAULT_KEEPALIVES_INTERVAL_S, ge=0)
+    db_keepalives_count: int = Field(default=DEFAULT_KEEPALIVES_COUNT, ge=0)
+    # R9-313: the lifespan teardown's one budget (see the constants at the top), and inside
+    # it how long the cancelled chat turns and agentic runs are waited for before each one
+    # still running is given up on and logged. The restart sweep reconciles them next boot.
+    # All three must be positive: 0 would mean "give up at once", not "off".
+    shutdown_budget_seconds: float = Field(default=DEFAULT_SHUTDOWN_BUDGET_S, gt=0)
+    chat_turn_shutdown_timeout_seconds: float = Field(
+        default=DEFAULT_CHAT_TURN_SHUTDOWN_TIMEOUT_S, gt=0
+    )
+    run_shutdown_timeout_seconds: float = Field(default=DEFAULT_RUN_SHUTDOWN_TIMEOUT_S, gt=0)
+
     # External file storage (R5-D-4). "local" (default → the workspace volume,
     # byte-unchanged) or "s3" (generic S3 — Tigris / R2 / MinIO / AWS via boto3).
     # S3 lifts the Fly-volume single-Machine pin so artifacts/uploads/images are
@@ -621,12 +734,25 @@ class APIConfig(BaseSettings):
     # D-M3-4 amendment), mirroring the chat per-turn floor.
     agentic_credit_floor: int = 1
     # Spec W1 (D-W1-13): the per-step context cost above which an agentic run trims old
-    # tool results to a bounded head. A COST ceiling, not a model-window one: the window
-    # compactor keys off the tier's context size and never fires in a real leg (24.5k
-    # tokens per step against a 128k window), while the same leg's cost climbed with every
-    # step. 0 disables pruning entirely, which is the whole rollback.
+    # tool results to a bounded head. Unset (the default since R9-335) the ceiling follows
+    # the compaction budget below, step by step, so pruning never trims before compaction
+    # would fire: it is a backstop for steps where compaction is skipped or its summary
+    # fails (then it trims at the compaction trigger), and the per-step cost bound is the
+    # compaction budget itself. A number is a fixed ceiling whatever the budget (an env
+    # file that still says 12000 keeps a fixed 12,000). 0 disables pruning entirely,
+    # which is the whole rollback.
     #   PERSONA_API_AGENTIC_CONTEXT_COST_CEILING_TOKENS
-    agentic_context_cost_ceiling_tokens: int = 12_000
+    agentic_context_cost_ceiling_tokens: int | None = None
+    # R9-314, R9-335: the token budget the agentic step-history compactor fires at 80% of.
+    # Unset (the default since R9-335) the loop uses half the smallest known context
+    # window of the models that may read the context, so compaction starts at 40% of the
+    # window (the conservative 4,096 when any window is unknown). A number is an absolute
+    # override, capped at that usable window: an env file that still says 4096 keeps
+    # 4,096. A larger budget keeps more of the run verbatim (task success) but every
+    # frontier step then carries the larger context, so agentic runs cost more. Must be
+    # positive when set.
+    #   PERSONA_API_AGENTIC_COMPACTION_BUDGET_TOKENS
+    agentic_compaction_budget_tokens: int | None = Field(default=None, gt=0)
     # Spec W1 (T12): how many earlier legs a task leg's reconstruction carries as its
     # continuity window. Documented in .env.example since A2 under its own name (no
     # PERSONA_API_ prefix) and never read by anything until now, so the alias keeps the
@@ -792,7 +918,9 @@ class APIConfig(BaseSettings):
     credits_per_turn: int = 1
     # Spec M2 (D-M2-5, owner-approved rollback hatch): False reverts the chat
     # turn charge to the pre-M2 flat ``credits_per_turn`` (telemetry layers
-    # unaffected). Read from PERSONA_API_PROPORTIONAL_CREDITS.
+    # unaffected). Read from PERSONA_API_PROPORTIONAL_CREDITS. R9-315: False also
+    # makes delegated voice turns FREE: they have no per-turn floor
+    # (D-ORCH-12-08-a), and the floor is all the flat charge is.
     proportional_credits: bool = True
     # Spec M3 (D-M3-9): authoring bills its REAL Sonnet-class token cost through
     # the credit formula, floored here (replaces the pre-M3 flat-1000 per-call fee,
@@ -802,7 +930,7 @@ class APIConfig(BaseSettings):
 
     # Spec M2 review (reviewer defense-in-depth, adjudicated TAKE): a hard
     # ceiling on the per-turn PROPORTIONAL charge computed in
-    # ``ChatTurnRegistry._turn_charge``. A pricing/unit-scale bug (e.g. a
+    # ``TurnCharger.price`` (services/turn_charge.py). A pricing/unit-scale bug (e.g. a
     # resolver returning $/Mtok where cents/1k-tokens was expected — a 10_000x
     # blowup) must never bill a single turn thousands of credits; the clamp
     # applies ONLY to the charged amount — the persisted TurnLog/UsageEntry
@@ -857,10 +985,15 @@ class APIConfig(BaseSettings):
         (create-time auto-pick, the lazy remap, the boot sweep) returns early on an empty
         URL, and nothing in the community setup ever set it. The web talked to :8001 for
         calls while the api believed there was no voice service at all.
+
+        On Windows the community default is ``""`` too: the voice service does not run
+        there (Spec WIN T5, D-VOICE-vendor-only), so the voice paths answer at once that
+        voice is unavailable instead of dialling a local service that cannot exist. An
+        explicit URL to a voice service on another machine still wins.
         """
         if self.voice_service_url:
             return self.voice_service_url
-        if self.edition is Edition.community:
+        if self.edition is Edition.community and sys.platform != "win32":
             return "http://localhost:8001"
         return ""
 
@@ -962,6 +1095,18 @@ class APIConfig(BaseSettings):
         """
         url = self.app_database_url or self.database_url
         return url.replace("+asyncpg", "+psycopg")
+
+    @property
+    def db_connection_bounds(self) -> DbConnectionBounds:
+        """The statement, pool, connect and keepalive bounds every api engine applies (R9-313)."""
+        return DbConnectionBounds(
+            statement_timeout_ms=self.db_statement_timeout_ms,
+            pool_timeout_s=self.db_pool_timeout_seconds,
+            connect_timeout_s=self.db_connect_timeout_seconds,
+            keepalives_idle_s=self.db_keepalives_idle_seconds,
+            keepalives_interval_s=self.db_keepalives_interval_seconds,
+            keepalives_count=self.db_keepalives_count,
+        )
 
     @property
     def jwt_algorithms_list(self) -> list[str]:

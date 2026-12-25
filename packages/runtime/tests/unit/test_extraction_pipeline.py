@@ -17,6 +17,7 @@ import pytest
 from loguru import logger as _loguru_logger
 from persona.backends.types import ChatResponse, TokenUsage
 from persona.extraction import ExtractionInput, Extractor, InteractionKind
+from persona_runtime.extraction.errors import ExtractionFailure, ExtractionOutputError
 from persona_runtime.extraction.pipeline import LlmExtractor
 
 if TYPE_CHECKING:
@@ -39,8 +40,9 @@ def loguru_capture() -> Iterator[list[str]]:
 class _StubBackend:
     """A ChatBackend stub that returns a fixed ``content`` and records the call."""
 
-    def __init__(self, content: str) -> None:
+    def __init__(self, content: str, *, completion_tokens: int = 5) -> None:
         self._content = content
+        self._completion_tokens = completion_tokens
         self.calls: list[dict[str, Any]] = []
 
     @property
@@ -66,7 +68,11 @@ class _StubBackend:
         return ChatResponse(
             content=self._content,
             tool_calls=[],
-            usage=TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+            usage=TokenUsage(
+                prompt_tokens=10,
+                completion_tokens=self._completion_tokens,
+                total_tokens=10 + self._completion_tokens,
+            ),
             model=self.model_name,
             provider=self.provider_name,
             latency_ms=0.0,
@@ -116,8 +122,45 @@ async def test_extract_sends_system_prompt_and_interaction_content() -> None:
 
 
 @pytest.mark.asyncio
-async def test_unparseable_output_yields_no_candidates_never_raises() -> None:
-    out = await LlmExtractor(backend=_StubBackend("sorry, nothing to extract")).extract(_input())
+async def test_unparseable_output_raises_a_typed_error_not_an_empty_result() -> None:
+    """R9-254: output that cannot be read is a failure the synthesis job retries, not
+    "nothing to learn", which would mark the window synthesised for good."""
+    with pytest.raises(ExtractionOutputError) as caught:
+        await LlmExtractor(backend=_StubBackend("sorry, nothing to extract")).extract(_input())
+    assert caught.value.failure is ExtractionFailure.UNPARSEABLE
+
+
+@pytest.mark.asyncio
+async def test_output_cut_off_at_the_cap_is_reported_as_cut_off() -> None:
+    """A reasoning model that spent the whole cap stops mid-JSON (the R9-248 class)."""
+    backend = _StubBackend('{"candidates": [{"concept_name": "nur', completion_tokens=1536)
+    with pytest.raises(ExtractionOutputError) as caught:
+        await LlmExtractor(backend=backend, max_tokens=1536).extract(_input())
+    assert caught.value.failure is ExtractionFailure.CUT_OFF
+
+
+@pytest.mark.asyncio
+async def test_an_empty_reply_at_the_cap_is_cut_off() -> None:
+    """A reasoning model can spend the cap on reasoning and return no text at all."""
+    backend = _StubBackend("", completion_tokens=1536)
+    with pytest.raises(ExtractionOutputError) as caught:
+        await LlmExtractor(backend=backend, max_tokens=1536).extract(_input())
+    assert caught.value.failure is ExtractionFailure.CUT_OFF
+
+
+@pytest.mark.asyncio
+async def test_the_error_carries_no_model_output_text() -> None:
+    """The error text becomes the job's ``last_error`` and log lines: no user content."""
+    secret_text = "the user said their sister is called Mariam"
+    with pytest.raises(ExtractionOutputError) as caught:
+        await LlmExtractor(backend=_StubBackend(secret_text)).extract(_input())
+    assert "Mariam" not in str(caught.value)
+    assert "Mariam" not in repr(caught.value.args)
+
+
+@pytest.mark.asyncio
+async def test_a_valid_empty_answer_is_an_empty_result_not_an_error() -> None:
+    out = await LlmExtractor(backend=_StubBackend('{"candidates": []}')).extract(_input())
     assert out == ()
 
 

@@ -1,6 +1,7 @@
 import "server-only";
 
 import { serverApi } from "@/lib/api/server";
+import { readHologram } from "@/lib/hologram/figure";
 import {
   EMPTY_NAV_COUNTS,
   rankPersonasByRecency,
@@ -98,6 +99,9 @@ export async function fetchSidebarData(): Promise<SidebarData> {
       counts,
       ownerName: composeOwnerName(profileRes.data),
       memoryAvailable: memoryRes.data?.available ?? false,
+      holograms: Object.fromEntries(
+        personas.map(({ id, hologram }) => [id, readHologram(hologram)]),
+      ),
     };
   } catch {
     return {
@@ -107,6 +111,7 @@ export async function fetchSidebarData(): Promise<SidebarData> {
       counts: EMPTY_NAV_COUNTS,
       ownerName: null,
       memoryAvailable: false,
+      holograms: {},
     };
   }
 }

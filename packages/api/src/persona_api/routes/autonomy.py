@@ -1,8 +1,9 @@
 """The autonomy area endpoints (Spec A6) — the morning review (B5) + the controls (B4).
 
 ``GET /v1/autonomy/review`` serves the one shared morning digest, RLS-scoped. Opening the review
-CONSUMES the deferred chatter atomically (build-from-RETURNING, A6-D-10) so it is delivered exactly
-once across the review and C0's morning message; the digest's main sections never depend on it.
+delivers the deferred chatter: it reads the undelivered lines, builds the digest from them, and
+only then marks the lines it showed (R9-360), so a failed build loses none; two reviews at once
+may both show a line. The digest's main sections never depend on it.
 
 The controls are the owner-wide autonomy pause (B4, first switch): ``POST /pause`` and ``POST
 /resume`` write/delete the presence-based ``owner_autonomy_pause`` row (the SUSPEND-ALL the origin
@@ -18,16 +19,20 @@ from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from persona.initiative import InitiativeDial, InitiativeSettings
+from persona.logging import get_logger
 from sqlalchemy import select
 
 from persona_api.approvals import KillSwitchStore
 from persona_api.auth import AuthenticatedUser, get_current_user
 from persona_api.db.engine import rls_connection
+from persona_api.db.models import persona_complete
 from persona_api.db.models import personas as personas_t
 from persona_api.digest import DeferredDigestStore, MorningDigest, build_morning_digest
 from persona_api.initiative.handler import read_initiative_dial, set_initiative_dial
+from persona_api.initiative.pipeline_wiring import ApiWellbeingSubjectCheck
 from persona_api.initiative.store import DeclineSource, DeclineStore, InitiativeLedger
 from persona_api.jobs.queue import JobQueue
+from persona_api.routes._params import PersonaIdPath
 from persona_api.schedules.store import ScheduleStore
 from persona_api.schemas.requests import InitiativeDialRequest
 from persona_api.schemas.responses import (
@@ -43,6 +48,8 @@ if TYPE_CHECKING:
     from sqlalchemy import Engine
 
 router = APIRouter(prefix="/v1/autonomy", tags=["autonomy"])
+
+_log = get_logger("api.routes.autonomy")
 
 #: The audited actor recorded on the owner-pause row + the audit_log for a UI-driven switch.
 _ACTOR_USER_VIA_UI = "user_via_ui"
@@ -71,6 +78,7 @@ def _require_owned_persona(engine: Engine, owner_id: str, persona_id: str) -> No
             select(personas_t.c.id).where(
                 personas_t.c.id == persona_id,
                 personas_t.c.owner_id == owner_id,
+                persona_complete,
             )
         ).first()
     if owned is None:
@@ -85,14 +93,46 @@ async def get_review(
     """The caller's morning review — waiting → stuck → done → initiatives + upcoming (A6-D-2)."""
     engine = request.app.state.rls_engine
     now = datetime.now(UTC)
-    deferred = DeferredDigestStore(engine).consume_undelivered(user.id, now=now)
-    return build_morning_digest(
+    # R9-360: read the deferred lines without marking them, build, and mark the lines
+    # shown only after the build succeeded, so a build error loses none of them.
+    deferred_store = DeferredDigestStore(engine)
+    deferred = deferred_store.read_undelivered(user.id)
+    # R9-249 review HIGH-A: held initiatives are listed through the flush's own
+    # wellbeing rule; with no graph store (no initiative either) none are listed.
+    store = getattr(request.app.state, "graph_store", None)
+    wellbeing = ApiWellbeingSubjectCheck(store, engine) if store is not None else None
+    digest = build_morning_digest(
         engine,
         owner_id=user.id,
         config=request.app.state.config,
         now=now,
         deferred=deferred,
+        wellbeing=wellbeing,
     )
+    _mark_shown(deferred_store, user.id, [d.id for d in deferred], now=now)
+    return digest
+
+
+def _mark_shown(
+    deferred_store: DeferredDigestStore, owner_id: str, ids: list[str], *, now: datetime
+) -> None:
+    """Mark the deferred lines a built review shows as delivered; never fails the review.
+
+    A failed mark leaves the lines undelivered, so the next review shows them again:
+    one WARNING with the owner and the count (never the line text or the error text).
+    """
+    if not ids:
+        return
+    try:
+        deferred_store.mark_delivered(owner_id, ids, now=now)
+    except Exception as exc:  # noqa: BLE001 (the built review still answers)
+        _log.warning(
+            "could not mark {} deferred review lines delivered ({}); "
+            "they show again next time, owner={}",
+            len(ids),
+            type(exc).__name__,
+            owner_id,
+        )
 
 
 # --- B4: autonomy controls — the owner-wide pause (first switch) ------------------------------
@@ -146,7 +186,7 @@ async def resume_autonomy(
 
 @router.get("/personas/{persona_id}/state", response_model=PersonaSuspensionOut)
 async def get_persona_suspension(
-    persona_id: str,
+    persona_id: PersonaIdPath,
     request: Request,
     user: AuthenticatedUser = Depends(get_current_user),
 ) -> PersonaSuspensionOut:
@@ -159,7 +199,7 @@ async def get_persona_suspension(
 
 @router.post("/personas/{persona_id}/suspend", response_model=PersonaSuspensionOut)
 async def suspend_persona(
-    persona_id: str,
+    persona_id: PersonaIdPath,
     request: Request,
     user: AuthenticatedUser = Depends(get_current_user),
 ) -> PersonaSuspensionOut:
@@ -185,7 +225,7 @@ async def suspend_persona(
 
 @router.post("/personas/{persona_id}/resume", response_model=PersonaSuspensionOut)
 async def resume_persona(
-    persona_id: str,
+    persona_id: PersonaIdPath,
     request: Request,
     user: AuthenticatedUser = Depends(get_current_user),
 ) -> PersonaSuspensionOut:
@@ -216,7 +256,7 @@ def _initiative_enabled() -> bool:
 
 @router.get("/personas/{persona_id}/initiative", response_model=InitiativeDialOut)
 async def get_initiative_dial(
-    persona_id: str,
+    persona_id: PersonaIdPath,
     request: Request,
     user: AuthenticatedUser = Depends(get_current_user),
 ) -> InitiativeDialOut:
@@ -231,7 +271,7 @@ async def get_initiative_dial(
 
 @router.put("/personas/{persona_id}/initiative", response_model=InitiativeDialOut)
 async def set_persona_initiative_dial(
-    persona_id: str,
+    persona_id: PersonaIdPath,
     body: InitiativeDialRequest,
     request: Request,
     user: AuthenticatedUser = Depends(get_current_user),

@@ -39,7 +39,13 @@ class _FakeBackend:
         self.calls.append("query")
         return []
 
-    def get_all(self, *, persona_id: str, store_kind: str) -> list[PersonaChunk]:
+    def get_all(
+        self,
+        *,
+        persona_id: str,
+        store_kind: str,
+        include_embeddings: bool = True,  # noqa: ARG002 - R9-208, a fake holds no vectors
+    ) -> list[PersonaChunk]:
         self.calls.append("get_all")
         return []
 
@@ -76,8 +82,28 @@ class _FakeBackend:
         self.calls.append("get_by_ids")
         return []
 
-    def relink(self, *, persona_id: str, store_kind: str, links: dict[str, str | None]) -> None:
+    def relink(
+        self,
+        *,
+        persona_id: str,
+        store_kind: str,
+        links: dict[str, str | None],
+        versions: dict[str, int] | None = None,
+    ) -> None:
         self.calls.append("relink")
+
+    def excise_versions(
+        self,
+        *,
+        persona_id: str,
+        store_kind: str,
+        logical_id: str,
+        expected: dict[str, tuple[int, str | None]],
+        doomed_ids: list[str],
+        links: dict[str, str | None],
+        versions: dict[str, int],
+    ) -> None:
+        pass
 
     def delete_documents(self, *, persona_id: str, store_kind: str, ids: list[str]) -> None:
         self.calls.append("delete_documents")
@@ -92,7 +118,13 @@ class _MissingMethodBackend:
     ) -> list[PersonaChunk]:
         return []
 
-    def get_all(self, *, persona_id: str, store_kind: str) -> list[PersonaChunk]:
+    def get_all(
+        self,
+        *,
+        persona_id: str,
+        store_kind: str,
+        include_embeddings: bool = True,  # noqa: ARG002 - R9-208, a fake holds no vectors
+    ) -> list[PersonaChunk]:
         return []
 
     def delete_documents(self, *, persona_id: str, store_kind: str, ids: list[str]) -> None: ...

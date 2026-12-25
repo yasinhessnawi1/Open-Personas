@@ -17,16 +17,25 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta  # noqa: TC003 — runtime Pydantic field types
 from typing import TYPE_CHECKING
+from zoneinfo import ZoneInfo
 
 import yaml as _yaml
+from persona.config import PersonaCoreConfig
+from persona.initiative import InitiativeSettings, prompt_version_deliverable
+from persona.initiative.restraint import why_now_lapsed
+from persona.logging import get_logger
 from persona.tasks import TaskState
 from persona.tasks.reports import build_completion_report, build_stuck_report
+from persona_runtime.initiative import HeldSubject, held_notice_subject
+from persona_runtime.initiative.pipeline import notice_lapse_anchor
+from persona_runtime.initiative.specifics import earliest_upcoming_date, vague_hedges
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
 
 from persona_api.db.engine import rls_connection
 from persona_api.db.models import audit_log as audit_log_t
 from persona_api.db.models import personas as personas_t
+from persona_api.initiative.pipeline_wiring import ApiUserContextReader
 from persona_api.initiative.store import InitiativeLedger
 from persona_api.services import occurrences_service
 from persona_api.services.attention_service import (
@@ -41,10 +50,12 @@ from persona_api.textline import LINE_BUDGET, one_line
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from persona_runtime.initiative import WellbeingSubjectCheck
     from sqlalchemy import Engine
 
     from persona_api.config import APIConfig
     from persona_api.digest.store import DeferredDigestItem
+    from persona_api.initiative.store import NoticeRecord
 
 __all__ = [
     "DigestItem",
@@ -55,6 +66,8 @@ __all__ = [
     "build_morning_digest",
     "render_digest_message",
 ]
+
+_log = get_logger("api.digest.builder")
 
 #: Per-section item caps — the under-a-minute bound (A6-R-1). Over the cap → an honest overflow.
 _SECTION_CAP = {"waiting": 6, "stuck": 6, "done": 6, "initiatives": 3}
@@ -188,6 +201,70 @@ def _ran_because_for_tasks(
     return out
 
 
+#: A hedged held notice is listed only while its moment is MORE than this many days away:
+#: the digest shows it without the judge, so "a few days left" must not be read on the eve.
+_HEDGE_MIN_DAYS_AHEAD = 1
+
+
+def _listable(
+    notice: NoticeRecord,
+    owner_id: str,
+    wellbeing: WellbeingSubjectCheck | None,
+    *,
+    now: datetime,
+    hold_max_days: int,
+    zone: str,
+) -> bool:
+    """Whether a held initiative may be shown: the flush's own rules, never looser.
+
+    The prompt-version floor, the hold age, the lapse (the earliest date the message or
+    offer looks ahead to has passed in the user's zone) and the subject rule are the
+    flush's, applied the same way. Re-grounding (the judge) stays flush-only: the digest
+    is a read and spends no model call, so a message carrying a vague hedge ("soon", "a
+    few days left") is listed only while its moment is more than a day away; a notice the
+    flush later finds dissolved simply expires then.
+    """
+    candidate = notice.candidate
+    if wellbeing is None or not prompt_version_deliverable(candidate.prompt_version):
+        return False
+    if now - notice.created_at > timedelta(days=hold_max_days):
+        return False
+    if why_now_lapsed(anchor_time=notice_lapse_anchor(candidate, zone), now=now):
+        return False
+    if vague_hedges(candidate.why_now, candidate.next_step):
+        local = ZoneInfo(zone)
+        written_on = candidate.scanned_at.astimezone(local).date()
+        moment = earliest_upcoming_date(
+            candidate.why_now, candidate.next_step, written_on=written_on
+        )
+        today = now.astimezone(local).date()
+        if moment is None or (moment - today).days <= _HEDGE_MIN_DAYS_AHEAD:
+            return False
+    return held_notice_subject(wellbeing, owner_id, candidate) is HeldSubject.CLEAR
+
+
+def _initiative_zone(engine: Engine, owner_id: str) -> str | None:
+    """The user's zone for the initiative lapse, or ``None`` when it cannot be read (R9-262).
+
+    The zone is an optional detail of one section, so a failed read never takes the
+    review down. It fails CLOSED: no initiative is listed rather than one judged in a
+    guessed zone, because the lapse exists so a notice whose moment has passed is never
+    served, and a guess (UTC) would still show one that has lapsed for a user east of
+    UTC. The held notices stay held; the flush delivers or expires them as before.
+    """
+    default_timezone = PersonaCoreConfig().default_timezone
+    try:
+        reader = ApiUserContextReader(engine, default_timezone=default_timezone)
+        return reader.user_context(owner_id).timezone
+    except Exception as exc:  # noqa: BLE001 (the review answers without its initiatives)
+        _log.warning(
+            "user-context read failed for the review ({}); initiatives not listed, owner={}",
+            type(exc).__name__,
+            owner_id,
+        )
+        return None
+
+
 def build_morning_digest(
     engine: Engine,
     *,
@@ -195,12 +272,23 @@ def build_morning_digest(
     config: APIConfig,
     now: datetime,
     deferred: Sequence[DeferredDigestItem] = (),
+    wellbeing: WellbeingSubjectCheck | None = None,
+    hold_max_days: int | None = None,
 ) -> MorningDigest:
     """Compose the owner's morning digest from durable A0–A5 state (RLS-scoped per source).
 
-    ``deferred`` is the already-consumed over-cap chatter (a secondary input, folded into "done").
+    ``deferred`` is the undelivered over-cap chatter (a secondary input, folded into "done"); the
+    caller marks it delivered only after this build returns (R9-360).
     Pure composition over the RLS engine + ``config`` (for occurrences) — no RuntimeFactory.
+
+    ``wellbeing`` is the initiative subject check (R9-249 review HIGH-A): a held initiative
+    is listed only when the flush could deliver it (its prompt version is current and its
+    subject is clear). Without the check, no initiative is listed (fail closed); the same
+    when the user's zone cannot be read for the lapse (R9-262, :func:`_initiative_zone`).
+    ``hold_max_days`` is the flush's hold-age bound (default: the configured setting).
     """
+    if hold_max_days is None:
+        hold_max_days = InitiativeSettings().hold_max_days
     # Every title/detail below passes through _line — the digest promises one
     # calm line per item, whatever the executor/persona wrote (R11-B2 fix).
     # Spec W1 (D-W1-5 / D-W1-6): "waiting" and "stuck" come from the ONE attention query the
@@ -273,14 +361,19 @@ def build_morning_digest(
     # secondary: the deferred chatter, as one-liners under "done" (never load-bearing).
     done.extend(DigestItem(persona_id=d.persona_id, title=_line(d.content)) for d in deferred)
 
-    initiatives = [
-        DigestItem(
-            persona_id=n.persona_id,
-            title=_line(n.candidate.observation),
-            detail=_line(n.candidate.why_now),
-        )
-        for n in InitiativeLedger(engine).held_for_owner(owner_id)
-    ]
+    # R9-256: a held initiative reads as its user-facing reason ("you"), never the
+    # grounding observation written about "the user".
+    held = InitiativeLedger(engine).held_for_owner(owner_id)
+    zone = _initiative_zone(engine, owner_id) if held else None
+    initiatives = (
+        []
+        if zone is None
+        else [
+            DigestItem(persona_id=n.persona_id, title=_line(n.candidate.why_now))
+            for n in held
+            if _listable(n, owner_id, wellbeing, now=now, hold_max_days=hold_max_days, zone=zone)
+        ]
+    )
 
     occ = occurrences_service.list_occurrences(
         engine, owner_id=owner_id, from_=now, to=now + _UPCOMING_HORIZON, config=config

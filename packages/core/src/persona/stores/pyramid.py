@@ -100,11 +100,18 @@ class EpisodicPyramid:
     ) -> PersonaChunk:
         """Store one gist over ``member_ids`` (ordered) and return it.
 
+        The members are required by the write itself (R9-271): it lands only if every one of
+        them is still there when it does, and on Postgres it holds them while it lands. The text
+        was written by a model call that takes seconds, and a forget of a member can land inside
+        it. If the forget goes first, this raises and nothing is written; if the gist goes first,
+        the forget's cascade finds it.
+
         Raises:
             GistMembershipError: empty membership, or a member that is itself
                 a gist (from-originals is structural — never summary-of-summary),
                 or empty gist text (a gist that displays nothing is worse than
                 no gist: the display fallback would be defeated).
+            ForgottenEvidenceError: a member was forgotten before the gist landed.
         """
         if not member_ids:
             raise GistMembershipError(
@@ -138,7 +145,13 @@ class EpisodicPyramid:
         )
         # Only the GIST kind is ever addressed: this path structurally cannot
         # touch a raw chunk's row (text/embedding/lifecycle all untouched).
-        self._backend.upsert(persona_id=persona_id, store_kind=GIST_KIND, chunks=[gist])
+        self._backend.upsert(
+            persona_id=persona_id,
+            store_kind=GIST_KIND,
+            chunks=[gist],
+            requires=list(member_ids),
+            requires_kinds=["episodic"],
+        )
         self._emit(
             persona_id,
             AuditAction.WRITE,
@@ -151,8 +164,14 @@ class EpisodicPyramid:
     # ----- read / drill -----------------------------------------------------
 
     def gists(self, persona_id: str) -> list[PersonaChunk]:
-        """Every gist row for the persona."""
-        return self._backend.get_all(persona_id=persona_id, store_kind=GIST_KIND)
+        """Every gist row for the persona, read without the stored vectors (R9-208).
+
+        Every caller reads ids, member ids, text or timestamps, and none writes a gist back
+        from this read: a new gist goes through :meth:`write_gist`, which embeds its text.
+        """
+        return self._backend.get_all(
+            persona_id=persona_id, store_kind=GIST_KIND, include_embeddings=False
+        )
 
     def query(self, persona_id: str, query: str, top_k: int) -> list[PersonaChunk]:
         """Dense recall over the gist rows — K9's gist leg (the RAPTOR collapsed pool).
@@ -227,8 +246,8 @@ class EpisodicPyramid:
         )
         return len(doomed)
 
-    def delete_all(self, persona_id: str) -> None:
-        """Drop every gist for the persona (the store-wide delete's cascade)."""
+    def delete_all(self, persona_id: str) -> int:
+        """Drop every gist for the persona (the store-wide delete's cascade); return how many."""
         existing = self.gists(persona_id)
         self._backend.delete_persona(persona_id, GIST_KIND)
         if existing:
@@ -238,6 +257,7 @@ class EpisodicPyramid:
                 chunk_ids=[g.id for g in existing],
                 written_by="episodic.privacy_cascade",
             )
+        return len(existing)
 
     # ----- audit -------------------------------------------------------------
 

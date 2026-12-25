@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import uuid
 from typing import TYPE_CHECKING, cast
 
@@ -42,6 +43,7 @@ from persona.billing.plans import entitled_plan_code
 from persona.config import PersonaCoreConfig
 from persona.errors import PersonaNotFoundError
 from persona.history import ConversationHistoryManager
+from persona.jobs.worker_presence import TASK_NOT_SET_UP_SPOKEN_INSTRUCTION
 from persona.logging import get_logger
 from persona.schema.conversation import Conversation
 from persona.schema.persona import Persona
@@ -59,6 +61,7 @@ from persona_runtime.tier import tier_registry_from_env
 from sqlalchemy import text
 
 from persona_voice.agent.audit_sink import VoiceAuditSink, build_voice_audit_sink
+from persona_voice.agent.call_lifetime import AGENT_IDENTITY_PREFIX, CallLifetimeGuard
 from persona_voice.agent.language import (
     maybe_apply_stt_route,
     maybe_apply_tts_route,
@@ -66,6 +69,7 @@ from persona_voice.agent.language import (
     tts_is_utterance_level,
 )
 from persona_voice.agent.openrouter_mode import resolve_voice_openrouter_mode
+from persona_voice.agent.stt_outage import STTOutageResponder, floor_allows_notice
 from persona_voice.agent.warmup import start_embedder_warmup
 from persona_voice.billing import VoiceExhaustionCutoff, VoiceTurnBillingMeter
 from persona_voice.billing.topup_enqueue import enqueue_auto_topup
@@ -84,6 +88,7 @@ from persona_voice.model.origination_gate import (
     GateCommitListener,
     VoiceOriginationGate,
 )
+from persona_voice.model.side_call_usage import UsageReportingBackend
 from persona_voice.model.transcript import VoiceTranscriptWriter
 from persona_voice.session.call_record import CallRecorder, EndReason
 from persona_voice.session.call_window import CallBillingWindow
@@ -93,6 +98,7 @@ from persona_voice.session.lifecycle_audit import SessionLifecycleAuditor
 from persona_voice.session.state_machine import SessionStateMachine, make_session_rls_engine
 from persona_voice.stt import StreamingSTTConfig, load_streaming_stt
 from persona_voice.stt.cost_gate import DEFAULT_REOPEN_PREROLL_MS, IdleAwareGate
+from persona_voice.stt.resilient import ResilientStreamingSTT
 from persona_voice.stt.seam_adapter import V1STTStreamSeamAdapter
 from persona_voice.stt.vad_silero import SileroVADAdapter
 from persona_voice.tokens.issuer import mint_room_access_token
@@ -108,6 +114,7 @@ if TYPE_CHECKING:
     from typing import Any
 
     from persona.audit import AuditLogger
+    from persona.backends.protocol import ChatBackend
     from persona.schema.tools import ToolCall
     from persona.stores.embedder import Embedder
     from persona.stores.protocol import MemoryStore
@@ -187,9 +194,13 @@ def _load_persona(engine: Engine, persona_id: str) -> Persona:
     """
     import yaml
 
+    # As the api's read, a create still in progress (or abandoned) is not found (R9-293).
     with engine.begin() as conn:
         row = (
-            conn.execute(text("SELECT yaml FROM personas WHERE id = :pid"), {"pid": persona_id})
+            conn.execute(
+                text("SELECT yaml FROM personas WHERE id = :pid AND create_complete"),
+                {"pid": persona_id},
+            )
             .mappings()
             .first()
         )
@@ -285,6 +296,50 @@ def _select_voice_tier_registry(
     return tier_registry  # paid plan → full paid tiers
 
 
+def _bills_scripted_speech(
+    resolved_registry: TierRegistry,
+    *,
+    free_tier_registry: TierRegistry | None,
+    is_cloud: bool,
+) -> bool:
+    """Whether the lines the reply producer writes itself are charged (R9-343).
+
+    D-OWNER-12-08-b: those lines are charged on paid plans only, folded into their turn.
+    "Free" is the decision :func:`_select_voice_tier_registry` already made for this
+    call, read from the registry it returned, so one plan read decides both the models a
+    caller may use and what they pay for, and the two can never disagree.
+
+    Community has no plans, so its lines are charged like the rest of its local spend.
+    On cloud the answer fails safe: a call is charged only when a free registry exists
+    and the call did not resolve it. A cloud call with no free registry, where no plan
+    decision was made, is never charged for these lines.
+    """
+    if not is_cloud:
+        return True
+    return free_tier_registry is not None and resolved_registry is not free_tier_registry
+
+
+def _arm_voice_credit_cutoff(
+    meter: VoiceTurnBillingMeter,
+    *,
+    config: VoiceConfig,
+    make_cutoff: Callable[[], VoiceExhaustionCutoff],
+) -> bool:
+    """Arm the mid-call credit cutoff on ``meter`` when the edition allows it (R9-132).
+
+    Asks the one voice cutoff seam, :attr:`VoiceConfig.voice_credit_cutoff_armed`. On
+    cloud the cutoff is built and bound to the meter's ``on_exhausted``, exactly as
+    before. On community nothing is built and the meter stays in its documented
+    metering-only shape: every turn is still charged to the local ledger (the cost
+    display reads those rows), and neither an exhausted balance nor a daily cap
+    refusal can end the call. Returns whether the cutoff was armed.
+    """
+    if not config.voice_credit_cutoff_armed:
+        return False
+    meter.set_on_exhausted(make_cutoff().trigger)
+    return True
+
+
 def _load_core_block(
     engine: Engine, embedder: Embedder, persona_id: str, audit_logger: AuditLogger
 ) -> str | None:
@@ -342,8 +397,26 @@ def _build_stores(
     }
 
 
+def _origination_gate_backend(
+    config: VoiceConfig, tier_registry: TierRegistry
+) -> UsageReportingBackend | None:
+    """The origination gate's small-tier backend, metered, or ``None`` with delegation off.
+
+    The recognizer's judge and the amendment interpreter make their model calls through
+    this wrapper, which reports each call's usage to the session's turn meter once the
+    runner binds it (R9-317, D-OWNER-12-08-b): the call is priced at the model that served
+    it and folded into the charge of the turn it ran in, with no minimum of its own. The
+    wrapper is the gate's own, so the compaction summary that shares the small tier's
+    backend is never reported twice. A free caller's registry is free-only, and its calls
+    report a zero actual, so they add nothing.
+    """
+    if not config.delegation_enabled:
+        return None
+    return UsageReportingBackend(tier_registry.get("small"))
+
+
 def _build_origination_gate(
-    config: VoiceConfig, persona: Persona, tier_registry: TierRegistry
+    config: VoiceConfig, persona: Persona, backend: ChatBackend | None
 ) -> VoiceOriginationGate | None:
     """Compose the A9 origination gate when delegation is enabled (A9-D-1), else ``None``.
 
@@ -353,8 +426,11 @@ def _build_origination_gate(
     judge runs off the live path behind the cue gate, so it never starves the loop). ``None``
     ⇒ a byte-identical voice turn (the gate is never consulted). The gate holds no DB/graph handle —
     execution is the chat pipeline's (delegated off this loop).
+
+    ``backend`` is :func:`_origination_gate_backend`'s metered small tier; ``None`` (delegation
+    off) means no gate.
     """
-    if not config.delegation_enabled:
+    if not config.delegation_enabled or backend is None:
         return None
     from persona_runtime.task_origination import (
         ModelAmendmentInterpreter,
@@ -362,7 +438,6 @@ def _build_origination_gate(
         StandingIntentRecognizer,
     )
 
-    backend = tier_registry.get("small")
     recognizer = StandingIntentRecognizer(ModelStandingIntentJudge(backend=backend))
     return VoiceOriginationGate(
         recognizer=recognizer,
@@ -405,6 +480,7 @@ class AgentSession:
         on_call_complete: Callable[[], None] | None = None,
         turn_billing_meter: VoiceTurnBillingMeter | None = None,
         billing_window: CallBillingWindow | None = None,
+        lifetime_guard: CallLifetimeGuard | None = None,
     ) -> None:
         self._voice_room = voice_room
         self._loop = loop
@@ -437,6 +513,10 @@ class AgentSession:
         # cannot bill the gap. ``None`` means unmetered wiring (a test, or a
         # session built without billing), and teardown then behaves as before.
         self._billing_window = billing_window
+        # R9-204: ends the call after its caller left for good, or at the time
+        # limit, through the same room deletion the credit cutoff uses. ``None``
+        # means nothing ends the call but the room (tests, and the pre-R9-204 shape).
+        self._lifetime_guard = lifetime_guard
         # Why this call ended (V9-D-5). The default is the honest fallback: the
         # room ended and we never saw the caller leave. Every other value is set
         # by the exit path that knows better, through ``mark_end_reason``
@@ -477,6 +557,10 @@ class AgentSession:
                 self._voice_room.set_participant_left_handler(
                     self._billing_window.note_participant_left
                 )
+            # R9-204: the lifetime guard hears joins and departures from the same
+            # moment, for the same reason.
+            if self._lifetime_guard is not None:
+                self._voice_room.set_presence_listener(self._lifetime_guard)
             # Prewarm the Silero ONNX session before the first frame
             # (D-V2-X-silero pillar #3 — never first-frame).
             await self._stt_seam.load()
@@ -487,6 +571,9 @@ class AgentSession:
             # active (best-effort — never breaks the call).
             if self._call_recorder is not None:
                 self._call_recorder.open()
+            # R9-204: arm the time limit, seeded with whoever joined before us.
+            if self._lifetime_guard is not None:
+                self._lifetime_guard.start(self._voice_room.remote_participants())
             # Greet-first (Spec 32 A3): kick turn 0 off the run() path so the
             # session immediately awaits disconnect while the persona greets.
             if self._greet is not None:
@@ -520,6 +607,11 @@ class AgentSession:
         RLS engine + releases the advisory lock). Every step is suppressed so one
         failing teardown never strands the others.
         """
+        # R9-204: stop the lifetime timers first, so neither can start a second end
+        # while this one runs, and no timer task outlives the call.
+        if self._lifetime_guard is not None:
+            with contextlib.suppress(Exception):
+                await self._lifetime_guard.aclose()
         # V10 (V10-D-4/5): cancel any in-flight async-artifact production FIRST,
         # so no off-turn task outlives the call (and none narrates into a torn-down
         # orchestrator). Best-effort, like every teardown step.
@@ -716,12 +808,18 @@ async def build_agent_session(
     unified_recall: Callable[[str], UnifiedProjection] | None = None
     if config.graph_memory_enabled:
         from persona.graph import build_graph_store
+        from persona.graph.postgres import RefuseNodeDeletes
         from persona.recall.config import RecallSettings
 
         graph_store = build_graph_store(
             engine=rls_engine,
             embedder=embedder,
             audit_logger=audit.audit_logger,
+            # R9-284: a write naming an erased persona is refused in its own transaction.
+            persona_guard=True,
+            # R9-287: the voice agent never deletes a node (deletes go through the api's memory
+            # routes, which release what consolidation copied); one here would be refused.
+            node_releaser=RefuseNodeDeletes(),
         )
         if RecallSettings().unified_enabled:
             # K9 (T9): the unified recall REPLACES the separate graph shell (fuse-don't-route,
@@ -771,7 +869,10 @@ async def build_agent_session(
     # + the amendment interpreter, reused VERBATIM (never forked), behind the VOICE echo/confirm.
     # A recognized spoken ask is echoed + confirmed for the ear and DELEGATED to the chat pipeline
     # (the create runs off this loop — A9-D-5/D-7). ``None`` ⇒ the reply producer skips the gate.
-    origination_gate = _build_origination_gate(config, persona, tier_registry)
+    # R9-317: the gate's model calls go through a metered backend, bound to the turn meter
+    # once that is built (below), so they are priced with the turn they run in.
+    gate_backend = _origination_gate_backend(config, tier_registry)
+    origination_gate = _build_origination_gate(config, persona, gate_backend)
 
     # --- V5 persona-conditioned, streaming, cancellable producer ---
     conversation = Conversation(conversation_id=conversation_id, persona_id=persona_id)
@@ -910,7 +1011,16 @@ async def build_agent_session(
     # route for it; the incumbent (Deepgram) path is byte-identical. Rollback =
     # flip the provider back.
     stt_config = maybe_apply_stt_route(stt_config, language_plan.stt)
-    stt_backend = load_streaming_stt(stt_config)
+    # R9-117: a provider failure that outlives the handshake retries used to escape
+    # into the inbound audio task and end the call. The wrapper contains it for either
+    # provider: audio is dropped while the stream is down, a fresh backend reconnects
+    # in the background under a bounded budget, and the outage listener (bound below,
+    # once the loop exists) tells the caller and, past the budget, ends the call.
+    # The first backend is built here so a missing key still fails fast.
+    stt_backend = ResilientStreamingSTT(
+        initial=load_streaming_stt(stt_config),
+        factory=functools.partial(load_streaming_stt, stt_config),
+    )
     # TTS-mute-window is opt-in (default OFF — D-V8-X-bargein-during-speech-fix,
     # operator-pass 2026-06-23). A hard mute blocks a *real* barge-in onset from
     # reaching the orchestrator, so the persona can't be interrupted while speaking
@@ -1013,8 +1123,21 @@ async def build_agent_session(
         tts_model=tts_backend.model_name,
         streamed_seconds_reader=lambda: stt_seam.streamed_seconds,
     )
-    producer.set_turn_meter(turn_billing_meter)
+    # R9-343: the lines the producer writes itself (the safety completion, the gate's
+    # lines, the tool narration, the schedule correction) are spoken too, and on a paid
+    # plan their characters are charged with their turn. A free plan is never charged
+    # for them.
+    producer.set_turn_meter(
+        turn_billing_meter,
+        bill_scripted_speech=_bills_scripted_speech(
+            tier_registry, free_tier_registry=free_tier_registry, is_cloud=config.is_cloud
+        ),
+    )
     recorder.set_billing_meter(turn_billing_meter)
+    if gate_backend is not None:
+        # R9-317: the origination gate's recognizer and amendment calls are billed with
+        # their turn, like the compaction summary the recorder binds above.
+        gate_backend.set_usage_listener(turn_billing_meter)
 
     # --- transport + loop + orchestrator ---
     voice_room = room_factory()
@@ -1101,10 +1224,8 @@ async def build_agent_session(
             await orchestrator.notify_artifact_ready(
                 Transcript(
                     is_final=True,
-                    text=(
-                        "A task the user just asked for by voice could not be set up. In one "
-                        "short, kind sentence, let them know you weren't able to set it up."
-                    ),
+                    # Beside the chat wording for the same outage (R9-353), in core.
+                    text=TASK_NOT_SET_UP_SPOKEN_INSTRUCTION,
                     confidence=1.0,
                 )
             )
@@ -1160,7 +1281,7 @@ async def build_agent_session(
         api_secret=config.livekit_api_secret.get_secret_value(),
         livekit_url=config.livekit_url,
         session_id=session_id,
-        user_id=f"agent:{session_id}",
+        user_id=f"{AGENT_IDENTITY_PREFIX}{session_id}",
         persona_id=persona_id,
         conversation_id=conversation_id,
         ttl_s=config.livekit_token_ttl_s,
@@ -1173,9 +1294,10 @@ async def build_agent_session(
     # teardown: the call-record finalizes + the LiveKit infra tick bills). On a
     # delete_room failure it falls back to the agent-leave path (``ended.set`` →
     # run() unblocks → ``_teardown``). Reached only through the REAL deduct chain.
+    # The room deletion is shared with the R9-117 STT outage end below.
     _cutoff_room_name = agent_token.room_name
 
-    async def _delete_room_on_exhaustion() -> None:
+    async def _delete_call_room() -> None:
         lk = api.LiveKitAPI(
             config.livekit_url,
             config.livekit_api_key.get_secret_value(),
@@ -1202,7 +1324,9 @@ async def build_agent_session(
         )
 
     # The mid-call cutoff is a CLOUD enforcement mechanism, so community never
-    # arms it. Leaving ``on_exhausted`` unset is the meter's own documented
+    # arms it. R9-132: the decision is ``VoiceConfig.voice_credit_cutoff_armed``,
+    # the one seam every voice cutoff path reads; ``_arm_voice_credit_cutoff``
+    # applies it here. Leaving ``on_exhausted`` unset is the meter's own documented
     # "metering-only" shape, so community keeps its local spend VISIBLE while
     # nothing can ever act on it.
     #
@@ -1231,15 +1355,34 @@ async def build_agent_session(
         if agent_session_holder:
             agent_session_holder[0].mark_end_reason("exhausted")
 
-    if config.is_cloud:
-        turn_billing_meter.set_on_exhausted(
-            VoiceExhaustionCutoff(
-                delete_room=_delete_room_on_exhaustion,
-                speak_notice=_speak_exhaustion_notice,
-                on_fallback=ended.set,
-                on_triggered=_note_exhausted,
-            ).trigger
-        )
+    _arm_voice_credit_cutoff(
+        turn_billing_meter,
+        config=config,
+        make_cutoff=lambda: VoiceExhaustionCutoff(
+            delete_room=_delete_call_room,
+            speak_notice=_speak_exhaustion_notice,
+            on_fallback=ended.set,
+            on_triggered=_note_exhausted,
+        ),
+    )
+
+    # R9-117: the speech-to-text outage listener. Lost: the persona says one fixed
+    # line (the turn-failed line's mechanism, so no new charge) once the floor is
+    # free. Not back within the budget: a short goodbye, then the room is deleted
+    # so the normal disconnect path finalises the record and the bill exactly as
+    # for a hang-up (the agent leaves on its own if the deletion fails). Every
+    # edition: a deaf persona is a failure on any deployment.
+    def _note_stt_lost() -> None:
+        if agent_session_holder:
+            agent_session_holder[0].mark_end_reason("error")
+
+    stt_backend.listener = STTOutageResponder(
+        speak_line=loop.speak_fixed_line,
+        floor_is_free=lambda: floor_allows_notice(orchestrator.state),
+        delete_room=_delete_call_room,
+        on_fallback=ended.set,
+        on_triggered=_note_stt_lost,
+    )
 
     # --- V9 (V9-D-5): the durable call-record writer over a DEDICATED RLS engine ---
     # Separate from the session engine on purpose: the clean-hangup path fires
@@ -1293,6 +1436,34 @@ async def build_agent_session(
         finally:
             eng.dispose()
 
+    # R9-204: the call ends on its own when the caller left for good (after a grace
+    # window a reload can rejoin inside) or at the time limit, through the same room
+    # deletion as the credit cutoff, so teardown finalises the record and the bill
+    # exactly once. The closing line at the limit is a fixed line (no model, no turn
+    # meter). Every edition: an abandoned room holds resources on any deployment.
+    def _note_max_duration() -> None:
+        if agent_session_holder:
+            # The house ended the call, not the caller; no reason of its own exists
+            # in the stored vocabulary, and 'shutdown' is the house ending a call.
+            agent_session_holder[0].mark_end_reason("shutdown")
+
+    lifetime_guard = CallLifetimeGuard(
+        call_id=call_record_id,
+        delete_room=_delete_call_room,
+        on_ended=ended.set,
+        speak_line=loop.speak_fixed_line,
+        # No reply in flight, so the line cannot cut one off.
+        floor_is_free=lambda: (
+            orchestrator.state in (ConversationalState.LISTENING, ConversationalState.USER_SPEAKING)
+        ),
+        on_max_duration=_note_max_duration,
+        # The closing line plays out before the room is deleted.
+        wait_for_playout=voice_room.wait_for_outbound_playout,
+        caller_left_grace_s=config.caller_left_grace_s,
+        caller_never_joined_s=config.caller_never_joined_s,
+        max_call_s=config.max_call_minutes * 60,
+    )
+
     # mcp_clients accumulated by build_default_toolbox are closed at teardown.
     agent_session = AgentSession(
         voice_room=voice_room,
@@ -1314,6 +1485,7 @@ async def build_agent_session(
         on_call_complete=_on_call_complete,
         turn_billing_meter=turn_billing_meter,
         billing_window=billing_window,
+        lifetime_guard=lifetime_guard,
     )
     agent_session_holder.append(agent_session)
     return agent_session

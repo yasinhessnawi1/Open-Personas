@@ -8,7 +8,7 @@
   job completed; the lease lapses, the job is reclaimed and re-run by the real worker, and
   the store holds no duplicate.
 - The per-owner quota in ``rate_limit_buckets``, and when it resets.
-- Migrations ``059_jobs_inflight_by_type`` and ``060_document_index_backlog``.
+- Migrations ``074_jobs_inflight_by_type`` and ``075_document_index_backlog``.
 """
 
 # ruff: noqa: ANN401, ARG001, ARG002, PLC0415, SLF001 - fixtures, fakes and private seams.
@@ -130,7 +130,7 @@ class _Backend:
         for chunk in chunks:
             self.rows[chunk.id] = chunk
 
-    def get_all(self, *, persona_id: str, store_kind: str) -> list[PersonaChunk]:
+    def get_all(self, *, persona_id: str, store_kind: str, **_: Any) -> list[PersonaChunk]:
         return list(self.rows.values())
 
     def delete_documents(self, *, persona_id: str, store_kind: str, ids: list[str]) -> None:
@@ -437,7 +437,7 @@ def test_the_quota_resets_when_its_oldest_bucket_leaves_the_hour(
     assert abs(quota.reset_in("user_a") - max(0.0, expected)) < 5
 
 
-# ----- migration 059 --------------------------------------------------------------------
+# ----- migration 074 --------------------------------------------------------------------
 
 _API_DIR = Path(__file__).resolve().parents[2]
 
@@ -476,13 +476,13 @@ def clean_db(database_url: str) -> Iterator[str]:
     _reset()
 
 
-def test_059_builds_the_index_on_a_deployed_db_and_its_downgrade_drops_only_it(
+def test_074_builds_the_index_on_a_deployed_db_and_its_downgrade_drops_only_it(
     clean_db: str,
 ) -> None:
     cfg = _config(clean_db)
     command.upgrade(cfg, "head")
     assert _index(clean_db) is not None  # a fresh database: create_all built it already
-    command.downgrade(cfg, "058_jobs_live_task_leg_index")
+    command.downgrade(cfg, "073_worker_job_types")
     assert _index(clean_db) is None
     engine = create_engine(clean_db)
     try:
@@ -493,18 +493,18 @@ def test_059_builds_the_index_on_a_deployed_db_and_its_downgrade_drops_only_it(
     finally:
         engine.dispose()
     assert others == 1
-    command.upgrade(cfg, "head")  # a deployed database: 059 genuinely creates it
+    command.upgrade(cfg, "head")  # a deployed database: 074 genuinely creates it
     definition = _index(clean_db)
     assert definition is not None
     assert "WHERE (state = ANY (ARRAY['claimed'::text, 'running'::text]))" in definition
 
 
-# ----- migration 060 --------------------------------------------------------------------
+# ----- migration 075 --------------------------------------------------------------------
 
 
-def test_060_builds_the_backlog_under_rls_and_turns_old_jobs_into_rows(clean_db: str) -> None:
+def test_075_builds_the_backlog_under_rls_and_turns_old_jobs_into_rows(clean_db: str) -> None:
     cfg = _config(clean_db)
-    command.upgrade(cfg, "059_jobs_inflight_by_type")
+    command.upgrade(cfg, "074_jobs_inflight_by_type")
     engine = create_engine(clean_db)
     try:
         with engine.begin() as conn:
@@ -540,7 +540,7 @@ def test_060_builds_the_backlog_under_rls_and_turns_old_jobs_into_rows(clean_db:
                         "s": state,
                     },
                 )
-        command.upgrade(cfg, "060_document_index_backlog")
+        command.upgrade(cfg, "075_document_index_backlog")
         with engine.begin() as conn:
             rows = conn.execute(
                 text("SELECT owner_id, doc_ref FROM document_index_backlog ORDER BY doc_ref")
@@ -561,7 +561,7 @@ def test_060_builds_the_backlog_under_rls_and_turns_old_jobs_into_rows(clean_db:
         assert [r[0] for r in jobs_left] == ["succeeded"]
         assert tuple(rls) == (True, True)
         assert "owner_id" in policy
-        command.downgrade(cfg, "059_jobs_inflight_by_type")
+        command.downgrade(cfg, "074_jobs_inflight_by_type")
         with engine.begin() as conn:
             gone = conn.execute(text("SELECT to_regclass('document_index_backlog')")).scalar()
         assert gone is None
@@ -580,6 +580,17 @@ def test_a_documents_chunks_go_by_id_prefix_and_wildcards_match_only_themselves(
     from persona.stores.embedder import HashEmbedder
     from persona.stores.postgres import PostgresBackend
 
+    # The owner guard (migration 062) wants the persona or conversation each chunk belongs to.
+    with seeded.begin() as conn:
+        conn.execute(
+            text("INSERT INTO personas (id, owner_id, yaml) VALUES ('conv1', 'user_a', 'x: 1')")
+        )
+        conn.execute(
+            text(
+                "INSERT INTO conversations (id, owner_id, persona_id) VALUES "
+                "('conv1', 'user_a', 'conv1'), ('conv2', 'user_a', 'conv1')"
+            )
+        )
     backend = PostgresBackend(engine=seeded, embedder=HashEmbedder())
     now = datetime.now(UTC)
 

@@ -608,6 +608,16 @@ class TestMalformedImage:
             _maybe_downscale(garbage, "image/png")
         assert exc.value.context["reason"] in {"malformed_image", "decode_failed"}
 
+    def test_only_the_declared_format_is_decoded(self) -> None:
+        from PIL import Image as _PILImage
+
+        gif = BytesIO()
+        _PILImage.new("P", (8, 8)).save(gif, format="GIF")
+        assert _maybe_downscale(gif.getvalue(), "image/gif") == gif.getvalue()
+        with pytest.raises(PersonaError) as exc:
+            _maybe_downscale(gif.getvalue(), "image/png")
+        assert exc.value.context["reason"] == "malformed_image"
+
 
 class TestRichOutputServeExtensions:
     """Spec 28 — the uploads serve route (reused per D-28-10) resolves the
@@ -638,7 +648,7 @@ class TestRichOutputServeExtensions:
         owner, persona = "user_x", "persona_y"
         uploads = workspace / owner / persona / "uploads"
         uploads.mkdir(parents=True)
-        (uploads / "abc.md").write_text("# Hi\n")
+        (uploads / "abc.md").write_bytes(b"# Hi\n")  # the exact bytes on every platform
         body, media = image_service.fetch(
             file_storage=LocalFileStorage(workspace),
             owner_id=owner,

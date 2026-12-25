@@ -68,6 +68,7 @@ from persona_api.services.file_registry import (
     version_path,
 )
 from persona_api.services.file_version_store import PostgresFileVersionStore
+from persona_api.workspace_paths import persona_prefix
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -521,7 +522,7 @@ class FileEditService:
             file.persona_id,
             file.file_id,
             result.version.version,
-            key.removeprefix(artifact_key(owner_id, file.persona_id, "")),
+            key.removeprefix(persona_prefix(owner_id, file.persona_id)),
             lambda: outcome.append(
                 run_fenced(owner_id, file.persona_id, conversation_id, doc_ref, rewrite)
             ),

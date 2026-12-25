@@ -11,7 +11,7 @@ from datetime import datetime  # noqa: TC003 — a runtime Pydantic field type
 from typing import Literal
 
 from persona.schedules import RecurrencePattern  # noqa: TC001 — a runtime Pydantic field type
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
 
 __all__ = [
     "ApprovalDecisionRequest",
@@ -32,6 +32,7 @@ __all__ = [
     "PostMessageRequest",
     "RefinePersonaRequest",
     "RespondToRunRequest",
+    "SetInitiativeHoldRequest",
     "StartRunRequest",
     "TaskAttachmentIn",
     "TurnIntoFileRequest",
@@ -113,10 +114,18 @@ class CreatePersonaRequest(_Input):
 
 
 class UpdatePersonaRequest(_Input):
-    """Replace a persona's YAML (re-validated against the v1.0 schema)."""
+    """Replace a persona's YAML (re-validated against the v1.0 schema).
+
+    ``expected_updated_at`` (R9-359) is the ``updated_at`` the editor loaded, sent back as
+    the ISO 8601 string ``PersonaDetail`` gave it (every microsecond; a client keeps it as a
+    string, never a millisecond clock). When it is not the stored stamp the save is refused
+    with 409 ``persona_changed_elsewhere`` and nothing is written. Absent, the save goes
+    through as before.
+    """
 
     yaml: str
     avatar_url: str | None = None
+    expected_updated_at: datetime | None = None
 
 
 class SetConsentRequest(_Input):
@@ -408,6 +417,30 @@ class UpdateMCPServerRequest(_Input):
     enabled: bool | None = None
 
 
+class SensitiveDataConsentRequest(_Input):
+    """The user's answer to the sensitive-data question (D-OWNER-12-10-b, ruling 8).
+
+    ``choice`` is ``agreed`` (explicit consent under GDPR Article 9(2)(a)) or ``declined``
+    (the "Not now" button: the user may still chat and is asked not to share such data).
+    ``wording_version`` is the id of the explanation the web showed, so the record names
+    exactly what was consented to; only an id in
+    :data:`persona_api.sensitive_data.KNOWN_SENSITIVE_DATA_VERSIONS` is accepted, so a record
+    never names a wording that does not exist. The time is the server's, never the client's.
+    """
+
+    choice: Literal["agreed", "declined"]
+    wording_version: str = Field(max_length=40)
+
+    @field_validator("wording_version")
+    @classmethod
+    def _a_known_wording(cls, value: str) -> str:
+        from persona_api.sensitive_data import KNOWN_SENSITIVE_DATA_VERSIONS  # noqa: PLC0415
+
+        if value not in KNOWN_SENSITIVE_DATA_VERSIONS:
+            raise ValueError("unknown wording version: answer the question as it is shown now")
+        return value
+
+
 class UpdateProfileRequest(_Input):
     """Set the caller's optional name + timezone + model preference (Spec K6/A8/M1).
 
@@ -519,15 +552,40 @@ class ApprovalDecisionRequest(_Input):
     note: str = Field(default="", max_length=2000)
 
 
+#: The 422 message for a purchase without the buyer's request for an immediate start.
+_IMMEDIATE_START_REQUIRED = (
+    "immediate start consent is required: tick the box that asks for the service to start "
+    "now, which also states the 14-day withdrawal right"
+)
+
+
+def _require_immediate_start(value: bool) -> bool:  # noqa: FBT001 (a validator's value)
+    """Refuse an unticked box with the reason, not a bare type error."""
+    if value is not True:
+        raise ValueError(_IMMEDIATE_START_REQUIRED)
+    return value
+
+
 class AutoTopupRequest(_Input):
     """Turn Pro auto-top-up on or off for the caller (Spec M5, B1).
 
     Carries the INTENT only. The threshold and the top-up amount are owner-locked
     constants (D-M4-R5) resolved server-side, never sent by the client — a client that
     could name its own top-up amount would be naming its own charge.
+
+    Arming it asks once for the buyer's request for an immediate start (D-OWNER-12-10-b,
+    ruling 7): every top-up is a purchase made with nobody present, so the request has to
+    be on record before the first one. Turning it off never needs it.
     """
 
     enabled: bool
+    immediate_start_consent: bool = False
+
+    @model_validator(mode="after")
+    def _arming_asks_for_an_immediate_start(self) -> AutoTopupRequest:
+        if self.enabled and not self.immediate_start_consent:
+            raise ValueError(_IMMEDIATE_START_REQUIRED)
+        return self
 
 
 class CheckoutRequest(_Input):
@@ -536,9 +594,18 @@ class CheckoutRequest(_Input):
     ``plan_code`` is the plan to subscribe to — only ``plus`` / ``pro`` are Stripe
     subscriptions (``free`` is not purchasable → 400). The plan's Stripe Price id is
     resolved from config (``PERSONA_STRIPE_PRICE_<PLAN>``), never sent by the client.
+
+    ``immediate_start_consent`` is required and must be true: the buyer asks for the plan to
+    start now, inside the 14-day withdrawal window (D-OWNER-12-10-b, ruling 7).
     """
 
     plan_code: Literal["plus", "pro"]
+    immediate_start_consent: bool
+
+    @field_validator("immediate_start_consent")
+    @classmethod
+    def _immediate_start_asked(cls, value: bool) -> bool:  # noqa: FBT001 (a validator's value)
+        return _require_immediate_start(value)
 
 
 class PackCheckoutRequest(_Input):
@@ -546,6 +613,33 @@ class PackCheckoutRequest(_Input):
 
     ``pack`` is the dollar amount ``'5'`` / ``'10'`` / ``'25'`` / ``'50'``; the pack's
     Stripe Price id + credit amount are resolved server-side from config + the registry.
+
+    ``immediate_start_consent`` is required and must be true (ruling 7, as for a plan).
     """
 
     pack: Literal["5", "10", "25", "50"]
+    immediate_start_consent: bool
+
+    @field_validator("immediate_start_consent")
+    @classmethod
+    def _immediate_start_asked(cls, value: bool) -> bool:  # noqa: FBT001 (a validator's value)
+        return _require_immediate_start(value)
+
+
+class SetInitiativeHoldRequest(_Input):
+    """Release a conversation for initiative, or hold it back again (D-ORCH-11-18-u).
+
+    ``released`` true says the persona may draw on what it learned in the conversation when it
+    reaches out unprompted; false undoes that. A release carries ``version``, the opaque token
+    the control's read returned, so a disclosure recorded since is never released unseen.
+    """
+
+    released: bool
+    version: str | None = Field(default=None, pattern=r"^v1\.[0-9a-f]{32}$")
+
+    @model_validator(mode="after")
+    def _a_release_names_what_was_seen(self) -> SetInitiativeHoldRequest:
+        if self.released and self.version is None:
+            msg = "a release needs the version the control was read at"
+            raise ValueError(msg)
+        return self

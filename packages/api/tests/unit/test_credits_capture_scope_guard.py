@@ -5,7 +5,9 @@ semantics (the atomic conditional floor) must remain untouched for the PRE-fligh
 / guard metered callers. Spec M3 (T3a) AMENDS the C1 scope: partial-capture is
 the correct primitive for POST-SUCCESS billing of already-completed work — where
 an exhausted balance must neither crash nor overdraw. Approved ``capture_up_to``
-callers are therefore the chat-turn worker (post-success shortfall) AND the
+callers are therefore the chat-turn charge (post-success shortfall; since R9-315 it
+lives in ``services/turn_charge.py``, shared by the chat-turn worker and the
+delegated voice turn, neither of which calls it directly) AND the
 image-gen true-up (``imagegen/service.py`` — the ceiling pre-deduct's real-cost
 reconciliation; the delta arm floors at 0). The PRE-flight callers — authoring +
 avatar (``routes/personas.py``) and sandbox code execution
@@ -31,16 +33,25 @@ _DEDUCT_ONLY_CALL_SITES = (
 )
 
 #: The approved ``capture_up_to`` callers (post-success / incremental billing of
-#: completed work): the chat-turn worker (post-success shortfall), the image-gen
-#: true-up (T3a), and the agentic-run per-step watcher (T4a — passes the bound
-#: method to ``asyncio.to_thread``, so no trailing paren).
+#: completed work): the turn charge (post-success shortfall of a chat or delegated
+#: turn, moved out of the chat-turn worker by R9-315), the image-gen true-up (T3a),
+#: and the agentic-run per-step watcher (T4a, which passes the bound method to
+#: ``asyncio.to_thread``, so no trailing paren).
 _CAPTURE_UP_TO_CALLERS = (
-    "persona_api.background.chat_turn_worker",
+    "persona_api.services.turn_charge",
     "persona_api.imagegen.service",
     "persona_api.background.run_worker",
     # T4b: the task-leg handler uses ``capture_up_to_idempotent`` (post-success,
     # CAS-ridden owner billing) — floored, so a completed leg is never hard-failed.
     "persona_api.tasks.handler",
+)
+
+#: R9-315: the turns that charge THROUGH the shared turn charge. They reach the partial
+#: capture only via ``TurnCharger.charge`` (proportional charges only), so neither may
+#: reference ``.capture_up_to`` itself: the approval stays on the one charge module.
+_CHARGES_THROUGH_TURN_CHARGE = (
+    "persona_api.background.chat_turn_worker",
+    "persona_api.jobs.handlers.delegated_turn",
 )
 
 
@@ -112,6 +123,22 @@ def test_capture_up_to_stays_scoped_to_the_approved_post_success_callers() -> No
     for module_name in _DEDUCT_ONLY_CALL_SITES:
         other = importlib.import_module(module_name)
         assert ".capture_up_to" not in inspect.getsource(other)
+
+
+def test_turns_reach_the_partial_capture_only_through_the_turn_charge() -> None:
+    """R9-315 moved the chat turn's shortfall capture into ``services/turn_charge.py``
+    and the delegated voice turn reuses it. The approval moved with the code and did not
+    widen: the chat-turn worker and the delegated handler must go through the charger
+    (which keeps the flat-floor arm all-or-nothing) and never call ``capture_up_to``
+    themselves."""
+    import importlib
+
+    for module_name in _CHARGES_THROUGH_TURN_CHARGE:
+        src = inspect.getsource(importlib.import_module(module_name))
+        assert ".capture_up_to" not in src, (
+            f"{module_name} must charge through TurnCharger, not call .capture_up_to"
+        )
+        assert "TurnCharger" in src, f"{module_name} must charge through TurnCharger"
 
 
 def test_credits_policy_protocol_declares_capture_up_to() -> None:

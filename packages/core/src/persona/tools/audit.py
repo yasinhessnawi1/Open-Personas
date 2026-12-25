@@ -111,8 +111,12 @@ class JSONLToolAuditLogger:
         self._lock = threading.Lock()
 
     def _path(self, persona_id: str | None) -> Path:
-        name = f"{persona_id}.tools.jsonl" if persona_id else "_cli.tools.jsonl"
-        return self._root / name
+        if not persona_id:
+            return self._root / "_cli.tools.jsonl"
+        # One name, or the log lands outside its folder (see ``JSONLAuditLogger._path``).
+        from persona.tools._sandbox import require_path_segment  # noqa: PLC0415
+
+        return self._root / f"{require_path_segment(persona_id, what='persona id')}.tools.jsonl"
 
     def emit(self, event: ToolAuditEvent) -> None:
         path = self._path(event.persona_id)
@@ -121,6 +125,23 @@ class JSONLToolAuditLogger:
             line = event.model_dump_json()
             with path.open("a", encoding="utf-8") as f:
                 f.write(line + "\n")
+
+    def forget(self, persona_id: str) -> int:
+        """Remove the persona's log; 1 if there was one, else 0.
+
+        For a persona that is gone. Only ``<persona_id>.tools.jsonl``: an empty id is refused,
+        so the CLI log is never reached this way.
+        """
+        if not persona_id:
+            msg = "a persona id is required"
+            raise ValueError(msg)
+        path = self._path(persona_id)
+        with self._lock:
+            try:
+                path.unlink()
+            except FileNotFoundError:  # absent, or another process removed it first
+                return 0
+        return 1
 
 
 class MemoryToolAuditLogger:

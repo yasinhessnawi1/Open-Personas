@@ -52,19 +52,27 @@ def _seed_sub_with_period(
     *,
     period_end_days: int,
     cancel_at_period_end: bool,
+    subscription_id: str | None = None,
 ) -> None:
     """Seed a subscription carrying the renewal columns the webhook upserts."""
     with engine.begin() as conn:
         conn.execute(
             text(
                 "INSERT INTO subscription "
-                "(user_id, plan_code, current_period_end, cancel_at_period_end) "
-                "VALUES (:u, :p, now() + make_interval(days => :d), :c) "
+                "(user_id, plan_code, current_period_end, cancel_at_period_end, "
+                "stripe_subscription_id) "
+                "VALUES (:u, :p, now() + make_interval(days => :d), :c, :s) "
                 "ON CONFLICT (user_id) DO UPDATE SET plan_code = :p, "
                 "current_period_end = now() + make_interval(days => :d), "
-                "cancel_at_period_end = :c"
+                "cancel_at_period_end = :c, stripe_subscription_id = :s"
             ),
-            {"u": uid, "p": plan_code, "d": period_end_days, "c": cancel_at_period_end},
+            {
+                "u": uid,
+                "p": plan_code,
+                "d": period_end_days,
+                "c": cancel_at_period_end,
+                "s": subscription_id,
+            },
         )
 
 
@@ -116,6 +124,8 @@ def test_free_user_reports_no_renewal_and_active_status(
         assert body["current_period_end"] is None
         assert body["cancel_at_period_end"] is False
         assert body["subscription_status"] == "active"
+        # R9-349: the Billing page offers a free user the plan checkout.
+        assert body["has_live_subscription"] is False
     finally:
         c.__exit__(None, None, None)
 
@@ -130,11 +140,15 @@ def test_subscribed_user_reports_when_the_allowance_renews(
     if c is None:
         pytest.skip("APP_DATABASE_URL not set")
     try:
-        _seed_sub_with_period(su, uid, "plus", period_end_days=17, cancel_at_period_end=False)
+        _seed_sub_with_period(
+            su, uid, "plus", period_end_days=17, cancel_at_period_end=False, subscription_id="sub_r"
+        )
         body = c.get("/v1/me/wallet", headers=_auth(uid)).json()
         assert body["current_period_end"] is not None
         assert body["cancel_at_period_end"] is False
         assert body["subscription_status"] == "active"
+        # R9-349: a subscriber is offered Manage subscription, not a second checkout.
+        assert body["has_live_subscription"] is True
     finally:
         # NB: never dispose ``migrated_engine`` — it is session-scoped and TRUNCATEd
         # per test by the fixture, so disposing it here would break every later test.
@@ -155,13 +169,40 @@ def test_cancelling_subscription_is_visible_before_it_lapses(
     if c is None:
         pytest.skip("APP_DATABASE_URL not set")
     try:
-        _seed_sub_with_period(su, uid, "pro", period_end_days=5, cancel_at_period_end=True)
+        _seed_sub_with_period(
+            su, uid, "pro", period_end_days=5, cancel_at_period_end=True, subscription_id="sub_c"
+        )
         body = c.get("/v1/me/wallet", headers=_auth(uid)).json()
         assert body["cancel_at_period_end"] is True
         assert body["current_period_end"] is not None
+        # Still billing until the period ends, so still no second checkout (R9-349).
+        assert body["has_live_subscription"] is True
     finally:
         # NB: never dispose ``migrated_engine`` — it is session-scoped and TRUNCATEd
         # per test by the fixture, so disposing it here would break every later test.
+        c.__exit__(None, None, None)
+
+
+def test_a_stale_paid_plan_without_an_id_is_not_a_live_subscription(
+    tmp_path: Path, migrated_engine: Engine
+) -> None:
+    """R9-349: a late subscription.updated after mark_canceled leaves plus/active, no id.
+
+    The Billing page must not read that as a subscription: it would hide every plan
+    button and send the user to a portal with nothing to manage.
+    """
+    uid = "u_m5_wallet_stale"
+    su = migrated_engine
+    c = _client(tmp_path, uid, su)
+    if c is None:
+        pytest.skip("APP_DATABASE_URL not set")
+    try:
+        _seed_sub_with_period(su, uid, "plus", period_end_days=17, cancel_at_period_end=False)
+        body = c.get("/v1/me/wallet", headers=_auth(uid)).json()
+        assert body["plan_code"] == "plus"
+        assert body["has_live_subscription"] is False
+    finally:
+        # NB: never dispose ``migrated_engine`` (session-scoped, TRUNCATEd per test).
         c.__exit__(None, None, None)
 
 

@@ -61,6 +61,7 @@ from persona_api.document_worker.pool import (
     DocumentParserUnavailableError,
 )
 from persona_api.middleware.rate_limit import rate_limit
+from persona_api.routes._params import PersonaIdPath
 from persona_api.routes.uploads import (
     authenticate_before_body,
     rate_limit_before_body,
@@ -378,7 +379,7 @@ async def _run(work: Callable[[], Any]) -> Any:  # noqa: ANN401
     dependencies=[Depends(rate_limit("default"))],
 )
 async def resolve_file(
-    persona_id: str,
+    persona_id: PersonaIdPath,
     request: Request,
     ref: str = Query(min_length=1, max_length=1024),
     conversation_id: str | None = Query(default=None, max_length=128),
@@ -414,7 +415,7 @@ def _owned_file(
     dependencies=[Depends(rate_limit("default"))],
 )
 async def get_file(
-    persona_id: str,
+    persona_id: PersonaIdPath,
     file_id: str,
     request: Request,
     user: AuthenticatedUser = Depends(get_current_user),
@@ -438,7 +439,7 @@ async def get_file(
     dependencies=[Depends(rate_limit("default"))],
 )
 async def list_file_versions(
-    persona_id: str,
+    persona_id: PersonaIdPath,
     file_id: str,
     request: Request,
     user: AuthenticatedUser = Depends(get_current_user),
@@ -469,7 +470,7 @@ async def list_file_versions(
     },
 )
 async def get_file_version_content(
-    persona_id: str,
+    persona_id: PersonaIdPath,
     file_id: str,
     version: int,
     request: Request,
@@ -500,7 +501,7 @@ async def get_file_version_content(
     },
 )
 async def edit_file(
-    persona_id: str,
+    persona_id: PersonaIdPath,
     file_id: str,
     edit: FileEdit,
     request: Request,
@@ -533,7 +534,7 @@ async def edit_file(
     },
 )
 async def rollback_file(
-    persona_id: str,
+    persona_id: PersonaIdPath,
     file_id: str,
     rollback: Rollback,
     request: Request,

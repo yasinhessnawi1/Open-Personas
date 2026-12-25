@@ -143,6 +143,47 @@ describe("reduceChatEvent — the shared live reducer", () => {
   });
 });
 
+describe("reduceChatEvent: an approval answered in chat", () => {
+  it("carries the held note of an approval_resolved done onto the turn", () => {
+    // The chat route answers a decision cue with a single `done` frame (no chunks); its
+    // `note` says why the task waits (D-ORCH-11-18-d (2)). It was dropped on the floor.
+    const done = {
+      event: "done",
+      data: {
+        kind: "approval_resolved",
+        outcome: "approve",
+        executed: true,
+        note: "held_paused",
+        status: "consumed",
+      },
+    } as unknown as ChatEvent;
+    expect(reduceChatEvent(base, done).approvalHeld).toBe("heldWhilePaused");
+  });
+
+  it("carries the no-worker note of an approval carried out with no worker running", () => {
+    // R9-358: the action ran and the leg is queued; the task carries on once a worker runs.
+    const done = {
+      event: "done",
+      data: {
+        kind: "approval_resolved",
+        outcome: "approve",
+        executed: true,
+        note: "held_no_worker",
+        status: "consumed",
+      },
+    } as unknown as ChatEvent;
+    expect(reduceChatEvent(base, done).approvalHeld).toBe("heldNoWorker");
+  });
+
+  it("leaves an ordinary turn's done without a held note", () => {
+    const done = {
+      event: "done",
+      data: { usage: {}, tier: "mid", format_hints: {} },
+    } as ChatEvent;
+    expect(reduceChatEvent(base, done).approvalHeld).toBeUndefined();
+  });
+});
+
 describe("toChatEvent — persisted entry → ChatEvent", () => {
   it("maps a text delta to a chunk event", () => {
     expect(toChatEvent({ kind: "text", delta: "hi" })).toEqual({
@@ -224,5 +265,94 @@ describe("persistedToView — reconstruction", () => {
       content: "done",
       tier: undefined,
     });
+  });
+});
+
+/**
+ * R9-333: a delivered-but-unsaved turn's saved log ends with a `turn_outcome`
+ * entry (`{kind: "turn_outcome", code: "turn_unsaved"}`). The reconstruction
+ * carries it as `turnOutcome`, so a refresh still knows the answer was
+ * delivered, and the reply itself reconstructs exactly as before.
+ */
+describe("persistedToView: the saved turn outcome", () => {
+  const delivered = [
+    { kind: "text", delta: "the whole answer" },
+    { kind: "turn_outcome", code: "turn_unsaved" },
+  ];
+
+  it("carries the outcome of a delivered-but-unsaved turn", () => {
+    const v = persistedToView({
+      id: "m1",
+      role: "assistant",
+      content: "the whole answer",
+      events: delivered,
+    });
+    expect(v.turnOutcome).toBe("turn_unsaved");
+    expect(v.content).toBe("the whole answer");
+    expect(v.events).toEqual([{ kind: "text", delta: "the whole answer" }]);
+  });
+
+  it("an ordinary reply carries no outcome", () => {
+    const v = persistedToView({
+      id: "m1",
+      role: "assistant",
+      content: "x",
+      events: [{ kind: "text", delta: "x" }],
+    });
+    expect(v.turnOutcome).toBeUndefined();
+    expect("turnOutcome" in v).toBe(false);
+  });
+
+  it("ignores a malformed outcome entry", () => {
+    const v = persistedToView({
+      id: "m1",
+      role: "assistant",
+      content: "x",
+      events: [
+        { kind: "text", delta: "x" },
+        { kind: "turn_outcome", code: 7 },
+      ],
+    });
+    expect(v.turnOutcome).toBeUndefined();
+  });
+});
+
+/**
+ * PR #70 review: the saved row's terminal status rides into the view, so a
+ * reconcile after a dropped stream can tell a turn that finished cleanly from
+ * one that failed.
+ */
+describe("persistedToView: the saved streaming status", () => {
+  it("carries the saved status of a streamed reply", () => {
+    const v = persistedToView({
+      id: "m1",
+      role: "assistant",
+      content: "x",
+      events: [{ kind: "text", delta: "x" }],
+      streaming_status: "complete",
+    });
+    expect(v.streamingStatus).toBe("complete");
+  });
+
+  it("carries it on a text-only row too", () => {
+    const v = persistedToView({
+      id: "m1",
+      role: "assistant",
+      content: "x",
+      events: null,
+      streaming_status: "error",
+    });
+    expect(v.streamingStatus).toBe("error");
+  });
+
+  it("leaves it absent when the row has none", () => {
+    const v = persistedToView({
+      id: "u1",
+      role: "user",
+      content: "hi",
+      events: null,
+      streaming_status: null,
+    });
+    expect("streamingStatus" in v).toBe(false);
   });
 });

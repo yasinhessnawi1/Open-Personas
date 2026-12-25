@@ -232,6 +232,8 @@ class FakeStore:
         self._query_results = query_results or []
         self.writes: list[list[PersonaChunk]] = []
         self._all: list[PersonaChunk] = []
+        #: ``(include_superseded, include_embeddings)`` for every ``get_all`` (R9-208).
+        self.get_all_asks: list[tuple[bool, bool]] = []
 
     def write(
         self,
@@ -242,6 +244,7 @@ class FakeStore:
         written_by: str | None = None,
         reason: str | None = None,
         force: bool = False,
+        retry_on_conflict: bool = True,
     ) -> None:
         self.writes.append(list(chunks))
         self._all.extend(chunks)
@@ -249,7 +252,14 @@ class FakeStore:
     def query(self, persona_id: str, query: str, top_k: int, **filters: Any) -> list[PersonaChunk]:
         return list(self._query_results[:top_k])
 
-    def get_all(self, persona_id: str, *, include_superseded: bool = False) -> list[PersonaChunk]:
+    def get_all(
+        self,
+        persona_id: str,
+        *,
+        include_superseded: bool = False,
+        include_embeddings: bool = True,
+    ) -> list[PersonaChunk]:
+        self.get_all_asks.append((include_superseded, include_embeddings))
         return list(self._all)
 
     def recent(self, persona_id: str, limit: int) -> list[PersonaChunk]:
@@ -274,4 +284,5 @@ class FakeStore:
         source: WriteSource,
         written_by: str | None = None,
         reason: str | None = None,
+        force: bool = False,
     ) -> None: ...

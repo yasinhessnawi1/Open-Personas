@@ -12,7 +12,7 @@ own hosting/compute — the *sole* charge for zero-provider surfaces and an
 *additive* component on provider surfaces (D-M3-4/6).
 
 The ceil uses M2's ``Decimal(str(cost))`` PRINTED-value discipline (the same one
-``chat_turn_worker._turn_charge`` uses): a genuinely-fractional cost rounds up
+``TurnCharger.price`` in persona-api uses): a genuinely-fractional cost rounds up
 per ceil semantics while binary-float representation noise (e.g.
 ``9.000000000000002``) can never manufacture an extra credit.
 

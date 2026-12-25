@@ -35,8 +35,11 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Protocol
 
 from persona.graph.errors import (
+    STALE_WRITE_ATTEMPTS,
     GraphNodeNotFoundError,
+    GraphPersonaGoneError,
     GraphProtectedNodeError,
+    GraphStaleWriteError,
     NodeMergeError,
 )
 from persona.graph.models import (
@@ -73,6 +76,32 @@ def _trust(source: WriteSource) -> int:
     return _TRUST_RANK.get(source, 0)
 
 
+#: What a merge retry loop catches: a stale write, or a persona gone between read and write.
+_RETRIED = (GraphStaleWriteError, GraphPersonaGoneError)
+
+
+def _read_again(exc: Exception, own_persona: str | None) -> bool:
+    """Whether a write refused with ``exc`` is retried on a fresh read (round 12 LOW-4).
+
+    A stale write always is. A persona gone between the read and the write is, when the
+    candidate does not name it: the erasure is stripping that persona from the node, and the
+    fresh read carries the trail without it. The candidate's own persona gone propagates.
+    """
+    if isinstance(exc, GraphPersonaGoneError):
+        gone = exc.context.get("persona_id")
+        return gone is not None and gone != (own_persona or "")[:80]
+    return isinstance(exc, GraphStaleWriteError)
+
+
+#: The reason on a support entry: the fact was said again, and nothing about it changed.
+RESTATED_REASON = "restated"
+
+#: The kind a user correction's ``interaction_id`` names: the conversation the user corrected
+#: the fact in (``persona.extraction.InteractionKind.CONVERSATION``, not imported: extraction
+#: imports the graph). Recorded so the write guard holds that conversation (R9-311).
+_CORRECTION_INTERACTION_KIND = "conversation"
+
+
 def accumulate(existing: str, addition: str) -> str:
     """Append ``addition`` to ``existing`` unless it is empty or already present.
 
@@ -102,13 +131,22 @@ class _MergeBackend(Protocol):
     def get_node(self, owner_id: str, node_id: str) -> ConceptNode | None: ...
     def insert_node(self, owner_id: str, node: ConceptNode, embedding: Sequence[float]) -> int: ...
     def update_node(
-        self, owner_id: str, node: ConceptNode, embedding: Sequence[float]
-    ) -> int | None: ...
-    def snapshot_node_version(
         self,
         owner_id: str,
-        node_id: str,
+        node: ConceptNode,
+        embedding: Sequence[float],
         *,
+        expected_content_hash: str,
+        expected_provenance: Sequence[NodeProvenance],
+    ) -> int | None: ...
+    def supersede_node(
+        self,
+        owner_id: str,
+        node: ConceptNode,
+        embedding: Sequence[float],
+        *,
+        expected_content_hash: str,
+        expected_provenance: Sequence[NodeProvenance],
         valid_at: datetime,
         invalid_at: datetime,
         invalidated_by: str | None,
@@ -127,6 +165,15 @@ class _MergeBackend(Protocol):
     def associate_entities(
         self, owner_id: str, node_id: str, entity_ids: Sequence[str]
     ) -> None: ...
+    def append_provenance(
+        self,
+        owner_id: str,
+        node_id: str,
+        entry: NodeProvenance,
+        *,
+        expected_content_hash: str,
+        expected_provenance: Sequence[NodeProvenance],
+    ) -> bool: ...
 
 
 class MergeEngine:
@@ -156,7 +203,7 @@ class MergeEngine:
 
         # Explicit update/contradiction → evolve a named node (D-K0-4).
         if candidate.update_intent in (UpdateIntent.UPDATE, UpdateIntent.CONTRADICT):
-            outcome = self._evolve(owner_id, candidate, vec)
+            outcome = self._evolve_retrying(owner_id, candidate, vec)
         else:
             # Extend-vs-create on the merge threshold (D-K0-1). The extend-target search
             # excludes the SELF anchor + merged nodes (K7-D-7): neither is ever a valid
@@ -175,6 +222,24 @@ class MergeEngine:
         self._close_named_links(owner_id, candidate)
         self._apply_salience(owner_id, outcome)
         return outcome
+
+    def _evolve_retrying(
+        self, owner_id: str, candidate: KnowledgeCandidate, vec: Sequence[float]
+    ) -> MergeOutcome:
+        """:meth:`_evolve`, read afresh and tried again when the target changed meanwhile.
+
+        D-R9-284-node-cas: the write is a compare-and-set on the hash and trail read. A
+        supersede is one transaction (``supersede_node``), so one that lost the CAS wrote
+        nothing, no version included, and the retry decides again on the fresh row.
+        """
+        own = candidate.provenance.persona_id
+        for attempt in range(STALE_WRITE_ATTEMPTS):
+            try:
+                return self._evolve(owner_id, candidate, vec)
+            except _RETRIED as exc:
+                if not _read_again(exc, own) or attempt == STALE_WRITE_ATTEMPTS - 1:
+                    raise
+        raise AssertionError  # pragma: no cover - the loop returns or raises
 
     def _apply_salience(self, owner_id: str, outcome: MergeOutcome) -> None:
         """Move the touched node's evidence-salience by the event's delta (K7-D-6).
@@ -220,10 +285,27 @@ class MergeEngine:
         correction must never silently drop a stated relationship. The index sync +
         audit are the store's (T8), mirroring ``merge``.
 
+        ``interaction_id``, when given, is the conversation the user corrected the fact in.
+
         Raises:
             GraphNodeNotFoundError: the node is not the owner's (no silent no-op /
                 create — the user is correcting *this* node, K5-D-7).
+            GraphInteractionGoneError: ``interaction_id`` names a conversation that is gone
+                (with the backend's write guard on).
         """
+        for attempt in range(STALE_WRITE_ATTEMPTS):
+            try:
+                self._correct_once(owner_id, node_id, new_content, interaction_id)
+                return
+            except _RETRIED as exc:  # changed meanwhile: read afresh (node CAS)
+                # A user's correction names no persona, so any persona gone is one being
+                # stripped from the node: read afresh too.
+                if not _read_again(exc, None) or attempt == STALE_WRITE_ATTEMPTS - 1:
+                    raise
+
+    def _correct_once(
+        self, owner_id: str, node_id: str, new_content: str, interaction_id: str | None
+    ) -> None:
         target = self._backend.get_node(owner_id, node_id)
         if target is None:
             raise GraphNodeNotFoundError(
@@ -233,6 +315,10 @@ class MergeEngine:
         entry = NodeProvenance(
             source=WriteSource.USER,
             interaction_id=interaction_id,
+            # R9-311: with its kind, the write guard holds the conversation the correction was
+            # made in, so a correction landing after that conversation is forgotten is refused
+            # (GraphInteractionGoneError, never retried) like every other entry citing one.
+            interaction_kind=_CORRECTION_INTERACTION_KIND if interaction_id else None,
             written_at=datetime.now(UTC),
             superseded_content=target.content,
             reason="user correction",
@@ -248,7 +334,13 @@ class MergeEngine:
             created_at=target.created_at,
         )
         new_vec = self._embedder.encode([new_content])[0]
-        self._backend.update_node(owner_id, node, new_vec)
+        self._backend.update_node(
+            owner_id,
+            node,
+            new_vec,
+            expected_content_hash=target.content_hash,
+            expected_provenance=target.provenance,
+        )
         # Half-edge fix (K5-D-7): clear EVERY incident semantic edge — inbound ones a
         # neighbour scored against the OLD embedding too, not just outgoing — then
         # re-form this node's outgoing links from the fresh embedding (re_eval=False,
@@ -287,12 +379,48 @@ class MergeEngine:
         owner_id: str,
         target: ConceptNode,
         candidate: KnowledgeCandidate,
-        candidate_vec: Sequence[float],  # noqa: ARG002 — re-embedded from accumulated content
+        candidate_vec: Sequence[float],
+        *,
+        searched_again: bool = False,
+    ) -> MergeOutcome:
+        own = candidate.provenance.persona_id
+        for attempt in range(STALE_WRITE_ATTEMPTS):
+            try:
+                return self._extend_once(owner_id, target, candidate)
+            except _RETRIED as exc:  # changed meanwhile: read afresh (node CAS)
+                if not _read_again(exc, own) or attempt == STALE_WRITE_ATTEMPTS - 1:
+                    raise
+                fresh = self._backend.get_node(owner_id, target.id)
+                if fresh is None or self._backend.is_merged(owner_id, target.id):
+                    if searched_again:
+                        raise NodeMergeError(
+                            "extend target merged or removed meanwhile, twice",
+                            context={"target_node_id": target.id, "owner_id": owner_id},
+                        ) from None
+                    # The target was merged or deleted meanwhile (round 11 LOW-1): search for
+                    # the nearest node again, once (merged nodes are excluded), and extend it
+                    # or create one.
+                    return self._extend_or_create(owner_id, candidate, candidate_vec)
+                target = fresh
+        raise AssertionError  # pragma: no cover - the loop returns or raises
+
+    def _extend_or_create(
+        self, owner_id: str, candidate: KnowledgeCandidate, vec: Sequence[float]
+    ) -> MergeOutcome:
+        nearest = self._backend.dense_query(owner_id, vec, 1, exclude_self=True)
+        if nearest and _similarity(nearest[0]) >= self._settings.merge_extend_threshold:
+            return self._extend(owner_id, nearest[0], candidate, vec, searched_again=True)
+        return self._create(owner_id, candidate, vec)
+
+    def _extend_once(
+        self, owner_id: str, target: ConceptNode, candidate: KnowledgeCandidate
     ) -> MergeOutcome:
         new_content = accumulate(target.content, candidate.content)
         if new_content == target.content:
             # Idempotent / no-new-knowledge: the content is already present (K2 crit 8).
             # Entity associations / proposed links are still recorded — idempotently.
+            # A source the trail does not have yet is recorded too (R9-304 review).
+            self._record_support(owner_id, target, candidate)
             link_ids = self._attach_typed(owner_id, target.id, candidate)
             return MergeOutcome(
                 action=MergeAction.EXTENDED,
@@ -302,7 +430,19 @@ class MergeEngine:
             )
         node = self._rebuilt(target, content=new_content, candidate=candidate)
         new_vec = self._embedder.encode([new_content])[0]
-        self._backend.update_node(owner_id, node, new_vec)
+        written = self._backend.update_node(
+            owner_id,
+            node,
+            new_vec,
+            expected_content_hash=target.content_hash,
+            expected_provenance=target.provenance,
+        )
+        if written is None:
+            # The target was deleted outright meanwhile (round 12 LOW-3): treat it as gone,
+            # so the caller's re-read finds nothing and runs the once-only re-search.
+            raise GraphStaleWriteError(
+                "extend target removed meanwhile", context={"node_id": node.id}
+            )
         link_ids = self._form_semantic_links(owner_id, node, new_vec, re_eval=True)
         link_ids += self._attach_typed(owner_id, node.id, candidate)
         return MergeOutcome(
@@ -311,6 +451,54 @@ class MergeEngine:
             created_link_ids=tuple(link_ids),
             entity_ids=candidate.entity_ids,
         )
+
+    def _record_support(
+        self, owner_id: str, target: ConceptNode, candidate: KnowledgeCandidate
+    ) -> None:
+        """Add a support entry to a node that already says what it says (R9-304 review).
+
+        A fact restated in another conversation (or through another persona) is supported
+        there too. Without an entry for it, forgetting the first conversation, or erasing the
+        first persona, would delete a fact the second still supports. The entry is slim: who
+        and where (source, persona, interaction and its kind, channel, when), reason
+        :data:`RESTATED_REASON`, no grounding, so none of the restatement's words are stored
+        again. Only the trail is written (``append_provenance``): content, name, metadata,
+        embedding and its model stay, the content hash does not change, and no version is
+        taken. It goes through the node CAS and the write guard like any added entry, so an
+        entry citing a forgotten conversation is refused. A source already on the trail (same
+        interaction, persona and kind of source) adds nothing, which keeps a re-merge
+        idempotent (K2 crit 8).
+        """
+        said = candidate.provenance
+        # An episodic gist has no interaction id; the conversations of its window tell two
+        # windows apart, and the conversation forget finds the entry by them (R9-325).
+        key = (said.interaction_id, said.persona_id, said.source, said.conversation_ids)
+        if any(
+            (p.interaction_id, p.persona_id, p.source, p.conversation_ids) == key
+            for p in target.provenance
+        ):
+            return
+        entry = NodeProvenance(
+            source=said.source,
+            persona_id=said.persona_id,
+            interaction_id=said.interaction_id,
+            interaction_kind=said.interaction_kind,
+            written_at=said.written_at,
+            reason=RESTATED_REASON,
+            channel=said.channel,
+            conversation_ids=said.conversation_ids,
+        )
+        written = self._backend.append_provenance(
+            owner_id,
+            target.id,
+            entry,
+            expected_content_hash=target.content_hash,
+            expected_provenance=target.provenance,
+        )
+        if not written:
+            raise GraphStaleWriteError(
+                "extend target removed meanwhile", context={"node_id": target.id}
+            )
 
     # -- update / contradiction (D-K0-4) ------------------------------------
 
@@ -382,17 +570,29 @@ class MergeEngine:
             else current_valid_at + timedelta(microseconds=1)
         )
         invalidated_by = candidate.provenance.interaction_id or str(candidate.provenance.source)
-        version_key = self._backend.snapshot_node_version(
+        node = self._rebuilt(
+            target, content=candidate.content, candidate=candidate, superseded=target.content
+        )
+        # The snapshot and the overwrite are one transaction under the node CAS (R9-284
+        # round 11): a version is only ever taken of the row this decision read.
+        version_key = self._backend.supersede_node(
             owner_id,
-            target.id,
+            node,
+            vec,
+            expected_content_hash=target.content_hash,
+            expected_provenance=target.provenance,
             valid_at=current_valid_at,
             invalid_at=invalid_at,
             invalidated_by=invalidated_by,
         )
-        node = self._rebuilt(
-            target, content=candidate.content, candidate=candidate, superseded=target.content
-        )
-        self._backend.update_node(owner_id, node, vec)
+        if version_key is None:
+            # The named target was deleted outright meanwhile (round 12 LOW-3). The candidate
+            # names this node, so there is nothing to re-decide against: refuse before any
+            # link is formed for a node that no longer exists.
+            raise NodeMergeError(
+                "update/contradict target removed meanwhile",
+                context={"target_node_id": node.id, "owner_id": owner_id},
+            )
         link_ids = self._form_semantic_links(owner_id, node, vec, re_eval=True)
         link_ids += self._attach_typed(owner_id, node.id, candidate)
         return MergeOutcome(
@@ -400,7 +600,7 @@ class MergeEngine:
             node_id=node.id,
             created_link_ids=tuple(link_ids),
             entity_ids=candidate.entity_ids,
-            superseded_version_id=None if version_key is None else str(version_key),
+            superseded_version_id=str(version_key),
         )
 
     # -- helpers ------------------------------------------------------------

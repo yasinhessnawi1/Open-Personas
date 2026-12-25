@@ -8,8 +8,12 @@ the SQL lives in the T3 stores and the graph/users reads.
 
 from __future__ import annotations
 
+import threading
+from collections import OrderedDict
 from typing import TYPE_CHECKING
 
+from persona.initiative import MAX_CITED_NODE_READS, CitationKind
+from persona.logging import get_logger
 from persona.schedules.quiet_hours import QuietHours
 from persona.timezone import resolve_timezone
 from sqlalchemy import select, text
@@ -19,15 +23,24 @@ from persona_api.db.models import conversations as conversations_t
 from persona_api.db.models import messages as messages_t
 from persona_api.db.models import users as users_t
 from persona_api.initiative.store import InitiativeLedger, NoticeDisposition
+from persona_api.initiative.wellbeing_gate import (
+    ConversationWellbeingGate,
+    DisclosureReader,
+    ReleaseReader,
+    node_sources,
+)
 from persona_api.services import audit_service
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
     from datetime import datetime
 
+    from persona.backends.protocol import ChatBackend
     from persona.graph.protocol import GraphStore
-    from persona.initiative import InitiativeCandidate
+    from persona.initiative import GroundingCitation, InitiativeCandidate, InitiativeSettings
     from persona.initiative.restraint import CadenceCounts
+    from persona_runtime.initiative.grounding import ContextNote
+    from persona_runtime.tier import TierRegistry
     from sqlalchemy import Engine
 
     from persona_api.initiative.store import NoticeRecord
@@ -41,19 +54,154 @@ __all__ = [
     "ApiWellbeingSubjectCheck",
     "LedgerAdapter",
     "ResolvedUserContext",
+    "initiative_model_backend",
 ]
 
 
+_log = get_logger("api.initiative.pipeline_wiring")
+
+
+class _OncePerKey:
+    """Remembers the keys already seen, at most ``limit`` of them (the oldest forgotten first).
+
+    ``first(key)`` is True the first time a key is seen and False after, until the key is
+    forgotten to make room. Thread-safe: the user-context read runs on worker threads.
+    """
+
+    def __init__(self, *, limit: int) -> None:
+        if limit < 1:
+            raise ValueError(f"limit must be at least 1, got {limit}")
+        self._limit = limit
+        self._seen: OrderedDict[str, None] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def first(self, key: str) -> bool:
+        with self._lock:
+            if key in self._seen:
+                return False
+            if len(self._seen) >= self._limit:
+                self._seen.popitem(last=False)
+            self._seen[key] = None
+            return True
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._seen)
+
+
+#: How many owners the bad-zone warning remembers per process (R9-360). A bad stored zone
+#: is rare; past this many, the oldest owner may be warned about once more.
+_BAD_ZONE_WARNED_LIMIT = 1024
+_BAD_ZONE_WARNED = _OncePerKey(limit=_BAD_ZONE_WARNED_LIMIT)
+
+
+def initiative_model_backend(
+    settings: InitiativeSettings,
+    *,
+    rls_engine: Engine,
+    paid_tier_registry: TierRegistry,
+    free_tier_registry: TierRegistry | None,
+) -> ChatBackend:
+    """The one backend initiative's model calls share: the scan, the grounding judge
+    and A7's event-candidate producer (and so the judge's head-of-chain identity).
+
+    Routed on ``settings.model_tier`` (default ``mid``) through the plan-scoped,
+    metered composition every background surface uses (R9-096): the tier resolves per
+    call against the CURRENT owner's plan, so a free owner's initiative runs on the
+    free registry's tier of the same name and never reaches a paid model.
+    """
+    from persona_api.services.model_tiers import plan_scoped_background_backend
+
+    return plan_scoped_background_backend(
+        tier=settings.model_tier,
+        rls_engine=rls_engine,
+        paid_tier_registry=paid_tier_registry,
+        free_tier_registry=free_tier_registry,
+        metered=True,
+    )
+
+
 class ApiWellbeingSubjectCheck:
-    """The subject-exclusion read over the graph store (all five categories)."""
+    """The subject-exclusion read over the graph store (all five categories).
 
-    def __init__(self, store: GraphStore) -> None:
+    Every cited item is judged by the shared :class:`ConversationWellbeingGate`, the
+    definition A7's event door and the scan's readers use:
+
+    - a NODE is gated if it carries any wellbeing category, or if any interaction it
+      was learned from is gated (R9-249 review HIGH-1: the untagged node synthesis
+      extracted from a disclosing conversation);
+    - a CONVERSATION is gated if it is;
+    - a TASK is gated if its id or one of its runs is (the kind-agnostic disclosed
+      rule: a flagged node learned from the task's run), or if its originating
+      conversation is.
+
+    D-ORCH-11-18-u: a user's release lifts a node's SOURCES only (what a conversation
+    taught). A cited conversation (its raw transcript holds the disclosure) and a task's
+    origins (its goal text is never checked against tags) stay strict.
+    """
+
+    def __init__(
+        self,
+        store: GraphStore,
+        engine: Engine,
+        *,
+        disclosures: DisclosureReader | None = None,
+        releases: ReleaseReader | None = None,
+    ) -> None:
+        """Bind the graph store and the owner-scoped engine (freshness, task origins).
+
+        ``disclosures`` and ``releases`` replace the gate's fact table over ``engine``
+        (tests).
+        """
         self._store = store
+        self._engine = engine
+        self._gate = ConversationWellbeingGate(
+            store, engine, disclosures=disclosures, releases=releases
+        )
 
-    def tagged_refs(self, owner_id: str, node_refs: Sequence[str]) -> set[str]:
-        """Cited node refs whose CURRENT node carries any wellbeing category."""
-        wanted = set(node_refs)
-        return {n.id for n in self._store.flagged_nodes(owner_id) if n.id in wanted}
+    def tagged_refs(
+        self,
+        owner_id: str,
+        citations: Sequence[GroundingCitation],
+        *,
+        include_unsynthesised: bool,
+    ) -> set[str]:
+        """The cited refs that are gated (any one disqualifies the subject)."""
+        by_kind = _refs_by_kind(citations)
+        nodes, conversations, tasks = (
+            by_kind[CitationKind.NODE],
+            by_kind[CitationKind.CONVERSATION],
+            by_kind[CitationKind.TASK],
+        )
+        flagged = self._store.flagged_nodes(owner_id)
+        gated = {n.id for n in flagged if n.id in nodes}
+        if len(nodes) > MAX_CITED_NODE_READS:
+            _log.warning("too many cited nodes to check their sources; gating the subject")
+            return gated | nodes
+        sources = {ref: node_sources(self._store.get_node(owner_id, ref)) for ref in nodes}
+        origins = self._gate.task_origins(owner_id, tasks)
+        strict = set().union(*origins.values()) | conversations | tasks
+        hit = self._gate.gated(
+            owner_id, strict, include_unsynthesised=include_unsynthesised, flagged=flagged
+        )
+        taught = self._gate.gated(
+            owner_id,
+            set().union(*sources.values()),
+            include_unsynthesised=include_unsynthesised,
+            flagged=flagged,
+            honour_releases=True,
+        )
+        gated |= {ref for ref, src in sources.items() if src & taught}
+        gated |= conversations & hit
+        gated |= {t for t in tasks if t in hit or origins.get(t, set()) & hit}
+        return gated
+
+
+def _refs_by_kind(citations: Sequence[GroundingCitation]) -> dict[CitationKind, set[str]]:
+    out: dict[CitationKind, set[str]] = {kind: set() for kind in CitationKind}
+    for citation in citations:
+        out[citation.kind].add(citation.ref)
+    return out
 
 
 class LedgerAdapter:
@@ -130,6 +278,13 @@ class ApiUserContextReader:
             ).first()
         stored_tz = row[0] if row is not None else None
         timezone = resolve_timezone(stored_tz, default=self._default_timezone)
+        if stored_tz and timezone != stored_tz and _BAD_ZONE_WARNED.first(owner_id):
+            # R9-262: a stored zone that is not a known zone reads as the default
+            # (A8-D-9); R9-360: say so once per owner per process, not on every read
+            # (one scan reads it several times). The stored value itself is not logged.
+            _log.warning(
+                "stored timezone is not a known zone; using the default, owner={}", owner_id
+            )
         quiet: QuietHours | None = None
         if row is not None and row[1] is not None and row[2] is not None and row[1] != row[2]:
             quiet = QuietHours(start_minute=int(row[1]), end_minute=int(row[2]))
@@ -204,10 +359,31 @@ class ApiGroundingSource:
 
     _MESSAGE_WINDOW = 50  # the citable tail; bounded like every read here
 
-    def __init__(self, engine: Engine, tasks: TaskStore, checkpoints: CheckpointStore) -> None:
+    def __init__(
+        self,
+        engine: Engine,
+        tasks: TaskStore,
+        checkpoints: CheckpointStore,
+        *,
+        gate: ConversationWellbeingGate | None = None,
+    ) -> None:
+        """Bind the stores; ``gate`` gives the judge its CONTEXT (F2).
+
+        Without it :meth:`node_context` is empty: A7's producer resolves citations here
+        and never asks for context; the grounding judge's source is built with the gate.
+        """
         self._engine = engine
         self._tasks = tasks
         self._checkpoints = checkpoints
+        self._gate = gate
+
+    def node_context(self, owner_id: str, node_id: str, *, limit: int) -> list[ContextNote]:
+        """The newest admissible notes linked to the node (:func:`judge_context`)."""
+        if self._gate is None:
+            return []
+        from persona_api.initiative.readers import judge_context
+
+        return judge_context(self._engine, self._gate, owner_id, node_id, limit=limit)
 
     def node_content(self, owner_id: str, node_id: str) -> str | None:
         with rls_connection(self._engine, owner_id) as conn:

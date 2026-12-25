@@ -12,19 +12,41 @@ Carries forward the Persona-RAG patterns documented in ``research.md`` §2.1:
 This module is the transport layer only. Policy, versioning, and audit
 emission live in :class:`persona.stores.base.TypedStore`. The transport
 exposes a narrow ``ChromaBackend`` that the typed stores compose with.
+
+There is no head index here. Two updates racing on one chain in one process are still
+caught, because an update names the version it supersedes and that is checked under the lock
+below, so the loser re-reads and lands on top (R9-271). Two first writes to a new chain, or two
+processes on one folder, both win, and the chain then needs ``persona repair --resolve-raced``.
+See :mod:`persona.stores.backend` for the full list.
+
+Every write and delete takes a lock per folder and persona (R9-271), shared by every backend in
+the process on the same folder, so a forget cannot land between a write's check of what it read
+and the one upsert that follows it.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
+import threading
 from datetime import datetime  # noqa: TC003 — reinforce() takes a runtime datetime
 from pathlib import Path  # noqa: TC003 — used at runtime by ChromaBackend.__init__
 from typing import TYPE_CHECKING, Any
 
+from persona.errors import ChainConflictError
 from persona.logging import get_logger
-from persona.schema.chunks import ChunkProvenance, PersonaChunk, WriteSource
+from persona.schema.chunks import (
+    ChunkProvenance,
+    PersonaChunk,
+    WriteSource,
+    verify_content_hash,
+)
+from persona.stores.chroma_pool import widen_index_pool
+from persona.stores.guarded import check_requires_kinds, guarded_batch
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
     from persona.stores.embedder import Embedder
 
 _log = get_logger("stores.chroma")
@@ -35,6 +57,25 @@ __all__ = ["CHROMA_QUERY_BATCH_CAP", "ChromaBackend", "collection_name_for"]
 # batches (~3,452 BEIR/NQ queries broke at scale). Not a problem at persona
 # scale, but the constant survives so the constraint is in one place.
 CHROMA_QUERY_BATCH_CAP: int = 64
+
+
+_LOCKS: dict[tuple[str, str], threading.RLock] = {}
+_LOCKS_GUARD = threading.Lock()
+
+
+def _persona_lock(persist_path: Path, persona_id: str) -> threading.RLock:
+    """The one lock for this folder and persona in this process, whichever backend asks.
+
+    Keyed on the resolved folder rather than held by the backend, because the api and the
+    connectors service each build their own backend on the same folder. Reentrant, because
+    ``excise_versions`` deletes and relinks through the methods that take it too.
+    """
+    key = (str(persist_path.resolve()), persona_id)
+    with _LOCKS_GUARD:
+        lock = _LOCKS.get(key)
+        if lock is None:
+            lock = _LOCKS[key] = threading.RLock()
+        return lock
 
 
 def collection_name_for(persona_id: str, store_kind: str) -> str:
@@ -62,8 +103,23 @@ class ChromaBackend:
         self.persist_path = persist_path
         self.embedder = embedder
         self.persist_path.mkdir(parents=True, exist_ok=True)
+        # Before the client: Chroma sizes its index pool each time it creates a System for a path
+        # and its settings, which the first client on that path does (R9-345).
+        widen_index_pool()
         self._client = chromadb.PersistentClient(path=str(self.persist_path))
         _log.info("ChromaBackend ready path={path}", path=str(self.persist_path))
+
+    def close(self) -> None:
+        """Release the persistence folder's open files (Spec WIN T2).
+
+        Windows cannot rename or delete a folder while Chroma holds its files open,
+        so a caller that moves the folder afterwards (the community auto-import's
+        rename) closes the backend first. Chroma's close is reference-counted: other
+        clients on the same path keep working until the last one closes.
+        """
+        # ``PersistentClient`` is typed as ``ClientAPI``, which omits ``close``; the
+        # concrete ``Client`` it returns has it (chromadb 1.x).
+        self._client.close()  # type: ignore[attr-defined]
 
     def _collection(self, persona_id: str, store_kind: str) -> Any:  # noqa: ANN401 — Chroma's API
         return self._client.get_or_create_collection(
@@ -80,17 +136,60 @@ class ChromaBackend:
         persona_id: str,
         store_kind: str,
         chunks: list[PersonaChunk],
+        supersedes: Mapping[str, tuple[int, str]] | None = None,
+        requires: Sequence[str] = (),
+        requires_kinds: Sequence[str] = (),
     ) -> None:
-        if not chunks:
+        """One ``collection.upsert``, after checking under the lock what the write read (R9-271).
+
+        The superseded versions go into the same call with their links moved, as whole rows,
+        because a link moved by a second call would tear the chain on a crash (Spec K13). Only
+        the check and that call run under the lock. The new chunks are embedded before it is
+        taken, so a slow embedder never holds off a forget, and a superseded version is written
+        back with the vector already stored for it rather than embedded again.
+        """
+        if not chunks and not supersedes:
             return
-        collection = self._collection(persona_id, store_kind)
-        embeddings = self.embedder.encode([c.text for c in chunks])
-        collection.upsert(
-            ids=[c.id for c in chunks],
-            documents=[c.text for c in chunks],
-            embeddings=embeddings,
-            metadatas=[_chunk_to_metadata(c) for c in chunks],
-        )
+        check_requires_kinds(requires, requires_kinds)
+        # Before the embedder: a stale chunk must not be paid for, and must not land (R9-210).
+        for chunk in chunks:
+            verify_content_hash(chunk)
+        fresh = self.embedder.encode([c.text for c in chunks]) if chunks else []
+        with _persona_lock(self.persist_path, persona_id):
+            batch = guarded_batch(
+                lambda kind, ids: self.get_by_ids(persona_id=persona_id, store_kind=kind, ids=ids),
+                persona_id=persona_id,
+                store_kind=store_kind,
+                chunks=chunks,
+                supersedes=supersedes,
+                requires=requires,
+                requires_kinds=requires_kinds,
+            )
+            collection = self._collection(persona_id, store_kind)
+            linked = batch[: len(batch) - len(chunks)]
+            embeddings = [*self._stored_vectors(collection, linked), *fresh]
+            collection.upsert(
+                ids=[c.id for c in batch],
+                documents=[c.text for c in batch],
+                embeddings=embeddings,
+                metadatas=[_chunk_to_metadata(c) for c in batch],
+            )
+
+    @staticmethod
+    def _stored_vectors(collection: Any, rows: list[PersonaChunk]) -> list[list[float]]:  # noqa: ANN401 - Chroma's API
+        """The vectors already stored for ``rows``, in their order. Read under the caller's lock."""
+        if not rows:
+            return []
+        raw = collection.get(ids=[c.id for c in rows], include=["embeddings"])
+        stored = {
+            str(chunk_id): [float(x) for x in vector]
+            for chunk_id, vector in zip(raw.get("ids") or [], raw["embeddings"], strict=True)
+        }
+        missing = [c.id for c in rows if c.id not in stored]
+        if missing:
+            msg = "the version this write replaces has gone since it was checked"
+            raise ChainConflictError(msg, context={"store": "chroma", "missing": str(len(missing))})
+        return [stored[c.id] for c in rows]
 
     def reinforce(
         self,
@@ -108,19 +207,20 @@ class ChromaBackend:
         """
         if not ids:
             return
-        collection = self._collection(persona_id, store_kind)
-        raw = collection.get(ids=ids, include=["metadatas"])
-        got_ids = raw.get("ids") or []
-        metas = raw.get("metadatas") or []
-        if not got_ids:
-            return
-        bumped = []
-        for meta in metas:
-            md = dict(meta or {})
-            md["k8_strength"] = int(md.get("k8_strength", 1)) + 1
-            md["k8_last_recalled_at"] = recalled_at.isoformat()
-            bumped.append(md)
-        collection.update(ids=list(got_ids), metadatas=bumped)
+        with _persona_lock(self.persist_path, persona_id):
+            collection = self._collection(persona_id, store_kind)
+            raw = collection.get(ids=ids, include=["metadatas"])
+            got_ids = raw.get("ids") or []
+            metas = raw.get("metadatas") or []
+            if not got_ids:
+                return
+            bumped = []
+            for meta in metas:
+                md = dict(meta or {})
+                md["k8_strength"] = int(md.get("k8_strength", 1)) + 1
+                md["k8_last_recalled_at"] = recalled_at.isoformat()
+                bumped.append(md)
+            collection.update(ids=list(got_ids), metadatas=bumped)
 
     def set_bands(
         self,
@@ -132,19 +232,20 @@ class ChromaBackend:
         """Batched band materialization (K8 T7) — metadata-only, never a re-embed."""
         if not bands:
             return
-        collection = self._collection(persona_id, store_kind)
-        ids = list(bands.keys())
-        raw = collection.get(ids=ids, include=["metadatas"])
-        got_ids = raw.get("ids") or []
-        metas = raw.get("metadatas") or []
-        if not got_ids:
-            return
-        updated = []
-        for chunk_id, meta in zip(got_ids, metas, strict=False):
-            md = dict(meta or {})
-            md["k8_band"] = int(bands[str(chunk_id)])
-            updated.append(md)
-        collection.update(ids=list(got_ids), metadatas=updated)
+        with _persona_lock(self.persist_path, persona_id):
+            collection = self._collection(persona_id, store_kind)
+            ids = list(bands.keys())
+            raw = collection.get(ids=ids, include=["metadatas"])
+            got_ids = raw.get("ids") or []
+            metas = raw.get("metadatas") or []
+            if not got_ids:
+                return
+            updated = []
+            for chunk_id, meta in zip(got_ids, metas, strict=False):
+                md = dict(meta or {})
+                md["k8_band"] = int(bands[str(chunk_id)])
+                updated.append(md)
+            collection.update(ids=list(got_ids), metadatas=updated)
 
     def band_histogram(
         self,
@@ -161,11 +262,15 @@ class ChromaBackend:
         return histogram
 
     def delete_persona(self, persona_id: str, store_kind: str) -> None:
-        try:
+        # Only "no such collection" is success (a delete is idempotent). Anything else, a locked
+        # file on Windows or a broken store, has left the memory on disk and has to say so.
+        from chromadb.errors import NotFoundError  # noqa: PLC0415 - optional dependency
+
+        with (
+            _persona_lock(self.persist_path, persona_id),
+            contextlib.suppress(NotFoundError),
+        ):
             self._client.delete_collection(collection_name_for(persona_id, store_kind))
-        except Exception:  # noqa: BLE001 — Chroma raises a generic NotFoundError-ish thing
-            # Treat "collection didn't exist" as success; delete is idempotent.
-            return
 
     def relink(
         self,
@@ -173,6 +278,7 @@ class ChromaBackend:
         persona_id: str,
         store_kind: str,
         links: dict[str, str | None],
+        versions: dict[str, int] | None = None,
     ) -> None:
         """Repair primitive (Spec K13, D-K13-6): rewrite ``prov_superseded_by``, nothing else.
 
@@ -187,31 +293,87 @@ class ChromaBackend:
         the key entirely, and the read side treats absent as "current"). Measured against
         chromadb 1.5.9, not assumed. Unknown ids are skipped.
         """
-        if not links:
+        touched = [*links, *(i for i in (versions or {}) if i not in links)]
+        if not touched:
             return
-        collection = self._collection(persona_id, store_kind)
-        raw = collection.get(ids=list(links.keys()), include=["metadatas"])
-        got_ids = [str(i) for i in (raw.get("ids") or [])]
-        metas = raw.get("metadatas") or []
-        if not got_ids:
+        with _persona_lock(self.persist_path, persona_id):
+            collection = self._collection(persona_id, store_kind)
+            raw = collection.get(ids=touched, include=["metadatas"])
+            got_ids = [str(i) for i in (raw.get("ids") or [])]
+            metas = raw.get("metadatas") or []
+            if not got_ids:
+                return
+            updated: list[dict[str, Any]] = []
+            for chunk_id, meta in zip(got_ids, metas, strict=False):
+                md = dict(meta or {})
+                # Explicit None deletes the key; omitting it would leave the old link in place.
+                if chunk_id in links:
+                    md["prov_superseded_by"] = links[chunk_id]
+                if versions and chunk_id in versions:
+                    md["prov_version"] = versions[chunk_id]
+                updated.append(md)
+            collection.update(ids=got_ids, metadatas=updated)
+
+    def excise_versions(
+        self,
+        *,
+        persona_id: str,
+        store_kind: str,
+        logical_id: str,
+        expected: dict[str, tuple[int, str | None]],
+        doomed_ids: list[str],
+        links: dict[str, str | None],
+        versions: dict[str, int],
+    ) -> None:
+        """Delete these versions and close the chain, in that order (R9-209).
+
+        Two calls, because Chroma has no transaction (documented Liskov, see ``backend.py``).
+        The delete goes first so a killed process cannot leave the forgotten text on disk. The
+        chain is compared with ``expected`` under the folder's lock, which every write in this
+        process also takes (R9-271), so no writer in the process lands between the check and
+        the calls. One in another process on the same folder still can.
+        """
+        if not doomed_ids:
             return
-        updated: list[dict[str, Any]] = []
-        for chunk_id, meta in zip(got_ids, metas, strict=False):
-            md = dict(meta or {})
-            # Explicit None deletes the key; omitting it would leave the old link in place.
-            md["prov_superseded_by"] = links[chunk_id]
-            updated.append(md)
-        collection.update(ids=got_ids, metadatas=updated)
+        with _persona_lock(self.persist_path, persona_id):
+            found = {
+                c.id: (c.provenance.version, c.provenance.superseded_by)
+                for c in self.get_by_logical_ids(
+                    persona_id=persona_id, store_kind=store_kind, logical_ids=[logical_id]
+                )
+                if c.provenance is not None
+            }
+            if found != expected:
+                msg = "the chain moved since the plan was made"
+                raise ChainConflictError(
+                    msg, context={"persona_id": persona_id, "store": store_kind}
+                )
+            self.delete_documents(persona_id=persona_id, store_kind=store_kind, ids=doomed_ids)
+            self.relink(
+                persona_id=persona_id, store_kind=store_kind, links=links, versions=versions
+            )
 
     def delete_documents(self, *, persona_id: str, store_kind: str, ids: list[str]) -> None:
         if not ids:
             return
-        collection = self._collection(persona_id, store_kind)
-        collection.delete(ids=ids)
+        with _persona_lock(self.persist_path, persona_id):
+            collection = self._collection(persona_id, store_kind)
+            collection.delete(ids=ids)
 
     # -- read ---------------------------------------------------------------
 
-    def get_all(self, *, persona_id: str, store_kind: str) -> list[PersonaChunk]:
+    def get_all(
+        self,
+        *,
+        persona_id: str,
+        store_kind: str,
+        include_embeddings: bool = True,  # noqa: ARG002 - nothing to leave out here (R9-208)
+    ) -> list[PersonaChunk]:
+        """Every chunk of the kind, all versions.
+
+        Chroma returns vectors only when ``include`` names them, and this read never does, so
+        ``include_embeddings`` has nothing to leave out. It is accepted for the protocol.
+        """
         collection = self._collection(persona_id, store_kind)
         raw = collection.get(include=["documents", "metadatas"])
         return _materialise_get(raw)

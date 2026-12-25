@@ -1,91 +1,125 @@
-"""The api marks itself non-dumpable on Linux (second security review F5).
+"""The api process makes itself non-dumpable on Linux (R9-258, D-ORCH-11-18-g).
 
-The parse worker runs as the api's OS user; without this, a compromised worker could
-read the api's environment and memory through ``/proc``. The reviewer's recon probe
-read ``/proc/<api pid>/environ`` from the worker; these tests make that read from a
-child process, before and after.
+A built-in MCP child runs as the api's own uid in the api's PID namespace, so
+without this it could read every api secret from ``/proc/<api pid>/environ``.
+These tests inject a fake ``prctl``; the real kernel behaviour is pinned by
+``tests/integration/test_process_hardening_procfs.py`` (Linux only).
 """
 
 from __future__ import annotations
 
-import subprocess
-import sys
+import re
 from pathlib import Path
 
 import pytest
-
-_LINUX = sys.platform.startswith("linux")
-
-_READ_PARENT_ENVIRON = (
-    "import os, sys\n"
-    "try:\n"
-    "    open(f'/proc/{os.getppid()}/environ', 'rb').read()\n"
-    "except PermissionError:\n"
-    "    sys.exit(3)\n"
-)
+import uvicorn
+from persona_api import process_hardening
+from persona_api.process_hardening import PR_SET_DUMPABLE, make_non_dumpable
 
 
-def _child_reads_parent_environ(harden: bool) -> int:
-    """Exit code of a child reading its parent's environment: 0 read, 3 refused.
+class _Prctl:
+    def __init__(self, result: int = 0, raises: BaseException | None = None) -> None:
+        self.calls: list[tuple[int, ...]] = []
+        self._result = result
+        self._raises = raises
 
-    Root bypasses the dumpable check (CAP_SYS_PTRACE), so a probe started as root first
-    becomes ``nobody``, as the api and worker are in production: an ordinary user.
-    Changing user resets the flag, so the unhardened control sets it back to 1.
-    """
-    probe = (
-        "import ctypes, os, subprocess, sys\n"
-        "if os.geteuid() == 0:\n"
-        "    os.setgid(65534)\n"
-        "    os.setuid(65534)\n"
-        "from persona_api.process_hardening import make_process_non_dumpable\n"
-        f"if {harden!r}:\n"
-        "    assert make_process_non_dumpable()\n"
-        "else:\n"
-        "    ctypes.CDLL(None).prctl(4, 1, 0, 0, 0)\n"
-        f"sys.exit(subprocess.run([sys.executable, '-c', {_READ_PARENT_ENVIRON!r}]).returncode)\n"
-    )
-    return subprocess.run([sys.executable, "-c", probe], check=False).returncode
+    def __call__(self, *args: int) -> int:
+        self.calls.append(args)
+        if self._raises is not None:
+            raise self._raises
+        return self._result
 
 
-@pytest.mark.skipif(not _LINUX, reason="PR_SET_DUMPABLE is Linux only")
-def test_a_same_user_child_cannot_read_a_hardened_apis_environment() -> None:
-    assert _child_reads_parent_environ(harden=True) == 3
+def test_pr_set_dumpable_is_the_kernel_constant() -> None:
+    # include/uapi/linux/prctl.h: #define PR_SET_DUMPABLE 4
+    assert PR_SET_DUMPABLE == 4
 
 
-@pytest.mark.skipif(not _LINUX, reason="PR_SET_DUMPABLE is Linux only")
-def test_without_hardening_the_same_child_can() -> None:
-    """Precondition: the refusal above is the hardening, not something else."""
-    assert _child_reads_parent_environ(harden=False) == 0
+@pytest.mark.parametrize("platform", ["linux", "linux2"])
+def test_linux_calls_prctl_set_dumpable_zero(platform: str) -> None:
+    prctl = _Prctl()
+    assert make_non_dumpable(platform=platform, prctl=prctl) is True
+    assert prctl.calls == [(4, 0, 0, 0, 0)]
 
 
-def test_elsewhere_it_says_it_did_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
-    from persona_api import process_hardening  # noqa: PLC0415
+@pytest.mark.parametrize("platform", ["win32", "darwin", "cygwin", "freebsd14"])
+def test_other_platforms_do_nothing(platform: str) -> None:
+    prctl = _Prctl()
+    assert make_non_dumpable(platform=platform, prctl=prctl) is False
+    assert prctl.calls == []
 
-    monkeypatch.setattr(process_hardening.sys, "platform", "darwin")
-    assert process_hardening.make_process_non_dumpable() is False
+
+def test_a_failing_prctl_is_reported_not_raised() -> None:
+    warnings: list[str] = []
+    prctl = _Prctl(result=-1)
+    assert make_non_dumpable(platform="linux", prctl=prctl, warn=warnings.append) is False
+    assert prctl.calls == [(4, 0, 0, 0, 0)]
+    assert any("dumpable" in w for w in warnings)
 
 
-def test_the_app_hardens_itself_first_thing_at_startup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from fastapi.testclient import TestClient  # noqa: PLC0415
-    from persona_api import app as app_module  # noqa: PLC0415
-    from persona_api.config import APIConfig, Edition  # noqa: PLC0415
+@pytest.mark.parametrize("error", [OSError("no libc"), AttributeError("no prctl")])
+def test_a_missing_prctl_is_reported_not_raised(error: BaseException) -> None:
+    warnings: list[str] = []
+    prctl = _Prctl(raises=error)
+    assert make_non_dumpable(platform="linux", prctl=prctl, warn=warnings.append) is False
+    assert warnings
 
-    class _HardenedError(Exception):
+
+def test_the_app_factory_hardens_the_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    # create_app runs in every process uvicorn serves from (with --workers 1 that is
+    # PID 1 itself; spawned workers each run it too), so the hook lives there.
+    from persona_api import app as app_module
+
+    calls: list[str] = []
+
+    def _hook() -> bool:
+        calls.append("hook")
+        return True
+
+    monkeypatch.setattr(app_module, "make_non_dumpable", _hook)
+
+    class _StopError(Exception):
         pass
 
-    def _record() -> bool:
-        raise _HardenedError
+    def _stop(_config: object) -> None:
+        raise _StopError
 
-    monkeypatch.setattr(app_module, "make_process_non_dumpable", _record)
-    monkeypatch.delenv("DATABASE_URL", raising=False)
-    config = APIConfig(
-        edition=Edition.community,
-        community_db_path=tmp_path / "community.db",
-        community_memory_path=tmp_path / "chroma",
-        workspace_root=tmp_path / "work",
-        audit_root=str(tmp_path / "audit"),
-    )
-    with pytest.raises(_HardenedError), TestClient(app_module.create_app(config)):
-        pass
+    monkeypatch.setattr(app_module, "check_public_noauth_guard", _stop)
+    with pytest.raises(_StopError):
+        app_module.create_app(config=object())  # type: ignore[arg-type]
+    assert calls == ["hook"], "create_app must harden the process before anything else"
+
+
+def test_the_community_entrypoint_hardens_the_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    from persona_api import __main__ as entry
+
+    calls: list[str] = []
+
+    def _hook() -> bool:
+        calls.append("hook")
+        return True
+
+    monkeypatch.setattr(entry, "make_non_dumpable", _hook)
+    monkeypatch.setattr(entry, "_load_env_file", lambda: None)
+    monkeypatch.setattr(uvicorn, "run", lambda *_a, **_k: calls.append("run"))
+    entry.main()
+    assert calls == ["hook", "run"]
+
+
+def test_the_image_serves_from_one_process() -> None:
+    # The hook runs in the app factory. uvicorn with --workers 1 serves from PID 1
+    # itself, so that process is hardened. With more workers the uvicorn master
+    # (which never runs the factory) would keep every secret and stay dumpable:
+    # raising the worker count needs the hook in the entrypoint first.
+    dockerfile = (Path(__file__).resolve().parents[2] / "Dockerfile").read_text()
+    cmd = re.search(r"^CMD \[(.*?)\]", dockerfile, re.M | re.S)
+    assert cmd is not None
+    assert '"uvicorn"' in cmd.group(1)
+    assert re.search(r'"--workers",\s*"1"', cmd.group(1)), "more workers need an entrypoint hook"
+
+
+def test_module_imports_nothing_heavy() -> None:
+    # Imported first thing by create_app; it must stay standard library only.
+    source = Path(process_hardening.__file__).read_text()
+    imports = re.findall(r"^(?:from|import) (\S+)", source, re.M)
+    assert set(imports) <= {"__future__", "ctypes", "sys", "typing", "collections.abc"}

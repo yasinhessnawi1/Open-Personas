@@ -130,6 +130,7 @@ class _FakeBackend:
         self.entity_neighbor_nodes: list[ConceptNode] = []
         self.deleted: list[str] = []
         self.delete_returns: int | None = 7
+        self.delete_members: dict[str, int] = {}
 
     def surrogate_for(self, owner_id: str, node_id: str) -> int | None:
         return self.nodes[node_id][0] if node_id in self.nodes else None
@@ -146,9 +147,11 @@ class _FakeBackend:
     def get_node(self, owner_id: str, node_id: str) -> ConceptNode | None:
         return self.nodes[node_id][1] if node_id in self.nodes else None
 
-    def delete_node(self, owner_id: str, node_id: str) -> int | None:
+    def delete_node_and_members(self, owner_id: str, node_id: str) -> dict[str, int]:
         self.deleted.append(node_id)
-        return self.delete_returns
+        if self.delete_returns is None:
+            return {}
+        return {node_id: self.delete_returns, **self.delete_members}
 
     def surrogates_for_owner(self, owner_id: str) -> list[int]:
         return list(self.owner_surrogates)
@@ -265,6 +268,24 @@ def test_delete_removes_from_both_and_audits_once() -> None:
     assert audit.events[0].action is AuditAction.DELETE
 
 
+def test_a_delete_audits_every_node_that_went_once() -> None:
+    """Round 2 LOW-2: the members merged into it go too, and each gets its DELETE event."""
+    b, idx, audit = _FakeBackend(), _FakeIndex(), MemoryAuditLogger()
+    # A member whose id sorts before the node's: the forgotten node is still first (M3).
+    b.delete_members = {"u1::node::m2": 9, "u1::node::00000000": 8}
+    store = _store(b, idx, _created_merge(), audit)
+
+    assert store.delete_node("u1", "u1::node::00000001") is True
+
+    assert [e.chunk_ids for e in audit.events] == [
+        ["u1::node::00000001"],
+        ["u1::node::00000000"],
+        ["u1::node::m2"],
+    ]
+    assert all(e.action is AuditAction.DELETE for e in audit.events)
+    assert idx.removed == [7, 8, 9], "every entry that went, the node's first"
+
+
 def test_delete_self_node_raises_protected() -> None:
     # The SELF anchor is not deletable (K7-D-7): the guard fires before the backend,
     # so nothing is deleted and no audit is emitted.
@@ -362,3 +383,91 @@ def test_rebuild_index_resyncs_owner_vectors() -> None:
     _store(b, idx, _created_merge(), audit).rebuild_index("u1")
     assert sorted(idx.removed) == [11, 22]  # cleared first
     assert sorted(s for s, _ in idx.added) == [11, 22]  # re-added from Postgres
+
+
+def test_a_self_rename_that_lost_the_race_is_redone_on_a_fresh_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """D-R9-284-node-cas: the rename re-reads the SELF node and tries again."""
+    from persona.graph.errors import GraphStaleWriteError  # noqa: PLC0415
+
+    backend = _FakeBackend()
+    self_node = ConceptNode(
+        id="u1::self",
+        node_kind=NodeKind.SELF,
+        concept_name="Old",
+        content="Old",
+        provenance=(NodeProvenance(source=WriteSource.USER, written_at=NOW),),
+        created_at=NOW,
+    )
+    backend.nodes[self_node.id] = (1, self_node, _vec(0))
+    tries: list[str] = []
+
+    racer = NodeProvenance(source=WriteSource.SYSTEM, written_at=NOW, reason="concurrent")
+    raced = self_node.model_copy(
+        update={
+            "content": "Old, as another writer left it",
+            "provenance": (*self_node.provenance, racer),
+        }
+    )
+    raced = ConceptNode.model_validate(raced.model_dump(exclude={"content_hash"}))
+
+    def _update(_owner: str, node: ConceptNode, _vector: object, **kw: str) -> int:
+        tries.append(kw["expected_content_hash"])
+        if len(tries) == 1:  # another writer changed the SELF node meanwhile
+            backend.nodes[node.id] = (1, raced, _vec(0))
+            raise GraphStaleWriteError("changed", context={"node_id": node.id})
+        if kw["expected_content_hash"] != backend.nodes[node.id][1].content_hash:
+            raise GraphStaleWriteError("changed", context={"node_id": node.id})
+        backend.nodes[node.id] = (1, node, _vec(0))
+        return 1
+
+    backend.update_node = _update  # type: ignore[attr-defined]
+    store = _store(backend, _FakeIndex(), _created_merge(), MemoryAuditLogger())
+    monkeypatch.setattr(store, "_ensure_self_entity", lambda *_a, **_k: None)
+
+    renamed = store._rename_self_node("u1", self_node, "New")  # noqa: SLF001
+
+    assert raced.content_hash != self_node.content_hash, "the fresh read differs from the stale"
+    assert renamed.concept_name == "New"
+    assert tries == [self_node.content_hash, raced.content_hash], "read afresh, then written"
+    assert racer in renamed.provenance, "the other writer's entry is kept"
+
+
+def test_a_restore_that_lost_the_race_is_redone_on_a_fresh_read() -> None:
+    """Round 11 LOW-4 (M11): the restore re-reads the node and tries again (node CAS)."""
+    from persona.graph.errors import GraphStaleWriteError  # noqa: PLC0415
+
+    backend = _FakeBackend()
+    node_id = "u1::node::00000001"
+    backend.register(node_id, 11, _vec(0))
+    stale = backend.nodes[node_id][1]
+    racer = NodeProvenance(source=WriteSource.SYSTEM, written_at=NOW, reason="concurrent")
+    raced = ConceptNode.model_validate(
+        stale.model_copy(
+            update={"content": "changed meanwhile", "provenance": (*stale.provenance, racer)}
+        ).model_dump(exclude={"content_hash"})
+    )
+    version = stale.model_copy(update={"content": "the old account"})
+    backend.read_version_for_restore = lambda *_a: (version, _vec(1))  # type: ignore[attr-defined]
+    tries: list[str] = []
+
+    def _update(_owner: str, node: ConceptNode, _vector: object, **kw: str) -> int:
+        tries.append(kw["expected_content_hash"])
+        if len(tries) == 1:  # another writer changed the node meanwhile
+            backend.nodes[node.id] = (11, raced, _vec(0))
+            raise GraphStaleWriteError("changed", context={"node_id": node.id})
+        if kw["expected_content_hash"] != backend.nodes[node.id][1].content_hash:
+            raise GraphStaleWriteError("changed", context={"node_id": node.id})
+        backend.nodes[node.id] = (11, node, _vec(1))
+        return 11
+
+    backend.update_node = _update  # type: ignore[attr-defined]
+    store = _store(backend, _FakeIndex(), _created_merge(), MemoryAuditLogger())
+
+    restored = store.restore_node_version("u1", node_id, "7")
+
+    assert restored.content == "the old account"
+    assert tries == [stale.content_hash, raced.content_hash], "read afresh, then written"
+    assert racer in restored.provenance, "the other writer's entry is kept"
+    assert restored.provenance[-1].superseded_content == "changed meanwhile"

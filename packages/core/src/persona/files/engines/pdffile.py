@@ -33,8 +33,9 @@ annotation operation.
   (``broken_structure``).
 - **Never run:** JavaScript, including calculate, format and validate actions; a
   calculated field may show a stale value.
-- **Hostile input:** deep nesting (Python's recursion limit), loops in the page tree or
-  the field tree, and anything pypdf cannot parse are ``corrupt``, never a raw exception.
+- **Hostile input:** deep nesting (Python's recursion limit; a value pypdf drops for it),
+  loops in the page tree or the field tree, and anything pypdf cannot parse are
+  ``corrupt``, never a raw exception.
 - **A last check before bytes leave the engine:** the output is opened again, and every
   filled field must read back as written.
 """
@@ -43,6 +44,7 @@ from __future__ import annotations
 
 import io
 import re
+import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
@@ -110,14 +112,48 @@ def _corrupt(reason: str, message: str) -> CorruptDocumentError:
     return CorruptDocumentError(message, context={"format": "pdf", "reason": reason})
 
 
+#: What pypdf's lenient reader reports for a value it dropped for want of depth or memory.
+_DROPPED = "PdfReadError('Error reading PDF file.')"
+_reads = threading.local()
+
+
+def _watch_dropped_values() -> None:
+    """Have pypdf's lenient dictionary reader tell this module when it drops a value.
+
+    Since pypdf 7 a lenient read turns the ``RecursionError`` of a deeply nested value into a
+    warning, and returns the dictionary without that value and every key after it. An edit
+    would write the object back with those keys lost, so the engine refuses the file, as
+    pypdf 6 made it do. The hook is on ``logger_warning``, which pypdf keeps for overriding,
+    and not on the logger: the document worker turns logging off. Installed once.
+    """
+    from pypdf.generic import _data_structures as reader  # noqa: PLC0415 - the worker only
+
+    module: Any = reader
+    warn = module.logger_warning
+    if getattr(warn, "watches_dropped_values", False):
+        return
+
+    def _warning(message: str, *, source: str, **values: Any) -> None:  # noqa: ANN401
+        if values.get("exception") == _DROPPED:
+            _reads.dropped = True
+        warn(message, source=source, **values)
+
+    _warning.watches_dropped_values = True  # type: ignore[attr-defined]
+    module.logger_warning = _warning
+
+
 @contextmanager
 def _guarded() -> Iterator[None]:
     """pypdf's failures, and Python's recursion limit, become ``corrupt``; the engine's own
     refusals pass through."""
     from pypdf.errors import PyPdfError  # noqa: PLC0415 - the worker only
 
+    _watch_dropped_values()
+    _reads.dropped = False
     try:
         yield
+        if _reads.dropped:
+            raise RecursionError
     except (
         CorruptDocumentError,
         FileEditWouldDamageError,

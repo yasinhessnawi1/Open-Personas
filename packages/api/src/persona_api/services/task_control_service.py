@@ -23,13 +23,26 @@ from persona_api.approvals.kill_switch import KillSwitchStore
 from persona_api.jobs.queue import JobQueue
 from persona_api.schedules import ScheduleStore
 from persona_api.tasks.continuation import TaskContinuation
+from persona_api.tasks.hold import (
+    REPLY_RACED_NOTE,
+    REPLY_SAVED_AT_THE_CAP_NOTE,
+    REPLY_SAVED_BUT_NOT_HELD_NOTE,
+    REPLY_TOO_LONG_AT_THE_CAP_NOTE,
+    HoldOutcome,
+    HoldReason,
+    SavedReply,
+    TaskHold,
+)
 from persona_api.tasks.store import CheckpointStore, TaskStore
 
 if TYPE_CHECKING:
     from persona.tasks import CancellationSummary, Task
     from sqlalchemy import Engine
 
+    from persona_api.services.worker_gate import WorkerGate
+
 __all__ = [
+    "PAUSE_RACED_NOTE",
     "PICKUP_AUDIT_ACTION",
     "PICKUP_REPLY",
     "ControlOutcome",
@@ -91,15 +104,29 @@ def mirror_schedule_pause(engine: Engine, owner_id: str, task: Task, *, paused: 
 
 def cancel_task(
     engine: Engine, owner_id: str, task: Task, *, now: datetime | None = None
-) -> CancellationSummary:
+) -> CancellationSummary | None:
     """Cancel ``task`` (terminal) and stop its schedule firing. One cancel for every door.
 
     The kill switch's cancel audits ``task.cancel`` and lands the terminal state; the
     schedule mirror then stops the cadence (R9-108's second half). A running leg finishes
     its current step and then stops (the external cancel seam is T6, D-W1-21).
+
+    Returns ``None`` when the task finished first (R9-247): the door read it live, the leg
+    completed or failed it, and the cancel's transition then judged the finished row. That
+    is the durable truth a moment later, not an error, so every door answers it the way it
+    answers a task that was already finished when the user pressed Cancel.
     """
+    from persona.errors import TaskStateError
+    from persona.tasks import is_terminal
+
     at = now if now is not None else datetime.now(UTC)
-    summary = _kill_switch(engine).cancel_task(owner_id, task.id, now=at)
+    try:
+        summary = _kill_switch(engine).cancel_task(owner_id, task.id, now=at)
+    except TaskStateError:
+        if not is_terminal(TaskStore(engine).get(owner_id, task.id).state):
+            raise
+        _log.info("cancel found the task already finished", task_id=task.id)
+        return None
     mirror_schedule_pause(engine, owner_id, task, paused=True)
     return summary
 
@@ -152,6 +179,15 @@ def _continuation(engine: Engine, queue: JobQueue | None = None) -> TaskContinua
     )
 
 
+#: A reply saved at the cap whose task finished (a cancel) before the hold could move it.
+REPLY_SAVED_TASK_FINISHED_NOTE = (
+    "Your reply is saved, but this task finished before it could carry on with it."
+)
+
+#: What Pause says when the task kept changing under it and the transition gave up (R9-247).
+PAUSE_RACED_NOTE = "This task changed while it was being paused, so it was not paused. Try again."
+
+
 def pause_task(engine: Engine, owner_id: str, task: Task, *, now: datetime) -> ControlOutcome:
     """Pause: no new legs, a running leg stops at its next boundary (D-W1-21), and the schedule
     stops firing (R9-108). One pause for every door (route, chat verb)."""
@@ -162,10 +198,22 @@ def pause_task(engine: Engine, owner_id: str, task: Task, *, now: datetime) -> C
         return ControlOutcome(task=task, changed=False, note="Already paused.")
     if is_terminal(task.state):
         return ControlOutcome(task=task, changed=False, note="This task has already finished.")
+    store = TaskStore(engine)
     try:
-        paused = TaskStore(engine).pause(owner_id, task.id, now=now)
+        paused = store.pause(owner_id, task.id, now=now)
     except TaskStateError:
-        return ControlOutcome(task=task, changed=False, note="This task has already finished.")
+        # The snapshot above was live and unpaused, so something changed before the pause
+        # landed (R9-247: the transition compares, and a lost race decides again). Say what
+        # the row now holds: a finished task, a pause that landed first, or a task that kept
+        # changing until the transition gave up, which is worth one more try.
+        current = store.get(owner_id, task.id)
+        if is_terminal(current.state):
+            note = "This task has already finished."
+        elif current.paused:
+            note = "Already paused."
+        else:
+            note = PAUSE_RACED_NOTE
+        return ControlOutcome(task=current, changed=False, note=note)
     mirror_schedule_pause(engine, owner_id, paused, paused=True)
     return ControlOutcome(task=paused, changed=True)
 
@@ -177,6 +225,7 @@ def resume_task(
     *,
     now: datetime,
     queue: JobQueue | None = None,
+    worker_gate: WorkerGate | None = None,
 ) -> ControlOutcome:
     """Resume a paused task: clear the overlay AND put its next leg back on the worker.
 
@@ -189,6 +238,10 @@ def resume_task(
     suffix (D-W1-29), so the consumed row at that head cannot absorb it. A task waiting on the
     user or on the clock only needs the overlay cleared: its own trigger resumes it. The chat
     verb and the route share this one function.
+
+    ``worker_gate`` (R9-353, the chat verb passes one, the route none) is asked only when the
+    resume would put a leg back. When it refuses, nothing changes: the task stays paused and
+    the outcome's note is the sentence the persona tells the user.
     """
     from persona.tasks import is_terminal
 
@@ -205,10 +258,15 @@ def resume_task(
         # this, "pick it back up" in chat (which the steering cue reads as RESUME) was answered
         # with "Not paused." and nothing happened.
         if task.state is TaskState.WAITING and task.wait_kind is WaitKind.ON_USER:
-            return pickup_task(engine, owner_id, task, now=now)
+            return pickup_task(engine, owner_id, task, now=now, worker_gate=worker_gate)
         return ControlOutcome(task=task, changed=False, note="Not paused.")
     if is_terminal(task.state):
         return ControlOutcome(task=task, changed=False, note="This task has already finished.")
+    if task.state is not TaskState.WAITING:
+        # A worked task (``DEFINED`` / ``ACTIVE``) gets its leg back below; a waiting one does not.
+        refusal = _worker_refusal(worker_gate)
+        if refusal is not None:
+            return ControlOutcome(task=task, changed=False, note=refusal)
     unpaused = store.unpause(owner_id, task.id, now=now)  # audits task.unpause
     mirror_schedule_pause(engine, owner_id, unpaused, paused=False)
     owner_paused = KillSwitchStore(engine).is_owner_autonomy_paused(owner_id)
@@ -231,6 +289,14 @@ def resume_task(
     )
     _log.info("task resumed; next leg enqueued from the head", task_id=task.id)
     return ControlOutcome(task=unpaused, changed=True, note=note, owner_paused=owner_paused)
+
+
+def _worker_refusal(worker_gate: WorkerGate | None) -> str | None:
+    """The gate's sentence when no live worker would run the leg about to be queued (R9-353).
+
+    ``None`` when no gate was passed (the routes) or the gate lets the work queue.
+    """
+    return worker_gate() if worker_gate is not None else None
 
 
 def _refused_at_the_cap(engine: Engine, owner_id: str, task: Task) -> ControlOutcome | None:
@@ -260,22 +326,39 @@ class TaskControlMutator:
     Spec W1 (R9-146): the chat verb's resume used to clear the overlay only, and its pause
     never mirrored the schedule; both drifted from the route (the R9-081 shape). ``get`` reads
     the store; ``pause`` / ``unpause`` / ``cancel`` are the control-service functions.
+
+    ``worker_gate`` (R9-353): the chat's in-turn steering port passes one, so a resume that
+    would put a leg back with no live worker to run it is refused with the gate's sentence.
     """
 
-    def __init__(self, engine: Engine, *, queue: JobQueue | None = None) -> None:
+    def __init__(
+        self,
+        engine: Engine,
+        *,
+        queue: JobQueue | None = None,
+        worker_gate: WorkerGate | None = None,
+    ) -> None:
         self._engine = engine
         self._queue = queue
+        self._worker_gate = worker_gate
 
     def get(self, owner_id: str, task_id: str) -> Task:
         return TaskStore(self._engine).get(owner_id, task_id)
 
-    def pause(self, owner_id: str, task_id: str, *, now: datetime) -> Task:
-        return pause_task(self._engine, owner_id, self.get(owner_id, task_id), now=now).task
+    def pause(self, owner_id: str, task_id: str, *, now: datetime) -> ControlOutcome:
+        return pause_task(self._engine, owner_id, self.get(owner_id, task_id), now=now)
 
-    def unpause(self, owner_id: str, task_id: str, *, now: datetime) -> Task:
+    def unpause(self, owner_id: str, task_id: str, *, now: datetime) -> ControlOutcome:
+        # R9-241: the whole outcome, so the note ("Not paused.", the budget refusal) reaches
+        # the reply instead of being dropped here.
         return resume_task(
-            self._engine, owner_id, self.get(owner_id, task_id), now=now, queue=self._queue
-        ).task
+            self._engine,
+            owner_id,
+            self.get(owner_id, task_id),
+            now=now,
+            queue=self._queue,
+            worker_gate=self._worker_gate,
+        )
 
     def cancel(self, owner_id: str, task_id: str, *, now: datetime) -> Task:
         task = self.get(owner_id, task_id)
@@ -313,12 +396,22 @@ def _audit_pickup(engine: Engine, owner_id: str, task_id: str, *, via: str) -> N
 
 
 def pickup_task(
-    engine: Engine, owner_id: str, task: Task, *, now: datetime, via: str = "user"
+    engine: Engine,
+    owner_id: str,
+    task: Task,
+    *,
+    now: datetime,
+    via: str = "user",
+    worker_gate: WorkerGate | None = None,
 ) -> ControlOutcome:
     """Pick up a task that waits on the user: enqueue its next leg (Spec W1, T6; D-W1-20).
 
     Rides the continuation's resume seam, so the resume key carries the retry suffix when the
     same head dead-lettered before (R9-130). A finished task is the durable truth, calmly.
+
+    ``worker_gate`` (R9-353, the chat's ``task_pickup`` tool and resume verb pass one, the
+    route none) is asked last, right before the leg would be queued; when it refuses, nothing
+    is queued or audited and the note is what the persona tells the user.
     """
     from persona.tasks import UserReply, is_terminal
 
@@ -332,6 +425,9 @@ def pickup_task(
     held, why, owner_paused = _blocked(engine, owner_id, task)
     if held:
         return ControlOutcome(task=task, changed=False, note=why, owner_paused=owner_paused)
+    refusal = _worker_refusal(worker_gate)
+    if refusal is not None:
+        return ControlOutcome(task=task, changed=False, note=refusal)
     _continuation(engine).resume(owner_id, task.id, UserReply(reply=PICKUP_REPLY), now=now)
     # Spec W1 (T9): every door that picks work up leaves the same row, with WHO in it. A
     # persona picking up its own stalled task is the case that makes this matter: the record
@@ -346,6 +442,11 @@ def reply_to_task(
 ) -> ControlOutcome:
     """Answer a task that waits on the user: the reply rides into its next leg (D-W1-4).
 
+    At the budget cap the reply is saved instead (R9-240, D-ORCH-11-18-d (3)): it becomes
+    the task's head checkpoint and the task takes the budget pause, so Raise cap carries it
+    on from the answer. A further reply before Raise cap is saved the same way, so nothing
+    the user types is lost. A reply to a task the user paused is still refused (D-W1-10).
+
     Raises:
         ApprovalPendingError: The task's wait is a pending approval; that is answered as an
             approval (approve / decline), never as free text past the gate.
@@ -357,6 +458,9 @@ def reply_to_task(
 
     if is_terminal(task.state):
         return ControlOutcome(task=task, changed=False, note="This task has already finished.")
+    hold = TaskHold(engine)
+    if hold.holds_a_saved_reply(owner_id, task):
+        return _save_reply(engine, hold, owner_id, task, reply, now=now)
     if task.state is not TaskState.WAITING or task.wait_kind is not WaitKind.ON_USER:
         return ControlOutcome(task=task, changed=False, note="This task is not waiting on you.")
     pending = ApprovalStore(engine).get_pending_for_task(owner_id, task.id)
@@ -368,9 +472,49 @@ def reply_to_task(
     held, why, owner_paused = _blocked(engine, owner_id, task)
     if held:
         return ControlOutcome(task=task, changed=False, note=why, owner_paused=owner_paused)
+    if hold.reason(owner_id, task) is HoldReason.BUDGET:
+        return _save_reply(engine, hold, owner_id, task, reply, now=now)
     _continuation(engine).resume(owner_id, task.id, UserReply(reply=reply), now=now)
     _log.info("task replied to", task_id=task.id)
     return ControlOutcome(task=task, changed=True)
+
+
+def _save_reply(
+    engine: Engine, hold: TaskHold, owner_id: str, task: Task, reply: str, *, now: datetime
+) -> ControlOutcome:
+    """Keep a reply that arrived at the cap, and hold the task for Raise cap (R9-240).
+
+    Every answer is the truth about what happened (PR 34 review): a reply too long to keep is
+    refused with nothing changed (D-ORCH-11-18-e (2)); a head another write took first is not
+    called saved; a hold that fails after the reply is durable says the reply is kept and how
+    to carry on, instead of a server error; and a hold that finds nothing holding the task
+    any more (Raise cap landed first) carries it on and answers as a reply that ran.
+    """
+    from persona.errors import CheckpointTooLargeError
+
+    store = TaskStore(engine)
+    try:
+        saved = hold.save_reply(owner_id, task, reply, now=now)
+    except CheckpointTooLargeError:
+        _log.info("reply at the cap too long to keep; refused", task_id=task.id)
+        return ControlOutcome(task=task, changed=False, note=REPLY_TOO_LONG_AT_THE_CAP_NOTE)
+    if saved is SavedReply.LOST_RACE:
+        current = store.get(owner_id, task.id)
+        return ControlOutcome(task=current, changed=False, note=REPLY_RACED_NOTE)
+    try:
+        where = hold.hold(owner_id, task.id, HoldReason.BUDGET, now=now)
+    except Exception:  # noqa: BLE001 - the reply is durable; answer truthfully, never a 500
+        _log.exception("reply saved but the hold failed", task_id=task.id)
+        current = store.get(owner_id, task.id)
+        return ControlOutcome(task=current, changed=True, note=REPLY_SAVED_BUT_NOT_HELD_NOTE)
+    current = store.get(owner_id, task.id)
+    if where is HoldOutcome.CARRIED_ON:
+        _log.info("reply saved and the task carried on (the cap was raised first)", task_id=task.id)
+        return ControlOutcome(task=current, changed=True)
+    if where is HoldOutcome.FINISHED:
+        return ControlOutcome(task=current, changed=True, note=REPLY_SAVED_TASK_FINISHED_NOTE)
+    _log.info("reply saved at the budget cap; next leg waits for Raise cap", task_id=task.id)
+    return ControlOutcome(task=current, changed=True, note=REPLY_SAVED_AT_THE_CAP_NOTE)
 
 
 def retry_task(

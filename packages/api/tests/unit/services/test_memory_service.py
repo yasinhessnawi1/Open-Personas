@@ -354,6 +354,74 @@ def test_node_detail_projects_provenance_evolution_and_typed_links() -> None:
     assert detail.links[0].neighbor.id == "leaf1"
 
 
+def test_a_restatement_is_not_a_step_in_the_timeline() -> None:
+    """R9-304 review round 2: a restatement records support and changes nothing visible."""
+    from persona.graph.merge import RESTATED_REASON  # noqa: PLC0415
+
+    trail = [
+        NodeProvenance(source=WriteSource.PERSONA_SELF, written_at=NOW, reason="first learned"),
+        NodeProvenance(
+            source=WriteSource.PERSONA_SELF,
+            interaction_id="conv-d",
+            interaction_kind="conversation",
+            written_at=NOW,
+            reason=RESTATED_REASON,
+        ),
+    ]
+    store = _FakeStore([_node("hub", provenance=trail)], [])
+
+    detail = memory_service.node_detail(store, "u1", "hub")  # type: ignore[arg-type]
+
+    assert detail is not None
+    assert [e.reason for e in detail.evolution] == ["first learned"]
+
+
+def test_the_origin_is_the_first_grounded_entry_once_a_forget_stripped_the_original() -> None:
+    """R9-311: a forget can strip the entry that created a fact and leave a slim restatement
+    first. The origin is the first entry with grounding, so Memory still shows why it is
+    believed."""
+    from persona.graph.merge import RESTATED_REASON  # noqa: PLC0415
+
+    trail = [
+        NodeProvenance(
+            source=WriteSource.PERSONA_SELF,
+            interaction_id="conv-d",
+            interaction_kind="conversation",
+            written_at=NOW,
+            reason=RESTATED_REASON,
+        ),
+        NodeProvenance(
+            source=WriteSource.PERSONA_SELF,
+            interaction_id="conv-e",
+            interaction_kind="conversation",
+            written_at=NOW,
+            grounding="I walk Balto every morning",
+            reason="extended",
+        ),
+    ]
+    store = _FakeStore([_node("hub", provenance=trail)], [])
+
+    detail = memory_service.node_detail(store, "u1", "hub")  # type: ignore[arg-type]
+
+    assert detail is not None
+    assert detail.origin.grounding == "I walk Balto every morning"
+    assert detail.origin.conversation_id == "conv-e"
+
+
+def test_the_origin_falls_back_to_the_first_entry_when_none_is_grounded() -> None:
+    trail = [
+        NodeProvenance(source=WriteSource.SYSTEM, written_at=NOW, reason="self node created"),
+        NodeProvenance(source=WriteSource.USER, written_at=NOW, reason="name updated"),
+    ]
+    store = _FakeStore([_node("hub", provenance=trail)], [])
+
+    detail = memory_service.node_detail(store, "u1", "hub")  # type: ignore[arg-type]
+
+    assert detail is not None
+    assert detail.origin.source == "system"
+    assert detail.origin.reason == "self node created"
+
+
 def test_node_detail_carries_wellbeing_mark() -> None:
     store = _FakeStore([_node("grief_node", wellbeing="grief")], [])
     detail = memory_service.node_detail(store, "u1", "grief_node")  # type: ignore[arg-type]
@@ -432,3 +500,144 @@ def test_node_detail_no_conversation_link_for_run_source() -> None:
     assert detail is not None
     assert detail.origin.conversation_id is None
     assert detail.origin.interaction_id == "run-7"  # still shown, just not linkable
+
+
+def test_node_detail_no_conversation_link_for_a_task_leg_source() -> None:
+    """R9-253: a leg's direct write names its task; a task id is not a chat either."""
+    prov = [
+        NodeProvenance(
+            source=WriteSource.PERSONA_SELF,
+            interaction_id="task-9",
+            interaction_kind="task",
+            written_at=NOW,
+        )
+    ]
+    store = _FakeStore([_node("hub", provenance=prov)], [])
+    detail = memory_service.node_detail(store, "u1", "hub")  # type: ignore[arg-type]
+    assert detail is not None
+    assert detail.origin.conversation_id is None
+    assert detail.origin.interaction_id == "task-9"
+
+
+def test_node_detail_exposes_the_origin_kind_for_a_run_source() -> None:
+    """R9-328: the panel routes a run-learned memory back to its run, so the view says it is one."""
+    prov = [
+        NodeProvenance(
+            source=WriteSource.PERSONA_SELF,
+            interaction_id="run-7",
+            interaction_kind="agentic_run",
+            written_at=NOW,
+        )
+    ]
+    store = _FakeStore([_node("hub", provenance=prov)], [])
+    detail = memory_service.node_detail(store, "u1", "hub")  # type: ignore[arg-type]
+    assert detail is not None
+    assert detail.origin.interaction_kind == "agentic_run"
+    assert detail.origin.interaction_id == "run-7"
+
+
+def test_node_detail_exposes_the_origin_kind_for_a_task_leg_and_a_conversation() -> None:
+    """R9-328: a task leg and a conversation name their kind too."""
+    for kind, iid in (("task", "task-9"), ("conversation", "conv-1")):
+        prov = [
+            NodeProvenance(
+                source=WriteSource.PERSONA_SELF,
+                interaction_id=iid,
+                interaction_kind=kind,
+                written_at=NOW,
+            )
+        ]
+        store = _FakeStore([_node("hub", provenance=prov)], [])
+        detail = memory_service.node_detail(store, "u1", "hub")  # type: ignore[arg-type]
+        assert detail is not None
+        assert detail.origin.interaction_kind == kind
+
+
+def test_node_detail_origin_kind_is_none_when_unrecorded() -> None:
+    """A legacy entry with no kind stays ``None`` (the panel then links only a conversation id)."""
+    prov = [NodeProvenance(source=WriteSource.SYSTEM, interaction_id="conv-3", written_at=NOW)]
+    store = _FakeStore([_node("hub", provenance=prov)], [])
+    detail = memory_service.node_detail(store, "u1", "hub")  # type: ignore[arg-type]
+    assert detail is not None
+    assert detail.origin.interaction_kind is None
+    assert detail.origin.conversation_id == "conv-3"
+
+
+# ---- R9-330: a fact made from one conversation's gist links to that conversation ----
+
+
+def _gist_entry(*conversation_ids: str) -> NodeProvenance:
+    """An episodic consolidation entry: no interaction, the window's conversations instead."""
+    return NodeProvenance(
+        source=WriteSource.PERSONA_SELF,
+        persona_id="p1",
+        written_at=NOW,
+        grounding="episodic cluster gist (from originals)",
+        reason="sleep-time episodic consolidation",
+        conversation_ids=conversation_ids,
+    )
+
+
+def test_a_gist_made_from_one_conversation_links_to_it() -> None:
+    """R9-330: the window had exactly one conversation, so that is where the fact came from."""
+    store = _FakeStore([_node("hub", provenance=[_gist_entry("conv_only")])], [])
+
+    detail = memory_service.node_detail(store, "u1", "hub")  # type: ignore[arg-type]
+
+    assert detail is not None
+    assert detail.origin.conversation_id == "conv_only"
+    assert detail.origin.interaction_id is None
+
+
+def test_a_gist_made_from_several_conversations_links_to_none() -> None:
+    """R9-330: a window spanning two conversations has no single source, so no guess."""
+    store = _FakeStore([_node("hub", provenance=[_gist_entry("conv_a", "conv_b")])], [])
+
+    detail = memory_service.node_detail(store, "u1", "hub")  # type: ignore[arg-type]
+
+    assert detail is not None
+    assert detail.origin.conversation_id is None
+
+
+def test_a_gist_with_an_empty_window_links_to_none() -> None:
+    store = _FakeStore([_node("hub", provenance=[_gist_entry()])], [])
+
+    detail = memory_service.node_detail(store, "u1", "hub")  # type: ignore[arg-type]
+
+    assert detail is not None
+    assert detail.origin.conversation_id is None
+
+
+def test_a_conversation_interaction_id_wins_over_a_window() -> None:
+    """The window is read only when the entry names no interaction of its own."""
+    entry = NodeProvenance(
+        source=WriteSource.PERSONA_SELF,
+        interaction_id="conv_1",
+        interaction_kind="conversation",
+        written_at=NOW,
+        conversation_ids=("conv_x",),
+    )
+    store = _FakeStore([_node("hub", provenance=[entry])], [])
+
+    detail = memory_service.node_detail(store, "u1", "hub")  # type: ignore[arg-type]
+
+    assert detail is not None
+    assert detail.origin.conversation_id == "conv_1"
+
+
+def test_a_non_conversation_kind_never_links_through_its_window() -> None:
+    """A run's entry is not a chat, whatever conversations its window lists."""
+    entry = NodeProvenance(
+        source=WriteSource.PERSONA_SELF,
+        interaction_id="run-7",
+        interaction_kind="agentic_run",
+        written_at=NOW,
+        conversation_ids=("conv_x",),
+    )
+    store = _FakeStore([_node("hub", provenance=[entry])], [])
+
+    detail = memory_service.node_detail(store, "u1", "hub")  # type: ignore[arg-type]
+
+    assert detail is not None
+    assert detail.origin.conversation_id is None
+    assert detail.origin.interaction_id == "run-7"

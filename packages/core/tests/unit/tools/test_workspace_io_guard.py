@@ -92,17 +92,23 @@ FOLLOWING_MODULE_FUNCTIONS = frozenset(
 ALLOWLIST: dict[tuple[str, str, str], str] = {
     (
         "packages/api/src/persona_api/services/persona_service.py",
-        "delete_persona",
+        "remove_persona_folder",
         "exists",
     ): "probes the persona's own folder before removing it; a link there is removed, "
     "not followed, by rmtree (next entry)",
     (
         "packages/api/src/persona_api/services/persona_service.py",
-        "delete_persona",
+        "remove_persona_folder",
         "rmtree",
     ): "shutil.rmtree on Python 3.12 removes symlinks and junctions without following "
     "them (verified on Windows with a junction, a nested junction, a directory symlink "
     "and a file symlink: every outside file survived)",
+    (
+        "packages/api/src/persona_api/storage.py",
+        "_remove_folder",
+        "rmtree",
+    ): "shutil.rmtree on Python 3.12 removes links inside without following them (same "
+    "verification as remove_persona_folder); the folder itself is refused first if it is a link",
     (
         "packages/api/src/persona_api/app.py",
         "_lifespan",
@@ -141,22 +147,8 @@ ALLOWLIST: dict[tuple[str, str, str], str] = {
         "_cleanup_workspace_dirs",
         "rmdir",
     ): "removes the sandbox's own empty per-execution folder (rmdir never follows a link)",
-    (
-        "packages/core/src/persona/sandbox/local_docker.py",
-        "_seed_workspace",
-        "write_text",
-    ): "writes the code script into the sandbox's own in/ folder, which the container "
-    "mounts read-only, so no link in it can have been planted by the code",
-    (
-        "packages/core/src/persona/sandbox/local_docker.py",
-        "_seed_workspace",
-        "mkdir",
-    ): "creates folders for input files in the sandbox's own read-only-mounted in/ folder",
-    (
-        "packages/core/src/persona/sandbox/local_docker.py",
-        "_seed_workspace",
-        "write_bytes",
-    ): "writes server-chosen input files into the sandbox's own read-only-mounted in/ folder",
+    # _seed_workspace needs no entry: its writes go through the no-follow helpers
+    # (local_docker._write_inputs), so nothing there is a following call.
 }
 
 

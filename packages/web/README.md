@@ -1,8 +1,8 @@
 # persona-web
 
-> The Next.js 16 app for Open Persona: persona authoring, streaming chat, agentic runs, and voice, in two editions.
+> The Next.js 16 app for Open Personas: persona authoring, streaming chat, agentic runs, and voice, in two editions.
 
-`persona-web` is **layer 1** of the [Open Persona](../../README.md) stack, the
+`persona-web` is **layer 1** of the [Open Personas](../../README.md) stack, the
 surface users actually touch. It is a thin client. All business logic lives in
 [`persona-api`](../api/README.md), reached over REST and SSE through an OpenAPI
 generated client, with every auth touch isolated behind a swappable `@/auth` seam.
@@ -206,6 +206,6 @@ the rights holder. The engine packages
 
 ## Links
 
-- [Open Persona root README](../../README.md)
+- [Open Personas root README](../../README.md)
 - [`persona-core`](../core/README.md) · [`persona-runtime`](../runtime/README.md) · [`persona-voice`](../voice/README.md) · [`persona-api`](../api/README.md)
 - [AGENTS.md](AGENTS.md), the Next.js 16 house rules · [CHANGELOG](CHANGELOG.md)

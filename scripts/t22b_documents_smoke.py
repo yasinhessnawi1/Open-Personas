@@ -118,7 +118,13 @@ class _InMemoryBackend:
         scored.sort(key=lambda x: x[0], reverse=True)
         return [c for _score, c in scored[:top_k]]
 
-    def get_all(self, *, persona_id: str, store_kind: str) -> list[PersonaChunk]:
+    def get_all(
+        self,
+        *,
+        persona_id: str,
+        store_kind: str,
+        include_embeddings: bool = True,  # noqa: ARG002 - R9-208, a fake holds no vectors
+    ) -> list[PersonaChunk]:
         return list(self.store.get((persona_id, store_kind), []))
 
     def delete_persona(self, persona_id: str, store_kind: str) -> None:

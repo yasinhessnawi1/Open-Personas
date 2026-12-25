@@ -142,10 +142,21 @@ These are the §4 individuality enforcement points. Every persona-touching surfa
 ### PersonaAvatar (F1 T06 + F2 T14 promotion)
 
 - **Path:** [`src/components/persona/persona-avatar.tsx`](src/components/persona/persona-avatar.tsx)
-- **Tag:** server
+- **Tag:** server (shows the client `HologramAvatar` for a persona that has a hologram, with the picture or initials until it is drawn)
 - **Props:** `persona: AvatarPersona` (id + name + optional avatar_url), `size?: "sm" | "md" | "lg"`, `className?`.
 - **Use when:** every persona avatar: list rows, identity headers, run viewer header, chat header. Sets `--identity-l/c/h` custom properties via `personaIdentityStyle()` so descendants can read the derived hue.
 - **Don't use for:** non-persona avatars (use the bare shadcn Avatar); abstract entities like tools or system messages.
+
+### PersonaHologram, HologramStill, HologramPicker, ChatCompanion (HG0)
+
+- **Path:** [`src/components/hologram/`](src/components/hologram/), drawing code in [`src/lib/hologram/`](src/lib/hologram/)
+- **Tag:** client
+- **PersonaHologram:** the live figure, `hologram` + `personaId` + `label` + `state?` + `getLevel?`. One or two per page: each holds a WebGL context.
+- **HologramStill:** a picture of a hologram from one shared renderer. Use it for lists, avatars and choices.
+- **HologramPicker / PersonaHologramHero:** choosing one, and the persona page's header with "Make one".
+- **ChatCompanion / ChatCompanionPanel:** listens, thinks and speaks along with the reply, beside the chat from 80rem.
+- **Data:** `HologramsProvider` (app shell) knows every persona's hologram by id; `useShowHologram` updates it after an edit.
+- **Without 3D:** every one of them shows its `fallback`.
 
 ### PersonaCard (T14)
 

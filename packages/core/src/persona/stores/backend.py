@@ -12,6 +12,37 @@ The surface is exactly ``ChromaBackend``'s — this protocol is reverse-engineer
 from what that class already does, so adding a second backend is purely
 additive. The method names are storage-neutral on purpose: ``delete_persona``
 rather than Chroma's ``delete_collection`` (Postgres has rows, not collections).
+
+Where the two transports are NOT equivalent, written down so nobody mistakes it for an
+oversight (``recent`` and ``band_histogram`` are noted on their methods):
+
+- **One current version per chain** (R9-205). Postgres enforces it with the partial unique
+  index ``uq_memory_chain_head``: when two writers race on one chain, the second ``upsert``
+  raises ``ChainConflictError`` and the typed store re-reads and appends on top. Chroma has no
+  index. Two UPDATES racing in one process are still caught there, because an update names the
+  version it supersedes and Chroma checks that under its folder lock (R9-271, below), so the
+  loser re-reads and appends on top as on Postgres. Two FIRST writes to a new chain name
+  nothing, so on Chroma both land at version 1 and the chain refuses every later write until an
+  operator runs ``persona repair --resolve-raced``; so do two processes on one folder. Two
+  identical persona saves still collapse into one version on both, because the id the store
+  mints for an update is deterministic on what is being saved.
+- **Forgetting a version of a chain** (``excise_versions``, R9-209) is one transaction on
+  Postgres and two calls on Chroma, delete first, so the forgotten text goes on both. The
+  rewrite is planned from a read, and another writer can land in between. Postgres locks the
+  chain and compares it with that read inside the transaction, so a stale plan never lands:
+  the forget reads again and plans again. Chroma makes the same comparison under the folder's
+  lock, which every write in the process also takes (R9-271), so within one process no writer
+  lands inside the excise. A writer in another process on the same folder still can, and a
+  stale plan that lands then leaves a chain with a version missing, which ``persona repair``
+  refuses and will not settle, so that memory's history raises until a person looks at it.
+  Its current version still reads.
+- **A write that must still find what it read** (``upsert`` with ``supersedes`` and
+  ``requires``, R9-271). Postgres locks the evidence ``FOR KEY SHARE`` and the superseded
+  versions ``FOR UPDATE``, each in id order, compares, and writes, in one transaction, so a
+  forget either waits for the write and then removes what it wrote, or commits first and the
+  write is refused. Chroma has no transaction and keeps the same order with a lock per folder
+  and persona, which every write and delete in the process takes: exact within one process, and
+  not across two processes on one folder, which Chroma does not support anyway.
 """
 
 from __future__ import annotations
@@ -19,6 +50,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
     from persona.schema.chunks import PersonaChunk
 
 __all__ = ["Backend"]
@@ -40,11 +73,39 @@ class Backend(Protocol):
         persona_id: str,
         store_kind: str,
         chunks: list[PersonaChunk],
+        supersedes: Mapping[str, tuple[int, str]] | None = None,
+        requires: Sequence[str] = (),
+        requires_kinds: Sequence[str] = (),
     ) -> None:
         """Insert or replace ``chunks`` for ``(persona_id, store_kind)``.
 
         Empty ``chunks`` is a no-op. The transport embeds each chunk's text
         via its injected embedder and stores the vector alongside the chunk.
+
+        Every chunk is checked against its own ``content_hash`` first, and one bad chunk
+        refuses the whole call with :class:`persona.errors.ChunkIntegrityError` before
+        anything is embedded or stored (R9-210). The check belongs here because every writer
+        passes through this method, and a bad row that lands only fails on some later read.
+
+        ``supersedes`` and ``requires`` are what a write read before it decided, and the call
+        lands only if they still hold (R9-271). Everything or nothing, on every transport:
+
+        - ``supersedes`` maps the id of each version on disk this write replaces to the version
+          number it was read at and the id of the chunk that replaces it. Each must still be
+          there, still current and still at that number, or this raises
+          :class:`persona.errors.ChainConflictError`; otherwise its ``superseded_by`` moves to the
+          new id, and nothing else about it changes. A forget that deleted or renumbered it in
+          between is how it stops holding, and without this check the write put the deleted
+          version back. A version named as its own replacement is being retired (R9-390):
+          nothing replaces it and it stops being current. ``chunks`` may then be empty. A
+          retired version still counts as replaceable, which revives its chain
+          (:func:`persona.stores.versioning.can_be_superseded`).
+        - ``requires`` names the ids this write was built from, to be found in one of
+          ``requires_kinds`` for the persona, or this raises
+          :class:`persona.errors.ForgottenEvidenceError`. A derived memory (a core block, a gist)
+          is built during a model call, and a forget of its evidence can land in that call.
+
+        Required of every transport. A transport that ignores them puts forgotten memories back.
         """
         ...
 
@@ -70,8 +131,18 @@ class Backend(Protocol):
         *,
         persona_id: str,
         store_kind: str,
+        include_embeddings: bool = True,
     ) -> list[PersonaChunk]:
-        """Return every chunk for ``(persona_id, store_kind)`` (all versions)."""
+        """Return every chunk for ``(persona_id, store_kind)`` (all versions).
+
+        ``include_embeddings=False`` lets a transport leave the stored vectors where they are
+        (R9-208). :class:`PersonaChunk` has no field for a vector, so the records returned are
+        the same either way; what changes is what the transport reads to build them. Postgres
+        leaves the vector column out of the SELECT, which on 3,000 rows took the read from
+        216 ms to 7 ms. Chroma never fetched vectors for this call and ignores the flag. No
+        write takes a vector from a record (every ``upsert`` embeds the text again), so a row
+        read this way and saved again keeps its vector.
+        """
         ...
 
     def count(
@@ -208,6 +279,7 @@ class Backend(Protocol):
         persona_id: str,
         store_kind: str,
         links: dict[str, str | None],
+        versions: dict[str, int] | None = None,
     ) -> None:
         """Set ``superseded_by`` on the listed chunk ids and touch nothing else (Spec K13).
 
@@ -221,6 +293,41 @@ class Backend(Protocol):
         is what lets ``persona repair`` run without loading a model. ``content_hash`` covers
         text plus metadata and NOT provenance, so a relink also cannot change chunk identity
         or trip the tamper check.
+
+        ``versions`` renumbers the listed chunks in the same operation, for the one repair that
+        needs it, settling a raced chain (R9-205). Provenance as well, so the same holds.
+        """
+        ...
+
+    def excise_versions(
+        self,
+        *,
+        persona_id: str,
+        store_kind: str,
+        logical_id: str,
+        expected: dict[str, tuple[int, str | None]],
+        doomed_ids: list[str],
+        links: dict[str, str | None],
+        versions: dict[str, int],
+    ) -> None:
+        """Delete these versions of a chain and close it up around them (R9-209).
+
+        ``links`` and ``versions`` move the survivors, exactly as :meth:`relink` does, so no text
+        is rewritten and nothing is embedded. The deletes come first on both transports, so a
+        forget never leaves the row it was asked to remove.
+
+        ``expected`` is the chain the plan was made from, every row of ``logical_id`` as
+        ``{id: (version, superseded_by)}``. If the chain on disk no longer matches, another
+        writer moved it since that read, the plan is stale, and this raises
+        :class:`persona.errors.ChainConflictError` without changing anything, so the caller
+        reads again and plans again. A stale plan that leaves the head alone would otherwise
+        land without complaint and leave a hole no repair will touch.
+
+        The transports differ here, and the difference is the documented Liskov one. Postgres
+        locks the chain, checks it and rewrites it in one transaction. Chroma has no transaction,
+        so it checks just before acting and then makes two calls: a writer landing between the
+        check and the calls is not seen, and a process killed between the calls leaves the rows
+        gone and the chain unclosed. Either way the text is forgotten and reads still work.
         """
         ...
 

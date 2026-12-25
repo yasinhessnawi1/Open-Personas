@@ -5,7 +5,7 @@ at 1 credit = 1 cent, computed from the loop's recorded turn cost
 (``last_turn_cost_cents`` / ``last_turn_cost_basis``); unpriced / legacy
 turns and the kill-switch-OFF arm charge the flat floor. Each case drives the
 REAL registry path (``start`` → detached task → ``_deduct``) with a scripted
-loop and a recording credits double — the worker's own ``_turn_charge`` does
+loop and a recording credits double; the worker's own charger (``TurnCharger``) does
 the arithmetic, nothing is hand-computed in the assertions.
 
 Harness mirrors ``test_chat_turn_worker.py``.
@@ -128,7 +128,7 @@ class _ShortfallCredits:
     balance); ``capture_up_to`` records the call and reports a scripted
     partial capture — optionally raising ``DailySpendCapExceededError``
     itself (I3's defense-in-depth: the nested catch inside
-    ``_capture_shortfall``)."""
+    ``TurnCharger._capture_shortfall``)."""
 
     def __init__(self, *, captured: int = 1, day_cap_error: bool = False) -> None:
         self.deducts: list[tuple[int, str]] = []

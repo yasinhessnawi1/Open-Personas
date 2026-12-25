@@ -17,6 +17,7 @@ end-to-end seam:
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -36,6 +37,9 @@ if TYPE_CHECKING:
     from tests.conftest import HashEmbedder384
 
 pytestmark = pytest.mark.integration
+
+# A held limiter clock for the rate-limit test (R9-356).
+_HELD = datetime(2026, 5, 28, 12, 0, 30, tzinfo=UTC)
 
 
 _VALID_YAML = """\

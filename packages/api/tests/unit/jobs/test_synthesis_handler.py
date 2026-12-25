@@ -30,13 +30,18 @@ from persona_api.services.llm_usage_collector import UsageCollectingBackend
 
 
 class _FakeContext:
-    def __init__(self, owner_id: str = "u1") -> None:
+    def __init__(self, owner_id: str = "u1", *, attempt: int = 1) -> None:
         self._owner_id = owner_id
+        self._attempt = attempt
         self.meters: list[dict[str, Any]] = []
 
     @property
     def owner_id(self) -> str:
         return self._owner_id
+
+    @property
+    def attempt(self) -> int:
+        return self._attempt
 
     @property
     def job_id(self) -> str:
@@ -61,6 +66,9 @@ class _FakeRepo:
         self, conn: object, *, owner_id: str, payload: SynthesisJobPayload
     ) -> InteractionData | None:
         return self._data
+
+    def exists(self, conn: object, *, owner_id: str, payload: SynthesisJobPayload) -> bool:
+        return self._data is not None
 
     def advance(
         self, conn: object, *, owner_id: str, payload: SynthesisJobPayload, high_water_mark: int
@@ -249,3 +257,34 @@ def test_the_worker_root_meters_synthesis_and_passes_a_credits_policy() -> None:
 
     assert metered == [True], "the synthesis backend is not metered; its usage cannot be billed"
     assert policies == [True], "the synthesis handler is registered without a credits policy"
+
+
+class _GoneAfterTheCallRepo(_FakeRepo):
+    """The conversation exists at the read and is gone once the model call returns."""
+
+    def __init__(self, data: InteractionData) -> None:
+        super().__init__(data)
+        self.reads = 0
+        self.checks = 0
+
+    def read(
+        self, conn: object, *, owner_id: str, payload: SynthesisJobPayload
+    ) -> InteractionData | None:
+        self.reads += 1
+        return self._data
+
+    def exists(self, conn: object, *, owner_id: str, payload: SynthesisJobPayload) -> bool:
+        self.checks += 1
+        return False
+
+
+@pytest.mark.asyncio
+async def test_a_conversation_deleted_during_the_model_call_is_not_advanced() -> None:
+    """R9-284 review H2: the handler looks again after the call, before it writes anything."""
+    ctx, repo, runner = _FakeContext(), _GoneAfterTheCallRepo(_data(0)), _FakeRunner()
+
+    await SynthesisHandler(runner=runner, repository=repo).handle(_payload(), ctx)  # type: ignore[arg-type]
+
+    assert len(runner.calls) == 1
+    assert (repo.reads, repo.checks) == (1, 1), "a cheap check, not a second transcript read"
+    assert repo.advanced == []

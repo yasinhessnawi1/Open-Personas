@@ -61,6 +61,50 @@ def test_override_openrouter_slug_keeps_embedded_slashes(monkeypatch: pytest.Mon
     assert backend.model_name == "z-ai/glm-4.6"  # first-slash split preserves the slug
 
 
+@pytest.mark.parametrize(
+    ("setting", "expected"), [(None, {"data_collection": "deny"}), ("false", None)]
+)
+def test_override_via_openrouter_takes_the_paid_data_policy(
+    monkeypatch: pytest.MonkeyPatch, setting: str | None, expected: dict[str, str] | None
+) -> None:
+    """D-OWNER-12-10-b item 15: the override is a paid model, so it asks for no data collection."""
+    monkeypatch.setenv("PERSONA_OPENROUTER_API_KEY", "sk-or-test")
+    monkeypatch.setenv("PERSONA_EDITION", "cloud")
+    if setting is None:
+        monkeypatch.delenv("PERSONA_OPENROUTER_PAID_DENY_DATA_COLLECTION", raising=False)
+    else:
+        monkeypatch.setenv("PERSONA_OPENROUTER_PAID_DENY_DATA_COLLECTION", setting)
+    backend = _build_authoring_override_backend("openrouter/z-ai/glm-5.3")
+    assert backend is not None
+    (member,) = backend.backends  # type: ignore[attr-defined]
+    assert (member._openai_extra_body() or {}).get("provider") == expected
+
+
+@pytest.mark.parametrize(
+    ("model", "edition", "warned"),
+    [
+        ("openrouter/x/y:free", "cloud", True),
+        ("openrouter/x/y:free", "community", False),
+        ("openrouter/z-ai/glm-5.3", "cloud", False),
+    ],
+)
+def test_a_free_override_under_the_policy_is_warned_about(
+    monkeypatch: pytest.MonkeyPatch, model: str, edition: str, *, warned: bool
+) -> None:
+    from loguru import logger as _loguru_logger
+
+    monkeypatch.setenv("PERSONA_OPENROUTER_API_KEY", "sk-or-test")
+    monkeypatch.setenv("PERSONA_EDITION", edition)
+    monkeypatch.delenv("PERSONA_OPENROUTER_PAID_DENY_DATA_COLLECTION", raising=False)
+    captured: list[str] = []
+    sink = _loguru_logger.add(lambda msg: captured.append(str(msg)), level="WARNING")
+    try:
+        assert _build_authoring_override_backend(model) is not None  # no behaviour change
+    finally:
+        _loguru_logger.remove(sink)
+    assert any("free OpenRouter model" in line for line in captured) is warned
+
+
 def test_unknown_provider_fails_soft_to_none() -> None:
     assert _build_authoring_override_backend("bogus/model") is None
 

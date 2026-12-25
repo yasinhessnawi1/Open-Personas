@@ -28,7 +28,6 @@ harmless duplicate, as D-FV0-19 allows.
 from __future__ import annotations
 
 import hashlib
-import mimetypes
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
@@ -41,6 +40,7 @@ from persona.files.paths import (
     canonical_ref,
     protected_name_reason,
 )
+from persona.media_types import media_type_for
 
 from persona_api.services.artifact_storage import artifact_key, read_sidecar, write_sidecar
 from persona_api.services.file_version_store import PostgresFileVersionStore
@@ -325,7 +325,7 @@ class FileRegistrar:
 
 
 def _media_type(name: str) -> str:
-    return mimetypes.guess_type(name)[0] or "application/octet-stream"
+    return media_type_for(name)
 
 
 def registrar_for(state: object, *, owner_id: str, persona_id: str) -> FileRegistrar | None:

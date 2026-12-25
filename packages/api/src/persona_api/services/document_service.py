@@ -76,7 +76,7 @@ import re
 import tempfile
 import unicodedata
 import uuid
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal
 
 from persona.documents.chunker import DocumentSection, iter_document_chunks
@@ -90,9 +90,11 @@ from persona.documents.parsers import (
 from persona.errors import PersonaError
 from persona.logging import get_logger
 from persona.schema.content import ImageContent
+from persona.tools._sandbox import require_path_segment
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from persona_api.document_worker.untrusted import MAX_PAGE_IMAGE_BYTES
+from persona_api.errors import DocumentReadError
 from persona_api.services.artifact_metadata import (
     DOCUMENT_INDEX_SIDECAR_SUFFIX,
     DOCUMENT_TEXT_SIDECAR_SUFFIX,
@@ -104,6 +106,7 @@ from persona_api.services.artifact_metadata import (
 from persona_api.services.artifact_storage import write_sidecar
 from persona_api.services.document_parsing import DocumentParser, ParsedDocument
 from persona_api.services.image_service import MAX_UPLOAD_BYTES
+from persona_api.workspace_paths import persona_key, persona_prefix
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -122,9 +125,9 @@ __all__ = [
     "MAX_DOCUMENT_BYTES",
     "DocumentRef",
     "DocumentTooLargeError",
-    "DocumentUnreadableError",
     "validate_upload",
     "build_document_context",
+    "conversation_documents_prefix",
     "get_document_text",
     "list_for_conversation",
     "remove_all_for_conversation",
@@ -132,6 +135,7 @@ __all__ = [
     "staged_copies",
     "remove_document",
     "upload",
+    "upload_name",
 ]
 
 _log = get_logger("api.documents")
@@ -150,15 +154,6 @@ class DocumentTooLargeError(PersonaError):
 
     Raised before anything is parsed or stored. ``context`` carries ``size_bytes`` and
     ``max_bytes`` (decimal strings).
-    """
-
-
-class DocumentUnreadableError(PersonaError):
-    """A stored whole-inject document's text could not be read for this turn.
-
-    ``context`` carries ``doc_ref`` and ``reason``: ``original_missing``, or the parse
-    failure (``parse_limit``, ``busy``, ``corrupt``, ...). The turn says so in plain
-    words instead of silently leaving the document out (D-FV0-31).
     """
 
 
@@ -434,8 +429,10 @@ def validate_upload(*, file_bytes: bytes, filename: str) -> str:
                 "max_bytes": str(MAX_DOCUMENT_BYTES),
             },
         )
-    extension = Path(filename).suffix.lower()
-    if extension not in SUPPORTED_EXTENSIONS:
+    # The name is a name, never a path: only its last part is kept (``upload_name``).
+    name = upload_name(filename)
+    extension = Path(name).suffix.lower() if name is not None else ""
+    if name is None or extension not in SUPPORTED_EXTENSIONS:
         from persona.documents.errors import UnsupportedFormatError  # noqa: PLC0415
 
         raise UnsupportedFormatError(
@@ -497,13 +494,12 @@ def upload(
         DocumentTooLargeError, UnsupportedFormatError: As :func:`validate_upload`.
     """
     extension = validate_upload(file_bytes=file_bytes, filename=filename)
+    filename = upload_name(filename) or filename  # validated: it has a name
     parse_result = parsed.parse_result
 
     doc_ref = _make_doc_ref(filename)
-    key = (
-        f"{owner_id}/{persona_id}/conversations/{conversation_id}"
-        f"/{DOCUMENT_DIR_NAME}/{doc_ref}{extension}"
-    )
+    prefix = conversation_documents_prefix(owner_id, persona_id, conversation_id)
+    key = f"{prefix}/{doc_ref}{extension}"
     document_format = _format_for_extension(extension)
     title = clean_document_title(filename)
     ingest_result = decide_strategy(parse_result, doc_ref=doc_ref)
@@ -516,7 +512,7 @@ def upload(
         # them as ImageContent references (Spec 13 option (c): workspace_path only).
         images = _persist_page_images(
             file_storage=file_storage,
-            base_key=_conversation_documents_prefix(owner_id, persona_id, conversation_id),
+            base_key=conversation_documents_prefix(owner_id, persona_id, conversation_id),
             doc_ref=doc_ref,
             page_images=parsed.page_images,
         )
@@ -678,7 +674,7 @@ def rewrite_after_edit(  # noqa: PLR0913 - the document, and the version that re
         written.append(text_key)
     else:
         file_storage.delete(text_key)
-    prefix = _conversation_documents_prefix(owner_id, persona_id, conversation_id)
+    prefix = conversation_documents_prefix(owner_id, persona_id, conversation_id)
     page = re.compile(re.escape(doc_ref) + r"\.page-\d{4}\.png")
     for obj in list(file_storage.list(prefix)):
         if page.fullmatch(obj.key[len(prefix) + 1 :]):
@@ -729,7 +725,7 @@ def list_for_conversation(
     Returns an empty list if the conversation directory doesn't exist
     (no documents uploaded yet).
     """
-    prefix = _conversation_documents_prefix(owner_id, persona_id, conversation_id)
+    prefix = conversation_documents_prefix(owner_id, persona_id, conversation_id)
     refs: list[DocumentRef] = []
     objects = sorted(file_storage.list(prefix), key=lambda o: o.key)
     keys = {obj.key for obj in objects}
@@ -805,7 +801,7 @@ def staged_document_names(*, file_storage: FileStorage, owner_id: str, persona_i
     """The names a turn stages documents under, ``uploads/<filename>``, for every
     conversation of the persona (``chat_service._resolve_turn_documents``): read from the
     documents' ``.meta.json``. The staged copy is never a file (D-FV0-02)."""
-    prefix = f"{owner_id}/{persona_id}/conversations/"
+    prefix = persona_prefix(owner_id, persona_id) + "conversations/"
     names: set[str] = set()
     for obj in file_storage.list(prefix):
         parts = obj.key[len(prefix) :].split("/")
@@ -817,7 +813,9 @@ def staged_document_names(*, file_storage: FileStorage, owner_id: str, persona_i
             ref = DocumentRef.model_validate_json(file_storage.get(obj.key).decode("utf-8"))
         except Exception:  # noqa: BLE001 - an unreadable .meta.json lists nothing
             continue
-        names.add(ref.filename)
+        name = upload_name(ref.filename)  # the name the turn stages it under
+        if name is not None:
+            names.add(name)
     return names
 
 
@@ -848,8 +846,11 @@ def staged_copies(  # noqa: PLR0913 - the scope, and the document or the convers
     ):
         if doc_ref is not None and ref.doc_ref != doc_ref:
             continue
-        names[ref.doc_ref] = ref.filename
-        hashes = copies.setdefault(ref.filename, set())
+        staged = upload_name(ref.filename)  # the name the turn stages it under
+        if staged is None:
+            continue
+        names[ref.doc_ref] = staged
+        hashes = copies.setdefault(staged, set())
         data = read_document_bytes(
             file_storage=file_storage,
             owner_id=owner_id,
@@ -891,7 +892,7 @@ def remove_staged_copies(
             continue
         if ref.count("/") != 1:
             continue
-        key = f"{owner_id}/{persona_id}/{ref}"
+        key = persona_key(owner_id, persona_id, ref)
         try:
             data = file_storage.get(key)
         except Exception:  # noqa: BLE001 - no copy there (never staged, or already gone)
@@ -921,7 +922,7 @@ def find_document(
     """
     if not is_doc_ref_shape(doc_ref):
         return None
-    prefix = _conversation_documents_prefix(owner_id, persona_id, conversation_id)
+    prefix = conversation_documents_prefix(owner_id, persona_id, conversation_id)
     meta = re.compile(re.escape(doc_ref) + _EXTENSION_PATTERN + re.escape(SPEC_14_SIDECAR_SUFFIX))
     for obj in file_storage.list(prefix):
         relative = obj.key[len(prefix) + 1 :] if obj.key.startswith(f"{prefix}/") else ""
@@ -942,7 +943,7 @@ def document_original_key(
     original = _original_name(ref)
     if original is None:
         return None
-    prefix = _conversation_documents_prefix(owner_id, persona_id, conversation_id)
+    prefix = conversation_documents_prefix(owner_id, persona_id, conversation_id)
     return f"{prefix}/{original}"
 
 
@@ -1086,7 +1087,7 @@ async def build_document_context(
                     ref=ref,
                     parser=parser,
                 )
-            except DocumentUnreadableError as exc:
+            except DocumentReadError as exc:
                 # Never a silent gap: the turn says the document could not be read, and
                 # the log says why.
                 _log.warning(
@@ -1169,11 +1170,11 @@ async def get_document_text(
         The full extracted text (empty when the document has none).
 
     Raises:
-        DocumentUnreadableError: The original is missing, or the re-parse failed or was
+        DocumentReadError: The original is missing, or the re-parse failed or was
             refused. The caller says so in the turn rather than dropping the document.
     """
     doc_ref = ref.doc_ref
-    prefix = _conversation_documents_prefix(owner_id, persona_id, conversation_id)
+    prefix = conversation_documents_prefix(owner_id, persona_id, conversation_id)
     stored, original = await asyncio.to_thread(
         _load_document_text, file_storage=file_storage, prefix=prefix, ref=ref
     )
@@ -1181,14 +1182,10 @@ async def get_document_text(
         return stored
     if ref.text_stored:
         msg = "the document's stored text is missing"
-        raise DocumentUnreadableError(
-            msg, context={"doc_ref": doc_ref, "reason": "stored_text_missing"}
-        )
+        raise DocumentReadError(msg, context={"doc_ref": doc_ref, "reason": "stored_text_missing"})
     if original is None:
         msg = "the document's original file is missing"
-        raise DocumentUnreadableError(
-            msg, context={"doc_ref": doc_ref, "reason": "original_missing"}
-        )
+        raise DocumentReadError(msg, context={"doc_ref": doc_ref, "reason": "original_missing"})
     name, data = original
     with tempfile.TemporaryDirectory(prefix="persona-doc-") as scratch:
         path = Path(scratch) / f"document{Path(name).suffix.lower()}"
@@ -1200,9 +1197,7 @@ async def get_document_text(
                 exc
             ).__name__
             msg = "the document could not be parsed this turn"
-            raise DocumentUnreadableError(
-                msg, context={"doc_ref": doc_ref, "reason": reason}
-            ) from exc
+            raise DocumentReadError(msg, context={"doc_ref": doc_ref, "reason": reason}) from exc
     await asyncio.to_thread(
         _backfill_text,
         file_storage=file_storage,
@@ -1366,7 +1361,7 @@ def read_document_bytes(
         (the caller skips it — a partial staging beats a hard turn failure).
     """
     original = _original_name(ref)
-    prefix = _conversation_documents_prefix(owner_id, persona_id, conversation_id)
+    prefix = conversation_documents_prefix(owner_id, persona_id, conversation_id)
     if original is None or not file_storage.exists(f"{prefix}/{original}"):
         return None
     try:
@@ -1403,7 +1398,7 @@ def remove_document(
             this ``doc_ref`` are removed via the 4-component
             chunk-ID prefix-match (D-14-X-document-chunk-id).
     """
-    prefix = _conversation_documents_prefix(owner_id, persona_id, conversation_id)
+    prefix = conversation_documents_prefix(owner_id, persona_id, conversation_id)
     if not is_doc_ref_shape(doc_ref):
         # No document has this ref; and a ref of another shape could name another
         # document's file (``x.txt.meta`` names ``x.txt.meta.json``).
@@ -1448,7 +1443,7 @@ def remove_all_for_conversation(
 
     Idempotent: removing an empty / non-existent set is a no-op.
     """
-    prefix = _conversation_documents_prefix(owner_id, persona_id, conversation_id)
+    prefix = conversation_documents_prefix(owner_id, persona_id, conversation_id)
     _delete_meta_first(file_storage, [obj.key for obj in file_storage.list(prefix)])
     document_store.delete(conversation_id)
     for obj in file_storage.list(prefix):  # the second pass, as in remove_document
@@ -1528,14 +1523,23 @@ def _read_page_image(page: Path) -> bytes:
 # ----- helpers (private) -----------------------------------------------------
 
 
-def _conversation_documents_prefix(owner_id: str, persona_id: str, conversation_id: str) -> str:
+def conversation_documents_prefix(owner_id: str, persona_id: str, conversation_id: str) -> str:
     """The FileStorage key prefix for a conversation's documents (R5-D-4).
 
     Owner-scoped layout (matches image_service + the F5 artifacts walk:
     ``<owner_id>/<persona_id>/...``). This is the ``list`` prefix + the stem every
     document/sidecar/page key is built under. Backend-agnostic (the local backend
-    still resolves it under the workspace root via ``resolve_sandbox_path``)."""
-    return f"{owner_id}/{persona_id}/conversations/{conversation_id}/{DOCUMENT_DIR_NAME}"
+    still resolves it under the workspace root via ``resolve_sandbox_path``).
+
+    Built through :func:`persona_api.workspace_paths.persona_key`, with the conversation id
+    held to one name: the routes look the conversation up before any of this, but a key
+    is only as safe as the door that builds it.
+
+    Raises:
+        SandboxViolationError: an owner, persona or conversation id that is not one name.
+    """
+    conversation = require_path_segment(conversation_id, what="conversation id")
+    return persona_key(owner_id, persona_id, f"conversations/{conversation}/{DOCUMENT_DIR_NAME}")
 
 
 def _make_doc_ref(filename: str) -> str:
@@ -1552,10 +1556,40 @@ def _make_doc_ref(filename: str) -> str:
     return f"{safe}-{suffix}"
 
 
+def upload_name(filename: str) -> str | None:
+    """The name an uploaded file is recorded and staged under, or ``None`` if it has none.
+
+    Only the last part of what the client sent is kept, with either slash as a separator, so
+    ``../../conversations/c2/documents/x.md`` is ``x.md``: the name is staged at
+    ``uploads/<name>`` (chat_service), where a path would land somewhere else inside the
+    persona's folder. Control characters are stripped, and a name longer than 120 characters
+    is shortened in its stem, so it keeps its extension (the format check reads it). Empty,
+    ``.`` and ``..`` are not names.
+    """
+    last = filename.replace("\\", "/").rsplit("/", 1)[-1]
+    cleaned = _strip_control(last)
+    if cleaned in ("", ".", ".."):
+        return None
+    if len(cleaned) <= _MAX_NAME_LENGTH:
+        return cleaned
+    extension = PurePosixPath(cleaned).suffix
+    if not extension or len(extension) >= _MAX_NAME_LENGTH // 2:
+        return cleaned[:_MAX_NAME_LENGTH]
+    return cleaned[: _MAX_NAME_LENGTH - len(extension)] + extension
+
+
+#: The longest name an upload is recorded under (also the audit-log preview length).
+_MAX_NAME_LENGTH = 120
+
+
+def _strip_control(text: str) -> str:
+    """``text`` without control characters (a tab is kept)."""
+    return "".join(c for c in text if c == "\t" or ord(c) >= 32)
+
+
 def _safe_filename(filename: str) -> str:
     """Strip control chars + truncate filenames for audit-log + ref safety."""
-    cleaned = "".join(c for c in filename if c == "\t" or ord(c) >= 32)
-    return cleaned[:120]
+    return _strip_control(filename)[:_MAX_NAME_LENGTH]
 
 
 def _format_for_extension(extension: str) -> str:

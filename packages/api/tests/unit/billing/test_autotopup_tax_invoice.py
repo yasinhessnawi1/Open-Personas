@@ -38,6 +38,7 @@ from persona_api.billing.autotopup import (
     AutoTopupOutcome,
     maybe_auto_topup,
 )
+from persona_api.billing.consent import AUTO_TOPUP_CONSENT_VERSION, ImmediateStartConsent
 from persona_api.billing.gateway import (
     AutoTopupPriceNotConfiguredError,
     OffSessionAuthenticationRequiredError,
@@ -51,8 +52,18 @@ if TYPE_CHECKING:
 
 _PRICE = "price_pack_10_test"
 _KEY = "autotopup:u1:2026-07-24-15"
-_META = {"user_id": "u1", "payg_credits": "1000", "source": "auto_topup"}
 _FIXED_NOW = datetime(2026, 7, 24, 15, 30, tzinfo=UTC)
+#: When the user armed auto top-up and asked for an immediate start (ruling 7, D-OWNER-12-10-b).
+_ARMED_AT = datetime(2026, 7, 20, 8, 0, tzinfo=UTC)
+_CONSENT = ImmediateStartConsent(given_at=_ARMED_AT, version=AUTO_TOPUP_CONSENT_VERSION)
+_META = {
+    "user_id": "u1",
+    "payg_credits": "1000",
+    "source": "auto_topup",
+    "immediate_start_consent": "true",
+    "immediate_start_consent_at": "2026-07-20T08:00:00+00:00",
+    "immediate_start_consent_version": AUTO_TOPUP_CONSENT_VERSION,
+}
 
 
 # --- a fake StripeClient that honours idempotency keys ------------------------
@@ -174,6 +185,7 @@ def _topup(gateway: StripeGateway, *, key: str = _KEY) -> tuple[str, str]:
         credit_amount=AUTO_TOPUP_AMOUNT_CREDITS,
         user_id="u1",
         idempotency_key=key,
+        consent=_CONSENT,
     )
 
 
@@ -476,6 +488,8 @@ def test_maybe_auto_topup_maps_3ds_to_requires_action(monkeypatch: pytest.Monkey
             "status": "active",
             "auto_topup_enabled": True,
             "stripe_customer_id": "cus_1",
+            "auto_topup_consent_at": _ARMED_AT,
+            "auto_topup_consent_version": AUTO_TOPUP_CONSENT_VERSION,
         },
     )
     notified: list[AutoTopupOutcome] = []
@@ -509,6 +523,8 @@ def test_maybe_auto_topup_charges_through_the_invoice(monkeypatch: pytest.Monkey
             "status": "active",
             "auto_topup_enabled": True,
             "stripe_customer_id": "cus_1",
+            "auto_topup_consent_at": _ARMED_AT,
+            "auto_topup_consent_version": AUTO_TOPUP_CONSENT_VERSION,
         },
     )
 

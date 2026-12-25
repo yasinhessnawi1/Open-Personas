@@ -33,20 +33,61 @@ from typing import TYPE_CHECKING
 
 from persona.billing import BillingConfig, credits_charged, infra_rate_cents
 from persona.logging import get_logger
-from persona_runtime.cost import compute_turn_cost
+from persona_runtime.cost import PricedRound, price_rounds
 
 from persona_api.services.free_model_usage import FreeModelDailyCounter
 
 if TYPE_CHECKING:
+    from persona.backends.types import BackendAttempt
     from persona.billing import CostBasis, InfraUnit
     from persona_runtime.cost import CostSource
     from sqlalchemy import Engine
 
     from persona_api.editions.credits_policy import CreditsPolicy
 
-__all__ = ["bill_background_infra", "bill_background_llm", "bill_background_provider"]
+__all__ = [
+    "bill_background_infra",
+    "bill_background_llm",
+    "bill_background_provider",
+    "meter_background_free_model",
+]
 
 _LOG = get_logger("api.background_billing")
+
+
+def _made_a_real_call(
+    prompt_tokens: int,
+    completion_tokens: int,
+    cost_usd: float | None,
+    failed_tries: tuple[BackendAttempt, ...],
+) -> bool:
+    """Whether an op made a model call that reported usage (else it charges nothing)."""
+    charged_tries = any(a.reported_tokens for a in failed_tries)
+    return prompt_tokens > 0 or completion_tokens > 0 or bool(cost_usd) or charged_tries
+
+
+def meter_background_free_model(
+    *,
+    rls_engine: Engine | None,
+    provider: str,
+    model: str,
+    prompt_tokens: int,
+    completion_tokens: int,
+    cost_usd: float | None,
+    failed_tries: tuple[BackendAttempt, ...] = (),
+) -> None:
+    """Count an op on the free-model daily meter WITHOUT charging it (R9-317).
+
+    Exactly the meter step of :func:`bill_background_llm`, for a surface that does not
+    charge a free owner (event suggestions) but whose calls still spend the same
+    account-wide free-model cap. A no-op without an engine or a real call; a paid model
+    is not counted; fail-soft inside the counter.
+    """
+    if rls_engine is None:
+        return
+    if not _made_a_real_call(prompt_tokens, completion_tokens, cost_usd, failed_tries):
+        return
+    FreeModelDailyCounter.from_env(rls_engine).record_served(provider=provider, model=model)
 
 
 def bill_background_llm(
@@ -64,6 +105,8 @@ def bill_background_llm(
     cost_source: CostSource | None = None,
     billing_config: BillingConfig | None = None,
     floor: int = 1,
+    failed_tries: tuple[BackendAttempt, ...] = (),
+    skip_zero_charge: bool = False,
 ) -> None:
     """Owner-bill one background LLM op's real cost, idempotent + fail-soft (Spec M3, T5).
 
@@ -82,11 +125,18 @@ def bill_background_llm(
         cost_source: The pricing resolver chain (full catalog coverage); ``None``
             → the static-only default (OpenRouter actuals still price exactly).
         floor: The minimum charge (infra via the floor, D-M3-4 amendment).
+        failed_tries: The op's failed tries that reported tokens (``UsageTotals``);
+            each is charged at the model that made it, inside the op's one rounding
+            and one ceil (D-ORCH-11-18-s).
+        skip_zero_charge: When the charge comes to 0 credits (``floor=0`` and a zero or
+            unpriced cost), write no ledger row at all and leave the key unconsumed
+            (D-ORCH-12-08-b, a newly charged surface with no minimum). Default off: every
+            existing caller keeps its row.
     """
     if credits_policy is None or rls_engine is None:
         return
     # A surface that made no real model call (0 tokens, no cost) charges nothing.
-    if prompt_tokens <= 0 and completion_tokens <= 0 and not cost_usd:
+    if not _made_a_real_call(prompt_tokens, completion_tokens, cost_usd, failed_tries):
         return
     # R9-179 item 3, a background op on a free chain spends the SAME account-wide
     # daily cap a free user's turn does, and this is where the api already knows which
@@ -95,13 +145,20 @@ def bill_background_llm(
     FreeModelDailyCounter.from_env(rls_engine).record_served(provider=provider, model=model)
     config = billing_config or BillingConfig()
     try:
-        cost_cents, basis = compute_turn_cost(
-            provider=provider,
-            model=model,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            actual_cost_usd=cost_usd,
+        # One round: exactly compute_turn_cost when there is no failed try.
+        cost_cents, basis = price_rounds(
+            [
+                PricedRound(
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    cost_usd=cost_usd,
+                    provider=provider,
+                    model=model,
+                    failed_tries=failed_tries,
+                )
+            ],
             source=cost_source,
+            surface=surface,
         )
         charge = credits_charged(
             provider_cents=cost_cents,
@@ -109,6 +166,8 @@ def bill_background_llm(
             markup=config.credit_markup,
             floor=floor,
         )
+        if skip_zero_charge and charge <= 0:
+            return
         credits_policy.capture_up_to_idempotent(
             rls_engine=rls_engine,
             user_id=owner_id,

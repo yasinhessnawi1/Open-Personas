@@ -34,8 +34,10 @@ that seam.
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
+from persona.errors import PersonaError
 from persona.jobs import SHORT_LEASE, JobPayload, JobState, JobTypeSpec, RetryPolicy
 from persona.logging import get_logger
 from pydantic import BaseModel, ConfigDict
@@ -185,6 +187,10 @@ class AvatarGenerator(Protocol):
         self, *, persona_id: str, owner_id: str, yaml_str: str, billing_key: str
     ) -> AvatarResult | None: ...
 
+    def discard(self, *, persona_id: str, owner_id: str) -> None:
+        """Remove what a generation stored, and its tool log, for a persona deleted meanwhile."""
+        ...
+
 
 class AvatarGenerationHandler:
     """Idempotent avatar generation. Skip-if-set + compare-and-set on create; replace on regen."""
@@ -204,14 +210,23 @@ class AvatarGenerationHandler:
         if row.avatar_url is not None and not payload.regenerate:
             return  # already generated — true no-op (no re-gen, no orphan).
 
-        result = await self._generator.generate(
-            persona_id=persona_id,
-            owner_id=context.owner_id,
-            yaml_str=row.yaml,
-            billing_key=avatar_billing_key(persona_id, regen_token=payload.regen_token),
-        )
+        try:
+            result = await self._generator.generate(
+                persona_id=persona_id,
+                owner_id=context.owner_id,
+                yaml_str=row.yaml,
+                billing_key=avatar_billing_key(persona_id, regen_token=payload.regen_token),
+            )
+        except Exception:
+            # A provider error is still audited (R9-383): a persona that went meanwhile must
+            # not keep that line. Raised as before, so a live persona's job is retried.
+            await self._discard_if_deleted(persona_id, context)
+            raise
         if result is None:
-            return  # generation declined (no backend / rejected) — no avatar, no error.
+            # Generation declined (no backend / rejected): no avatar, no error. A refusal is
+            # audited too, so a persona that went meanwhile loses that line (R9-383).
+            await self._discard_if_deleted(persona_id, context)
+            return
 
         context.meter(
             amount_micros=result.cost_micros,
@@ -247,6 +262,48 @@ class AvatarGenerationHandler:
                     pid=persona_id,
                     err=str(exc),
                 )
+        else:
+            await self._discard_if_deleted(persona_id, context)
+
+    async def _discard_if_deleted(self, persona_id: str, context: JobContext) -> None:
+        """Remove what the generation left if the persona went while it ran (R9-284, R9-383).
+
+        That is the new bytes, which landed in a folder its delete had already removed, and the
+        tool audit line the generation wrote on every outcome, into a JSONL log its erasure may
+        already have removed. Rows on the Postgres tool audit backend are not removed here (the
+        request role may only insert them); the erasure's late_writes step and its sweep do.
+        Called whenever this delivery set no avatar: on a compare-and-set lost to another
+        delivery, a decline or a failure the persona is still here and nothing is touched. A
+        failure here is logged and the job goes on as it would have, because a retry would find
+        no persona and do nothing. The folder then stays on disk (the orphan sweep
+        covers database rows only); a tool log is caught by the erasure sweep's backstop.
+
+        A failure of the persona check itself deletes nothing and is logged by its error class
+        only: the job keeps its outcome, and the retry policy the error it would have seen.
+        Cancellation is not an ``Exception`` and goes through.
+        """
+        try:
+            with context.connection() as conn:
+                row = conn.execute(select(personas.c.id).where(personas.c.id == persona_id)).first()
+        except Exception as exc:  # noqa: BLE001 - logged; must not change the job's outcome
+            _log.warning(
+                "could not check whether the persona of an avatar job is gone persona={pid}: {err}",
+                pid=persona_id,
+                err=type(exc).__name__,
+            )
+            return
+        if row is not None:
+            return
+        try:
+            await asyncio.to_thread(
+                self._generator.discard, persona_id=persona_id, owner_id=context.owner_id
+            )
+        except (OSError, PersonaError) as exc:
+            _log.warning(
+                "could not remove the avatar of a deleted persona persona={pid}: {err}",
+                pid=persona_id,
+                err=type(exc).__name__,
+            )
 
 
 def register_avatar_handler(registry: JobRegistry, generator: AvatarGenerator) -> None:

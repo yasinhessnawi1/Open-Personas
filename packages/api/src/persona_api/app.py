@@ -15,7 +15,7 @@ requires it.
 from __future__ import annotations
 
 import asyncio
-import contextlib
+import time
 from contextlib import asynccontextmanager
 from functools import partial
 from pathlib import Path
@@ -38,8 +38,11 @@ from persona_runtime.errors import TierNotConfiguredError
 from persona_runtime.openrouter_subscription import resolve_openrouter_subscription_mode
 from persona_runtime.tier import tier_registry_from_env
 
+from persona_api.background import shutdown as _shutdown
+from persona_api.background.delegation_readiness import alert_if_delegated_turns_cannot_run
 from persona_api.background.restart_sweep import reconcile_in_flight_on_startup
 from persona_api.background.run_worker import RunRegistry
+from persona_api.background.shutdown import ShutdownDeadline
 from persona_api.billing import build_event_dispatcher
 from persona_api.config import APIConfig, Edition
 from persona_api.db.audit_factory import build_audit_logger, build_tool_audit_logger
@@ -72,6 +75,7 @@ from persona_api.jobs import JobQueue
 from persona_api.mcp.fly import HttpxFlyMachinesClient
 from persona_api.mcp.fly_runtime import FlyPerTenantMCPRuntime
 from persona_api.mcp.runtime_config import FlyRuntimeConfig
+from persona_api.mcp.server import SAVE_RATE_LIMIT_KEY, mount_mcp_server, serve_mcp
 from persona_api.middleware.rate_limit import (
     InMemoryRateLimitStore,
     PostgresRateLimitStore,
@@ -80,21 +84,24 @@ from persona_api.middleware.rate_limit import (
 )
 from persona_api.middleware.request_telemetry import RequestTelemetryMiddleware, TelemetryBuffer
 from persona_api.middleware.rls_context import make_rls_engine
-from persona_api.process_hardening import make_process_non_dumpable
+from persona_api.process_hardening import make_non_dumpable
 from persona_api.realtime.channel import UserEventChannel
 from persona_api.realtime.live_sessions import ChannelLiveSessions
 from persona_api.routes import (
+    account_erase,
     approvals,
     artifacts,
     autonomy,
     billing,
     calls,
+    clerk_webhook,
     connectors,
     conversations,
     documents,
     files,
     health,
     imagegen,
+    initiative_hold,
     mcp_servers,
     me,
     memory,
@@ -112,12 +119,14 @@ from persona_api.sandbox import (
     SandboxPoolConfig,
     SandboxTemplateConfig,
 )
-from persona_api.services import persona_service
+from persona_api.services import erasure_start, persona_service
 from persona_api.services.chat_turn_composition import build_chat_turn_registry
 from persona_api.services.chat_turn_sink import MessagesTurnSink
 from persona_api.services.document_index import DocumentIndexer
+from persona_api.services.erasure_ledger import ErasureLedger
 from persona_api.services.flag_report import log_effective_flags
 from persona_api.services.free_model_usage import FreeModelDailyCounter
+from persona_api.services.hologram_design_service import InlineDesigns
 from persona_api.services.model_tiers import build_free_tier_registry
 from persona_api.services.notifications_service import file_version_publisher
 from persona_api.services.origination_delivery import ChannelDeliverers
@@ -131,7 +140,7 @@ from persona_api.services.verb_service_composition import build_conversational_v
 from persona_api.storage import build_file_storage
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Awaitable
 
     from persona.backends.openrouter_catalog import OpenRouterSubscriptionMode
     from persona.stores.backend import Backend
@@ -227,9 +236,6 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     client, D-05-4 / spec-06 handoff).
     """
     config: APIConfig = app.state.config
-    # F5 (second review): no process of this OS user, a compromised document parse
-    # worker included, may attach to the api or read its memory or environment.
-    make_process_non_dumpable()
     # R9-170 / sweep part2 N: say what is switched on, once, before anything else starts.
     # Until 2026-09-18 nothing in the process could answer "what is on"; the register that
     # did was built by hand from Fly secrets and code defaults, and local and production
@@ -293,7 +299,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             managed_url = community_db_manager.start()
             run_migrations(managed_url)
             community_managed_url = managed_url
-            rls_engine = make_rls_engine(managed_url, pool_size=config.db_pool_size)
+            rls_engine = make_rls_engine(
+                managed_url, pool_size=config.db_pool_size, bounds=config.db_connection_bounds
+            )
             # Spec K10 (T8, D-K10-4): auto-import a legacy SQLite + Chroma install on
             # the first managed boot — the legacy-data branching (data present →
             # import-first, then boot managed; absent → fresh embedded). A no-op when
@@ -314,7 +322,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         # Cloud: Postgres + RLS (today's behavior, unchanged).
         if config.effective_app_database_url:
             rls_engine = make_rls_engine(
-                config.effective_app_database_url, pool_size=config.db_pool_size
+                config.effective_app_database_url,
+                pool_size=config.db_pool_size,
+                bounds=config.db_connection_bounds,
             )
             # Spec R2 R2-D-1 (defense-in-depth): now that the rls_engine exists, probe
             # its role — refuse to serve if it is a PostgreSQL superuser (RLS-bypassing),
@@ -325,11 +335,32 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         # freshly authenticated Clerk user has no `users` row (webhook mirroring
         # deferred, spec 08), yet everything FKs users.id. The auth dep upserts it
         # via this RLS-bypassing engine. None when no superuser DSN is set.
-        admin_engine = create_db_engine(config.database_url) if config.database_url else None
+        admin_engine = (
+            create_db_engine(config.database_url, bounds=config.db_connection_bounds)
+            if config.database_url
+            else None
+        )
         if rls_engine is not None:
             memory_backend = PostgresBackend(engine=rls_engine, embedder=app.state.embedder)
     app.state.rls_engine = rls_engine
     app.state.admin_engine = admin_engine
+    # R9-284: the engine an erasure works on. It must see every row the persona left behind,
+    # which persona_app cannot once the persona row is gone: the persona_platform engine on
+    # hosted, the community engine (no row level security, or a superuser) otherwise.
+    app.state.platform_engine = admin_engine if admin_engine is not None else rls_engine
+    # Review L7: an engine that cannot write the ledger would accept every persona delete and
+    # fail every erasure. Probed once here; /healthz fails readiness on hosted when it cannot.
+    app.state.erasure_ledger_writable = (
+        ErasureLedger(app.state.platform_engine).can_write()
+        if app.state.platform_engine is not None
+        else None
+    )
+    app.state.erasure_ledger_probed_at = time.monotonic()
+    if app.state.erasure_ledger_writable is False:
+        _LOG.error(
+            "OPERATOR ALERT: the platform engine cannot write the erasure ledger; persona and "
+            "account deletes will fail until DATABASE_URL is persona_platform with its grants"
+        )
     # Spec K10 (D-K10-9): the managed-Postgres lifecycle owner (None unless the
     # community managed path is active). The finally block stops an embedded
     # postmaster on shutdown; external mode makes it a no-op.
@@ -370,6 +401,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Spec 29 D-29-3: the wall-clock bound the create hook applies to
     # build-time avatar generation (env: PERSONA_API_AVATAR_GEN_TIMEOUT_S).
     app.state.avatar_gen_timeout_s = config.avatar_gen_timeout_s
+    # The hologram designs running in this process's request path (one per persona).
+    app.state.inline_holograms = InlineDesigns()
     # Rate limiter (§6, D-08-5). Postgres-backed when a non-RLS engine is
     # available; in-memory otherwise. The buckets table is NOT under RLS, so the
     # Postgres store uses a plain (non-listener) engine.
@@ -458,6 +491,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             gateway=app.state.stripe_gateway,
             billing_config=BillingConfig(),
             agentic_floor=config.agentic_credit_floor,
+            # R9-313: shutdown gives up on a run that will not end.
+            shutdown_timeout_s=config.run_shutdown_timeout_seconds,
         )
         if rls_engine is not None
         else None
@@ -529,6 +564,10 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             task_steering_service=task_steering_service,
             task_reschedule_service=task_reschedule_service,
             initiative_verb_service=initiative_verb_service,
+            # R9-316: the web chat keeps the streamed text on screen when a turn ends on
+            # an error, so an answer that streamed before its write-back was refused was
+            # delivered, and is charged once.
+            delivers_streamed_text_on_error=True,
         )
         if chat_turn_sink is not None and rls_engine is not None
         else None
@@ -770,6 +809,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 file_gateway_builder=partial(_file_gateway_for, app.state),
                 # D-FV0-20: ``file_edit``'s ``ToolAuditEvent(action="edit")``.
                 tool_audit_logger=app.state.tool_audit_logger,
+                # R9-353: a chat door that hands work to the worker first asks whether a live
+                # worker runs it (fails open where ``worker_job_types`` is missing).
+                check_worker_presence=True,
             )
             app.state.tier_registry = tier_registry
             # R9-096: the free-plan registry travels WITH the paid one everywhere the paid
@@ -780,7 +822,6 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             app.state.authoring_tier = config.authoring_tier
             app.state.build_conversation_loop = runtime_factory.build_conversation_loop
             app.state.build_agentic_loop = runtime_factory.build_agentic_loop
-            app.state.title_builder = runtime_factory.build_title  # auto-title (title tier, R9-020)
             # Spec K2 (T8d): expose the graph store on the factory so the
             # ``record_user_fact`` direct-write tool can merge into the user's
             # graph per request (the request-path graph wiring). Built once on the
@@ -828,6 +869,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                     # R9-081: an approval ask belongs in the conversation that raised it,
                     # which may be a Telegram chat.
                     channels=channel_deliverers,
+                    # R9-358: an approval carried out while no worker runs legs says the
+                    # task carries on once background work is running again (fails open).
+                    check_worker_presence=True,
                 )
 
                 def _build_approval_resolver(
@@ -937,6 +981,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 # thread; the parse port re-reads an older generated file's text.
                 document_indexer=app.state.document_indexer,
                 document_parser=app.state.document_parser,
+                # R9-284: the persona_erase tenant's engine (see app.state.platform_engine).
+                platform_engine=app.state.platform_engine,
             )
         except AuthenticationError:
             # Keyless boot (D-K10-7 auto-off): a default tier registry is ALWAYS built,
@@ -956,6 +1002,21 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # queue on the same indexer thread (a community boot without the worker). None when
     # no document store exists at all: nothing could hold the chunks.
     document_index_queue = _build_document_index_scheduler(app, in_process_worker)
+    # R9-344: voice enqueues delegated_turn jobs from its own process and cannot see this
+    # worker. When a voice service is configured explicitly and no worker here carries the
+    # handler (worker off, keyless boot, no tier registry, non-Postgres engine), those jobs
+    # would stay queued and never run, so the operator is told now rather than never.
+    alert_if_delegated_turns_cannot_run(
+        voice_service_url=config.voice_service_url, in_process_worker=in_process_worker
+    )
+    # R9-284: an erasure whose job died, or whose process stopped mid-way, carries on; a
+    # worker-less process keeps sweeping for them (review M2).
+    app.state.erasure_resume_task = erasure_start.resume_persona_erasures_on_startup(app.state)
+    # R9-284 T9: account erasures run on their own thread (not a job: a job owned by the account
+    # would cascade away with it), and every api process sweeps the unfinished ones.
+    from persona_api.services.account_erasure_runner import start_account_erasures
+
+    app.state.account_erasure_task = start_account_erasures(app.state)
 
     # Spec I1 (T2, D-I1-17): host the connector transports IN THIS PROCESS behind
     # PERSONA_API_EMBED_CONNECTORS (default OFF). The standalone connector service runs a
@@ -1091,7 +1152,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # between-restarts half is the lazy self-heal in chat_service.start_chat_turn.
     _sweep_engine = admin_engine if admin_engine is not None else rls_engine
     if _sweep_engine is not None:
-        reconcile_in_flight_on_startup(engine=_sweep_engine)
+        # R9-318: it also frees the long-op slots this instance's previous process held.
+        reconcile_in_flight_on_startup(engine=_sweep_engine, long_op_instance=config.instance_id)
 
     # Spec V14 (D-V14-13 trigger, T5a): the AUTO-REMAP reconciliation the T4b/T4c
     # batch report flagged as unwired — an API-startup pass that re-picks (or,
@@ -1155,72 +1217,100 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.skill_summary_task = skill_summary_task
 
     try:
-        yield
+        async with serve_mcp(app, runtime_factory):
+            yield
     finally:
+        # R9-313: the whole teardown spends ONE budget (PERSONA_API_SHUTDOWN_BUDGET_SECONDS, 20 s),
+        # so it fits inside the container's 30 s stop grace after uvicorn's own 5 s. Every wait
+        # below gives up at the deadline and logs what it left; nothing given up on is lost
+        # (a job's lease lapses and it is requeued, a turn or run is reconciled at next boot).
+        # persona_api.background.shutdown has the reasoning, and the one thing it cannot bound.
+        deadline = ShutdownDeadline(config.shutdown_budget_seconds)
+        # Phase 1 (R9-313 round 3): the small steps, together capped so a hung one (a
+        # telemetry flush on a dead pool) cannot spend the budget the closers need.
+        before = deadline.capped(_shutdown.PRE_CLOSE_CAP_S)
         # R9-027: stop AWAITING the crisis-encoder warm-up first. Cancelling the
         # task ends the awaiting side promptly; the load itself (if still running)
-        # continues on its daemon thread and is deliberately NEVER joined — neither
-        # here nor by the loop's executor teardown — so a stuck HF download can no
+        # continues on its daemon thread and is deliberately NEVER joined (neither
+        # here nor by the loop's executor teardown), so a stuck HF download can no
         # longer hang TestClient.__exit__ or a real SIGTERM (the 2026-07-11 CI hang).
-        crisis_warmup_task = getattr(app.state, "crisis_encoder_warmup", None)
-        if crisis_warmup_task is not None:
-            crisis_warmup_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await crisis_warmup_task
-        # Spec M2 (D-M2-6): stop the catalog-freshness poller before the
-        # engines/factory close (it only sleeps or runs a to_thread fetch;
-        # cancellation is clean at either point).
-        if catalog_refresh_task is not None:
-            catalog_refresh_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await catalog_refresh_task
-        # Spec V14 (T5a): cancel the (likely already-finished, one-shot) voice
-        # remap reconciliation pass — cleanly, before the engines it reads/writes
-        # through close.
-        if voice_remap_task is not None:
-            voice_remap_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await voice_remap_task
-        # R9-165: the (usually long-finished) skill summary warm-up, cancelled before the
-        # registry it may still be calling through closes.
-        if skill_summary_task is not None:
-            skill_summary_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await skill_summary_task
+        # Spec M2 (D-M2-6): the catalog-freshness poller, before the engines/factory close.
+        # Spec V14 (T5a): the one-shot voice remap pass, before the engines it uses close.
+        # R9-165: the skill summary warm-up, before the registry it may still call closes.
+        await before.cancel(
+            {
+                "crisis encoder warm-up": getattr(app.state, "crisis_encoder_warmup", None),
+                "catalog refresh": catalog_refresh_task,
+                "voice remap": voice_remap_task,
+                "skill summary warm-up": skill_summary_task,
+            }
+        )
         # Flush + stop telemetry FIRST so a final drain lands before engines close
-        # (R5-D-3; best-effort — never blocks shutdown on a telemetry write).
+        # (R5-D-3; best-effort: it never blocks shutdown on a telemetry write).
         if app.state.telemetry_buffer is not None:
-            await app.state.telemetry_buffer.aclose()
-        # D-FV0-31: stop the in-process index queue (its documents resume on the next turn
-        # that sees them), and the indexer thread after it.
+            await before.run({"telemetry flush": app.state.telemetry_buffer.aclose()})
+        # R9-284: the periodic erasure sweep of a worker-less process (a finished task where a
+        # worker sweeps instead), and the account erasures.
+        await before.cancel(
+            {
+                "erasure resume": getattr(app.state, "erasure_resume_task", None),
+                "account erasure": getattr(app.state, "account_erasure_task", None),
+            }
+        )
+        account_erase_runner = getattr(app.state, "account_erase_runner", None)
+        if account_erase_runner is not None:
+            account_erase_runner.close()  # an erasure cut short resumes at the next start
+        # Phase 2 (R9-313): the four slow closers run together, so the worker's drain (12 s
+        # on the server) no longer delays the cancel of the runs and chat turns behind it.
+        # They get what is left less the final reserve.
+        # Spec I1 (D-I1-8): the connector runners still drain HERE, before the runtime
+        # factory closes and before either engine is disposed. A transport cancelled
+        # after disposal could still be mid-turn against a dead pool; this ordering is
+        # load-bearing, and the T2 lifecycle test proves it by exiting a real
+        # TestClient context rather than asserting it in a comment.
+        closers: dict[str, Awaitable[object]] = {}
+        if in_process_worker is not None:
+            closers["in-process worker drain"] = in_process_worker.aclose()  # K2 T8d
+        if embedded_connectors is not None:
+            closers["connector runners"] = embedded_connectors.stop_runners()
+        if run_registry is not None:
+            closers["agentic runs"] = run_registry.aclose()  # S08-2
+        if chat_turn_registry is not None:
+            closers["chat turns"] = chat_turn_registry.aclose()  # D-P1-restart-sweep
+        # D-FV0-31: the in-process index queue (its documents resume on the next turn that
+        # sees them).
         if document_index_queue is not None:
-            await document_index_queue.aclose()
+            closers["document index queue"] = document_index_queue.aclose()
+        await deadline.run(closers, reserve_s=_shutdown.FINAL_RESERVE_S)
+        # R9-313 round 3 (N1): the connectors' HTTP client backs the channel deliverers the
+        # worker's jobs send through, so it closes only once the drain above has returned.
+        if embedded_connectors is not None:
+            await deadline.run(
+                {"connector http client": embedded_connectors.close_http()},
+                reserve_s=_shutdown.FINAL_RESERVE_S,
+            )
+        # D-FV0-31: after the drain above, whose jobs and turns use both: the indexer thread
+        # is told to stop, and the document parse workers are killed (none run until the
+        # first upload).
         app.state.document_indexer.close()
-        # D-FV0-31: kill the document parse workers (none run until the first upload).
         document_parser = getattr(app.state, "document_parser", None)
         if isinstance(document_parser, ProcessDocumentParser):
-            await document_parser.aclose()
-        if in_process_worker is not None:
-            await in_process_worker.aclose()  # drain the synthesis/job loop (K2 T8d)
-        if embedded_connectors is not None:
-            # Spec I1 (D-I1-8): drain the connector runners HERE, before the runtime
-            # factory closes and before either engine is disposed. A transport cancelled
-            # after disposal could still be mid-turn against a dead pool; this ordering is
-            # load-bearing, and the T2 lifecycle test proves it by exiting a real
-            # TestClient context rather than asserting it in a comment.
-            await embedded_connectors.aclose()
-        if run_registry is not None:
-            await run_registry.aclose()  # cancel in-flight run tasks (S08-2)
-        if chat_turn_registry is not None:
-            await chat_turn_registry.aclose()  # cancel in-flight chat turns (D-P1-restart-sweep)
-        if runtime_factory is not None:
-            await runtime_factory.aclose()  # tier_registry.aclose() + MCP disconnect (D-05-4)
+            await deadline.run(
+                {"document parse workers": document_parser.aclose()},
+                reserve_s=_shutdown.FINAL_RESERVE_S,
+            )
+        # Phase 3: the reserve. The sandbox pool first: an E2B sandbox not destroyed keeps
+        # billing until E2B's own timeout.
         if sandbox_pool is not None:
             # Cancels the reaper, drains sessions, closes substrate
             # (D-12-12 Gate 4 mid-exec-kill cleanliness inherits).
-            await sandbox_pool.aclose()
+            await deadline.run({"sandbox pool": sandbox_pool.aclose()})
         if mcp_runtime is not None:
-            await mcp_runtime.aclose()  # Spec N6: cancel the cross-tenant idle-reaper
+            # Spec N6: cancel the cross-tenant idle-reaper
+            await deadline.run({"mcp runtime": mcp_runtime.aclose()})
+        if runtime_factory is not None:
+            # tier_registry.aclose() + MCP disconnect (D-05-4)
+            await deadline.run({"runtime factory": runtime_factory.aclose()})
         if admin_engine is not None:
             admin_engine.dispose()
         if rls_engine is not None:
@@ -1239,6 +1329,11 @@ def create_app(config: APIConfig | None = None) -> FastAPI:
         config: An :class:`APIConfig`. Defaults to one loaded from the
             environment. Injected in tests to override DSNs/auth knobs.
     """
+    # R9-258 (D-ORCH-11-18-g): first, before anything is built. This process holds
+    # every api secret in its env and shares its uid and PID namespace with the
+    # built-in MCP children and the document parse workers (F5, second document review);
+    # non-dumpable, its memory and /proc/<pid>/environ are closed to them.
+    make_non_dumpable()
     config = config or APIConfig()
 
     # Spec 33 D-33-4: refuse to start a community/no-auth process on a public
@@ -1269,6 +1364,8 @@ def create_app(config: APIConfig | None = None) -> FastAPI:
     # ``None`` on a community / flag-off boot — every billing route 404s then, and the
     # ``stripe`` SDK is never imported (M4 ships dark until live keys).
     app.state.stripe_gateway = build_stripe_gateway(config)
+    # R9-284 T9: built by the lifespan on cloud (start_account_erasures); ``None`` until then.
+    app.state.account_erase_runner = None
     # Spec M4 (T3a): the webhook event router (T3b's lifecycle handlers). Cheap + SDK-free.
     app.state.webhook_dispatcher = build_event_dispatcher()
     # Spec M4 (T3b): the webhook's cross-tenant READ-ONLY resolution engine — a factory-time
@@ -1303,6 +1400,8 @@ def create_app(config: APIConfig | None = None) -> FastAPI:
     # (chat/agentic long-op admission; imagegen/voice bounded slots).
     _cloud = config.edition is Edition.cloud
     app.state.max_concurrent_long_ops = config.max_concurrent_long_ops_per_user if _cloud else 0
+    # R9-318: the instance every long-op slot is stamped with, for the next boot's sweep.
+    app.state.long_op_instance = config.instance_id
     app.state.max_concurrent_bounded_ops = (
         config.max_concurrent_bounded_ops_per_user if _cloud else 0
     )
@@ -1338,6 +1437,7 @@ def create_app(config: APIConfig | None = None) -> FastAPI:
     # T11 runs, T12 me/health, T13 tools). Kept as an explicit include list so
     # the surface is visible in one place.
     _register_routers(app)
+    mount_mcp_server(app, config)
 
     return app
 
@@ -1413,6 +1513,7 @@ def _build_rate_limiter(config: APIConfig, rls_engine: Engine | None) -> RateLim
         "messages": config.rate_limit_messages,
         "runs": config.rate_limit_runs,
         "author": config.rate_limit_author,
+        SAVE_RATE_LIMIT_KEY: config.rate_limit_messages,
     }
     store: RateLimitStore
     if config.rate_limit_backend == "postgres" and rls_engine is not None:
@@ -1426,9 +1527,12 @@ def _register_routers(app: FastAPI) -> None:
     """Include all route modules. Extended task-by-task in Phase 5."""
     app.include_router(personas.router)
     app.include_router(conversations.router)
+    app.include_router(initiative_hold.router)  # D-ORCH-11-18-u: "fine to bring this up"
     app.include_router(calls.router)  # spec V9: voice-call history
     app.include_router(runs.router)
     app.include_router(me.router)
+    app.include_router(account_erase.router)  # R9-284 T9: POST /v1/me/erase (cloud only)
+    app.include_router(clerk_webhook.router)  # R9-284 T9: Clerk user.deleted (cloud only)
     app.include_router(health.router)
     app.include_router(tools.router)
     app.include_router(documents.router)

@@ -386,3 +386,102 @@ def test_the_worker_root_meters_the_title_backend_and_passes_a_credits_policy() 
 
     assert metered == [True], "the title backend is not metered; its usage cannot be billed"
     assert policies == [True], "the title handler is registered without a credits policy"
+
+
+def test_the_repository_reads_only_the_messages_still_in_force(tmp_path: Path) -> None:
+    """R9-317: an edited first message is re-titled from its NEW wording.
+
+    Editing supersedes the old user message and its reply (the rows stay, marked).
+    The title job must read the transcript the user now sees, or an edit re-title
+    would be anchored on the very wording the user replaced.
+    """
+    from datetime import UTC, datetime, timedelta
+
+    from persona_api.db.community import (
+        create_community_schema,
+        ensure_owner,
+        make_community_engine,
+    )
+    from persona_api.db.models import conversations, messages, personas
+    from persona_api.jobs.handlers.title_refresh import PgTitleRepository
+    from sqlalchemy import insert
+
+    engine = make_community_engine(tmp_path / "t.db")
+    create_community_schema(engine)
+    ensure_owner(engine, owner_id="u1", email="u1@example.com")
+    start = datetime(2026, 12, 8, tzinfo=UTC)
+    with engine.begin() as conn:
+        conn.execute(insert(personas).values(id="p1", owner_id="u1", yaml="name: A"))
+        conn.execute(insert(conversations).values(id="c1", owner_id="u1", persona_id="p1"))
+        for i, (role, content, superseded) in enumerate(
+            [
+                ("user", "old wording", True),
+                ("assistant", "old reply", True),
+                ("user", "new wording", False),
+                ("assistant", "new reply", False),
+            ]
+        ):
+            conn.execute(
+                insert(messages).values(
+                    id=f"m{i}",
+                    conversation_id="c1",
+                    role=role,
+                    content=content,
+                    created_at=start + timedelta(seconds=i),
+                    superseded_at=start + timedelta(minutes=5) if superseded else None,
+                )
+            )
+
+    with engine.begin() as conn:
+        data = PgTitleRepository().read(conn, conversation_id="c1")
+
+    assert data is not None
+    assert data.transcript == (("user", "new wording"), ("assistant", "new reply"))
+
+
+# ----- PR #73 review M1: an untitled conversation never stays untitled on a bad gen ---
+
+
+def test_an_unusable_generation_names_an_untitled_conversation_from_its_first_words() -> None:
+    """With no instant title, the first exchange's job is the only early chance.
+
+    A rejected generation on an UNTITLED conversation writes the first words of the
+    first in-force user message (the fallback the removed first-turn path had), so a
+    single-exchange chat is not left untitled until a fourth message.
+    """
+    data = TitleRefreshData(
+        title="",
+        transcript=(
+            ("assistant", "Hi, I noticed your lease ends soon."),
+            ("user", "please help me understand my Norwegian lease agreement today"),
+            ("assistant", "Of course."),
+        ),
+    )
+    repo = _Repo(data)
+    channel = _Channel()
+    handler = TitleRefreshHandler(
+        generator=_generator(_ECHO),
+        repository=repo,
+        event_channel=channel,  # type: ignore[arg-type]
+    )
+    _run(handler)
+
+    assert repo.writes == [("conv_1", "please help me understand my Norwegian")]
+    assert len(channel.published) == 1
+
+
+def test_the_fallback_never_overwrites_a_title() -> None:
+    repo = _Repo(_data(title="A perfectly good title"))
+    handler = TitleRefreshHandler(generator=_generator("   "), repository=repo)
+    _run(handler)
+    assert repo.writes == []
+
+
+def test_no_user_words_means_no_fallback() -> None:
+    # An originated conversation with only the persona's message: nothing of the
+    # user's to name it by, so it stays untitled for a later job.
+    data = TitleRefreshData(title="", transcript=(("assistant", "Your report is ready."),))
+    repo = _Repo(data)
+    handler = TitleRefreshHandler(generator=_generator(_ECHO), repository=repo)
+    _run(handler)
+    assert repo.writes == []

@@ -41,26 +41,44 @@ from sqlalchemy import (
     Text,
     delete,
     func,
+    or_,
     select,
     text,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, insert
+from sqlalchemy.exc import IntegrityError, OperationalError
 
+from persona.errors import ChainConflictError, ForgottenEvidenceError, MemoryOwnerMissingError
 from persona.logging import get_logger
-from persona.schema.chunks import ChunkProvenance, PersonaChunk, WriteSource
+from persona.schema.chunks import (
+    ChunkProvenance,
+    PersonaChunk,
+    WriteSource,
+    verify_content_hash,
+)
+from persona.stores.guarded import check_requires_kinds
+from persona.stores.orphans import OrphanSweep, role_sees_every_tenant
+from persona.stores.versioning import can_be_superseded
 
 if TYPE_CHECKING:
-    from sqlalchemy import Engine
+    from collections.abc import Collection, Mapping, Sequence
+
+    from sqlalchemy import Connection, Engine
 
     from persona.stores.embedder import Embedder
 
 _log = get_logger("stores.postgres")
 
-__all__ = ["EMBEDDING_DIM", "PostgresBackend"]
+__all__ = ["CHAIN_HEAD_INDEX", "EMBEDDING_DIM", "PostgresBackend"]
 
 # bge-small-en-v1.5. Must match the api migration's vector(384). A contract
 # test (T07) asserts both ends agree.
 EMBEDDING_DIM: int = 384
+
+# The partial unique index that allows one current version per chain (R9-205). Named here
+# because ``upsert`` has to recognise it; the api owns the DDL, and a contract test asserts
+# that this is the name the api declares.
+CHAIN_HEAD_INDEX: str = "uq_memory_chain_head"
 
 # This module's OWN minimal view of memory_chunks (core cannot import the api
 # schema). Column names/types mirror persona_api.db.models.memory_chunks; the
@@ -92,6 +110,18 @@ _memory_chunks = Table(
     Column("pinned", Boolean, nullable=False, server_default=text("false")),
     Column("member_ids", ARRAY(Text)),
 )
+
+# Every column but the vectors, for a read that never looks at one (R9-208). Chosen by type,
+# so a second vector column added to the view above is left out here without a second edit.
+_ALL_COLUMNS = tuple(_memory_chunks.c)
+_COLUMNS_WITHOUT_VECTORS = tuple(c for c in _ALL_COLUMNS if not isinstance(c.type, Vector))
+
+
+#: How the guard in migration 062 identifies itself.
+_FOREIGN_KEY_VIOLATION = "23503"
+#: Postgres broke a lock cycle by failing this transaction. Nothing of it landed.
+_DEADLOCK_DETECTED = "40P01"
+_OWNER_GUARD_PREFIX = "memory_chunks_owner_guard:"
 
 
 class PostgresBackend:
@@ -130,10 +160,95 @@ class PostgresBackend:
         persona_id: str,
         store_kind: str,
         chunks: list[PersonaChunk],
+        supersedes: Mapping[str, tuple[int, str]] | None = None,
+        requires: Sequence[str] = (),
+        requires_kinds: Sequence[str] = (),
     ) -> None:
-        if not chunks:
+        """Write ``chunks`` in one transaction, after checking what the write read (R9-271).
+
+        Inside that transaction, in this order: the cited evidence is locked ``FOR KEY SHARE``,
+        so a forget deleting it waits for this to commit and then finds what it wrote; the
+        superseded versions are locked ``FOR UPDATE`` and compared with what the write read;
+        their links move, and only their links (the prior head's text is never sent or embedded
+        again); then the new rows. Each lock is taken in id order, which every delete of memory
+        rows also uses, so two of these cannot wait on each other in a circle. Embedding happens
+        before the transaction, so no lock is held while a model runs.
+        """
+        if not chunks and not supersedes:
             return
-        embeddings = self._embedder.encode([c.text for c in chunks])
+        check_requires_kinds(requires, requires_kinds)
+        rows = self._embedded_rows(persona_id, store_kind, chunks)
+        # INSERT ... ON CONFLICT (id) DO UPDATE: upsert by chunk id, matching
+        # ChromaBackend.upsert's replace-on-same-id semantics.
+        stmt = insert(_memory_chunks)
+        update_cols = {c.name: stmt.excluded[c.name] for c in _memory_chunks.c if c.name != "id"}
+        stmt = stmt.on_conflict_do_update(index_elements=["id"], set_=update_cols)
+        try:
+            with self._engine.begin() as conn:
+                if requires:
+                    _lock_evidence(conn, persona_id, store_kind, requires, requires_kinds)
+                if supersedes:
+                    _move_links(conn, persona_id, store_kind, supersedes)
+                if rows:
+                    conn.execute(stmt, rows)
+        except IntegrityError as exc:
+            if _is_owner_guard_refusal(exc):
+                raise MemoryOwnerMissingError(
+                    "the persona or conversation this memory belongs to no longer exists",
+                    context={"store_kind": store_kind},
+                ) from None
+            if not _is_chain_head_conflict(exc):
+                raise
+            # The whole statement list rolled back, so nothing landed.
+            raise _chain_conflict(persona_id, store_kind) from None
+        except OperationalError as exc:
+            if not _is_deadlock(exc):
+                raise
+            # Rolled back whole. The store reads again and retries, as for any conflict.
+            raise _chain_conflict(persona_id, store_kind) from None
+
+    def insert_once(self, *, persona_id: str, store_kind: str, chunks: list[PersonaChunk]) -> bool:
+        """Insert ``chunks`` in one transaction, unless the first one's id is already stored.
+
+        The first chunk is the claim. When its id exists nothing is written and the answer is
+        ``False``; a second caller racing the first waits on that id and gets the same answer.
+        Nothing is ever overwritten, which is the difference from :meth:`upsert`.
+        """
+        if not chunks:
+            return False
+        rows = self._embedded_rows(persona_id, store_kind, chunks)
+        # The returned row says who won. ``rowcount`` cannot: SQLAlchemy closes the cursor of an
+        # insert, and psycopg then answers -1.
+        claim = (
+            insert(_memory_chunks)
+            .on_conflict_do_nothing(index_elements=["id"])
+            .returning(_memory_chunks.c.id)
+        )
+        try:
+            with self._engine.begin() as conn:
+                if conn.execute(claim, rows[0]).first() is None:
+                    return False
+                if rows[1:]:
+                    # No conflict clause: a clash fails and takes the claim back with it, so
+                    # the caller is never told "stored" about a chunk that was skipped.
+                    conn.execute(insert(_memory_chunks), rows[1:])
+        except IntegrityError as exc:
+            if _is_owner_guard_refusal(exc):
+                raise MemoryOwnerMissingError(
+                    "the persona or conversation this memory belongs to no longer exists",
+                    context={"store_kind": store_kind},
+                ) from None
+            raise
+        return True
+
+    def _embedded_rows(
+        self, persona_id: str, store_kind: str, chunks: list[PersonaChunk]
+    ) -> list[dict[str, Any]]:
+        """The rows for ``chunks``, embedded. Called before the transaction, so no lock waits."""
+        # Before the embedder: a stale chunk must not be paid for, and must not land (R9-210).
+        for chunk in chunks:
+            verify_content_hash(chunk)
+        embeddings = self._embedder.encode([c.text for c in chunks]) if chunks else []
         rows: list[dict[str, Any]] = []
         for chunk, embedding in zip(chunks, embeddings, strict=True):
             if len(embedding) != EMBEDDING_DIM:
@@ -143,13 +258,7 @@ class PostgresBackend:
                 )
                 raise ValueError(msg)
             rows.append(self._chunk_to_row(persona_id, store_kind, chunk, embedding))
-        # INSERT ... ON CONFLICT (id) DO UPDATE — upsert by chunk id, matching
-        # ChromaBackend.upsert's replace-on-same-id semantics.
-        stmt = insert(_memory_chunks)
-        update_cols = {c.name: stmt.excluded[c.name] for c in _memory_chunks.c if c.name != "id"}
-        stmt = stmt.on_conflict_do_update(index_elements=["id"], set_=update_cols)
-        with self._engine.begin() as conn:
-            conn.execute(stmt, rows)
+        return rows
 
     def reinforce(
         self,
@@ -232,6 +341,7 @@ class PostgresBackend:
         persona_id: str,
         store_kind: str,
         links: dict[str, str | None],
+        versions: dict[str, int] | None = None,
     ) -> None:
         """Repair primitive (Spec K13, D-K13-6): rewrite ``superseded_by``, nothing else.
 
@@ -239,23 +349,124 @@ class PostgresBackend:
         The embedding, the text and the metadata are never touched, so no embedder is needed
         and the stored vector cannot drift; ``content_hash`` excludes provenance, so chunk
         identity is stable too. Unknown ids match zero rows, which is the intended no-op.
+        ``versions`` renumbers provenance in the same transaction (R9-205).
         """
-        if not links:
+        if not links and not versions:
             return
+        with self._engine.begin() as conn:
+            self._relink_in(conn, persona_id, store_kind, links, versions or {})
+
+    def _relink_in(
+        self,
+        conn: Connection,
+        persona_id: str,
+        store_kind: str,
+        links: dict[str, str | None],
+        versions: dict[str, int],
+    ) -> None:
+        """Move version pointers inside the caller's transaction."""
         by_target: dict[str | None, list[str]] = {}
         for chunk_id, target in links.items():
             by_target.setdefault(target, []).append(chunk_id)
-        with self._engine.begin() as conn:
-            for target, ids in by_target.items():
-                conn.execute(
-                    _memory_chunks.update()
+        for target, ids in by_target.items():
+            conn.execute(
+                _memory_chunks.update()
+                .where(
+                    _memory_chunks.c.persona_id == persona_id,
+                    _memory_chunks.c.kind == store_kind,
+                    _memory_chunks.c.id.in_(ids),
+                )
+                .values(superseded_by=target)
+            )
+        for chunk_id, version in versions.items():
+            conn.execute(
+                _memory_chunks.update()
+                .where(
+                    _memory_chunks.c.persona_id == persona_id,
+                    _memory_chunks.c.kind == store_kind,
+                    _memory_chunks.c.id == chunk_id,
+                )
+                .values(version=version)
+            )
+
+    def excise_versions(
+        self,
+        *,
+        persona_id: str,
+        store_kind: str,
+        logical_id: str,
+        expected: dict[str, tuple[int, str | None]],
+        doomed_ids: list[str],
+        links: dict[str, str | None],
+        versions: dict[str, int],
+    ) -> None:
+        """Delete these versions and close the chain, in one transaction (R9-209).
+
+        The chain is locked and compared with ``expected`` first, so a plan made from a read
+        another writer has moved past never lands; the lock holds a writer updating any of
+        these rows until this commits. Then the delete, because a doomed head has to lose its
+        NULL before a survivor gains one, or the head index would see two for a statement.
+        """
+        if not doomed_ids and not links and not versions:
+            return
+        try:
+            with self._engine.begin() as conn:
+                found = conn.execute(
+                    select(
+                        _memory_chunks.c.id,
+                        _memory_chunks.c.version,
+                        _memory_chunks.c.superseded_by,
+                    )
                     .where(
                         _memory_chunks.c.persona_id == persona_id,
                         _memory_chunks.c.kind == store_kind,
-                        _memory_chunks.c.id.in_(ids),
+                        _memory_chunks.c.logical_id == logical_id,
                     )
-                    .values(superseded_by=target)
+                    .order_by(_memory_chunks.c.id)
+                    .with_for_update()
+                ).all()
+                if {str(i): (int(v), s) for i, v, s in found} != expected:
+                    raise _chain_conflict(persona_id, store_kind)
+                conn.execute(
+                    delete(_memory_chunks).where(
+                        _memory_chunks.c.persona_id == persona_id,
+                        _memory_chunks.c.kind == store_kind,
+                        _memory_chunks.c.id.in_(doomed_ids),
+                    )
                 )
+                self._relink_in(conn, persona_id, store_kind, links, versions)
+        except IntegrityError as exc:
+            if not _is_chain_head_conflict(exc):
+                raise
+            # A plan made from a read another writer has since moved past. Rolled back whole.
+            raise _chain_conflict(persona_id, store_kind) from None
+
+    def persona_ids(self, store_kinds: tuple[str, ...]) -> list[str]:
+        """Every persona with rows of these kinds, for an operator's sweep (R9-211).
+
+        On this transport and not the protocol: the sweep needs the whole database in one
+        place, which is what a Chroma folder per deployment is not.
+        """
+        stmt = (
+            select(_memory_chunks.c.persona_id)
+            .where(_memory_chunks.c.kind.in_(store_kinds))
+            .distinct()
+            .order_by(_memory_chunks.c.persona_id)
+        )
+        with self._engine.connect() as conn:
+            return [str(row) for row in conn.execute(stmt).scalars().all()]
+
+    def orphan_sweep(self) -> OrphanSweep:
+        """The sweep for rows whose owner is gone, on this database (R9-284)."""
+        return OrphanSweep(self._engine)
+
+    def sees_every_tenant(self) -> bool:
+        """Whether this connection's role can read past row level security.
+
+        A sweep as ``persona_app`` reads zero rows and would report a healthy database, which
+        is the worst possible answer from a check run during a restore.
+        """
+        return role_sees_every_tenant(self._engine)
 
     def delete_persona(self, persona_id: str, store_kind: str) -> None:
         stmt = delete(_memory_chunks).where(
@@ -272,15 +483,27 @@ class PostgresBackend:
         store_kind: str,
         ids: list[str],
     ) -> None:
+        """Delete the listed rows, locking them first in id order (R9-271).
+
+        The lock goes first, and in the order a guarded write locks its evidence, so a forget
+        and a write citing several of the same rows queue behind each other instead of each
+        holding half and waiting for the other.
+        """
         if not ids:
             return
-        stmt = delete(_memory_chunks).where(
+        where = (
             _memory_chunks.c.persona_id == persona_id,
             _memory_chunks.c.kind == store_kind,
             _memory_chunks.c.id.in_(ids),
         )
         with self._engine.begin() as conn:
-            conn.execute(stmt)
+            conn.execute(
+                select(_memory_chunks.c.id)
+                .where(*where)
+                .order_by(_memory_chunks.c.id)
+                .with_for_update()
+            )
+            conn.execute(delete(_memory_chunks).where(*where))
 
     def delete_by_id_prefix(self, *, persona_id: str, store_kind: str, prefix: str) -> None:
         """Delete every chunk of ``(persona_id, store_kind)`` whose id starts with ``prefix``.
@@ -305,8 +528,16 @@ class PostgresBackend:
         *,
         persona_id: str,
         store_kind: str,
+        include_embeddings: bool = True,
     ) -> list[PersonaChunk]:
-        stmt = select(_memory_chunks).where(
+        """Every row of the kind, all versions.
+
+        ``include_embeddings=False`` leaves the vector column out of the SELECT (R9-208). The
+        rows come back without it, and :meth:`_row_to_chunk` never read it, so the chunks are
+        the same; on 3,000 rows the read is 7 ms instead of 216 ms.
+        """
+        columns = _ALL_COLUMNS if include_embeddings else _COLUMNS_WITHOUT_VECTORS
+        stmt = select(*columns).where(
             _memory_chunks.c.persona_id == persona_id,
             _memory_chunks.c.kind == store_kind,
         )
@@ -398,6 +629,38 @@ class PostgresBackend:
                 _memory_chunks.c.persona_id == persona_id,
                 _memory_chunks.c.kind == store_kind,
                 _memory_chunks.c.superseded_by.is_(None),
+            )
+            .order_by(_memory_chunks.c.created_at.desc(), _memory_chunks.c.id.desc())
+            .limit(limit)
+        )
+        with self._engine.connect() as conn:
+            rows = conn.execute(stmt).mappings().all()
+        return [self._row_to_chunk(dict(r), distance=None) for r in rows]
+
+    def recent_by_source(
+        self,
+        *,
+        persona_id: str,
+        store_kind: str,
+        sources: Collection[str],
+        exclude: bool,
+        limit: int,
+    ) -> list[PersonaChunk]:
+        """:meth:`recent`, only from ``sources`` or (``exclude``) from anything but them.
+
+        The filter is on ``metadata["source"]``; a chunk without one is not from ``sources``.
+        """
+        if limit <= 0:
+            return []
+        source = _memory_chunks.c.metadata["source"].astext
+        wanted = or_(source.is_(None), source.not_in(sources)) if exclude else source.in_(sources)
+        stmt = (
+            select(*_COLUMNS_WITHOUT_VECTORS)
+            .where(
+                _memory_chunks.c.persona_id == persona_id,
+                _memory_chunks.c.kind == store_kind,
+                _memory_chunks.c.superseded_by.is_(None),
+                wanted,
             )
             .order_by(_memory_chunks.c.created_at.desc(), _memory_chunks.c.id.desc())
             .limit(limit)
@@ -505,6 +768,137 @@ class PostgresBackend:
             pinned=bool(row.get("pinned") or False),
             member_ids=tuple(member_ids) if member_ids else (),
         )
+
+
+def _chain_conflict(persona_id: str, store_kind: str) -> ChainConflictError:
+    """The domain error for a head index violation, with the driver's error left behind.
+
+    Raised ``from None`` on purpose (round 2 review, LOW-4). The driver's error quotes the
+    statement's parameters, which are the rows being written, so chaining it would put a
+    person's memory into any log that prints the traceback, and the core refresh does. The
+    constraint name is all a reader needs, and it is in the context.
+    """
+    msg = "another writer landed on this version chain first"
+    return ChainConflictError(
+        msg,
+        context={"persona_id": persona_id, "store": store_kind, "constraint": CHAIN_HEAD_INDEX},
+    )
+
+
+def _lock_evidence(
+    conn: Connection,
+    persona_id: str,
+    store_kind: str,
+    requires: Sequence[str],
+    requires_kinds: Sequence[str],
+) -> None:
+    """Lock the cited rows ``FOR KEY SHARE`` in id order, and refuse if any is gone (R9-271).
+
+    ``FOR KEY SHARE`` is what a foreign key check takes: it holds off a DELETE of the row until
+    this transaction ends, and lets ``reinforce`` and ``set_bands`` through, since they only
+    update columns that are not the key.
+    """
+    wanted = sorted(set(requires))
+    found = set(
+        conn.execute(
+            select(_memory_chunks.c.id)
+            .where(
+                _memory_chunks.c.persona_id == persona_id,
+                _memory_chunks.c.kind.in_(list(requires_kinds)),
+                _memory_chunks.c.id.in_(wanted),
+            )
+            .order_by(_memory_chunks.c.id)
+            .with_for_update(read=True, key_share=True)
+        )
+        .scalars()
+        .all()
+    )
+    missing = len(set(wanted) - found)
+    if missing:
+        raise ForgottenEvidenceError(
+            "the evidence this memory was built from has been forgotten",
+            context={"persona_id": persona_id, "store": store_kind, "missing": str(missing)},
+        )
+
+
+def _move_links(
+    conn: Connection,
+    persona_id: str,
+    store_kind: str,
+    supersedes: Mapping[str, tuple[int, str]],
+) -> None:
+    """Compare-and-set each superseded version's link, under its row lock (R9-271).
+
+    Each version must still be there, current (or retired and now revived), and at the number the
+    writer read. A forget that deleted it, or renumbered it while closing up a chain, makes the
+    write stale, and a stale write raises rather than landing a copy of a row the person asked to
+    be rid of.
+    """
+    priors = sorted(supersedes)
+    found = {
+        str(chunk_id): (version, superseded_by)
+        for chunk_id, version, superseded_by in conn.execute(
+            select(
+                _memory_chunks.c.id,
+                _memory_chunks.c.version,
+                _memory_chunks.c.superseded_by,
+            )
+            .where(
+                _memory_chunks.c.persona_id == persona_id,
+                _memory_chunks.c.kind == store_kind,
+                _memory_chunks.c.id.in_(priors),
+            )
+            .order_by(_memory_chunks.c.id)
+            .with_for_update()
+        ).all()
+    }
+    for prior in priors:
+        version, new_id = supersedes[prior]
+        stored = found.get(prior)
+        if (
+            stored is None
+            or stored[0] != version
+            or not can_be_superseded(prior, stored[1], new_id)
+        ):
+            raise _chain_conflict(persona_id, store_kind)
+    # The lock above is what makes the comparison exact. The UPDATE says the same thing again and
+    # counts what it moved, so the move stays right if that lock were ever lost (PR #39 review).
+    for prior in priors:
+        moved = conn.execute(
+            _memory_chunks.update()
+            .where(
+                _memory_chunks.c.persona_id == persona_id,
+                _memory_chunks.c.kind == store_kind,
+                _memory_chunks.c.id == prior,
+                _memory_chunks.c.version == supersedes[prior][0],
+                _memory_chunks.c.superseded_by.is_(None)
+                if found[prior][1] is None
+                else _memory_chunks.c.superseded_by == found[prior][1],
+            )
+            .values(superseded_by=supersedes[prior][1])
+        )
+        if moved.rowcount != 1:
+            raise _chain_conflict(persona_id, store_kind)
+
+
+def _is_deadlock(exc: OperationalError) -> bool:
+    """Whether Postgres failed this transaction to break a lock cycle."""
+    return getattr(exc.orig, "sqlstate", None) == _DEADLOCK_DETECTED
+
+
+def _is_owner_guard_refusal(exc: IntegrityError) -> bool:
+    """Whether migration 062's trigger refused this write: its error code and its own words."""
+    orig = exc.orig
+    if getattr(orig, "sqlstate", None) != _FOREIGN_KEY_VIOLATION:
+        return False
+    message = getattr(getattr(orig, "diag", None), "message_primary", None)
+    return isinstance(message, str) and message.startswith(_OWNER_GUARD_PREFIX)
+
+
+def _is_chain_head_conflict(exc: IntegrityError) -> bool:
+    """Whether this violation is the head index and not some other constraint on the table."""
+    diag = getattr(exc.orig, "diag", None)
+    return getattr(diag, "constraint_name", None) == CHAIN_HEAD_INDEX
 
 
 def _as_utc(value: datetime) -> datetime:

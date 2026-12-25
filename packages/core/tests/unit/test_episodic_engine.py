@@ -19,6 +19,7 @@ Postgres integration suite):
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping, Sequence  # noqa: TC003 - fake signature
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -28,7 +29,12 @@ from persona.graph.models import NodeKind
 from persona.graph.protocol import UpdateIntent
 from persona.schema.chunks import ChunkProvenance, PersonaChunk, WriteSource, mint_chunk_id
 from persona.schema.conversation import ORIGINATED_METADATA_KEY
+from persona.stores.connector_chunks import (
+    CLAUDE_CONNECTOR_CHUNK_SOURCE,
+    recent_summarisable,
+)
 from persona.stores.engine import EpisodicConsolidationEngine, _episode_label
+from persona.stores.guarded import guarded_batch
 from persona.stores.lifecycle import EpisodicSettings
 from persona.stores.pyramid import EpisodicPyramid
 from persona.stores.summarizer import StubSummarizer, assemble_summarizer_input
@@ -51,13 +57,39 @@ class _SpyBackend:
         self.rows: dict[tuple[str, str], dict[str, PersonaChunk]] = {}
         self.touches: list[tuple[str, str]] = []
 
-    def upsert(self, *, persona_id: str, store_kind: str, chunks: list[PersonaChunk]) -> None:
+    def upsert(
+        self,
+        *,
+        persona_id: str,
+        store_kind: str,
+        chunks: list[PersonaChunk],
+        supersedes: Mapping[str, tuple[int, str]] | None = None,
+        requires: Sequence[str] = (),
+        requires_kinds: Sequence[str] = (),
+    ) -> None:
+        chunks = guarded_batch(
+            lambda kind, ids: [
+                c for i, c in self.rows.get((persona_id, kind), {}).items() if i in ids
+            ],
+            persona_id=persona_id,
+            store_kind=store_kind,
+            chunks=chunks,
+            supersedes=supersedes,
+            requires=requires,
+            requires_kinds=requires_kinds,
+        )
         self.touches.append(("upsert", store_kind))
         bucket = self.rows.setdefault((persona_id, store_kind), {})
         for c in chunks:
             bucket[c.id] = c
 
-    def get_all(self, *, persona_id: str, store_kind: str) -> list[PersonaChunk]:
+    def get_all(
+        self,
+        *,
+        persona_id: str,
+        store_kind: str,
+        include_embeddings: bool = True,  # noqa: ARG002 - R9-208, a fake holds no vectors
+    ) -> list[PersonaChunk]:
         self.touches.append(("get_all", store_kind))
         return list(self.rows.get((persona_id, store_kind), {}).values())
 
@@ -478,3 +510,82 @@ def test_a_mixed_window_with_any_durable_chunk_still_graduates() -> None:
     assert report.candidates_emitted == 1
     assert report.candidates_excluded_transient == 0
     assert len(graph.candidates) == 1
+
+
+# --- R9-325: a consolidation entry names the conversations its window came from ---------
+
+
+def _seed_window(backend: _SpyBackend, *stamps: str | None) -> None:
+    """One closed window (3h ago, a minute apart), a chunk per stamp (``None``: legacy)."""
+    for i, stamp in enumerate(stamps):
+        metadata = {"conversation_id": stamp} if stamp is not None else {}
+        backend.seed_raw("p1", _chunk(hours_ago=3.0 - i / 60, metadata=metadata))
+
+
+def _the_candidate(backend: _SpyBackend) -> Any:  # noqa: ANN401
+    engine, _, graph = _engine(backend)
+    asyncio.run(engine.run("u1", "p1", now=_NOW))
+    ((_, candidate),) = graph.candidates
+    return candidate
+
+
+def test_the_candidate_names_every_conversation_its_window_came_from() -> None:
+    """Forgetting any of them removes the gist, so the graph entry made from it must go too."""
+    backend = _SpyBackend()
+    _seed_window(backend, "conv-d", "conv-c", "conv-d", None)
+
+    assert _the_candidate(backend).provenance.conversation_ids == ("conv-c", "conv-d")
+
+
+def test_a_window_of_unstamped_chunks_names_no_conversation() -> None:
+    """A legacy chunk carries no conversation id, and the engine does not guess one."""
+    backend = _SpyBackend()
+    _seed_window(backend, None, None)
+
+    candidate = _the_candidate(backend)
+    assert candidate.provenance.conversation_ids is None
+    assert candidate.provenance.interaction_id is None, "a window is not one interaction"
+
+
+# --- turns from the Claude connector are never paid for --------------------------
+
+
+def _connector_chunk(hours_ago: float) -> PersonaChunk:
+    return _chunk(
+        hours_ago=hours_ago,
+        text="USER: CONNECTOR\nASSISTANT: noted",
+        metadata={"source": CLAUDE_CONNECTOR_CHUNK_SOURCE},
+    )
+
+
+def test_connector_turns_never_reach_the_summarizer() -> None:
+    """Alone they form no window; between normal turns only the normal ones are summarised."""
+    backend = _SpyBackend()
+    for hours in (3.05, 2.95, 2.85):
+        backend.seed_raw("p1", _connector_chunk(hours))
+    summarizer = _RecordingSummarizer()
+    engine, pyramid, graph = _engine(backend, summarizer=summarizer)
+
+    report = asyncio.run(engine.run("u1", "p1", now=_NOW))
+    assert report.chunks_considered == 0
+    assert summarizer.contents == []
+
+    _seed_two_sessions(backend)
+    report = asyncio.run(engine.run("u1", "p1", now=_NOW))
+    assert report.gists_written == 2  # noqa: PLR2004
+    assert not any("CONNECTOR" in content for content in summarizer.contents)
+    members = {m for g in pyramid.gists("p1") for m in g.member_ids}
+    assert len(members) == 5  # noqa: PLR2004 - the five normal turns, no connector turn
+    assert len(graph.candidates) == 2  # noqa: PLR2004
+
+
+def test_a_backend_without_the_source_filter_is_read_once_and_bounded() -> None:
+    backend = _SpyBackend()
+    normal = _chunk(hours_ago=5)
+    backend.seed_raw("p1", normal)
+    for n in range(3):
+        backend.seed_raw("p1", _connector_chunk(1 + n))
+
+    found = recent_summarisable(backend, persona_id="p1", limit=4)  # type: ignore[arg-type]
+    assert [c.id for c in found] == [normal.id]
+    assert backend.touches == [("recent", "episodic")]

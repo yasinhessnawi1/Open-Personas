@@ -107,9 +107,10 @@ export interface paths {
      * @description Recommend a ranked tool subset for a persona description (spec 26 T09).
      *
      *     Authoring-time assist: given the natural-language description, a single
-     *     mid-tier call (D-26-2) returns up to 10 catalog-valid tool recommendations,
+     *     authoring-tier call returns up to 10 catalog-valid tool recommendations,
      *     highest-confidence first. Reuses the description-only ``AuthorPersonaRequest``
-     *     body. Deducts the flat authoring credit (a mid-tier LLM call).
+     *     body. Runs on the caller's plan and charges as :func:`_run_recommender` says
+     *     (R9-339).
      */
     post: operations["recommend_tools_v1_personas_recommend_tools_post"];
     delete?: never;
@@ -131,10 +132,10 @@ export interface paths {
      * Recommend Capabilities
      * @description Recommend a unified, provider-tagged capability set (spec 27 T10).
      *
-     *     The D-26-10 generalisation of ``/recommend-tools``: one mid-tier call ranks
-     *     built-in tools, skills, and MCP servers together (each tagged with its
-     *     provider), capped at the combined maximum (D-27-13). Deducts the same flat
-     *     authoring credit (a mid-tier LLM call).
+     *     The D-26-10 generalisation of ``/recommend-tools``: one authoring-tier call
+     *     ranks built-in tools, skills, and MCP servers together (each tagged with its
+     *     provider), capped at the combined maximum (D-27-13). Plan and charge exactly as
+     *     ``/recommend-tools`` (R9-339).
      */
     post: operations["recommend_capabilities_v1_personas_recommend_capabilities_post"];
     delete?: never;
@@ -186,7 +187,12 @@ export interface paths {
     post?: never;
     /**
      * Delete Persona
-     * @description Delete a persona + all its conversations and memory (cascade).
+     * @description Erase a persona (R9-284, D-R9-284-erase): gone at once, erased by a resumable job.
+     *
+     *     Claimed in the ledger, fenced and its row deleted before this answers (see
+     *     :mod:`persona_api.services.erasure_start`); its live turns and runs are cancelled; then its
+     *     memory, files and remaining rows are erased by the ``persona_erase`` job, or in the
+     *     background where this process runs no worker for it.
      */
     delete: operations["delete_persona_v1_personas__persona_id__delete"];
     options?: never;
@@ -194,6 +200,13 @@ export interface paths {
     /**
      * Update Persona
      * @description Replace a persona's YAML (re-validated) and re-index its memory.
+     *
+     *     R9-359: with ``expected_updated_at`` (the ``updated_at`` the editor loaded), a save over
+     *     a persona changed elsewhere since answers 409 ``persona_changed_elsewhere`` and writes
+     *     nothing. The response is the version this save wrote (its YAML and its ``updated_at``),
+     *     taken inside the save's locked transaction, never a later read: a tool granted in chat
+     *     after the save would otherwise hand the editor the grant's stamp with a document that
+     *     has no grant. The editor's next save sends this ``updated_at``.
      */
     patch: operations["update_persona_v1_personas__persona_id__patch"];
     trace?: never;
@@ -238,6 +251,33 @@ export interface paths {
      *     for the new ``avatar_url``. 404 for a missing/foreign persona.
      */
     post: operations["regenerate_avatar_v1_personas__persona_id__avatar_regenerate_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/personas/{persona_id}/hologram": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Make Persona Hologram
+     * @description Make a new hologram from the persona's identity, even if it has one.
+     *
+     *     Always in the background: read the persona for ``hologram_status`` and the new
+     *     ``hologram``. 404 for a missing or foreign persona, 503 when this deployment makes none
+     *     or has no model for the caller. The user is never charged, so there is no credit check;
+     *     the limits are one design at a time per persona, the user's designs per day (429, shared
+     *     with the automatic ones) and the authoring rate limit. A hologram the owner chooses while
+     *     this is being made wins over it.
+     */
+    post: operations["make_persona_hologram_v1_personas__persona_id__hologram_post"];
     delete?: never;
     options?: never;
     head?: never;
@@ -395,11 +435,49 @@ export interface paths {
      *        ``forget_memory=true``: see :func:`chat_service.delete_conversation`'s
      *        docstring for the exact ∪ content-match cascade. A no-op when the
      *        memory backend isn't composed (community/no-DB edition) — the
-     *        conversation delete itself is unaffected either way.
+     *        conversation delete itself is unaffected either way. Durable (R9-311,
+     *        :mod:`persona_api.services.conversation_memory_forget`): with a worker here
+     *        that runs the forget job, the forget is recorded in the row delete's
+     *        transaction and retried until done; without one it runs before the row, so
+     *        a failure leaves the conversation for a retry.
+     *     5. **Knowledge-graph facts** (R9-304), with ``forget_memory=true``: in the
+     *        row delete's own transaction, before the delete: see
+     *        :mod:`persona_api.services.forget_conversation_graph`. Atomic with the
+     *        row: a failure (or a 409 while a consolidation holds the graph) leaves
+     *        the conversation, its messages and its memory in place, and the delete
+     *        can be retried. The documents (step 2) run first and are not rolled back.
+     *
+     *     A turn still streaming in this conversation is cancelled first (R9-316), the way
+     *     persona erasure cancels its live work: it ends ``cancelled``, stops calling the
+     *     model, and is not charged, like any user cancel. Without this it ran on, failed
+     *     at its write-back once the row was gone, and ended as an error.
      *
      *     404 if not the caller's conversation (RLS-scoped).
      */
     delete: operations["delete_conversation_v1_conversations__conversation_id__delete"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/conversations/{conversation_id}/forget-preview": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * Preview Conversation Forget
+     * @description How many Memory facts forgetting this conversation's memory would remove (R9-304).
+     *
+     *     For the delete dialog's "also forget" choice. A pure read: nothing is deleted. 404 if the
+     *     conversation is not the caller's. Zeros where there is no graph.
+     */
+    get: operations["preview_conversation_forget_v1_conversations__conversation_id__forget_preview_get"];
+    put?: never;
+    post?: never;
+    delete?: never;
     options?: never;
     head?: never;
     patch?: never;
@@ -603,6 +681,30 @@ export interface paths {
      *     lesson: never enqueue into a handler-less worker.
      */
     post: operations["turn_message_into_file_v1_conversations__conversation_id__messages__message_id__turn_into_file_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/conversations/{conversation_id}/initiative-hold": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * Get Initiative Hold
+     * @description Whether a disclosure keeps this conversation out of unprompted initiative.
+     */
+    get: operations["get_initiative_hold_v1_conversations__conversation_id__initiative_hold_get"];
+    /**
+     * Set Initiative Hold
+     * @description Release the conversation for initiative, or hold it back again; the new state.
+     */
+    put: operations["set_initiative_hold_v1_conversations__conversation_id__initiative_hold_put"];
+    post?: never;
     delete?: never;
     options?: never;
     head?: never;
@@ -842,6 +944,10 @@ export interface paths {
      *     Turning OFF is always allowed: a user must be able to disarm automatic spending even
      *     if their plan lapsed, since the alternative is a charge they cannot switch off.
      *
+     *     Turning ON needs ``immediate_start_consent: true`` (422 otherwise, D-OWNER-12-10-b
+     *     ruling 7): the request for an immediate start is stored with the time it arrived here,
+     *     and every top-up invoice carries it.
+     *
      *     409 when the caller's plan does not offer it; 404 when billing is disabled.
      */
     patch: operations["set_auto_topup_v1_me_billing_auto_topup_patch"];
@@ -961,6 +1067,33 @@ export interface paths {
      *     tier-resolved default). Scoped to the caller's own row — never another user's.
      */
     patch: operations["update_profile_v1_me_profile_patch"];
+    trace?: never;
+  };
+  "/v1/me/sensitive-data-consent": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    /**
+     * Set Sensitive Data Consent
+     * @description Record the caller's answer to the sensitive-data question (D-OWNER-12-10-b, ruling 8).
+     *
+     *     Before the first message the web explains what sensitive data is (GDPR Article 9), why
+     *     personas process it and how to delete it, and asks: agree, or not now. This stores the
+     *     answer with the server's time and the id of the wording shown, and returns the profile.
+     *     The same call changes the answer later from Settings, so withdrawing is as easy as
+     *     giving (Article 7(3)). Nothing else reads it to gate a turn: connector channels
+     *     (Telegram and the rest) never block on it, and a ``declined`` user still chats.
+     */
+    put: operations["set_sensitive_data_consent_v1_me_sensitive_data_consent_put"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
     trace?: never;
   };
   "/v1/me/schedule/occurrences": {
@@ -1205,6 +1338,50 @@ export interface paths {
     get: operations["stream_events_v1_me_events_get"];
     put?: never;
     post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/me/erase": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * Account Erase Confirmation
+     * @description The confirmation the delete expects, read from the account as stored here.
+     *
+     *     The web shows this rather than the identity provider's primary email, which can differ
+     *     from the email this account was provisioned with.
+     */
+    get: operations["account_erase_confirmation_v1_me_erase_get"];
+    put?: never;
+    /**
+     * Erase Account
+     * @description Delete the caller's account and everything in it. 202; the work runs in the background.
+     */
+    post: operations["erase_account_v1_me_erase_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/webhooks/clerk": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Clerk Webhook */
+    post: operations["clerk_webhook_v1_webhooks_clerk_post"];
     delete?: never;
     options?: never;
     head?: never;
@@ -1945,7 +2122,9 @@ export interface paths {
      * @description Correct a node's content (criterion 6) — re-embed, re-index, provenance → user-edited.
      *
      *     The most trustworthy write the graph gets (K5-D-7). Returns the fresh detail so the
-     *     panel shows the user-edited provenance immediately. 404 when the node is not the caller's.
+     *     panel shows the user-edited provenance immediately. 404 when the node is not the caller's;
+     *     409 when it kept changing under the write, or the conversation the correction came from
+     *     was forgotten meanwhile.
      */
     patch: operations["correct_node_v1_memory_nodes__node_id__patch"];
     trace?: never;
@@ -1983,10 +2162,15 @@ export interface paths {
     put?: never;
     /**
      * Forget Node
-     * @description Commit a cross-layer forget (Spec K11, D-K11-2): confirmed episodic evidence
-     *     (cascading its covering gists, K8-D-14) AND the concept node, one operation — the
-     *     resurrection guard, since a sleep-time consolidation pass can only re-distill from
-     *     evidence that still exists. 404 when the node is not the caller's.
+     * @description Commit a cross-layer forget (Spec K11, D-K11-2): the concept node and every node merged
+     *     into it, then the confirmed episodic evidence (cascading its covering gists, K8-D-14). That
+     *     is the resurrection guard, since a sleep-time consolidation pass can only re-distill from
+     *     evidence that still exists.
+     *
+     *     204 also when the node is already gone or is not the caller's (R9-287): the forget is
+     *     idempotent, so its retry after a failed evidence delete still removes the confirmed
+     *     evidence, and the two cases read alike, so nothing is disclosed. 409 while a consolidation
+     *     holds the owner's graph. 404 only when the memory composition is not wired.
      */
     post: operations["forget_node_v1_memory_nodes__node_id__forget_post"];
     delete?: never;
@@ -2804,9 +2988,15 @@ export interface paths {
      *     Resolves the plan's Stripe Price id from config (400 if the plan is not purchasable /
      *     the owner has not configured its Price id), reuses-or-creates the caller's ONE Stripe
      *     customer (stored on their own RLS-scoped ``subscription`` row), and returns the hosted
-     *     checkout url with Stripe Tax on. 404 when billing is disabled; 401 unauthenticated.
-     *     The session is bound to the caller's customer, so a user can never check out for
-     *     another tenant.
+     *     checkout url with Stripe Tax on. 404 when billing is disabled; 401 unauthenticated;
+     *     409 while Stripe shows the caller a subscription that can still bill (R9-349; it is
+     *     managed or cancelled in the portal). The session is bound to the caller's customer,
+     *     so a user can never check out for another tenant.
+     *
+     *     The body must carry ``immediate_start_consent: true`` (422 otherwise); the request is
+     *     stamped on the session with the time it arrived here (D-OWNER-12-10-b, ruling 7). The
+     *     422 comes from the request schema, so it is decided before the 409 guard, whose
+     *     subscription list is the first Stripe call and comes before any customer or session.
      */
     post: operations["create_checkout_v1_billing_checkout_post"];
     delete?: never;
@@ -2832,7 +3022,8 @@ export interface paths {
      *     credit amount from the registry, reuses-or-creates the caller's ONE Stripe customer, and
      *     returns the hosted checkout url (Stripe Tax on; the card is saved for Pro auto-top-up).
      *     The grant happens on ``payment_intent.succeeded`` (T4a webhook handler). 404 when dark;
-     *     401 unauthenticated; scoped to the caller.
+     *     401 unauthenticated; scoped to the caller. Like a plan, it needs
+     *     ``immediate_start_consent: true`` and stamps it on the session (ruling 7).
      */
     post: operations["create_pack_checkout_v1_billing_checkout_pack_post"];
     delete?: never;
@@ -2908,6 +3099,26 @@ export interface components {
       statement: string;
       /** Status */
       status: string;
+    };
+    /**
+     * AccountEraseConfirmation
+     * @description What the caller must type to confirm (review M5): the stored email, or the phrase.
+     */
+    AccountEraseConfirmation: {
+      /** Confirm */
+      confirm: string;
+    };
+    /** AccountEraseRequest */
+    AccountEraseRequest: {
+      /** Confirm */
+      confirm: string;
+    };
+    /** AccountEraseResponse */
+    AccountEraseResponse: {
+      /** Erasure Id */
+      erasure_id: string;
+      /** State */
+      state: string;
     };
     /**
      * ActiveTurnResponse
@@ -3205,10 +3416,19 @@ export interface components {
      *     Carries the INTENT only. The threshold and the top-up amount are owner-locked
      *     constants (D-M4-R5) resolved server-side, never sent by the client — a client that
      *     could name its own top-up amount would be naming its own charge.
+     *
+     *     Arming it asks once for the buyer's request for an immediate start (D-OWNER-12-10-b,
+     *     ruling 7): every top-up is a purchase made with nobody present, so the request has to
+     *     be on record before the first one. Turning it off never needs it.
      */
     AutoTopupRequest: {
       /** Enabled */
       enabled: boolean;
+      /**
+       * Immediate Start Consent
+       * @default false
+       */
+      immediate_start_consent: boolean;
     };
     /**
      * AutoTopupResponse
@@ -3470,6 +3690,9 @@ export interface components {
      *     ``plan_code`` is the plan to subscribe to — only ``plus`` / ``pro`` are Stripe
      *     subscriptions (``free`` is not purchasable → 400). The plan's Stripe Price id is
      *     resolved from config (``PERSONA_STRIPE_PRICE_<PLAN>``), never sent by the client.
+     *
+     *     ``immediate_start_consent`` is required and must be true: the buyer asks for the plan to
+     *     start now, inside the 14-day withdrawal window (D-OWNER-12-10-b, ruling 7).
      */
     CheckoutRequest: {
       /**
@@ -3477,6 +3700,8 @@ export interface components {
        * @enum {string}
        */
       plan_code: "plus" | "pro";
+      /** Immediate Start Consent */
+      immediate_start_consent: boolean;
     };
     /**
      * CheckoutSessionResponse
@@ -3608,6 +3833,30 @@ export interface components {
        * Format: date-time
        */
       updated_at: string;
+    };
+    /**
+     * ConversationForgetPreview
+     * @description What forgetting a conversation's memory would do to the facts in Memory (R9-304).
+     *
+     *     ``facts_removed``: facts only this conversation supports, which the delete removes. That
+     *     includes a fact made only from a memory summary that covered this conversation and another
+     *     one: the summary goes when either is forgotten (R9-325).
+     *     ``facts_kept``: facts another source also supports, which stay without this conversation as
+     *     a source; their wording may still include words from this conversation (R9-311). Counts
+     *     only, for the delete dialog; merged duplicates and the user's own node are not counted.
+     *     Both are 0 where there is no graph.
+     */
+    ConversationForgetPreview: {
+      /**
+       * Facts Removed
+       * @description Facts only this conversation supports, including a fact made only from a memory summary that covered this conversation and another one. The delete removes them.
+       */
+      facts_removed: number;
+      /**
+       * Facts Kept
+       * @description Facts that stay because something else in Memory also supports them. This conversation is no longer a source, but a kept fact's wording may still include words from this conversation: merging appends what each source said, and the words are not attributed to it.
+       */
+      facts_kept: number;
     };
     /**
      * ConversationSummary
@@ -3961,6 +4210,9 @@ export interface components {
      *     gist cluster-nodes by default (scale), drillable to raw members via
      *     ``GET .../episodic/{id}/members``. ``member_ids`` are the raw chunk ids the gist
      *     summarises (K8-D-2) — the drill-down pointers, not embedded content.
+     *
+     *     A turn saved through the Claude connector is never summarised, so it is an entry of its
+     *     own: ``source`` is ``claude_connector``, ``text`` is the turn and ``member_ids`` its facts.
      */
     EpisodicGistView: {
       /** Id */
@@ -3974,6 +4226,8 @@ export interface components {
        * Format: date-time
        */
       created_at: string;
+      /** Source */
+      source?: string | null;
     };
     /**
      * EpisodicMemberView
@@ -4259,6 +4513,92 @@ export interface components {
       detail?: components["schemas"]["ValidationError"][];
     };
     /**
+     * HologramDesign
+     * @description A figure made for one persona, written down as simple parts (Spec HG0).
+     *
+     *     Attributes:
+     *         name: What it is, in a few words: ``"an old lighthouse"``.
+     *         parts: The solids it is built from.
+     */
+    HologramDesign: {
+      /** Name */
+      name: string;
+      /** Parts */
+      parts: components["schemas"]["HologramPart"][];
+    };
+    /**
+     * HologramDesignAccepted
+     * @description The answer to asking for a new hologram; it appears on a later read of the persona.
+     *
+     *     ``started`` is false when one was already being made for this persona, so this request
+     *     began nothing.
+     */
+    HologramDesignAccepted: {
+      /** Started */
+      started: boolean;
+    };
+    /**
+     * HologramPart
+     * @description One simple solid of a made hologram (Spec HG0).
+     *
+     *     Attributes:
+     *         shape: What it is. ``lathe`` turns ``profile`` around the upright axis; ``tube``
+     *             runs along ``path``.
+     *         at: Its centre, or for ``lathe`` and ``tube`` where their own zero goes.
+     *         size: Full width, height and depth. Needed except for ``lathe`` and ``tube``.
+     *         turn: Degrees around x, y and z.
+     *         profile: ``lathe`` only: radius and height, from bottom to top.
+     *         path: ``tube`` only: the points it runs through.
+     *         thick: ``tube`` only: its radius.
+     *         glow: How bright it is.
+     *         mirror: Also drawn on the other side, left to right.
+     *         around: How many times it is repeated around the middle.
+     *         move: How it moves, if it does. ``talk`` moves with the persona's voice.
+     */
+    HologramPart: {
+      /**
+       * Shape
+       * @enum {string}
+       */
+      shape: "ball" | "box" | "cylinder" | "cone" | "ring" | "lathe" | "tube";
+      /**
+       * At
+       * @default [
+       *       0,
+       *       0,
+       *       0
+       *     ]
+       */
+      at: [number, number, number];
+      /** Size */
+      size?: [number, number, number] | null;
+      /** Turn */
+      turn?: [number, number, number] | null;
+      /** Profile */
+      profile?: [number, number][] | null;
+      /** Path */
+      path?: [number, number, number][] | null;
+      /** Thick */
+      thick?: number | null;
+      /**
+       * Glow
+       * @default 1
+       */
+      glow: number;
+      /**
+       * Mirror
+       * @default false
+       */
+      mirror: boolean;
+      /**
+       * Around
+       * @default 1
+       */
+      around: number;
+      /** Move */
+      move?: ("spin" | "sway" | "bob" | "flap" | "pulse" | "talk") | null;
+    };
+    /**
      * ImageContent
      * @description An image *reference* block within a multimodal message ``content`` list.
      *
@@ -4467,6 +4807,26 @@ export interface components {
        * @enum {string}
        */
       dial: "off" | "propose_only" | "act_within_envelope";
+    };
+    /**
+     * InitiativeHoldResponse
+     * @description A conversation's "fine to bring this up" control (D-ORCH-11-18-u).
+     *
+     *     ``held``: a disclosure keeps the conversation out of the persona's unprompted
+     *     initiative. ``released``: the user said it may be drawn on again (``released_at``).
+     *     ``not_held``: nothing keeps it out. ``version`` is an opaque token that goes back with a
+     *     release (it names no count).
+     */
+    InitiativeHoldResponse: {
+      /**
+       * State
+       * @enum {string}
+       */
+      state: "held" | "released" | "not_held";
+      /** Released At */
+      released_at: string | null;
+      /** Version */
+      version: string;
     };
     /**
      * InsertLines
@@ -5046,6 +5406,8 @@ export interface components {
       persona_name?: string | null;
       /** Interaction Id */
       interaction_id?: string | null;
+      /** Interaction Kind */
+      interaction_kind?: string | null;
       /** Conversation Id */
       conversation_id?: string | null;
       /**
@@ -5149,6 +5511,8 @@ export interface components {
        * @default false
        */
       originated: boolean;
+      /** Streaming Status */
+      streaming_status?: string | null;
     };
     /**
      * ModelOut
@@ -5383,6 +5747,8 @@ export interface components {
      *
      *     ``pack`` is the dollar amount ``'5'`` / ``'10'`` / ``'25'`` / ``'50'``; the pack's
      *     Stripe Price id + credit amount are resolved server-side from config + the registry.
+     *
+     *     ``immediate_start_consent`` is required and must be true (ruling 7, as for a plan).
      */
     PackCheckoutRequest: {
       /**
@@ -5390,6 +5756,8 @@ export interface components {
        * @enum {string}
        */
       pack: "5" | "10" | "25" | "50";
+      /** Immediate Start Consent */
+      immediate_start_consent: boolean;
     };
     /**
      * PaygLotOut
@@ -5493,6 +5861,9 @@ export interface components {
       /** Avatar Status */
       avatar_status?: ("pending" | "failed") | null;
       presentation?: components["schemas"]["PersonaPresentation"] | null;
+      hologram?: components["schemas"]["PersonaHologram"] | null;
+      /** Hologram Status */
+      hologram_status?: ("pending" | "failed") | null;
       capabilities?: components["schemas"]["PersonaCapabilities"] | null;
       /** Consent To Auto Dispatch */
       consent_to_auto_dispatch?: boolean | null;
@@ -5527,6 +5898,39 @@ export interface components {
       memory_count: number;
     };
     /**
+     * PersonaErasureAccepted
+     * @description A persona delete was accepted (R9-284): the persona is gone, its erasure is running.
+     *
+     *     The row is deleted before this answers, so the persona no longer lists or opens. Its memory,
+     *     files and the rest are erased by a resumable job, recorded under ``erasure_id``.
+     */
+    PersonaErasureAccepted: {
+      /** Erasure Id */
+      erasure_id: string;
+    };
+    /**
+     * PersonaHologram
+     * @description Which 3D figure stands for this persona (Spec HG0).
+     *
+     *     A figure is one from the library we made, or ``made``: a :class:`HologramDesign` of
+     *     simple solids a language model wrote from the persona's identity. Neither can carry a
+     *     picture, a link or a description for a generator, so no real person can be copied
+     *     through it. Like :class:`PersonaPresentation` it is never derived from a name.
+     *
+     *     Attributes:
+     *         figure: The library figure's id, or ``made``. A figure is only ever added here,
+     *             never renamed or removed: stored personas name it.
+     *         design: The made figure. Needed when ``figure`` is ``made``, refused otherwise.
+     */
+    PersonaHologram: {
+      /**
+       * Figure
+       * @enum {string}
+       */
+      figure: "person" | "robot" | "oak" | "star" | "made";
+      design?: components["schemas"]["HologramDesign"] | null;
+    };
+    /**
      * PersonaMemoriesResponse
      * @description R11-B6 — a persona's graph memories, newest first (capped; honest total).
      */
@@ -5556,6 +5960,10 @@ export interface components {
       created_at: string;
       /** Conversation Id */
       conversation_id?: string | null;
+      /** Interaction Id */
+      interaction_id?: string | null;
+      /** Interaction Kind */
+      interaction_kind?: string | null;
     };
     /**
      * PersonaPresentation
@@ -5682,6 +6090,7 @@ export interface components {
       updated_at: string;
       /** Form */
       form?: ("human" | "synthetic") | null;
+      hologram?: components["schemas"]["PersonaHologram"] | null;
       /**
        * Language
        * @default en
@@ -6184,6 +6593,26 @@ export interface components {
       timezone: string;
     };
     /**
+     * SensitiveDataConsentRequest
+     * @description The user's answer to the sensitive-data question (D-OWNER-12-10-b, ruling 8).
+     *
+     *     ``choice`` is ``agreed`` (explicit consent under GDPR Article 9(2)(a)) or ``declined``
+     *     (the "Not now" button: the user may still chat and is asked not to share such data).
+     *     ``wording_version`` is the id of the explanation the web showed, so the record names
+     *     exactly what was consented to; only an id in
+     *     :data:`persona_api.sensitive_data.KNOWN_SENSITIVE_DATA_VERSIONS` is accepted, so a record
+     *     never names a wording that does not exist. The time is the server's, never the client's.
+     */
+    SensitiveDataConsentRequest: {
+      /**
+       * Choice
+       * @enum {string}
+       */
+      choice: "agreed" | "declined";
+      /** Wording Version */
+      wording_version: string;
+    };
+    /**
      * SetCell
      * @description Set the cell at ``row`` and ``column`` (both from 1). Other cells keep their bytes.
      */
@@ -6223,6 +6652,20 @@ export interface components {
     SetConsentRequest: {
       /** Granted */
       granted?: boolean | null;
+    };
+    /**
+     * SetInitiativeHoldRequest
+     * @description Release a conversation for initiative, or hold it back again (D-ORCH-11-18-u).
+     *
+     *     ``released`` true says the persona may draw on what it learned in the conversation when it
+     *     reaches out unprompted; false undoes that. A release carries ``version``, the opaque token
+     *     the control's read returned, so a disclosure recorded since is never released unseen.
+     */
+    SetInitiativeHoldRequest: {
+      /** Released */
+      released: boolean;
+      /** Version */
+      version?: string | null;
     };
     /**
      * SetSkillConsentRequest
@@ -6680,12 +7123,20 @@ export interface components {
     /**
      * UpdatePersonaRequest
      * @description Replace a persona's YAML (re-validated against the v1.0 schema).
+     *
+     *     ``expected_updated_at`` (R9-359) is the ``updated_at`` the editor loaded, sent back as
+     *     the ISO 8601 string ``PersonaDetail`` gave it (every microsecond; a client keeps it as a
+     *     string, never a millisecond clock). When it is not the stored stamp the save is refused
+     *     with 409 ``persona_changed_elsewhere`` and nothing is written. Absent, the save goes
+     *     through as before.
      */
     UpdatePersonaRequest: {
       /** Yaml */
       yaml: string;
       /** Avatar Url */
       avatar_url?: string | null;
+      /** Expected Updated At */
+      expected_updated_at?: string | null;
     };
     /**
      * UpdateProfileRequest
@@ -6786,6 +7237,12 @@ export interface components {
       quiet_hours_end?: number | null;
       /** Preferred Model */
       preferred_model?: string | null;
+      /** Sensitive Data Consent */
+      sensitive_data_consent?: ("agreed" | "declined") | null;
+      /** Sensitive Data Consent At */
+      sensitive_data_consent_at?: string | null;
+      /** Sensitive Data Consent Version */
+      sensitive_data_consent_version?: string | null;
       /**
        * Created At
        * Format: date-time
@@ -6856,6 +7313,11 @@ export interface components {
        * @default active
        */
       subscription_status: string;
+      /**
+       * Has Live Subscription
+       * @default false
+       */
+      has_live_subscription: boolean;
     };
     /**
      * WorkDispatchResponse
@@ -7105,6 +7567,7 @@ export interface operations {
       query?: never;
       header?: never;
       path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
         persona_id: string;
       };
       cookie?: never;
@@ -7140,6 +7603,7 @@ export interface operations {
       query?: never;
       header?: never;
       path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
         persona_id: string;
       };
       cookie?: never;
@@ -7171,6 +7635,7 @@ export interface operations {
       query?: never;
       header?: never;
       path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
         persona_id: string;
       };
       cookie?: never;
@@ -7178,11 +7643,13 @@ export interface operations {
     requestBody?: never;
     responses: {
       /** @description Successful Response */
-      204: {
+      202: {
         headers: {
           [name: string]: unknown;
         };
-        content?: never;
+        content: {
+          "application/json": components["schemas"]["PersonaErasureAccepted"];
+        };
       };
       /** @description Validation Error */
       422: {
@@ -7200,6 +7667,7 @@ export interface operations {
       query?: never;
       header?: never;
       path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
         persona_id: string;
       };
       cookie?: never;
@@ -7235,6 +7703,7 @@ export interface operations {
       query?: never;
       header?: never;
       path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
         persona_id: string;
       };
       cookie?: never;
@@ -7266,6 +7735,7 @@ export interface operations {
       query?: never;
       header?: never;
       path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
         persona_id: string;
       };
       cookie?: never;
@@ -7292,11 +7762,44 @@ export interface operations {
       };
     };
   };
+  make_persona_hologram_v1_personas__persona_id__hologram_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
+        persona_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      202: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HologramDesignAccepted"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
   set_consent_v1_personas__persona_id__consent_patch: {
     parameters: {
       query?: never;
       header?: never;
       path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
         persona_id: string;
       };
       cookie?: never;
@@ -7332,6 +7835,7 @@ export interface operations {
       query?: never;
       header?: never;
       path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
         persona_id: string;
       };
       cookie?: never;
@@ -7363,6 +7867,7 @@ export interface operations {
       query?: never;
       header?: never;
       path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
         persona_id: string;
         skill_name: string;
       };
@@ -7399,6 +7904,7 @@ export interface operations {
       query?: never;
       header?: never;
       path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
         persona_id: string;
       };
       cookie?: never;
@@ -7495,7 +8001,7 @@ export interface operations {
   delete_conversation_v1_conversations__conversation_id__delete: {
     parameters: {
       query?: {
-        /** @description Also forget the episodic memory this conversation produced (Spec K11, D-K11-9) — exact match on chunks stamped with this conversation's id, content-match fallback for legacy (pre-stamp) chunks. Off by default: a plain delete leaves the persona's memory intact. */
+        /** @description Also forget the episodic memory this conversation produced (Spec K11, D-K11-9): exact match on chunks stamped with this conversation's id, content-match fallback for legacy (pre-stamp) chunks. Also takes the facts learned from it out of Memory (R9-304): a fact only this conversation supports is removed, one another source also supports loses this conversation as a source but keeps its wording, which may still include words from this conversation (R9-311); GET .../forget-preview counts them. 409 while Memory is being reorganised: the conversation, its messages and its memory stay, though its attached documents may already be removed; try again to finish. A failed episodic forget is never left behind (R9-311): where a background worker runs, it is recorded with the delete and retried until done; elsewhere it runs first, and a failure keeps the conversation for a retry (with the documents, its episodic memory may then be gone already). Off by default: a plain delete leaves the persona's memory intact. */
         forget_memory?: boolean;
       };
       header?: never;
@@ -7512,6 +8018,37 @@ export interface operations {
           [name: string]: unknown;
         };
         content?: never;
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  preview_conversation_forget_v1_conversations__conversation_id__forget_preview_get: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        conversation_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ConversationForgetPreview"];
+        };
       };
       /** @description Validation Error */
       422: {
@@ -7758,6 +8295,72 @@ export interface operations {
       };
     };
   };
+  get_initiative_hold_v1_conversations__conversation_id__initiative_hold_get: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        conversation_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["InitiativeHoldResponse"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  set_initiative_hold_v1_conversations__conversation_id__initiative_hold_put: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        conversation_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["SetInitiativeHoldRequest"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["InitiativeHoldResponse"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
   list_calls_v1_calls_get: {
     parameters: {
       query?: {
@@ -7795,6 +8398,7 @@ export interface operations {
       query?: never;
       header?: never;
       path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
         persona_id: string;
       };
       cookie?: never;
@@ -8183,6 +8787,39 @@ export interface operations {
       };
     };
   };
+  set_sensitive_data_consent_v1_me_sensitive_data_consent_put: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["SensitiveDataConsentRequest"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["UserProfileResponse"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
   get_schedule_occurrences_v1_me_schedule_occurrences_get: {
     parameters: {
       query: {
@@ -8484,6 +9121,81 @@ export interface operations {
       };
     };
   };
+  account_erase_confirmation_v1_me_erase_get: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AccountEraseConfirmation"];
+        };
+      };
+    };
+  };
+  erase_account_v1_me_erase_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AccountEraseRequest"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      202: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AccountEraseResponse"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  clerk_webhook_v1_webhooks_clerk_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: string;
+          };
+        };
+      };
+    };
+  };
   healthz_healthz_get: {
     parameters: {
       query?: never;
@@ -8670,6 +9382,7 @@ export interface operations {
       query?: never;
       header?: never;
       path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
         persona_id: string;
       };
       cookie?: never;
@@ -8707,6 +9420,7 @@ export interface operations {
       query?: never;
       header?: never;
       path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
         persona_id: string;
         ref: string;
       };
@@ -8739,6 +9453,7 @@ export interface operations {
       query?: never;
       header?: never;
       path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
         persona_id: string;
       };
       cookie?: never;
@@ -8783,6 +9498,7 @@ export interface operations {
       };
       header?: never;
       path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
         persona_id: string;
       };
       cookie?: never;
@@ -8816,6 +9532,7 @@ export interface operations {
       };
       header?: never;
       path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
         persona_id: string;
         ref: string;
       };
@@ -8849,6 +9566,7 @@ export interface operations {
       };
       header?: never;
       path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
         persona_id: string;
       };
       cookie?: never;
@@ -8880,6 +9598,7 @@ export interface operations {
       query?: never;
       header?: never;
       path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
         persona_id: string;
         file_id: string;
       };
@@ -8912,6 +9631,7 @@ export interface operations {
       query?: never;
       header?: never;
       path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
         persona_id: string;
         file_id: string;
       };
@@ -8944,6 +9664,7 @@ export interface operations {
       query?: never;
       header?: never;
       path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
         persona_id: string;
         file_id: string;
         version: number;
@@ -8977,6 +9698,7 @@ export interface operations {
       };
       header?: never;
       path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
         persona_id: string;
         file_id: string;
       };
@@ -9042,6 +9764,7 @@ export interface operations {
       };
       header?: never;
       path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
         persona_id: string;
         file_id: string;
       };
@@ -9339,6 +10062,7 @@ export interface operations {
       query?: never;
       header?: never;
       path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
         persona_id: string;
       };
       cookie?: never;
@@ -9370,6 +10094,7 @@ export interface operations {
       query?: never;
       header?: never;
       path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
         persona_id: string;
       };
       cookie?: never;
@@ -9401,6 +10126,7 @@ export interface operations {
       query?: never;
       header?: never;
       path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
         persona_id: string;
         server_id: string;
       };
@@ -9431,6 +10157,7 @@ export interface operations {
       query?: never;
       header?: never;
       path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
         persona_id: string;
         server_id: string;
       };
@@ -9461,6 +10188,7 @@ export interface operations {
       query?: never;
       header?: never;
       path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
         persona_id: string;
       };
       cookie?: never;
@@ -10099,6 +10827,7 @@ export interface operations {
       query?: never;
       header?: never;
       path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
         persona_id: string;
       };
       cookie?: never;
@@ -10130,6 +10859,7 @@ export interface operations {
       query?: never;
       header?: never;
       path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
         persona_id: string;
       };
       cookie?: never;
@@ -10161,6 +10891,7 @@ export interface operations {
       query?: never;
       header?: never;
       path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
         persona_id: string;
       };
       cookie?: never;
@@ -10192,6 +10923,7 @@ export interface operations {
       query?: never;
       header?: never;
       path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
         persona_id: string;
       };
       cookie?: never;
@@ -10223,6 +10955,7 @@ export interface operations {
       query?: never;
       header?: never;
       path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
         persona_id: string;
       };
       cookie?: never;
@@ -10627,6 +11360,7 @@ export interface operations {
       query?: never;
       header?: never;
       path: {
+        /** @description A persona id: persona_ followed by 32 lower-case hex digits. */
         persona_id: string;
       };
       cookie?: never;

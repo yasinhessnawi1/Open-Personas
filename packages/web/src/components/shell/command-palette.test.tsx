@@ -74,6 +74,7 @@ const ASTRID = {
 } as const;
 
 const DATA: SidebarData = {
+  holograms: {},
   personas: [ASTRID],
   conversations: [
     {

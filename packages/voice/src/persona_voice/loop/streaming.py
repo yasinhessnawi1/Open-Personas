@@ -591,6 +591,8 @@ class StreamingLoop:
         self._llm_first_token_at = None
         tts_first_audio_at: datetime | None = None
         audio_first_play_at: datetime | None = None
+        # R9-223: the turn's own stream, which can name the model that served THIS turn.
+        token_stream: object | None = None
         _LOG.info(
             "voice turn started chars={chars} synthetic={synthetic}",
             chars=len(final_transcript.text),
@@ -680,7 +682,7 @@ class StreamingLoop:
                 # CancelledError skips every handler above: a continuation or barge-in
                 # cut the turn. Say so, or the log reads as a reply that never played.
                 outcome = "cancelled"
-            served_provider, served_model = self._served_model_for_log()
+            served_provider, served_model = self._served_model_for_log(token_stream)
             _LOG.info(
                 "voice turn ended outcome={outcome} tokens={tokens} "
                 "first_audio_ms={first} total_ms={total:.0f} "
@@ -722,21 +724,25 @@ class StreamingLoop:
                 audio_first_play_at=audio_first_play_at,
             )
 
-    def _served_model_for_log(self) -> tuple[str, str]:
+    def _served_model_for_log(self, stream: object | None = None) -> tuple[str, str]:
         """The ``(provider, model)`` the turn-ended line names (R9-214).
 
-        The served pair when the producer reports one, ``<none>`` when it can report
-        but no model answered this turn, and ``<unattributed>`` when the producer does
-        not implement :class:`ServedModelReporter` at all, or its read raises.
+        Read from the turn's own token ``stream`` when it implements
+        :class:`ServedModelReporter` (R9-223: a cut turn whose ``finally`` runs after
+        the next turn has started still names its own model), else from the producer.
+        The served pair when one is reported, ``<none>`` when the reporter can report
+        but no model answered this turn, and ``<unattributed>`` when neither implements
+        :class:`ServedModelReporter`, or the read raises.
 
         Never raises: it runs in the invocation's ``finally``, ahead of the
         stopped-speaking notify, the heard-reply listener and the latency row, and a
         log field must not cost the turn any of those.
         """
-        if not isinstance(self._model, ServedModelReporter):
+        reporter: object = stream if isinstance(stream, ServedModelReporter) else self._model
+        if not isinstance(reporter, ServedModelReporter):
             return _UNATTRIBUTED_MODEL, _UNATTRIBUTED_MODEL
         try:
-            served = self._model.served_model()
+            served = reporter.served_model()
         except Exception as exc:  # noqa: BLE001, the seam's MUST NOT raise, enforced here
             _LOG.warning(
                 "voice turn served-model read failed (class={cls}); logging it unattributed",
@@ -817,16 +823,45 @@ class StreamingLoop:
         Returns:
             ``True`` if any audio reached the rail during this turn.
         """
+        return await self._speak_line(
+            TURN_FAILED_SPOKEN_LINE, already_speaking=already_speaking, in_turn=True
+        )
+
+    async def speak_fixed_line(self, text: str) -> bool:
+        """Say one fixed line through V3 outside any turn; return whether it played.
+
+        R9-117: the speech-to-text outage lines (the persona cannot hear the caller
+        for the moment, and the goodbye when it does not come back). The SAME
+        mechanism as the turn-failed line: straight to V3, bounded by
+        :data:`_FALLBACK_SPEECH_TIMEOUT_S`, never through the model and never through
+        the turn meter. It is not part of a turn, so V4's floor is left alone.
+        Never raises.
+        """
+        if self._tts is None:
+            return False
+        try:
+            await self._ensure_outbound_published()
+        except Exception as exc:  # noqa: BLE001 - the line must never raise
+            _LOG.warning("voice fixed line could not be published: {err}", err=repr(exc)[:200])
+            return False
+        return await self._speak_line(text, already_speaking=False, in_turn=False)
+
+    async def _speak_line(self, text: str, *, already_speaking: bool, in_turn: bool) -> bool:
+        """Synthesize ``text`` onto the outbound rail, bounded and best effort.
+
+        ``in_turn`` lines notify V4 of the turn's first audio (the turn-failed line);
+        out-of-turn lines do not, because no turn owns the floor.
+        """
         if self._tts is None:
             return already_speaking
         spoke = already_speaking
         try:
             async with asyncio.timeout(_FALLBACK_SPEECH_TIMEOUT_S):
-                async for chunk in self._tts.synthesize(_single_text(TURN_FAILED_SPOKEN_LINE)):
+                async for chunk in self._tts.synthesize(_single_text(text)):
                     await self._push_audio_chunk(chunk)
                     if not spoke:
                         spoke = True
-                        if self._orchestrator is not None:
+                        if in_turn and self._orchestrator is not None:
                             await self._orchestrator.notify_model_first_audio()
         except Exception as exc:  # noqa: BLE001 — the fallback must never raise
             _LOG.warning("voice fallback line could not be spoken: {err}", err=repr(exc)[:200])

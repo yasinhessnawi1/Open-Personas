@@ -36,6 +36,7 @@ from __future__ import annotations
 import contextlib
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
+from unittest.mock import MagicMock
 
 import pytest
 from persona.backends import BackendConfig
@@ -406,8 +407,16 @@ class _SummarizingEngine:
         return SimpleNamespace(windows_formed=1, gists_written=1, candidates_emitted=0, skipped=[])
 
 
+@contextlib.contextmanager
+def _persona_found() -> Iterator[MagicMock]:
+    """A connection on which the persona-exists check finds the persona."""
+    yield MagicMock()
+
+
 def _ctx(owner_id: str) -> object:
-    return SimpleNamespace(owner_id=owner_id, job_id="j1", meter=lambda **_k: None)
+    return SimpleNamespace(
+        owner_id=owner_id, job_id="j1", meter=lambda **_k: None, connection=_persona_found
+    )
 
 
 @pytest.mark.asyncio
@@ -563,7 +572,15 @@ def test_the_worker_root_composes_no_background_backend_from_the_paid_registry()
     # Comments are excluded: the fix's own comments quote the old shape to explain it.
     code = "\n".join(line for line in source.splitlines() if not line.lstrip().startswith("#"))
     assert "tier_registry.get(" not in code
-    assert code.count("plan_scoped_background_backend(") == 5  # the five background surfaces
+    # The five background surfaces: four composed here, and initiative's through its own
+    # helper (owner ruling 2026-10-30: its tier is a setting), which must itself be gated.
+    assert code.count("plan_scoped_background_backend(") == 4
+    assert code.count("initiative_model_backend(") == 1
+    from persona_api.initiative.pipeline_wiring import initiative_model_backend
+
+    helper = inspect.getsource(initiative_model_backend)
+    assert "plan_scoped_background_backend(" in helper
+    assert "tier_registry.get(" not in helper
 
 
 def test_the_free_registry_is_a_required_argument_at_both_worker_entry_points() -> None:

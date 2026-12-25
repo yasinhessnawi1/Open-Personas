@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Final, Literal
 
 from persona.backends import BackendConfig, load_backend, vision_supported
 from persona.backends.credentials import (
@@ -49,7 +49,11 @@ from persona.backends.errors import (
 from persona.backends.errors import (
     TierNotConfiguredError as ModelsListTierNotConfiguredError,
 )
-from persona.backends.multi_model import MultiModelChatBackend
+from persona.backends.multi_model import MultiModelChatBackend, single_backend_chain
+from persona.backends.openrouter_data_policy import (
+    paid_data_policy_enabled,
+    with_paid_data_policy,
+)
 from persona.backends.retired import filter_retired_models
 from persona.logging import get_logger
 from pydantic import BaseModel, ConfigDict, Field
@@ -90,6 +94,11 @@ _FREE_TIER_ENV_PREFIXES: dict[str, str] = {
     "mid": "PERSONA_FREE_MID_",
     "small": "PERSONA_FREE_SMALL_",
 }
+
+# R9-386: how long a free model may take to start its reply before the next one is tried.
+# Free models that work started within 12 s (measured 2026-12-24, 13 calls); one that did
+# not held a turn for 165 s. Paid chains have no limit: an abandoned paid call still costs.
+_FREE_FIRST_REPLY_TIMEOUT_S: Final[float] = 20.0
 
 # The suffix that turns a tier prefix into its model-chain setting.
 _MODELS_SUFFIX = "MODELS"
@@ -204,9 +213,9 @@ class TierRegistry:
         self._tiers = dict(tiers)
         self._cache: dict[str, ChatBackend] = {}
         # Spec 20 T17 (D-20-17): tiers configured via MODELS-list arrive with a
-        # preconstructed wrapper (or bare-single backend post credential
-        # resolution). Seed the cache so `.get()` returns the same instance
-        # without ever calling :func:`load_backend` for that tier.
+        # preconstructed wrapper (one member when credential resolution leaves a
+        # single backend, R9-336). Seed the cache so `.get()` returns the same
+        # instance without ever calling :func:`load_backend` for that tier.
         for tier_name, tier_config in self._tiers.items():
             if tier_config.preconstructed_backend is not None:
                 self._cache[tier_name] = tier_config.preconstructed_backend
@@ -276,11 +285,12 @@ class TierRegistry:
         uses to score the models within a tier (D-23-X-seam-shape).
 
         Returns ``()`` — "nothing to choose, no-op" — when the tier has no
-        preconstructed multi-model wrapper: a single-backend (triplet / lazy)
-        tier, a degenerate length-1 wrapper that was bypassed at build time, or
-        an unconfigured tier with no fallback. The IntelligentRouter treats an
-        empty result as "this is not a multi-model tier" and leaves the
-        rule-based slot-0 selection untouched.
+        preconstructed multi-model wrapper of two or more members: a
+        single-backend (triplet / lazy) tier, a MODELS tier that resolved to one
+        backend (a one-member chain since R9-336: one model is nothing to
+        choose between), or an unconfigured tier with no fallback. The
+        IntelligentRouter treats an empty result as "this is not a multi-model
+        tier" and leaves the rule-based slot-0 selection untouched.
 
         Args:
             tier_name: The tier the router chose.
@@ -297,7 +307,7 @@ class TierRegistry:
         if effective is None:
             return ()
         backend = self._tiers[effective].preconstructed_backend
-        if not isinstance(backend, MultiModelChatBackend):
+        if not isinstance(backend, MultiModelChatBackend) or len(backend.backends) < 2:
             return ()
         return tuple((b.provider_name, b.model_name) for b in backend.backends)
 
@@ -344,7 +354,9 @@ class TierRegistry:
 
         Resolves the effective tier (applying the ``small → mid → frontier``
         fallback when ``tier_name`` is unconfigured), then returns the cached
-        backend or builds it via :func:`load_backend` on first use.
+        backend or builds it via :func:`load_backend` on first use. A backend
+        built here is a lone backend, so it goes behind a one-member chain, its
+        only retry layer now that the SDK clients do not retry (R9-336).
 
         Args:
             tier_name: The tier the router chose.
@@ -358,7 +370,9 @@ class TierRegistry:
         """
         effective = self._resolve(tier_name)
         if effective not in self._cache:
-            self._cache[effective] = load_backend(self._tiers[effective].backend_config)
+            self._cache[effective] = single_backend_chain(
+                load_backend(self._tiers[effective].backend_config), tier_name=effective
+            )
         return self._cache[effective]
 
     def _resolve(self, tier_name: str) -> str:
@@ -392,20 +406,24 @@ class TierRegistry:
         a backend exposing ``aclose`` or ``disconnect`` (e.g.,
         :class:`persona.backends.OllamaBackend`) is awaited; others are
         skipped. Never-``get()``-ed tiers are not instantiated just to close
-        them. Idempotent — the cache is cleared after closing.
+        them. A chain is closed through its members: a lone backend now sits
+        behind a one-member chain (R9-336) and must still be closed as it was
+        when it was cached bare. Idempotent: the cache is cleared after closing.
         """
-        for name, backend in self._cache.items():
-            closer = getattr(backend, "aclose", None) or getattr(backend, "disconnect", None)
-            if closer is None:
-                continue
-            try:
-                await closer()
-            except Exception as exc:  # noqa: BLE001 — shutdown is best-effort; log and continue
-                _logger.warning(
-                    "error closing tier backend tier={tier} error={error}",
-                    tier=name,
-                    error=type(exc).__name__,
-                )
+        for name, cached in self._cache.items():
+            members = cached.backends if isinstance(cached, MultiModelChatBackend) else [cached]
+            for backend in members:
+                closer = getattr(backend, "aclose", None) or getattr(backend, "disconnect", None)
+                if closer is None:
+                    continue
+                try:
+                    await closer()
+                except Exception as exc:  # noqa: BLE001 (shutdown is best-effort: log, go on)
+                    _logger.warning(
+                        "error closing tier backend tier={tier} error={error}",
+                        tier=name,
+                        error=type(exc).__name__,
+                    )
         self._cache.clear()
 
 
@@ -480,11 +498,12 @@ def tier_registry_from_env(
 
     * **(a) MODELS-only set** — ``PERSONA_<TIER>_MODELS`` parses to N slots;
       build a :class:`MultiModelChatBackend` wrapper around the N resolved
-      backends (or return the bare backend when N==1 after credential
-      resolution). No log.
+      backends (a one-member wrapper when N==1 after credential resolution,
+      R9-336). No log.
     * **(b) Triplet-only set** — ``PERSONA_<TIER>_PROVIDER`` +
       ``..._MODEL`` + ``..._API_KEY`` all set; build a single backend via
-      :func:`load_backend` (backward-compat fast path). No log.
+      :func:`load_backend` on first use, behind a one-member wrapper (R9-336).
+      No log.
     * **(c) Both set** — MODELS wins; :func:`resolve_tier_config` emits an
       INFO log naming the ignored triplet vars.
     * **(d) Malformed MODELS** — :class:`MalformedTierModelsError` propagates
@@ -517,6 +536,15 @@ def tier_registry_from_env(
     hard error). ``None`` (probe skipped, no key, or paid-mode) is a no-op, so
     existing Spec-20 configurations are unaffected.
 
+    D-OWNER-12-10-b item 15: this is the PAID registry, so every OpenRouter backend it
+    builds (MODELS slot, triplet or single default) asks OpenRouter only for providers
+    that do not store or train on prompts when the policy is on: by default in the cloud
+    edition, not in community, and ``PERSONA_OPENROUTER_PAID_DENY_DATA_COLLECTION``
+    overrides either way (:func:`paid_data_policy_enabled`). It is skipped, with a
+    WARNING, when ``openrouter_subscription_mode`` is ``"free"``: the registry then holds
+    only free OpenRouter models, and every one would 404 under it. Attaching it here,
+    at build time, is what makes every surface that resolves a paid tier follow it.
+
     Args:
         default_prefix: Env prefix for the single-backend fallback.
         openrouter_subscription_mode: Resolved OpenRouter mode (``"free"`` /
@@ -528,6 +556,20 @@ def tier_registry_from_env(
     tiers: dict[str, TierConfig] = {}
     env_snapshot: dict[str, str] = dict(os.environ)
     resolver = ProviderCredentialResolver(env=env_snapshot)
+    deny_data_collection = paid_data_policy_enabled(env_snapshot)
+    if deny_data_collection and openrouter_subscription_mode == "free":
+        # The key is in free mode, so the filter below keeps only free OpenRouter models;
+        # their providers mostly keep or train on prompts, and under the policy every one
+        # of them would 404. Serving nothing is worse than serving without the policy.
+        _logger.warning(
+            "paid tiers: OpenRouter key is in free mode, so they hold only free models; "
+            "the data policy is skipped for them, since every request would 404 under it"
+        )
+        deny_data_collection = False
+    _logger.info(
+        "paid tiers: OpenRouter data policy {policy}",
+        policy="deny data collection" if deny_data_collection else "off",
+    )
     for tier_name, prefix in _TIER_ENV_PREFIXES.items():
         resolution = resolve_tier_config(tier_name, env=env_snapshot)
         if resolution.models is not None:
@@ -551,11 +593,14 @@ def tier_registry_from_env(
                 prefix=prefix,
                 resolution=replace(resolution, models=filtered_models),
                 resolver=resolver,
+                deny_data_collection=deny_data_collection,
             )
         elif resolution.triplet is not None:
             tiers[tier_name] = TierConfig(
                 name=tier_name,
-                backend_config=BackendConfig.from_env(prefix=prefix),
+                backend_config=with_paid_data_policy(
+                    BackendConfig.from_env(prefix=prefix), enabled=deny_data_collection
+                ),
                 metadata=tier_metadata_from_env(prefix=prefix),
             )
         elif f"{prefix}PROVIDER" in env_snapshot:
@@ -567,12 +612,16 @@ def tier_registry_from_env(
             # operators who only set PROVIDER + rely on per-tier env defaults.
             tiers[tier_name] = TierConfig(
                 name=tier_name,
-                backend_config=BackendConfig.from_env(prefix=prefix),
+                backend_config=with_paid_data_policy(
+                    BackendConfig.from_env(prefix=prefix), enabled=deny_data_collection
+                ),
                 metadata=tier_metadata_from_env(prefix=prefix),
             )
 
     if not tiers:
-        single = BackendConfig.from_env(prefix=default_prefix)
+        single = with_paid_data_policy(
+            BackendConfig.from_env(prefix=default_prefix), enabled=deny_data_collection
+        )
         single_metadata = tier_metadata_from_env(prefix=default_prefix)
         for tier_name in _TIER_ENV_PREFIXES:
             tiers[tier_name] = TierConfig(
@@ -639,6 +688,10 @@ def free_tier_registry_from_env(
                 prefix=prefix,
                 resolution=TierResolution(tier=tier_name, models=filtered, triplet=None),
                 resolver=resolver,
+                # The free plan keeps its free models, whose providers may keep or train on
+                # prompts (D-OWNER-12-10-b item 15): never the paid data policy.
+                deny_data_collection=False,
+                first_reply_timeout_s=_FREE_FIRST_REPLY_TIMEOUT_S,
             )
         except (
             MalformedTierModelsError,
@@ -662,6 +715,8 @@ def _tier_config_from_models_list(
     prefix: str,
     resolution: TierResolution,
     resolver: ProviderCredentialResolver,
+    deny_data_collection: bool,
+    first_reply_timeout_s: float | None = None,
 ) -> TierConfig:
     """Build a :class:`TierConfig` for a MODELS-list tier (D-20-15 + D-20-17).
 
@@ -670,9 +725,9 @@ def _tier_config_from_models_list(
     :class:`ModelsListTierNotConfiguredError` when every slot fails (D-20-15
     ALL-fail branch).
 
-    When the resolved chain length is 1 the wrapper is bypassed: the bare
-    single backend is registered directly so callers pay zero wrapper
-    overhead on the degenerate path.
+    When the resolved chain length is 1 the backend still goes behind the
+    wrapper, as a one-member chain (R9-336): the provider SDK clients do not
+    retry (D-20-10), so the chain is the only retry layer it has.
 
     Args:
         tier_name: Tier name (lower-case).
@@ -681,6 +736,11 @@ def _tier_config_from_models_list(
             :func:`resolve_tier_config` with ``models`` populated.
         resolver: Shared :class:`ProviderCredentialResolver` over the same
             env snapshot.
+        deny_data_collection: Whether OpenRouter slots ask only for providers that do
+            not store or train on prompts (the paid registry's policy). Required, not
+            defaulted: each builder states which registry it is building.
+        first_reply_timeout_s: How long a member other than the last may take to start
+            its reply before the chain moves on; ``None`` is no limit.
 
     Returns:
         A :class:`TierConfig` with ``preconstructed_backend`` populated.
@@ -708,11 +768,14 @@ def _tier_config_from_models_list(
             )
             skipped.append((provider, env_var))
             continue
-        slot_config = BackendConfig(
-            provider=provider,
-            model=model,
-            api_key=creds.api_key,
-            base_url=creds.base_url or None,
+        slot_config = with_paid_data_policy(
+            BackendConfig(
+                provider=provider,
+                model=model,
+                api_key=creds.api_key,
+                base_url=creds.base_url or None,
+            ),
+            enabled=deny_data_collection,
         )
         resolved_backends.append(load_backend(slot_config))
 
@@ -739,18 +802,19 @@ def _tier_config_from_models_list(
     )
 
     if len(resolved_backends) == 1:
-        # Degenerate: skip the wrapper entirely (D-20-17 case (a) length-1
-        # bare-single fast path).
+        # D-20-17 case (a) length one. R9-336: a one-member chain, not the bare
+        # backend, so the tier keeps a retry with the SDK's own retries off.
         return TierConfig(
             name=tier_name,
             backend_config=primary_config,
             metadata=tier_metadata_from_env(prefix=prefix),
-            preconstructed_backend=resolved_backends[0],
+            preconstructed_backend=single_backend_chain(resolved_backends[0], tier_name=tier_name),
         )
 
     wrapper = MultiModelChatBackend(
         backends=resolved_backends,
         tier_name=tier_name,
+        first_reply_timeout_s=first_reply_timeout_s,
     )
     return TierConfig(
         name=tier_name,

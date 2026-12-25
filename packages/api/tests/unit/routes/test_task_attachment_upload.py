@@ -25,7 +25,7 @@ from persona_api.errors import PersonaNotFoundError
 from persona_api.services import audit_service, persona_service
 from persona_api.storage import LocalFileStorage
 
-_PERSONA = "astrid"
+_PERSONA = "persona_a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
 
 
 @pytest.fixture
@@ -96,6 +96,18 @@ def test_task_scoped_document_lands_in_the_persona_workspace(
     assert [r["action"] for r in recorded] == ["upload.create"]
 
 
+def test_a_plain_form_has_a_field_limit_too(
+    client: tuple[TestClient, list[dict[str, Any]]],
+) -> None:
+    c, _ = client
+    resp = c.post(
+        f"/v1/personas/{_PERSONA}/uploads",
+        headers=_auth() | {"Content-Type": "application/x-www-form-urlencoded"},
+        content="a=b&" * 2_000,
+    )
+    assert resp.status_code == 400, resp.text
+
+
 def test_chat_document_upload_still_needs_its_conversation(
     client: tuple[TestClient, list[dict[str, Any]]],
 ) -> None:
@@ -130,10 +142,10 @@ def test_cross_tenant_persona_is_404_before_any_bytes_are_written(
 ) -> None:
     c, _ = client
     resp = c.post(
-        "/v1/personas/someone_elses/uploads",
+        "/v1/personas/persona_0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e/uploads",
         headers=_auth(),
         files={"file": ("brief.md", b"hi", "text/markdown")},
         data={"scope": "task"},
     )
     assert resp.status_code == 404
-    assert not (workspace / "u1" / "someone_elses").exists()
+    assert not (workspace / "u1" / "persona_0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e").exists()

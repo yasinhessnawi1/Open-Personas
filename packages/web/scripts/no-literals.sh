@@ -37,7 +37,7 @@ FORBIDDEN_TEXT='\btext-\[[0-9]+(\.[0-9]+)?(rem|em|px)\]'
 # the consuming line). Update here whenever the allowlisted line moves; the
 # F2 T03/T11 retokenise edits shifted markdown.tsx :71→:79 and button.tsx :26→:31.
 ALLOWLIST=(
-  'src/components/persona/persona-avatar.tsx:67'    # text-[0.6rem] — avatar sm size (F1 closeout #12); :45→:67 via the avatar-render fix (internalWorkspacePath helper + AuthedAvatarImage import above SIZE_CLASSES)
+  'src/components/persona/persona-avatar.tsx:68'    # text-[0.6rem] — avatar sm size (F1 closeout #12); :45→:67→:68 via the avatar-render fix (internalWorkspacePath helper + AuthedAvatarImage import above SIZE_CLASSES)
   'src/components/ui/markdown.tsx:124'              # text-[0.8em] — inline-code relative (F1 closeout #12); :79→:81→:102→:124 via Spec 28 sanitize imports + img-suppression override + Spec 35 GFM table mappings
   'src/components/ui/button.tsx:31'                 # text-[0.8rem] — button sm sizing (F2 T01 audit)
   'src/components/chat/output/highlighted-code.tsx:102'  # F4 T07 — github-dark Shiki theme container bg matches the inline pre rendered by codeToHtml
@@ -49,7 +49,7 @@ ALLOWLIST=(
   # 11px badge size. Same exact pattern repeats 3x.
   'src/components/connectors/connectors-manager.tsx:185'  # text-[11px] — category item-count badge
   'src/components/activity/review.tsx:145'                # text-[11px] — section item-count badge (same pattern); :141→:145 via the W1 T7 ItemVerbs chooser above it
-  'src/components/persona/persona-memories-modal.tsx:80'  # text-[11px] — memory-count badge (same pattern)
+  'src/components/persona/persona-memories-modal.tsx:88'  # text-[11px]: memory-count badge (same pattern)
   # Sans-serif status pills (connector card): title-case translated copy
   # ("Checking…", "Connected", "Coming soon"). Not mono, not uppercase —
   # .type-caption would force both uppercase AND a Geist Mono family swap.
@@ -59,7 +59,7 @@ ALLOWLIST=(
   # Sans-serif 13px segmented-toggle / inline label text: sits between
   # .type-ui (14px) and text-xs (12px) as a deliberate toggle-button size;
   # not mono, so .type-code is the wrong family.
-  'src/components/artifacts/artifact-gallery.tsx:385'  # text-[13px] — segmented-control button label (default size)
+  'src/components/artifacts/artifact-gallery.tsx:384'  # text-[13px]: segmented-control button label (default size)
   'src/components/memory/memory-view.tsx:60'           # text-[13px] — mode-toggle button label (same pattern)
   'src/components/activity/review.tsx:503'             # text-[13px] — upcoming-card persona label (same pattern); :457→:503 via the W1 T7 action wiring above it
   # Sans-serif semibold uppercase status Pill (attention/critical/good/

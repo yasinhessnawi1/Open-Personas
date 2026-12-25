@@ -22,12 +22,14 @@ if TYPE_CHECKING:
     from sqlalchemy import Engine
 
     from persona_api.billing import StripeGateway
+    from persona_api.billing.consent import ImmediateStartConsent
 
 __all__ = [
     "apply_subscription_update",
     "bind_subscription",
     "ensure_subscription",
     "get_subscription",
+    "has_live_subscription",
     "mark_canceled",
     "mark_past_due",
     "resolve_stripe_customer",
@@ -58,6 +60,34 @@ def get_subscription(rls_engine: Engine, *, user_id: str) -> Mapping[str, object
     with rls_engine.begin() as conn:
         row = conn.execute(select(_sub_t).where(_sub_t.c.user_id == user_id)).mappings().first()
     return dict(row) if row is not None else None
+
+
+#: Stripe statuses after which a subscription no longer exists and never bills again.
+#: Every other status, including ``unpaid``, ``paused``, ``incomplete`` and any status
+#: Stripe adds later, counts as still there: the wrong answer on that side is a refused
+#: checkout the user can route through Manage subscription, the wrong answer on the
+#: other side is a second subscription charging the same card (R9-349).
+ENDED_SUBSCRIPTION_STATUSES: frozenset[str] = frozenset({"canceled", "incomplete_expired"})
+
+
+def has_live_subscription(row: Mapping[str, object] | None) -> bool:
+    """Whether the stored row holds a subscription that has not ended (R9-349).
+
+    A stored Stripe subscription id whose status is not an ended one. The plan alone
+    does not count: a late ``customer.subscription.updated`` after ``mark_canceled`` can
+    leave ``plus``/``active`` with no id, and reading that as live would hide every plan
+    button from someone the portal has nothing for. The status alone says nothing
+    either: the table defaults it to ``'active'`` for every row, subscriber or not. A
+    cancellation at period end keeps ``active`` until the period ends;
+    ``customer.subscription.deleted`` then clears the id (``mark_canceled``).
+
+    This is the Billing page's hint and the bind-over alarm's test. The checkout route
+    does not refuse on it: it asks Stripe, which also covers a subscription whose id
+    has not reached the row yet.
+    """
+    if row is None or not row.get("stripe_subscription_id"):
+        return False
+    return str(row.get("status") or "") not in ENDED_SUBSCRIPTION_STATUSES
 
 
 def set_stripe_customer(rls_engine: Engine, *, user_id: str, customer_id: str) -> str:
@@ -198,7 +228,13 @@ def mark_past_due(rls_engine: Engine, *, user_id: str) -> None:
         )
 
 
-def set_auto_topup(rls_engine: Engine, *, user_id: str, enabled: bool) -> bool:
+def set_auto_topup(
+    rls_engine: Engine,
+    *,
+    user_id: str,
+    enabled: bool,
+    consent: ImmediateStartConsent | None = None,
+) -> bool:
     """Set the caller's auto-top-up opt-in; return the STORED value (Spec M5, B1).
 
     RLS-scoped to the caller's own row (the engine is already pinned), and returns what
@@ -209,13 +245,30 @@ def set_auto_topup(rls_engine: Engine, *, user_id: str, enabled: bool) -> bool:
     Eligibility is NOT decided here: the route enforces it with the same predicate the
     auto-top-up engine checks (D-M5-28), so the API can never persist an armed toggle
     for a plan the engine will silently refuse.
+
+    Arming needs ``consent``, the user's request for an immediate start (D-OWNER-12-10-b,
+    ruling 7). Its time and wording version are written in the same statement as the flag,
+    so no row is ever armed without them; every top-up invoice later carries that record.
+    Disarming leaves the last record in place: it says what the earlier charges rode on.
+
+    Raises:
+        ImmediateStartConsentMissingError: ``enabled`` without ``consent``; nothing written.
     """
+    from persona_api.billing.consent import (  # noqa: PLC0415 (billing imports this module)
+        ImmediateStartConsentMissingError,
+    )
+
+    values: dict[str, object] = {"auto_topup_enabled": enabled, "updated_at": text("now()")}
+    if enabled:
+        if consent is None:
+            raise ImmediateStartConsentMissingError(
+                "auto top-up cannot be armed without the request for an immediate start",
+                context={"user_id": user_id},
+            )
+        values["auto_topup_consent_at"] = consent.given_at
+        values["auto_topup_consent_version"] = consent.version
     with rls_engine.begin() as conn:
-        conn.execute(
-            update(_sub_t)
-            .where(_sub_t.c.user_id == user_id)
-            .values(auto_topup_enabled=enabled, updated_at=text("now()"))
-        )
+        conn.execute(update(_sub_t).where(_sub_t.c.user_id == user_id).values(**values))
         stored = conn.execute(
             select(_sub_t.c.auto_topup_enabled).where(_sub_t.c.user_id == user_id)
         ).scalar_one_or_none()

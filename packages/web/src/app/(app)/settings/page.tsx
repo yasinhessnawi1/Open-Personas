@@ -4,8 +4,10 @@ import { getFormatter, getTranslations } from "next-intl/server";
 import { currentUser, EDITION } from "@/auth/server";
 import { PageBody, PageHeader, Stack } from "@/components/layout";
 import { ErrorState } from "@/components/patterns/error-state";
+import { DeleteAccountCard } from "@/components/settings/delete-account-card";
 import { LowBalanceWarningCard } from "@/components/settings/low-balance-warning-card";
 import { PreferencesCard } from "@/components/settings/preferences-card";
+import { SensitiveDataConsentCard } from "@/components/settings/sensitive-data-consent-card";
 import { UsageBreakdown } from "@/components/settings/usage-breakdown";
 import { Card } from "@/components/ui/card";
 import { unwrap } from "@/lib/api";
@@ -259,6 +261,9 @@ export default async function SettingsPage() {
             </Card>
           )}
 
+          {/* D-OWNER-12-10-b ruling 8: change the sensitive-data answer as easily as it
+              was given (Article 7(3)). Cloud only, like the dialog that first asks. */}
+          {EDITION === "cloud" ? <SensitiveDataConsentCard /> : null}
           <div id="preferences" className="scroll-mt-20">
             <PreferencesCard />
           </div>
@@ -356,6 +361,10 @@ export default async function SettingsPage() {
             ) : null}
           </Card>
 
+          {/* R9-284 T9: account deletion, cloud only (the community edition has one
+              local owner and deletes personas one by one). */}
+          {EDITION === "cloud" ? <DeleteAccountCard /> : null}
+
           <Card
             id="about"
             className="gap-3 p-5 scroll-mt-20"
@@ -373,7 +382,7 @@ export default async function SettingsPage() {
               data-slot="settings-links"
             >
               <AboutLink
-                href="https://github.com/yasinhessnawi1/Open-Persona"
+                href="https://github.com/yasinhessnawi1/Open-Personas"
                 label={t("github")}
               >
                 <GithubMark className="size-3.5" />

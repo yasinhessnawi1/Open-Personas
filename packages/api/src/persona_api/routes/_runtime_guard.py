@@ -20,6 +20,7 @@ from persona.backends.errors import AuthenticationError as _BackendAuthenticatio
 from persona_runtime.errors import TierNotConfiguredError
 
 from persona_api.errors import ModelBackendUnavailableError
+from persona_api.services.model_tiers import select_plan_tier_registry
 
 if TYPE_CHECKING:
     from fastapi import Request
@@ -58,3 +59,31 @@ def require_runtime_wired(request: Request, attr: str) -> None:
     """
     if getattr(request.app.state, attr, None) is None:
         raise ModelBackendUnavailableError(_NOT_CONFIGURED, context={"reason": "no_runtime"})
+
+
+def require_plan_model_backend(request: Request, tier: str) -> tuple[ChatBackend, bool]:
+    """The caller's plan-entitled backend for ``tier``, and whether that is the free plan.
+
+    The request-path twin of the runtime factory's plan gate (R9-339): the model list
+    comes from :func:`~persona_api.services.model_tiers.select_plan_tier_registry`, the
+    one place that reads the caller's plan, so a free plan resolves only free models
+    and a paid plan (or an install with no plans) resolves the paid tiers. A free plan
+    whose free registry lacks the tier gets the same 503 as a keyless install, never a
+    paid fallback. The caller must be authenticated (the owner scope is bound).
+    """
+    paid: TierRegistry | None = getattr(request.app.state, "tier_registry", None)
+    if paid is None:
+        raise ModelBackendUnavailableError(_NOT_CONFIGURED, context={"reason": "no_model_backend"})
+    free: TierRegistry | None = getattr(request.app.state, "free_tier_registry", None)
+    registry = select_plan_tier_registry(
+        rls_engine=request.app.state.rls_engine,
+        paid_tier_registry=paid,
+        free_tier_registry=free,
+    )
+    try:
+        backend = registry.get(tier)
+    except (_BackendAuthenticationError, TierNotConfiguredError) as exc:
+        raise ModelBackendUnavailableError(
+            _NOT_CONFIGURED, context={"reason": "no_model_key"}
+        ) from exc
+    return backend, free is not None and registry is free

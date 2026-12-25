@@ -38,7 +38,32 @@ __all__ = [
     "PlannedStep",
     "ScheduleChange",
     "Urgency",
+    "binds_across_triggers",
+    "opportunity_anchor",
 ]
+
+
+def opportunity_anchor(opportunity_key: str) -> str:
+    """The anchor an opportunity key names: everything after the trigger.
+
+    A key is ``{trigger}:{kind}/{ref}`` (:attr:`InitiativeCandidate.opportunity_key`);
+    the trigger holds no colon, the ref may (``own_x::node::n1``), so the split is at
+    the FIRST colon. A key with no colon is all anchor. A decline and the one live
+    notice per opportunity bind this, not the whole key (owner ruling 2026-10-30): the
+    same note raised again under another trigger is the same thing to the user.
+    """
+    return opportunity_key.split(":", 1)[1] if ":" in opportunity_key else opportunity_key
+
+
+def binds_across_triggers(opportunity_key: str) -> bool:
+    """Whether a decline and the live slot bind this key's anchor under every trigger.
+
+    Only a NODE anchor does (the scan's B4 case: one note raised again under another
+    trigger). A conversation or task anchor keeps the exact key, as before the ruling,
+    so A7's event candidates behave as they did (coordinator ruling 2026-10-30).
+    """
+    return opportunity_anchor(opportunity_key).startswith(f"{CitationKind.NODE.value}/")
+
 
 #: Bumped when the trigger catalogue changes (a versioned contract, the
 #: WELLBEING_CATEGORY_SET_VERSION discipline). A7 extends the enum ADDITIVELY.
@@ -172,10 +197,15 @@ class InitiativeCandidate(BaseModel):
             (A5-D-4); the scan orders citations anchor-first by contract.
         trigger: The closed noticing shape (A5-D-X-trigger-catalogue).
         why_now: What changed since the last scan that makes this timely (a fire
-            condition — research §6; also what flush-expiry re-checks).
+            condition, research §6; also what flush-expiry re-checks). USER-FACING
+            (R9-256): the one sentence the proposal opens with, addressed to the user
+            as "you", holding anything that could have changed lightly. The
+            ``observation`` is the grounding statement the judge checks and is not
+            shown.
         plan: The proposed steps with their category footprints.
         next_step: The concrete, user-visible next action (actionability is a
-            fire condition — no pure-FYI candidates).
+            fire condition: no pure-FYI candidates). USER-FACING: it follows "Want
+            me to" in the proposal, so it addresses the user as "you".
         value: The scan's value-to-the-user estimate in [0, 1]; gated against
             the configured threshold (below ⇒ silently not raised).
         acceptance: The would-they-welcome-it-now estimate in [0, 1]. A
@@ -188,6 +218,18 @@ class InitiativeCandidate(BaseModel):
             voicing to a different persona — A5-D-6 — before delivery).
         prompt_version: The scan-prompt artifact version that produced it.
         scanned_at: The schedule fire instant (tz-aware UTC) this scan ran for.
+        grounding_fingerprint: The fingerprint of the excerpts (and the judge's
+            prompt version) the grounding judge admitted this candidate on (set by
+            the pipeline at claim time; ``None`` before).
+        grounding_served_model: The chain member that gave that admission, as
+            ``"provider/model"``, read from the judge call's own served trace (set with the
+            fingerprint; ``None`` when unclear). At the flush the admitted verdict
+            stands, and only the mechanical checks re-run, when the fingerprint
+            still matches, this is the head of the judge's chain, and the message
+            names no time (each keep is audited as ``initiative.grounding_kept``);
+            otherwise the judge is asked again. Rollback hazard (``extra="forbid"``): a build
+            that predates these two fields cannot read a notice that carries them;
+            see the A5 state's standing bars for the strip before a rollback.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -210,6 +252,8 @@ class InitiativeCandidate(BaseModel):
     persona_id: str = Field(min_length=1)
     prompt_version: str = Field(min_length=1)
     scanned_at: datetime
+    grounding_fingerprint: str | None = None
+    grounding_served_model: str | None = None
 
     @field_validator("scanned_at")
     @classmethod
@@ -233,7 +277,8 @@ class InitiativeCandidate(BaseModel):
         candidate's content, so every persona's scan of the same opportunity
         derives the same key — the ledger's ``UNIQUE(owner_id, opportunity_key)``
         then guarantees one user-level notice per opportunity, and a decline of
-        this key binds all personas.
+        this key binds all personas. A decline and the live slot also bind the
+        anchor under any other trigger (:func:`opportunity_anchor`).
         """
         return f"{self.trigger.value}:{self.anchor.anchor}"
 

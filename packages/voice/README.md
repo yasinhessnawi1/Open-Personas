@@ -1,8 +1,8 @@
 # persona-voice
 
-> Real time voice for Open Persona. LiveKit WebRTC transport, streaming STT and TTS, turn taking, and persona conditioned generation.
+> Real time voice for Open Personas. LiveKit WebRTC transport, streaming STT and TTS, turn taking, and persona conditioned generation.
 
-`persona-voice` is the voice layer of the [Open Persona](../../README.md) stack: a
+`persona-voice` is the voice layer of the [Open Personas](../../README.md) stack: a
 real time, full duplex voice surface that puts sub-second audio on top of the
 **same** persona, typed memory, and tier routed runtime the text stack uses. The
 voice persona *is* the persona. It is never a thin prompt bypass.
@@ -34,8 +34,10 @@ Like the rest of the stack, it carries an **edition** stance
 
 - **cloud.** The token endpoint verifies the Clerk JWT (today's deployed
   behavior), scopes DB access by RLS, and meters credits.
-- **community.** No-auth local voice: a fixed local owner, no JWT, unmetered,
-  single owner ownership.
+- **community.** No-auth local voice: a fixed local owner, no JWT, single
+  owner ownership. A call is never refused at start or ended mid-call for
+  credits, and the daily spend cap does not apply. Each turn is still metered
+  into the local credits table so the cost display stays accurate (R9-132).
 
 ## Features
 
@@ -120,6 +122,22 @@ Like the rest of the stack, it carries an **edition** stance
 uv sync                       # install the workspace
 ```
 
+Where it runs:
+
+| Platform | Voice | Notes |
+|---|---|---|
+| Linux x86_64 | yes | production runs here |
+| Linux arm64 (aarch64) | yes | Raspberry Pi 5, Ampere, Graviton; tested in CI |
+| macOS on Apple Silicon (arm64) | yes | macOS 14 or later (ONNX Runtime and PyTorch publish macOS wheels for 14+ only); tested in CI |
+| macOS on Intel (x86_64) | no | PyTorch and ONNX Runtime no longer publish Intel macOS wheels, so the engine does not install |
+| Windows | no | the service refuses to start and says so; the rest of the community edition runs there |
+
+Nothing in voice needs a compiler. The voice activity detector is Silero VAD v5.1, shipped
+inside the package (MIT, Silero Team) and run on the `onnxruntime` package, which has
+wheels for every platform above, so `uv sync` or `pip install persona-voice` works on
+arm64 as it does on x86_64. The Docker image (`packages/voice/Dockerfile`) builds for
+`linux/amd64` and `linux/arm64` from the same file.
+
 `persona-voice` is consumed by `persona-api`; there is no standalone CLI. The
 token issuance app boots from `persona_voice.http.app`:
 
@@ -181,13 +199,13 @@ and the additive `VoiceLog`. Per minute billing and the V6 frontend land later.
 
 `persona-voice` is licensed under the **MIT License**; see [LICENSE](LICENSE). It
 is true OSI open source: free for **any** use, **including commercial**. It is
-part of the MIT licensed Open Persona engine
+part of the MIT licensed Open Personas engine
 (`persona-core` / `persona-runtime` / `persona-voice`); the application layer
 (`persona-api` / `persona-web`) is separately licensed
 PolyForm Noncommercial 1.0.0 (source-available, noncommercial).
 
 ## Links
 
-- [Open Persona root README](../../README.md)
+- [Open Personas root README](../../README.md)
 - [`persona-core`](../core/README.md) · [`persona-runtime`](../runtime/README.md) · [`persona-api`](../api/README.md) · [`persona-web`](../web/README.md)
 - [CHANGELOG](CHANGELOG.md)

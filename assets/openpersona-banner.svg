@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="300" viewBox="0 0 1200 300" role="img" aria-label="Open Persona — AI personas with real memory, real autonomy, and a real voice">
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="300" viewBox="0 0 1200 300" role="img" aria-label="Open Personas: AI personas with real memory, real autonomy, and a real voice">
   <style>
     .bg { fill: #faf7f2; }
     .fg { fill: #2b241d; }
@@ -43,6 +43,6 @@
   </g>
 
   <!-- wordmark -->
-  <text class="fg wordmark" x="80" y="150">Open Persona</text>
+  <text class="fg wordmark" x="80" y="150">Open Personas</text>
   <text class="sub tagline" x="82" y="196">AI personas with real memory, real autonomy, and a real voice.</text>
 </svg>

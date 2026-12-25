@@ -183,6 +183,7 @@ def test_catalog_carries_no_caller_state() -> None:
         "payg_lots",
         "low_balance",
         "subscription_status",
+        "has_live_subscription",
     }
     assert forbidden.isdisjoint(body.keys())
 

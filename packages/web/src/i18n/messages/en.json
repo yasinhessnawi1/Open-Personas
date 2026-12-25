@@ -1,10 +1,25 @@
 {
   "app": {
-    "name": "Open Persona",
+    "name": "Open Personas",
     "tagline": "Typed-memory AI personas with a tier-routed runtime.",
     "personaFallback": "Persona",
     "description": "Build and run typed-memory AI personas with a tier-routed runtime.",
     "close": "Close"
+  },
+  "sensitiveData": {
+    "dialogTitle": "Before your first conversation",
+    "what": "Some personal information is especially sensitive: your health, your religious or philosophical beliefs, your political opinions, your sex life or sexual orientation, your racial or ethnic origin, trade union membership, and genetic or biometric data.",
+    "why": "Your personas process everything you tell them in order to hold the conversation, and they remember it for later conversations. If you tell them something sensitive, it is processed the same way, and we need your explicit consent for that.",
+    "delete": "You can delete it whenever you like: delete a conversation on the Conversations page, forget a memory on the Memory page, or delete your account in Settings. You can change this choice in Settings at any time.",
+    "notNowNote": "If you choose Not now, you can still chat. Please don't share sensitive information with your personas.",
+    "agree": "I agree",
+    "notNow": "Not now",
+    "saveFailed": "We could not save your choice just now. Nothing changed. Try again in a moment.",
+    "settingsLabel": "Sensitive information",
+    "statusAgreed": "You agreed on {date}.",
+    "statusDeclined": "You chose Not now on {date}.",
+    "statusNone": "You have not answered yet.",
+    "withdraw": "Withdraw my consent"
   },
   "profile": {
     "nameNudge": {
@@ -19,14 +34,14 @@
     }
   },
   "scaffold": {
-    "title": "Open Persona web app",
+    "title": "Open Personas web app",
     "subtitle": "Scaffold is live. Auth, personas, chat, runs, and authoring land in the spec-09 tasks.",
     "cta": "View personas"
   },
   "home": {
     "title": "Home",
     "subtitle": "Your typed-memory agents, ready when you are.",
-    "subtitleNew": "Welcome to Open Persona. Let's build your first agent.",
+    "subtitleNew": "Welcome to Open Personas. Let's build your first agent.",
     "create": "New persona",
     "jumpBackIn": "Jump back in",
     "manageAll": "Manage all personas",
@@ -150,11 +165,27 @@
     "dark": "Dark",
     "system": "System"
   },
+  "accountDeleted": {
+    "title": "Your account is deleted",
+    "body": "Everything in it has been removed: your personas, their memory, your conversations and your files.",
+    "kept": "Invoices and payment records are kept for the legal retention period, no longer linked to you.",
+    "home": "Back to the start page"
+  },
   "settings": {
     "title": "Settings",
     "subtitle": "Account, appearance, and how the instrument behaves. Stored per account.",
     "account": "Account",
     "accountHint": "Manage your account from the avatar menu in the header.",
+    "deleteAccount": "Delete account",
+    "deleteAccountExplain": "This deletes your account and everything in it, at once: every persona, its memory, conversations and files. It cannot be undone, and there is no grace period.",
+    "deleteAccountKept": "Your saved payment methods are removed. Invoices and payment records are kept for the legal retention period, no longer linked to you.",
+    "deleteAccountRefund": "Your plan ends now. Unused days and unused prepaid credits are not refunded. If you want a refund, contact support before you delete your account.",
+    "deleteAccountStart": "Delete my account",
+    "deleteAccountConfirmLabel": "To confirm, type {expected}",
+    "deleteAccountConfirm": "Delete everything",
+    "deleteAccountWorking": "Deleting",
+    "deleteAccountCancel": "Cancel",
+    "deleteAccountFailed": "The deletion did not start. Check what you typed and try again.",
     "balance": "Balance",
     "balanceUnlimited": "Unlimited",
     "creditsHint": "Your balance is spent per turn, by model tier.",
@@ -248,10 +279,14 @@
     "packLabelPriced": "{price} for {credit} to spend",
     "packExpiryNote": "Credits from a pack last {months} months from the day you buy them.",
     "checkoutUnavailable": "We could not open checkout just now. Nothing was charged. Try again in a moment.",
+    "planChangeNote": "You have a subscription. Manage or cancel it in Manage subscription; once it has ended you can choose a plan here.",
+    "secondSubscriptionRefused": "You already have a subscription, so we did not start a second one. Nothing was charged. Reload this page to see it, and manage or cancel it in Manage subscription.",
+    "immediateStartConsent": "I ask for my purchase to start now. I can still withdraw within 14 days of buying. A credit pack is refunded for its unused credits. A plan is refunded pro rata, by whichever is smaller: the unused part of the billing period, or the unused part of its included credits.",
     "autoTopupLabel": "Auto top-up",
     "autoTopupExplain": "When your balance drops below {threshold}, we add {amount} automatically so your personas keep working. Turn it off any time.",
     "autoTopupProOnly": "Auto top-up comes with the Pro plan. Until then you can add credits whenever you like.",
     "autoTopupFailed": "We could not change that just now. Nothing was charged.",
+    "autoTopupConsent": "I ask for each automatic top-up to start as soon as it is charged. I can still withdraw from a top-up within 14 days of it being charged, and its unused credits are refunded.",
     "lotsLabel": "Your credit packs",
     "lotsHint": "Packs are spent oldest first, so the one closest to expiring goes first.",
     "lotRemaining": "{remaining} of {total} left",
@@ -277,7 +312,20 @@
     "endOfList": "End of conversations.",
     "shownOf": "Showing {shown} of {total}",
     "newMessage": "New message",
-    "forgetMemoryCheckbox": "Also forget what {name} learned here"
+    "forgetMemoryCheckbox": "Also forget what {name} learned here",
+    "forgetMemoryFacts": "{count, plural, =0 {No facts in Memory were learned only here.} one {This also removes # fact from Memory that was learned only here.} other {This also removes # facts from Memory that were learned only here.}}",
+    "forgetMemoryFactsKept": "{count, plural, one {# fact stays because something else in Memory also supports it. Its wording may still include words from this conversation.} other {# facts stay because something else in Memory also supports them. Their wording may still include words from this conversation.}}",
+    "deleteFailed": "Couldn't delete {name}. Try again in a moment.",
+    "releaseItem": "Let {name} bring this up again",
+    "holdItem": "Keep this out of {name}'s suggestions",
+    "releaseTitle": "Let {name} bring this conversation up?",
+    "releaseBody": "You shared something sensitive here, so {name} keeps this conversation out of anything it starts on its own. If you allow it, {name} may draw on the rest of what it learned here when it reaches out to you. It still never brings up what it marked as sensitive, and it never quotes these messages. If you share something sensitive here again, it is held back again. You can undo this from this menu at any time.",
+    "releaseConfirm": "Allow",
+    "released": "{name} may bring this conversation up again.",
+    "heldAgain": "{name} will keep this conversation out of its suggestions again.",
+    "holdChanged": "Something new was shared in this conversation, so it is still held back. Open the menu to look at it again.",
+    "holdFailed": "That did not save. Try again.",
+    "stillHeld": "This conversation is still held back. Open the menu to look at it again."
   },
   "personaPicker": {
     "choosePersona": "Choose a persona",
@@ -524,6 +572,12 @@
       "resolvedGeneric": "Done.",
       "expiredReflection": "This expired before it was answered."
     },
+    "held": {
+      "heldWhilePaused": "The task is paused, so it carries on from here when you resume it.",
+      "heldAtTheCap": "The task has used its budget, so it carries on from here when you raise the cap with Raise cap on the task page.",
+      "holdFailed": "The task could not be set to carry on by itself. Pick it up from the task page when you want it to continue.",
+      "heldNoWorker": "The action is done, and the task will carry on once background work is running again."
+    },
     "valueNone": "Not set"
   },
   "tasks": {
@@ -713,7 +767,37 @@
     "answerOnTask": "This one is waiting for you. Answer on its task page.",
     "answerOnTaskLink": "Open the task"
   },
+  "hologram": {
+    "label": "Hologram of {name}: {figure}",
+    "ofPersona": "Hologram of {name}",
+    "title": "{name}'s hologram",
+    "choose": "Choose a hologram",
+    "change": "Change",
+    "automatic": "Automatic",
+    "madeForIt": "Made for this persona",
+    "make": "Make one",
+    "makeAnother": "Make another",
+    "making": "Making…",
+    "makeHint": "Have one made from who this persona is. It takes a minute or two, and you can leave the page.",
+    "problems": {
+      "off": "Making holograms is switched off right now. You can pick one below.",
+      "failed": "That didn't work this time. Try again, or pick one below.",
+      "limit": "That is as many as you can make for now. Try again later, or pick one below.",
+      "slow": "It is taking longer than usual. Open this page again in a while to see it."
+    },
+    "done": "Done",
+    "hide": "Hide hologram",
+    "show": "Show hologram",
+    "figures": {
+      "person": "Person",
+      "robot": "Robot",
+      "oak": "Oak tree",
+      "star": "Star"
+    }
+  },
   "author": {
+    "figure": "Hologram",
+    "figureHint": "The 3D figure people see. Leave it on automatic, and one is made from who the persona is.",
     "describeByline": "New persona",
     "describeTitle": "Describe your persona",
     "describeHint": "One or two sentences. The frontier model drafts the identity, worldview, and constraints. You refine from there.",
@@ -800,6 +884,11 @@
     "saving": "Saving…",
     "saveError": "Couldn't save. {error}",
     "saveFailed": "Something went wrong while saving.",
+    "conflictTitle": "This persona was changed somewhere else",
+    "conflictBody": "This persona was changed somewhere else after you opened this page, for example a tool allowed in a chat or a new voice, and that change could not be combined with your edits here. Your edits are still on this page, and nothing was saved over the other change. To save them, undo your change to that part (for example the list of tools or the voice) and saving starts again. Or reload to get the latest version, which throws away your edits here.",
+    "conflictReload": "Reload and lose my edits",
+    "conflictKeepEditing": "Keep editing",
+    "conflictStatus": "Not saved: this persona was changed somewhere else",
     "capabilitiesTitle": "Capabilities",
     "capabilityCount": "{count} of ~10 capabilities selected",
     "capabilityCapHint": "Around 10 keeps the persona focused and accurate.",
@@ -854,7 +943,7 @@
     "avatarUploadError": "Couldn't upload that image. Try a different file.",
     "creatingTitle": "Creating your persona",
     "creatingStep1": "Saving your persona…",
-    "creatingStep2": "Generating identity image…",
+    "creatingStep2": "Setting up its identity…",
     "creatingStep3": "Bringing your persona to life…",
     "epistemicLabel": "Epistemic marker",
     "epistemic": {
@@ -894,6 +983,7 @@
     "toolUsingNow": "Using {tool}…",
     "toolError": "Tool error",
     "error": "Something went wrong while streaming. The conversation was reloaded.",
+    "turnUnsaved": "The answer above was delivered, but it could not be saved to this conversation, so there is no need to send it again.",
     "empty": "Send a message to start.",
     "tierLabel": "Model tier: {tier}",
     "originatedBadge": "Started this",
@@ -1511,6 +1601,8 @@
     "whatsKnown": "What's known",
     "whatsKnownHint": "Edit to correct. It's re-indexed across your personas",
     "openConversation": "Open conversation",
+    "openRun": "Open run",
+    "openTask": "Open task",
     "editing": "You're editing this memory.",
     "saveCorrection": "Save correction",
     "saved": "Saved",
@@ -1571,6 +1663,15 @@
     "episodicForgetGistBody": "This removes every raw memory it summarises. This can't be undone.",
     "episodicForgetMemberTitle": "Forget this raw memory?",
     "episodicForgetMemberBody": "This also removes the compressed memory it belongs to (it can't summarise nothing). This can't be undone.",
+    "episodicKindSaved": "Saved from Claude",
+    "episodicKindFact": "Fact saved with a turn",
+    "episodicFactCount": "{count, plural, =0 {no facts} one {# fact} other {# facts}}",
+    "episodicExpandFacts": "Show facts",
+    "episodicCollapseFacts": "Hide facts",
+    "episodicForgetSavedTitle": "Forget this saved turn?",
+    "episodicForgetSavedBody": "This removes the turn and the facts saved with it. This can't be undone.",
+    "episodicForgetFactTitle": "Forget this fact?",
+    "episodicForgetFactBody": "The turn it was saved with stays. This can't be undone.",
     "episodicForgetConfirm": "Forget",
     "episodicManagerTitle": "What they've recalled",
     "forgetDialogTitle": "Also forget these {count, plural, one {# memory} other {# memories}}?",
@@ -1600,7 +1701,7 @@
       "disable": "Disable for this persona"
     },
     "tier": {
-      "vetted": "Vetted · reviewed by Open Persona",
+      "vetted": "Vetted · reviewed by Open Personas",
       "community": "Community · hand-picked, not formally reviewed",
       "thirdParty": "Third-party · from {source}",
       "builtin": "Built-in",
@@ -1612,7 +1713,7 @@
       "sourceCommit": "From {project} @ {commit}"
     },
     "consent": {
-      "disclosure": "This speciality is instructions your persona will follow: {tier} content from {source} that Open Persona hasn't reviewed. Most specialities are helpful, but because one could include hidden instructions that steer your persona in ways you didn't intend, enable it only if you trust the source. You can disable it anytime.",
+      "disclosure": "This speciality is instructions your persona will follow: {tier} content from {source} that Open Personas hasn't reviewed. Most specialities are helpful, but because one could include hidden instructions that steer your persona in ways you didn't intend, enable it only if you trust the source. You can disable it anytime.",
       "regate": "This speciality changed since you enabled it. Review it and enable again to keep it active.",
       "deferred": "You'll confirm consent after saving this persona.",
       "grant": "Enable, I trust this source",
@@ -1767,20 +1868,6 @@
     "tasksRun": "Tasks run",
     "filesTitle": "{name}'s files",
     "filesEmpty": "Nothing here yet. Files this persona produces or you share with it will show up here.",
-    "avatar": {
-      "edit": "Edit avatar",
-      "title": "Avatar",
-      "replace": "Replace image",
-      "uploading": "Uploading…",
-      "regenerate": "Regenerate",
-      "regenerating": "Regenerating…",
-      "regenHint": "Regenerating drafts a new portrait from the persona's identity. It takes a moment, and the new image appears when it's ready.",
-      "regenTimeout": "Still working. Check back in a moment.",
-      "regenFailed": "Couldn't start regeneration. Try again.",
-      "regenGaveUp": "We couldn't draw a new portrait this time. Try again in a bit, or upload your own image.",
-      "uploadFailed": "Couldn't upload that image. Try another file.",
-      "done": "Done"
-    },
     "memoriesModal": {
       "title": "Memories",
       "openGraph": "Open the graph",
@@ -1788,6 +1875,8 @@
       "unavailable": "Memory isn't available in this deployment.",
       "empty": "No memories yet. They grow from conversations.",
       "openConversation": "Open the conversation",
+      "openRun": "Open the run",
+      "openTask": "Open the task",
       "more": "+{count} more in the graph",
       "close": "Close"
     },
@@ -1879,7 +1968,7 @@
     },
     "signIn": {
       "title": "Welcome back",
-      "startSubtitle": "Sign in to continue to Open Persona.",
+      "startSubtitle": "Sign in to continue to Open Personas.",
       "passwordSubtitle": "Enter your password to continue.",
       "continue": "Continue",
       "continuing": "Continuing…",
@@ -1888,7 +1977,7 @@
       "change": "Change",
       "forgot": "Forgot password?",
       "passwordPlaceholder": "Enter your password",
-      "newHere": "New to Open Persona?",
+      "newHere": "New to Open Personas?",
       "createAccount": "Create an account",
       "mfaTitle": "Verify it's you",
       "mfaBody": "Enter the 6-digit code we sent to <em>{email}</em>.",

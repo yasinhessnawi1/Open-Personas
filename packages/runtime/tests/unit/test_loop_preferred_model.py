@@ -287,6 +287,22 @@ async def test_preferred_model_preempts_scorer_and_fronts_backend() -> None:
     assert d.model_candidates == ()
 
 
+def test_fronting_a_preferred_model_keeps_the_tiers_wait_limit() -> None:
+    # R9-386: the fronted chain is a new object, so the limit has to be carried over.
+    registry, subs = _frontier_registry_with_subs()
+    passthrough = ScriptedBackend([], provider_name="openrouter", model_name=_PREFERRED_ID)
+    loop, _ = _build_loop(
+        persona=_persona(),
+        registry=registry,
+        preferred_backend_provider=_provider_returning(passthrough),
+    )
+    tier = MultiModelChatBackend(subs, tier_name="frontier", first_reply_timeout_s=7.0)  # type: ignore[arg-type]
+    fronted = loop._front_preferred_backend(tier, _PREFERRED_ID)
+    assert isinstance(fronted, MultiModelChatBackend)
+    assert fronted.backends == [passthrough, *subs]
+    assert (fronted.tier_name, fronted.first_reply_timeout_s) == ("frontier", 7.0)
+
+
 @pytest.mark.asyncio
 async def test_preferred_openrouter_model_completes_a_real_tool_dispatch_turn() -> None:
     # R9-030: the exact shape M2-I2's tests deliberately avoided (its multi-round

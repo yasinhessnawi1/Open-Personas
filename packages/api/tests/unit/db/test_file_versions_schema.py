@@ -1,6 +1,6 @@
 """Spec FV0 T8: ``files`` and ``file_versions`` on the canonical metadata and in community.
 
-Migration 061 creates both tables from these same ``Table`` objects (split-home), so the
+Migration 076 creates both tables from these same ``Table`` objects (split-home), so the
 model and the migration cannot disagree on columns, keys or constraints; the round trip on
 Postgres, the RLS and every constraint are in
 ``tests/integration/test_file_versions_migration.py``. Here: the shape D-FV0-30 and the
@@ -30,7 +30,7 @@ from sqlalchemy.schema import CreateTable
 if TYPE_CHECKING:
     from sqlalchemy.engine import Engine
 
-_MIGRATION = Path(__file__).resolve().parents[3] / "alembic" / "versions" / "061_file_versions.py"
+_MIGRATION = Path(__file__).resolve().parents[3] / "alembic" / "versions" / "076_file_versions.py"
 OWNER = "owner_1"
 
 
@@ -133,7 +133,7 @@ def test_the_postgres_ddl_uses_jsonb_and_a_server_uuid() -> None:
 
 
 def test_the_migration_creates_these_tables_and_owns_their_rls() -> None:
-    """Split-home: 061 creates the canonical tables (so they cannot drift) and their RLS."""
+    """Split-home: 076 creates the canonical tables (so they cannot drift) and their RLS."""
     source = _MIGRATION.read_text(encoding="utf-8")
     tree = ast.parse(source)
     imported = {
@@ -143,11 +143,11 @@ def test_the_migration_creates_these_tables_and_owns_their_rls() -> None:
         for alias in node.names
     }
     assert imported == {"files", "file_versions"}
-    assert 'down_revision = "060_document_index_backlog"' in source
+    assert 'down_revision = "075_document_index_backlog"' in source
     assert "_RLS_PREDICATE = \"owner_id = current_setting('app.current_user_id', true)\"" in source
     from persona_api.db.rls import _POLICIES  # noqa: PLC0415
 
-    assert not {"files", "file_versions"} & set(_POLICIES)  # 061 owns their RLS
+    assert not {"files", "file_versions"} & set(_POLICIES)  # 076 owns their RLS
 
 
 # ----- community (SQLite) ---------------------------------------------------------------

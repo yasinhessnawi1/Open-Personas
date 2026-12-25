@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Final, Literal, TypeVar, get_args
 
 from pydantic import SecretStr
 
-from persona.backends.config import DEFAULT_BASE_URLS, Provider
+from persona.backends.config import DEFAULT_BASE_URLS, LOCAL_PROVIDERS, Provider
 from persona.backends.errors import (
     AuthenticationError,
     IncompleteTierConfigError,
@@ -54,13 +54,11 @@ _ProviderStr = TypeVar("_ProviderStr", bound=str)
 
 _LOG = get_logger("persona.backends.credentials")
 
-# D-20-15 — keyless providers (no PERSONA_<NAME>_API_KEY env var consulted).
-_KEYLESS_PROVIDERS: Final[frozenset[str]] = frozenset({"ollama", "local"})
-
-# D-20-18 — providers that the parser must reject inside a MODELS list (even
+# D-20-15: the local providers are keyless (no PERSONA_<NAME>_API_KEY env var
+# consulted), and D-20-18: the parser rejects them inside a MODELS list (even
 # though they appear in the Provider Literal as single-backend fast-path
-# targets). The hint text routes operators to the correct alternative.
-_LOCAL_PROVIDERS_REJECTED_IN_MODELS_LISTS: Final[frozenset[str]] = frozenset({"local", "ollama"})
+# targets). Both read the one :data:`LOCAL_PROVIDERS` set. The hint text routes
+# operators to the correct alternative.
 
 _LOCAL_REJECT_HINTS: Final[dict[str, str]] = {
     "local": "use PERSONA_LOCAL_MODEL_ID single-backend fast path",
@@ -160,7 +158,7 @@ class ProviderCredentialResolver:
 
         Implements D-20-15's three-tier disposition:
 
-        1. Provider in :data:`_KEYLESS_PROVIDERS` → return with ``api_key=None``.
+        1. Provider in :data:`LOCAL_PROVIDERS` (keyless) → return with ``api_key=None``.
         2. ``PERSONA_<PROVIDER>_API_KEY`` absent → raise
            :class:`ProviderCredentialMissingError`.
         3. ``PERSONA_<PROVIDER>_API_KEY`` set but empty/whitespace → raise
@@ -194,7 +192,7 @@ class ProviderCredentialResolver:
                     context={"provider": provider, "env_var": _CLOUDFLARE_ACCOUNT_ID_ENV},
                 )
             base_url = f"{base_url}{account_id}{_CLOUDFLARE_CHAT_URL_SUFFIX}"
-        if provider in _KEYLESS_PROVIDERS:
+        if provider in LOCAL_PROVIDERS:
             return ProviderCredentials(provider=provider, api_key=None, base_url=base_url)
         raw_key = self._env.get(key_var)
         if raw_key is None:
@@ -298,7 +296,7 @@ def parse_models_list(tier_name: str, raw_value: str) -> list[tuple[Provider, st
         # D-20-18 EXPLICIT REJECT — fires AFTER Provider Literal validation
         # (so unknown-provider takes precedence over reject-hint) BEFORE
         # credential lookup (so we don't waste a resolver call).
-        if provider_token in _LOCAL_PROVIDERS_REJECTED_IN_MODELS_LISTS:
+        if provider_token in LOCAL_PROVIDERS:
             raise LocalProviderInModelsListError(
                 f"PERSONA_{tier_name.upper()}_MODELS rejects {provider_token!r} "
                 f"at position {position}",

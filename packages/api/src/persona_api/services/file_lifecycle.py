@@ -17,9 +17,9 @@
   a document delete (:func:`delete_document_files`), a conversation delete (every
   document's file, uploaded or produced, before the conversation row, since
   ``files_document_ref_check`` refuses the ``SET NULL`` otherwise; produced files without a
-  doc ref keep D-FV0-04 and lose only their home), and a persona delete
-  (:func:`delete_persona_files`, so versions on S3 go too; the database cascade alone
-  would leave them).
+  doc ref keep D-FV0-04 and lose only their home). A persona delete is not one of them:
+  the persona erasure (:mod:`persona_api.services.erasure_service`) removes everything
+  stored under the persona, every version included, and the rows cascade.
 
 Every query runs through the T8 store in the owner's session (RLS on Postgres, the owner
 predicate everywhere).
@@ -46,7 +46,6 @@ __all__ = [
     "delete_document_files",
     "delete_file_for_ref",
     "delete_files",
-    "delete_persona_files",
     "hidden_listing_paths",
     "listing_facts",
 ]
@@ -149,18 +148,4 @@ def delete_document_files(
         owner_id=owner_id,
         persona_id=persona_id,
         file_ids=store.document_files(conversation_id, doc_ref),
-    )
-
-
-def delete_persona_files(
-    *, rls_engine: Engine, file_storage: FileStorage, owner_id: str, persona_id: str
-) -> set[str]:
-    """Delete every file of a persona, bytes included, before the persona row goes."""
-    store = PostgresFileVersionStore(rls_engine, owner_id)
-    return delete_files(
-        rls_engine=rls_engine,
-        file_storage=file_storage,
-        owner_id=owner_id,
-        persona_id=persona_id,
-        file_ids=store.persona_files(persona_id),
     )

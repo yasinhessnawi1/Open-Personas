@@ -24,9 +24,9 @@ from typing import Any
 
 import pytest
 from fastapi import BackgroundTasks, FastAPI
-from persona.imagegen import SyntheticPersonaHasNoPortraitError
+from persona.imagegen import ImageGenUnavailableError, SyntheticPersonaHasNoPortraitError
 from persona.jobs import JobState
-from persona_api.config import Edition
+from persona_api.config import APIConfig, Edition
 from persona_api.errors import register_exception_handlers
 from persona_api.jobs.handlers.avatar import AVATAR_JOB_TYPE
 from persona_api.jobs.queue import JobRecord
@@ -126,13 +126,18 @@ def _request(
     job_queue: _FakeQueue | None,
     in_process_worker: SimpleNamespace | None,
     inline_only: bool = False,
+    generation_enabled: bool = True,
     image_backend: object | None = object(),
 ) -> SimpleNamespace:
     state = SimpleNamespace(
         rls_engine=object(),
         embedder=object(),
         audit_root="/tmp/audit",
-        config=SimpleNamespace(edition=Edition.cloud, avatar_inline_only=inline_only),
+        config=SimpleNamespace(
+            edition=Edition.cloud,
+            avatar_inline_only=inline_only,
+            avatar_generation_enabled=generation_enabled,
+        ),
         job_queue=job_queue,
         in_process_worker=in_process_worker,
         image_backend=image_backend,
@@ -278,6 +283,55 @@ def test_regenerate_falls_back_inline_without_a_worker(recorded_calls: list[str]
     assert queue.enqueued == []
     asyncio.run(background())
     assert recorded_calls == ["avatar"]
+
+
+# ---------------------------------------------------------------------------
+# Portraits switched off (PERSONA_API_AVATAR_GENERATION_ENABLED=false).
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("worker", [None, _worker(AVATAR_JOB_TYPE)], ids=["inline", "queue"])
+def test_switched_off_a_create_draws_nothing_and_promises_nothing(
+    recorded_calls: list[str], worker: SimpleNamespace | None
+) -> None:
+    queue = _FakeQueue()
+    detail, background = _create(
+        _request(job_queue=queue, in_process_worker=worker, generation_enabled=False)
+    )
+
+    assert queue.enqueued == []
+    assert detail.avatar_status is None
+    asyncio.run(background())
+    assert recorded_calls == ["voice"]
+
+
+@pytest.mark.parametrize("worker", [None, _worker(AVATAR_JOB_TYPE)], ids=["inline", "queue"])
+def test_switched_off_a_regenerate_is_refused_before_anything_is_queued(
+    recorded_calls: list[str], worker: SimpleNamespace | None
+) -> None:
+    queue = _FakeQueue()
+    background = BackgroundTasks()
+    with pytest.raises(ImageGenUnavailableError):
+        asyncio.run(
+            personas_routes.regenerate_avatar(
+                _PERSONA,
+                _request(  # type: ignore[arg-type]
+                    job_queue=queue, in_process_worker=worker, generation_enabled=False
+                ),
+                background,
+                SimpleNamespace(id=_OWNER, email=None),  # type: ignore[arg-type]
+            )
+        )
+
+    assert queue.enqueued == []
+    asyncio.run(background())
+    assert recorded_calls == []
+
+
+def test_the_switch_is_on_by_default_and_read_from_its_setting() -> None:
+    field = APIConfig.model_fields["avatar_generation_enabled"]
+    assert field.default is True
+    assert field.validation_alias == "PERSONA_API_AVATAR_GENERATION_ENABLED"
 
 
 # ---------------------------------------------------------------------------
@@ -514,3 +568,28 @@ def test_a_malformed_presentation_does_not_break_the_detail(
     monkeypatch.setattr(personas_routes.persona_service, "get_persona", lambda **_: row)
     detail = _get(_request(job_queue=_FakeQueue(latest=None), in_process_worker=None), monkeypatch)
     assert detail.presentation is None
+
+
+def test_a_queue_that_fails_never_fails_the_create(
+    recorded_calls: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R9-293 review LOW-6: the persona is complete; a failing enqueue costs only the portrait.
+
+    The create answers with the persona, and does not tell the web to wait for an avatar
+    that nothing will draw.
+    """
+
+    def _down(*_a: Any, **_k: Any) -> None:  # noqa: ANN401
+        msg = "the job table is unreachable"
+        raise ConnectionError(msg)
+
+    monkeypatch.setattr(personas_routes, "enqueue_avatar_generation", _down)
+
+    detail, background = _create(
+        _request(job_queue=_FakeQueue(), in_process_worker=_worker(AVATAR_JOB_TYPE))
+    )
+
+    assert detail.id == _PERSONA
+    assert detail.avatar_status is None
+    asyncio.run(background())
+    assert recorded_calls == ["voice"], "no inline portrait either: the queue was chosen"

@@ -31,7 +31,12 @@ from typing import TYPE_CHECKING, Protocol
 
 from persona.audit import AuditAction, AuditEvent
 from persona.graph.entities import normalize_surface
-from persona.graph.errors import GraphProtectedNodeError, NodeMergeError
+from persona.graph.errors import (
+    STALE_WRITE_ATTEMPTS,
+    GraphProtectedNodeError,
+    GraphStaleWriteError,
+    NodeMergeError,
+)
 from persona.graph.models import (
     CanonicalEntity,
     ConceptNode,
@@ -55,6 +60,7 @@ if TYPE_CHECKING:
     from persona.audit import AuditLogger
     from persona.graph.config import GraphSettings
     from persona.graph.models import NodeVersion
+    from persona.graph.postgres import NodeReleaser
     from persona.graph.protocol import GraphIndex, KnowledgeCandidate, MergeOutcome
     from persona.stores.embedder import Embedder
 
@@ -79,12 +85,18 @@ class _StoreBackend(Protocol):
     def read_version_for_restore(
         self, owner_id: str, version_id: str
     ) -> tuple[NodeVersion, list[float]] | None: ...
-    def delete_node(self, owner_id: str, node_id: str) -> int | None: ...
+    def delete_node_and_members(self, owner_id: str, node_id: str) -> dict[str, int]: ...
     def insert_node_if_absent(
         self, owner_id: str, node: ConceptNode, embedding: Sequence[float]
     ) -> int | None: ...
     def update_node(
-        self, owner_id: str, node: ConceptNode, embedding: Sequence[float]
+        self,
+        owner_id: str,
+        node: ConceptNode,
+        embedding: Sequence[float],
+        *,
+        expected_content_hash: str,
+        expected_provenance: Sequence[NodeProvenance],
     ) -> int | None: ...
     def surrogates_for_owner(self, owner_id: str) -> list[int]: ...
     def surrogates_for_nodes(self, owner_id: str, node_ids: Sequence[str]) -> list[int]: ...
@@ -228,11 +240,18 @@ class PostgresGraphStore:
                 "the SELF node is not deletable",
                 context={"node_id": node_id, "op": "delete"},
             )
-        surrogate = self._backend.delete_node(owner_id, node_id)  # Postgres (authoritative)
-        if surrogate is None:
+        # Postgres (authoritative): the node and every node merged into it (R9-287).
+        gone = self._backend.delete_node_and_members(owner_id, node_id)
+        if node_id not in gone:
             return False
-        self._emit_audit(owner_id, AuditAction.DELETE, source=WriteSource.USER, node_id=node_id)
-        self._index.remove(surrogate)  # same path; raises on failure (stale entry benign)
+        # One DELETE event per node that went, the forgotten one first (round 2 LOW-2).
+        order = [node_id, *sorted(set(gone) - {node_id})]
+        for deleted in order:
+            self._emit_audit(owner_id, AuditAction.DELETE, source=WriteSource.USER, node_id=deleted)
+        # Every entry that went (round 3 nit): a member usually left the index when it was
+        # merged, and removing an absent surrogate is a no-op.
+        for deleted in order:
+            self._index.remove(gone[deleted])  # same path; raises on failure
         return True
 
     # ===== the user's self node (Spec K6) =================================
@@ -314,6 +333,22 @@ class PostgresGraphStore:
         return node
 
     def _rename_self_node(self, owner_id: str, existing: ConceptNode, new_name: str) -> ConceptNode:
+        """Rename the SELF node, read afresh and tried again if it changed meanwhile (node CAS)."""
+        for attempt in range(STALE_WRITE_ATTEMPTS):
+            try:
+                return self._rename_self_node_once(owner_id, existing, new_name)
+            except GraphStaleWriteError:
+                if attempt == STALE_WRITE_ATTEMPTS - 1:
+                    raise
+                fresh = self._backend.get_node(owner_id, existing.id)
+                if fresh is None:  # pragma: no cover - SELF is never deleted
+                    raise
+                existing = fresh
+        raise AssertionError  # pragma: no cover - the loop returns or raises
+
+    def _rename_self_node_once(
+        self, owner_id: str, existing: ConceptNode, new_name: str
+    ) -> ConceptNode:
         now = datetime.now(UTC)
         provenance = (
             *existing.provenance,
@@ -335,7 +370,13 @@ class PostgresGraphStore:
             created_at=existing.created_at,
         )
         vector = self._embedder.encode([renamed.content])[0]
-        surrogate = self._backend.update_node(owner_id, renamed, vector)
+        surrogate = self._backend.update_node(
+            owner_id,
+            renamed,
+            vector,
+            expected_content_hash=existing.content_hash,
+            expected_provenance=existing.provenance,
+        )
         if surrogate is None:  # pragma: no cover - existing was just read
             raise NodeMergeError("self node vanished before rename", context={"owner_id": owner_id})
         self._index.replace(surrogate=surrogate, vector=list(vector))
@@ -420,6 +461,16 @@ class PostgresGraphStore:
         return self._backend.get_node_versions(owner_id, node_id)
 
     def restore_node_version(self, owner_id: str, node_id: str, version_id: str) -> ConceptNode:
+        """:meth:`_restore_once`, read afresh and tried again if the node changed (node CAS)."""
+        for attempt in range(STALE_WRITE_ATTEMPTS):
+            try:
+                return self._restore_once(owner_id, node_id, version_id)
+            except GraphStaleWriteError:
+                if attempt == STALE_WRITE_ATTEMPTS - 1:
+                    raise
+        raise AssertionError  # pragma: no cover - the loop returns or raises
+
+    def _restore_once(self, owner_id: str, node_id: str, version_id: str) -> ConceptNode:
         """Re-apply a version's content + embedding as the current account (K7-D-1 restore).
 
         The reversibility primitive: reads the window-closed version row (byte-exact
@@ -459,7 +510,13 @@ class PostgresGraphStore:
             ),
             created_at=current.created_at,
         )
-        surrogate = self._backend.update_node(owner_id, restored, embedding)
+        surrogate = self._backend.update_node(
+            owner_id,
+            restored,
+            embedding,
+            expected_content_hash=current.content_hash,
+            expected_provenance=current.provenance,
+        )
         if surrogate is None:  # pragma: no cover - current was just read
             raise NodeMergeError(
                 "node vanished before restore", context={"node_id": node_id, "owner_id": owner_id}
@@ -695,6 +752,8 @@ def build_graph_store(
     embedder: Embedder,
     audit_logger: AuditLogger,
     settings: GraphSettings | None = None,
+    persona_guard: bool,
+    node_releaser: NodeReleaser | None,
 ) -> PostgresGraphStore:
     """Composition root: wire the transport, index, merge engine, and store.
 
@@ -708,7 +767,9 @@ def build_graph_store(
     from persona.graph.postgres import PostgresGraphBackend
 
     resolved = settings or _Settings()
-    backend = PostgresGraphBackend(engine=engine)
+    backend = PostgresGraphBackend(
+        engine=engine, persona_guard=persona_guard, node_releaser=node_releaser
+    )
     index = make_graph_index(
         settings=resolved, engine=engine, float32_fetch=backend.embeddings_by_surrogate
     )

@@ -84,7 +84,7 @@ async def test_send_reply_uses_re_subject_author_from_and_threading() -> None:
     call = client.calls[0]
     assert call["subject"] == "Re: Deposit dispute"
     assert call["to"] == "user@x"
-    assert call["from_"] == "Astrid via Open Persona <inbound@personas.app>"
+    assert call["from_"] == "Astrid via Open Personas <inbound@personas.app>"
     assert ("In-Reply-To", "<r@x>") in call["headers"]
 
 

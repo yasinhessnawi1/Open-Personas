@@ -3,10 +3,12 @@
 import { Lock, Mic, Plus, ShieldCheck, Wrench, X } from "lucide-react";
 import { useTranslations } from "next-intl";
 import type { ComponentType } from "react";
+import { HologramPicker } from "@/components/hologram/hologram-picker";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 // Spec V6 C2 — the voice-selector contribution (F5/Spec 10 own the screen).
 import { VoiceSelector } from "@/components/voice/voice-selector";
+import { chosenHologram, writeHologram } from "@/lib/hologram/figure";
 import {
   EPISTEMIC_OPTIONS,
   type PersonaDoc,
@@ -194,6 +196,22 @@ export function PersonaForm({
             }
           />
         </Field>
+        {/* A saved persona's page has its own place for this, in its header. */}
+        {personaId ? null : (
+          <div className="flex flex-col gap-1.5">
+            <p className="font-medium text-sm">{t("figure")}</p>
+            <p className="type-caption text-muted-foreground">
+              {t("figureHint")}
+            </p>
+            <HologramPicker
+              personaId={identity.name}
+              made={null}
+              value={chosenHologram(doc)}
+              onChange={(hologram) => onChange(writeHologram(doc, hologram))}
+              allowAutomatic
+            />
+          </div>
+        )}
         <Field label={t("language")}>
           <Input
             value={identity.language_default}

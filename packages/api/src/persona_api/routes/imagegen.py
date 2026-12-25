@@ -73,6 +73,8 @@ from typing import TYPE_CHECKING, Any
 import yaml
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from persona.imagegen import (
+    MAX_IMAGES_PER_CALL,
+    AllModelsFailedError,
     ContentRejectedError,
     ImageGenOptions,
     ImageGenUnavailableError,
@@ -86,6 +88,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from persona_api.auth import AuthenticatedUser, get_current_user
 from persona_api.imagegen import service as imagegen_service
 from persona_api.middleware.rate_limit import rate_limit
+from persona_api.routes._params import PersonaIdPath
 from persona_api.services import audit_service, persona_service
 from persona_api.services.file_registry import registrar_for
 
@@ -125,7 +128,8 @@ class ImageGenRequest(BaseModel):
 
     prompt: str = Field(min_length=1)
     size: ImageSize = "1024x1024"
-    count: int = Field(default=1, ge=1, le=2)
+    # The same cap the chat ``generate_image`` tool enforces (R9-308), from one constant.
+    count: int = Field(default=1, ge=1, le=MAX_IMAGES_PER_CALL)
     quality: ImageQuality = "standard"
 
 
@@ -207,7 +211,7 @@ def _maybe_trigger_auto_topup(request: Request, *, user_id: str, balance_before:
     dependencies=[Depends(rate_limit("default"))],
 )
 async def post_imagegen(
-    persona_id: str,
+    persona_id: PersonaIdPath,
     body: ImageGenRequest,
     request: Request,
     user: AuthenticatedUser = Depends(get_current_user),
@@ -350,6 +354,13 @@ async def post_imagegen(
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=provider_payload,
+        ) from exc
+    except AllModelsFailedError as exc:
+        # The same 502 for a chain that ran out of models. Its context lists every
+        # provider's raw error, so none of it goes to the caller.
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail={"error": "provider_error", "detail": "every image model failed"},
         ) from exc
 
     # Spec M5 (B5): imagegen is the second surface the M4 auto-top-up trigger never

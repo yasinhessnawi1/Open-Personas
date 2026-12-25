@@ -15,7 +15,11 @@ from persona.errors import PersonaError
 __all__ = [
     "EntityResolutionError",
     "GraphError",
+    "GraphInteractionGoneError",
+    "GraphLinkTargetGoneError",
+    "GraphPersonaGoneError",
     "GraphIndexError",
+    "GraphNodeBusyError",
     "GraphNodeNotFoundError",
     "GraphProtectedNodeError",
     "GraphRebuildError",
@@ -91,6 +95,64 @@ class GraphProtectedNodeError(GraphError):
     """
 
 
+class GraphPersonaGoneError(GraphError):
+    """A graph write names a persona whose row is gone (R9-284).
+
+    The graph is owner scoped, so nothing else stops a write from putting an erased persona
+    back into it. With the persona guard on, every write that carries a persona id holds that
+    persona's row (``FOR KEY SHARE``) in its own transaction: the erasure's row delete waits for
+    it, and a write that comes after the delete is refused with this. ``context`` carries the
+    persona id.
+    """
+
+
+class GraphInteractionGoneError(GraphError):
+    """A graph write cites a conversation whose row is gone (R9-304).
+
+    Forgetting a conversation's memory takes its facts out of the graph in the transaction that
+    deletes the conversation's row. With the guard on, every write that adds a provenance entry
+    citing a conversation holds that conversation's row (``FOR KEY SHARE``) in its own
+    transaction: the forget waits for a write in flight and then removes what it wrote, and a
+    write after the delete is refused with this. Never retried: the conversation does not come
+    back. ``context`` carries the ``interaction_id``.
+    """
+
+
+class GraphLinkTargetGoneError(GraphError):
+    """A link write names a node or entity that was removed meanwhile (R9-304 review).
+
+    A merge writes the node, then its semantic links and entity links in their own
+    transactions. A forget (or a delete) that lands in between removes the node, and the link's
+    foreign key refuses the write. The synthesizer stops quietly when the interaction's
+    conversation is gone (a forget), and fails the job otherwise, as before. ``context``
+    carries the ``node_id``.
+    """
+
+
+class GraphMergeConflictError(GraphError):
+    """A merge's done write found the member changed since its pending record (R9-284).
+
+    The done write is a compare-and-set: the member must still be merged into the canonical
+    with the very pending record this merge wrote. If it is not (deleted, given back, merged
+    again), the write is refused and the entity links it was committing with roll back.
+    ``context`` carries the member id.
+    """
+
+
+#: How many times a caller reads afresh and tries again after a stale node write (node CAS).
+STALE_WRITE_ATTEMPTS = 3
+
+
+class GraphStaleWriteError(GraphMergeConflictError):
+    """A node write found the row changed since the writer read it (R9-284, node CAS).
+
+    Every write that replaces a node's content, metadata or provenance trail names the
+    ``content_hash`` it read, and the row must still have it (D-R9-284-node-cas). Callers
+    re-read and retry; consolidation treats it as a merge conflict and gives the member back,
+    hence the parent class. ``context`` carries the node id.
+    """
+
+
 class GraphRebuildError(GraphError):
     """Raised when rebuilding the dense index from Postgres fails (criterion 9).
 
@@ -99,4 +161,12 @@ class GraphRebuildError(GraphError):
     complete (e.g. a read of ``(surrogate, embedding)`` returns an
     inconsistent shape). ``context`` conventionally carries the backend and
     the node count read.
+    """
+
+
+class GraphNodeBusyError(GraphError):
+    """A node delete could not take the owner's graph maintenance lock in time (R9-287).
+
+    A consolidation run holds it; the delete waits up to its lock timeout and then gives up
+    rather than hang the request. The caller tries again. ``context`` carries the node id.
     """

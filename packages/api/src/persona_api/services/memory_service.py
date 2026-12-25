@@ -13,14 +13,21 @@ follow-up — YAGNI for the read batch).
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from persona.extraction import InteractionKind
 from persona.graph.config import GraphSettings
-from persona.graph.models import LinkType, TypedLink, make_edge_id
+from persona.graph.merge import RESTATED_REASON
+from persona.graph.models import LinkType, NodeProvenance, TypedLink, make_edge_id
 from persona.graph.retrieval import HybridRetriever
+from persona.logging import get_logger
+from persona.stores.connector_chunks import (
+    CLAUDE_CONNECTOR_CHUNK_SOURCE,
+    CLAUDE_CONNECTOR_FACT_SOURCE,
+    recent_with_sources,
+)
 from persona.stores.episodic import EpisodicStore
-from pydantic import Field
+from pydantic import Field, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from persona_api.schemas.responses import (
@@ -38,19 +45,25 @@ from persona_api.schemas.responses import (
     MemorySearchResponse,
     MemorySearchResult,
     MemoryWindowResponse,
+    PersonaMemoryItem,
 )
-from persona_api.services import persona_service
+from persona_api.services import claude_connector_service, persona_service
 from persona_api.services.persona_service import persona_name_from_yaml
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping, Sequence
 
     from persona.audit import AuditLogger
-    from persona.graph.models import ConceptNode, NodeProvenance
+    from persona.graph.models import ConceptNode
     from persona.graph.protocol import GraphStore
     from persona.schema.chunks import PersonaChunk
     from persona.stores.backend import Backend
     from sqlalchemy import Engine
+
+_LOG = get_logger("services.memory")
+
+#: How many connector turns, each with its facts, the episodic browser lists without a search.
+_CONNECTOR_WINDOW = 1000
 
 # Provisional window sizes (K5-D-2 — B1-tuned; config later).
 _SEED_LIMIT = 200
@@ -92,14 +105,105 @@ def _conversation_id(origin: NodeProvenance) -> str | None:
     ``interaction_id`` is a conversation id for chat/voice-sourced memories but a run id
     for agentic-run-sourced ones (R-K5-OPEN-CONV) — routing to ``/chat/{run_id}`` would
     404. We expose the id as ``conversation_id`` ONLY when the source is a conversation.
-    A legacy/absent ``interaction_kind`` is treated as a conversation (every persisted
-    memory today is conversation-sourced — the run source is not yet wired).
+    Synthesis stamps ``conversation``; a direct write stamps the interaction bound around
+    it (R9-253): ``conversation``, ``agentic_run`` (a run id) or ``task`` (a task id). An
+    absent ``interaction_kind`` (an older entry) is treated as a conversation. So only a
+    conversation, or an entry with no kind, is linkable here; any other kind is not a chat
+    (the panel routes a run or a task leg by ``interaction_kind`` instead, R9-328).
+
+    An episodic consolidation entry names no interaction, only the conversations its window
+    was made from (``conversation_ids``, R9-325). That list counts only the window's chunks
+    stamped with a conversation id: an agentic run's summary chunk and an older unstamped
+    chunk add nothing to it. When it names exactly one conversation, the fact links there
+    (R9-330), even if the window also held such unstamped chunks; with two or more there is no
+    single source, so no link rather than a guess.
     """
-    if origin.interaction_id is None:
+    if origin.interaction_kind not in (None, InteractionKind.CONVERSATION.value):
         return None
-    if origin.interaction_kind == InteractionKind.AGENTIC_RUN.value:
+    if origin.interaction_id is not None:
+        return origin.interaction_id
+    window = origin.conversation_ids or ()
+    return window[0] if len(window) == 1 and window[0] else None
+
+
+def _origin(trail: Sequence[NodeProvenance]) -> NodeProvenance:
+    """The entry Memory shows as where a fact came from: the first one with grounding.
+
+    Usually the first entry. A conversation forget can strip the entry that created the fact
+    and leave a slim restatement (no grounding, so none of its words are stored) first; showing
+    that would show no reason the fact is believed (R9-311). With no grounded entry at all (the
+    SELF node's bookkeeping, say), the first entry.
+    """
+    return next((p for p in trail if p.grounding), trail[0])
+
+
+def _stored_trail(provenance: object, *, node_id: str) -> list[NodeProvenance] | None:
+    """A trail read straight from ``graph_nodes.provenance``, or ``None`` if it can't be read.
+
+    A row whose trail is not a list, is empty, or holds an entry that is not a
+    :class:`NodeProvenance` has no origin to show. The caller then lists the memory without a
+    source link instead of failing the whole list, and the bad row is logged.
+
+    The log names only where each entry failed and why (its location and error type), never
+    the error's message: pydantic repeats the bad input there, and an entry's grounding is the
+    user's own words, which must not outlive a forget or an erasure in a log sink.
+    """
+    if not isinstance(provenance, list) or not provenance:
+        _LOG.warning("memory origin unreadable", node_id=node_id, reason="no provenance entries")
         return None
-    return origin.interaction_id
+    trail: list[NodeProvenance] = []
+    for index, entry in enumerate(provenance):
+        try:
+            trail.append(NodeProvenance.model_validate(entry))
+        except ValidationError as exc:
+            errors = [
+                {"loc": err["loc"], "type": err["type"]}
+                for err in exc.errors(include_input=False, include_url=False, include_context=False)
+            ]
+            _LOG.warning(
+                "memory origin unreadable",
+                node_id=node_id,
+                reason="invalid entry",
+                entry_index=index,
+                errors=errors,
+            )
+            return None
+    return trail
+
+
+def _persona_origin(trail: Sequence[NodeProvenance], persona_id: str) -> NodeProvenance:
+    """The origin a persona's own Memories list shows: its own first grounded entry.
+
+    A node can carry entries from several personas, and the node's origin (:func:`_origin`)
+    may be another persona's conversation, run or task. In persona X's list the source should
+    be where X learned it, so X's first grounded entry is preferred, and the node's origin is
+    the fallback when X has none (R9-331). The Memory panel keeps the node's origin.
+    """
+    own = next((p for p in trail if p.persona_id == persona_id and p.grounding), None)
+    return own if own is not None else _origin(trail)
+
+
+def persona_memory_item(row: Mapping[Any, Any], *, persona_id: str) -> PersonaMemoryItem:
+    """One row of persona ``persona_id``'s Memories modal, its origin read as Memory reads it.
+
+    The modal used to call an origin a conversation when its id started with ``"conv"``
+    (R9-331). It now picks the persona's own first grounded entry (:func:`_persona_origin`),
+    applies the Memory panel's conversation rule (:func:`_conversation_id`), and passes
+    ``interaction_id`` and ``interaction_kind`` through so the web routes a run or a task leg
+    to its page as the panel does (R9-328).
+    """
+    node_id = str(row["id"])
+    trail = _stored_trail(row["provenance"], node_id=node_id)
+    origin = None if trail is None else _persona_origin(trail, persona_id)
+    return PersonaMemoryItem(
+        id=node_id,
+        name=str(row["concept_name"]),
+        content=str(row["content"]),
+        created_at=row["created_at"],
+        conversation_id=None if origin is None else _conversation_id(origin),
+        interaction_id=None if origin is None else origin.interaction_id,
+        interaction_kind=None if origin is None else origin.interaction_kind,
+    )
 
 
 def _summary(node: ConceptNode, *, degree: int = 0) -> MemoryNodeSummary:
@@ -358,9 +462,10 @@ def node_detail(
     """The node's full detail — content, provenance-as-story, evolution, typed links.
 
     Returns ``None`` when the node is not the owner's (the route 404s). The evolution
-    is the node's full accumulation trail (D-K0-4); ``origin`` is its first
-    contribution (where it came from). Typed links come from ``neighbors`` so the four
-    relationships — including on-the-fly ENTITY threads — are all traversable.
+    is the node's full accumulation trail (D-K0-4); ``origin`` is its first grounded
+    contribution (where it came from, :func:`_origin`). Typed links come from
+    ``neighbors`` so the four relationships, including on-the-fly ENTITY threads, are all
+    traversable.
 
     ``persona_name_resolver`` resolves the origin's ``persona_id`` to a display name so
     the panel reads "learned by <persona>" instead of a bare "system" (R-K5-PROV-PERSONA);
@@ -372,7 +477,7 @@ def node_detail(
     if node is None:
         return None
     trail = node.provenance  # at least one entry (ConceptNode invariant)
-    origin = trail[0]
+    origin = _origin(trail)
     persona_name = (
         persona_name_resolver(origin.persona_id)
         if persona_name_resolver is not None and origin.persona_id is not None
@@ -401,6 +506,7 @@ def node_detail(
             persona_id=origin.persona_id,
             persona_name=persona_name,
             interaction_id=origin.interaction_id,
+            interaction_kind=origin.interaction_kind,
             conversation_id=_conversation_id(origin),
             written_at=origin.written_at,
             reason=origin.reason,
@@ -414,6 +520,8 @@ def node_detail(
                 superseded_content=p.superseded_content,
             )
             for p in trail
+            # R9-304 review round 2: a restatement records support and changes nothing.
+            if p.reason != RESTATED_REASON
         ],
         links=links,
     )
@@ -541,6 +649,9 @@ def forget_preview(
     node = graph_store.get_node(owner_id, node_id)
     if node is None:
         return []
+    # R9-287 round 2 LOW-1: the forget takes every node merged into this one, so their own
+    # evidence is offered too.
+    texts = [node.content, *_member_texts(rls_engine, owner_id, node_id)]
     episodic = EpisodicStore(backend=memory_backend, audit_logger=audit_logger)
     personas = _list_all_owner_personas(rls_engine)
     candidates: list[ForgetCandidate] = []
@@ -548,7 +659,7 @@ def forget_preview(
         persona_id = str(row["id"])
         persona_name = persona_name_from_yaml(str(row.get("yaml") or "")) or persona_id
         for chunk, similarity in _match_episodic_chunks(
-            episodic, persona_id, [node.content], floor, top_k=_FORGET_QUERY_TOP_K
+            episodic, persona_id, texts, floor, top_k=_FORGET_QUERY_TOP_K
         ):
             candidates.append(
                 ForgetCandidate(
@@ -562,6 +673,14 @@ def forget_preview(
             )
     candidates.sort(key=lambda c: c.score, reverse=True)
     return candidates
+
+
+def _member_texts(rls_engine: Engine, owner_id: str, node_id: str) -> list[str]:
+    """The content of the nodes merged into ``node_id`` (owner-scoped, on the RLS engine)."""
+    from persona_api.services.forget_graph import merged_member_texts  # noqa: PLC0415
+
+    with rls_engine.connect() as conn:
+        return merged_member_texts(conn, owner_id, node_id)
 
 
 def _match_episodic_chunks(
@@ -639,13 +758,18 @@ def forget(
     node_id: str,
     episodic: list[tuple[str, str]],
 ) -> None:
-    """Commit a cross-layer forget (Spec K11, D-K11-2): episodic evidence, then the node.
+    """Commit a cross-layer forget (Spec K11, D-K11-2): the node, then its episodic evidence.
 
-    The confirmed ``episodic`` pairs (``(persona_id, chunk_id)``, grouped per persona)
-    are deleted FIRST via ``episodic.remove_documents`` — the primary act, since it
-    already cascades every gist the raw chunk covers (K8-D-14) and starves the
-    sleep-time engine's re-distillation (the resurrection guard). The concept node's
-    delete rides along in the same operation.
+    The concept node goes first (R9-287 review LOW-4): its delete may wait on the owner's graph
+    lock and give up (``GraphNodeBusyError``, a 409), and a forget that gives up must leave
+    nothing half forgotten. Then the confirmed ``episodic`` pairs (``(persona_id, chunk_id)``,
+    grouped per persona) go via ``episodic.remove_documents``, which cascades every gist the
+    raw chunk covers (K8-D-14) and starves the sleep-time engine's re-distillation (the
+    resurrection guard).
+
+    Idempotent (round 2 MEDIUM-1): a node already gone is no error, so a forget whose
+    evidence delete failed after the node went is retried with the same body and removes
+    the evidence then.
 
     ``rls_engine`` re-derives the owner's persona-id set (``list_personas``) and any
     pair naming a persona outside it is dropped before deletion — defense in depth
@@ -655,6 +779,7 @@ def forget(
     DELETE the database would no-op anyway.
     """
     owned_persona_ids = {str(row["id"]) for row in _list_all_owner_personas(rls_engine)}
+    delete(graph_store, owner_id, node_id)
     store = EpisodicStore(backend=memory_backend, audit_logger=audit_logger)
     by_persona: dict[str, list[str]] = {}
     for persona_id, chunk_id in episodic:
@@ -662,8 +787,74 @@ def forget(
             continue
         by_persona.setdefault(persona_id, []).append(chunk_id)
     for persona_id, chunk_ids in by_persona.items():
-        store.remove_documents(persona_id, chunk_ids)
-    delete(graph_store, owner_id, node_id)
+        claude_connector_service.forget_chunks(
+            store, rls_engine, owner_id=owner_id, persona_id=persona_id, chunk_ids=chunk_ids
+        )
+
+
+def _connector_entries(chunks: Sequence[PersonaChunk]) -> dict[str, EpisodicGistView]:
+    """Browser entries for turns saved through the Claude connector, by chunk id.
+
+    Nothing summarises these turns, so no gist covers them. The turn stands where a gist would,
+    with its facts as its members. Each chunk's id leads to the entry it is shown in.
+    """
+    by_id = {c.id: c for c in chunks}
+    facts: dict[str, list[str]] = {}
+    for chunk_id in by_id:
+        turn = claude_connector_service.turn_id_of(chunk_id)
+        if turn is not None and turn != chunk_id and turn in by_id:
+            facts.setdefault(turn, []).append(chunk_id)
+    entries: dict[str, EpisodicGistView] = {}
+    for turn_or_fact, chunk in by_id.items():
+        turn = claude_connector_service.turn_id_of(turn_or_fact)
+        if turn != turn_or_fact and turn in by_id:
+            continue
+        entry = EpisodicGistView(
+            id=chunk.id,
+            text=chunk.text,
+            member_ids=sorted(facts.get(chunk.id, [])),
+            created_at=chunk.created_at,
+            source=CLAUDE_CONNECTOR_CHUNK_SOURCE,
+        )
+        entries.update(dict.fromkeys((chunk.id, *entry.member_ids), entry))
+    return entries
+
+
+def _newest_turns(backend: Backend, persona_id: str) -> list[PersonaChunk]:
+    """The newest connector turns, each with all of its facts.
+
+    A fact has its turn's time, so the facts of the newest turns are among the newest facts.
+    A fact whose turn is past the window is left out: alone it would look like a turn.
+    """
+    turns = recent_with_sources(
+        backend,
+        persona_id=persona_id,
+        sources={CLAUDE_CONNECTOR_CHUNK_SOURCE},
+        limit=_CONNECTOR_WINDOW,
+    )
+    if not turns:
+        return []
+    facts = recent_with_sources(
+        backend,
+        persona_id=persona_id,
+        sources={CLAUDE_CONNECTOR_FACT_SOURCE},
+        limit=_CONNECTOR_WINDOW * claude_connector_service.MAX_FACTS,
+    )
+    listed = {t.id for t in turns}
+    return turns + [f for f in facts if claude_connector_service.turn_id_of(f.id) in listed]
+
+
+def _connector_entries_for(
+    backend: Backend, persona_id: str, hits: Sequence[PersonaChunk]
+) -> dict[str, EpisodicGistView]:
+    """The entries of the connector turns that ``hits`` belong to."""
+    turns = {claude_connector_service.turn_id_of(c.id) for c in hits} - {None}
+    ids = [i for turn in turns if turn for i in (turn, *claude_connector_service.fact_ids(turn))]
+    if not ids:
+        return {}
+    return _connector_entries(
+        backend.get_by_ids(persona_id=persona_id, store_kind="episodic", ids=ids)
+    )
 
 
 def episodic_window(
@@ -679,7 +870,10 @@ def episodic_window(
     No ``q``: every gist for the persona, newest-first. With ``q``: a semantic search
     over the RAW layer (``episodic.query`` — the exact recall method the chat/voice
     loop calls), reported at gist granularity by resolving each hit to its covering
-    gist (``pyramid.covering_gists``), deduplicated in hit order. A raw hit with no
+    gist (``pyramid.covering_gists``), deduplicated in hit order. A turn saved through the
+    Claude connector has no gist and is its own entry, marked by ``source``, with its facts as
+    members; the newest :data:`_CONNECTOR_WINDOW` of these turns are listed, and a search
+    reaches all of them. Any other raw hit with no
     covering gist yet (not consolidated) has no browser entry — the browser is
     gist-layer by default (D-K11-5, for scale); the standalone raw layer is reached
     via drill-down (``GET .../members``), not via this window.
@@ -688,28 +882,30 @@ def episodic_window(
     process-shared embedder applies (mirrors :func:`forget_preview`'s D-K11-8 rationale).
     """
     store = EpisodicStore(backend=memory_backend, audit_logger=audit_logger)
-    gists: list[PersonaChunk]
+    entries: list[EpisodicGistView] = []
     if q:
         hits = store.query(persona_id, q, top_k)
         covering = store.pyramid.covering_gists(persona_id, [c.id for c in hits])
+        connector = _connector_entries_for(memory_backend, persona_id, hits)
         seen: set[str] = set()
-        gists = []
         for chunk in hits:
             gist = covering.get(chunk.id)
-            if gist is None or gist.id in seen:
+            entry = connector.get(chunk.id) if gist is None else _gist_entry(gist)
+            if entry is None or entry.id in seen:
                 continue
-            seen.add(gist.id)
-            gists.append(gist)
+            seen.add(entry.id)
+            entries.append(entry)
     else:
-        gists = sorted(store.pyramid.gists(persona_id), key=lambda g: g.created_at, reverse=True)
-    return EpisodicWindowResponse(
-        available=True,
-        gists=[
-            EpisodicGistView(
-                id=g.id, text=g.text, member_ids=list(g.member_ids), created_at=g.created_at
-            )
-            for g in gists
-        ],
+        saved = _connector_entries(_newest_turns(memory_backend, persona_id))
+        by_id = {e.id: e for e in saved.values()}
+        entries = [*map(_gist_entry, store.pyramid.gists(persona_id)), *by_id.values()]
+        entries.sort(key=lambda e: e.created_at, reverse=True)
+    return EpisodicWindowResponse(available=True, gists=entries)
+
+
+def _gist_entry(gist: PersonaChunk) -> EpisodicGistView:
+    return EpisodicGistView(
+        id=gist.id, text=gist.text, member_ids=list(gist.member_ids), created_at=gist.created_at
     )
 
 
@@ -725,8 +921,18 @@ def episodic_members(
     ``persona_id``) — the route never errors on a stale/foreign gist id, it just
     shows nothing (mirrors :meth:`persona.stores.pyramid.EpisodicPyramid.drill`).
     """
-    store = EpisodicStore(backend=memory_backend, audit_logger=audit_logger)
-    members = store.pyramid.drill(persona_id, gist_id)
+    if claude_connector_service.turn_id_of(gist_id) == gist_id:
+        members = sorted(
+            memory_backend.get_by_ids(
+                persona_id=persona_id,
+                store_kind="episodic",
+                ids=claude_connector_service.fact_ids(gist_id),
+            ),
+            key=lambda c: c.id,
+        )
+    else:
+        store = EpisodicStore(backend=memory_backend, audit_logger=audit_logger)
+        members = store.pyramid.drill(persona_id, gist_id)
     return EpisodicMembersResponse(
         members=[EpisodicMemberView(id=m.id, text=m.text, created_at=m.created_at) for m in members]
     )
@@ -738,6 +944,8 @@ def episodic_delete(
     persona_id: str,
     chunk_id: str,
     *,
+    rls_engine: Engine,
+    owner_id: str,
     is_gist: bool,
 ) -> bool:
     """Delete one episodic node in the browser (Spec K11, D-K11-6).
@@ -746,6 +954,8 @@ def episodic_delete(
     covering gist, K8-D-14). A **gist** deletes its cluster's raw members via
     ``remove_documents(gist.member_ids)`` — the cascade then removes the gist
     itself, so the browser never leaves an orphaned gist pointing at nothing.
+    A turn saved through the Claude connector stands as an entry without being a gist: it goes
+    with its facts, whichever way ``is_gist`` is set.
     Concept-graph facts are untouched either way (D-K11-6: episodic-initiated
     deletes do not reach the concept graph — facts are managed in the concept view).
 
@@ -754,7 +964,7 @@ def episodic_delete(
     :func:`delete`'s ``bool`` return for the K5 ``delete_node`` route.
     """
     store = EpisodicStore(backend=memory_backend, audit_logger=audit_logger)
-    if is_gist:
+    if is_gist and claude_connector_service.turn_id_of(chunk_id) is None:
         gist = next((g for g in store.pyramid.gists(persona_id) if g.id == chunk_id), None)
         if gist is None:
             return False
@@ -769,7 +979,9 @@ def episodic_delete(
     )
     if not existing:
         return False
-    store.remove_documents(persona_id, [chunk_id])
+    claude_connector_service.forget_chunks(
+        store, rls_engine, owner_id=owner_id, persona_id=persona_id, chunk_ids=[chunk_id]
+    )
     return True
 
 

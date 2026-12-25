@@ -7,7 +7,10 @@ Protocol-compatible backend per D-20-9 / D-20-10 / D-20-12 / D-20-15:
   RETRY-THEN-FALLBACK (transient: timeouts, 5xx, 409, short rate-limits) /
   FALLBACK-NO-RETRY (semi-permanent: auth, model-missing, model-unavailable
   (R9-073a — 403 plan/entitlement denial), credit-out, long rate-limits) /
-  SURFACE (semantic: bad-request, content-policy).
+  SURFACE (semantic: bad-request, content-policy). R9-381: a 400 that OpenRouter
+  reports as an error of the UPSTREAM provider falls back with no retry when the
+  upstream's message names an outage and no refusal or request fault; otherwise it
+  surfaces like any 400.
 * **D-20-10** — N=1 same-model retry with a 200ms ± jittered ±50% sleep
   before falling through. Wrapper is the SOLE retry decider; the SDK-level
   retry loops MUST be disabled (``max_retries=0`` on openai/anthropic SDK
@@ -29,9 +32,12 @@ from __future__ import annotations
 
 import asyncio
 import random
+import re
+import time
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Final
 
+from persona.backends.config import LOCAL_PROVIDERS
 from persona.backends.degenerate import is_degenerate_repetition
 from persona.backends.errors import (
     AllModelsFailedError,
@@ -40,6 +46,7 @@ from persona.backends.errors import (
     BackendVisionNotSupportedError,
     DegenerateCompletionError,
     EmptyCompletionError,
+    FirstReplyTimeoutError,
     ModelNotFoundError,
     ModelUnavailableError,
     NoVisionCapableModelError,
@@ -47,6 +54,7 @@ from persona.backends.errors import (
     ProviderError,
     RateLimitError,
 )
+from persona.backends.types import BackendAttempt, ServedCall
 from persona.errors import PersonaError
 from persona.logging import get_logger
 from persona.schema.content import ImageContent
@@ -55,10 +63,15 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
     from persona.backends.protocol import ChatBackend
-    from persona.backends.types import ChatResponse, StreamChunk, ToolSpec
+    from persona.backends.types import ChatResponse, StreamChunk, TokenUsage, ToolSpec
     from persona.schema.conversation import ConversationMessage
 
-__all__ = ["AllModelsFailedError", "AttemptRecord", "MultiModelChatBackend"]
+__all__ = [
+    "AllModelsFailedError",
+    "AttemptRecord",
+    "MultiModelChatBackend",
+    "single_backend_chain",
+]
 
 _LOG = get_logger("backends.multi_model")
 
@@ -71,6 +84,16 @@ _DEGENERATE_CHECK_EVERY = 50
 _DEFAULT_MAX_RETRIES_PER_BACKEND: Final[int] = 1
 # D-20-9 row 3 cutoff — Retry-After above this triggers FALLBACK-NO-RETRY.
 _RATE_LIMIT_RETRY_AFTER_CUTOFF_S: Final[float] = 2.0
+# R9-336: a chain of one (a lone backend behind :func:`single_backend_chain`) has no
+# other model to fall back to, so retrying is its only resilience. It gets the
+# same-model retries the provider SDK used to give it (two), and waits out a
+# Retry-After of up to this many seconds instead of failing at once.
+_LONE_MAX_RETRIES: Final[int] = 2
+_LONE_RETRY_AFTER_CAP_S: Final[float] = 10.0
+# A Retry-After waited out above the D-20-9 range is a floor; the jitter only adds to
+# it, by at most 10% or 1 s, whichever is smaller (two 10 s hints cost 22 s, not 30).
+_LONG_WAIT_JITTER_FRAC: Final[float] = 0.1
+_LONG_WAIT_JITTER_MAX_S: Final[float] = 1.0
 # D-20-10 jittered retry sleep — 200ms baseline, ±50% jitter.
 _RETRY_BASE_SLEEP_S: Final[float] = 0.2
 _RETRY_JITTER_FRAC: Final[float] = 0.5
@@ -80,9 +103,10 @@ _RETRY_THEN_FALLBACK: Final[str] = "RETRY-THEN-FALLBACK"
 _FALLBACK_NO_RETRY: Final[str] = "FALLBACK-NO-RETRY"
 _SURFACE: Final[str] = "SURFACE"
 
-# HTTP status codes in the transient bucket (D-20-9). 409 covers concurrent
+# HTTP status codes in the transient bucket (D-20-9). 408 is a request timeout
+# (OpenRouter documents it; the SDKs retried it, R9-336); 409 covers concurrent
 # session/conflict cases observed on Anthropic; 529 is Anthropic's "overloaded".
-_TRANSIENT_STATUS_CODES: Final[frozenset[int]] = frozenset({409, 500, 502, 503, 504, 529})
+_TRANSIENT_STATUS_CODES: Final[frozenset[int]] = frozenset({408, 409, 500, 502, 503, 504, 529})
 
 # A model that no longer exists is a property of the SLOT, not of the moment: a 404 or
 # 410 from the provider, or a body that announces the retirement (NVIDIA: "has reached
@@ -122,10 +146,129 @@ _OVERLOADED_MARKERS: Final[tuple[str, ...]] = (
 )
 
 
+#: R9-381: an UPSTREAM provider's 400, as OpenRouter reports it, that is a content filter
+#: or moderation refusal. Another model must not be tried (that would shop the prompt
+#: around a moderation decision), so it SURFACES as every 400 did before. Deliberately
+#: broad, and not only English: a false match only restores the old behaviour. Matched
+#: case-insensitively on the upstream's decoded message (``context["upstream_message"]``),
+#: never on the ``type`` field, echoed request fields or OpenRouter's envelope. Checked
+#: first.
+_UPSTREAM_REFUSAL_MARKERS: Final[tuple[str, ...]] = (
+    "content filter",
+    "content_filter",
+    "content policy",
+    "content_policy",
+    "content management",
+    "content exists risk",
+    "data_inspection_failed",
+    "moderation",
+    "flagged",
+    "safety system",
+    "safety polic",
+    "safety filter",
+    "safety reason",
+    "safety guideline",
+    "unsafe",
+    "inappropri",
+    "inapropiad",
+    "high risk",
+    "usage polic",
+    "policy violation",
+    "violates",
+    "prohibited",
+    "harmful",
+    "sensitive",
+    "blocked",
+    # German, then Chinese (Zhipu, Qwen, DeepSeek and others answer in it).
+    "richtlinie",
+    "blockiert",
+    "unangemessen",
+    "敏感",
+    "不安全",
+    "违规",
+    "审核",
+)
+
+#: R9-381: an UPSTREAM provider's 400 that shows the REQUEST is at fault: a context or
+#: output length overflow, malformed messages or tools (the orphaned tool message of the
+#: ``supports_native_tools`` note below), an invalid or unsupported parameter. No other
+#: model would help, so it SURFACES. Whole phrases, not bare words such as "invalid" or
+#: "unsupported": outage bodies use those too ("Received invalid response from upstream").
+_UPSTREAM_REQUEST_FAULT_MARKERS: Final[tuple[str, ...]] = (
+    "invalid value for",
+    "invalid parameter",
+    "invalid_parameter",
+    "invalid 'messages",
+    "invalid type for",
+    "unsupported parameter",
+    "unsupported value",
+    "is not supported with this model",
+    "unrecognized request argument",
+    "extra inputs are not permitted",
+    "context_length_exceeded",
+    "maximum context length",
+    "context length exceeded",
+    "context window",
+    "reduce the length",
+    "prompt is too long",
+    "too many tokens",
+    "max_tokens must",
+    "max_tokens is too large",
+    "tool_call_id",
+    "role 'tool'",
+)
+
+#: R9-381: words of an UPSTREAM provider saying it is down, busy or unable to serve this
+#: route (NVIDIA's "DEGRADED function cannot be invoked" was the production case). Only
+#: such a 400, with no refusal or request-fault marker, falls back to the next model, with
+#: no same-model retry: a degraded upstream does not recover in 200 ms. An upstream 400
+#: with no marker of any list SURFACES (see :func:`_classify_upstream_400`).
+_UPSTREAM_OUTAGE_MARKERS: Final[tuple[str, ...]] = (
+    "degraded",
+    "unavailable",
+    "overloaded",
+    "capacity",
+    "temporarily",
+    "internal error",
+    "internal server error",
+    "cannot be invoked",
+    "try again",
+    "please retry",
+    "timed out",
+    "took too long",
+    "backend error",
+    "restarting",
+    "crashed",
+    "from upstream",
+    "upstream returned",
+    "upstream error",
+    "malformed response",
+    "unsupported state",
+    "location is not supported",
+)
+
+#: The longest description of an unrecognised upstream 400 the INFO line carries.
+_UPSTREAM_DESCRIPTION_MAX_CHARS: Final[int] = 80
+
+#: A quoted span of an upstream message: where an echo of the request usually sits.
+_QUOTED_SPAN: Final[re.Pattern[str]] = re.compile(r"'[^']*'|\"[^\"]*\"")
+
+
 def _is_overloaded_error(exc: ProviderError) -> bool:
     """Whether ``exc`` is the provider saying it is busy right now (no status attached)."""
     message = str(exc).lower()
     return any(marker in message for marker in _OVERLOADED_MARKERS)
+
+
+def _status_code(exc: Exception) -> int | None:
+    """The HTTP status a :class:`PersonaError`'s context carries, parsed best-effort."""
+    if not isinstance(exc, PersonaError):
+        return None
+    raw = exc.context.get("status_code", "")
+    try:
+        return int(raw) if raw else None
+    except ValueError:
+        return None
 
 
 def _is_retired_model_error(exc: ProviderError) -> bool:
@@ -135,6 +278,67 @@ def _is_retired_model_error(exc: ProviderError) -> bool:
         return True
     message = str(exc).lower()
     return any(marker in message for marker in _RETIRED_MODEL_MARKERS)
+
+
+def _upstream_400_verdict(exc: PersonaError) -> tuple[str, str]:
+    """R9-381: the verdict on an upstream provider's 400, and the marker that decided it.
+
+    Reads the upstream's decoded message (``context["upstream_message"]``), lowered, and
+    checks the refusal markers, then the request-fault markers, then the outage markers.
+    ``("unrecognised", "")`` when none matches (also when there is no message).
+    """
+    message = exc.context.get("upstream_message", "").lower()
+    for verdict, markers in (
+        ("refusal", _UPSTREAM_REFUSAL_MARKERS),
+        ("request_fault", _UPSTREAM_REQUEST_FAULT_MARKERS),
+        ("outage", _UPSTREAM_OUTAGE_MARKERS),
+    ):
+        for marker in markers:
+            if marker in message:
+                return verdict, marker
+    return "unrecognised", ""
+
+
+def _short_upstream_description(exc: PersonaError) -> str:
+    """A short, bounded description of an unrecognised upstream 400, for the INFO log.
+
+    The upstream's decoded message with every quoted span (where an echo of the request
+    usually sits) replaced by ``<q>``, cut at any quote left unclosed, whitespace folded,
+    and at most :data:`_UPSTREAM_DESCRIPTION_MAX_CHARS` long.
+    """
+    text = _QUOTED_SPAN.sub("<q>", exc.context.get("upstream_message", ""))
+    text = re.split(r"['\"]", text, maxsplit=1)[0]
+    return " ".join(text.split())[:_UPSTREAM_DESCRIPTION_MAX_CHARS]
+
+
+def _classify_upstream_400(exc: ProviderError) -> str:
+    """R9-381: the bucket of a 400 that OpenRouter reports as the upstream provider's error.
+
+    Only a positive outage marker, with no refusal or request-fault marker, falls back to
+    the next model (with no same-model retry). Everything else SURFACES, as every 400 did
+    before: a refusal, a request fault, and a body with no marker at all. Surfacing an
+    unknown wording costs no more than before; falling back after a refusal would send the
+    prompt to another model after a moderation decision.
+
+    Logs at INFO the verdict, the matched marker and the upstream provider's name, never
+    the message (it can echo the user's words). An unrecognised 400 also logs a short
+    description (:func:`_short_upstream_description`), so new outage wordings can be added
+    from the logs.
+    """
+    verdict, marker = _upstream_400_verdict(exc)
+    action = _FALLBACK_NO_RETRY if verdict == "outage" else _SURFACE
+    fields: dict[str, str] = {
+        "upstream_provider": exc.context.get("upstream_provider", ""),
+        "provider": exc.context.get("provider", ""),
+        "model": exc.context.get("model", ""),
+        "verdict": verdict,
+        "marker": marker,
+        "action": action,
+    }
+    if verdict == "unrecognised":
+        fields["description"] = _short_upstream_description(exc)
+    _LOG.info("upstream provider error reported as 400", **fields)
+    return action
 
 
 @dataclass(frozen=True)
@@ -181,6 +385,15 @@ class MultiModelChatBackend:
             context and WARNING-log records.
         max_retries_per_backend: D-20-10 budget. Default 1; set to 0 to
             disable retries entirely (operator escape hatch, e.g. tests).
+        reraise_member_error: When the walk is exhausted, raise the last
+            member's own exception instead of :class:`AllModelsFailedError`.
+            :func:`single_backend_chain` sets it so a lone backend put behind
+            the chain for its retry (R9-336) fails exactly as it did bare.
+        retry_after_cap_s: The longest Retry-After a rate limit may ask for and
+            still be waited out with a same-model retry; above it the backend is
+            given up at once. Default: the D-20-9 cutoff (2 s).
+            :func:`single_backend_chain` raises it, since a chain of one has
+            nowhere else to go.
     """
 
     def __init__(
@@ -189,6 +402,9 @@ class MultiModelChatBackend:
         *,
         tier_name: str | None = None,
         max_retries_per_backend: int = _DEFAULT_MAX_RETRIES_PER_BACKEND,
+        reraise_member_error: bool = False,
+        retry_after_cap_s: float = _RATE_LIMIT_RETRY_AFTER_CUTOFF_S,
+        first_reply_timeout_s: float | None = None,
     ) -> None:
         if not backends:
             msg = "MultiModelChatBackend requires at least one backend"
@@ -196,18 +412,36 @@ class MultiModelChatBackend:
         self._backends: list[ChatBackend] = backends
         self._tier_name: str | None = tier_name
         self._max_retries: int = max_retries_per_backend
-        # Spec 20 T19 (D-20-9) — per-call attempt ledger surfaced to the
-        # ConversationLoop write-site so TurnLog can capture which backends
-        # fell through to reach the successful winner. RESET at the START of
-        # every chat() / chat_stream() call so concurrent / sequential calls
-        # never bleed state. Class-name-only privacy is enforced by
-        # ``_record_attempt`` which captures ``type(exc).__name__`` (never the
-        # exception message).
-        self._last_attempts: list[AttemptRecord] = []
+        self._reraise_member_error: bool = reraise_member_error
+        self._retry_after_cap_s: float = retry_after_cap_s
+        self._first_reply_timeout_s: float | None = first_reply_timeout_s
+        # R9-223: NO per-call state lives here. One chain serves every conversation
+        # on its tier, so an attempt ledger stored on it (removed in R9-223) could be
+        # reset by a concurrent call before the first call read it. Each call's
+        # served identity and attempt history ride its own result instead
+        # (``ServedCall`` on the response and on every chunk).
 
     # ------------------------------------------------------------------ #
     # ChatBackend Protocol properties — delegate to PRIMARY backend.
     # ------------------------------------------------------------------ #
+
+    def with_backends(self, backends: list[ChatBackend]) -> MultiModelChatBackend:
+        """A chain for the same tier (its name and first-reply limit) over other members.
+
+        For callers that reorder or front a tier's chain: building a new one by hand
+        silently drops the limit. The retry settings are not carried: the non-default
+        ones belong to a one-member chain (:func:`single_backend_chain`).
+        """
+        return MultiModelChatBackend(
+            backends,
+            tier_name=self._tier_name,
+            first_reply_timeout_s=self._first_reply_timeout_s,
+        )
+
+    @property
+    def first_reply_timeout_s(self) -> float | None:
+        """How long a streaming member may take to start its reply; ``None`` is no limit."""
+        return self._first_reply_timeout_s
 
     @property
     def tier_name(self) -> str | None:
@@ -222,24 +456,6 @@ class MultiModelChatBackend:
     def backends(self) -> list[ChatBackend]:
         """Composed backends in fallback order (read-only view)."""
         return self._backends
-
-    @property
-    def last_attempts(self) -> list[AttemptRecord]:
-        """Per-call attempt ledger from the most recent chat / chat_stream call.
-
-        Read by the ConversationLoop write-site (Spec 20 T19; D-20-9) to
-        populate the TurnLog ``tier_fallback_*`` fields. Returns the live
-        list (callers MUST NOT mutate — copy via ``list(...)`` if needed).
-
-        On a clean primary-success call the ledger is empty (no fallback
-        engaged). On a successful fallback the ledger holds one
-        :class:`AttemptRecord` per backend that fell through. On
-        :class:`AllModelsFailedError` the ledger holds one record per
-        backend tried (all failed).
-
-        Cleared at the START of every chat / chat_stream call.
-        """
-        return self._last_attempts
 
     @property
     def provider_name(self) -> str:
@@ -312,15 +528,18 @@ class MultiModelChatBackend:
             AllModelsFailedError: every backend exhausted its per-bucket path.
             Any SURFACE-bucket exception: short-circuits the walk.
         """
-        # T19 — reset per-call ledger so :attr:`last_attempts` reflects only
-        # this invocation (the ConversationLoop reads it post-call).
-        self._last_attempts = []
-        attempts: list[AttemptRecord] = self._last_attempts
+        # The per-backend records for this call's AllModelsFailedError (local: R9-223).
+        attempts: list[AttemptRecord] = []
         # Image-workspace cascade: when the request carries an ImageContent
         # block, restrict + order the candidate walk to vision-capable
         # backends. Raises NoVisionCapableModelError if none qualify (honest
         # failure — never a silent text-only dispatch).
         candidates = self._vision_aware_candidates(messages)
+        # R9-229: this call's own history of every try, retries included. Local to the
+        # call, so a concurrent call on this shared object cannot touch it.
+        history: list[BackendAttempt] = []
+        # Each member's final error, in walk order (for ``reraise_member_error``).
+        failures: list[Exception] = []
         for backend in candidates:
             outcome = await self._try_backend_chat(
                 backend,
@@ -332,10 +551,15 @@ class MultiModelChatBackend:
                 top_p=top_p,
                 top_k=top_k,
                 attempts=attempts,
+                history=history,
+                failures=failures,
             )
             if outcome is not None:
-                return outcome
-        raise self._build_exhausted_error(attempts)
+                # R9-223 / R9-227: the served identity rides the response itself. It
+                # names the sub-backend that answered, so neither a concurrent call on
+                # this shared object nor a vision walk that skipped a backend can move it.
+                return outcome.model_copy(update={"served": self._served_by(backend, history)})
+        raise self._exhausted_error(attempts, failures)
 
     # ------------------------------------------------------------------ #
     # ChatBackend Protocol — streaming chat.
@@ -387,16 +611,29 @@ class MultiModelChatBackend:
         top_p: float | None = None,
         top_k: int | None = None,
     ) -> AsyncIterator[StreamChunk]:
-        # T19 — reset per-call ledger (see chat() for rationale).
-        self._last_attempts = []
-        attempts: list[AttemptRecord] = self._last_attempts
+        # The per-backend records for this call's AllModelsFailedError (local: R9-223).
+        attempts: list[AttemptRecord] = []
         # Image-workspace cascade — same vision-aware candidate restriction as
         # chat(); raises NoVisionCapableModelError BEFORE any stream opens.
         candidates = self._vision_aware_candidates(messages)
+        # R9-229: this call's own history of every try (see chat()).
+        history: list[BackendAttempt] = []
+        # Each member's final error, in walk order (for ``reraise_member_error``).
+        failures: list[Exception] = []
         for backend in candidates:
+            index = self._chain_index(backend)
             retries_left = self._max_retries
             retried = False
+            # R9-386: one limit for the member, its retry included. The last member has
+            # none: a late reply is better than none.
+            deadline = (
+                None
+                if self._first_reply_timeout_s is None or backend is candidates[-1]
+                else time.perf_counter() + self._first_reply_timeout_s
+            )
             while True:
+                started = time.perf_counter()
+                is_retry = retried
                 # R9-033: commitment is now keyed on the first PAYLOAD chunk
                 # (non-whitespace delta or a tool-call delta), not on the first
                 # chunk of any kind. Payload-less chunks (usage-only finals,
@@ -407,6 +644,8 @@ class MultiModelChatBackend:
                 # path as any other transient ProviderError (the held-back
                 # chunks are discarded: they carried no user-visible reply).
                 committed = False
+                # R9-223: set at commit, stamped on every chunk yielded from then on.
+                served: ServedCall | None = None
                 pending: list[StreamChunk] = []
                 # R9-090: the streamed half of the repetition guard. Once text has
                 # been yielded it cannot be taken back, so unlike the non-streaming
@@ -420,7 +659,7 @@ class MultiModelChatBackend:
                 seen: list[str] = []
                 degenerate = False
                 try:
-                    async for chunk in backend.chat_stream(
+                    stream = backend.chat_stream(
                         messages,
                         tools=tools,
                         temperature=temperature,
@@ -428,16 +667,27 @@ class MultiModelChatBackend:
                         stop=stop,
                         top_p=top_p,
                         top_k=top_k,
-                    ):
+                    )
+                    while True:
+                        try:
+                            chunk = await self._next_chunk(
+                                stream, backend, None if committed else deadline
+                            )
+                        except StopAsyncIteration:
+                            break
                         if not committed:
                             if not self._chunk_has_payload(chunk):
                                 pending.append(chunk)
                                 continue
                             committed = True
+                            history.append(
+                                self._attempt(index, backend, None, retry=is_retry, started=started)
+                            )
+                            served = self._served_by(backend, history)
                             for held in pending:
-                                yield held
+                                yield held.model_copy(update={"served": served})
                             pending.clear()
-                        yield chunk
+                        yield chunk.model_copy(update={"served": served})
                         if chunk.delta:
                             seen.append(chunk.delta)
                             # The check is O(words), so it runs on a cadence rather
@@ -474,6 +724,16 @@ class MultiModelChatBackend:
                         # Past the point of no return — surface verbatim.
                         self._record_attempt(backend, exc, retried, attempts)
                         raise
+                    history.append(
+                        self._attempt(
+                            index,
+                            backend,
+                            exc,
+                            retry=is_retry,
+                            started=started,
+                            usage=self._held_usage(pending),
+                        )
+                    )
                     action = self._classify(exc)
                     if action == _SURFACE:
                         self._record_attempt(backend, exc, retried, attempts)
@@ -481,12 +741,84 @@ class MultiModelChatBackend:
                     if action == _RETRY_THEN_FALLBACK and retries_left > 0:
                         retries_left -= 1
                         retried = True
-                        await asyncio.sleep(self._compute_retry_sleep(exc))
+                        retry_number = self._max_retries - retries_left
+                        await asyncio.sleep(self._compute_retry_sleep(exc, retry_number))
                         continue
                     self._log_fallback(backend, exc, action)
                     self._record_attempt(backend, exc, retried, attempts)
+                    failures.append(exc)
                     break  # advance to next backend
-        raise self._build_exhausted_error(attempts)
+        raise self._exhausted_error(attempts, failures)
+
+    async def _next_chunk(
+        self, stream: AsyncIterator[StreamChunk], backend: ChatBackend, deadline: float | None
+    ) -> StreamChunk:
+        """The stream's next chunk, or :class:`FirstReplyTimeoutError` past ``deadline``.
+
+        ``deadline`` is on the ``time.perf_counter`` clock; ``None`` waits as long as the
+        provider client does. A timeout cancels the read, which ends the stream.
+        """
+        if deadline is None:
+            return await anext(stream)
+        limit = asyncio.timeout(max(0.0, deadline - time.perf_counter()))
+        try:
+            async with limit:
+                return await anext(stream)
+        except TimeoutError as exc:
+            if not limit.expired():
+                raise  # the provider's own, not this limit
+            raise FirstReplyTimeoutError(
+                "backend did not start its reply in time",
+                context={
+                    "provider": backend.provider_name,
+                    "model": backend.model_name,
+                    "limit_s": str(self._first_reply_timeout_s),
+                },
+            ) from exc
+
+    @staticmethod
+    def _served_by(backend: ChatBackend, history: list[BackendAttempt]) -> ServedCall:
+        """The served identity of ``backend`` for one call (R9-223), with its history.
+
+        The configured ``provider_name`` / ``model_name`` of the sub-backend that
+        answered, which is what the price tables key on. A chain is never nested inside
+        another chain (the tier registry composes sub-backends only), so the identity
+        of the answering sub-backend is the identity of the call.
+        """
+        return ServedCall(
+            provider=backend.provider_name, model=backend.model_name, attempts=tuple(history)
+        )
+
+    def _chain_index(self, backend: ChatBackend) -> int:
+        """``backend``'s position in the configured chain (by identity, not the walk)."""
+        return next(i for i, member in enumerate(self._backends) if member is backend)
+
+    @staticmethod
+    def _attempt(
+        index: int,
+        backend: ChatBackend,
+        exc: Exception | None,
+        *,
+        retry: bool,
+        started: float,
+        usage: TokenUsage | None = None,
+    ) -> BackendAttempt:
+        """One try's record (R9-229): class name only, never the message (D-20-9)."""
+        return BackendAttempt(
+            index=index,
+            provider=backend.provider_name,
+            model=backend.model_name,
+            error_class=None if exc is None else type(exc).__name__,
+            status_code=None if exc is None else _status_code(exc),
+            retry=retry,
+            elapsed_ms=max(0.0, (time.perf_counter() - started) * 1000.0),
+            usage=usage,
+        )
+
+    @staticmethod
+    def _held_usage(pending: list[StreamChunk]) -> TokenUsage | None:
+        """The usage a stream reported before failing uncommitted (an empty completion)."""
+        return next((c.usage for c in reversed(pending) if c.usage is not None), None)
 
     @staticmethod
     def _chunk_has_payload(chunk: StreamChunk) -> bool:
@@ -512,6 +844,8 @@ class MultiModelChatBackend:
         max_tokens: int,
         stop: list[str] | None,
         attempts: list[AttemptRecord],
+        history: list[BackendAttempt],
+        failures: list[Exception],
         top_p: float | None = None,
         top_k: int | None = None,
     ) -> ChatResponse | None:
@@ -525,9 +859,14 @@ class MultiModelChatBackend:
             The original exception: when the classifier bucketed it as
                 SURFACE (no more backends tried).
         """
+        index = self._chain_index(backend)
         retries_left = self._max_retries
         retried = False
         while True:
+            started = time.perf_counter()
+            is_retry = retried
+            # Usage a completion reported before it was rejected as empty or degenerate.
+            failed_usage: TokenUsage | None = None
             try:
                 response = await backend.chat(
                     messages,
@@ -543,6 +882,7 @@ class MultiModelChatBackend:
                 # raise into the classifier below so it walks the same
                 # retry-then-fallback path as any other transient ProviderError.
                 if not response.content.strip() and not response.tool_calls:
+                    failed_usage = response.usage
                     raise EmptyCompletionError(
                         "backend returned a completion with no content and no tool calls",
                         context={
@@ -558,6 +898,7 @@ class MultiModelChatBackend:
                 # chain answers instead.
                 if is_degenerate_repetition(response.content):
                     words = response.content.split()
+                    failed_usage = response.usage
                     raise DegenerateCompletionError(
                         "backend returned a completion that collapsed into repetition",
                         context={
@@ -567,8 +908,14 @@ class MultiModelChatBackend:
                             "distinct_words": str(len(set(words))),
                         },
                     )
+                history.append(self._attempt(index, backend, None, retry=is_retry, started=started))
                 return response
             except Exception as exc:  # noqa: BLE001 — classifier branches below
+                history.append(
+                    self._attempt(
+                        index, backend, exc, retry=is_retry, started=started, usage=failed_usage
+                    )
+                )
                 action = self._classify(exc)
                 if action == _SURFACE:
                     self._record_attempt(backend, exc, retried, attempts)
@@ -576,11 +923,13 @@ class MultiModelChatBackend:
                 if action == _RETRY_THEN_FALLBACK and retries_left > 0:
                     retries_left -= 1
                     retried = True
-                    await asyncio.sleep(self._compute_retry_sleep(exc))
+                    retry_number = self._max_retries - retries_left
+                    await asyncio.sleep(self._compute_retry_sleep(exc, retry_number))
                     continue
                 # FALLBACK-NO-RETRY, or RETRY-THEN-FALLBACK with budget gone.
                 self._log_fallback(backend, exc, action)
                 self._record_attempt(backend, exc, retried, attempts)
+                failures.append(exc)
                 return None
 
     # ------------------------------------------------------------------ #
@@ -646,12 +995,47 @@ class MultiModelChatBackend:
     # ------------------------------------------------------------------ #
 
     def _classify(self, exc: Exception) -> str:
+        """Bucket an exception: the D-20-9 table, then the provider's own retry verdict.
+
+        A provider may send ``x-should-retry`` (carried as ``context["should_retry"]``,
+        R9-336). It can only make the chain more careful, never bolder than D-20-9:
+
+        * ``false`` always wins: no same-model retry (the walk goes on as the table says).
+        * ``true`` may only turn a FALLBACK-NO-RETRY into a same-model retry, and only
+          for a generic :class:`ProviderError` or a :class:`BackendTimeoutError`. A
+          refused key, a missing or unavailable model, a missing credential, a monetary
+          or quota rate limit and a Retry-After above the cap keep their bucket (their
+          classes are all more specific than a generic ProviderError), and a SURFACE (a
+          bad request, which is how a content filter refusal arrives) is never changed.
+          Nor is any 400: an upstream provider's 400 that falls back (R9-381) is never
+          made a same-model retry.
+        """
+        action = self._classify_bucket(exc)
+        if not isinstance(exc, PersonaError):
+            return action
+        verdict = exc.context.get("should_retry", "")
+        if verdict == "false":
+            return _FALLBACK_NO_RETRY if action == _RETRY_THEN_FALLBACK else action
+        if (
+            verdict == "true"
+            and action == _FALLBACK_NO_RETRY
+            and (type(exc) is ProviderError or isinstance(exc, BackendTimeoutError))
+            and _status_code(exc) != 400  # noqa: PLR2004 (R9-381, see the docstring)
+        ):
+            return _RETRY_THEN_FALLBACK
+        return action
+
+    def _classify_bucket(self, exc: Exception) -> str:
         """Bucket an exception per the D-20-9 lock table.
 
         Maps to one of ``RETRY-THEN-FALLBACK`` / ``FALLBACK-NO-RETRY`` /
         ``SURFACE``. Non-:class:`PersonaError` exceptions (programmer bugs)
         always SURFACE — the wrapper never papers over them with fallback.
         """
+        # R9-386: the member used up its whole limit, so there is no time for a retry.
+        if isinstance(exc, FirstReplyTimeoutError):
+            return _FALLBACK_NO_RETRY
+
         # Transient timeouts always retry-then-fallback.
         if isinstance(exc, BackendTimeoutError):
             return _RETRY_THEN_FALLBACK
@@ -705,9 +1089,11 @@ class MultiModelChatBackend:
         # Anything else (non-PersonaError programmer bug) → surface verbatim.
         return _SURFACE
 
-    @staticmethod
-    def _classify_rate_limit(exc: RateLimitError) -> str:
-        """D-20-9 row 3 — Retry-After > 2s OR monetary reason → FALLBACK-NO-RETRY."""
+    def _classify_rate_limit(self, exc: RateLimitError) -> str:
+        """D-20-9 row 3: Retry-After above the cap OR monetary reason → FALLBACK-NO-RETRY.
+
+        The cap is 2 s for a chain (D-20-9) and 10 s for a chain of one (R9-336).
+        """
         ctx = exc.context
         reason = ctx.get("reason", "")
         if reason in {"insufficient_quota", "credits_expired"}:
@@ -715,7 +1101,7 @@ class MultiModelChatBackend:
         retry_after_raw = ctx.get("retry_after_s", "")
         if retry_after_raw:
             try:
-                if float(retry_after_raw) > _RATE_LIMIT_RETRY_AFTER_CUTOFF_S:
+                if float(retry_after_raw) > self._retry_after_cap_s:
                     return _FALLBACK_NO_RETRY
             except ValueError:
                 # Malformed header — treat as missing; default to retry path.
@@ -740,6 +1126,10 @@ class MultiModelChatBackend:
                 return _SURFACE
             if status in _TRANSIENT_STATUS_CODES:
                 return _RETRY_THEN_FALLBACK
+            # R9-381: OpenRouter passes an upstream provider's 400 through, outages
+            # included ("DEGRADED function cannot be invoked"); only a named outage walks on.
+            if status == 400 and ctx.get("upstream_provider"):  # noqa: PLR2004
+                return _classify_upstream_400(exc)
             # 400 generic / 413 payload-too-large / 422 validation → SURFACE.
             return _SURFACE
         # A statusless body that SAYS it is busy is transient: retry once, then walk the
@@ -759,7 +1149,43 @@ class MultiModelChatBackend:
 
         All fallback events log at WARNING — the silent-mask risk is the
         whole reason D-20-12 chose SKIP-AND-FALLBACK over surface-immediately.
+
+        A chain of one (R9-336) has nothing to fall back to, so it says so, and logs
+        only the error's class and status: the message can carry the provider's
+        response body. An upstream provider's 400 (R9-381) logs its status, verdict and
+        matched marker instead of the message, for the same reason.
         """
+        if len(self._backends) == 1:
+            _LOG.warning(
+                "model call failed, no fallback configured",
+                tier=self._tier_name or "",
+                provider=backend.provider_name,
+                model=backend.model_name,
+                error_class=type(exc).__name__,
+                status_code=_status_code(exc),
+            )
+            return
+        if (
+            isinstance(exc, PersonaError)
+            and _status_code(exc) == 400  # noqa: PLR2004 (R9-381)
+            and exc.context.get("upstream_provider")
+        ):
+            # R9-381: an upstream provider's 400 carries the upstream's body, which can
+            # echo the user's words. Log the verdict and the matched marker, never the body.
+            verdict, marker = _upstream_400_verdict(exc)
+            _LOG.warning(
+                "multi_model fallback engaged",
+                tier=self._tier_name or "",
+                provider=backend.provider_name,
+                model=backend.model_name,
+                action=action,
+                error_class=type(exc).__name__,
+                status_code=400,
+                upstream_provider=exc.context.get("upstream_provider", ""),
+                verdict=verdict,
+                marker=marker,
+            )
+            return
         _LOG.warning(
             "multi_model fallback engaged",
             tier=self._tier_name or "",
@@ -778,14 +1204,7 @@ class MultiModelChatBackend:
         attempts: list[AttemptRecord],
     ) -> None:
         """Append a frozen :class:`AttemptRecord` summarising this backend's outcome."""
-        status: int | None = None
-        if isinstance(exc, PersonaError):
-            raw = exc.context.get("status_code", "")
-            if raw:
-                try:
-                    status = int(raw)
-                except ValueError:
-                    status = None
+        status = _status_code(exc)
         attempts.append(
             AttemptRecord(
                 provider=backend.provider_name,
@@ -795,6 +1214,19 @@ class MultiModelChatBackend:
                 retried_same_model=retried,
             )
         )
+
+    def _exhausted_error(
+        self, attempts: list[AttemptRecord], failures: list[Exception]
+    ) -> Exception:
+        """The error a walk that served nothing raises.
+
+        :class:`AllModelsFailedError` (D-20-16), unless this chain stands in for a lone
+        backend (``reraise_member_error``): then the member's own last error, so callers
+        that handle a provider failure see the error the bare backend raised (R9-336).
+        """
+        if self._reraise_member_error and failures:
+            return failures[-1]
+        return self._build_exhausted_error(attempts)
 
     def _build_exhausted_error(self, attempts: list[AttemptRecord]) -> AllModelsFailedError:
         """Construct the terminal :class:`AllModelsFailedError` (D-20-16)."""
@@ -813,24 +1245,74 @@ class MultiModelChatBackend:
     # Retry sleep computation (D-20-10).
     # ------------------------------------------------------------------ #
 
-    @staticmethod
-    def _compute_retry_sleep(exc: Exception) -> float:
-        """D-20-10 — 200ms baseline + jittered ±50%; honour short Retry-After.
+    def _compute_retry_sleep(self, exc: Exception, retry_number: int = 1) -> float:
+        """D-20-10: 200ms baseline doubling per retry, jittered ±50%; honour Retry-After.
 
-        If the exception is a :class:`RateLimitError` carrying a
-        ``retry_after_s`` ≤ the cutoff, the provider's hint is honoured
-        verbatim (still jittered ±50% to avoid thundering-herd alignment
-        across colocated workers). Otherwise the baseline applies.
+        ``retry_number`` counts this backend's retries in the call (1 for the first).
+        The first retry waits the D-20-10 baseline, so a chain's single retry is
+        unchanged; a chain of one, which retries twice (R9-336), waits twice as long
+        before its second.
+
+        If the exception is a :class:`RateLimitError` carrying a ``retry_after_s``
+        within the D-20-9 cutoff, the provider's hint replaces the baseline (still
+        jittered ±50% to avoid thundering-herd alignment across colocated workers).
+        A longer hint reaches here only in a chain of one (cap 10 s): it is waited out
+        in full, the jitter only ever adding to it, by at most 10% or 1 s.
         """
-        base = _RETRY_BASE_SLEEP_S
-        if isinstance(exc, RateLimitError):
-            raw = exc.context.get("retry_after_s", "")
-            if raw:
-                try:
-                    hinted = float(raw)
-                    if 0.0 < hinted <= _RATE_LIMIT_RETRY_AFTER_CUTOFF_S:
-                        base = hinted
-                except ValueError:
-                    pass
-        jitter = base * _RETRY_JITTER_FRAC * (2.0 * random.random() - 1.0)  # noqa: S311 — not crypto
+        base = _RETRY_BASE_SLEEP_S * (2.0 ** max(0, retry_number - 1))
+        hinted = _retry_after_s(exc)
+        if hinted is not None and _RATE_LIMIT_RETRY_AFTER_CUTOFF_S < hinted <= (
+            self._retry_after_cap_s
+        ):
+            extra = min(hinted * _LONG_WAIT_JITTER_FRAC, _LONG_WAIT_JITTER_MAX_S)
+            return hinted + extra * random.random()  # noqa: S311 (not crypto)
+        if hinted is not None and 0.0 < hinted <= _RATE_LIMIT_RETRY_AFTER_CUTOFF_S:
+            base = hinted
+        jitter = base * _RETRY_JITTER_FRAC * (2.0 * random.random() - 1.0)  # noqa: S311 (not crypto)
         return max(0.0, base + jitter)
+
+
+def _retry_after_s(exc: Exception) -> float | None:
+    """The Retry-After seconds a :class:`RateLimitError` carries, or ``None``."""
+    if not isinstance(exc, RateLimitError):
+        return None
+    raw = exc.context.get("retry_after_s", "")
+    try:
+        return float(raw) if raw else None
+    except ValueError:
+        return None
+
+
+def single_backend_chain(backend: ChatBackend, *, tier_name: str | None = None) -> ChatBackend:
+    """Put a lone provider backend behind a one-member chain (R9-336, D-20-10).
+
+    The provider SDK clients are built with ``max_retries=0`` so the chain is the only
+    retry layer. A backend used on its own (a tier of one model, the authoring override,
+    the CLI) would then have no retry at all; behind a one-member chain it gets the
+    retries the SDK used to give it: two same-model retries with a growing wait, and a
+    rate limit's Retry-After of up to 10 s waited out rather than failed on (a chain of
+    two or more keeps D-20-10's single retry: falling back is its resilience). Every try
+    lands in the call's attempt history
+    (``ServedCall.attempts``), so a failed try that reported tokens is charged like one
+    in a longer chain. A failure that exhausts the chain raises the member's own error,
+    as the bare backend did, not :class:`AllModelsFailedError`.
+
+    Left as it is: a chain (never nested, see :meth:`MultiModelChatBackend._served_by`)
+    and a local backend (``ollama`` / ``local``), which D-20-18 keeps out of chains.
+
+    Args:
+        backend: The backend to wrap.
+        tier_name: The tier it serves, for logs and error context; ``None`` off-tier.
+
+    Returns:
+        A one-member :class:`MultiModelChatBackend`, or ``backend`` itself.
+    """
+    if isinstance(backend, MultiModelChatBackend) or backend.provider_name in LOCAL_PROVIDERS:
+        return backend
+    return MultiModelChatBackend(
+        [backend],
+        tier_name=tier_name,
+        max_retries_per_backend=_LONE_MAX_RETRIES,
+        reraise_member_error=True,
+        retry_after_cap_s=_LONE_RETRY_AFTER_CAP_S,
+    )

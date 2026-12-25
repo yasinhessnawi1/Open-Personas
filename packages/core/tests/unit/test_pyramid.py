@@ -18,6 +18,7 @@ Proven here structurally, not asserted:
 # ruff: noqa: ARG002 — spy doubles ignore protocol args by design.
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence  # noqa: TC003 - fake signature
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -25,6 +26,7 @@ from persona.audit import AuditAction, MemoryAuditLogger
 from persona.errors import GistMembershipError
 from persona.schema.chunks import PersonaChunk, mint_chunk_id
 from persona.stores.episodic import EpisodicStore
+from persona.stores.guarded import guarded_batch
 from persona.stores.pyramid import (
     GIST_KIND,
     OLDER_MEMORY_MARKER,
@@ -43,13 +45,39 @@ class _SpyBackend:
         self.rows: dict[tuple[str, str], dict[str, PersonaChunk]] = {}
         self.touches: list[tuple[str, str]] = []
 
-    def upsert(self, *, persona_id: str, store_kind: str, chunks: list[PersonaChunk]) -> None:
+    def upsert(
+        self,
+        *,
+        persona_id: str,
+        store_kind: str,
+        chunks: list[PersonaChunk],
+        supersedes: Mapping[str, tuple[int, str]] | None = None,
+        requires: Sequence[str] = (),
+        requires_kinds: Sequence[str] = (),
+    ) -> None:
+        chunks = guarded_batch(
+            lambda kind, ids: [
+                c for i, c in self.rows.get((persona_id, kind), {}).items() if i in ids
+            ],
+            persona_id=persona_id,
+            store_kind=store_kind,
+            chunks=chunks,
+            supersedes=supersedes,
+            requires=requires,
+            requires_kinds=requires_kinds,
+        )
         self.touches.append(("upsert", store_kind))
         bucket = self.rows.setdefault((persona_id, store_kind), {})
         for c in chunks:
             bucket[c.id] = c
 
-    def get_all(self, *, persona_id: str, store_kind: str) -> list[PersonaChunk]:
+    def get_all(
+        self,
+        *,
+        persona_id: str,
+        store_kind: str,
+        include_embeddings: bool = True,  # noqa: ARG002 - R9-208, a fake holds no vectors
+    ) -> list[PersonaChunk]:
         self.touches.append(("get_all", store_kind))
         return list(self.rows.get((persona_id, store_kind), {}).values())
 
@@ -126,6 +154,12 @@ def _raw(cid: str | None = None, *, minutes: int = 0, band: int = 0) -> PersonaC
     )
 
 
+def _members(backend: _SpyBackend, *ids: str) -> None:
+    """Seed the raw chunks a gist covers: a gist over members that are not there is refused."""
+    for chunk_id in ids:
+        backend.write_raw("p1", _raw(chunk_id))
+
+
 def _pyramid(backend: _SpyBackend | None = None) -> tuple[EpisodicPyramid, _SpyBackend]:
     b = backend or _SpyBackend()
     return EpisodicPyramid(backend=b, audit_logger=MemoryAuditLogger()), b
@@ -185,6 +219,7 @@ def test_write_gist_rejects_empty_members_and_empty_text() -> None:
 
 def test_write_gist_regeneration_is_idempotent() -> None:
     pyramid, backend = _pyramid()
+    _members(backend, "a", "b")
     g1 = pyramid.write_gist("p1", text="summary v1", member_ids=["a", "b"], created_at=_NOW)
     g2 = pyramid.write_gist("p1", text="summary v2", member_ids=["b", "a"], created_at=_NOW)
     assert g1.id == g2.id  # same members ⇒ same identity ⇒ replace, not duplicate
@@ -195,7 +230,9 @@ def test_write_gist_regeneration_is_idempotent() -> None:
 
 def test_write_gist_is_audited_with_the_gist_store_kind() -> None:
     audit = MemoryAuditLogger()
-    pyramid = EpisodicPyramid(backend=_SpyBackend(), audit_logger=audit)
+    backend = _SpyBackend()
+    _members(backend, "a")
+    pyramid = EpisodicPyramid(backend=backend, audit_logger=audit)
     pyramid.write_gist("p1", text="s", member_ids=["a"], created_at=_NOW)
     assert [e.action for e in audit.events] == [AuditAction.WRITE]
     assert audit.events[0].store == GIST_KIND
@@ -255,6 +292,7 @@ def test_deleting_a_member_removes_the_covering_gist_and_reports_count() -> None
 def test_cascade_with_no_intersection_returns_zero_and_audits_nothing() -> None:
     audit = MemoryAuditLogger()
     backend = _SpyBackend()
+    _members(backend, "a")
     pyramid = EpisodicPyramid(backend=backend, audit_logger=audit)
     pyramid.write_gist("p1", text="s", member_ids=["a"], created_at=_NOW)
     events_before = len(audit.events)
@@ -306,6 +344,34 @@ def test_store_delete_wipes_the_gist_layer_too() -> None:
 
 
 # --- band-resolved display (K8-D-11) --------------------------------------------
+
+
+def test_store_delete_says_how_many_rows_of_each_kind_went() -> None:
+    """The erase door records counts, and only the store knows what was on disk (R9-284)."""
+    backend = _SpyBackend()
+    store = EpisodicStore(backend=backend, audit_logger=MemoryAuditLogger())  # type: ignore[arg-type]
+    pyramid = store.pyramid
+    raws = [_raw(minutes=i) for i in range(3)]
+    for raw in raws:
+        backend.write_raw("p1", raw)
+    pyramid.write_gist("p1", text="gist", member_ids=[raws[0].id, raws[1].id], created_at=_NOW)
+
+    counts = store.delete_by_kind("p1")
+
+    assert counts == {"episodic": 3, "episodic_gist": 1, "core_memory": 0}
+    assert store.delete_by_kind("p1") == {"episodic": 0, "episodic_gist": 0, "core_memory": 0}
+
+
+def test_store_delete_returns_the_total() -> None:
+    backend = _SpyBackend()
+    store = EpisodicStore(backend=backend, audit_logger=MemoryAuditLogger())  # type: ignore[arg-type]
+    raws = [_raw(minutes=i) for i in range(2)]
+    for raw in raws:
+        backend.write_raw("p1", raw)
+    store.pyramid.write_gist("p1", text="gist", member_ids=[raws[0].id], created_at=_NOW)
+
+    assert store.delete("p1") == 3
+    assert store.delete("p1") == 0
 
 
 def _gist_row(member_ids: tuple[str, ...], text: str = "the gist") -> PersonaChunk:
@@ -410,13 +476,13 @@ def test_no_gist_row_is_ever_versioned() -> None:
 
 def test_the_repair_scanner_covers_every_kind_that_can_hold_a_chain() -> None:
     """The other half of the same guard, from the scanner's side."""
-    from persona.cli.repair_cmd import _VERSIONED_KINDS
+    from persona.cli.repair_cmd import VERSIONED_KINDS
 
-    assert GIST_KIND not in _VERSIONED_KINDS, (
+    assert GIST_KIND not in VERSIONED_KINDS, (
         "the scanner claims to check gists but there is no versioned gist store to check"
     )
-    assert "identity" not in _VERSIONED_KINDS, "identity is immutable at runtime"
-    assert set(_VERSIONED_KINDS) == {"self_facts", "worldview", "episodic", "core_memory"}
+    assert "identity" not in VERSIONED_KINDS, "identity is immutable at runtime"
+    assert set(VERSIONED_KINDS) == {"self_facts", "worldview", "episodic", "core_memory"}
 
 
 def test_the_cascade_reaches_a_gist_built_over_a_superseded_version() -> None:

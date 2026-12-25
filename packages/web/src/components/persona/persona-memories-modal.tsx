@@ -7,23 +7,31 @@ import { useFormatter, useTranslations } from "next-intl";
 import { useEffect, useState } from "react";
 import { SkeletonBlock } from "@/components/patterns/loading";
 import { Button } from "@/components/ui/button";
+import type { components } from "@/lib/api/schema";
 import { useApi } from "@/lib/api/use-api";
+import { type OriginLinkKind, originLink } from "@/lib/memory/origin-link";
 
-interface MemoryItem {
-  id: string;
-  name: string;
-  content: string;
-  created_at: string;
-  conversation_id?: string | null;
-}
+type MemoryItem = components["schemas"]["PersonaMemoryItem"];
+
+/** The source link's `personaPage.memoriesModal.*` label, per the page it opens. */
+const ORIGIN_LABEL: Record<
+  OriginLinkKind,
+  "openConversation" | "openRun" | "openTask"
+> = {
+  conversation: "openConversation",
+  run: "openRun",
+  task: "openTask",
+};
 
 /**
  * R11-B6 rider (owner-ruled) — the glance's Memories row opens THIS modal:
- * the persona's graph memories, newest first, each deep-linking to its
- * originating conversation (when the provenance carries one) and to the
- * Memory graph. Wired end-to-end on `GET /v1/personas/{id}/memories`;
- * `available=false` reads as the memory area's no-graph state, never as
- * "no memories yet".
+ * the persona's graph memories, newest first, each deep-linking to where it
+ * was learned and to the Memory graph. The source link is routed exactly as
+ * the Memory panel routes it (`originLink`, R9-328/R9-331): a conversation to
+ * its chat, a run to its run, a task leg to its task, ids encoded; a source
+ * with no page shows no link. Wired end-to-end on
+ * `GET /v1/personas/{id}/memories`; `available=false` reads as the memory
+ * area's no-graph state, never as "no memories yet".
  */
 export function PersonaMemoriesModal({
   personaId,
@@ -108,35 +116,38 @@ export function PersonaMemoriesModal({
               </p>
             ) : (
               <ul className="flex flex-col gap-2">
-                {data.items.map((m) => (
-                  <li
-                    key={m.id}
-                    className="rounded-lg border border-border bg-background p-3"
-                  >
-                    <div className="flex items-baseline gap-2">
-                      <p className="min-w-0 flex-1 truncate text-sm font-medium">
-                        {m.name}
+                {data.items.map((m) => {
+                  const source = originLink(m);
+                  return (
+                    <li
+                      key={m.id}
+                      className="rounded-lg border border-border bg-background p-3"
+                    >
+                      <div className="flex items-baseline gap-2">
+                        <p className="min-w-0 flex-1 truncate text-sm font-medium">
+                          {m.name}
+                        </p>
+                        <span className="type-caption normal-case tracking-normal shrink-0 text-muted-foreground">
+                          {format.dateTime(new Date(m.created_at), {
+                            dateStyle: "medium",
+                          })}
+                        </span>
+                      </div>
+                      <p className="mt-1 line-clamp-2 text-sm text-muted-foreground">
+                        {m.content}
                       </p>
-                      <span className="type-caption normal-case tracking-normal shrink-0 text-muted-foreground">
-                        {format.dateTime(new Date(m.created_at), {
-                          dateStyle: "medium",
-                        })}
-                      </span>
-                    </div>
-                    <p className="mt-1 line-clamp-2 text-sm text-muted-foreground">
-                      {m.content}
-                    </p>
-                    {m.conversation_id ? (
-                      <Link
-                        href={`/chat/${m.conversation_id}`}
-                        className="mt-1.5 inline-flex items-center gap-1 text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
-                      >
-                        {t("openConversation")}
-                        <ArrowUpRight className="size-3" aria-hidden="true" />
-                      </Link>
-                    ) : null}
-                  </li>
-                ))}
+                      {source ? (
+                        <Link
+                          href={source.href}
+                          className="mt-1.5 inline-flex items-center gap-1 text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+                        >
+                          {t(ORIGIN_LABEL[source.kind])}
+                          <ArrowUpRight className="size-3" aria-hidden="true" />
+                        </Link>
+                      ) : null}
+                    </li>
+                  );
+                })}
               </ul>
             )}
             {data && data.total > data.items.length ? (

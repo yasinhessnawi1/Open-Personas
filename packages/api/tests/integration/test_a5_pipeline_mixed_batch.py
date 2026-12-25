@@ -142,7 +142,7 @@ def _seed(migrated_engine: Engine) -> None:
                 ),
                 {"p": pid, "u": _OWNER},
             )
-    backend = PostgresGraphBackend(engine=migrated_engine)
+    backend = PostgresGraphBackend(engine=migrated_engine, persona_guard=False, node_releaser=None)
     backend.insert_node_if_absent(
         _OWNER,
         ConceptNode(
@@ -200,7 +200,7 @@ def _candidate(ref: str, **overrides: Any) -> InitiativeCandidate:  # noqa: ANN4
         "source": CandidateSource.SCAN,
         "owner_id": _OWNER,
         "persona_id": "pers_mb_a",
-        "prompt_version": "a5-scan-v1",
+        "prompt_version": "a5-scan-v12",
         "scanned_at": _NOW,
     }
     fields.update(overrides)
@@ -209,7 +209,11 @@ def _candidate(ref: str, **overrides: Any) -> InitiativeCandidate:  # noqa: ANN4
 
 def _pipeline(app_engine: Engine) -> InitiativePipeline:
     graph_store = build_graph_store(
-        engine=app_engine, embedder=_Emb(), audit_logger=MemoryAuditLogger()
+        engine=app_engine,
+        embedder=_Emb(),
+        audit_logger=MemoryAuditLogger(),
+        persona_guard=False,
+        node_releaser=None,
     )
     settings = InitiativeSettings()
 
@@ -225,7 +229,7 @@ def _pipeline(app_engine: Engine) -> InitiativePipeline:
             ),
             backend=_VerbatimYesJudge(),  # type: ignore[arg-type] — the ONLY scripted piece
         ),
-        wellbeing=ApiWellbeingSubjectCheck(graph_store),
+        wellbeing=ApiWellbeingSubjectCheck(graph_store, app_engine),
         declines=DeclineStore(app_engine),
         ledger=LedgerAdapter(InitiativeLedger(app_engine)),
         users=ApiUserContextReader(app_engine, default_timezone="Europe/Oslo"),

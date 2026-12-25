@@ -4,7 +4,13 @@ import { ArrowUp } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useAuth } from "@/auth";
+import { ChatCompanion } from "@/components/hologram/chat-companion";
+import {
+  ChatCompanionPanel,
+  useRoomBeside,
+} from "@/components/hologram/chat-companion-panel";
 import type { AvatarPersona } from "@/components/persona/persona-avatar";
+import { useSensitiveDataReady } from "@/components/profile/sensitive-data-consent-gate";
 import { useMeEvent } from "@/components/providers/me-events-provider";
 import { useNotify } from "@/components/providers/notification-provider";
 import { buttonVariants } from "@/components/ui/button";
@@ -15,7 +21,9 @@ import {
   isLastAssistantMessage,
   isLastUserMessage,
 } from "@/lib/chat/tail-target";
+import { turnRetryAllowed } from "@/lib/chat/turn-error";
 import { removeDocument } from "@/lib/document-actions";
+import type { Hologram } from "@/lib/hologram/figure";
 import { useChat } from "@/lib/hooks/use-chat";
 import { notifyConversationFilesChanged } from "@/lib/hooks/use-conversation-artifacts";
 import { useConversationDocuments } from "@/lib/hooks/use-conversation-documents";
@@ -39,6 +47,7 @@ import { FileRendererProvider } from "./file-renderer-context";
 import { FileRendererPanel } from "./file-renderer-panel";
 import { type ChatMessageView, MessageElement } from "./message-element";
 import { MicDictation } from "./mic-dictation";
+import { TurnErrorNotice } from "./turn-error-notice";
 import { useChatScrollAnchor } from "./use-chat-scroll-anchor";
 
 const TEMPLATE = process.env.NEXT_PUBLIC_CLERK_JWT_TEMPLATE;
@@ -79,6 +88,7 @@ export function ChatWindow({
   initialMessages,
   capabilities,
   personaLanguage,
+  hologram,
 }: {
   conversationId: string;
   persona: AvatarPersona;
@@ -95,8 +105,14 @@ export function ChatWindow({
    * pin, Spec 32). `null`/omitted → the mic falls back to auto-detect.
    */
   personaLanguage?: string | null;
+  /** HG0: the persona's figure, shown next to the conversation. */
+  hologram?: Hologram;
 }) {
   const t = useTranslations("chat");
+  const th = useTranslations("hologram");
+  // D-OWNER-12-10-b ruling 8: false while the hosted app has not yet learned the answer to
+  // the sensitive-data question (the gate's dialog asks it); always true where nothing asks.
+  const sensitiveDataReady = useSensitiveDataReady();
   // Every chat notification routes through useNotify (the single façade, D-35-10):
   // consequential events (a document landed / failed) persist in the bell;
   // transient validation passes persist:false so it toasts without the bell.
@@ -106,6 +122,7 @@ export function ChatWindow({
     messages,
     streaming,
     error,
+    turnError,
     send,
     respondToProactive,
     reload,
@@ -272,6 +289,8 @@ export function ChatWindow({
   async function submit() {
     const value = input.trim();
     if (!value || streaming) return;
+    // D-OWNER-12-10-b ruling 8: nothing is sent before the sensitive-data answer is known.
+    if (!sensitiveDataReady) return;
     if (attachmentsBlockSend(attach.attachedImages)) return;
 
     // Collect ImageRef[] from the success-state attachments. The mediaType
@@ -325,8 +344,13 @@ export function ChatWindow({
     }
   }
 
+  const retryAllowed = turnRetryAllowed(turnError);
+
   const sendBlocked =
-    streaming || !input.trim() || attachmentsBlockSend(attach.attachedImages);
+    streaming ||
+    !sensitiveDataReady ||
+    !input.trim() ||
+    attachmentsBlockSend(attach.attachedImages);
 
   const onDocumentRemove = useCallback(
     async (docRef: string) => {
@@ -348,167 +372,194 @@ export function ChatWindow({
     [conversationId, documents, getToken],
   );
 
+  const beside = useRoomBeside();
+  const last = messages[messages.length - 1];
+  const companion = {
+    personaId: persona.id,
+    label: th("ofPersona", { name: persona.name }),
+    streaming,
+    replyLength: last?.role === "assistant" ? last.content.length : 0,
+  };
+
   return (
     <FileRendererProvider>
-      <div className="flex min-h-0 flex-1 flex-col" ref={dropZoneRef}>
-        {/* Spec 28 — conversation-scoped right-panel renderer (D-28-6). */}
-        <FileRendererPanel personaId={persona.id} />
-        <div
-          ref={scrollerRef}
-          onScroll={onScroll}
-          className="flex-1 overflow-y-auto"
-        >
+      <div className="flex min-h-0 flex-1">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col" ref={dropZoneRef}>
+          {/* Spec 28 — conversation-scoped right-panel renderer (D-28-6). */}
+          <FileRendererPanel personaId={persona.id} />
           <div
-            ref={contentRef}
-            className="mx-auto flex w-full max-w-2xl flex-col gap-5 px-4 py-6"
+            ref={scrollerRef}
+            onScroll={onScroll}
+            className="flex-1 overflow-y-auto"
           >
-            {messages.length === 0 ? (
-              <p className="py-10 text-center text-sm text-muted-foreground">
-                {t("empty")}
-              </p>
-            ) : null}
-            {messages.map((m, i) => {
-              // R9-025 leg C — v1 scope: regenerate/edit render ONLY on the
-              // conversation TAIL (`lib/chat/tail-target.ts`, mirroring the
-              // api's `_tail_target` rule exactly).
-              return (
-                <MessageElement
-                  key={m.id}
-                  message={m}
-                  persona={persona}
-                  prevMessage={i > 0 ? messages[i - 1] : undefined}
-                  onRespondToProactive={respondToProactive}
-                  onRetryMessage={
-                    isLastAssistantMessage(messages, i)
-                      ? handleRetryMessage
-                      : undefined
-                  }
-                  retryDisabled={streaming}
-                  onEditMessage={
-                    isLastUserMessage(messages, i)
-                      ? handleEditMessage
-                      : undefined
-                  }
-                  editDisabled={streaming}
-                  onTurnIntoFile={handleTurnIntoFile}
-                  turnIntoFileDisabled={streaming}
-                />
-              );
-            })}
-            {error ? (
-              <p className="text-sm text-destructive">{t("error")}</p>
-            ) : null}
+            <div
+              ref={contentRef}
+              className="mx-auto flex w-full max-w-2xl flex-col gap-5 px-4 py-6"
+            >
+              {messages.length === 0 ? (
+                <div className="flex flex-col items-center gap-4 py-6">
+                  {hologram && !beside ? (
+                    <ChatCompanion
+                      {...companion}
+                      hologram={hologram}
+                      className="h-72 w-full max-w-sm"
+                    />
+                  ) : null}
+                  <p className="text-center text-muted-foreground text-sm">
+                    {t("empty")}
+                  </p>
+                </div>
+              ) : null}
+              {messages.map((m, i) => {
+                // R9-025 leg C — v1 scope: regenerate/edit render ONLY on the
+                // conversation TAIL (`lib/chat/tail-target.ts`, mirroring the
+                // api's `_tail_target` rule exactly).
+                return (
+                  <MessageElement
+                    key={m.id}
+                    message={m}
+                    persona={persona}
+                    prevMessage={i > 0 ? messages[i - 1] : undefined}
+                    onRespondToProactive={respondToProactive}
+                    onRetryMessage={
+                      // R9-316 / ASK-50: no retry on a delivered-but-unsaved
+                      // answer; the user has it, and a retry is charged again.
+                      isLastAssistantMessage(messages, i) && retryAllowed
+                        ? handleRetryMessage
+                        : undefined
+                    }
+                    retryDisabled={streaming}
+                    onEditMessage={
+                      isLastUserMessage(messages, i)
+                        ? handleEditMessage
+                        : undefined
+                    }
+                    editDisabled={streaming}
+                    onTurnIntoFile={handleTurnIntoFile}
+                    turnIntoFileDisabled={streaming}
+                  />
+                );
+              })}
+              {error ? <TurnErrorNotice turnError={turnError} /> : null}
+            </div>
           </div>
-        </div>
 
-        {/* F3: NoVision at-send safety banner (D-F3-X-no-vision-surface-shape (c)). */}
-        <NoVisionErrorBanner
-          error={sendError}
-          onDismiss={() => {
-            setSendError(null);
-            attach.clearImages();
-          }}
-        />
+          {/* F3: NoVision at-send safety banner (D-F3-X-no-vision-surface-shape (c)). */}
+          <NoVisionErrorBanner
+            error={sendError}
+            onDismiss={() => {
+              setSendError(null);
+              attach.clearImages();
+            }}
+          />
 
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            void submit();
-          }}
-          className="border-t bg-background/80 backdrop-blur"
-        >
-          <div className="mx-auto flex w-full max-w-2xl flex-col gap-2 px-4 py-3">
-            {/* Spec 35: one compact plain-chip row for the message's pending
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void submit();
+            }}
+            className="border-t bg-background/80 backdrop-blur"
+          >
+            <div className="mx-auto flex w-full max-w-2xl flex-col gap-2 px-4 py-3">
+              {/* Spec 35: one compact plain-chip row for the message's pending
                 attachments — images + documents alike (no big preview tray).
                 The files also persist in the header Files viewer. */}
-            {attach.attachedImages.length > 0 || pendingDocs.length > 0 ? (
-              <div
-                className="flex flex-wrap gap-2"
-                data-slot="composer-attachments"
-              >
-                {attach.attachedImages.map((a) => (
-                  <ComposerImageChip
-                    key={a.id}
-                    attachment={a}
-                    onRemove={attach.removeImage}
-                  />
-                ))}
-                {pendingDocs.map((d) => (
-                  <DocumentChip
-                    key={d.doc_ref}
-                    docRef={d.doc_ref}
-                    filename={d.filename}
-                    format={d.format}
-                    sizeBytes={d.size_bytes ?? null}
-                    strategy={
-                      d.strategy as
-                        | "whole_inject"
-                        | "retrieval"
-                        | "vision_handoff"
-                    }
-                    onRemove={(docRef) => void onDocumentRemove(docRef)}
-                  />
-                ))}
-              </div>
-            ) : null}
+              {attach.attachedImages.length > 0 || pendingDocs.length > 0 ? (
+                <div
+                  className="flex flex-wrap gap-2"
+                  data-slot="composer-attachments"
+                >
+                  {attach.attachedImages.map((a) => (
+                    <ComposerImageChip
+                      key={a.id}
+                      attachment={a}
+                      onRemove={attach.removeImage}
+                    />
+                  ))}
+                  {pendingDocs.map((d) => (
+                    <DocumentChip
+                      key={d.doc_ref}
+                      docRef={d.doc_ref}
+                      filename={d.filename}
+                      format={d.format}
+                      sizeBytes={d.size_bytes ?? null}
+                      strategy={
+                        d.strategy as
+                          | "whole_inject"
+                          | "retrieval"
+                          | "vision_handoff"
+                      }
+                      onRemove={(docRef) => void onDocumentRemove(docRef)}
+                    />
+                  ))}
+                </div>
+              ) : null}
 
-            <div className="flex items-center gap-2">
-              {/* F3 T07 — attach control. documentsDisabled is always false
+              <div className="flex items-center gap-2">
+                {/* F3 T07 — attach control. documentsDisabled is always false
                 here (we're inside a conversation context per
                 D-F3-X-document-attach-conversation-binding). */}
-              <ComposerAttachControl
-                onImageFile={attach.attachImage}
-                onDocumentFile={(file) => void attach.uploadDocumentFile(file)}
-                onReject={handleReject}
-                currentImageCount={attach.attachedImages.length}
-                imageAttachDisabled={imageAttachDisabled}
-                documentsDisabled={false}
-              />
-              {/* R9-025a — in-chat mic dictation: record -> transcribe ->
+                <ComposerAttachControl
+                  onImageFile={attach.attachImage}
+                  onDocumentFile={(file) =>
+                    void attach.uploadDocumentFile(file)
+                  }
+                  onReject={handleReject}
+                  currentImageCount={attach.attachedImages.length}
+                  imageAttachDisabled={imageAttachDisabled}
+                  documentsDisabled={false}
+                />
+                {/* R9-025a — in-chat mic dictation: record -> transcribe ->
                   insert the editable transcript at the caret. Hidden when
                   the voice feature is absent (fail-soft). R9-025 reopen:
                   pinned to the persona's declared language so Deepgram's
                   detect_language isn't relied on for non-English speech. */}
-              <MicDictation
-                value={input}
-                onChange={setInput}
-                textareaRef={textareaRef}
-                disabled={streaming}
-                language={personaLanguage ?? undefined}
-              />
-              <Textarea
-                ref={textareaRef}
-                value={input}
-                onChange={(e) => setInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey) {
-                    e.preventDefault();
-                    void submit();
-                  }
-                }}
-                placeholder={t("placeholder", { name: persona.name })}
-                rows={1}
-                className="max-h-40 min-h-10 flex-1 resize-none field-sizing-content"
-              />
-              <button
-                type="submit"
-                disabled={sendBlocked}
-                aria-label={t("send")}
-                className={cn(buttonVariants({ size: "icon" }))}
-              >
-                <ArrowUp className="size-4" />
-              </button>
-            </div>
+                <MicDictation
+                  value={input}
+                  onChange={setInput}
+                  textareaRef={textareaRef}
+                  disabled={streaming}
+                  language={personaLanguage ?? undefined}
+                />
+                <Textarea
+                  ref={textareaRef}
+                  value={input}
+                  onChange={(e) => setInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.shiftKey) {
+                      e.preventDefault();
+                      void submit();
+                    }
+                  }}
+                  placeholder={t("placeholder", { name: persona.name })}
+                  rows={1}
+                  className="max-h-40 min-h-10 flex-1 resize-none field-sizing-content"
+                />
+                <button
+                  type="submit"
+                  disabled={sendBlocked}
+                  aria-label={t("send")}
+                  className={cn(buttonVariants({ size: "icon" }))}
+                >
+                  <ArrowUp className="size-4" />
+                </button>
+              </div>
 
-            {/* Spec 35: the editorial composer hint — the send-key affordance,
+              {/* Spec 35: the editorial composer hint — the send-key affordance,
                 mono-muted (mirrors .v-composer__hint). R9-026: the "Shared
                 memory with voice · constraints enforced" caption that used to
                 share this row is removed entirely (dropped, not hidden). */}
-            <div className="flex items-center justify-end gap-3 px-1 type-caption normal-case tracking-normal text-muted-foreground">
-              <span className="hidden shrink-0 sm:inline">{t("hintKeys")}</span>
+              <div className="flex items-center justify-end gap-3 px-1 type-caption normal-case tracking-normal text-muted-foreground">
+                <span className="hidden shrink-0 sm:inline">
+                  {t("hintKeys")}
+                </span>
+              </div>
             </div>
-          </div>
-        </form>
+          </form>
+        </div>
+        {hologram && beside ? (
+          <ChatCompanionPanel {...companion} hologram={hologram} />
+        ) : null}
       </div>
     </FileRendererProvider>
   );

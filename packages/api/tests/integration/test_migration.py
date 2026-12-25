@@ -60,7 +60,7 @@ def test_migration_upgrade_creates_everything(database_url: str) -> None:
         # Spec 30 (migration 009): bring-your-own MCP.
         "user_mcp_servers",
         "persona_mcp_assignments",
-        # Spec FV0 (migration 061): a persona's files and their versions.
+        # Spec FV0 (migration 076): a persona's files and their versions.
         "files",
         "file_versions",
         "alembic_version",
@@ -70,6 +70,7 @@ def test_migration_upgrade_creates_everything(database_url: str) -> None:
     idx = {i["name"] for i in insp.get_indexes("memory_chunks")}
     assert "idx_memory_embedding" in idx
     assert "idx_memory_current_heads" in idx
+    assert "uq_memory_chain_head" in idx
 
     # RLS: every tenant table is enabled + forced and has the policy.
     with engine.connect() as conn:

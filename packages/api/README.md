@@ -1,8 +1,8 @@
 # persona-api
 
-> The hosted FastAPI service for Open Persona. REST and SSE over the typed memory runtime.
+> The hosted FastAPI service for Open Personas. REST and SSE over the typed memory runtime.
 
-`persona-api` is **layer 2** of the [Open Persona](../../README.md) stack: the
+`persona-api` is **layer 2** of the [Open Personas](../../README.md) stack: the
 HTTP composition root that exposes [`persona-core`](../core/README.md) and
 [`persona-runtime`](../runtime/README.md) over a REST plus Server Sent Events
 surface. It owns transport, persistence, auth, and the per edition commercial
@@ -149,7 +149,9 @@ those engines.
 
 ## Install and run
 
-`persona-api` is a `uv` workspace package. From the repo root:
+`persona-api` is a `uv` workspace package, installed from a clone; it is not on
+PyPI. The `persona-api` project on PyPI is an unrelated project, so do not
+`pip install persona-api`. From the repo root:
 
 ```bash
 uv sync                       # install the workspace
@@ -174,6 +176,11 @@ uvicorn. Bind is configurable from the environment via `PERSONA_API_HOST` (defau
 `127.0.0.1`), `PERSONA_API_PORT` (default `8000`), and `PERSONA_API_RELOAD`
 (default off). Existing env vars always win over `.env`, so
 `PERSONA_API_PORT=9000 uv run persona-api` works.
+
+On Windows the same commands run in PowerShell; set a variable with
+`$env:PERSONA_PROVIDER = "anthropic"` instead of `export`. Voice and the local Docker
+sandbox are not available on Windows; see the Windows section of the
+[root README](../../README.md) for what works there.
 
 ### Cloud (Clerk auth, Postgres RLS, credits)
 
@@ -215,7 +222,7 @@ All routes are under `/v1`:
 
 | Group | What |
 | --- | --- |
-| `personas` | list / create / read / update / delete; YAML round trip; avatar and voice auto pick on create |
+| `personas` | list / create / read / update / delete; YAML round trip; avatar, voice auto pick and a made 3D hologram on create; `POST /{id}/hologram` makes a new one (before turning this on over older services, see `PERSONA_API_HOLOGRAM_GENERATION_ENABLED` in `.env.example`) |
 | `conversations` | chat resource plus **SSE streaming** and cascade delete; the `origin` marker (`chat`/`call`) keeps voice born conversations out of the chat list |
 | `calls` | voice call history. `GET /v1/calls` lists the durable call records (persona, time, duration), owner scoped and paginated, each linking to its saved transcript |
 | `runs` | agentic run create, **SSE stream**, cancel, ask user reply |
@@ -265,6 +272,6 @@ license** from the rights holder. The engine it composes
 
 ## Links
 
-- [Open Persona root README](../../README.md)
+- [Open Personas root README](../../README.md)
 - [`persona-core`](../core/README.md) · [`persona-runtime`](../runtime/README.md) · [`persona-voice`](../voice/README.md) · [`persona-web`](../web/README.md)
 - [CHANGELOG](CHANGELOG.md)

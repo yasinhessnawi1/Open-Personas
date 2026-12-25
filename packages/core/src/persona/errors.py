@@ -21,15 +21,19 @@ import errno
 __all__ = [
     "AuditWriteError",
     "AuthenticationError",
+    "BackgroundWorkUnavailableError",
     "BrokenVersionChainError",
     "CalculatorError",
+    "ChainConflictError",
     "ChannelUnreachableError",
     "CheckpointTooLargeError",
+    "ChunkIntegrityError",
     "CreditsExhaustedError",
     "DailySpendCapExceededError",
     "ApprovalNotFoundError",
     "DuplicateJobTypeError",
     "FileExtractionError",
+    "ForgottenEvidenceError",
     "GatedActionProposedError",
     "InvalidRecurrenceRuleError",
     "InvalidScheduleScopeError",
@@ -39,6 +43,7 @@ __all__ = [
     "MCPConnectionError",
     "MCPServerUnavailableError",
     "MessageDeliveryError",
+    "MemoryOwnerMissingError",
     "OriginationForbiddenError",
     "PermanentJobError",
     "PersonaError",
@@ -156,6 +161,48 @@ class BrokenVersionChainError(PersonaError):
     Common causes: duplicate version numbers within one ``logical_id``,
     a ``superseded_by`` pointer that does not match the next version's id,
     or a rollback target that does not exist.
+    """
+
+
+class ForgottenEvidenceError(PersonaError):
+    """Raised when a write or a rollback would land text built from evidence that was forgotten.
+
+    A write that names the memories it was built from (a core block, a gist) lands only if they
+    are all still there, and nothing of it is written otherwise (R9-271): the text was written
+    during a model call, and a forget can land inside it. A rollback to a core block is refused
+    the same way when its target cites evidence that has gone: checked before the write, which
+    catches restored data (R9-209), and required by the write itself on every attempt, which
+    catches a forget landing while the rollback retries a lost race. Either way the summary of
+    deleted evidence would go back in the prompt. ``context`` carries counts and never the text.
+    """
+
+
+class ChainConflictError(PersonaError):
+    """Raised when another writer landed on a version chain first (R9-205).
+
+    A versioned write reads the chain, computes the next version and writes it. Two writers
+    that read the same chain both compute the same next version, and the partial unique index
+    on chain heads makes the second one fail rather than leave a chain with two current
+    versions. :class:`persona.stores.base.TypedStore` handles this by reading the chain again
+    and appending on top of what won, so a caller sees it only once those attempts run out, or
+    when it asked to decide for itself (``retry_on_conflict=False``).
+
+    It also means a version this write supersedes was deleted, renumbered or superseded after
+    it was read (R9-271), on every transport: a forget landed in between, and the re-read
+    starts from what the forget left. Chroma has no head index, so two FIRST writes to a new
+    chain do not raise this there.
+    """
+
+
+class ChunkIntegrityError(PersonaError):
+    """Raised when a chunk about to be written does not match its own ``content_hash`` (R9-210).
+
+    The usual cause is ``chunk.model_copy(update={"text": ...})``, which does not re-run
+    validation and so keeps the hash of the text it no longer holds. Refused at the transport,
+    before anything is embedded or stored, because the alternative is the tamper check firing
+    on some later read, about a row written long ago, from a call site that did nothing wrong.
+
+    ``context`` carries the ``chunk_id`` and never the text: this message reaches logs.
     """
 
 
@@ -341,6 +388,14 @@ class AuthenticationError(PersonaError):
     (D-V1-X-jwt-verifier-extraction) so persona-voice can raise it from the
     extracted :func:`persona.auth.jwt_verifier.make_jwt_verifier` without taking
     a persona-api dependency. ``persona_api.errors`` re-exports for back-compat.
+    """
+
+
+class SigningKeysUnavailableError(AuthenticationError):
+    """The keys to check a token with could not be fetched, so nothing is known about the token.
+
+    Still an :class:`AuthenticationError`: every caller refuses the request as before. A caller
+    that wants to say "try again" rather than "sign in again" catches this one first.
     """
 
 
@@ -535,6 +590,16 @@ class UnknownJobTypeError(PersonaError):
     """
 
 
+class BackgroundWorkUnavailableError(PersonaError):
+    """Raised by a chat door that will not queue work no live worker could run (R9-353).
+
+    The worker publishes the job types it runs (``persona.jobs.worker_presence``); a door
+    that finds none of them live refuses before it writes anything. The message is the
+    sentence the user is told (``NO_LIVE_WORKER_NOTE``); ``context`` carries the
+    ``job_types`` the door asked about. A failed check never raises this: it fails open.
+    """
+
+
 class PermanentJobError(PersonaError):
     """Raised by a job handler to signal a NON-retryable (permanent) failure.
 
@@ -564,6 +629,16 @@ class JobDeferredError(PersonaError):
     ) -> None:
         super().__init__(message, context=context)
         self.delay_seconds = delay_seconds
+
+
+class MemoryOwnerMissingError(PermanentJobError):
+    """A memory row was refused because its persona or conversation no longer exists (R9-284).
+
+    Migration 062's guard refuses the write, and the database's error carries the row, so this
+    replaces it ``from None``: a job stores ``str(exc)`` in ``jobs.last_error``, and that row
+    must not be written back after the erasure that caused the refusal. Permanent, because the
+    owner is gone and retrying cannot bring it back. ``context`` carries the store kind only.
+    """
 
 
 class InvalidRecurrenceRuleError(PersonaError):

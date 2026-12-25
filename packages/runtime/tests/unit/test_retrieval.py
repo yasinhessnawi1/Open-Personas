@@ -48,7 +48,13 @@ class _CountingIdentityStore(FakeStore):
         super().__init__()
         self.get_all_calls = 0
 
-    def get_all(self, persona_id: str, *, include_superseded: bool = False) -> list[PersonaChunk]:
+    def get_all(
+        self,
+        persona_id: str,
+        *,
+        include_superseded: bool = False,
+        include_embeddings: bool = True,  # noqa: ARG002 - R9-208, a fake holds no vectors
+    ) -> list[PersonaChunk]:
         self.get_all_calls += 1
         return super().get_all(persona_id, include_superseded=include_superseded)
 

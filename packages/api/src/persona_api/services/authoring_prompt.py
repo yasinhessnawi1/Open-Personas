@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+import yaml
 from persona.schema.conversation import ConversationMessage
 from persona.schema.safety import SAFETY_CONSTRAINT
 
@@ -321,6 +322,25 @@ def build_authoring_prompt(
     ]
 
 
+def _without_hologram(persona_yaml: str) -> str:
+    """The draft without ``identity.hologram``, which would only cost tokens here.
+
+    The web keeps the hologram and puts it back into the refined draft. A draft that names
+    none, or that is not valid YAML, is sent as it is.
+    """
+    if "hologram" not in persona_yaml:
+        return persona_yaml
+    try:
+        draft = yaml.safe_load(persona_yaml)
+    except yaml.YAMLError:
+        return persona_yaml
+    identity = draft.get("identity") if isinstance(draft, dict) else None
+    if not isinstance(identity, dict) or "hologram" not in identity:
+        return persona_yaml
+    del identity["hologram"]
+    return yaml.safe_dump(draft, sort_keys=False, allow_unicode=True)
+
+
 def build_refinement_prompt(
     current_yaml: str,
     question: str,
@@ -350,7 +370,9 @@ def build_refinement_prompt(
             role="system", content=_render_system(available_tools, available_skills), created_at=now
         ),
         ConversationMessage(
-            role="user", content=f"Here is the current persona:\n\n{current_yaml}", created_at=now
+            role="user",
+            content=f"Here is the current persona:\n\n{_without_hologram(current_yaml)}",
+            created_at=now,
         ),
         ConversationMessage(
             role="assistant", content=f"I had a question: {question}", created_at=now

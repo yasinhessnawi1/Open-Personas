@@ -32,11 +32,17 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
-from persona.initiative import InitiativeCandidate
+from persona.initiative import (
+    InitiativeCandidate,
+    InitiativeSettings,
+    binds_across_triggers,
+    opportunity_anchor,
+    prompt_version_deliverable,
+)
 from persona.initiative.restraint import CadenceCounts
 from persona.logging import get_logger
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import func, insert, select, update
+from sqlalchemy import func, insert, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 
 from persona_api.db.engine import aware_utc, rls_connection
@@ -47,7 +53,7 @@ from persona_api.services import audit_service
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from sqlalchemy import Engine, RowMapping
+    from sqlalchemy import Connection, Engine, RowMapping
 
 __all__ = [
     "DeclineRecord",
@@ -159,6 +165,46 @@ def _notice_from_row(row: RowMapping) -> NoticeRecord:
     )
 
 
+#: The dispositions that hold a node's anchor across triggers: a notice the user saw or
+#: may still see. An expired notice (``suppressed_stale``) never reached them.
+_HOLDS_THE_ANCHOR = (NoticeDisposition.HELD.value, NoticeDisposition.DELIVERED.value)
+
+
+def _live_notice_on_anchor(conn: Connection, owner_id: str, opportunity_key: str) -> str | None:
+    """The key of a LIVE notice on this key's anchor under ANOTHER trigger, or ``None``.
+
+    The one-live-notice slot binds a NODE anchor, not trigger plus anchor (owner ruling
+    2026-10-30): the same note raised again under another trigger is the same notice to
+    the user. A conversation or task anchor keeps the exact key
+    (:func:`binds_across_triggers`). Only a notice the user saw or may still see holds
+    the anchor: HELD or DELIVERED, never an expired one (``suppressed_stale``, which
+    keeps its exact key's slot as before). The same key is left to the partial unique,
+    as before. Each match is rechecked by its own anchor. On Postgres a
+    transaction-scoped advisory lock on (owner, anchor) serialises this check with the
+    insert, so two triggers racing on one anchor cannot both claim; the community
+    SQLite engine has a single writer.
+    """
+    if not binds_across_triggers(opportunity_key):
+        return None
+    anchor = opportunity_anchor(opportunity_key)
+    if conn.dialect.name == "postgresql":
+        conn.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:k, 0))"),
+            {"k": f"initiative-slot:{owner_id}:{anchor}"},
+        )
+    key = notices_t.c.opportunity_key
+    rows = conn.execute(
+        select(key).where(
+            notices_t.c.owner_id == owner_id,
+            notices_t.c.superseded_at.is_(None),
+            notices_t.c.disposition.in_(_HOLDS_THE_ANCHOR),
+            key != opportunity_key,
+            or_(key == anchor, key.endswith(f":{anchor}", autoescape=True)),
+        )
+    ).all()
+    return next((str(r[0]) for r in rows if opportunity_anchor(str(r[0])) == anchor), None)
+
+
 class DeclineStore:
     """Owner-scoped, audited decline records (A5-D-4).
 
@@ -177,17 +223,35 @@ class DeclineStore:
         typed, spoken as a stop verb, or expressed by silence (see
         :class:`DeclineSource`). Adding a source filter here would quietly
         restore the asymmetry the three sources exist to remove.
+
+        A decline on a NODE anchor binds the anchor, not trigger plus anchor (owner
+        ruling 2026-10-30, the B4 re-pitch): such a key is suppressed when any live
+        decline names the same node under any trigger. A conversation or task anchor
+        keeps the exact key (:func:`binds_across_triggers`). The anchor is read from the
+        stored keys, so existing rows need no migration; it is matched exactly (escaped,
+        never as a pattern).
         """
         if not keys:
             return set()
+        anchors = {opportunity_anchor(key) for key in keys if binds_across_triggers(key)}
+        same_anchor = [
+            declines_t.c.opportunity_key.endswith(f":{anchor}", autoescape=True)
+            for anchor in anchors
+        ]
         with rls_connection(self._engine, owner_id) as conn:
             rows = conn.execute(
                 select(declines_t.c.opportunity_key).where(
-                    declines_t.c.opportunity_key.in_(list(keys)),
+                    or_(declines_t.c.opportunity_key.in_([*keys, *anchors]), *same_anchor),
                     declines_t.c.revived_at.is_(None),
                 )
             ).all()
-        return {r[0] for r in rows}
+        exact = {str(r[0]) for r in rows}
+        declined = {opportunity_anchor(key) for key in exact}
+        return {
+            key
+            for key in keys
+            if key in exact or (binds_across_triggers(key) and opportunity_anchor(key) in declined)
+        }
 
     def is_suppressed(self, owner_id: str, opportunity_key: str) -> bool:
         """Whether one opportunity has a LIVE decline."""
@@ -291,6 +355,7 @@ class InitiativeLedger:
 
     def __init__(self, engine: Engine) -> None:
         self._engine = engine
+        self._reraise_cooldown = timedelta(days=InitiativeSettings().expired_reraise_cooldown_days)
 
     # --- reads (CQS: no writes) --------------------------------------------
 
@@ -438,6 +503,10 @@ class InitiativeLedger:
         earlier scan) already owns a LIVE notice for this opportunity — the loser
         no-ops, audited ``initiative.duplicate_suppressed``. One user-level notice
         per opportunity is the invariant, regardless of scan ordering or races.
+        The slot binds the anchor: a live notice on the same anchor under another
+        trigger also wins (``same_anchor_as`` in the audit; owner ruling 2026-10-30).
+        An expired notice gives its exact key up to a new claim, except within the
+        cooldown (``cooling_since`` in the audit; :meth:`_take_over_expired_slot`).
         """
         record = NoticeRecord(
             id=f"intc_{uuid4().hex}",
@@ -456,6 +525,26 @@ class InitiativeLedger:
         )
         try:
             with rls_connection(self._engine, candidate.owner_id) as conn:
+                holder = _live_notice_on_anchor(conn, candidate.owner_id, record.opportunity_key)
+                if holder is not None:
+                    self._audit(
+                        candidate.owner_id,
+                        "initiative.duplicate_suppressed",
+                        candidate.opportunity_key,
+                        extra={"loser_persona_id": voicer_persona_id, "same_anchor_as": holder},
+                    )
+                    return None
+                cooling, took_over = self._take_over_expired_slot(
+                    conn, candidate.owner_id, record.opportunity_key, now=now
+                )
+                if cooling is not None:
+                    self._audit(
+                        candidate.owner_id,
+                        "initiative.duplicate_suppressed",
+                        candidate.opportunity_key,
+                        extra={"loser_persona_id": voicer_persona_id, "cooling_since": cooling},
+                    )
+                    return None
                 conn.execute(
                     insert(notices_t).values(
                         id=record.id,
@@ -487,6 +576,12 @@ class InitiativeLedger:
                 extra={"loser_persona_id": voicer_persona_id},
             )
             return None
+        if took_over:  # only now: a claim that lost the insert rolled its take-over back
+            self._audit(
+                candidate.owner_id,
+                "initiative.expired_slot_taken_over",
+                candidate.opportunity_key,
+            )
         self._audit(
             candidate.owner_id,
             f"initiative.{disposition.value}",
@@ -494,6 +589,40 @@ class InitiativeLedger:
             extra={"persona_id": voicer_persona_id, "trigger": record.trigger},
         )
         return record
+
+    def _take_over_expired_slot(
+        self, conn: Connection, owner_id: str, opportunity_key: str, *, now: datetime
+    ) -> tuple[str | None, bool]:
+        """Free this exact key from an expired notice (R9-267), or say it is still cooling.
+
+        An expired notice keeps ``superseded_at`` NULL, so it held its key forever though
+        it never reached the user. The claim supersedes it, so rows expired before this fix
+        free the same way and no migration is needed. Within the cooldown of its expiry
+        the row stays and its expiry instant comes back (the claim is refused), so a judge
+        that flips cannot re-raise and re-expire on every scan. A notice whose prompt is
+        no longer deliverable expired for that prompt, not for its grounds: it frees at once.
+        Returns the expiry instant while cooling, and whether a row was taken over.
+        """
+        row = conn.execute(
+            select(notices_t.c.id, notices_t.c.candidate, notices_t.c.updated_at).where(
+                notices_t.c.owner_id == owner_id,
+                notices_t.c.opportunity_key == opportunity_key,
+                notices_t.c.disposition == NoticeDisposition.SUPPRESSED_STALE.value,
+                notices_t.c.superseded_at.is_(None),
+            )
+        ).first()
+        if row is None:
+            return None, False
+        expired_at = cast("datetime", aware_utc(row.updated_at))
+        version = str(row.candidate.get("prompt_version", ""))
+        if prompt_version_deliverable(version) and now - expired_at < self._reraise_cooldown:
+            return expired_at.isoformat(), False
+        conn.execute(
+            update(notices_t)
+            .where(notices_t.c.id == row.id, notices_t.c.superseded_at.is_(None))
+            .values(superseded_at=now, updated_at=now)
+        )
+        return None, True
 
     def mark_delivered(
         self, owner_id: str, notice_id: str, *, envelope_action: str, now: datetime

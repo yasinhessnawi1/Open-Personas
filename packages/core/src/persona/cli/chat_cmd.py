@@ -23,6 +23,7 @@ import typer
 from persona.audit import JSONLAuditLogger
 from persona.backends import BackendConfig, load_backend
 from persona.backends.errors import ProviderError
+from persona.backends.multi_model import single_backend_chain
 from persona.config import PersonaCoreConfig
 from persona.history import ConversationHistoryManager
 from persona.logging import get_logger
@@ -127,9 +128,13 @@ def chat(
 
 
 def _build_backend() -> ChatBackend:
-    """Construct the configured backend; surfaces clear errors on misconfig."""
+    """Construct the configured backend; surfaces clear errors on misconfig.
+
+    The backend sits behind a one-member model chain (R9-336): with the provider
+    SDK's own retries off, the chain is its only retry layer.
+    """
     config = BackendConfig()
-    return load_backend(config)
+    return single_backend_chain(load_backend(config))
 
 
 async def _stream_reply(

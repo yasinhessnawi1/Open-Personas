@@ -2,7 +2,7 @@
 
 Email is the top render tier: ``supports_author_affordance=True`` (C1-D-6), so the persona
 identity rides in the **``From`` display-name** (a dedicated "who is speaking" slot), not a
-body prefix — the reader sees ``Astrid via Open Persona <inbound@…>`` in their client. Plus
+body prefix — the reader sees ``Astrid via Open Personas <inbound@…>`` in their client. Plus
 the subject rules: a reply preserves a single ``Re:`` so the user's client threads it
 (criterion 8), and an originated email gets a clear, name-identified subject (criterion 7).
 
@@ -29,8 +29,8 @@ __all__ = [
     "thread_headers",
 ]
 
-_SUFFIX = "via Open Persona"
-_PRODUCT = "Open Persona"
+_SUFFIX = "via Open Personas"
+_PRODUCT = "Open Personas"
 
 
 def render_system_from(address: str) -> str:
@@ -43,7 +43,7 @@ def render_from(persona: PersonaIdentityTag, *, address: str) -> str:
 
     RFC-correct via :func:`email.utils.formataddr` (quotes/escapes a display-name with
     commas/quotes), so ``Astrid`` sending from ``inbound@x`` renders
-    ``Astrid via Open Persona <inbound@x>`` — the reader can always tell which persona
+    ``Astrid via Open Personas <inbound@x>`` — the reader can always tell which persona
     speaks (criterion 8), on the shared inbound address (no per-persona address, D-C5-3).
     """
     return formataddr((f"{persona.display_name} {_SUFFIX}", address))

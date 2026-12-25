@@ -83,13 +83,19 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar
 
 from persona.documents.chunker import ChunkCursor, iter_document_chunks
 from persona.documents.ingest import MAX_DOCUMENT_CHUNKS, IngestStrategy
-from persona.errors import JobDeferredError, PermanentJobError, PersonaError
+from persona.errors import (
+    JobDeferredError,
+    MemoryOwnerMissingError,
+    PermanentJobError,
+    PersonaError,
+)
 from persona.jobs import MEDIUM_LEASE, JobPayload, JobTypeSpec, RetryPolicy
 from persona.logging import get_logger
 from pydantic import Field, model_validator
 from sqlalchemy import event as sqlalchemy_event
 from sqlalchemy import text
 
+from persona_api.errors import DocumentReadError
 from persona_api.services import document_service
 from persona_api.services.artifact_metadata import (
     DOCUMENT_INDEX_SIDECAR_SUFFIX,
@@ -97,7 +103,6 @@ from persona_api.services.artifact_metadata import (
 )
 from persona_api.services.document_service import (
     DocumentRef,
-    DocumentUnreadableError,
     IndexProgress,
 )
 
@@ -1037,7 +1042,7 @@ _BACKLOG_REMOVE_SQL = text(
 
 
 class PostgresIndexBacklog:
-    """The backlog in ``document_index_backlog`` (migration 060), in the owner's RLS scope."""
+    """The backlog in ``document_index_backlog`` (migration 075), in the owner's RLS scope."""
 
     def __init__(self, engine: Engine) -> None:
         self._engine = engine
@@ -1367,7 +1372,7 @@ async def _ensure_text(deps: DocumentIndexDeps, payload: BacklogEntry, owner_id:
 
     Raises:
         DocumentIndexUnreadableError: There is no text and none can be had (permanent).
-        DocumentUnreadableError: The re-parse was refused or failed for now (transient).
+        DocumentReadError: The re-parse was refused or failed for now (transient).
     """
     ref = await asyncio.to_thread(
         document_service.find_document,
@@ -1406,7 +1411,7 @@ async def _ensure_text(deps: DocumentIndexDeps, payload: BacklogEntry, owner_id:
             ref=ref,
             parser=deps.parser,
         )
-    except DocumentUnreadableError as exc:
+    except DocumentReadError as exc:
         if exc.context.get("reason") in ("original_missing", "stored_text_missing", "corrupt"):
             msg = "the document could not be read to index it"
             raise DocumentIndexUnreadableError(
@@ -1555,6 +1560,10 @@ async def run_owner_turn(
             )
         except DocumentIndexUnreadableError:
             await asyncio.to_thread(_mark_failed, deps, current, owner_id)
+            outcome = SliceOutcome("gone", 0, ChunkCursor(), 0.0)
+        except MemoryOwnerMissingError:
+            # Its conversation was deleted while the slice ran, and the database refused the
+            # chunks. It leaves the backlog; the owner's other documents carry on.
             outcome = SliceOutcome("gone", 0, ChunkCursor(), 0.0)
         except DocumentIndexerExhaustedError:
             raise  # a lane pause: the document keeps its place and its state

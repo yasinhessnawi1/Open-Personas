@@ -34,12 +34,13 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict
 
-from persona.errors import SummarizerError
+from persona.errors import ChainConflictError, ForgottenEvidenceError, SummarizerError
 from persona.graph.models import NodeKind, NodeProvenance
 from persona.graph.protocol import KnowledgeCandidate
 from persona.logging import get_logger
 from persona.schema.chunks import WriteSource
 from persona.schema.conversation import ORIGINATED_METADATA_KEY
+from persona.stores.connector_chunks import recent_summarisable
 from persona.stores.lifecycle import classify_band
 from persona.stores.pyramid import make_gist_id
 from persona.stores.summarizer import assemble_summarizer_input
@@ -63,6 +64,11 @@ __all__ = [
 ]
 
 _log = get_logger("stores.episodic_engine")
+
+#: The skip reason when a window's evidence was forgotten while its gist was being written.
+_EVIDENCE_FORGOTTEN = "evidence forgotten"
+#: The skip reason when a gist's write lost a race (R9-271).
+_GIST_WRITE_CONFLICT = "gist write conflict"
 
 _ENGINE_WRITTEN_BY = "episodic.engine"
 
@@ -218,6 +224,30 @@ class EpisodicConsolidationEngine:
                     )
                 )
                 continue  # per-window isolation — the run continues
+            except ForgottenEvidenceError:
+                # A member was forgotten during the model call (R9-271). The gist is refused,
+                # and so is the graph candidate, which would carry the same text. The next pass
+                # gists what remains (D-ORCH-11-18-l).
+                skipped.append(
+                    SkippedWindow(
+                        window_start=window[0].created_at,
+                        member_count=len(window),
+                        reason=_EVIDENCE_FORGOTTEN,
+                    )
+                )
+                continue
+            except ChainConflictError:
+                # Another writer won this gist's row, or Postgres broke a lock cycle by failing
+                # this write. Either way nothing landed; the window is reported, the run goes on,
+                # and the next pass tries it again.
+                skipped.append(
+                    SkippedWindow(
+                        window_start=window[0].created_at,
+                        member_count=len(window),
+                        reason=_GIST_WRITE_CONFLICT,
+                    )
+                )
+                continue
 
             if _is_transient_window(window):
                 # D-K12-F: episodic (what happened — a scheduled fire resumed, a
@@ -236,7 +266,9 @@ class EpisodicConsolidationEngine:
                 continue
 
             try:
-                candidate = self._candidate_for(persona_id, text, window_end)
+                candidate = self._candidate_for(
+                    persona_id, text, window_end, _window_conversations(window)
+                )
                 # merge is sync + LLM-free (contract §1); off the loop so a slow
                 # DB never stalls the worker's other jobs (the K7 discipline).
                 await asyncio.to_thread(self._graph.merge, owner_id, candidate)
@@ -286,12 +318,11 @@ class EpisodicConsolidationEngine:
         the engine covers them); a reinforced/pinned demoted chunk promotes
         back to FULL. Band flips are lifecycle-only (one batched ``set_bands``;
         never text/embedding — tier-and-demote, NEVER delete, K8-D-7). Returns
-        ``(demoted, promoted)`` for the honest report.
+        ``(demoted, promoted)`` for the honest report. Connector turns are never covered, so
+        they stay FULL; left in the batch they would use up the tail of the ordinary ones.
         """
-        batch = self._backend.recent(
-            persona_id=persona_id,
-            store_kind="episodic",
-            limit=self._settings.engine_max_batch,
+        batch = recent_summarisable(
+            self._backend, persona_id=persona_id, limit=self._settings.engine_max_batch
         )
         covered: set[str] = set()
         for gist in self._pyramid.gists(persona_id):
@@ -323,10 +354,8 @@ class EpisodicConsolidationEngine:
         covered: set[str] = set()
         for gist in self._pyramid.gists(persona_id):
             covered.update(gist.member_ids)
-        batch = self._backend.recent(
-            persona_id=persona_id,
-            store_kind="episodic",
-            limit=self._settings.engine_max_batch,
+        batch = recent_summarisable(
+            self._backend, persona_id=persona_id, limit=self._settings.engine_max_batch
         )
         fresh = [c for c in batch if c.id not in covered and not c.member_ids]
         fresh.sort(key=lambda c: (c.created_at, c.id))
@@ -390,9 +419,18 @@ class EpisodicConsolidationEngine:
         return parts
 
     def _candidate_for(
-        self, persona_id: str, gist_text: str, window_end: datetime
+        self,
+        persona_id: str,
+        gist_text: str,
+        window_end: datetime,
+        conversation_ids: tuple[str, ...] | None,
     ) -> KnowledgeCandidate:
-        """One minimal, contract-conformant candidate per cluster (K8-D-9)."""
+        """One minimal, contract-conformant candidate per cluster (K8-D-9).
+
+        ``conversation_ids`` are the conversations the window's chunks came from (R9-325):
+        forgetting one of them removes the gist, and with them on the entry the forget finds
+        and removes the graph entry made from it too.
+        """
         return KnowledgeCandidate(
             concept_name=_episode_label(gist_text, window_end),
             content=gist_text,
@@ -406,6 +444,7 @@ class EpisodicConsolidationEngine:
                 written_at=window_end,
                 grounding="episodic cluster gist (from originals)",
                 reason="sleep-time episodic consolidation",
+                conversation_ids=conversation_ids,
             ),
             valid_at=window_end,
         )
@@ -430,6 +469,17 @@ def _episode_label(gist_text: str, window_end: datetime) -> str:
     if len(head) > 60:  # noqa: PLR2004 — a label cap, not a domain constant
         head = head[:59].rstrip() + "…"
     return head or f"episode {window_end:%Y-%m-%d %H:%M}"
+
+
+def _window_conversations(window: Sequence[PersonaChunk]) -> tuple[str, ...] | None:
+    """The conversations a window's chunks are stamped with, once each and sorted (R9-325).
+
+    A legacy chunk with no stamp adds nothing (whose it was is not known, and is not guessed);
+    ``None`` when no chunk is stamped.
+    """
+    stamped = {c.metadata.get("conversation_id") for c in window}
+    found = sorted(s for s in stamped if s)
+    return tuple(found) or None
 
 
 def _cosine(a: Sequence[float], b: Sequence[float]) -> float:

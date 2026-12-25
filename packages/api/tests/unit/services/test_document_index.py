@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from _document_upload import upload
 from persona.documents.chunker import ChunkCursor
-from persona.errors import PermanentJobError
+from persona.errors import MemoryOwnerMissingError, PermanentJobError
 from persona.stores.document_store import DocumentStore
 from persona_api.services import document_index, document_service
 from persona_api.services.document_index import (
@@ -70,7 +70,7 @@ class _Backend:
     def query(self, **_: Any) -> list[PersonaChunk]:
         return []
 
-    def get_all(self, *, persona_id: str, store_kind: str) -> list[PersonaChunk]:
+    def get_all(self, *, persona_id: str, store_kind: str, **_: Any) -> list[PersonaChunk]:
         return [c for c in self.rows.values() if c.id.startswith(f"{persona_id}::")]
 
     def delete_persona(self, persona_id: str, store_kind: str) -> None:
@@ -110,14 +110,17 @@ def _long_text(paragraphs: int = 120) -> bytes:
 
 
 def _retrieval_doc(
-    storage: LocalFileStorage, monkeypatch: pytest.MonkeyPatch, name: str = "report.txt"
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str = "report.txt",
+    conv: str = CONV,
 ) -> document_service.DocumentRef:
     monkeypatch.setenv("PERSONA_DOC_INJECT_THRESHOLD", "100")
     ref = upload(
         file_storage=storage,
         owner_id=OWNER,
         persona_id=PERSONA,
-        conversation_id=CONV,
+        conversation_id=conv,
         file_bytes=_long_text(),
         filename=name,
     )
@@ -542,6 +545,33 @@ class TestTheJobHandler:
         assert deps.backlog.count(OWNER) == 0
         (listed,) = _listed(storage)
         assert listed.index_state == "ready"
+
+    def test_a_conversation_deleted_mid_slice_leaves_and_the_owner_goes_on(
+        self, storage: LocalFileStorage, backend: _Backend, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The database refuses chunks of a deleted conversation for good (its owner guard).
+
+        That is a permanent job error; it must not end the owner's turn, or the documents
+        they still have waiting would never be indexed.
+        """
+        gone = _retrieval_doc(storage, monkeypatch, conv="conv-gone")
+        ref = _retrieval_doc(storage, monkeypatch)
+        deps = _deps(storage, backend)
+        _wait(deps, gone, conv="conv-gone")
+        _wait(deps, ref)
+        real = backend.upsert
+
+        def _guarded(*, persona_id: str, store_kind: str, chunks: list[PersonaChunk]) -> None:
+            if persona_id == "conv-gone":
+                raise MemoryOwnerMissingError("no such conversation")
+            real(persona_id=persona_id, store_kind=store_kind, chunks=chunks)
+
+        monkeypatch.setattr(backend, "upsert", _guarded)
+        queue = _Queue()
+        _run(_handler(deps, queue), DocumentIndexJobPayload(), _Context())
+        assert [following.cursor_doc_ref for _, following, _ in queue.turns] == [ref.doc_ref]
+        assert deps.backlog.count(OWNER) == 1
+        assert backend.rows
 
     def test_a_turn_resumes_from_the_recorded_progress_and_duplicates_nothing(
         self, storage: LocalFileStorage, backend: _Backend, monkeypatch: pytest.MonkeyPatch

@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to Open Persona are recorded here.
+All notable changes to Open Personas are recorded here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 The project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
@@ -10,6 +10,16 @@ Per-spec entries are added by the close-out phase of each spec.
 ---
 
 ## [Unreleased]
+
+### Breaking
+- **persona-core (MIT): `Backend.upsert` takes three new keyword arguments, and a transport
+  must honour them (R9-271).** `supersedes` names each stored version a write replaces, with
+  the version number it was read at and the id replacing it; `requires` and `requires_kinds`
+  name the memories the write was built from. The call lands only if all of that still holds,
+  and otherwise raises `ChainConflictError` or `ForgottenEvidenceError` with nothing written.
+  The two shipped transports do this. **Migration for a custom transport:** accept the three
+  arguments, and before writing, check them the way `persona.stores.guarded.guarded_batch`
+  does (or call it, and write the batch it returns in one operation).
 
 ### Added
 - **Your personas can change a file instead of writing a new one.** A spreadsheet,
@@ -37,6 +47,63 @@ Per-spec entries are added by the close-out phase of each spec.
   workspace ref, a file and its versions, a version's content, an edit (the kind's
   operations, at most 8 MiB) and a rollback. The artifact delete takes an optional
   `conversation_id`. No new setting.
+- **A persona has a 3D hologram, made from who it is.** A new persona gets its own figure, designed
+  from its identity: a lighthouse for a lighthouse keeper, an owl for a night tutor. Make another at
+  any time, or pick a person, a robot, an oak or a star. It is drawn live on your device in the
+  persona's own colour. It stands on the persona's page, beside the chat on a wide screen, where it
+  thinks and speaks along with the reply, and in every place the persona's avatar appears. In the
+  record it is `identity.hologram`. Holograms replace the picture dialog on the persona page;
+  pictures you already have stay stored. Without 3D the picture or the initials are shown, and
+  reduced motion gives a still figure.
+- **A persona's hologram can be made from who it is.** When a new persona names no hologram, a
+  language model picks one thing that fits it (a lighthouse, an owl, a soup pot) and describes
+  it in simple shapes, stored as `identity.hologram` with the figure `made`. It is made in the
+  background and never costs credits. `POST /v1/personas/{persona_id}/hologram` makes a new one,
+  and personas now report `hologram` and `hologram_status`. A hologram you choose yourself is
+  never replaced by one that was still being made. Operators can switch it off with
+  `PERSONA_API_HOLOGRAM_GENERATION_ENABLED=false`, set its tier with
+  `PERSONA_API_HOLOGRAM_TIER`, or name one model for all plans with `PERSONA_HOLOGRAM_MODEL`.
+  A user gets at most 20 a day (`PERSONA_API_HOLOGRAM_DAILY_LIMIT`). **Upgrading:** older code
+  cannot load a persona that has one, so ship this version with it switched off and turn it on
+  once the voice service and the image you would roll back to have this version too.
+- **Pictures can be made with OpenAI's GPT Image models through OpenRouter.** Set
+  `PERSONA_IMAGEGEN_MODELS=openrouter/openai/gpt-image-2`. They are always asked for at medium
+  quality, about 5 cents each, because the quality sets the price.
+- **Server alerts can arrive as a Discord message.** `deploy/server/bin/alert_discord.py` sends a
+  failed backup, disk or erasure check to one person through the app's own bot. Set it as
+  `OP_ALERT_CMD` in `alert.env` and prove it with `bin/alert.sh --test`.
+- **An operator can switch off drawn persona portraits.** With
+  `PERSONA_API_AVATAR_GENERATION_ENABLED=false`, new personas keep their default mark, asking
+  for a new portrait says it is off, and nobody is charged for one. Uploaded avatars and the
+  "Create an image" tool keep working. On by default; off on the hosted service.
+- **A page on claude.ai can talk as your persona.** Open Personas can be added to Claude as a
+  custom connector. You sign in with your own account, the page gets the persona's instructions
+  with what it remembers, Claude answers on your own plan, and the turn is saved to the
+  persona's memory. Preparing and saving a turn uses no credits and calls no model on our side.
+  These turns are not summarised, are not added to the knowledge graph and are not in your chat
+  list. You find them under Memory, Episodic, marked "Saved from Claude", and can delete a turn
+  with its facts or one fact; a deleted turn does not come back. The newest 1,000 turns are
+  listed. Off by default, hosted edition only
+  (`PERSONA_API_MCP_SERVER_ENABLED`).
+- **Before your first conversation, the web app asks once about sensitive information.** It
+  says in plain words what counts as sensitive (your health, beliefs, political opinions,
+  sex life or orientation, ethnic origin, union membership, genetic or biometric data),
+  that your personas process what you tell them to hold the conversation and remember it,
+  and how to delete it. You choose I agree or Not now. Not now still lets you chat, and asks
+  you not to share such information. Nothing is sent until your answer is known. Your
+  answer, its time and the version of the wording are kept on your account, and every
+  earlier answer is kept beside it, so it shows what you had agreed to at any time; deleting
+  your account deletes all of them. Settings shows the same explanation and your answer,
+  and changes it in one click either way. Telegram and the other connected channels never
+  wait on it. Hosted service only; the community edition does not ask.
+- **Voice runs on Linux arm64 and builds as a linux/arm64 image.** A community edition on a
+  Raspberry Pi 5, an Ampere or a Graviton host can now install voice with `uv sync` or
+  `pip install persona-voice`. The voice activity detector is the same Silero v5.1 model,
+  now shipped in persona-voice (MIT) and run on onnxruntime instead of silero-vad-lite, which
+  had no arm64 build; an equivalence test keeps its scores within 1e-4 of the old library's,
+  so the tuned thresholds keep their meaning. CI runs voice on arm64 Linux and on Apple
+  Silicon. Intel Macs are not supported (PyTorch and ONNX Runtime publish no Intel macOS
+  wheels).
 - **Your personas can start a conversation on Telegram, Slack, Discord, WhatsApp,
   SMS and email, not just answer one.** Until now a persona could reply anywhere
   you wrote to it and could only ever speak first in the web app. So if you handed
@@ -64,6 +131,143 @@ Per-spec entries are added by the close-out phase of each spec.
   never printed: the line says `withheld` or `malformed` instead.
 
 ### Changed
+- **The product is called Open Personas everywhere you read it.** The web app (page titles,
+  sign-in, the install name, the lockups and their alt text), the emails and chat replies
+  your personas send (mail now reads "Astrid via Open Personas"), the name shown on an app
+  provider's consent page, the startup messages of a self-hosted install, the dashboards and
+  the READMEs all say Open Personas. The settings page links to the renamed GitHub repository.
+  Package, image, path and variable names are unchanged, so nothing needs migrating.
+- **Before you buy a plan or a credit pack, you ask for it to start right away, and you are
+  told you can still withdraw within 14 days.** A required box on the Billing page states
+  the rule: a credit pack is refunded for its unused credits, and a plan pro rata, by
+  whichever is smaller of the unused part of the billing period and the unused part of its
+  included credits. The buy buttons stay off until the box is ticked, the api refuses a
+  purchase without it, and the request (with its time and the version of the wording) is
+  kept on the Stripe checkout. Turning on auto top-up asks the same once, and every top-up
+  invoice carries that record. No price changed. **If you had auto top-up on, it is now
+  off:** it was armed before the request existed, so turn it on again on the Billing page
+  and tick the box.
+- **On a paid plan, a suggestion your persona makes because something happened now costs
+  credits, the way its daily look for things to suggest always has (R9-317).** This
+  changes what paid users pay. When a watch you set fires (a message arrives, a task
+  finishes) and your persona considers suggesting something, it makes up to two model
+  calls: one to judge whether the event is worth raising, and one to check the suggestion
+  against what it cites. Both were free by mistake. On a paid plan they are now charged to
+  the persona's owner at what they cost, added together into one charge per event and
+  rounded up to whole credits, with no minimum charge: an event whose calls cost nothing
+  is not charged at all. A retried event is never charged twice. An event that made no
+  model call, or whose calls failed before using any tokens, costs nothing, and so does a
+  burst of events folded into one, or one that was held back because the daily cap was
+  reached. While autonomy is paused, or a persona's initiative is switched off, its events
+  make no model calls at all, so they cost nothing; that now also holds for an event that
+  was already waiting when you paused. Free plans are not charged for event suggestions at
+  all: their calls run on free models, so nothing comes out of your monthly free credits,
+  though they still count toward the daily limit on free models. The charge appears under
+  background spend in your usage.
+- **On a paid plan, a task you hand over on a voice call is now charged for its model
+  cost (R9-315). This changes what paid users pay; the free plan is unchanged.** When you
+  confirm a spoken request on a call ("book that", "remind me every Monday"), the call
+  hands it to a background chat turn that does the work. That turn used the same models as
+  a chat turn, often the most capable one, but was never charged: we paid for it. On Plus
+  and Pro it is now charged what its models cost, priced by the same code as a chat turn
+  (1 credit per cent, rounded up to a whole credit, with the same per-turn ceiling), but
+  with **no minimum charge**: a request that cost nothing, or could not be priced, is not
+  charged. A do-it-now request on the strongest model is typically 4 to 12 credits; one
+  that ends with the persona repeating it back to you to set up usually costs nothing or 1
+  credit. Each request is charged once, even when its job is retried, and asking the same
+  thing again later is a new request. Nothing is charged when the call tells you it did
+  not work: a turn that failed, an answer that could not be saved, or a task that could
+  not be set up. With no credits left the request is not run, and the chat shows the same
+  out-of-credits note a typed message gets. If the charge takes a Pro balance below the
+  auto top-up line, the top-up runs as it does after a call. On the usage page it is
+  counted under Chat. **The free plan is not charged for these at all**, and is never
+  refused for credits: a free account's request runs on free models, which cost us
+  nothing. A subscription whose payment has failed counts as free here, as it already does
+  for which models it may use.
+- **A new conversation gets its name a few seconds after your first exchange, the same
+  way on every channel (R9-317).** The web chat used to name a conversation with an extra
+  model call at the end of your first message, a call nobody paid for, while the title job
+  that already names every Telegram, Slack, email and call conversation ran for the same
+  exchange anyway. That extra call is gone: the title job names web conversations too.
+  Until it lands, the list shows "Untitled conversation", and the name then appears without
+  a reload. If the title model's answer is unusable, the conversation is named from the
+  first words of your first message instead of staying untitled. Editing your first message
+  now renames the conversation through the same job, from your new wording. Self-hosters:
+  titles now come only from the background job worker, so an install on
+  `PERSONA_COMMUNITY_DB_MODE=legacy-sqlite` (no job queue), or with
+  `PERSONA_API_IN_PROCESS_WORKER=false` and no separate worker, gets no conversation titles.
+- **Tool and capability suggestions use your plan's models, and paid plans pay what they
+  cost (R9-339).** The suggestions on the persona page ran on a paid frontier model for
+  everyone and charged a flat 1 credit. On the free plan they now run on the free models,
+  and you still pay that same 1 credit. On a paid plan you pay the suggestion's real cost,
+  never less than 1 credit (a retry when the first answer was unusable is included).
+- **Paid plans now pay for the small model calls a chat turn makes beside its answer
+  (R9-317).** This changes what paid users pay. Before your persona answers, it can ask a
+  model whether your message sets up a recurring task or changes one (start, amend,
+  pause, cancel, move), or changes how much it may act on its own. The `text_summarize`
+  tool also calls a model. Until now we absorbed those calls. Each one is now added to
+  the cost of the chat turn or agentic run that made it, with no minimum of its own, so
+  you still see one charge. A turn the persona answers straight from such a check still
+  costs the usual one credit unless the check itself cost more. A typical call adds
+  about 0.05 to 0.1 cent, so most turns cost the same whole number of credits as before.
+  In a task, a `text_summarize` call is now counted in that step's cost. Free plans are
+  not affected: these calls run on free models and add nothing.
+- **Paid plans now pay for the task checks a voice call makes (R9-317).** This changes
+  what paid users pay on voice calls. When voice delegation is on and something you say
+  sounds like a recurring task ("every morning at 8"), the persona asks a small model
+  whether it is one, and after it reads a task back to you, a reply that is not a plain
+  yes is checked the same way for a change to that task. Until now we absorbed those
+  calls. Each one is now added to the cost of the voice turn it ran in, at the model that
+  answered it, with no minimum of its own, so you still see one charge per turn. A turn
+  where nothing sounds like a task makes no such call and costs what it did before. Free
+  plans are not affected: these calls run on free models and add nothing. The persona's
+  own announcements on a call (a finished task, a ready result, the greeting) no longer
+  go through this check, so it can no longer mistake one of them for a new task, and a
+  task it had just read back to you is dropped once it announces something else.
+- **On a paid plan, every line spoken on a voice call is now charged for its speech
+  (R9-343).** This changes what paid users pay on voice calls. Speaking a reply aloud
+  costs money per character, and the persona's own answers were always charged for it.
+  A few lines the persona says on a call are written by the app instead of the model:
+  the safety message when someone may be in danger; the lines about a task you ask for
+  (reading it back, asking what you meant, saying it is being set up, saying it will
+  take care of a pause, cancel or move, and asking you to finish the details in chat);
+  "let me look that up" before a lookup, and "this is taking a moment" when one runs
+  long; the note that something you asked for will appear on screen or be ready after
+  the call; and the correction when a reply wrongly says something was scheduled.
+  Their speech was free by mistake. It is now added to the cost of the voice turn they
+  were spoken in, with no minimum of its own, so you still see one charge per turn. At
+  current rates that is about 0.3 cents for every 60 characters, so a turn that reads
+  a task back to you costs about 2 cents more. The model's own answers cost what they
+  did before and are never counted twice. Free plans are not affected: these lines add
+  nothing to what a free plan pays.
+- **Long agentic runs keep more of their own work in view, and cost more (R9-335).** A run
+  used to summarise its earlier steps once its context passed about 3,300 tokens, which on
+  a real task meant almost every step, and it lost the details it needed: in a paid eval
+  only 1 task in 6 succeeded. It now summarises at 40% of the smallest context window of
+  the models it may run on (51,200 tokens on a 128k model, 400,000 on a 1M one), and the
+  trimming of old tool results waits until that point instead of starting at 12,000
+  tokens. Every step then carries the larger context, so agentic runs send more input to
+  the model and cost more (the eval measured about 40% more at a 16k budget). Self-hosters
+  can pin the old behaviour with `PERSONA_API_AGENTIC_COMPACTION_BUDGET_TOKENS=4096` and
+  `PERSONA_API_AGENTIC_CONTEXT_COST_CEILING_TOKENS=12000`; an env file that already sets
+  either keeps its value.
+- **You are now charged for a failed model attempt that still cost tokens.** When a
+  model returns an empty or garbled reply, the provider still bills us for the tokens
+  it read and wrote, and your persona then asks another model for the answer. Until
+  now you paid only for the answer and we absorbed the failed attempt. You now pay
+  for both, each at the price of the model that made it, and it is added to the same
+  charge as the answer, so it is rounded up once, not twice. An attempt that failed
+  before it used any tokens, such as a refused or timed-out request, still costs
+  nothing. This applies to chat, voice, agentic runs, task steps, persona drafting
+  and background work.
+- **A clone on Linux now installs the CPU build of PyTorch.** `uv sync` used to pull
+  PyTorch's CUDA build on Linux, about 2.3 GB of NVIDIA libraries on x86 and ARM
+  alike, though production never had a GPU and the api image now has to build on a
+  small ARM server. The lock takes `torch` for Linux from PyTorch's CPU index; Windows
+  and macOS are unchanged, and so is `pip install persona-core` from PyPI. The cost:
+  in a clone, the local Hugging Face backend (the `local` extra) runs on the CPU on
+  Linux. To use an NVIDIA GPU there, install a CUDA build of torch into the
+  environment yourself, and expect the next `uv sync` to put the CPU build back.
 - **The model chains and the OpenRouter subscription mode now come from one place
   and reach the api and voice together.** Each app used to keep its own copy, so
   updating one moved chat and left calls on the old models with nothing saying
@@ -86,7 +290,26 @@ Per-spec entries are added by the close-out phase of each spec.
   run from another branch. Runs of the whole Deploy workflow now queue one
   behind another instead of overlapping.
 
+### Removed
+- **persona-core (MIT): the `persona run` CLI command is gone (R9-032).** It was a stub that
+  only printed an install hint; agentic runs live in persona-runtime, and core does not depend on it.
+
 ### Security
+- **Paid plans ask OpenRouter only for providers that do not store or train on
+  prompts.** Every OpenRouter request a paid plan sends (chat turns, side calls,
+  compaction, recommenders, initiative, delegated work, voice, the per-persona model
+  and the authoring model) now carries `"provider": {"data_collection": "deny"}`. It is
+  attached where the paid tier backends are built, so no call site has to remember it.
+  OpenRouter image requests, which are not split by plan, carry it too. An operator
+  `extra_body` cannot set `data_collection` back to allow; the setting below is the one
+  way off. A key in OpenRouter free mode leaves only free models in the paid tiers, so
+  the policy is skipped for them with a warning, since every request would fail under
+  it. The free plan keeps its free models unchanged. If no provider of a model meets the
+  policy, OpenRouter answers 404 and the chain moves to its next model rather than
+  ending the turn. It is on by default in the cloud edition and off in the community
+  edition, where the main chains serve every user and may hold free models;
+  `PERSONA_OPENROUTER_PAID_DENY_DATA_COLLECTION` set to true or false overrides either
+  way. See `.env.example`.
 - **`persona.logging.redact_secrets` recognises more credential shapes.** On top
   of Bearer tokens, `sk-` keys (OpenAI, OpenRouter, Anthropic), labelled values
   such as `api_key=` and long opaque runs, it now masks Stripe secret and
@@ -97,6 +320,36 @@ Per-spec entries are added by the close-out phase of each spec.
   (`xox`), JSON Web Tokens, and PEM and PGP private key headers. A key that contains a
   `.`, `+`, `/` or `=` is now masked whole instead of losing only its first part.
   Public keys and certificates are left alone, since they are not secrets.
+- **Deleting a persona can no longer remove anyone else's files.** A delete request
+  for the persona id `%2E%2E` reached the server as `..`, and the server removed
+  the folder that name pointed at, which was the whole workspace holding every
+  account's uploads, documents and generated images, before it checked whether
+  such a persona existed. `%2e` did the same to all of the caller's own personas.
+  Every address with a persona id in it now accepts only the format persona ids
+  have always had (`persona_` and 32 lower-case hex digits), the delete checks
+  that the persona is yours before it touches a file, and a folder that cannot be
+  removed now stops the delete instead of being skipped in silence.
+- **A file address under one persona can no longer reach another persona's files.**
+  Reading an upload or deleting a file with an address such as
+  `../../<another account>/<their persona>/uploads/x.png` stayed inside the shared
+  workspace, which was all that was checked, so it served or removed that file.
+  Every storage key and folder for a persona is now built in one place that refuses
+  anything but a plain path inside that persona, and such an address is a 404, the
+  same answer a missing file gets. The audit and voice log files, which are named
+  after the persona, refuse a name that is not a single plain name for the same reason.
+- **A restore now reports personas with an id the app would refuse.** `sql/verify.sql`
+  counts them as `personas_unexpected_ids` and `bin/restore.sh` warns when the count
+  is not 0, since such a persona could no longer be opened or deleted.
+- **An uploaded document's name can no longer point somewhere else.** The name a
+  document was uploaded with is where its copy is put for the persona's file tools,
+  and a name such as `../conversations/<another chat>/documents/x.md` put it in that
+  other place inside the persona's folder. Only the last part of the name is kept now,
+  for new uploads and for documents uploaded before, and a name that is no name
+  (empty, `.` or `..`) is refused. A name longer than 120 characters is shortened
+  before its extension, so it is still recognised as the format it is.
+- **The local code sandbox writes input files only inside the run's own folder.** A
+  file handed to a run with a path that would leave that folder now stops the run
+  with a clear error instead of being written elsewhere on the machine.
 
 ### Fixed
 - **Attaching a PDF, Word document or spreadsheet to a chat now works in the hosted app.** The
@@ -149,6 +402,373 @@ Per-spec entries are added by the close-out phase of each spec.
   had, and the server never reads more of a request than that.
 - **A spreadsheet with a malformed sheet is reported as unreadable** instead of
   failing the upload with a server error.
+- **Five more models on OpenRouter use tools directly** instead of writing the call as text:
+  GLM 5.3 and its Flash version, both DeepSeek V4 models, and Qwen3 30B (R9-389).
+- **Switching on the skill sync cannot remove other data.** The server setup pointed the skill
+  mirror at the data folder itself, and the sync's clean-up would have removed every folder in it.
+  The mirror has a folder of its own now, and the sync removes only skills it brought itself. It
+  is off by default, so nothing was lost.
+- **A long persona name stays inside its Message button** on the persona page; it ends in dots
+  instead of running over the edge.
+- **A message with a very long run of spaces is read in one pass.** Three patterns (a clear yes, a
+  clear no, and "stop suggesting things") tried every way to split the spaces.
+- **One slow free model no longer holds up a chat reply.** On the free plan, a model that has
+  not started its reply after 20 seconds is passed over for the next one; the last one may take
+  its time. Paid plans, and work that does not stream such as agent runs, are unchanged. Four free models on OpenRouter now use tools directly instead
+  of writing the call as text.
+- **A picture request gives its credits back when every image model fails.** With more than
+  one model in `PERSONA_IMAGEGEN_MODELS`, `POST` image requests kept the reserved credits.
+- **A refusal from an OpenRouter image model is always reported as a refusal.** It is now read
+  from OpenRouter's own error type, so the prompt is not passed on to the next model.
+- **Server kit: a failed backup or disk check now reaches the owner and says what is wrong
+  (R9-380).** Seven nightly backups and seven disk checks once failed in a row unseen.
+  `bin/deploy.sh` now warns about unacknowledged alerts, with the last lines of the marker,
+  at its start and again at its end (it never refuses: the deploy may be the fix).
+  `bin/preflight.sh` warns while `OP_ALERT_CMD` is empty. The alert line carries the failed
+  unit's own last error line (for example `diskcheck: / is 91% full (limit 85%)`), read
+  from the journal by priority and the unit's own prefix only, on one line, printable ASCII,
+  at most 200 characters; an alert is recorded and sent even when the journal cannot say.
+  `bin/alert.sh` reads `OP_ALERT_CMD` unquoted, single-quoted or double-quoted, as
+  `render_env.py` writes it (`''` and `""` are not a notifier), and `bin/alert.sh --test`
+  sends one marked test line through the notifier to prove delivery. `bin/alert.sh` needs
+  no `bin/lib` file. A backup or disk-check step that fails without its own line is named
+  (`backup: FAILED at the database dump (exit 3)`). An existing host gets the new
+  `open-persona-alert@.service` by re-running `provision.sh`, or by copying it to
+  `/etc/systemd/system` and running `systemctl daemon-reload`; until then `bin/preflight.sh`
+  warns, and the old unit still records and sends its alerts, without a reason.
+- **The server's packages are up to date with their published security fixes.** Starlette,
+  python-multipart, Pillow, pypdf, cryptography, certifi, aiohttp, urllib3, the MCP SDK and
+  others move to a fixed version, and an uploaded picture is only offered to the decoder for its
+  own type. **Upgrading:** rebuild your images, or run `uv sync`.
+- **An erased persona's tool audit no longer comes back when one of its avatar jobs ends late
+  (R9-383).** A persona erased while its avatar was being generated got one tool audit line
+  back after the erasure, recreating `{persona}.tools.jsonl` in the audit root for good (or a
+  `tool_audit_events` row on the Postgres audit backend). The avatar job now removes the
+  persona's tool log file, with its new image, on every way it ends (success, provider error,
+  refusal, decline) when the persona is gone, and never touches a live persona's; it removes
+  no `tool_audit_events` rows, which its database role may not delete. The erasure's last step
+  removes the tool log and those rows once more, and the periodic erase sweep removes the tool
+  log and rows of any persona whose erasure is complete and which has no row, including what
+  was left before this fix. The sweep does nothing, and raises one operator alert, on a database
+  role that cannot see every row.
+- **An upstream provider's outage that OpenRouter reports as a 400 now falls back to the next
+  model (R9-381).** A chat turn failed with OpenRouter's "Provider returned error" 400 wrapping
+  NVIDIA's "DEGRADED function cannot be invoked", and the second model in the tier was never
+  tried, because the model chain reads every 400 as a bad request of ours. For a 400 that
+  OpenRouter attributes to an upstream provider (it names the provider and carries the
+  upstream's raw body), the chain now reads the upstream's own message (the `error.message`,
+  `message` or `detail` of that body, or the body itself when it is not JSON; never its `type`
+  field or echoed request fields). When that message names an outage (degraded, unavailable,
+  overloaded, restarting, timed out and similar words) and no refusal or request fault, the
+  turn moves on to the next model at once, with no same-model retry, even when the provider
+  sends `x-should-retry: true`. Every other upstream 400 stops the turn as before: one whose
+  message matches a list of content filter and moderation wordings (in English, German and
+  Chinese), one that names a request fault (a context or max tokens overflow, a malformed tool
+  message, an invalid or unsupported parameter), and one the chain does not recognise. An
+  unrecognised one is logged at INFO with the upstream's name and a short description, so new
+  outage wordings can be added. A refusal worded outside the list also stops the turn, as an
+  unrecognised 400. A 400 with no upstream provider is unchanged. The fallback warning logs the
+  status, verdict and matched word, not the upstream body. When the next model fails too, a
+  tier of two or more models ends in the chain's all-failed error, which the user sees as the
+  "models are busy" message; a tier of one model has no next model and ends in the provider's
+  own error.
+- **A server deploy checks free disk before it builds and removes old images after it
+  (R9-379).** On the server kit's core host every build left the previous api image behind
+  untagged, and the build cache was only partly pruned, until the one data disk filled
+  mid-build and Postgres stopped with it. `bin/deploy.sh` now refuses to build with less
+  than `OP_DEPLOY_MIN_FREE_GB` (default 15) free where Docker keeps its images (containerd's
+  root under the containerd image store) or on the data directory, or when `docker info`
+  fails, after first removing what nothing needs and measuring again. Once the new api is
+  healthy it removes the old `open-persona/api` images and all unused build cache;
+  `:current`, `:previous`, every image a container uses, the voice kit's images,
+  third-party images and volumes are kept, and a removal that fails only warns. A deploy
+  moves `:previous` only when the running api answers `/healthz`, so a deploy after a failed
+  one never loses the last good image. The daily disk check now watches containerd's root
+  too.
+- **A self-hosted voice call is never ended for credits, now pinned by tests (R9-132).** The
+  community edition already never refused a voice call at start, ended it mid-call when the
+  local balance ran out, or stopped it at the daily spend cap; each turn is still metered. One
+  setting now decides this for every voice credit cutoff, and tests cover it. No behaviour
+  changes in either edition.
+- **Saving a persona page opened before a change made elsewhere no longer undoes that change
+  (R9-359).** The persona page saves the whole persona, so a tool you allowed in a chat, or a
+  voice set, after the page was opened was dropped by its next save, or a tool you had
+  removed came back. The page now sends the `updated_at` of the version it edits as the new
+  optional `expected_updated_at` on `PATCH /v1/personas/{id}`; when that is no longer the
+  stored value the save writes nothing and answers 409 `persona_changed_elsewhere` (only that
+  code counts; any other 409 is an ordinary error). The page then fetches the stored persona
+  and combines the two: a field only you changed keeps your value, a field only the other
+  change touched takes the new value, and the combined persona is saved once more. If that
+  second save is refused too, the persona changed again in that moment: the page says it is
+  not saved yet and tries again by itself a second later, at most twice in a row, then shows
+  the ordinary error until your next edit. The page keeps at most one save in flight. Each
+  save answers with the version it wrote, taken while the persona was locked, and the page
+  shows at once what was stored without touching what you typed since: values taken from
+  elsewhere, and defaults or the safety rule the server put back. Where the server's own
+  rewrite meets an edit you made while the save was in flight (you ticked a tool while the
+  server put back a default one), your edit stays and is saved next; the server applies its
+  rules again then. When a save ends, however it ended (saved, refused, or lost on the
+  network), anything you typed meanwhile is saved right after, so a fix typed during a failed
+  save is not left unsaved. Only when both sides changed the same field in different ways
+  does the page save nothing, keep your edits, and say so, with the choice to undo your
+  change to that part (saving then starts again) or reload; the message goes away once a
+  save succeeds. It is announced, but it takes focus only after you press Save and never
+  while you are typing in a field. In raw YAML mode the text you are typing is never
+  rewritten; stored values are put on the form when you leave raw mode, or taken in at the
+  next save. A save sends the avatar only when you changed it on the page, so a newly
+  generated avatar is never written over, and a regenerated avatar also replaces an upload
+  whose save had not gone through. A page served before the API knows the new field saves
+  once more without it (only when the API forbids that exact field) and stops sending it.
+  Every write of a persona (the page's save, a tool grant, setting a voice, the consent
+  switch, the avatar, the initiative setting) moves `updated_at` past the stored value in
+  the same write, so it never repeats and never goes back, also on the community edition and
+  whatever form the stored value is in. A save without the field works as before. If the
+  stored persona cannot be read while combining, the page tries again by itself instead of
+  showing the conflict message, and an edit undone before it was saved shows as saved. No
+  migration, and nothing you pay changes.
+- **An approval you give while background work is not running now says the task will carry
+  on later (R9-358).** A yes to a pending approval, in the web chat or on the approvals
+  page, carries out the action and queues the task's next step. With no background worker
+  running, the approval showed as done and the task then stood still without a word. The
+  approval itself is unchanged: the action still runs at once and the next step is still
+  queued, so a worker that comes back picks it up. Afterwards the same record the other
+  checks read (`worker_job_types`) is asked, and when no worker that runs task steps was seen
+  in the last five minutes you are also told the action is done and the task will carry on
+  once background work is running again. If the check fails, nothing extra is said. A
+  declined approval and an ordinary message ask nothing, and nothing you pay changes.
+- **In the web chat and on Telegram and the other connected channels, the persona tells you
+  right away when background work cannot run (R9-353).** It used to confirm a task, book a
+  one-off on your calendar, accept one of its own proposals, or pick up or resume a task
+  even when no background worker was running, so you were told the work was set up and then
+  heard nothing. Before any of these it now checks the same record voice checks
+  (`worker_job_types`, R9-347). If no worker able to run the work was seen in the last five
+  minutes, nothing is created or queued and the persona says that background work can't run
+  right now and to try again a little later; a confirmed task stays proposed, so a yes later
+  sets it up. If the check itself fails, the work goes ahead as before. The check runs only
+  when a turn is about to hand work over, never on an ordinary message, and nothing you pay
+  changes.
+- **When nothing can run a task you ask for on a voice call, the persona tells you right away
+  (R9-347).** Voice used to queue the task and say it was being set up, even when no
+  background worker was running to carry it out, so it waited in the queue for ever. Every
+  worker now records which kinds of work it can run, and refreshes that about once a minute,
+  in a new table, `worker_job_types` (migration 073; it holds no user data). Before voice
+  queues a task it checks that a worker able to run it was seen in the last five minutes. If
+  none was, nothing is queued and the persona says on the call that the task could not be
+  set up. If the check itself fails, for example while the database is not yet migrated,
+  voice queues the task as before.
+- **On Windows, a persona's memory no longer stops answering searches now and then on the
+  local memory store (R9-345).** Chroma, which holds memory on the community edition's
+  legacy SQLite mode, the CLI and the community connectors service, sized its pool of loaded
+  search indexes from a Windows file limit that left room for about one index per cache
+  shard, so two collections could push each other out. A search of the one pushed out then
+  failed with "Nothing found on disk" until it was written to again or the server restarted.
+  Nothing was lost. The server now raises that limit before it opens Chroma, which gives the
+  pool about four times the room on Windows; other systems get their open-file limit raised
+  the same way. A process holding a few hundred indexes at once can still hit it, and that
+  part needs a fix in Chroma (chroma-core/chroma#7946).
+- **When a task asked for on a voice call cannot be set up or changed, the persona's note
+  about it reaches you where you are (R9-344).** That note used to be saved to the web
+  conversation only. It now also appears live in a tab you have open, and goes out on the
+  chat app the conversation is on, such as Telegram, the way a failed background task
+  already did. Separately, a server with a voice service set in `PERSONA_VOICE_SERVICE_URL`
+  that starts no worker able to run these voice tasks now logs an operator alert at boot.
+  Without a worker, such tasks wait in the queue and never run; the alert says to start the
+  worker or keep voice delegation off.
+- **A task asked for on a voice call runs even when initiative is off (R9-340).** When you
+  ask for something on a call and confirm it, the persona says it is preparing it in the
+  background and hands the ask to the background worker. The worker only set up the job
+  that does this work when initiative was turned on, so with initiative off every such ask
+  was dropped: the persona said it was on it, and nothing ran and nothing was charged. The
+  worker now sets it up whenever it can run chat turns, whatever the initiative setting.
+  Nothing changes when initiative is on.
+- **"The answer above was delivered" survives a refresh and a dropped stream (R9-333).**
+  When a web turn streams its whole answer and only saving it fails, the chat says the
+  answer was delivered and offers no Retry, because a retry is a new turn and is charged
+  again. That notice used to come only from the stream's last frame, so a page refresh
+  showed the saved reply with a Retry, and a stream that dropped just before that frame
+  showed the generic error line and a Retry. The turn's outcome is now saved on its reply:
+  its saved event log ends with a `turn_outcome` entry, and the chat reads it after a
+  refresh, and after a dropped stream, which now reloads the saved conversation when the
+  turn has already ended. That reload happens only once the stream had delivered
+  something: a request that never reached the server keeps the unsent message on screen
+  instead. A turn that completed cleanly behind a dropped stream no longer shows the
+  error line and a Retry under the full answer. The conversation GET now serves each
+  message's `streaming_status` (how its turn ended) for this. No migration: the entry
+  rides the existing `stream_events` column (served as `events`). When the conversation
+  itself was deleted mid-stream there is no reply left to read, so that case still cannot
+  show the notice. Nothing about what a turn is charged changes.
+- **A voice graph query that fails after its turn dropped it still says why (R9-324).** On a
+  voice call the graph query runs beside the turn's store read and is dropped if it is not
+  ready in time. A query already running when it was dropped, and that then failed, was
+  never logged, so a graph backend that timed out slowly showed only as late drops. The
+  failure line now sits on the worker pool's own future, so every failed query is logged
+  once, late or not, with its error type, the types of its causes (`caused by
+  TimeoutError`, at most three) and how long it ran apart from how long it waited for a
+  worker (`after running 0.0 s (queued 1.5 s)`), so a fast refusal queued behind a slow
+  query no longer looks like a slow backend. It never logs the error messages, which can
+  hold the caller's words. A query the turn no longer wants is cancelled in the pool at
+  once: one dropped as late, where before a worker that freed up before the turn's next
+  await could still run it, and one left behind by a turn that ended before it took the
+  graph (a barge-in), which before still took a worker. The "dropped as late" report comes
+  at most once a minute: a warning the first time in a process, then a warning only when
+  at least 80% of at least 10 queries taken since the last report were late, and INFO
+  otherwise, with the late share in each. So a healthy but slightly slower graph backend
+  no longer warns every minute for ever, and one that becomes slow later still warns.
+  Only a query that answered in time counts as taken in time in that share.
+  `PERSONA_VOICE_GRAPH_QUERY_WORKERS` takes its default from the runtime pool's own, so the
+  documented and the actual default cannot drift apart.
+- **A fact or view you remove from a persona is no longer recalled (R9-390).** Saving a persona
+  added and changed facts but never took the removed ones out of its memory, so they kept coming
+  back in its answers. Now, after a save, only the facts and views in the persona's text are
+  recalled. Nothing is deleted: a removed fact keeps its history, and works again if you put it
+  back. What the persona learned itself is never touched. Existing personas are put right the
+  next time they are saved. **For a custom memory transport:** `supersedes` may now name a
+  version as its own replacement, which retires it, and may name a retired version, which brings
+  it back; `persona.stores.versioning.can_be_superseded` is the rule.
+- **A model call is one request to the provider, not up to three (R9-336).** The chat
+  backends and the OpenAI, OpenRouter and NVIDIA image backends built their `openai` and
+  `anthropic` SDK clients with the SDK's default of two automatic retries, so a failing
+  call could reach the provider three times before the model chain saw it. The chain is
+  meant to be the only thing that retries (D-20-10): it now is. Every one of those clients
+  is built with `max_retries=0`, and a failed attempt reaches the chain and the meter
+  instead of being hidden inside the SDK. The chain now also retries what the SDKs did: a
+  408 request timeout is retried (and then tries the next model, where before it ended
+  the whole chain), a provider's `x-should-retry: false` stops a retry of the same model
+  (`true` may only add a retry where nothing more specific says not to: never for a bad
+  key, an exhausted quota, a long rate limit or a bad request), and an OpenAI account out
+  of quota moves on instead of retrying.
+  A model used on its own now goes through the same chain, as a chain of one, so it keeps
+  its retries and its failed tries are recorded like any other: a tier of one model
+  (`PERSONA_<TIER>_MODELS` with one entry, the legacy per-tier settings, the default
+  model, a free tier of one model), `PERSONA_IMAGEGEN_MODELS` with one entry or the legacy
+  image settings, the `PERSONA_AUTHORING_MODEL` override and `persona chat`. A chain of
+  one retries its model twice, waiting a little longer each time, and waits out a rate
+  limit that asks for up to 10 seconds (plus at most a second); a longer wait fails at once
+  (the SDK used to wait up to 60). A longer chain still retries each model once and then moves to the next.
+  When that one model fails for good it raises the same error it did before, so error
+  pages and messages do not change, and its log line says no fallback is configured
+  without quoting the provider's reply. Being in a chain brings the chain's other guards
+  to these models: an empty reply is retried and then fails instead of coming back blank,
+  and a reply stuck repeating itself fails (or is cut off mid-stream). An empty reply
+  after the turn has already run tools or shown text no longer fails the turn: it keeps
+  what was shown, so retrying does not run the tools again. In a task run, an empty step
+  after the run has started is taken as a thinking step and the run goes on, and an empty
+  summary at the step limit ends the run at the step limit rather than as an error, so a
+  task does not rerun its tool calls. Two empty steps in a row end the run there, on its
+  best-effort summary, instead of paying for empty answers until the step limit, and the
+  model is shown "(no response)" for an empty step rather than an empty message, which
+  Anthropic rejects. Local models (Ollama, local Hugging Face) and fal image models stay
+  as they were.
+- **A memory links back to where it was learned in the persona Memories list too, and a
+  fact made from one conversation's summary links to that conversation (R9-330, R9-331).**
+  The persona page's Memories list called a memory's source a conversation when its id
+  started with "conv", so a memory learned in a run or a task never linked anywhere. It now
+  reads the source the way the Memory panel does: a conversation opens its chat, a run its
+  run and a task its task, and a source with no page shows no link. When several personas
+  learned the same memory, each persona's list shows where that persona learned it. A fact
+  made from a summary of past conversations now links to the conversation when the summary
+  names exactly one; from two or more it still shows no link rather than guess. A summary
+  only knows the conversations its memories were tagged with: memories from a run, or older
+  ones saved before that tagging, add no conversation to it.
+- **Moving an old community install to the managed database no longer fails on Windows
+  because a file was still held for a moment (R9-332).** Once everything is imported, the
+  old SQLite file and Chroma folder are renamed to `*.migrated-<time>`. They are closed
+  first, but Windows can keep them held a moment longer (SQLite, or an antivirus or
+  indexing scan), and the refused rename failed the start of an install whose import had
+  already finished. The rename now tries again for up to about 3.5 seconds on Windows
+  before it gives up, and the Chroma folder is renamed before the SQLite file: if the folder
+  is still held after that, the SQLite file stays, and the next start resumes the finished
+  import and renames what is left. The Windows CI test of that rename, which failed now and
+  then, renames the same way. Separately, a test that a new persona's `updated_at` equals its
+  `created_at` now checks they are exactly equal (R9-329): the one failure reported came
+  from a branch commit from before the create stopped moving `updated_at`.
+- **The conversation forget says what it keeps, and two of its edges are closed (R9-311).**
+  The delete dialog said a fact "also learned elsewhere stays", which read as if nothing of
+  the forgotten conversation stayed. It now says the fact stays because something else in
+  Memory also supports it, and that its wording may still include words from this
+  conversation; the API's descriptions say the same. A correction made in a conversation now
+  records that it came from a conversation, so one landing after that conversation was
+  forgotten is refused like every other write citing it (the correction answers 409). Memory shows as a fact's origin the
+  first entry with its grounding, not a slim "restated" entry a forget left first.
+- **Forgetting a conversation's memory now forgets the facts learned from it (R9-304).**
+  Deleting a conversation with "Also forget what ... learned here" removed its episodic
+  memory but left the Memory facts synthesis drew from it, until each was forgotten by
+  hand. Now a fact only that conversation supports is removed, with its links and history,
+  and a fact another conversation also supports stays without that conversation as a
+  source. It happens in the same commit as the delete: if Memory is being reorganised the
+  delete answers 409, the conversation and its memory stay (its attached files may already
+  be gone), and trying again finishes it. A fact still being
+  learned from the conversation when it is forgotten is either removed with the rest or
+  refused. The delete dialog says how many facts would go. Two limits: a fact that stays keeps
+  its wording, which can include what the forgotten conversation added to it; and a fact still
+  being learned from any deleted conversation is now refused, also after a plain delete (the
+  conversation's messages are gone with it, so there was nothing left to learn from).
+- **A turn is billed at the model that answered it, every time.** Each tier's model chain
+  is shared by every conversation on it, and which model answered a call was read back
+  afterwards from that shared chain. When two conversations used the chain at once, one
+  could be billed at the other's model: too little when it fell back to a dearer model,
+  too much the other way. An image message was billed at the first model in the chain
+  even when that model cannot read images and never saw it. A chat turn with tool use
+  priced all of its model calls at the last call's model, so a cheap tool call followed
+  by a dearer answer cost almost twice what it should. Agentic runs, task steps and
+  background work were priced at the chain's first model whenever another one answered.
+  Each call now carries the model that served it, and every model call of a turn is
+  priced at its own model, the way voice already did. A same-model retry no longer
+  counts as a clean first answer when the router measures how fast a model replies.
+- **A forget that lands while a memory is being written now stays forgotten.** A versioned
+  write read its memory, decided, and then wrote the previous version back with its link
+  moved, so a forget that landed in between was undone and the deleted text came back. A
+  forget that renumbered the versions left a gap the history then refused to read. The write
+  now lands only if what it read is still there (R9-271).
+- **A memory summary or a gist written from something you forget during its model call no
+  longer appears.** Both are written by a model call that takes seconds, and a forget inside
+  it could leave a summary of what was forgotten in the prompt, in recall and in the episodic
+  browser, and send a graph candidate built from it. The write now lands only if everything
+  it was built from is still there; otherwise it is dropped and the next background pass
+  rebuilds from what remains.
+- **A persona that a chat channel had in front can be deleted again.** A Telegram,
+  Slack or other channel remembers which persona you last talked to there, and
+  deleting that persona failed: the database tried to forget the channel's owner
+  along with the persona and refused. Worse, the persona's files were already gone by
+  then, so every retry failed the same way with nothing left to show. The delete now
+  clears the channel's memory of that persona first, and the files are removed only
+  after the database has accepted the delete, so a refusal leaves everything as it
+  was. Migration 060 makes the database itself clear only the channel's pointer when a
+  persona row goes, on PostgreSQL 15 and later.
+- **Long dictation clips reach voice when voice runs on its own host.** The deploy kit's
+  edge capped requests to the voice host at 1 MB, below the 10 MiB voice accepts for
+  speech to text. It never mattered while the api reached voice inside one box; with
+  voice on a separate host the api's dictation proxy goes through that edge, so the
+  dictation route (`/v1/stt`) now allows 12 MB. Every other voice route stays at 1 MB,
+  because a large unauthenticated body would stall the voice service while it is read.
+- **Forgetting something now also forgets the summary written from it.** A persona
+  keeps a short summary of what it knows about you, rebuilt in the background from
+  its memories. When you deleted a conversation and asked it to forget, the
+  memories went and the summary stayed, so the persona could still bring up what you
+  asked it to forget. Every version of the summary written from it now goes too,
+  including one a background rebuild was writing at that moment, and the summary is
+  rebuilt from what is left. Until then the persona may briefly know a little less.
+  Restoring an older backup? `persona repair --forgotten-evidence` finds summaries it
+  still holds; on the community edition run
+  `uv run python -m persona_api.db.community_repair --forgotten-evidence`.
+- **Two saves of one memory at the same moment no longer break it.** Two things
+  writing the same memory at once, two background passes or two saves of a persona,
+  could both land as the newest version, and from then on that memory refused every
+  change and editing the persona failed. The database now allows one current version
+  per memory, and the second save lands on top of the first. A memory already in
+  that state is settled by `persona repair --resolve-raced`, which keeps both
+  versions in the order they were saved. If an update finds one, it stops before
+  changing anything and names the command; on the community edition it names a
+  command that works without the app running.
+- **Rolling a memory back follows the same rules as changing it.** A rollback skipped
+  the checks every other change goes through, so a persona could undo a fact without
+  the confidence and reason a change of its own needs.
+- **Two personas can no longer overwrite each other's memory.** The id a memory's
+  new version got was shared between personas for some memories, so one persona's
+  rollback could take over another's row. Every new version now gets an id of its
+  own.
+- **A memory edited the wrong way is refused when it is saved,** not discovered
+  months later when something tries to read it.
 - **A task you set up over Telegram now actually gets set up.** Confirming a piece
   of work in a chat app got you "Done, I've set that up" and created nothing. The
   reply was written before the part that does the work, so nothing ever went red

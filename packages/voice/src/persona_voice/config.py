@@ -14,6 +14,7 @@ without persona-voice taking a persona-api dependency.
 
 from __future__ import annotations
 
+from persona_runtime.graph_voice import DEFAULT_GRAPH_QUERY_WORKERS
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -66,6 +67,33 @@ class VoiceConfig(BaseSettings):
     # that a stuck session costs a couple of dollars. ``0`` disables the ceiling.
     max_billable_call_minutes: int = Field(default=120, ge=0)
 
+    # --- R9-204 call lifetime ---
+    # When the last human leaves, the agent waits this many seconds for them to come
+    # back (a page reload, an app restart) before it ends the call; a rejoin inside
+    # the window cancels the end. The window is not billed: the bill already stops
+    # at the departure (R9-202).
+    caller_left_grace_s: float = Field(default=60.0, gt=0.0)
+    # A call whose caller never joins (a closed tab, a denied microphone) ends after
+    # this many seconds; a caller joining inside the window cancels it. LiveKit's
+    # empty_timeout cannot do it: the agent is in the room, so it is never empty.
+    caller_never_joined_s: float = Field(default=300.0, gt=0.0)
+    # The longest one call may run, the backstop for a call nobody ends. At the limit
+    # the persona says one fixed goodbye if anyone is there and the call ends. Two
+    # hours, the same as the billing ceiling above, so a call is never billed for
+    # time it could not have. Not disabled by 0: a backstop that can be switched off
+    # is how a room came to live sixteen days.
+    max_call_minutes: int = Field(default=120, gt=0)
+
+    # --- Voice graph query pool (R9-323) ---
+    # Workers in the small pool the per-turn graph query runs on, kept apart from
+    # the default executor so it never queues ahead of the turn's store read. A
+    # query not ready by prompt assembly is dropped and, if still queued,
+    # cancelled; the first late drop in a process is logged at warning, then at
+    # most one INFO report a minute with the late share. Raise this only if the
+    # late share stays high with a healthy graph backend. The default is the
+    # runtime pool's own (R9-324), so the two cannot drift apart.
+    graph_query_workers: int = Field(default=DEFAULT_GRAPH_QUERY_WORKERS, ge=1, le=64)
+
     @property
     def is_cloud(self) -> bool:
         """Whether this process runs the commercial cloud edition."""
@@ -79,7 +107,25 @@ class VoiceConfig(BaseSettings):
         configured cap, community is uncapped because a self-host install is single-owner and
         has no denial-of-wallet surface to guard.
         """
-        return self.credits_max_per_day if self.is_cloud else 0
+        return self.credits_max_per_day if self.voice_credit_cutoff_armed else 0
+
+    @property
+    def voice_credit_cutoff_armed(self) -> bool:
+        """Whether a voice call may be refused or ended for want of credit (R9-132).
+
+        The ONE place the voice credit cutoff is decided. True on cloud, where a caller
+        can top up and the paywall resolves an empty wallet. False on community, which
+        has no Stripe, no top-up and no paywall: there a cutoff is a dead end, so a
+        self-hosted call is never refused at start, never ended mid-call and never
+        capped by the daily spend cap. Metering is NOT gated here: community still
+        writes its per-turn usage rows, which feed the local cost display.
+
+        Every voice cutoff path reads this, never ``is_cloud`` directly: the token
+        pre-flight (``http.app._require_credits``), the mid-call exhaustion cutoff
+        (``agent.runner._arm_voice_credit_cutoff``) and the daily cap
+        (:attr:`effective_daily_cap`, whose refusal takes the same cutoff).
+        """
+        return self.is_cloud
 
     # --- LiveKit substrate (D-V1-1 branch (A), D-V1-X-livekit-server-deployment) ---
     # `LIVEKIT_URL` is the WebSocket URL the client uses to connect to the

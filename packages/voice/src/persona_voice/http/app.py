@@ -77,6 +77,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import Engine, create_engine, event, text
 
 from persona_voice.config import VoiceConfig
+from persona_voice.platform import require_voice_platform
 from persona_voice.stt.errors import (
     STTAudioFormatError,
     STTAuthenticationError,
@@ -357,8 +358,9 @@ def _require_credits(request: Request, *, user_id: str) -> None:
     concern. Tests can override via ``app.state.require_credits`` to skip the
     DB hop entirely (same pattern as ``owns_persona``).
     """
-    # Spec 33 (D-33-X-voice-edition): community is unmetered — no credit gate.
-    if not get_voice_config(request).is_cloud:
+    # Spec 33 (D-33-X-voice-edition), R9-132: the start of a call is a cutoff path, so it
+    # asks the one voice cutoff seam. Community never refuses a call for credits.
+    if not get_voice_config(request).voice_credit_cutoff_armed:
         return
     override = getattr(request.app.state, "require_credits", None)
     if override is not None:
@@ -397,9 +399,10 @@ def _check_persona_ownership(
     if engine is None:
         msg = "ownership_engine not configured on app.state"
         raise RuntimeError(msg)
+    # A create still in progress (or abandoned) is not the owner's persona yet (R9-293).
     with engine.connect() as conn:
         row = conn.execute(
-            text("SELECT 1 FROM personas WHERE id = :pid AND owner_id = :uid"),
+            text("SELECT 1 FROM personas WHERE id = :pid AND owner_id = :uid AND create_complete"),
             {"pid": persona_id, "uid": user_id},
         ).first()
     if row is None:
@@ -945,5 +948,10 @@ def create_app(config: VoiceConfig | None = None) -> FastAPI:
     the app. The token-only deployment, the catalogue, and (when
     ``PERSONA_VOICE_AGENT_INPROCESS=true``) the dev agent launcher are all set up
     inside :func:`build_app`.
+
+    Raises:
+        VoicePlatformUnsupportedError: started on Windows, where voice is not
+            supported (Spec WIN T5, D-VOICE-vendor-only).
     """
+    require_voice_platform()
     return build_app(config or VoiceConfig())

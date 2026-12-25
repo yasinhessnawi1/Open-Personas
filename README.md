@@ -7,7 +7,7 @@
   <img alt="Python 3.11+" src="https://img.shields.io/badge/python-3.11%2B-3776ab">
   <img alt="Engine license: MIT" src="https://img.shields.io/badge/engine-MIT-2ba193">
   <img alt="App license: PolyForm NC" src="https://img.shields.io/badge/app-PolyForm--NC-8283e0">
-  <a href="https://app.openpersonasai.com"><img alt="Hosted app" src="https://img.shields.io/badge/hosted-app.openpersonasai.com-d879ae"></a>
+  <a href="https://app.openpersonas.si"><img alt="Hosted app" src="https://img.shields.io/badge/hosted-app.openpersonas.si-d879ae"></a>
 </p>
 
 <p align="center">
@@ -87,13 +87,15 @@ A bundled toolbox (web search, sandboxed code execution, image generation, diagr
 
 ### 🔌 Reach them where you actually talk
 
-Connect the apps you already live in and message a persona by name. **Telegram, Discord, Slack, and email** connect today with a guided flow (deep link or a verification code). **Discord and Slack are next**: adapters built, OAuth mounting in progress, and the UI says "coming soon" because it's honest. Persona switching, `/new`, and conversation boundaries all work over a real chat app, with the same ownership isolation as the web. A persona can also **speak first** there: hand work over on Telegram and its progress, its questions, and its honest account when something fails come back to that chat rather than to a browser tab you had open once. It can only ever speak in a conversation you started with it, and one setting turns speaking first off without taking the channel down.
+Connect the apps you already live in and message a persona by name. **Telegram, Discord, Slack, and email** connect today with a guided flow (deep link or a verification code). **WhatsApp and SMS are next**: the transports are built, each still needs its provider leg finished, and the UI says "coming soon" because it's honest. Persona switching, `/new`, and conversation boundaries all work over a real chat app, with the same ownership isolation as the web. A persona can also **speak first** there: hand work over on Telegram and its progress, its questions, and its honest account when something fails come back to that chat rather than to a browser tab you had open once. It can only ever speak in a conversation you started with it, and one setting turns speaking first off without taking the channel down.
 
 ![Connectors: reach your personas anywhere](assets/readme/connectors.png)
 
 ### 🎛️ Pick the brain, see the price
 
 Any persona can run on a model you pick from a live catalog, USD price tags included, with the readable tier router (rules, not vibes: frontier / mid / small, with fallback across providers) as the default and the safety net. Ten providers out of the box: Anthropic, OpenAI, DeepSeek, Groq, Together, NVIDIA, Cloudflare, OpenRouter, Ollama, and local HuggingFace. Costs are recorded per turn as **what actually ran**, not what was guessed.
+
+Local HuggingFace models in a clone run on the CPU on Linux: the lock installs PyTorch's CPU build there (production has no GPU). For an NVIDIA GPU, install a CUDA build of torch into the environment yourself; a later `uv sync` restores the CPU build. Installs from PyPI are not affected.
 
 ![Model selection per persona, with live price tags](assets/readme/model-picker.png)
 
@@ -136,6 +138,31 @@ uv run persona init                                       # interactive → a pe
 uv run persona chat packages/core/examples/astrid_tenancy_law.yaml
 ```
 
+> **The api is not on PyPI.** Install it from a clone as above. Our PyPI packages are `persona-core`, `persona-runtime` and `persona-voice`; the `persona-api` project on PyPI is an unrelated project, so do not `pip install persona-api`.
+
+<details>
+<summary><b>Windows</b></summary>
+<br>
+
+The community edition runs on Windows 10 (version 1803 or later) and Windows 11, 64-bit.
+
+**What works on Windows:** the `persona` CLI from PyPI (`pip install persona-core persona-runtime`); the community api from a clone, with SQLite (`legacy-sqlite`) or the bundled Postgres (`auto`, `embedded`, including the automatic import); chat, memory with the knowledge graph, file tools, uploads, artifacts, the builtin MCP servers, skills, schedules and tasks; the web app pointed at the api; running code through the hosted E2B sandbox; local models through Ollama (the Hugging Face `local` extra is best effort).
+
+**What does not:** voice (the voice service runs on Linux and macOS; on Windows it refuses to start and says so, and the api answers that voice is not available on Windows); the local Docker code sandbox (use E2B); the hosted cloud edition; the bash and fly scripts under `scripts/`.
+
+The quick start above works in PowerShell with one change, how you set a variable:
+
+```powershell
+$env:PERSONA_PROVIDER = "anthropic"
+$env:PERSONA_API_KEY = "sk-ant-..."
+$env:PERSONA_MODEL = "claude-sonnet-4-6"
+uv run persona-api
+```
+
+**Keep the working folder and `~/.persona` out of OneDrive.** The persona workspace never follows a link or shortcut, and on Windows it refuses every reparse point. A file that OneDrive keeps online only is a cloud placeholder, which is a reparse point, so the workspace refuses it the way it refuses a link ("This path goes through a link or shortcut"). Put the clone and your data in a plain local folder such as `C:\dev`.
+
+</details>
+
 <details>
 <summary><b>🗄️ Community storage: the invisible managed Postgres</b></summary>
 <br>
@@ -151,7 +178,7 @@ The community edition is moving to a **Postgres + pgvector the product manages f
 | `embedded` | always the bundled Postgres (datadir under `~/.persona/pg16/`). |
 | `external` | use your own `DATABASE_URL`. |
 
-The bundled database is genuinely invisible. It runs **rootless over a unix socket with no TCP listener** (it can never conflict with a port or be exposed on the network), is created and migrated on first boot (**~4.2 s** first boot, **~2.2 s** after), and stops cleanly when the app exits. Upgrading the app applies new migrations on the next boot; you never run a migration command.
+The bundled database is genuinely invisible. It runs **rootless over a unix socket with no TCP listener** on Linux, macOS and Windows (it can never conflict with a port or be exposed on the network), is created and migrated on first boot (on Linux **~4.2 s** first boot, **~2.2 s** after), and stops cleanly when the app exits. The socket sits inside the data folder, which only your account can open. On Windows the database also requires a password: it is generated on first boot and kept beside the data folder in `~/.persona/pg16.pgpass`, readable only by your account, and the connection names that file rather than carrying the password. Keep that file with the data folder; without it the database refuses to start. If you move the data with `PERSONA_API_COMMUNITY_MANAGED_DB_DIR`, pick a folder only your account can change, such as one in your user profile: the database refuses a folder where another account can create or replace files, and a data folder or password file that another account owns. A data folder that an earlier build set up in such a place (for example under `C:\data`) is now refused at start: stop the app, move `pg16` and `pg16.pgpass` into `%USERPROFILE%\.persona`, and unset `PERSONA_API_COMMUNITY_MANAGED_DB_DIR` (or point it at another folder in your user profile). Move those two, not the folder around them: a moved folder keeps the access it had where it was. Upgrading the app applies new migrations on the next boot; you never run a migration command.
 
 **Existing SQLite users:** on the first managed boot the app **imports your data automatically** (typed memory gets new embeddings; relational rows are copied in FK order) and renames the old files to `*.migrated-<date>` as a rollback marker. The import survives a crash and resumes. To run it by hand:
 
@@ -192,7 +219,7 @@ A document too long to put into a turn whole is stored at once and **indexed in 
 <summary><b>☁️ Cloud edition: hosting for many tenants</b></summary>
 <br>
 
-`PERSONA_EDITION=cloud` reproduces the hosted product: Clerk auth, a shared Postgres with row level isolation (RLS), and metered credits. It needs `DATABASE_URL` / `APP_DATABASE_URL`, the Clerk/JWT vars, and `docker compose up -d postgres`. Both the API process and the web build must set `PERSONA_EDITION=cloud`. (Or skip all of it and use [app.openpersonasai.com](https://app.openpersonasai.com).)
+`PERSONA_EDITION=cloud` reproduces the hosted product: Clerk auth, a shared Postgres with row level isolation (RLS), and metered credits. It needs `DATABASE_URL` / `APP_DATABASE_URL`, the Clerk/JWT vars, and `docker compose up -d postgres`. Both the API process and the web build must set `PERSONA_EDITION=cloud`. (Or skip all of it and use [app.openpersonas.si](https://app.openpersonas.si).)
 
 </details>
 

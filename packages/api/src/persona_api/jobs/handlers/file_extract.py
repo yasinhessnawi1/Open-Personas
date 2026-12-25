@@ -108,7 +108,11 @@ from persona.logging import get_logger
 from persona.sandbox.errors import SandboxError
 from persona.sandbox.result import NetworkPolicy, ResourceLimits
 from persona.skills import count_tokens
-from persona.tools._sandbox import read_nofollow_bytes, resolve_sandbox_path
+from persona.tools._sandbox import (
+    read_nofollow_bytes,
+    require_path_segment,
+    resolve_sandbox_path,
+)
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
@@ -124,6 +128,7 @@ from persona_api.services.background_billing import bill_background_infra, bill_
 from persona_api.services.document_service import (
     DOCUMENT_DIR_NAME,
     DocumentRef,
+    conversation_documents_prefix,
     text_sidecar_bytes,
 )
 from persona_api.services.file_registry import FileRegistrar
@@ -827,8 +832,8 @@ class SandboxFileRenderer:
             # handler schedules the document index, which makes it searchable. (Until
             # then it was a retrieval document nothing ever indexed.)
             workspace_path = (
-                f"{owner_id}/{persona_id}/conversations/{conversation_id}"
-                f"/{DOCUMENT_DIR_NAME}/{persisted_name}"
+                f"{conversation_documents_prefix(owner_id, persona_id, conversation_id)}"
+                f"/{require_path_segment(persisted_name, what='file name')}"
             )
             doc = DocumentRef(
                 doc_ref=doc_ref,
@@ -1021,6 +1026,7 @@ class FileExtractHandler:
             prompt_tokens=totals.prompt_tokens,
             completion_tokens=totals.completion_tokens,
             cost_usd=totals.cost_usd,
+            failed_tries=totals.failed_tries,
             surface="file_extract",
             billing_key=billing_key,
             cost_source=self._cost_source,

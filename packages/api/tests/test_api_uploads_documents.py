@@ -29,6 +29,9 @@ from persona_api.errors import ConversationNotFoundError, PersonaNotFoundError
 from persona_api.services import audit_service, chat_service, persona_service
 from persona_api.services.document_parsing import ThreadDocumentParser
 
+#: The persona the stubbed lookup shows the caller (minted id format).
+_PID = "persona_a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+
 if TYPE_CHECKING:
     from persona.schema.chunks import PersonaChunk
 
@@ -62,7 +65,13 @@ class _InMemoryBackend:
     ) -> list[PersonaChunk]:
         return list(self.store.get((persona_id, store_kind), []))[:top_k]
 
-    def get_all(self, *, persona_id: str, store_kind: str) -> list[PersonaChunk]:
+    def get_all(
+        self,
+        *,
+        persona_id: str,
+        store_kind: str,
+        include_embeddings: bool = True,  # noqa: ARG002 - R9-208, a fake holds no vectors
+    ) -> list[PersonaChunk]:
         return list(self.store.get((persona_id, store_kind), []))
 
     def delete_persona(self, persona_id: str, store_kind: str) -> None:
@@ -114,7 +123,7 @@ def client(
 
     # Mock persona pre-flight (Spec 13's _ensure_persona_visible path).
     def _fake_get_persona(*, rls_engine: Any, persona_id: str) -> dict[str, Any]:  # noqa: ANN401, ARG001
-        if persona_id in ("astrid", "other_persona"):
+        if persona_id in (_PID, "persona_0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"):
             return {"id": persona_id, "owner_id": "u1", "yaml": ""}
         raise PersonaNotFoundError("persona not found", context={"persona_id": persona_id})
 
@@ -126,7 +135,7 @@ def client(
             return {
                 "id": "conv_u1",
                 "owner_id": "u1",
-                "persona_id": "astrid",
+                "persona_id": _PID,
                 "title": "test",
                 "messages": [],
                 "created_at": None,
@@ -166,7 +175,7 @@ class TestDocumentMIMEDispatch:
 
     def test_txt_upload_routes_to_document_service(self, client: TestClient) -> None:
         resp = client.post(
-            "/v1/personas/astrid/uploads",
+            f"/v1/personas/{_PID}/uploads",
             headers=_auth(),
             files={
                 "file": ("memo.txt", b"The lease runs for twelve months.", "text/plain"),
@@ -183,7 +192,7 @@ class TestDocumentMIMEDispatch:
 
     def test_csv_upload_routes_to_document_service(self, client: TestClient) -> None:
         resp = client.post(
-            "/v1/personas/astrid/uploads",
+            f"/v1/personas/{_PID}/uploads",
             headers=_auth(),
             files={
                 "file": ("data.csv", b"a,b\n1,2\n3,4\n", "text/csv"),
@@ -195,7 +204,7 @@ class TestDocumentMIMEDispatch:
 
     def test_markdown_upload_routes_to_document_service(self, client: TestClient) -> None:
         resp = client.post(
-            "/v1/personas/astrid/uploads",
+            f"/v1/personas/{_PID}/uploads",
             headers=_auth(),
             files={
                 "file": ("notes.md", b"# Heading\n\nBody.", "text/markdown"),
@@ -217,7 +226,7 @@ class TestDocumentMIMEDispatch:
         ).resolve()
         pdf_bytes = pdf_path.read_bytes()
         resp = client.post(
-            "/v1/personas/astrid/uploads",
+            f"/v1/personas/{_PID}/uploads",
             headers=_auth(),
             files={"file": ("tenancy.pdf", pdf_bytes, "application/pdf")},
             data={"conversation_id": "conv_u1"},
@@ -231,7 +240,7 @@ class TestConversationIdRequired:
 
     def test_document_without_conversation_id_returns_422(self, client: TestClient) -> None:
         resp = client.post(
-            "/v1/personas/astrid/uploads",
+            f"/v1/personas/{_PID}/uploads",
             headers=_auth(),
             files={"file": ("memo.txt", b"hi", "text/plain")},
             # NO conversation_id form field
@@ -242,7 +251,7 @@ class TestConversationIdRequired:
 
     def test_document_with_empty_conversation_id_returns_422(self, client: TestClient) -> None:
         resp = client.post(
-            "/v1/personas/astrid/uploads",
+            f"/v1/personas/{_PID}/uploads",
             headers=_auth(),
             files={"file": ("memo.txt", b"hi", "text/plain")},
             data={"conversation_id": "   "},
@@ -254,7 +263,7 @@ class TestConversationIdRequired:
 class TestUnsupportedMediaType:
     def test_unknown_extension_returns_415(self, client: TestClient) -> None:
         resp = client.post(
-            "/v1/personas/astrid/uploads",
+            f"/v1/personas/{_PID}/uploads",
             headers=_auth(),
             files={
                 "file": ("archive.rar", b"junk-bytes", "application/x-rar"),
@@ -265,7 +274,7 @@ class TestUnsupportedMediaType:
 
     def test_no_extension_no_content_type_returns_415(self, client: TestClient) -> None:
         resp = client.post(
-            "/v1/personas/astrid/uploads",
+            f"/v1/personas/{_PID}/uploads",
             headers=_auth(),
             files={
                 "file": ("noext", b"some bytes", "application/octet-stream"),
@@ -278,7 +287,7 @@ class TestUnsupportedMediaType:
 class TestCrossTenantConversation:
     def test_unknown_conversation_returns_404(self, client: TestClient) -> None:
         resp = client.post(
-            "/v1/personas/astrid/uploads",
+            f"/v1/personas/{_PID}/uploads",
             headers=_auth(),
             files={"file": ("memo.txt", b"hi", "text/plain")},
             data={"conversation_id": "conv_OTHER_TENANT"},
@@ -289,7 +298,7 @@ class TestCrossTenantConversation:
 class TestCorruptDocument:
     def test_empty_bytes_returns_422_corrupt(self, client: TestClient) -> None:
         resp = client.post(
-            "/v1/personas/astrid/uploads",
+            f"/v1/personas/{_PID}/uploads",
             headers=_auth(),
             files={
                 "file": ("empty.txt", b"   \n\n  \n", "text/plain"),
@@ -318,7 +327,7 @@ class TestVisionHandoffPath:
         ).resolve()
         scanned_bytes = scanned_path.read_bytes()
         resp = client.post(
-            "/v1/personas/astrid/uploads",
+            f"/v1/personas/{_PID}/uploads",
             headers=_auth(),
             files={"file": ("scan.pdf", scanned_bytes, "application/pdf")},
             data={"conversation_id": "conv_u1"},
@@ -336,7 +345,7 @@ class TestVisionHandoffPath:
 class TestAuthRequired:
     def test_unauthenticated_returns_401(self, client: TestClient) -> None:
         resp = client.post(
-            "/v1/personas/astrid/uploads",
+            f"/v1/personas/{_PID}/uploads",
             files={"file": ("memo.txt", b"hi", "text/plain")},
             data={"conversation_id": "conv_u1"},
         )
@@ -432,7 +441,7 @@ class TestDocumentByteCap:
 
         body = b"a" * MAX_DOCUMENT_BYTES
         resp = client.post(
-            "/v1/personas/astrid/uploads",
+            f"/v1/personas/{_PID}/uploads",
             headers=_auth(),
             files={"file": ("big.txt", body, "text/plain")},
             data={"conversation_id": "conv_u1"},
@@ -448,7 +457,7 @@ class TestDocumentByteCap:
 
         root = _isolated_storage(client, tmp_path / "store")
         resp = client.post(
-            "/v1/personas/astrid/uploads",
+            f"/v1/personas/{_PID}/uploads",
             headers=_auth(),
             files={"file": ("big.txt", b"a" * (MAX_DOCUMENT_BYTES + 1), "text/plain")},
             data={"conversation_id": "conv_u1"},
@@ -475,7 +484,7 @@ class TestDocumentByteCap:
         # body is accepted and it is the route's bounded read that is being proven.
         sent = MAX_DOCUMENT_BYTES + 32 * 1024
         resp = client.post(
-            "/v1/personas/astrid/uploads",
+            f"/v1/personas/{_PID}/uploads",
             headers=_auth(),
             files={"file": ("big.txt", b"a" * sent, "text/plain")},
             data={"conversation_id": "conv_u1"},
@@ -514,7 +523,7 @@ class TestOneAnswerForTooLarge:
             else uploads.MAX_UPLOAD_BODY_BYTES + 1
         )
         resp = client.post(
-            "/v1/personas/astrid/uploads",
+            f"/v1/personas/{_PID}/uploads",
             headers=_auth(),
             files={"file": (name, b"\x89PNG\r\n\x1a\n" + b"\x00" * (size - 8), media_type)},
             data=data,
@@ -557,7 +566,7 @@ class TestUploadRequestBodyLimit:
         monkeypatch.setattr(uploads, "_counting_receive", _spy)
         body = b"a" * (uploads.MAX_UPLOAD_BODY_BYTES + 1)
         resp = client.post(
-            "/v1/personas/astrid/uploads",
+            f"/v1/personas/{_PID}/uploads",
             headers=_auth(),
             files={"file": ("big.txt", body, "text/plain")},
             data={"conversation_id": "conv_u1"},
@@ -583,7 +592,7 @@ class TestUploadRequestBodyLimit:
         body = head + b"a" * filler + tail
         assert len(body) == uploads.MAX_UPLOAD_BODY_BYTES
         resp = client.post(
-            "/v1/personas/astrid/uploads",
+            f"/v1/personas/{_PID}/uploads",
             headers={**_auth(), "content-type": f"multipart/form-data; boundary={boundary}"},
             content=body,
         )
@@ -593,7 +602,7 @@ class TestUploadRequestBodyLimit:
 
     def test_a_second_file_part_is_refused(self, client: TestClient) -> None:
         resp = client.post(
-            "/v1/personas/astrid/uploads",
+            f"/v1/personas/{_PID}/uploads",
             headers=_auth(),
             files=[
                 ("file", ("a.txt", b"one", "text/plain")),
@@ -642,8 +651,8 @@ class TestUploadRequestBodyLimit:
             "http_version": "1.1",
             "method": "POST",
             "scheme": "http",
-            "path": "/v1/personas/astrid/uploads",
-            "raw_path": b"/v1/personas/astrid/uploads",
+            "path": f"/v1/personas/{_PID}/uploads",
+            "raw_path": f"/v1/personas/{_PID}/uploads".encode(),
             "query_string": b"",
             "root_path": "",
             "headers": [
@@ -812,7 +821,7 @@ class TestMissingParserLibrary:
         monkeypatch.setitem(sys.modules, library, None)
 
         resp = client.post(
-            "/v1/personas/astrid/uploads",
+            f"/v1/personas/{_PID}/uploads",
             headers=_auth(),
             files={"file": (filename, body, media_type)},
             data={"conversation_id": "conv_u1"},
@@ -831,7 +840,7 @@ class TestMissingParserLibrary:
     ) -> None:
         """Precondition for the test above: the 503 is the library, not the file."""
         resp = client.post(
-            "/v1/personas/astrid/uploads",
+            f"/v1/personas/{_PID}/uploads",
             headers=_auth(),
             files={"file": (f"doc.{fmt}", _office_bytes(fmt), "application/octet-stream")},
             data={"conversation_id": "conv_u1"},
@@ -870,7 +879,7 @@ class TestHostileArchiveUpload:
 
         root = _isolated_storage(client, tmp_path / "store")
         resp = client.post(
-            "/v1/personas/astrid/uploads",
+            f"/v1/personas/{_PID}/uploads",
             headers=_auth(),
             files={"file": ("lease.docx", bytes(raw), "application/octet-stream")},
             data={"conversation_id": "conv_u1"},
@@ -909,7 +918,7 @@ class TestDocumentParseRunsOffTheEventLoop:
 
         monkeypatch.setattr(document_service, "upload", _recording_upload)
         resp = client.post(
-            "/v1/personas/astrid/uploads",
+            f"/v1/personas/{_PID}/uploads",
             headers=_auth(),
             files={"file": ("memo.txt", b"The lease runs for twelve months.", "text/plain")},
             data={"conversation_id": "conv_u1"},
@@ -954,7 +963,7 @@ class TestDocumentParseRunsOffTheEventLoop:
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
             request = asyncio.create_task(
                 http.post(
-                    "/v1/personas/astrid/uploads",
+                    f"/v1/personas/{_PID}/uploads",
                     headers=_auth(),
                     files={"file": ("memo.txt", b"The lease runs twelve months.", "text/plain")},
                     data={"conversation_id": "conv_u1"},
@@ -1005,7 +1014,7 @@ class TestAbandonedUploadIsStoredAndAudited:
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
             request = asyncio.create_task(
                 http.post(
-                    "/v1/personas/astrid/uploads",
+                    f"/v1/personas/{_PID}/uploads",
                     headers=_auth(),
                     files={"file": ("memo.txt", b"The lease runs twelve months.", "text/plain")},
                     data={"conversation_id": "conv_u1"},
@@ -1040,7 +1049,7 @@ class TestReparseGoesThroughTheParserPort:
 
         root = _isolated_storage(client, tmp_path / "store")
         resp = client.post(
-            "/v1/personas/astrid/uploads",
+            f"/v1/personas/{_PID}/uploads",
             headers=_auth(),
             files={"file": ("memo.txt", b"The lease runs for twelve months.", "text/plain")},
             data={"conversation_id": "conv_u1"},
@@ -1075,7 +1084,7 @@ class TestReparseGoesThroughTheParserPort:
             document_service.get_document_text(
                 file_storage=LocalFileStorage(root),
                 owner_id="u1",
-                persona_id="astrid",
+                persona_id=_PID,
                 conversation_id="conv_u1",
                 ref=_legacy_ref(root, doc_ref),
                 parser=_RecordingParser(),
@@ -1122,7 +1131,7 @@ class TestUploadsThroughTheWorkerPool:
         root = _isolated_storage(client, tmp_path / "store")
         try:
             resp = client.post(
-                "/v1/personas/astrid/uploads",
+                f"/v1/personas/{_PID}/uploads",
                 headers=_auth(),
                 files={"file": ("report.pdf", self._bomb(tmp_path), "application/pdf")},
                 data={"conversation_id": "conv_u1"},
@@ -1140,14 +1149,14 @@ class TestUploadsThroughTheWorkerPool:
             # The next upload works (another user's); the hostile file's owner is cooling
             # down for a minute (F2) and is told when to come back.
             again = client.post(
-                "/v1/personas/astrid/uploads",
+                f"/v1/personas/{_PID}/uploads",
                 headers={"Authorization": "Bearer u2"},
                 files={"file": ("memo.txt", b"The lease runs twelve months.", "text/plain")},
                 data={"conversation_id": "conv_u1"},
             )
             assert again.status_code == 201, again.text
             cooling = client.post(
-                "/v1/personas/astrid/uploads",
+                f"/v1/personas/{_PID}/uploads",
                 headers=_auth(),
                 files={"file": ("memo.txt", b"The lease runs twelve months.", "text/plain")},
                 data={"conversation_id": "conv_u1"},
@@ -1171,7 +1180,7 @@ class TestUploadsThroughTheWorkerPool:
         bomb = text_bomb_pdf(tmp_path / "textbomb_60p_1MB.pdf").read_bytes()
         try:
             resp = client.post(
-                "/v1/personas/astrid/uploads",
+                f"/v1/personas/{_PID}/uploads",
                 headers=_auth(),
                 files={"file": ("report.pdf", bomb, "application/pdf")},
                 data={"conversation_id": "conv_u1"},
@@ -1189,7 +1198,7 @@ class TestUploadsThroughTheWorkerPool:
         index_document(
             file_storage=client.app.state.file_storage,  # type: ignore[attr-defined]
             owner_id="u1",
-            persona_id="astrid",
+            persona_id=_PID,
             conversation_id="conv_u1",
             doc_ref=body["doc_ref"],
             document_store=document_store,
@@ -1210,7 +1219,7 @@ class TestUploadsThroughTheWorkerPool:
         root = _isolated_storage(client, tmp_path / "store")
         try:
             resp = client.post(
-                "/v1/personas/astrid/uploads",
+                f"/v1/personas/{_PID}/uploads",
                 headers=_auth(),
                 files={"file": ("scan.pdf", b"page:symlink", "application/pdf")},
                 data={"conversation_id": "conv_u1"},
@@ -1239,7 +1248,7 @@ class TestUploadsThroughTheWorkerPool:
 
                 def post(user: str, name: str, body: bytes, kind: str) -> Any:  # noqa: ANN401
                     return http.post(
-                        "/v1/personas/astrid/uploads",
+                        f"/v1/personas/{_PID}/uploads",
                         headers={"Authorization": f"Bearer {user}"},
                         files={"file": (name, body, kind)},
                         data={"conversation_id": "conv_u1"},
@@ -1292,7 +1301,7 @@ class TestTheUploadSlotCoversStoreAndIngest:
 
             def post(name: str) -> Any:  # noqa: ANN401
                 return http.post(
-                    "/v1/personas/astrid/uploads",
+                    f"/v1/personas/{_PID}/uploads",
                     headers=_auth(),
                     files={"file": (name, b"The lease runs twelve months.", "text/plain")},
                     data={"conversation_id": "conv_u1"},
@@ -1355,7 +1364,7 @@ class TestTheUploadSchedulesTheIndex:
         scheduler = _RecordingIndexScheduler()
         client.app.state.document_index_scheduler = scheduler  # type: ignore[attr-defined]
         resp = client.post(
-            "/v1/personas/astrid/uploads",
+            f"/v1/personas/{_PID}/uploads",
             headers=_auth(),
             files={"file": ("long.txt", ("Paragraph. " * 600).encode(), "text/plain")},
             data={"conversation_id": "conv_u1"},
@@ -1370,7 +1379,7 @@ class TestTheUploadSchedulesTheIndex:
         assert scheduler.scheduled == [
             {
                 "owner_id": "u1",
-                "persona_id": "astrid",
+                "persona_id": _PID,
                 "conversation_id": "conv_u1",
                 "doc_ref": body["doc_ref"],
             }
@@ -1381,7 +1390,7 @@ class TestTheUploadSchedulesTheIndex:
         scheduler = _RecordingIndexScheduler()
         client.app.state.document_index_scheduler = scheduler  # type: ignore[attr-defined]
         resp = client.post(
-            "/v1/personas/astrid/uploads",
+            f"/v1/personas/{_PID}/uploads",
             headers=_auth(),
             files={"file": ("memo.txt", b"The lease runs twelve months.", "text/plain")},
             data={"conversation_id": "conv_u1"},
@@ -1401,7 +1410,7 @@ class TestTheUploadSchedulesTheIndex:
 
         client.app.state.document_index_scheduler = _Broken()  # type: ignore[attr-defined]
         resp = client.post(
-            "/v1/personas/astrid/uploads",
+            f"/v1/personas/{_PID}/uploads",
             headers=_auth(),
             files={"file": ("long.txt", ("Paragraph. " * 600).encode(), "text/plain")},
             data={"conversation_id": "conv_u1"},
@@ -1418,7 +1427,7 @@ class TestTheUploadSchedulesTheIndex:
         client.app.state.document_index_scheduler = scheduler  # type: ignore[attr-defined]
         storage = _isolated_storage(client, workspace_root / "isolated")
         resp = client.post(
-            "/v1/personas/astrid/uploads",
+            f"/v1/personas/{_PID}/uploads",
             headers=_auth(),
             files={"file": ("long.txt", ("Paragraph. " * 600).encode(), "text/plain")},
             data={"conversation_id": "conv_u1"},
@@ -1434,7 +1443,7 @@ class TestTheUploadSchedulesTheIndex:
         scheduler = _RecordingIndexScheduler(full=True)
         client.app.state.document_index_scheduler = scheduler  # type: ignore[attr-defined]
         resp = client.post(
-            "/v1/personas/astrid/uploads",
+            f"/v1/personas/{_PID}/uploads",
             headers=_auth(),
             files={"file": ("memo.txt", b"The lease runs twelve months.", "text/plain")},
             data={"conversation_id": "conv_u1"},
@@ -1452,7 +1461,7 @@ class TestTheUploadSchedulesTheIndex:
     ) -> None:
         monkeypatch.setenv("PERSONA_DOC_INJECT_THRESHOLD", "100")
         client.post(
-            "/v1/personas/astrid/uploads",
+            f"/v1/personas/{_PID}/uploads",
             headers=_auth(),
             files={"file": ("long.txt", ("Paragraph. " * 600).encode(), "text/plain")},
             data={"conversation_id": "conv_u1"},
@@ -1499,8 +1508,8 @@ async def _asgi_upload(
         "http_version": "1.1",
         "method": "POST",
         "scheme": "http",
-        "path": "/v1/personas/astrid/uploads",
-        "raw_path": b"/v1/personas/astrid/uploads",
+        "path": f"/v1/personas/{_PID}/uploads",
+        "raw_path": f"/v1/personas/{_PID}/uploads".encode(),
         "query_string": b"",
         "root_path": "",
         "headers": [
@@ -1673,7 +1682,7 @@ class TestACancelledUploadIsNotTheOwnersFault:
             async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
                 upload = asyncio.create_task(
                     http.post(
-                        "/v1/personas/astrid/uploads",
+                        f"/v1/personas/{_PID}/uploads",
                         headers=_auth(),
                         files={"file": ("scan.txt", b"render_after:1.0", "text/plain")},
                         data={"conversation_id": "conv_u1"},
@@ -1691,7 +1700,7 @@ class TestACancelledUploadIsNotTheOwnersFault:
                 assert not admission.is_suspect("u1")
                 admission.check("u1")  # no cooldown
                 again = await http.post(
-                    "/v1/personas/astrid/uploads",
+                    f"/v1/personas/{_PID}/uploads",
                     headers=_auth(),
                     files={"file": ("memo.txt", b"echo", "text/plain")},
                     data={"conversation_id": "conv_u1"},

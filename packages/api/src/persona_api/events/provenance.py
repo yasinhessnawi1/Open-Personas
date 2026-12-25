@@ -30,10 +30,13 @@ from __future__ import annotations
 from typing import Final
 
 __all__ = [
+    "CANDIDATE_INITIATIVE_OFF_METADATA_KEYS",
     "CANDIDATE_WELLBEING_DROPPED_METADATA_KEYS",
     "DEPTH_EXCEEDED_METADATA_KEYS",
     "EVENT_FIRE_IDENTITY_FIELDS",
     "EVENT_TRIGGER_AUDIT_ACTIONS",
+    "EVENT_TRIGGER_CANDIDATE_DIAL_OFF_DROPPED",
+    "EVENT_TRIGGER_CANDIDATE_PAUSED_DROPPED",
     "EVENT_TRIGGER_CANDIDATE_WELLBEING_DROPPED",
     "EVENT_TRIGGER_DEPTH_EXCEEDED",
     "EVENT_TRIGGER_FIRED",
@@ -61,6 +64,13 @@ EVENT_TRIGGER_STORM_DROPPED: Final = "event_trigger.storm_dropped"
 #: A door-b candidate was dropped because its grounding is a wellbeing-gated subject (criterion 8,
 #: the handler seam). ``target`` = trigger id.
 EVENT_TRIGGER_CANDIDATE_WELLBEING_DROPPED: Final = "event_trigger.candidate_wellbeing_dropped"
+#: A door-b candidate job was dropped before any model call because the owner had paused autonomy
+#: (A6-D-8), checked when the job RUNS, so a job queued before the pause stops too (R9-317).
+#: ``target`` = trigger id.
+EVENT_TRIGGER_CANDIDATE_PAUSED_DROPPED: Final = "event_trigger.candidate_paused_dropped"
+#: A door-b candidate job was dropped before any model call because the persona's initiative dial
+#: is OFF (R9-317; the scan's own gate). ``target`` = trigger id.
+EVENT_TRIGGER_CANDIDATE_DIAL_OFF_DROPPED: Final = "event_trigger.candidate_dial_off_dropped"
 
 # Sibling forensic actions — part of the closed vocabulary, not primary A6 render rows.
 #: A distinct-trigger cycle hit ``max_chain_depth`` (the belt-and-braces loop backstop).
@@ -78,6 +88,8 @@ EVENT_TRIGGER_AUDIT_ACTIONS: Final[frozenset[str]] = frozenset(
         EVENT_TRIGGER_LOOP_REFUSED,
         EVENT_TRIGGER_STORM_DROPPED,
         EVENT_TRIGGER_CANDIDATE_WELLBEING_DROPPED,
+        EVENT_TRIGGER_CANDIDATE_PAUSED_DROPPED,
+        EVENT_TRIGGER_CANDIDATE_DIAL_OFF_DROPPED,
         EVENT_TRIGGER_DEPTH_EXCEEDED,
         EVENT_TRIGGER_TASK_MISSING,
         EVENT_TRIGGER_UNGROUNDABLE,
@@ -97,6 +109,11 @@ STORM_DROPPED_METADATA_KEYS: Final[frozenset[str]] = frozenset({"reason", "coale
 #: ``event_trigger.candidate_wellbeing_dropped`` — ``grounding`` is ``{kind}/{ref}``.
 CANDIDATE_WELLBEING_DROPPED_METADATA_KEYS: Final[frozenset[str]] = frozenset(
     {"event_id", "grounding"}
+)
+#: ``event_trigger.candidate_paused_dropped`` and ``event_trigger.candidate_dial_off_dropped``,
+#: one schema for both (R9-317).
+CANDIDATE_INITIATIVE_OFF_METADATA_KEYS: Final[frozenset[str]] = frozenset(
+    {"event_id", "persona_id"}
 )
 #: ``event_trigger.depth_exceeded`` — ``depth`` is the chain length at refusal.
 DEPTH_EXCEEDED_METADATA_KEYS: Final[frozenset[str]] = frozenset({"event_id", "depth"})

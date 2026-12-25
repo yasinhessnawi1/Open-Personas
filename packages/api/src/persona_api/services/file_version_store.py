@@ -2,7 +2,7 @@
 
 :class:`PostgresFileVersionStore` is the api's ``persona.files.ports.FileVersionStore``,
 on the owner-scoped engine (the ``PostgresSkillConsentStore`` precedent). It runs on
-Postgres in the hosted product, under RLS (migration 061), and on the community SQLite
+Postgres in the hosted product, under RLS (migration 076), and on the community SQLite
 engine (ruling A, 2026-10-22), where every query's own ``owner_id`` predicate does the
 scoping. Every query carries that predicate on Postgres too, beside RLS.
 

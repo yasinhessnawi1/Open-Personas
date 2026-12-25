@@ -206,6 +206,8 @@ class OpenAIImageBackend:
             api_key=config.api_key.get_secret_value(),
             base_url=self._base_url,
             timeout=self._timeout,
+            # D-20-10 (R9-336): SDK retries OFF; the image chain decides retries.
+            max_retries=0,
         )
 
         _LOG.debug(

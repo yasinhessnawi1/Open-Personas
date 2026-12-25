@@ -18,7 +18,9 @@ import subprocess  # noqa: S404 — git clone of operator/curated repos; offline
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from persona.child_env import git_env
 from persona.logging import get_logger
+from persona.skills.skill_mirror import load_skill_mirror
 from persona.skills.skill_mirror_reconcile import SkillMirrorSyncResult, reconcile_skill_mirror
 from persona.skills.sources.anthropic import ingest_anthropic_skills
 from persona.skills.sources.github import ingest_github_skills
@@ -26,7 +28,7 @@ from persona.skills.sources.normalize import normalize_skill_into_mirror
 from persona.skills.sources.openclaw import ingest_openclaw_skills
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Collection, Sequence
     from pathlib import Path
 
     from persona.schema.skills import SkillSpec
@@ -127,7 +129,9 @@ def build_curated_source_specs(
     return out
 
 
-def materialize_skill_mirror(specs: Sequence[SkillSpec], mirror_root: Path) -> None:
+def materialize_skill_mirror(
+    specs: Sequence[SkillSpec], mirror_root: Path, *, previous: Collection[str]
+) -> None:
     """Materialize the normalized skill trees into the mirror dir + clean removed ones (D2).
 
     For each spec, :func:`~persona.skills.sources.normalize.normalize_skill_into_mirror`
@@ -136,16 +140,32 @@ def materialize_skill_mirror(specs: Sequence[SkillSpec], mirror_root: Path) -> N
     directories no longer in ``specs`` are removed — a removed skill's tree degrades gracefully
     (it does not linger as a stale, orphaned dir).
 
+    ``previous`` names the skills of the last snapshot. Only their folders are removed: anything
+    else beside the snapshot is somebody else's data. A skill named like a folder that holds no
+    ``SKILL.md`` stops the sync before anything is written.
+
     The source directory for each spec is ``spec.path`` (the fetched checkout dir, still intact
     during the sync — before the snapshot rebases the path to the mirror).
+
+    Raises:
+        ValueError: a skill's name belongs to a folder the mirror did not make.
     """
     keep = {spec.name for spec in specs}
+    for name in sorted(keep):
+        taken = mirror_root / name
+        if taken.is_dir() and any(taken.iterdir()) and not _is_skill_folder(taken):
+            msg = f"the skill mirror folder already holds {name!r}, which is not a skill"
+            raise ValueError(msg)
     for spec in specs:
         normalize_skill_into_mirror(spec.path, mirror_root / spec.name)
     if mirror_root.is_dir():
         for child in mirror_root.iterdir():
-            if child.is_dir() and child.name not in keep:
+            if child.name in previous and child.name not in keep and _is_skill_folder(child):
                 shutil.rmtree(child, ignore_errors=True)
+
+
+def _is_skill_folder(path: Path) -> bool:
+    return (path / "SKILL.md").is_file()
 
 
 def sync_skill_mirror(
@@ -164,7 +184,8 @@ def sync_skill_mirror(
     repos alongside the curated sources — additive composition, same as Anthropic/OpenClaw.
     """
     new_specs = build_curated_source_specs(anthropic=anthropic, openclaw=openclaw, github=github)
-    materialize_skill_mirror(new_specs, mirror_path.parent)
+    previous = {spec.name for spec in load_skill_mirror(mirror_path)}
+    materialize_skill_mirror(new_specs, mirror_path.parent, previous=previous)
     return reconcile_skill_mirror(new_specs, mirror_path=mirror_path)
 
 
@@ -187,11 +208,14 @@ def clone_at_ref(repo_url: str, ref: str | None, dest: Path) -> SourceCheckout:
         _log.warning(
             "git not on PATH — skill source sync cannot clone; keeping the last-good skill mirror"
         )
+    # R9-258: one scrubbed env for every git call, never the api's DSNs, keys or tokens.
+    env = git_env()
     subprocess.run(  # noqa: S603 — fixed argv, no shell; repo is a constant/operator arg
         ["git", "clone", "--depth", "1", repo_url, str(dest)],  # noqa: S607 — git on PATH by design
         check=True,
         capture_output=True,
         text=True,
+        env=env,
     )
     if ref is not None:
         subprocess.run(  # noqa: S603
@@ -199,17 +223,20 @@ def clone_at_ref(repo_url: str, ref: str | None, dest: Path) -> SourceCheckout:
             check=True,
             capture_output=True,
             text=True,
+            env=env,
         )
         subprocess.run(  # noqa: S603
             ["git", "-C", str(dest), "checkout", ref],  # noqa: S607
             check=True,
             capture_output=True,
             text=True,
+            env=env,
         )
     commit = subprocess.run(  # noqa: S603
         ["git", "-C", str(dest), "rev-parse", "HEAD"],  # noqa: S607
         check=True,
         capture_output=True,
         text=True,
+        env=env,
     ).stdout.strip()
     return SourceCheckout(root=dest, repo_url=repo_url, commit=commit)

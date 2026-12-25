@@ -78,7 +78,13 @@ class _InMemoryBackend:
             result.append(chunk.model_copy(update={"distance": 0.1 * (i + 1)}))
         return result
 
-    def get_all(self, *, persona_id: str, store_kind: str) -> list[PersonaChunk]:
+    def get_all(
+        self,
+        *,
+        persona_id: str,
+        store_kind: str,
+        include_embeddings: bool = True,  # noqa: ARG002 - R9-208, a fake holds no vectors
+    ) -> list[PersonaChunk]:
         self.call_log.append(("get_all", persona_id, store_kind))
         return list(self.store.get((persona_id, store_kind), []))
 
@@ -92,9 +98,29 @@ class _InMemoryBackend:
             c for c in self.get_all(persona_id=persona_id, store_kind=store_kind) if c.id in wanted
         ]
 
-    def relink(self, *, persona_id: str, store_kind: str, links: dict[str, str | None]) -> None:
+    def relink(
+        self,
+        *,
+        persona_id: str,
+        store_kind: str,
+        links: dict[str, str | None],
+        versions: dict[str, int] | None = None,
+    ) -> None:
         """Spec K13's repair primitive. Documents are unversioned, so this is never used on
         this store; the fake implements it because the ``Backend`` protocol now requires it."""
+
+    def excise_versions(
+        self,
+        *,
+        persona_id: str,
+        store_kind: str,
+        logical_id: str,
+        expected: dict[str, tuple[int, str | None]],
+        doomed_ids: list[str],
+        links: dict[str, str | None],
+        versions: dict[str, int],
+    ) -> None:
+        """R9-209's primitive, here for the same reason as ``relink``."""
 
     def delete_documents(
         self,
@@ -328,6 +354,14 @@ class TestDelete:
         store.delete("conv-never-written")
         store.delete("conv-never-written")  # twice
 
+    def test_delete_says_how_many_chunks_went(self) -> None:
+        backend = _InMemoryBackend()
+        store = DocumentStore(backend=backend)
+        store.write("conv", [_make_chunk("conv", "a.pdf", 0), _make_chunk("conv", "a.pdf", 1)])
+
+        assert store.delete("conv") == 2
+        assert store.delete("conv") == 0
+
 
 class TestDeleteDocument:
     def test_removes_only_target_document(self) -> None:
@@ -389,7 +423,9 @@ class _PrefixBackend(_InMemoryBackend):
         self.prefixes: list[tuple[str, str, str]] = []
         self.reading = True
 
-    def get_all(self, *, persona_id: str, store_kind: str) -> list[PersonaChunk]:
+    def get_all(  # type: ignore[override]
+        self, *, persona_id: str, store_kind: str, **_: object
+    ) -> list[PersonaChunk]:
         if not self.reading:
             msg = "the delete read every chunk of the conversation"
             raise AssertionError(msg)

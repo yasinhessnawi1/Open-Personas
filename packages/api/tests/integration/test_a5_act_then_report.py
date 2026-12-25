@@ -134,7 +134,9 @@ def _seed(migrated_engine: Engine) -> None:
             ),
             {"p": _PERSONA, "u": _OWNER},
         )
-    PostgresGraphBackend(engine=migrated_engine).insert_node_if_absent(
+    PostgresGraphBackend(
+        engine=migrated_engine, persona_guard=False, node_releaser=None
+    ).insert_node_if_absent(
         _OWNER,
         ConceptNode(
             id=_NODE,
@@ -166,7 +168,7 @@ def _candidate() -> InitiativeCandidate:
         source=CandidateSource.SCAN,
         owner_id=_OWNER,
         persona_id=_PERSONA,
-        prompt_version="a5-scan-v1",
+        prompt_version="a5-scan-v12",
         scanned_at=_NOW,
     )
 
@@ -175,7 +177,11 @@ def _pipeline(
     app_engine: Engine, executor: InitiativeDeliveryExecutor | None
 ) -> InitiativePipeline:
     graph_store = build_graph_store(
-        engine=app_engine, embedder=_Emb(), audit_logger=MemoryAuditLogger()
+        engine=app_engine,
+        embedder=_Emb(),
+        audit_logger=MemoryAuditLogger(),
+        persona_guard=False,
+        node_releaser=None,
     )
     return InitiativePipeline(
         grounding=GroundingChecker(
@@ -184,7 +190,7 @@ def _pipeline(
             ),
             backend=_VerbatimYesJudge(),  # type: ignore[arg-type]
         ),
-        wellbeing=ApiWellbeingSubjectCheck(graph_store),
+        wellbeing=ApiWellbeingSubjectCheck(graph_store, app_engine),
         declines=DeclineStore(app_engine),
         ledger=LedgerAdapter(InitiativeLedger(app_engine)),
         users=ApiUserContextReader(app_engine, default_timezone="Europe/Oslo"),

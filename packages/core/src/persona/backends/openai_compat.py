@@ -120,13 +120,29 @@ _NATIVE_TOOLS_CAPABILITY: dict[str, frozenset[str] | Literal["all"]] = {
             "nvidia/nemotron-3-ultra-550b-a55b",
         }
     ),
-    # Spec 22 D-22-10f: the OpenRouter row ships EMPTY. OpenRouter model
-    # strings are full slugs (``anthropic/claude-3.5-sonnet:free``); this row
-    # is a pure positive-override hook for operators (an exact-slug entry
-    # forces tools=True). Routine capability comes from catalog metadata
-    # (tier 2, layered by T10/T11) or underlying-model inference (tier 3,
-    # below) — never from pre-seeded entries here that would go stale.
-    "openrouter": frozenset(),
+    # Spec 22 D-22-10f: exact-slug entries that force tools=True. OpenRouter model
+    # strings are full slugs (``anthropic/claude-3.5-sonnet:free``). Everything absent
+    # goes through underlying-model inference (tier 3, below), which answers False for
+    # every ``:free`` slug and every author without a row. R9-386: that sent the free
+    # plan's tool calls down the text shim, so these are listed. Each did a full round
+    # trip (call, result, answer) three times out of three on 2026-12-24; add one only
+    # after the same test.
+    "openrouter": frozenset(
+        {
+            "nvidia/nemotron-3.5-super-vl:free",
+            "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+            "nvidia/nemotron-3.5-lightning:free",
+            # Picks a random free model, and only one that takes tools when tools are sent.
+            "openrouter/free",
+            # R9-389: the paid plans' models, same test (streamed) on 2026-12-24. Not listed
+            # yet: ``google/gemini-2.5-flash-lite``, two passes and then rate limited.
+            "z-ai/glm-5.3",
+            "z-ai/glm-5.3-flash",
+            "deepseek/deepseek-v4-pro-0813",
+            "deepseek/deepseek-v4-flash-0731",
+            "qwen/qwen3-30b-a3b-instruct-2507",
+        }
+    ),
     # Cloudflare Workers AI: the OpenAI-compatible endpoint emits native
     # ``tool_calls`` (verified live against ``@cf/zai-org/glm-5.2``). Model ids
     # keep their ``@cf/<vendor>/<model>`` slash-format verbatim; only the
@@ -342,6 +358,99 @@ def _extract_retry_after_s(headers: Any) -> str | None:  # noqa: ANN401 — SDK 
     return str(value)
 
 
+#: The OpenAI error ``code`` / ``type`` of a 429 that means the account is out of quota.
+_INSUFFICIENT_QUOTA = "insufficient_quota"
+
+
+def _should_retry_hint(exc: BaseException) -> dict[str, str]:
+    """The provider's ``x-should-retry`` verdict on a failed call, as error context.
+
+    The SDKs obeyed this header when they retried on their own: ``true`` retried any
+    status, ``false`` retried none. With their retries off (R9-336) the model chain
+    reads it from ``context["should_retry"]`` instead. Empty when the response
+    carried no such header (or there was no response at all).
+    """
+    headers = getattr(getattr(exc, "response", None), "headers", None)
+    if headers is None or not hasattr(headers, "get"):
+        return {}
+    try:
+        value = headers.get("x-should-retry")
+    except (AttributeError, TypeError):
+        return {}
+    if not isinstance(value, str) or value.strip().lower() not in {"true", "false"}:
+        return {}
+    return {"should_retry": value.strip().lower()}
+
+
+#: The ``error.message`` OpenRouter puts on an error of the UPSTREAM provider it routed to
+#: (R9-381). The upstream's own body rides in ``error.metadata.raw`` and its name in
+#: ``error.metadata.provider_name``.
+_OPENROUTER_UPSTREAM_MESSAGE: Final[str] = "Provider returned error"
+
+#: The most of the upstream's decoded message carried in the error context (R9-381). Enough
+#: for any marker the chain matches; it keeps a huge echoed body out of the context.
+_UPSTREAM_MESSAGE_MAX_CHARS: Final[int] = 1000
+
+
+def _decoded_upstream_message(raw: str) -> str:
+    """The upstream's own message from OpenRouter's ``metadata.raw``, decoded (R9-381).
+
+    ``raw`` is the upstream's body as text. When it is JSON, the message is
+    ``error.message``, else ``message``, else ``detail`` (the first that is a string), so
+    the ``type`` field, echoed request fields and the envelope never reach the chain's
+    markers; JSON with none of them gives ``""``. Text that is not JSON is the message.
+    Bounded to :data:`_UPSTREAM_MESSAGE_MAX_CHARS`.
+    """
+    try:
+        decoded: object = json.loads(raw)
+    except ValueError:
+        return raw[:_UPSTREAM_MESSAGE_MAX_CHARS]
+    if not isinstance(decoded, dict):
+        return ""
+    error = decoded.get("error")
+    candidates = (
+        error.get("message") if isinstance(error, dict) else None,
+        decoded.get("message"),
+        decoded.get("detail"),
+    )
+    for candidate in candidates:
+        if isinstance(candidate, str):
+            return candidate[:_UPSTREAM_MESSAGE_MAX_CHARS]
+    return ""
+
+
+def _upstream_provider_hint(exc: BaseException) -> dict[str, str]:
+    """The upstream provider OpenRouter blames for a failed call, as error context.
+
+    OpenRouter reports an error of the provider it routed to as
+    ``{"message": "Provider returned error", "metadata": {"provider_name": ..., "raw":
+    ...}}`` and passes the upstream's status through, so a provider OUTAGE can arrive as a
+    400 that looks like a bad request of ours. The model chain reads
+    ``context["upstream_provider"]`` to tell the two apart, and classifies
+    ``context["upstream_message"]``, the upstream's decoded message (see
+    :func:`_decoded_upstream_message`; left out when empty), never the whole body (R9-381).
+    Empty when the error is not in that shape.
+    """
+    body = getattr(exc, "body", None)
+    if not isinstance(body, dict):
+        return {}
+    error = body.get("error", body)
+    if not isinstance(error, dict) or error.get("message") != _OPENROUTER_UPSTREAM_MESSAGE:
+        return {}
+    metadata = error.get("metadata")
+    if not isinstance(metadata, dict) or "raw" not in metadata:
+        return {}
+    name = metadata.get("provider_name")
+    if not isinstance(name, str) or not name.strip():
+        return {}
+    hint = {"upstream_provider": name.strip()}
+    raw = metadata["raw"]
+    message = _decoded_upstream_message(raw) if isinstance(raw, str) else ""
+    if message:
+        hint["upstream_message"] = message
+    return hint
+
+
 class OpenAICompatibleBackend:
     """Async chat backend for every OpenAI-compatible provider.
 
@@ -411,15 +520,19 @@ class OpenAICompatibleBackend:
         api_key = config.api_key.get_secret_value()
         base_url = config.base_url or DEFAULT_BASE_URLS.get(self._provider)
 
+        # D-20-10 (R9-336): SDK retries OFF. The model chain is the sole retry
+        # decider; the SDK default (2) would turn one member call into up to
+        # three HTTP attempts, overrun the chain's budget and hide a billed
+        # attempt that then failed from the chain and the meter.
         if self._provider == "anthropic":
             self._anthropic = anthropic.AsyncAnthropic(
-                api_key=api_key, base_url=base_url, timeout=self._timeout
+                api_key=api_key, base_url=base_url, timeout=self._timeout, max_retries=0
             )
             self._openai: openai.AsyncOpenAI | None = None
         else:
             self._anthropic = None  # type: ignore[assignment]
             self._openai = openai.AsyncOpenAI(
-                api_key=api_key, base_url=base_url, timeout=self._timeout
+                api_key=api_key, base_url=base_url, timeout=self._timeout, max_retries=0
             )
 
         _LOG.debug(
@@ -987,20 +1100,22 @@ class OpenAICompatibleBackend:
         """Map a provider SDK exception to a domain exception and re-raise."""
         provider = self._provider
         model = self._model
+        # R9-336: the provider's own retry verdict, carried for the chain's classifier.
+        hint = _should_retry_hint(exc)
         # Anthropic SDK
         if isinstance(exc, anthropic.AuthenticationError):
-            raise AuthenticationError(str(exc), context={"provider": provider}) from exc
+            raise AuthenticationError(str(exc), context={"provider": provider, **hint}) from exc
         if isinstance(exc, anthropic.RateLimitError):
             retry_after = _extract_retry_after_s(
                 getattr(getattr(exc, "response", None), "headers", None)
             )
-            ctx: dict[str, str] = {"provider": provider}
+            ctx: dict[str, str] = {"provider": provider, **hint}
             if retry_after is not None:
                 ctx["retry_after_s"] = retry_after
             raise RateLimitError(str(exc), context=ctx) from exc
         if isinstance(exc, anthropic.NotFoundError):
             raise ModelNotFoundError(
-                str(exc), context={"provider": provider, "model": model}
+                str(exc), context={"provider": provider, "model": model, **hint}
             ) from exc
         # R9-073a: a 403 from the Anthropic SDK is account/model entitlement
         # denial (e.g. a model requires a plan this key doesn't have) — the
@@ -1010,25 +1125,29 @@ class OpenAICompatibleBackend:
         # without conflating it with a bad/missing key.
         if isinstance(exc, anthropic.PermissionDeniedError):
             raise ModelUnavailableError(
-                str(exc), context={"provider": provider, "model": model}
+                str(exc), context={"provider": provider, "model": model, **hint}
             ) from exc
         if isinstance(exc, anthropic.APITimeoutError | anthropic.APIConnectionError):
-            raise BackendTimeoutError(str(exc), context={"provider": provider}) from exc
+            raise BackendTimeoutError(str(exc), context={"provider": provider, **hint}) from exc
 
         # OpenAI SDK
         if isinstance(exc, openai.AuthenticationError):
-            raise AuthenticationError(str(exc), context={"provider": provider}) from exc
+            raise AuthenticationError(str(exc), context={"provider": provider, **hint}) from exc
         if isinstance(exc, openai.RateLimitError):
             retry_after = _extract_retry_after_s(
                 getattr(getattr(exc, "response", None), "headers", None)
             )
-            openai_ctx: dict[str, str] = {"provider": provider}
+            openai_ctx: dict[str, str] = {"provider": provider, **hint}
             if retry_after is not None:
                 openai_ctx["retry_after_s"] = retry_after
+            # R9-336: an exhausted quota is not a busy moment. The chain's classifier
+            # keys on this reason to move on rather than retry (D-20-9 row 3).
+            if _INSUFFICIENT_QUOTA in {getattr(exc, "code", None), getattr(exc, "type", None)}:
+                openai_ctx["reason"] = _INSUFFICIENT_QUOTA
             raise RateLimitError(str(exc), context=openai_ctx) from exc
         if isinstance(exc, openai.NotFoundError):
             raise ModelNotFoundError(
-                str(exc), context={"provider": provider, "model": model}
+                str(exc), context={"provider": provider, "model": model, **hint}
             ) from exc
         # R9-073a: production 403 — Cloudflare Workers AI ("Model ... is not
         # available on the Workers Free plan") surfaces through the openai-py
@@ -1036,10 +1155,10 @@ class OpenAICompatibleBackend:
         # Same rationale as the Anthropic branch above: valid key, wrong plan.
         if isinstance(exc, openai.PermissionDeniedError):
             raise ModelUnavailableError(
-                str(exc), context={"provider": provider, "model": model}
+                str(exc), context={"provider": provider, "model": model, **hint}
             ) from exc
         if isinstance(exc, openai.APITimeoutError | openai.APIConnectionError):
-            raise BackendTimeoutError(str(exc), context={"provider": provider}) from exc
+            raise BackendTimeoutError(str(exc), context={"provider": provider, **hint}) from exc
 
         # Anything else. Keep the HTTP status when the SDK exposes one: the fallback
         # classifier needs it to tell a RETIRED model (404/410, walk the chain) from a
@@ -1049,10 +1168,14 @@ class OpenAICompatibleBackend:
             "provider": provider,
             "model": model,
             "underlying": type(exc).__name__,
+            **hint,
         }
         status_code = getattr(exc, "status_code", None)
         if isinstance(status_code, int):
             generic_ctx["status_code"] = str(status_code)
+        # R9-381: an upstream provider's error wrapped by OpenRouter names the upstream, so
+        # the chain can walk past its outage instead of reading it as our bad request.
+        generic_ctx.update(_upstream_provider_hint(exc))
         raise ProviderError(str(exc), context=generic_ctx) from exc
 
 

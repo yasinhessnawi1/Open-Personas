@@ -12,6 +12,11 @@ import { Textarea } from "@/components/ui/textarea";
 import { DICTATION_LOCALES } from "@/i18n/config";
 import type { AuthoringDraft } from "@/lib/api";
 import { ApiError } from "@/lib/api/client";
+import {
+  chosenHologram,
+  type Hologram,
+  writeHologram,
+} from "@/lib/hologram/figure";
 import { useAuthor } from "@/lib/hooks/use-author";
 import { createPersona } from "@/lib/persona-actions";
 import {
@@ -56,6 +61,15 @@ function withDefaultModel(
   if (!defaultModel) return doc;
   if (readPreferredModel(doc) !== null) return doc;
   return writePreferredModel(doc, defaultModel);
+}
+
+/** The figure chosen in the editor's YAML; none while that YAML is broken. */
+function hologramIn(yaml: string): Hologram | null {
+  try {
+    return chosenHologram(yamlToDoc(yaml));
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -187,9 +201,14 @@ export function AuthorWizard({
     }
   }, [seedId, phase]);
 
-  function applyDraft(next: AuthoringDraft): boolean {
+  function applyDraft(next: AuthoringDraft, editedYaml?: string): boolean {
     try {
-      setDoc(withDefaultModel(yamlToDoc(next.yaml), defaultModel));
+      let nextDoc = withDefaultModel(yamlToDoc(next.yaml), defaultModel);
+      // The drafting model does not know about holograms, so a figure chosen in
+      // the editor has to be carried over (HG0).
+      const hologram = editedYaml ? hologramIn(editedYaml) : null;
+      if (hologram) nextDoc = writeHologram(nextDoc, hologram);
+      setDoc(nextDoc);
       setDraft(next);
       return true;
     } catch {
@@ -253,7 +272,7 @@ export function AuthorWizard({
     setError(null);
     try {
       const next = await refine({ currentYaml, question, answer, round });
-      if (applyDraft(next)) {
+      if (applyDraft(next, currentYaml)) {
         setRound((r) => r + 1);
         setEditorKey((k) => k + 1);
       }

@@ -1,0 +1,21 @@
+# Open Persona: the voice link, CORE host end (Oracle; ruling D6, task T13).
+#
+# TEMPLATE. bin/voicelink.sh up renders it into /etc/wireguard/<interface>.conf (mode 0600)
+# with the host profile's addresses and the voice host's PUBLIC key. No private key is ever
+# written into it: wg-quick loads this host's key from its own file (made on this host by
+# bin/voicelink.sh keygen) once the interface exists.
+#
+# This end listens (ufw admits the port from the voice host's IPv4 only, and the OCI security
+# list must admit it too) and never dials: the voice host starts the tunnel and keeps it
+# alive, so this end needs no Endpoint and learns the voice host's address from its first
+# handshake.
+
+[Interface]
+Address = __WG_CORE_ADDRESS__/32
+ListenPort = __WG_PORT__
+PostUp = wg set %i private-key /etc/wireguard/%i.key
+
+[Peer]
+# The voice host (Azure). Only its tunnel address is routed into the tunnel.
+PublicKey = __WG_PEER_PUBLIC_KEY__
+AllowedIPs = __WG_VOICE_ADDRESS__/32

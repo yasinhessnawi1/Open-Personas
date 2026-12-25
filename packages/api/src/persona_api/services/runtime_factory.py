@@ -14,6 +14,7 @@ tenant — D-08-1), so the loop's memory reads/writes are tenant-isolated.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
 from persona.audit import AuditLogger, JSONLAuditLogger
@@ -57,7 +58,7 @@ from persona.tools import (
 )
 from persona.tools.mcp.mirror import load_mirror_catalog
 from persona_runtime.agentic.loop import AgenticLoop
-from persona_runtime.agentic.pruner import DEFAULT_COST_CEILING_TOKENS, ToolResultPruner
+from persona_runtime.agentic.pruner import ToolResultPruner
 from persona_runtime.errors import TierNotConfiguredError as RegistryTierNotConfiguredError
 from persona_runtime.loop import ConversationLoop
 from persona_runtime.prompt import PromptBuilder
@@ -67,17 +68,24 @@ from persona_runtime.routing import (
     PolicyRouter,
     tier_for,
 )
+from persona_runtime.turn_preparer import TurnPreparer
 from sqlalchemy import select, text
 
 from persona_api.approvals.action_executor import ToolboxActionExecutor
+from persona_api.db.models import persona_complete
 from persona_api.db.models import personas as personas_t
 from persona_api.editions import MeteredCreditsPolicy
+from persona_api.imagegen.chat_charge import ChatImageChargeHook
 from persona_api.mcp import BuiltinMCPSupervisor
 from persona_api.mcp.adoption_policy import vetted_catalog_for_search
 from persona_api.sandbox import make_pool_code_execution_tool
+from persona_api.services.forget_graph import ForgetReleaser
+from persona_api.services.llm_usage_collector import UsageCollectingBackend
 from persona_api.services.model_tiers import ownerless_background_backend, select_plan_tier_registry
 from persona_api.services.skill_consent_service import PostgresSkillConsentStore
 from persona_api.services.workspace_persister import WorkspaceDirPersister
+from persona_api.workspace_paths import persona_root
+from persona_api.yaml_reader import read_yaml
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -110,12 +118,13 @@ if TYPE_CHECKING:
     from persona_runtime.graph_selection import GatingContext
     from persona_runtime.initiative.verbs import InitiativeVerbInterpreter
     from persona_runtime.logging import TurnLogWriter
-    from persona_runtime.prompt import GraphContext
+    from persona_runtime.prompt import GraphContext, GraphRecency
     from persona_runtime.task_origination import (
         AmendmentInterpreter,
         RescheduleInterpreter,
         StandingIntentRecognizer,
         SteeringInterpreter,
+        TaskSteeringPort,
     )
     from persona_runtime.tier import TierRegistry
     from persona_runtime.unified_recall import UnifiedProjection
@@ -125,6 +134,7 @@ if TYPE_CHECKING:
     from persona_api.editions import CreditsPolicy
     from persona_api.mcp.runtime import PerTenantMCPRuntime
     from persona_api.sandbox.pool import SandboxPool
+    from persona_api.services.worker_gate import WorkerGate
     from persona_api.storage import FileStorage
 
     #: Builds the persona's file gateway for ``(owner_id, persona_id, conversation_id)``, or
@@ -136,6 +146,18 @@ __all__ = ["RuntimeFactory"]
 _logger = get_logger("api.runtime_factory")
 
 
+@dataclass(frozen=True)
+class _RecallParts:
+    """What a chat turn recalls with (:meth:`RuntimeFactory._recall_parts`)."""
+
+    stores: dict[str, MemoryStore]
+    graph_retrieval: Callable[[str], GraphContext] | None
+    graph_surfacing_guidance: Callable[[str, GraphRecency], str | None] | None
+    user_name_provider: Callable[[], str | None]
+    unified_recall: Callable[[str], UnifiedProjection] | None
+    core_block_provider: Callable[[], str | None] | None
+
+
 class RuntimeFactory:
     """Composes per-request loops; owns the app-scoped registry + MCP clients.
 
@@ -143,6 +165,10 @@ class RuntimeFactory:
     / ``build_agentic_loop`` are the closures the routes call per request (the
     persona is loaded + stores built under the active RLS scope).
     """
+
+    #: R9-353: off unless a chat root turns it on. A class default too, so a provider built on
+    #: a composition-free instance (``RuntimeFactory.__new__`` in tests) reads it as off.
+    _check_worker_presence: bool = False
 
     def __init__(
         self,
@@ -167,6 +193,7 @@ class RuntimeFactory:
         mcp_runtime: PerTenantMCPRuntime | None = None,
         file_gateway_builder: FileGatewayBuilder | None = None,
         tool_audit_logger: ToolAuditLogger | None = None,
+        check_worker_presence: bool = False,
     ) -> None:
         """Composition root for per-request loops.
 
@@ -190,9 +217,15 @@ class RuntimeFactory:
                 graceful-absence shape — D-12-5 / D-15-X). When non-None,
                 ``_build_toolbox`` composes ``make_generate_image_tool`` so
                 the persona's runtime can dispatch image generation.
+            check_worker_presence: R9-353. On in the two chat roots (``app.py`` and the
+                connector service): every door that hands work to the worker (the contract
+                and initiative confirms, ``schedule_book_once``, ``task_pickup``, the resume
+                verb) first asks ``worker_job_types`` whether a live worker runs it, and says
+                so plainly when none does. Off (the default): no door asks, as before.
         """
         self._engine = rls_engine
         self._embedder = embedder
+        self._check_worker_presence = check_worker_presence
         # R6 (R6-D-3/5): the app-scoped crisis encoder, injected into every chat/agentic
         # loop this factory builds so ALL request paths route through the SAME composed
         # ``classify_user_message`` (lexical ∪ encoder). ``None`` ⇒ lexical-only (V11) —
@@ -383,10 +416,12 @@ class RuntimeFactory:
         # edition gate — self-hosted community-on-Postgres still gets the full graph);
         # graph RETRIEVAL is separately fail-soft-to-memoryless (R4-C1-7).
         if self._engine.dialect.name != "postgresql":
+            # Spec WIN T2: loguru formats with ``{}``, so the dialect is a named field
+            # (a ``%s`` placeholder was printed literally).
             _logger.info(
-                "graph store unavailable on a %s engine — record_user_fact absent + "
-                "Memory reads empty (the K0 graph is Postgres-only)",
-                self._engine.dialect.name,
+                "graph store unavailable on a {dialect} engine: record_user_fact absent "
+                "and Memory reads empty (the K0 graph is Postgres-only)",
+                dialect=self._engine.dialect.name,
             )
             return
         from persona.audit import JSONLAuditLogger
@@ -398,6 +433,11 @@ class RuntimeFactory:
             engine=self._engine,
             embedder=self._embedder,
             audit_logger=self._audit_logger or JSONLAuditLogger(audit_root),
+            # R9-284: a write naming an erased persona is refused in its own transaction.
+            persona_guard=True,
+            # R9-287: the request path's deletes (forget, delete) release what
+            # consolidation copied from the node, under the graph lock.
+            node_releaser=ForgetReleaser(),
         )
         _logger.info("graph writes enabled (record_user_fact composed into toolboxes)")
 
@@ -704,6 +744,27 @@ class RuntimeFactory:
         """
         return self._openrouter_resolver
 
+    def _chat_image_charge_hook(self) -> ChatImageChargeHook:
+        """The chat ``generate_image`` tool's charge hook (R9-308), over this factory's policy.
+
+        The floor is the image floor every other image surface uses
+        (``APIConfig.image_credit_floor``); without an api config (CLI / tests) it is the
+        hook's own default of one credit. The cost source is the same resolver every loop
+        prices with.
+        """
+        if self._api_config is None:
+            return ChatImageChargeHook(
+                credits_policy=self._credits_policy,
+                rls_engine=self._engine,
+                cost_source=self._metadata_resolver,
+            )
+        return ChatImageChargeHook(
+            credits_policy=self._credits_policy,
+            rls_engine=self._engine,
+            cost_source=self._metadata_resolver,
+            floor=self._api_config.image_credit_floor,
+        )
+
     @property
     def metadata_resolver(self) -> ChainedModelMetadataResolver:
         """The shared cost-pricing chain (static + optional OpenRouter catalog).
@@ -833,22 +894,79 @@ class RuntimeFactory:
 
     # -- shared per-request pieces ------------------------------------------
 
+    def _persona_exists(self, persona_id: str) -> bool:
+        """Whether the persona's row is still there (R9-284: an erasure deletes it first)."""
+        with self._engine.connect() as conn:
+            found = conn.execute(select(personas_t.c.id).where(personas_t.c.id == persona_id))
+            return found.first() is not None
+
     def _load_persona(self, persona_id: str) -> Persona:
         """Load + validate the persona's YAML from the RLS-scoped row (→ 404)."""
         with self._engine.begin() as conn:
             row = (
-                conn.execute(select(personas_t.c.yaml).where(personas_t.c.id == persona_id))
+                conn.execute(
+                    select(personas_t.c.yaml).where(personas_t.c.id == persona_id, persona_complete)
+                )
                 .mappings()
                 .first()
             )
         if row is None:
             raise PersonaNotFoundError("persona not found", context={"id": persona_id})
-        import yaml
-
-        raw = yaml.safe_load(str(row["yaml"]))
+        raw = read_yaml(str(row["yaml"]))
         if isinstance(raw, dict):
             raw["persona_id"] = persona_id
         return Persona.model_validate(raw)
+
+    def build_turn_preparer(self, persona_id: str) -> TurnPreparer:
+        """The chat turn's instructions without its answer (the Claude connector).
+
+        Same recall and same prompt as :meth:`build_conversation_loop`, and no model backend.
+        """
+        persona = self._load_persona(persona_id)
+        parts = self._recall_parts(persona_id)
+        return TurnPreparer(
+            persona=persona,
+            stores=parts.stores,
+            graph_retrieval=parts.graph_retrieval,
+            graph_surfacing_guidance=parts.graph_surfacing_guidance,
+            crisis_encoder=self._crisis_encoder,
+            user_name_provider=parts.user_name_provider,
+            unified_recall=parts.unified_recall,
+            core_block_provider=parts.core_block_provider,
+        )
+
+    def episodic_store_for(self, persona_id: str) -> EpisodicStore:
+        """The episodic store, once the persona is known to be the caller's (else a 404)."""
+        self._load_persona(persona_id)
+        return EpisodicStore(
+            backend=self._memory_backend_for(), audit_logger=self._resolve_audit_logger()
+        )
+
+    def _recall_parts(self, persona_id: str) -> _RecallParts:
+        """What a chat turn recalls with. One place, so chat and the connector cannot differ."""
+        from persona_runtime.wellbeing import surfacing_guidance as wellbeing_surfacing_guidance
+
+        return _RecallParts(
+            stores=self._build_stores(),
+            # K3: the owner-scoped graph-knowledge retrieval (None until graph
+            # writes were enabled: additive, zero-graph otherwise).
+            graph_retrieval=self._build_graph_retrieval(),
+            # K4: the per-category care-text the surfacing slot rides (K4-D-3). Stateless;
+            # wired only when the graph is composed, so a zero-graph loop is byte-identical.
+            graph_surfacing_guidance=(
+                wellbeing_surfacing_guidance if self._graph_store is not None else None
+            ),
+            # K6 (K6-D-6): the persona addresses the user by their real name (resolved
+            # per turn from our users table). Fail-soft: a name hiccup never fails a turn.
+            user_name_provider=self._build_user_name_provider(),
+            # K9 (K9-D-1/D-10/D-11): the unified recall (fuse-don't-route over pyramid + graph,
+            # reranked+gated) and the always-in-context core-memory block reader. The unified path
+            # is env-gated OFF (``unified_enabled``) → today's two-path recall until flipped; the
+            # core-block reader is turn-path READ-ONLY (background refresh rides the K8 engine job).
+            # Both fail-soft: a recall/block hiccup degrades to memoryless, never fails a turn.
+            unified_recall=self._build_unified_recall(persona_id),
+            core_block_provider=self._build_core_block_provider(persona_id),
+        )
 
     def _build_stores(self) -> dict[str, MemoryStore]:
         """The four typed stores over the edition's memory backend.
@@ -968,6 +1086,11 @@ class RuntimeFactory:
         # ``code_execution`` graceful-absence shape: no backend → no tool;
         # the model surfaces a structured error if it tries to invoke one
         # that isn't registered.
+        #
+        # R9-308: the tool now charges the owner for what it makes. It used to call the
+        # backend with no credits policy at all, so every chat image was free. The hook
+        # checks the balance before the provider and records one keyed ledger entry per
+        # call after it, priced like every other image (``image_cost``).
         if self._image_backend is not None:
             extra.append(
                 make_generate_image_tool(
@@ -975,6 +1098,7 @@ class RuntimeFactory:
                     persona_id=persona.persona_id,
                     persona_visual_style=persona.identity.visual_style,
                     persister=workspace_persister,
+                    charge_hook=self._chat_image_charge_hook(),
                 )
             )
         # Spec 28 B3 — render_diagram is runtime-wired (needs the persister to
@@ -1012,7 +1136,12 @@ class RuntimeFactory:
             try:
                 # Spec P9: summarization is the background surface (small) —
                 # stated via the policy instead of an incidental literal.
-                small_backend = self._plan_tier_registry().get(tier_for("background"))
+                # R9-317: metered, so the call is priced with the chat turn or the run
+                # that dispatched the tool (their side-call scope), or with a task leg
+                # through the leg's usage sink. Never twice: the wrapper records in one.
+                small_backend = UsageCollectingBackend(
+                    self._plan_tier_registry().get(tier_for("background"))
+                )
             except (
                 ProviderError,
                 TierNotConfiguredError,
@@ -1035,7 +1164,9 @@ class RuntimeFactory:
         # is rejected, never stored (D-K2-7).
         if self._graph_store is not None and self._record_user_fact_enabled:
             from persona_runtime.extraction.direct_write import make_record_user_fact_tool
+            from persona_runtime.interaction_scope import current_interaction
 
+            from persona_api.initiative.disclosures import PgDisclosureStore
             from persona_api.middleware.rls_context import current_user_id
 
             extra.append(
@@ -1043,6 +1174,13 @@ class RuntimeFactory:
                     graph_store=self._graph_store,
                     owner_provider=current_user_id.get,
                     persona_id=persona.persona_id,
+                    # R9-284: an erased persona's late turn must not grow the graph again.
+                    persona_exists=self._persona_exists,
+                    # R9-253: the write names the turn's interaction (bound per chat turn,
+                    # delegated turn, run and task leg), and a disclosure records the durable
+                    # fact first, so initiative's gate holds it after the node is forgotten.
+                    interaction_provider=current_interaction,
+                    disclosures=PgDisclosureStore(self._engine),
                 )
             )
         # Spec A4 (A4-D-5) — the read-only ``task_introspect`` tool: the persona's only window
@@ -1234,7 +1372,8 @@ class RuntimeFactory:
             ctx = get_sandbox_request_context()
             if ctx is None:
                 return None
-            return workspace_root / ctx.owner_id / persona_id
+            # One persona folder below the owner's, or a refusal (fail closed).
+            return persona_root(workspace_root, ctx.owner_id, persona_id)
 
         return _resolve
 
@@ -1576,7 +1715,9 @@ class RuntimeFactory:
             override=(self._api_config.recognition_tier if self._api_config is not None else None),
         )
         try:
-            backend = self._plan_tier_registry().get(recognition_tier)
+            # R9-317: metered, so each interpreter's call is priced with the chat turn
+            # that made it (the loop's side-call scope), with no floor of its own.
+            backend = UsageCollectingBackend(self._plan_tier_registry().get(recognition_tier))
         # Both TierNotConfiguredError flavours: the registry's own (tier name
         # unresolvable, persona_runtime.errors) AND the MODELS-list all-fail
         # (persona.backends.errors) — sibling classes, not aliases. Catching
@@ -1633,10 +1774,15 @@ class RuntimeFactory:
         if not settings.enabled:
             return None
         try:
-            backend = self._plan_tier_registry().get(settings.scan_tier)
+            # R9-317: metered, so the call is priced with the chat turn that made it.
+            backend = UsageCollectingBackend(self._plan_tier_registry().get(settings.model_tier))
         except Exception:  # noqa: BLE001 — keyless env: the gate stays inert, never breaks chat
             return None
-        return ModelInitiativeVerbInterpreter(backend)
+        return ModelInitiativeVerbInterpreter(
+            backend,
+            max_output_tokens=settings.verb_max_output_tokens,
+            timeout_seconds=settings.verb_timeout_seconds,
+        )
 
     def _build_initiative_pending_provider(
         self, persona_id: str | None
@@ -1787,6 +1933,35 @@ class RuntimeFactory:
 
         return _provider
 
+    def _worker_gate(self, job_types: Sequence[str]) -> WorkerGate | None:
+        """The R9-353 gate for a door whose work needs ``job_types``; ``None`` when the check is
+        off. Built once per door; it queries ``worker_job_types`` only when the door calls it,
+        right before it would queue work, never on an ordinary turn.
+        """
+        if not self._check_worker_presence:
+            return None
+        from persona_api.services.worker_gate import worker_gate
+
+        return worker_gate(self._engine, job_types)
+
+    def _build_task_steering_port_provider(self) -> Callable[[], TaskSteeringPort | None]:
+        """The chat steering port provider (R9-241): owner-scoped per turn, closed off-request.
+
+        Mirrors :meth:`_build_task_reader_provider`: no request owner means no port, and the
+        loop then falls back to emitting the verb for the worker to apply. R9-353: a resume that
+        would put a leg back asks the worker gate first.
+        """
+        from persona_api.middleware.rls_context import current_user_id
+        from persona_api.services.task_steering_service import ControlSteeringPort
+        from persona_api.services.worker_gate import TASK_LEG_WORK
+
+        port = ControlSteeringPort(self._engine, worker_gate=self._worker_gate(TASK_LEG_WORK))
+
+        def _provider() -> TaskSteeringPort | None:
+            return port if current_user_id.get() else None
+
+        return _provider
+
     def _build_task_pickup_provider(
         self, persona_id: str | None
     ) -> Callable[[], TaskPickupPort | None]:
@@ -1806,9 +1981,12 @@ class RuntimeFactory:
 
         from persona_api.middleware.rls_context import current_user_id
         from persona_api.services import task_control_service
+        from persona_api.services.worker_gate import TASK_LEG_WORK
         from persona_api.tasks.store import TaskStore
 
         engine = self._engine
+        # R9-353: the pickup asks it right before it would queue the leg.
+        gate = self._worker_gate(TASK_LEG_WORK)
 
         class _Port(TaskPickupPort):
             def pick_up(self, task_id: str) -> PickupOutcome:
@@ -1821,7 +1999,7 @@ class RuntimeFactory:
                     # indistinguishable from absent.
                     raise TaskNotFoundError("not this persona's task", context={"id": task_id})
                 outcome = task_control_service.pickup_task(
-                    engine, owner, task, now=datetime.now(UTC), via="persona"
+                    engine, owner, task, now=datetime.now(UTC), via="persona", worker_gate=gate
                 )
                 return PickupOutcome(
                     changed=outcome.changed,
@@ -1901,15 +2079,19 @@ class RuntimeFactory:
         """
         from datetime import UTC, datetime
 
+        from persona.errors import BackgroundWorkUnavailableError
         from persona.tools.builtin.schedule_write import BookedSchedule, ScheduleBookingPort
 
         from persona_api.middleware.rls_context import current_user_id
         from persona_api.schedules.store import ScheduleStore
         from persona_api.services import schedule_create_service
+        from persona_api.services.worker_gate import SCHEDULED_TASK_WORK
         from persona_api.tasks.store import TaskStore
 
         engine = self._engine
         timezone_provider = self._build_user_timezone_provider()
+        # R9-353: a booking nothing would ever fire is refused before anything is written.
+        gate = self._worker_gate(SCHEDULED_TASK_WORK)
 
         class _Port(ScheduleBookingPort):
             def timezone(self) -> str:
@@ -1922,6 +2104,11 @@ class RuntimeFactory:
                 if not owner:
                     raise PersonaNotFoundError(
                         "no calendar context", context={"persona_id": persona_id or ""}
+                    )
+                refusal = gate() if gate is not None else None
+                if refusal is not None:
+                    raise BackgroundWorkUnavailableError(
+                        refusal, context={"job_types": ",".join(SCHEDULED_TASK_WORK)}
                     )
                 zone = timezone_provider()
                 result = schedule_create_service.create_user_schedule(
@@ -2090,14 +2277,16 @@ class RuntimeFactory:
             scanned,
             deferred_input_files_holder=deferred_holder,
         )
-        from persona_runtime.wellbeing import surfacing_guidance as wellbeing_surfacing_guidance
+        from persona_api.services.worker_gate import SCHEDULED_TASK_WORK
+
+        parts = self._recall_parts(persona_id)
 
         recognizer, amendment_interpreter, steering_interpreter, reschedule_interpreter = (
             self._build_task_origination()
         )
         loop = ConversationLoop(
             persona=persona,
-            stores=self._build_stores(),
+            stores=parts.stores,
             toolbox=toolbox,  # type: ignore[arg-type]
             skill_scanner=scanner,
             skill_injector=self._build_skill_injector(),
@@ -2142,9 +2331,7 @@ class RuntimeFactory:
             # this owner+persona). Fail-soft to 0.0; replaces the old construction-
             # time fail-loud guard for an unenforceable per-day cap.
             day_spent_cents_provider=self._build_day_spent_cents_provider(persona.persona_id),
-            # K3: the owner-scoped graph-knowledge retrieval (None until graph
-            # writes were enabled — additive, zero-graph otherwise).
-            graph_retrieval=self._build_graph_retrieval(),
+            graph_retrieval=parts.graph_retrieval,
             # Spec S1 (S1-D-7 / S1-D-X-consent-wiring): the injection audit sink
             # (R5: backend-selected via the shared factory — JSONL default, Postgres opt-in).
             audit_logger=self._resolve_audit_logger(),
@@ -2153,20 +2340,14 @@ class RuntimeFactory:
             # rows. Empty store ≡ DenyUnvettedConsent (no row → denied): swapping the
             # stub in can never OPEN access; only a recorded consent does.
             skill_consent=PostgresSkillConsentStore(self._engine),
-            # K4: the per-category care-text the surfacing slot rides (K4-D-3). Stateless;
-            # wired only when the graph is composed, so a zero-graph loop is byte-identical.
-            graph_surfacing_guidance=(
-                wellbeing_surfacing_guidance if self._graph_store is not None else None
-            ),
+            graph_surfacing_guidance=parts.graph_surfacing_guidance,
             # R6: the app-scoped crisis encoder (euphemistic/non-English recall). None ⇒
             # V11 lexical-only. The same instance is shared across every loop + the agentic
             # loop, so there is ONE classifier for the whole process.
             crisis_encoder=self._crisis_encoder,
-            # K6 (K6-D-6): the persona addresses the user by their real name (resolved
-            # per turn from our users table). K6-D-4 addendum: the runtime prompt path
-            # is the SELF node's creation trigger (None when no graph store → no sync,
-            # byte-identical). Both fail-soft — a name/anchor hiccup never fails a turn.
-            user_name_provider=self._build_user_name_provider(),
+            # K6-D-4 addendum: the runtime prompt path is the SELF node's creation trigger
+            # (None when no graph store → no sync, byte-identical). Fail-soft.
+            user_name_provider=parts.user_name_provider,
             self_node_sync=self._build_self_node_sync(),
             # Spec A4 (composition-root activation): the contract flow's loop-side. The recognizer
             # + amendment/steering interpreters are the small-tier precision layer (fail-soft: None
@@ -2178,6 +2359,9 @@ class RuntimeFactory:
             amendment_interpreter=amendment_interpreter,
             steering_interpreter=steering_interpreter,
             task_reader_provider=self._build_task_reader_provider(),
+            # R9-241: pause and resume are applied during the turn through the shared
+            # controls, so the reply says what happened (D-ORCH-11-18-d (4)).
+            task_steering_port_provider=self._build_task_steering_port_provider(),
             # Spec A8 (T6): the conversational reschedule verb. The interpreter resolves the target
             # + new cadence; the tz/quiet-hours providers resolve the user's frame per turn (the K6
             # seam). Fail-soft: None → the reschedule gate stays inert. Lands with the worker-side
@@ -2191,13 +2375,11 @@ class RuntimeFactory:
             # the gate stays inert, chat byte-unchanged (criterion 9's posture).
             initiative_verb_interpreter=self._build_initiative_verb_interpreter(),
             initiative_pending_provider=self._build_initiative_pending_provider(persona.persona_id),
-            # K9 (K9-D-1/D-10/D-11): the unified recall (fuse-don't-route over pyramid + graph,
-            # reranked+gated) and the always-in-context core-memory block reader. The unified path
-            # is env-gated OFF (``unified_enabled``) → today's two-path recall until flipped; the
-            # core-block reader is turn-path READ-ONLY (background refresh rides the K8 engine job).
-            # Both fail-soft — a recall/block hiccup degrades to memoryless, never fails a turn.
-            unified_recall=self._build_unified_recall(persona_id),
-            core_block_provider=self._build_core_block_provider(persona_id),
+            unified_recall=parts.unified_recall,
+            core_block_provider=parts.core_block_provider,
+            # R9-353: the contract and initiative confirms ask for a live worker before they
+            # promise background work; ``None`` when the check is off (confirm as before).
+            background_work_gate=self._worker_gate(SCHEDULED_TASK_WORK),
         )
         # Replace the loop's default-empty deferred_input_files with the
         # SHARED holder (same identity), so the use_skill intercept's
@@ -2258,9 +2440,18 @@ class RuntimeFactory:
             crisis_encoder=self._crisis_encoder,
             # Spec W1 (D-W1-34): a leg's user is reachable, just not synchronously.
             park_on_question=park_on_question,
-            # Spec W1 (D-W1-13): the cost-keyed tool-result pruner at the configured
-            # ceiling. Setting the env var to 0 gives back the previous behaviour exactly.
+            # Spec W1 (D-W1-13): the cost-keyed tool-result pruner. Unset, its ceiling
+            # follows the compaction budget below (R9-335); a number fixes it; 0 turns
+            # pruning off, and the context is then bounded by compaction alone, which
+            # never exceeds the window bound below.
             pruner=ToolResultPruner(ceiling_tokens=self._context_cost_ceiling()),
+            # R9-314, R9-335: compaction fires at 80% of the budget. Unset, the budget is
+            # half the smallest known window (compaction at 40% of it); a number is an
+            # absolute override capped at the usable window. Windows come from the same
+            # metadata chain the turn pricer reads (no fetch on the run path); any unknown
+            # window means the conservative 4,096.
+            metadata_source=self._metadata_resolver,
+            compaction_budget_tokens=self._compaction_budget_tokens(),
         )
         loop.deferred_input_files = deferred_holder
         return loop
@@ -2293,15 +2484,27 @@ class RuntimeFactory:
             backend=self._memory_backend_for(), audit_logger=self._resolve_audit_logger()
         )
 
-    def _context_cost_ceiling(self) -> int:
+    def _context_cost_ceiling(self) -> int | None:
         """The per-step context cost above which a run trims old tool results (D-W1-13).
 
-        A factory built without an api config (tests, the CLI) gets the ruled default, so
-        the guard is on everywhere rather than only where settings happen to be wired.
+        ``None`` means the ceiling follows the compaction budget (R9-335). A factory built
+        without an api config (tests, the CLI) gets that default too, so the guard is on
+        everywhere rather than only where settings happen to be wired.
         """
         if self._api_config is None:
-            return DEFAULT_COST_CEILING_TOKENS
+            return None
         return self._api_config.agentic_context_cost_ceiling_tokens
+
+    def _compaction_budget_tokens(self) -> int | None:
+        """The agentic compaction budget override (R9-314, R9-335).
+
+        ``None`` means window-relative: half the smallest known window, so compaction
+        starts at 40% of it. A factory built without an api config (tests, the CLI) gets
+        that default too.
+        """
+        if self._api_config is None:
+            return None
+        return self._api_config.agentic_compaction_budget_tokens
 
     def build_action_executor(self, persona_id: str) -> ToolboxActionExecutor:
         """The un-gated single-tool executor for approved-action replay (Spec A6, T-seam).
@@ -2321,38 +2524,6 @@ class RuntimeFactory:
             return cast("Toolbox", await self._build_toolbox(persona, scanned))
 
         return ToolboxActionExecutor(_build)
-
-    async def build_title(self, first_message: str) -> str:
-        """Generate a short (≤5-word) conversation title from the first message,
-        on the TITLE tier (R9-020: mid by default via the ``title`` surface row,
-        env-overridable via ``PERSONA_API_TITLE_TIER`` — the exact recognition
-        precedent). Titles are user-read chrome; the background/small tier
-        echoed the titling instruction, so R4's sanitizer fell back to
-        first-words on ~every conversation. Returns the title text; the caller
-        (chat_service) sanitizes + applies it best-effort."""
-        from datetime import UTC, datetime
-
-        from persona.schema.conversation import ConversationMessage
-
-        title_tier = tier_for(
-            "title",
-            override=(self._api_config.title_tier if self._api_config is not None else None),
-        )
-        backend = self._plan_tier_registry().get(title_tier)
-        now = datetime.now(UTC)
-        prompt = [
-            ConversationMessage(
-                role="system",
-                content=(
-                    "Summarise the user's message as a conversation title of at most "
-                    "5 words. Output ONLY the title — no quotes, no punctuation, no prose."
-                ),
-                created_at=now,
-            ),
-            ConversationMessage(role="user", content=first_message, created_at=now),
-        ]
-        response = await backend.chat(prompt, temperature=0.0, max_tokens=24)
-        return response.content.strip().strip('"').splitlines()[0] if response.content else ""
 
     # -- lifecycle ----------------------------------------------------------
 

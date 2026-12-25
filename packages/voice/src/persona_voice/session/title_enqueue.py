@@ -104,7 +104,9 @@ def enqueue_voice_title_refresh(
             {
                 "type": TITLE_REFRESH_JOB_TYPE,
                 "owner_id": owner_id,
-                "payload": json.dumps(payload.model_dump()),
+                # exclude_defaults: the payload stays exactly the two fields an older
+                # api worker accepts (the edit and sweep fields are not a call's).
+                "payload": json.dumps(payload.model_dump(exclude_defaults=True)),
                 "idempotency_key": title_refresh_idempotency_key(payload),
             },
         ).first()

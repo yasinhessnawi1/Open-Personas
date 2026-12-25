@@ -214,6 +214,7 @@ class _FakeStore:
         written_by: str | None = None,  # noqa: ARG002
         reason: str | None = None,  # noqa: ARG002
         force: bool = False,  # noqa: ARG002
+        retry_on_conflict: bool = True,  # noqa: ARG002
     ) -> None:
         self.writes.append(list(chunks))
         self._all.extend(chunks)
@@ -232,6 +233,7 @@ class _FakeStore:
         persona_id: str,  # noqa: ARG002
         *,
         include_superseded: bool = False,  # noqa: ARG002
+        include_embeddings: bool = True,  # noqa: ARG002 - R9-208, a fake holds no vectors
     ) -> list[Any]:
         return list(self._all)
 
@@ -259,6 +261,7 @@ class _FakeStore:
         source: Any,  # noqa: ARG002
         written_by: str | None = None,  # noqa: ARG002
         reason: str | None = None,  # noqa: ARG002
+        force: bool = False,  # noqa: ARG002
     ) -> None: ...
 
 

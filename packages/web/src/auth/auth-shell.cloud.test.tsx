@@ -39,7 +39,7 @@ describe("AuthShell", () => {
 
   it("renders both theme-swapped logo lockups (one shown per theme)", () => {
     renderShell();
-    const lockups = screen.getAllByAltText("Open Persona");
+    const lockups = screen.getAllByAltText("Open Personas");
     expect(lockups).toHaveLength(2);
     const sources = lockups.map((el) => el.getAttribute("src") ?? "");
     expect(

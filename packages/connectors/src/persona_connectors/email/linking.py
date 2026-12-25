@@ -50,7 +50,7 @@ _log = get_logger("connectors.email_linking")
 _LINKED_MESSAGE = "You're linked! Just email a persona by name (or its address) to start."
 _FAILED_MESSAGE = (
     "That code didn't work — it may have expired or already been used. Generate a fresh "
-    "code from your Open Persona settings and email it back."
+    "code from your Open Personas settings and email it back."
 )
 
 

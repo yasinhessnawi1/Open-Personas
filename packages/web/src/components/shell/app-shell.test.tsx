@@ -1,0 +1,71 @@
+/**
+ * D-OWNER-12-10-b ruling 8: the app shell mounts the sensitive-data gate around every page,
+ * enabled on the hosted service only.
+ *
+ * `AppShell` is an async server component, so it is called and its element tree inspected,
+ * not rendered: what matters here is where the gate sits (around the routed pages, so the
+ * composer inside them waits on it) and when it asks (cloud yes, community no). The gate's
+ * behaviour has its own suite.
+ */
+
+import { isValidElement, type ReactElement, type ReactNode } from "react";
+import { describe, expect, it, vi } from "vitest";
+import { SensitiveDataConsentGate } from "@/components/profile/sensitive-data-consent-gate";
+
+const build = vi.hoisted(() => ({ edition: "cloud" as "cloud" | "community" }));
+
+vi.mock("@/auth/server", () => ({
+  get EDITION() {
+    return build.edition;
+  },
+}));
+
+vi.mock("./sidebar-fetch", () => ({
+  fetchSidebarData: () => Promise.resolve({}),
+}));
+
+import { AppShell } from "./app-shell";
+
+/** Every element in a server-rendered tree, depth first, without rendering components. */
+function elements(node: ReactNode): ReactElement[] {
+  if (Array.isArray(node)) return node.flatMap(elements);
+  if (!isValidElement(node)) return [];
+  const props = node.props as { children?: ReactNode };
+  return [node, ...elements(props.children)];
+}
+
+async function shell(): Promise<ReactElement[]> {
+  const page = <p data-slot="routed-page" />;
+  return elements(await AppShell({ children: page }));
+}
+
+function gates(tree: ReactElement[]): ReactElement[] {
+  return tree.filter((el) => el.type === SensitiveDataConsentGate);
+}
+
+describe("app shell: the sensitive-data gate", () => {
+  it.each([
+    ["cloud", true],
+    ["community", false],
+  ] as const)("is mounted once and asks on %s: %s", async (edition, asks) => {
+    build.edition = edition;
+    try {
+      const mounted = gates(await shell());
+      expect(mounted).toHaveLength(1);
+      expect((mounted[0].props as { enabled: boolean }).enabled).toBe(asks);
+    } finally {
+      build.edition = "cloud";
+    }
+  });
+
+  it("wraps the routed page, so its composer waits on the answer", async () => {
+    const [gate] = gates(await shell());
+    const inside = elements((gate.props as { children: ReactNode }).children);
+    expect(
+      inside.some(
+        (el) =>
+          (el.props as { "data-slot"?: string })["data-slot"] === "routed-page",
+      ),
+    ).toBe(true);
+  });
+});

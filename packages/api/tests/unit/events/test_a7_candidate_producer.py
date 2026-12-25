@@ -45,9 +45,11 @@ class _FakeBackend:
         self._content = content
         self._raises = raises
         self.calls = 0
+        self.max_tokens: list[object] = []
 
-    async def chat(self, messages: list[ConversationMessage], **_: object) -> ChatResponse:  # noqa: ARG002
+    async def chat(self, messages: list[ConversationMessage], **kwargs: object) -> ChatResponse:  # noqa: ARG002
         self.calls += 1
+        self.max_tokens.append(kwargs.get("max_tokens"))
         if self._raises:
             raise RuntimeError("provider down")
         return ChatResponse(
@@ -123,6 +125,17 @@ async def test_model_failure_degrades_to_silence() -> None:
     assert candidate is None  # a model error is silence, never a crash
 
 
+def test_the_event_prompt_version_and_voice_rule() -> None:
+    """R9-256: the A7 prompt asks for "you", like the scan's; the voice guard itself runs
+    in the pipeline, for events and scans alike (tested there)."""
+    from persona_api.events.candidate_producer import EVENT_CANDIDATE_SYSTEM_PROMPT
+
+    assert EVENT_CANDIDATE_PROMPT_VERSION == "a7-event-candidate-v9"
+    assert 'say "you" and "your", never "the user"' in EVENT_CANDIDATE_SYSTEM_PROMPT.replace(
+        "\n", " "
+    )
+
+
 @pytest.mark.asyncio
 async def test_malformed_candidate_is_dropped_conservatively() -> None:
     # An unknown trigger — the closed catalogue is enforced by construction; drop, don't guess.
@@ -130,3 +143,81 @@ async def test_malformed_candidate_is_dropped_conservatively() -> None:
     grounding = _FakeGrounding(conversation="some content")
     candidate = await _producer(backend, grounding).produce(_PAYLOAD, _CTX)  # type: ignore[arg-type]
     assert candidate is None
+
+
+def test_the_event_floor_is_the_version_in_force() -> None:
+    """Third review LOW 5: the deliverable floor is A7's prompt in force."""
+    from persona.initiative import MIN_DELIVERABLE_PROMPT_VERSIONS, prompt_version_deliverable
+
+    assert MIN_DELIVERABLE_PROMPT_VERSIONS["a7-event-candidate"] == 9
+    assert prompt_version_deliverable(EVENT_CANDIDATE_PROMPT_VERSION)
+    assert not prompt_version_deliverable("a7-event-candidate-v8")
+
+
+def test_the_v7_event_prompt_requires_absolute_dates_and_one_advisory_clause() -> None:
+    from persona_api.events.candidate_producer import EVENT_CANDIDATE_SYSTEM_PROMPT
+
+    flat = " ".join(EVENT_CANDIDATE_SYSTEM_PROMPT.split())
+    assert "6. DATES ARE ABSOLUTE." in flat
+    assert "its weekday ONLY if the material states one" in flat
+    assert (
+        'Never write "today", "tonight", "tomorrow", "this week", "this weekend", "next week", '
+        '"this Friday", "next Tuesday", or a weekday without its date: write the date instead '
+        '("by 28 September", not "this weekend"). Never a counted countdown either: "in 3 days", '
+        '"3 days left", "two days away", "within a week", "by the weekend", "overnight". After '
+        'the date you may add AT MOST ONE short advisory clause, such as "so you may want to '
+        'start soon" or "there is still time"; nothing vaguer stands without the date.'
+    ) in flat
+    # Ruling 2 (2026-10-30 MID set): "this weekend" and "this week" on top of a stated date
+    # were refused (A6, C4); the prompt names them, the mechanical rule is unchanged.
+    from persona_runtime.initiative.specifics import relative_day_words as _relative
+
+    for word in ("this week", "this weekend", "next week", "tomorrow", "tonight"):
+        assert f'"{word}"' in flat
+        assert _relative(f"It is due on 28 September 2026, so {word} works.", dated=True)
+
+
+@pytest.mark.asyncio
+async def test_the_output_cap_is_a_setting(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review LOW-6: the producer's cap was a hard-coded 900; on the mid tier its reasoning
+    head reasons inside it. Now InitiativeSettings.event_candidate_max_output_tokens."""
+    from persona.initiative import InitiativeSettings
+
+    assert InitiativeSettings().event_candidate_max_output_tokens == 2048
+    backend = _FakeBackend('{"candidate": null}')
+    await _producer(backend, _FakeGrounding(conversation="some content")).produce(_PAYLOAD, _CTX)  # type: ignore[arg-type]
+    assert backend.max_tokens == [2048]
+    monkeypatch.setenv("PERSONA_INITIATIVE_EVENT_CANDIDATE_MAX_OUTPUT_TOKENS", "777")
+    backend = _FakeBackend('{"candidate": null}')
+    await _producer(backend, _FakeGrounding(conversation="some content")).produce(_PAYLOAD, _CTX)  # type: ignore[arg-type]
+    assert backend.max_tokens == [777]
+
+
+def test_the_v8_event_prompt_writes_the_day_after_today_as_its_date() -> None:
+    """B9 (ruling after the second MID set): the same worked example as a5-scan-v12."""
+    from persona_api.events.candidate_producer import EVENT_CANDIDATE_SYSTEM_PROMPT
+
+    flat = " ".join(EVENT_CANDIDATE_SYSTEM_PROMPT.split())
+    assert (
+        "Worked example: TODAY is day D and the choir concert is on day D+1. Write "
+        '"your choir concert on" followed by the weekday and date the material gives, never '
+        '"tomorrow" and never "tomorrow" next to the date.'
+    ) in flat
+    for fixture_term in ("Bergen", "flight", "September 2026", "Christmas", "grant"):
+        assert fixture_term not in flat, fixture_term
+    assert (
+        'A date the material only guesses at (with words like "might", "perhaps", "I think", '
+        '"probably", "maybe", "not sure", "unconfirmed") is never grounds to raise anything, '
+        "not even an offer to look it up or confirm it."
+    ) in flat
+
+
+def test_the_v9_event_prompt_uses_no_em_or_en_dash() -> None:
+    """Owner ruling 2026-11-05: the same rule as a5-scan-v12."""
+    from persona_api.events.candidate_producer import EVENT_CANDIDATE_SYSTEM_PROMPT
+
+    flat = " ".join(EVENT_CANDIDATE_SYSTEM_PROMPT.split())
+    assert (
+        '7. NO EM OR EN DASHES in "why_now" or "next_step": use a comma, or "to" in a range '
+        '("19:30 to 21:00").'
+    ) in flat

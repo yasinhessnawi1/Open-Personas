@@ -17,11 +17,17 @@ own app step, our DB the source of truth (Clerk auth-only). The name is optional
 from __future__ import annotations
 
 import unicodedata
+import uuid
 from typing import TYPE_CHECKING
 
-from sqlalchemy import text
+from sqlalchemy import insert, text
+
+from persona_api.db.models import sensitive_data_consent_history
+from persona_api.errors import AccountErasedError
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
     from sqlalchemy import Engine
 
 __all__ = [
@@ -31,6 +37,7 @@ __all__ = [
     "ensure_user",
     "get_user_profile",
     "normalize_name",
+    "record_sensitive_data_consent",
     "update_user_profile",
 ]
 
@@ -83,6 +90,42 @@ def compose_display_name(first_name: str | None, last_name: str | None) -> str |
     return " ".join(parts) or None
 
 
+# The upsert and the account fence in one statement, so the fence costs no round trip (R9-284
+# T9, D-R9-284-account-erase). ``erased`` is one probe of ``idx_erasures_subject`` for any
+# account erasure of this id, finished or not; when there is one, the INSERT selects no row (so
+# neither inserts nor touches an existing row) and the statement answers true. A data-modifying
+# CTE runs exactly once whether or not the outer query reads it.
+_FENCED_UPSERT = text(
+    "WITH erased AS ("
+    "SELECT 1 FROM erasures WHERE subject_kind = 'account' AND subject_id = :id LIMIT 1"
+    "), upserted AS ("
+    "INSERT INTO users (id, email, first_name, last_name) "
+    "SELECT :id, :email, :first_name, :last_name WHERE NOT EXISTS (SELECT 1 FROM erased) "
+    "ON CONFLICT (id) DO UPDATE SET "
+    "first_name = COALESCE(users.first_name, EXCLUDED.first_name), "
+    "last_name = COALESCE(users.last_name, EXCLUDED.last_name) "
+    "WHERE users.first_name IS NULL OR users.last_name IS NULL"
+    ") SELECT EXISTS (SELECT 1 FROM erased)"
+)
+
+
+def account_erased(engine: Engine, user_id: str) -> bool:
+    """Whether this id has any account erasure, open or finished: one ``idx_erasures_subject``
+    probe. For callers that authenticate a user without the upsert (the connector service's
+    JWT path, review L6); needs an engine that can read the ledger row (BYPASSRLS)."""
+    with engine.connect() as conn:
+        return (
+            conn.execute(
+                text(
+                    "SELECT 1 FROM erasures WHERE subject_kind = 'account' "
+                    "AND subject_id = :id LIMIT 1"
+                ),
+                {"id": user_id},
+            ).first()
+            is not None
+        )
+
+
 def ensure_user(
     engine: Engine,
     *,
@@ -111,22 +154,17 @@ def ensure_user(
     seed_first = normalize_name(first_name)
     seed_last = normalize_name(last_name)
     with engine.begin() as conn:
-        conn.execute(
-            text(
-                "INSERT INTO users (id, email, first_name, last_name) "
-                "VALUES (:id, :email, :first_name, :last_name) "
-                "ON CONFLICT (id) DO UPDATE SET "
-                "first_name = COALESCE(users.first_name, EXCLUDED.first_name), "
-                "last_name = COALESCE(users.last_name, EXCLUDED.last_name) "
-                "WHERE users.first_name IS NULL OR users.last_name IS NULL"
-            ),
+        erased = conn.execute(
+            _FENCED_UPSERT,
             {
                 "id": user_id,
                 "email": resolved_email,
                 "first_name": seed_first,
                 "last_name": seed_last,
             },
-        )
+        ).scalar_one()
+    if erased:
+        raise AccountErasedError("this account was deleted")
 
 
 def get_user_profile(engine: Engine, *, user_id: str) -> dict[str, object] | None:
@@ -138,12 +176,55 @@ def get_user_profile(engine: Engine, *, user_id: str) -> dict[str, object] | Non
     """
     stmt = text(
         "SELECT id, email, first_name, last_name, timezone, "
-        "quiet_hours_start, quiet_hours_end, preferred_model, created_at "
-        "FROM users WHERE id = :id"
+        "quiet_hours_start, quiet_hours_end, preferred_model, "
+        "sensitive_data_consent, sensitive_data_consent_at, sensitive_data_consent_version, "
+        "created_at FROM users WHERE id = :id"
     )
     with engine.connect() as conn:
         row = conn.execute(stmt, {"id": user_id}).mappings().first()
     return dict(row) if row is not None else None
+
+
+def record_sensitive_data_consent(
+    engine: Engine,
+    *,
+    user_id: str,
+    choice: str,
+    wording_version: str,
+    at: datetime,
+) -> dict[str, object] | None:
+    """Store the caller's answer to the sensitive-data question; return the profile row.
+
+    D-OWNER-12-10-b ruling 8. ``choice`` is ``agreed`` or ``declined`` (validated at the
+    request boundary, and by a CHECK on Postgres); ``at`` is the server's time of the
+    answer and ``wording_version`` the id of the explanation shown. The ``users`` columns
+    take the latest answer, so withdrawing is exactly as easy as giving (GDPR Article 7(3)),
+    and the same transaction appends it to ``sensitive_data_consent_history``, so what the
+    user had agreed to at any earlier time stays provable (Article 7(1)): both are written
+    or neither is. Both go with the account (the row, and the history's cascade).
+    Dialect-safe (``UPDATE``, ``INSERT`` with a client id, then re-``SELECT``); an absent
+    user row writes nothing.
+    """
+    latest = text(
+        "UPDATE users SET sensitive_data_consent = :choice, "
+        "sensitive_data_consent_at = :at, sensitive_data_consent_version = :version "
+        "WHERE id = :id"
+    )
+    with engine.begin() as conn:
+        updated = conn.execute(
+            latest, {"choice": choice, "at": at, "version": wording_version, "id": user_id}
+        ).rowcount
+        if updated:
+            conn.execute(
+                insert(sensitive_data_consent_history).values(
+                    id=str(uuid.uuid4()),
+                    owner_id=user_id,
+                    choice=choice,
+                    wording_version=wording_version,
+                    answered_at=at,
+                )
+            )
+    return get_user_profile(engine, user_id=user_id)
 
 
 def update_user_profile(

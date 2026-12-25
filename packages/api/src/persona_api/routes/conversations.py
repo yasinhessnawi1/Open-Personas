@@ -7,6 +7,7 @@ RLS-scoped via ``get_current_user``. The per-request loop builder comes from
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import json
 from datetime import UTC, datetime  # noqa: TC003 — used in cast() at runtime
@@ -15,21 +16,27 @@ from typing import TYPE_CHECKING, Any, cast
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 from persona.approvals import is_decision_cue
+from persona.graph.errors import GraphNodeBusyError
 from persona.logging import get_logger
 from persona.stores.episodic import EpisodicStore
 
 from persona_api.approvals import ApprovalStore
 from persona_api.auth import AuthenticatedUser, get_current_user
-from persona_api.errors import TurnNotActiveError
+from persona_api.errors import MemoryNodeChangedError, TurnNotActiveError
+from persona_api.jobs.handlers.conversation_memory_forget import (
+    conversation_memory_forget_queue_available,
+)
 from persona_api.jobs.handlers.file_extract import (
     enqueue_file_extract,
     file_extract_queue_ready,
 )
 from persona_api.middleware.rate_limit import rate_limit
+from persona_api.routes._params import PersonaIdPath
 from persona_api.routes._runtime_guard import require_runtime_wired
 from persona_api.schemas import (
     ActiveTurnResponse,
     ConversationDetail,
+    ConversationForgetPreview,
     ConversationSummary,
     CreateConversationRequest,
     EditMessageRequest,
@@ -41,8 +48,10 @@ from persona_api.schemas import (
 from persona_api.services import (
     audit_service,
     chat_service,
+    conversation_memory_forget,
     document_service,
     file_lifecycle,
+    forget_conversation_graph,
     memory_service,
     notifications_service,
 )
@@ -65,7 +74,7 @@ router = APIRouter(prefix="/v1", tags=["conversations"])
     response_model=ConversationSummary,
 )
 async def create_conversation(
-    persona_id: str,
+    persona_id: PersonaIdPath,
     body: CreateConversationRequest,
     request: Request,
     user: AuthenticatedUser = Depends(get_current_user),
@@ -111,6 +120,31 @@ async def list_conversations(
     return [_summary(r) for r in rows]
 
 
+def _message_view(m: dict[str, Any]) -> MessageView:
+    """Project one saved ``messages`` row onto the conversation GET's message shape."""
+    status_value = m.get("streaming_status")
+    return MessageView(
+        id=str(m["id"]),
+        role=str(m["role"]),
+        content=str(m["content"]),
+        created_at=m["created_at"],
+        channel=m.get("channel"),
+        # Spec 35 D-35-2: persisted routing tier for the per-message chip.
+        tier_used=cast("str | None", m.get("tier_used")),
+        # Spec P3 (P3-D-2): project the persisted ordered rich event log
+        # (P1's ``stream_events`` column) so the frontend reconstructs the
+        # interleaved view. Reuses the existing reattach-surface coercion;
+        # an empty/NULL column collapses to ``None`` → text-only render
+        # (byte-exact back-compat, criterion 5).
+        events=_coerce_stream_events(m.get("stream_events")) or None,
+        # Spec C0: the persona spoke first here; the badge survives a reload.
+        originated=bool(m.get("originated", False)),
+        # R9-333: how a streamed turn ended, so a client that lost the stream can
+        # tell a reply that finished cleanly from one that failed.
+        streaming_status=str(status_value) if status_value is not None else None,
+    )
+
+
 @router.get("/conversations/{conversation_id}", response_model=ConversationDetail)
 async def get_conversation(
     conversation_id: str,
@@ -127,26 +161,7 @@ async def get_conversation(
         persona_id=str(row["persona_id"]),
         title=str(row["title"]),
         origin=cast("Any", row["origin"]),
-        messages=[
-            MessageView(
-                id=str(m["id"]),
-                role=str(m["role"]),
-                content=str(m["content"]),
-                created_at=m["created_at"],
-                channel=m.get("channel"),
-                # Spec 35 D-35-2: persisted routing tier for the per-message chip.
-                tier_used=cast("str | None", m.get("tier_used")),
-                # Spec P3 (P3-D-2): project the persisted ordered rich event log
-                # (P1's ``stream_events`` column) so the frontend reconstructs the
-                # interleaved view. Reuses the existing reattach-surface coercion;
-                # an empty/NULL column collapses to ``None`` → text-only render
-                # (byte-exact back-compat, criterion 5).
-                events=_coerce_stream_events(m.get("stream_events")) or None,
-                # Spec C0: the persona spoke first here; the badge survives a reload.
-                originated=bool(m.get("originated", False)),
-            )
-            for m in messages
-        ],
+        messages=[_message_view(m) for m in messages],
         created_at=cast("datetime", row["created_at"]),
         updated_at=cast("datetime", row["updated_at"]),
     )
@@ -161,9 +176,20 @@ async def delete_conversation(
         default=False,
         description=(
             "Also forget the episodic memory this conversation produced (Spec K11, "
-            "D-K11-9) — exact match on chunks stamped with this conversation's id, "
-            "content-match fallback for legacy (pre-stamp) chunks. Off by default: "
-            "a plain delete leaves the persona's memory intact."
+            "D-K11-9): exact match on chunks stamped with this conversation's id, "
+            "content-match fallback for legacy (pre-stamp) chunks. Also takes the "
+            "facts learned from it out of Memory (R9-304): a fact only this "
+            "conversation supports is removed, one another source also supports loses "
+            "this conversation as a source but keeps its wording, which may still include "
+            "words from this conversation (R9-311); GET .../forget-preview counts them. 409 "
+            "while Memory is being reorganised: the conversation, its messages and its "
+            "memory stay, though its attached documents may already be removed; try "
+            "again to finish. A failed episodic forget is never left behind (R9-311): "
+            "where a background worker runs, it is recorded with the delete and retried "
+            "until done; elsewhere it runs first, and a failure keeps the conversation "
+            "for a retry (with the documents, its episodic memory may then be gone "
+            "already). "
+            "Off by default: a plain delete leaves the persona's memory intact."
         ),
     ),
 ) -> None:
@@ -185,7 +211,22 @@ async def delete_conversation(
        ``forget_memory=true``: see :func:`chat_service.delete_conversation`'s
        docstring for the exact ∪ content-match cascade. A no-op when the
        memory backend isn't composed (community/no-DB edition) — the
-       conversation delete itself is unaffected either way.
+       conversation delete itself is unaffected either way. Durable (R9-311,
+       :mod:`persona_api.services.conversation_memory_forget`): with a worker here
+       that runs the forget job, the forget is recorded in the row delete's
+       transaction and retried until done; without one it runs before the row, so
+       a failure leaves the conversation for a retry.
+    5. **Knowledge-graph facts** (R9-304), with ``forget_memory=true``: in the
+       row delete's own transaction, before the delete: see
+       :mod:`persona_api.services.forget_conversation_graph`. Atomic with the
+       row: a failure (or a 409 while a consolidation holds the graph) leaves
+       the conversation, its messages and its memory in place, and the delete
+       can be retried. The documents (step 2) run first and are not rolled back.
+
+    A turn still streaming in this conversation is cancelled first (R9-316), the way
+    persona erasure cancels its live work: it ends ``cancelled``, stops calling the
+    model, and is not charged, like any user cancel. Without this it ran on, failed
+    at its write-back once the row was gone, and ended as an error.
 
     404 if not the caller's conversation (RLS-scoped).
     """
@@ -196,6 +237,12 @@ async def delete_conversation(
         rls_engine=request.app.state.rls_engine, conversation_id=conversation_id
     )
     persona_id = str(conv["persona_id"])
+
+    # R9-316: after the ownership check (so a foreign id cancels nothing) and before anything
+    # is removed. Best effort and this process only, as ``_cancel_live_work`` is for a persona.
+    turns = getattr(request.app.state, "chat_turn_registry", None)
+    if turns is not None:
+        turns.request_cancel(conversation_id)
 
     # K11-T3: wire the forget cascade's collaborators only when actually asked for
     # AND the memory backend is composed — a keyless/community boot without a
@@ -211,10 +258,11 @@ async def delete_conversation(
             memory_service.match_episodic_by_text, memory_backend, audit_logger
         )
 
-    # T19 — document workspace + DocumentStore chunks cascade (R5-D-4: via the
-    # storage backend so uploads on S3 cascade-delete too). BEFORE the row goes: the
-    # chunks' RLS policy matches through the conversation, so once the row is deleted
-    # the chunk delete matches nothing and they stay behind (fourth review finding 7).
+    # T19: document workspace + DocumentStore chunks (R5-D-4: via the storage backend so
+    # uploads on S3 go too). BEFORE the row (R9-284): on hosted, document chunks are visible to
+    # persona_app only through their conversation, so after the row delete this removed
+    # nothing; and a store failure there answered 500 for a conversation already gone. Now a
+    # failure leaves the conversation in place and the delete can be retried.
     # The documents waiting for the index leave its backlog too.
     file_storage = getattr(request.app.state, "file_storage", None)
     # Spec FV0 T9b (the owner's option A): every document's file in the conversation,
@@ -267,16 +315,55 @@ async def delete_conversation(
         except Exception:  # noqa: BLE001 - a waiting document of a deleted conversation is skipped
             _log.warning("could not drop the index backlog of {}", conversation_id)
 
-    # DB delete (existing cascade to messages + turn_logs) + the K11-T3 episodic cascade.
-    chat_service.delete_conversation(
-        rls_engine=request.app.state.rls_engine,
-        conversation_id=conversation_id,
-        forget_memory=forget_memory,
-        persona_id=persona_id,
-        episodic_store=episodic_store,
-        match_texts=match_texts,
-        match_floor=memory_service.ForgetSettings().similarity_floor,
+    # R9-311: how the episodic forget is kept from being stranded by a failure. Durable when a
+    # worker here runs the forget job; otherwise the forget runs before the row delete.
+    memory_plan = (
+        conversation_memory_forget.plan(
+            owner_id=user.id,
+            conversation_id=conversation_id,
+            durable=conversation_memory_forget_queue_available(
+                job_queue=getattr(request.app.state, "job_queue", None),
+                in_process_worker=getattr(request.app.state, "in_process_worker", None),
+            ),
+        )
+        if episodic_store is not None
+        else None
     )
+
+    # R9-304: forgetting the memory also takes the facts learned here out of the graph, in the
+    # row delete's own transaction (see forget_conversation_graph). A no-op off Postgres.
+    graph_forget = (
+        functools.partial(
+            forget_conversation_graph.forget_conversation_graph,
+            owner_id=user.id,
+            conversation_id=conversation_id,
+        )
+        if forget_memory
+        else None
+    )
+
+    # DB delete (existing cascade to messages + turn_logs) + the K11-T3 episodic cascade. Off the
+    # event loop: the graph step may wait for a running consolidation (R9-287's bound, 15 s).
+    try:
+        graph_counts = await asyncio.to_thread(
+            chat_service.delete_conversation,
+            rls_engine=request.app.state.rls_engine,
+            conversation_id=conversation_id,
+            forget_memory=forget_memory,
+            persona_id=persona_id,
+            episodic_store=episodic_store,
+            match_texts=match_texts,
+            match_floor=memory_service.ForgetSettings().similarity_floor,
+            graph_forget=graph_forget,
+            memory_plan=memory_plan,
+        )
+    except GraphNodeBusyError as exc:
+        # The row and the graph are one transaction, so both stay (the documents above may be
+        # gone already); a retry finishes the delete.
+        raise MemoryNodeChangedError(
+            "this conversation's memory is being reorganised, try again",
+            context={"conversation_id": conversation_id},
+        ) from exc
 
     # (Spec 13 T12 inserts its image-workspace-cascade here when it lands.)
 
@@ -285,12 +372,51 @@ async def delete_conversation(
         user_id=user.id,
         action="conversation.delete",
         target=conversation_id,
+        metadata=_graph_audit(graph_counts),
     )
     # R9-012: post-commit sidebar liveness ping (see create_conversation).
     notifications_service.publish_sidebar_changed(
         getattr(request.app.state, "event_channel", None),
         owner_id=user.id,
         reason="conversation.deleted",
+    )
+
+
+def _graph_audit(counts: dict[str, int] | None) -> dict[str, str] | None:
+    """The graph step's counts for the audit row: numbers only, never ids or content."""
+    if not counts:
+        return None
+    return {
+        "graph_facts_removed": str(counts.get("nodes_deleted", 0)),
+        "graph_facts_stripped": str(counts.get("nodes_stripped", 0)),
+    }
+
+
+@router.get(
+    "/conversations/{conversation_id}/forget-preview",
+    response_model=ConversationForgetPreview,
+)
+async def preview_conversation_forget(
+    conversation_id: str,
+    request: Request,
+    user: AuthenticatedUser = Depends(get_current_user),
+) -> ConversationForgetPreview:
+    """How many Memory facts forgetting this conversation's memory would remove (R9-304).
+
+    For the delete dialog's "also forget" choice. A pure read: nothing is deleted. 404 if the
+    conversation is not the caller's. Zeros where there is no graph.
+    """
+    chat_service.get_conversation(
+        rls_engine=request.app.state.rls_engine, conversation_id=conversation_id
+    )
+    counts = await asyncio.to_thread(
+        forget_conversation_graph.preview,
+        request.app.state.rls_engine,
+        owner_id=user.id,
+        conversation_id=conversation_id,
+    )
+    return ConversationForgetPreview(
+        facts_removed=counts.facts_removed, facts_kept=counts.facts_kept
     )
 
 
@@ -448,10 +574,6 @@ async def post_message(
         conversation_id=conversation_id,
         user_message=body.content,
         channel=body.channel,
-        title_builder=getattr(request.app.state, "title_builder", None),
-        # R9-020: the R9-012 live channel — a first-turn title write publishes
-        # sidebar.changed so open tabs pick the new title up without a reload.
-        event_channel=getattr(request.app.state, "event_channel", None),
         images=list(body.images) if body.images else None,
         turn_has_image=turn_has_image,
         document_context=document_context,
@@ -461,6 +583,8 @@ async def post_message(
         # Spec R7 (R7-D-4): the per-user long-op concurrency cap (chat SSE). 0 =
         # uncapped (community / unset), so existing behaviour is unchanged.
         max_concurrent_long_ops=getattr(request.app.state, "max_concurrent_long_ops", 0),
+        # R9-318: always set by the app; no fallback, so a missing name fails loudly.
+        long_op_instance=request.app.state.long_op_instance,
         # R5-D-4: the file-storage backend the turn resolves inbound image bytes
         # through (local/S3). workspace_root stays for the deferred file-tool paths.
         file_storage=getattr(request.app.state, "file_storage", None),
@@ -529,10 +653,10 @@ async def regenerate_message(
         owner_id=user.id,
         conversation_id=conversation_id,
         assistant_message_id=assistant_message_id,
-        title_builder=getattr(request.app.state, "title_builder", None),
-        event_channel=getattr(request.app.state, "event_channel", None),
         workspace_root=getattr(request.app.state, "workspace_root", None),
         max_concurrent_long_ops=getattr(request.app.state, "max_concurrent_long_ops", 0),
+        # R9-318: always set by the app; no fallback, so a missing name fails loudly.
+        long_op_instance=request.app.state.long_op_instance,
         file_storage=getattr(request.app.state, "file_storage", None),
     )
     return StreamingResponse(
@@ -582,11 +706,13 @@ async def edit_message(
         conversation_id=conversation_id,
         user_message_id=message_id,
         new_content=body.content,
-        title_builder=getattr(request.app.state, "title_builder", None),
-        event_channel=getattr(request.app.state, "event_channel", None),
         workspace_root=getattr(request.app.state, "workspace_root", None),
         max_concurrent_long_ops=getattr(request.app.state, "max_concurrent_long_ops", 0),
+        # R9-318: always set by the app; no fallback, so a missing name fails loudly.
+        long_op_instance=request.app.state.long_op_instance,
         file_storage=getattr(request.app.state, "file_storage", None),
+        # R9-317: an edit of the first message is re-titled by the billed title job.
+        job_queue=getattr(request.app.state, "job_queue", None),
     )
     return StreamingResponse(
         chat_service.stream_turn(handle),

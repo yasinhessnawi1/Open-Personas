@@ -22,13 +22,13 @@ from persona.documents.errors import (
 )
 from persona.documents.ingest import IngestStrategy
 from persona.stores.document_store import DocumentStore
+from persona_api.errors import DocumentReadError
 from persona_api.services import document_service
 from persona_api.services.document_parsing import ThreadDocumentParser
 from persona_api.services.document_service import (
     DOCUMENT_DIR_NAME,
     UNREADABLE_DOCUMENT_SENTENCE,
     DocumentRef,
-    DocumentUnreadableError,
     build_document_context,
     get_document_text,
     list_for_conversation,
@@ -76,7 +76,13 @@ class _InMemoryBackend:
     ) -> list[PersonaChunk]:
         return list(self.store.get((persona_id, store_kind), []))[:top_k]
 
-    def get_all(self, *, persona_id: str, store_kind: str) -> list[PersonaChunk]:
+    def get_all(
+        self,
+        *,
+        persona_id: str,
+        store_kind: str,
+        include_embeddings: bool = True,  # noqa: ARG002 - R9-208, a fake holds no vectors
+    ) -> list[PersonaChunk]:
         return list(self.store.get((persona_id, store_kind), []))
 
     def delete_persona(self, persona_id: str, store_kind: str) -> None:
@@ -470,7 +476,7 @@ class TestGetDocumentText:
     ) -> None:
         ref = _legacy_doc(sandbox_root, document_store)
         (_documents_dir(sandbox_root) / f"{ref.doc_ref}.txt").unlink()
-        with pytest.raises(DocumentUnreadableError) as caught:
+        with pytest.raises(DocumentReadError) as caught:
             _text_for(sandbox_root, ref, ThreadDocumentParser())
         assert caught.value.context["reason"] == "original_missing"
 
@@ -595,7 +601,7 @@ class TestExtractedTextSidecar:
     ) -> None:
         ref = _legacy_doc(sandbox_root, document_store)
         parser = _RefusingParser()
-        with pytest.raises(DocumentUnreadableError) as caught:
+        with pytest.raises(DocumentReadError) as caught:
             _text_for(sandbox_root, ref, parser)
         # A re-parse, by the owner, with no rendering: exempt from the upload limit and
         # waiting only briefly for a busy pool.
@@ -1220,7 +1226,7 @@ class TestEveryFileIsFoundByItsExactName:
     ) -> None:
         a, b = self._shadowing_pair(sandbox_root, document_store)
         pointed = a.model_copy(update={"workspace_path": b.workspace_path, "text_stored": False})
-        with pytest.raises(DocumentUnreadableError) as caught:
+        with pytest.raises(DocumentReadError) as caught:
             _text_for(sandbox_root, pointed, ThreadDocumentParser())
         assert caught.value.context["reason"] == "original_missing"
 

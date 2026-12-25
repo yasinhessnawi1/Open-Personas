@@ -10,6 +10,7 @@ from __future__ import annotations
 from persona_api.jobs.handlers.title_refresh import (
     TITLE_REFRESH_JOB_TYPE,
     TitleRefreshJobPayload,
+    enqueue_title_refresh,
     title_refresh_idempotency_key,
 )
 from persona_api.services.title_trigger import (
@@ -20,11 +21,13 @@ from persona_api.services.title_trigger import (
 
 
 class _RecordingQueue:
-    def __init__(self) -> None:
+    def __init__(self, *, accept: bool = True) -> None:
         self.calls: list[dict[str, object]] = []
+        self._accept = accept
 
-    def enqueue(self, **kwargs: object) -> None:
+    def enqueue(self, **kwargs: object) -> object | None:
         self.calls.append(kwargs)
+        return object() if self._accept else None
 
 
 # ----- the crossing function: exact set, no re-fire ---------------------------
@@ -146,3 +149,103 @@ def test_idempotency_key_shape_is_title_conv_threshold() -> None:
         TitleRefreshJobPayload(conversation_id="conv_9", threshold=50)
     )
     assert key != other  # a later threshold is a NEW refresh, never deduped away
+
+
+# ----- R9-317: an edited first message is re-titled through the same job ------
+
+
+def test_an_edit_retitle_has_its_own_key_per_edited_message() -> None:
+    # The first exchange already spent ``title:{conv}:2``; an edit of the first
+    # message needs a key of its own or A0 would dedup it away. One per edit: each
+    # edit supersedes a different message.
+    payload = TitleRefreshJobPayload(
+        conversation_id="conv_9", threshold=2, edited_message_id="msg_old"
+    )
+    assert title_refresh_idempotency_key(payload) == "title:conv_9:edit:msg_old"
+    assert title_refresh_idempotency_key(payload) != title_refresh_idempotency_key(
+        TitleRefreshJobPayload(conversation_id="conv_9", threshold=2)
+    )
+
+
+def test_enqueue_for_an_edit_carries_the_edited_message() -> None:
+    q = _RecordingQueue()
+    enqueue_title_refresh(
+        q,  # type: ignore[arg-type]
+        owner_id="u1",
+        conversation_id="conv_1",
+        threshold=2,
+        edited_message_id="msg_old",
+    )
+    (call,) = q.calls
+    assert call["idempotency_key"] == "title:conv_1:edit:msg_old"
+    assert call["payload"] == {
+        "conversation_id": "conv_1",
+        "threshold": 2,
+        "edited_message_id": "msg_old",
+    }
+
+
+def test_a_threshold_payload_stored_before_the_edit_field_still_loads() -> None:
+    # Rows already in the jobs table carry only conversation_id + threshold.
+    payload = TitleRefreshJobPayload.model_validate({"conversation_id": "c", "threshold": 4})
+    assert payload.edited_message_id is None
+    assert title_refresh_idempotency_key(payload) == "title:c:4"
+
+
+def test_the_trigger_says_whether_it_inserted_a_job() -> None:
+    # PR #73 review L1: the edit re-title hook needs to know whether this very
+    # completion queued the threshold job.
+    assert (
+        enqueue_conversation_title_refresh(
+            _RecordingQueue(),  # type: ignore[arg-type]
+            owner_id="u1",
+            conversation_id="c",
+            previous_count=0,
+            new_count=2,
+        )
+        is True
+    )
+    assert (
+        enqueue_conversation_title_refresh(
+            _RecordingQueue(accept=False),  # type: ignore[arg-type]
+            owner_id="u1",
+            conversation_id="c",
+            previous_count=0,
+            new_count=2,
+        )
+        is False
+    )
+    assert (
+        enqueue_conversation_title_refresh(
+            _RecordingQueue(),  # type: ignore[arg-type]
+            owner_id="u1",
+            conversation_id="c",
+            previous_count=2,
+            new_count=3,
+        )
+        is False
+    )
+    assert (
+        enqueue_conversation_title_refresh(
+            None, owner_id="u1", conversation_id="c", previous_count=0, new_count=2
+        )
+        is False
+    )
+
+
+def test_a_backfill_job_has_its_own_key_namespace() -> None:
+    # PR #73 review M1: a dead threshold job must not block the sweep's retry, so
+    # the sweep never reuses ``title:{conv}:{n}``.
+    payload = TitleRefreshJobPayload(conversation_id="conv_9", threshold=2, backfill=True)
+    assert title_refresh_idempotency_key(payload) == "title:conv_9:backfill:2"
+    q = _RecordingQueue()
+    enqueue_title_refresh(
+        q,  # type: ignore[arg-type]
+        owner_id="u1",
+        conversation_id="conv_9",
+        threshold=2,
+        backfill=True,
+    )
+    (call,) = q.calls
+    assert call["idempotency_key"] == "title:conv_9:backfill:2"
+    assert call["payload"] == {"conversation_id": "conv_9", "threshold": 2, "backfill": True}

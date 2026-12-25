@@ -55,6 +55,7 @@ from persona.imagegen import (
     ImageGenOptions,
     ImageProviderError,
 )
+from persona.imagegen.multi_model_image import MultiModelImageBackend
 from persona_api.app import create_app
 from persona_api.auth import AuthenticatedUser
 from persona_api.config import APIConfig
@@ -634,6 +635,28 @@ def test_imagegen_provider_transient_error_returns_502(
     assert 50 in deltas, f"expected refund entry, got {deltas}"
 
 
+def test_imagegen_every_model_failed_returns_502_and_refunds(
+    client: tuple[TestClient, str, str, Path, Engine],
+) -> None:
+    """A chain that runs out of models: the same 502, no provider detail, credits back."""
+    c, uid_a, _uid_b, _ws, su = client
+    pid = _create_persona(c, uid_a)
+    c.app.state.image_backend = MultiModelImageBackend(
+        backends=[_ProviderErrorBackend(), _ProviderErrorBackend()], max_retries_per_backend=0
+    )
+
+    resp = c.post(f"/v1/personas/{pid}/imagegen", json={"prompt": "anything"}, headers=_auth(uid_a))
+
+    assert resp.status_code == 502, resp.text
+    assert resp.json()["detail"] == {
+        "error": "provider_error",
+        "detail": "every image model failed",
+    }
+    deltas = _tx_deltas(su, uid_a)
+    assert -50 in deltas, f"expected ceiling deduct entry, got {deltas}"
+    assert 50 in deltas, f"expected refund entry, got {deltas}"
+
+
 # ---------------------------------------------------------------------------
 # Scenario 6: auth missing → 401.
 # ---------------------------------------------------------------------------
@@ -646,7 +669,7 @@ def test_imagegen_auth_missing_returns_401(
     c, _uid_a, _uid_b, _ws, _su = client
     # Even a real persona id is irrelevant — the bearer check fires first.
     resp = c.post(
-        "/v1/personas/p_does_not_matter/imagegen",
+        "/v1/personas/persona_0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e/imagegen",
         json={"prompt": "anything"},
     )
     assert resp.status_code == 401

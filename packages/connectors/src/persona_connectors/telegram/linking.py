@@ -53,7 +53,7 @@ _DEEP_LINK_TOKEN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _LINKED_MESSAGE = "You're linked! Just message a persona by name to start."
 _FAILED_MESSAGE = (
     "That link didn't work — it may have expired or already been used. "
-    "Generate a fresh link from your Open Persona settings and try again."
+    "Generate a fresh link from your Open Personas settings and try again."
 )
 
 

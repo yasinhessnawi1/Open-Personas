@@ -28,7 +28,9 @@ from persona_api.approvals.store import ApprovalStore
 from persona_api.jobs.queue import JobQueue
 from persona_api.schedules.store import ScheduleStore
 from persona_api.services.origination_adapters import OriginatorApprovalNotifier
+from persona_api.services.worker_gate import queued_leg_gate
 from persona_api.tasks.continuation import TaskContinuation
+from persona_api.tasks.hold import TaskHold
 from persona_api.tasks.store import CheckpointStore, TaskStore
 
 if TYPE_CHECKING:
@@ -63,8 +65,14 @@ class ApprovalResolutionService:
         audit_logger: AuditLogger | None = None,
         checkpoint_token_budget: int = DEFAULT_CHECKPOINT_TOKEN_BUDGET,
         channels: ChannelDeliverers | None = None,
+        check_worker_presence: bool = False,
     ) -> None:
         self._engine = engine
+        # R9-358: on in the api root. After an approved action ran and its leg was queued,
+        # the resolver asks whether a live worker runs legs, and when none does its note
+        # says the task carries on once background work is running again. Off (the default,
+        # every harness that builds its own service): nothing is asked, as before.
+        self._check_worker_presence = check_worker_presence
         self._factory = factory
         self._edition = edition
         # Finding K (completion sweep, part 2): an APPROVE resumes a leg and writes its
@@ -113,6 +121,10 @@ class ApprovalResolutionService:
                 tasks=tasks,
                 channels=self._channels,
             ),
+            # R9-239 part 1: a decision on a paused task, or one at its cap, is carried out
+            # and its next leg held for Resume or Raise cap (D-ORCH-11-18-d (2)).
+            hold=TaskHold(engine),
+            leg_worker_note=queued_leg_gate(engine) if self._check_worker_presence else None,
         )
 
     async def resolve(

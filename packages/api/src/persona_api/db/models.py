@@ -24,6 +24,8 @@ Decisions in force here:
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
     JSON,
@@ -48,8 +50,11 @@ from sqlalchemy import (
     UniqueConstraint,
     func,
     text,
+    true,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, REAL, TSVECTOR
+from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.sql.elements import ColumnElement
 
 
 def _json() -> JSON:
@@ -73,6 +78,7 @@ __all__ = [
     "document_index_backlog",
     "file_versions",
     "files",
+    "forgotten_conversations",
     "free_model_daily_usage",
     "graph_consolidation_markers",
     "graph_edges",
@@ -93,12 +99,16 @@ __all__ = [
     "subscription",
     "request_telemetry",
     "runs",
+    "erasures",
     "schedules",
+    "sensitive_data_consent_history",
     "store_audit_events",
     "tool_audit_events",
     "turn_logs",
     "user_mcp_servers",
     "users",
+    "wellbeing_disclosures",
+    "worker_job_types",
 ]
 
 # bge-small-en-v1.5 (architecture §4.3). The column is hard-coded to this dim;
@@ -155,8 +165,111 @@ users = Table(
     # blank/whitespace-only is rejected at the write boundary (422, the request
     # schema), not by a DB CHECK.
     Column("preferred_model", Text),
+    # D-OWNER-12-10-b ruling 8 (migration 072): the LATEST answer to the one-time
+    # sensitive-data question (GDPR Article 9), when it was given and the id of the wording
+    # shown. Every answer is also appended to ``sensitive_data_consent_history`` in the same
+    # write. NULL until the user answers; nothing reads it to gate a channel (connectors
+    # never block on it). Both go with the account (this row, and the history's cascade).
+    Column("sensitive_data_consent", Text),
+    Column("sensitive_data_consent_at", DateTime(timezone=True)),
+    Column("sensitive_data_consent_version", Text),
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    CheckConstraint(
+        "sensitive_data_consent IN ('agreed', 'declined')",
+        name="users_sensitive_data_consent_check",
+    ),
 )
+
+
+class PersonaStampAfter(ColumnElement[datetime]):
+    """The ``updated_at`` an ``UPDATE`` of ``personas`` sets: now, and past the stored one.
+
+    R9-359: the editor's version check (``expected_updated_at``) compares stamps, so for one
+    persona row the stamp must never repeat and never go back, whichever writer runs. Plain
+    ``now()`` did not hold that on the community SQLite, where ``CURRENT_TIMESTAMP`` has whole
+    seconds: a consent write after a grant set the stamp back to the second an editor had
+    loaded, and that editor's stale save was accepted and dropped the grant.
+
+    This is one SQL expression over the row's stored ``updated_at``, computed by the database
+    inside the same ``UPDATE`` (so under that statement's row lock, with no read first): the
+    database clock to the microsecond, or one microsecond past the stored stamp when that is
+    later (a clock that stepped back, or two writes in one clock tick). It is the column's
+    ``onupdate``, so every ``update(personas)`` that does not set ``updated_at`` itself gets
+    it; no migration, ``onupdate`` is applied by SQLAlchemy when it builds the statement.
+
+    Postgres: ``GREATEST(now(), updated_at + 1 microsecond)``. SQLite stores the stamp as text
+    (``YYYY-MM-DD HH:MM:SS[.ffffff]``, whole seconds from ``CURRENT_TIMESTAMP``, or an ISO 8601
+    form with a ``T``, a ``Z`` or a zone suffix from another writer); the stored text is first
+    normalised to ``YYYY-MM-DD HH:MM:SS.ffffff`` in UTC, one microsecond is added to it as
+    text (with the carry into the next second through ``strftime``), and the later of that and
+    the clock, which compare in time order as text, is kept.
+    """
+
+    inherit_cache = True
+    type = DateTime(timezone=True)
+
+
+#: The SQLite form of :class:`PersonaStampAfter`. The stored stamp is normally
+#: ``YYYY-MM-DD HH:MM:SS[.ffffff]`` in UTC, but a writer may have stored it in ISO 8601 form
+#: (a ``T``, a ``Z``, a zone suffix such as ``+01:00``). It is normalised first, so the
+#: result always parses: the whole seconds go through ``strftime`` (which reads every one of
+#: those forms and shifts a zone to UTC) with the fraction cut off, so it cannot round up
+#: into the next second; the fraction's digits are kept as text, padded to six. A NULL, which
+#: the real column never holds, or text ``strftime`` cannot read, is the earliest stamp, so
+#: the clock wins.
+_SQLITE_RAW = "coalesce(updated_at, '')"
+#: Everything after ``YYYY-MM-DD HH:MM:SS``: ``[.digits][zone]``.
+_SQLITE_REST = f"substr({_SQLITE_RAW}, 20)"
+_SQLITE_FRACTION_AND_ZONE = (
+    f"(CASE WHEN substr({_SQLITE_REST}, 1, 1) = '.' THEN substr({_SQLITE_REST}, 2) ELSE '' END)"
+)
+#: The fraction and zone with each zone mark turned into a space, so the digits end there.
+_SQLITE_MARKED = (
+    f"(replace(replace(replace(replace({_SQLITE_FRACTION_AND_ZONE}, '+', ' '), '-', ' '), "
+    "'Z', ' '), 'z', ' ') || ' ')"
+)
+_SQLITE_DIGITS = f"substr({_SQLITE_MARKED}, 1, instr({_SQLITE_MARKED}, ' ') - 1)"
+_SQLITE_ZONE = (
+    f"(CASE WHEN substr({_SQLITE_REST}, 1, 1) = '.' "
+    f"THEN substr({_SQLITE_FRACTION_AND_ZONE}, length({_SQLITE_DIGITS}) + 1) "
+    f"ELSE {_SQLITE_REST} END)"
+)
+_SQLITE_SECONDS = (
+    "coalesce(strftime('%Y-%m-%d %H:%M:%S', "
+    f"substr({_SQLITE_RAW}, 1, 19) || {_SQLITE_ZONE}), '0000-00-00 00:00:00')"
+)
+#: The stored stamp as ``YYYY-MM-DD HH:MM:SS.ffffff`` in UTC.
+_SQLITE_STORED = f"({_SQLITE_SECONDS} || '.' || substr({_SQLITE_DIGITS} || '000000', 1, 6))"
+_N = _SQLITE_STORED
+_SQLITE_STAMP_AFTER = (
+    "max(strftime('%Y-%m-%d %H:%M:%f', 'now') || '000', "
+    f"CASE WHEN substr({_N}, 21, 6) = '999999' "
+    f"THEN strftime('%Y-%m-%d %H:%M:%S', substr({_N}, 1, 19), '+1 seconds') || '.000000' "
+    f"ELSE substr({_N}, 1, 20) || printf('%06d', CAST(substr({_N}, 21, 6) AS INTEGER) + 1) END)"
+)
+
+
+@compiles(PersonaStampAfter)
+def _persona_stamp_after_postgres(
+    _element: PersonaStampAfter, _compiler: object, **_kw: object
+) -> str:
+    return "GREATEST(now(), updated_at + interval '1 microsecond')"
+
+
+@compiles(PersonaStampAfter, "sqlite")
+def _persona_stamp_after_sqlite(
+    _element: PersonaStampAfter, compiler: object, **_kw: object
+) -> str:
+    # The literal ``%`` of strftime must survive the driver's paramstyle.
+    if getattr(getattr(compiler, "preparer", None), "_double_percents", False):
+        return _SQLITE_STAMP_AFTER.replace("%", "%%")
+    return _SQLITE_STAMP_AFTER
+
+
+def persona_stamp_after() -> PersonaStampAfter:
+    """The shared ``updated_at`` for a write of a persona row (see :class:`PersonaStampAfter`)."""
+    return PersonaStampAfter()
+
 
 personas = Table(
     "personas",
@@ -185,19 +298,23 @@ personas = Table(
     # Like ``avatar_url`` this is an API-row presentation field, NOT part of the
     # persona YAML schema, so it does not move ``schema_version``.
     Column("avatar_source", Text),
+    # R9-293: false from the create's INSERT until its identity is indexed. A row still
+    # false is a create that never finished: hidden from the owner, and erased by the sweep.
+    Column("create_complete", Boolean, nullable=False, server_default=text("true")),
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     # R9-021: onupdate stamps every Core update(personas_t) that doesn't set the
-    # column explicitly (all current write sites omit it) — without this the value
-    # freezes at INSERT time forever. Client-side SQLAlchemy behavior, both dialects
-    # (community SQLite inherits it via the to_metadata() copy in db/community.py);
-    # no migration needed. Semantics: ANY persona-row mutation bumps updated_at
-    # (yaml save, avatar, consent/dial toggles) — "recently updated" = recently touched.
+    # column explicitly; without this the value freezes at INSERT time forever.
+    # Client-side SQLAlchemy behavior, both dialects (community SQLite inherits it via
+    # the to_metadata() copy in db/community.py); no migration needed. Semantics: ANY
+    # persona-row mutation bumps updated_at (yaml save, avatar, consent/dial toggles).
+    # R9-359: the value is persona_stamp_after(), never plain now(): for one row the
+    # stamp never repeats and never goes back, which the editor's version check needs.
     Column(
         "updated_at",
         DateTime(timezone=True),
         nullable=False,
         server_default=func.now(),
-        onupdate=func.now(),
+        onupdate=persona_stamp_after(),
     ),
     # Spec 21 T09 (D-21-7): tri-state auto-dispatch consent. NULL = never asked /
     # revoked-to-ask, TRUE = granted, FALSE = explicitly declined (stable, never
@@ -220,6 +337,10 @@ personas = Table(
     UniqueConstraint("id", "owner_id", name="uq_personas_id_owner"),
     Index("idx_personas_owner", "owner_id"),
 )
+
+#: R9-293: every owner-facing read of personas keeps this; a create that has not finished
+#: (or never will: the process died before its undo) is not the owner's persona yet.
+persona_complete = personas.c.create_complete == true()
 
 conversations = Table(
     "conversations",
@@ -464,7 +585,7 @@ jobs = Table(
         postgresql_where=text("state IN ('claimed', 'running')"),
     ),
     # D-FV0-31: the serial-type claim asks "is a job of this type in flight?" on every claim
-    # (one document-index slice at a time). Partial: only in-flight jobs. Migration 059.
+    # (one document-index slice at a time). Partial: only in-flight jobs. Migration 074.
     Index(
         "idx_jobs_inflight_by_type",
         "type",
@@ -671,6 +792,16 @@ memory_chunks = Table(
         "kind",
         postgresql_where=text("superseded_by IS NULL"),
     ),
+    # One current version per chain (R9-205, migration 059). Named again in
+    # persona.stores.postgres.CHAIN_HEAD_INDEX, which recognises its violation.
+    Index(
+        "uq_memory_chain_head",
+        "persona_id",
+        "kind",
+        "logical_id",
+        unique=True,
+        postgresql_where=text("superseded_by IS NULL AND logical_id IS NOT NULL"),
+    ),
     # Spec K8: the recent() pushdown index — ORDER BY (created_at, id) DESC
     # LIMIT is index-served (K8-D-6: created_at is the insertion-order key;
     # ids mix count-era and uuidv7-era formats and must never be sorted bare).
@@ -742,7 +873,7 @@ rate_limit_buckets = Table(
 # D-FV0-31 (fourth security review finding 1): each owner's retrieval documents waiting
 # for the background index. The index runs one ``document_ingest`` job per OWNER, which
 # walks this list; a document is a row here, never a job of its own, so one owner's many
-# documents cannot fill the serial index lane. RLS-scoped by ``owner_id`` (migration 060).
+# documents cannot fill the serial index lane. RLS-scoped by ``owner_id`` (migration 075).
 document_index_backlog = Table(
     "document_index_backlog",
     metadata,
@@ -754,12 +885,12 @@ document_index_backlog = Table(
     PrimaryKeyConstraint("owner_id", "conversation_id", "doc_ref"),
 )
 
-# Spec FV0 (D-FV0-30, the re-plan's section 3; migration 061): a persona's files and every
+# Spec FV0 (D-FV0-30, the re-plan's section 3; migration 076): a persona's files and every
 # version of each. ``files`` is one row per file, its head version moved only by a
 # compare-and-set on ``head_version`` (D-FV0-19); ``file_versions`` is append-only, one row
 # per version, keyed (file_id, version) so a double head is impossible. A version's bytes
 # live in the workspace under ``workspace_path`` (``files/<hash>/<name>``). Both tables are
-# owner-scoped under RLS created entirely in 061; the composite foreign keys keep the
+# owner-scoped under RLS created entirely in 076; the composite foreign keys keep the
 # direct ``owner_id`` honest: a file cannot name another owner's persona, and a version
 # cannot claim another owner's file. An uploaded T0 document links to its file by
 # ``document_ref`` (its doc ref), one file per (conversation, document); so does a
@@ -926,6 +1057,11 @@ subscription = Table(
     # the trigger). When ON and the balance CROSSES below $2, a background off-session $10
     # charge tops up via the ``payment_intent.succeeded`` webhook (idempotent on the PI id).
     Column("auto_topup_enabled", Boolean, nullable=False, server_default=text("false")),
+    # D-OWNER-12-10-b ruling 7 (migration 071): when the user asked for auto top-up to start
+    # at once, and the id of the wording they saw. Written with the flag when it is armed;
+    # each top-up invoice carries both, and the engine refuses an armed row without them.
+    Column("auto_topup_consent_at", DateTime(timezone=True)),
+    Column("auto_topup_consent_version", Text),
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     # One Stripe subscription id maps to one user (partial-unique — NULL for Free users).
@@ -1020,6 +1156,11 @@ inflight_ops = Table(
     Column("user_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
     Column("op_class", Text, nullable=False),
     Column("started_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    # R9-318 (migration 070): the api instance and the process boot that took the slot, so
+    # the next boot frees the slots a dead process left (``release_previous_boot_long_ops``)
+    # instead of leaving them for the TTL. NULL on a slot written before 070.
+    Column("instance_id", Text),
+    Column("boot_id", Text),
     # The count-filter admission (``WHERE count(inflight) < :max``) reads this index.
     Index("idx_inflight_by_owner", "user_id", "op_class"),
 )
@@ -1617,6 +1758,10 @@ connector_channels = Table(
     Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     # Tenant-consistent persona reference (matches the conversations table pattern).
     # NULL active_persona_id ⇒ MATCH SIMPLE skips the check (no active persona yet).
+    # A plain SET NULL on this composite key would null owner_id too (NOT NULL), so on
+    # Postgres 15+ migration 060 narrows it to SET NULL (active_persona_id); SQLite (legacy
+    # community) has no column list, which is why the plain form stays declared here and
+    # persona_service.delete_persona clears the pointer itself before the row goes.
     ForeignKeyConstraint(
         ["active_persona_id", "owner_id"],
         ["personas.id", "personas.owner_id"],
@@ -1718,6 +1863,82 @@ synthesis_markers = Table(
         name="uq_synthesis_markers_owner_kind_interaction",
     ),
     Index("idx_synthesis_markers_owner", "owner_id"),
+)
+
+
+# R9-253: the durable per-interaction disclosure fact the initiative wellbeing gate reads. The
+# gate once derived "this interaction carried a disclosure" from the tagged nodes that exist
+# now, so forgetting the tagged node un-gated the untagged nodes learned beside it. A row is
+# written whenever synthesis or a direct write sees a wellbeing disclosure, and it is never
+# cleared by a node or conversation deletion (the nodes learned from a conversation outlive
+# it). It holds ids and a time only, never the text or the category (D-ORCH-11-18-m). It goes
+# with its persona (the persona erasure's row step cascades) or its account. Created with its
+# RLS ENTIRELY in its own migration (065, the 015 template); deliberately NOT in
+# ``db/rls._POLICIES``. Cloud and managed community only, like ``synthesis_markers``.
+wellbeing_disclosures = Table(
+    "wellbeing_disclosures",
+    metadata,
+    Column("owner_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
+    Column("persona_id", Text, ForeignKey("personas.id", ondelete="CASCADE"), nullable=False),
+    # A conversation, run or task id: the gate is kind-agnostic, so the kind is not kept.
+    Column("interaction_id", Text, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    # D-ORCH-11-18-u (migration 066): the user's "fine to bring this up" release. Every
+    # recorded disclosure bumps ``disclosure_seq``; a release covers the disclosures recorded
+    # so far (``released_seq``), so a later one holds the conversation back again. A counter,
+    # not a clock, decides "later": the record and the release lock this same row.
+    Column("disclosure_seq", BigInteger, nullable=False, server_default=text("1")),
+    Column("released_seq", BigInteger, nullable=True),
+    Column("released_at", DateTime(timezone=True), nullable=True),
+    PrimaryKeyConstraint("owner_id", "interaction_id", name="pk_wellbeing_disclosures"),
+    Index("idx_wellbeing_disclosures_persona", "persona_id"),
+    CheckConstraint(
+        "released_seq IS NULL OR released_seq <= disclosure_seq",
+        name="ck_wellbeing_disclosures_release_seq",
+    ),
+    CheckConstraint(
+        "(released_seq IS NULL) = (released_at IS NULL)",
+        name="ck_wellbeing_disclosures_release_pair",
+    ),
+)
+
+
+# D-OWNER-12-10-b ruling 8 (migration 072): every answer to the sensitive-data question, in
+# order, never updated or deleted by the app (its RLS grants the owner SELECT and INSERT
+# only). The ``users`` columns hold the latest answer; this shows what the user had agreed to
+# at any time between two answers (GDPR Article 7(1): the controller can show the consent).
+# Created with its RLS ENTIRELY in migration 072 (the 015 template), not in
+# ``db/rls._POLICIES``. It goes with the account: ``owner_id`` cascades from ``users``.
+sensitive_data_consent_history = Table(
+    "sensitive_data_consent_history",
+    metadata,
+    Column("id", Text, primary_key=True, server_default=_uuid_pk),
+    Column("owner_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
+    Column("choice", Text, nullable=False),
+    Column("wording_version", Text, nullable=False),
+    Column("answered_at", DateTime(timezone=True), nullable=False),
+    Index("idx_sensitive_data_consent_history_owner", "owner_id", "answered_at"),
+    CheckConstraint(
+        "choice IN ('agreed', 'declined')",
+        name="ck_sensitive_data_consent_history_choice",
+    ),
+)
+
+
+# R9-311 (migration 068): a conversation whose memory was forgotten. Written in the
+# transaction that deletes the conversation's row with ``forget_memory``; read by the memory
+# owner guard, which refuses a memory row stamped with a forgotten conversation, so a write that
+# was still in flight cannot bring the memory back after the forget. Ids and a time only. It
+# goes with its persona (FK cascade at the persona erasure's row step) or its account.
+forgotten_conversations = Table(
+    "forgotten_conversations",
+    metadata,
+    Column("conversation_id", Text, primary_key=True),
+    Column("owner_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
+    Column("persona_id", Text, ForeignKey("personas.id", ondelete="CASCADE"), nullable=False),
+    Column("forgotten_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    Index("idx_forgotten_conversations_owner", "owner_id"),
+    Index("idx_forgotten_conversations_persona", "persona_id"),
 )
 
 
@@ -1854,7 +2075,8 @@ task_checkpoints = Table(
     Column("owner_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
     Column("checkpoint_seq", Integer, nullable=False),
     # The frozen TaskCheckpoint (conclusions/decisions/lessons/plan/next_step/open
-    # questions/pointers/cursor) — read whole at reconstruction, never sub-field-queried.
+    # questions/pointers/cursor), read whole at reconstruction. The one sub-field query
+    # is ``leg_id``, counted by ``CheckpointStore.count_legs`` for the leg cap (R9-220).
     Column("checkpoint_json", _json(), nullable=False),
     Column("content_hash", Text, nullable=False),
     Column("schema_version", Text, nullable=False, server_default=text("'1.0'")),
@@ -1997,6 +2219,22 @@ platform_controls = Table(
     Column("enabled", Boolean, nullable=False, server_default=text("false")),
     Column("actor", Text, nullable=True),  # who last toggled it (audit-on-the-row + the audit_log)
     Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+)
+
+# R9-347 (migration 073): which job types a live worker can run. The worker upserts one row
+# per job type its registry carries at startup and refreshes ``last_seen_at`` from its poll
+# loop (``persona.jobs.worker_presence``, in core so voice shares the statements). Voice asks
+# whether ``delegated_turn`` was seen recently before it enqueues one, so a call with no worker
+# behind it hears at once that the task could not be set up. Ownerless platform state with no
+# user data (job type names and a time), so NOT RLS-scoped, nothing to erase, and cloud-only
+# (``db.community._CLOUD_ONLY_TABLES``). ``last_seen_at`` is the database's ``now()``, never a
+# host clock. ``persona_app`` (and ``persona_voice``, its member) reads it through the blanket
+# grant ``release.py`` re-applies; the worker writes it on its dispatch engine.
+worker_job_types = Table(
+    "worker_job_types",
+    metadata,
+    Column("job_type", Text, primary_key=True),
+    Column("last_seen_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
 )
 
 # Spec A6 (A6-D-8, Ruling 1) — the per-owner autonomy pause. Presence-based, like
@@ -2161,7 +2399,8 @@ initiative_notices = Table(
     Column("held_until", DateTime(timezone=True)),
     Column("delivered_at", DateTime(timezone=True)),
     # NULL = this row OWNS its opportunity slot; set = superseded (user revival
-    # re-opened the topic — a future notice may claim the slot; history stays).
+    # re-opened the topic, so a future notice may claim the slot; history stays). An
+    # expired row keeps NULL until a later claim takes the slot over (R9-267).
     Column("superseded_at", DateTime(timezone=True)),
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
@@ -2262,4 +2501,96 @@ schedule_tombstones = Table(
         "title_key",
         "created_at",
     ),
+)
+
+# R9-284: the erasure ledger. One row per subject (a persona or an account) being erased,
+# written before anything is removed: the ids a later step will need once their rows are gone,
+# each step's counts, and how it ended. Deliberately NO foreign key to users or personas, because
+# the row has to outlive the deletion it records. ``persona_app`` holds blanket DML on every
+# table, so RLS is what limits it: a SELECT-only policy on its own rows, so a request can read
+# an erasure and cannot rewrite the record of one (ENABLE + FORCE + the policy live entirely in
+# migration 061, the 048 split-home template). The erase job writes on the BYPASSRLS platform
+# engine. Ids, step names and counts only, never content: the door that
+# writes it refuses anything else (persona_api.services.erasure_ledger).
+erasures = Table(
+    "erasures",
+    metadata,
+    Column("id", Text, primary_key=True),
+    Column("owner_id", Text, nullable=False),
+    Column("subject_kind", Text, nullable=False),
+    Column("subject_id", Text, nullable=False),
+    Column("state", Text, nullable=False, server_default=text("'pending'")),
+    # {name: [ids]}: read while the rows exist, for the steps that run after they are gone.
+    Column("captured", _json(), nullable=False, server_default=text("'{}'")),
+    # {step: {name: count}}: rows really removed, added across runs of a step, so a resumed
+    # erasure that finds them already gone adds 0 instead of erasing the first run's count.
+    Column("counts", _json(), nullable=False, server_default=text("'{}'")),
+    # A short code when the erasure failed, never an exception message (those carry paths).
+    Column("error_code", Text),
+    Column("requested_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    Column("completed_at", DateTime(timezone=True)),
+    CheckConstraint("subject_kind IN ('persona', 'account')", name="erasures_subject_kind_check"),
+    CheckConstraint(
+        "state IN ('pending', 'running', 'failed', 'complete')", name="erasures_state_check"
+    ),
+    # One OPEN erasure per subject: a repeated request is the same erasure, and that row holds
+    # what was captured first. Partial, because a finished erasure must not stop a second one:
+    # the community owner is always ``local-owner``, and a hosted identity can be provisioned
+    # again, so the same subject can have more to erase later.
+    Index(
+        "uq_erasures_open_subject",
+        "subject_kind",
+        "subject_id",
+        unique=True,
+        postgresql_where=text("state <> 'complete'"),
+        sqlite_where=text("state <> 'complete'"),
+    ),
+    Index("idx_erasures_owner", "owner_id"),
+    # Every erasure of a subject, finished or not: the per-request account fence (R9-284 T9)
+    # asks whether an id was ever erased, so it must find complete rows too.
+    Index("idx_erasures_subject", "subject_kind", "subject_id"),
+    # The sweep's read: what never finished. Partial, so finished history costs it nothing.
+    Index(
+        "idx_erasures_unfinished",
+        "state",
+        postgresql_where=text("state <> 'complete'"),
+        sqlite_where=text("state <> 'complete'"),
+    ),
+)
+
+
+# Paid billing records of an erased account, kept for the legal retention period
+# (D-R9-284-account-erase). The user's own rows go with the account; this copy carries the
+# erasure id instead of the user id, and no foreign key, so it outlives the ``users`` row.
+# Platform only: RLS is forced with no policy, so ``persona_app`` reads and writes nothing.
+retained_billing_records = Table(
+    "retained_billing_records",
+    metadata,
+    Column("id", Text, primary_key=True, server_default=_uuid_pk),
+    Column("erasure_id", Text, nullable=False),
+    # Which live table the row was copied from, and its id there (a resumed copy adds nothing).
+    Column("source_table", Text, nullable=False),
+    Column("source_id", Text, nullable=False),
+    Column("reason", Text),
+    Column("credits", Integer),
+    Column("billing_key", Text),
+    Column("cost_cents", Float),
+    Column("stripe_customer_id", Text),
+    Column("stripe_subscription_id", Text),
+    Column("occurred_at", DateTime(timezone=True)),
+    Column("retained_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    Column("retain_until", DateTime(timezone=True), nullable=False),
+    CheckConstraint(
+        "source_table IN ('credit_transactions', 'payg_grants', 'subscription')",
+        name="retained_billing_records_source_check",
+    ),
+    Index(
+        "uq_retained_billing_source",
+        "erasure_id",
+        "source_table",
+        "source_id",
+        unique=True,
+    ),
+    Index("idx_retained_billing_until", "retain_until"),
 )

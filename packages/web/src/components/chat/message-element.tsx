@@ -53,6 +53,7 @@ import { Markdown } from "@/components/ui/markdown";
 import { Textarea } from "@/components/ui/textarea";
 import type { ActivityView } from "@/lib/activity";
 import type { OutputContent } from "@/lib/api/output-content";
+import type { HeldNoteKey } from "@/lib/approvals/held-note";
 import { stripToolCallMarkup } from "@/lib/chat/strip-tool-call-markup";
 import { operationFor, projectToolResult } from "@/lib/normalisers/_classify";
 import { personaIdentityStyle } from "@/lib/persona-identity";
@@ -138,6 +139,25 @@ export interface MessageElementView {
    * `originated` flag, so the "started this" badge shows live and on reload alike.
    */
   originated?: boolean;
+  /**
+   * An approval answered in this chat was carried out, but the task's next step waits (it
+   * is paused, or at its budget cap). Set from the live `approval_resolved` done frame.
+   */
+  approvalHeld?: HeldNoteKey;
+  /**
+   * R9-333: the saved outcome of a turn that ended on an error frame the user
+   * must still be told about after a refresh (`turn_unsaved`: the answer was
+   * delivered but could not be saved). Read from the saved reply's log by
+   * `persistedToView`; absent on every other message.
+   */
+  turnOutcome?: string;
+  /**
+   * R9-333: how the saved turn ended (`complete`, `error`, `cancelled`,
+   * `interrupted`), from the saved row. Lets a reconcile after a dropped
+   * stream tell a reply that finished cleanly from one that failed. Absent on
+   * live turns and on rows with no status.
+   */
+  streamingStatus?: string;
   tools?: ToolEntry[];
   /** D-F2-15: ordered event log. When present, MessageElement renders interleaved. */
   events?: MessageEvent[];
@@ -576,6 +596,9 @@ function PersonaMessage({
           {message.streaming ? (
             <ActivityState activities={message.activities} />
           ) : null}
+          {message.approvalHeld ? (
+            <ApprovalHeldNote held={message.approvalHeld} />
+          ) : null}
         </div>
 
         {/* R9-025a: copy / retry / read-aloud — a terminal-only turn action
@@ -661,6 +684,19 @@ function PersonaMessage({
  * store-colour pulse. The `.v-recall-dot[data-store]` rule colours the dot from
  * the store token; the line reads "Recalling from <store> memory".
  */
+/**
+ * Why the task waits after an approval answered in chat was carried out. The copy lives with
+ * the approvals inbox's (`approvals.held`), so the card and the chat say the same sentence.
+ */
+function ApprovalHeldNote({ held }: { held: HeldNoteKey }) {
+  const t = useTranslations("approvals");
+  return (
+    <p className="text-sm text-muted-foreground" data-slot="approval-held">
+      {t(`held.${held}`)}
+    </p>
+  );
+}
+
 function RecallState({
   recall,
 }: {

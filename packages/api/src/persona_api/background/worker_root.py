@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -56,6 +57,7 @@ from persona.graph.config import GraphSettings
 from persona.graph.index import make_graph_index
 from persona.graph.postgres import PostgresGraphBackend
 from persona.initiative import InitiativeDial, InitiativeSettings
+from persona.initiative.config import warn_renamed_initiative_settings
 from persona.jobs import JobRegistry
 from persona.logging import get_logger
 from persona.stores.engine import EpisodicConsolidationEngine
@@ -81,6 +83,7 @@ from persona_api.initiative.deferred_flush import (
     register_initiative_deferred_flush_handler,
 )
 from persona_api.initiative.delivery import InitiativeDeliveryExecutor
+from persona_api.initiative.disclosures import PgDisclosureStore
 from persona_api.initiative.handler import (
     InitiativeScanHandler,
     read_initiative_dial,
@@ -94,19 +97,23 @@ from persona_api.initiative.pipeline_wiring import (
     ApiUserContextReader,
     ApiWellbeingSubjectCheck,
     LedgerAdapter,
+    initiative_model_backend,
 )
 from persona_api.initiative.provisioner import InitiativeProvisioner
 from persona_api.initiative.readers import (
-    ApiScanConversationReader,
     ApiScanGraphReader,
     ApiScanTaskReader,
 )
 from persona_api.initiative.store import DeclineStore, InitiativeLedger
+from persona_api.initiative.wellbeing_gate import ConversationWellbeingGate
 from persona_api.jobs.catalog_sync import build_catalog_sync
 from persona_api.jobs.handlers.avatar import avatar_queue_ready, register_avatar_handler
 from persona_api.jobs.handlers.consolidation import (
     enqueue_graph_consolidation,
     register_graph_consolidation_handler,
+)
+from persona_api.jobs.handlers.conversation_memory_forget import (
+    register_conversation_memory_forget_handler,
 )
 from persona_api.jobs.handlers.episodic_consolidation import (
     build_core_block_refresher,
@@ -119,6 +126,11 @@ from persona_api.jobs.handlers.file_extract import (
     file_extract_queue_ready,
     register_file_extract_handler,
 )
+from persona_api.jobs.handlers.hologram import register_hologram_handler
+from persona_api.jobs.handlers.persona_erase import (
+    build_persona_erase_sweep,
+    register_persona_erase_tenant,
+)
 from persona_api.jobs.handlers.synthesis import PgSynthesisRepository, register_synthesis_handler
 from persona_api.jobs.handlers.title_refresh import (
     build_title_refresh_generator,
@@ -130,6 +142,9 @@ from persona_api.jobs.worker import build_worker
 from persona_api.schedules.store import ScheduleStore
 from persona_api.schedules.tick import build_scheduler_tick
 from persona_api.schedules.tombstones import ScheduleTombstoneStore
+from persona_api.services import chat_service, persona_service
+from persona_api.services.forget_graph import ForgetReleaser
+from persona_api.services.hologram_design_service import hologram_backend
 from persona_api.services.model_tiers import plan_scoped_background_backend
 from persona_api.services.notifications_service import publish_task_updated
 from persona_api.tasks.continuation import TaskContinuation
@@ -208,6 +223,7 @@ def build_worker_registry(
     workspace_root: Path | None = None,
     document_indexer: DocumentIndexer | None = None,
     document_parser: DocumentParser | None = None,
+    platform_engine: Engine | None = None,
 ) -> JobRegistry:
     """Compose the worker's :class:`JobRegistry` — A0's durable tenants.
 
@@ -263,6 +279,8 @@ def build_worker_registry(
             and the app indexes from its in-process queue instead.
         document_parser: The app's parse port, for indexing an older generated file
             that was stored without its text.
+        platform_engine: An engine that sees every tenant's rows, for the persona erase
+            tenant (R9-284). ``None`` leaves that tenant unregistered.
     """
     # R9-096: plan-scoped, resolved per job inside the owner scope — never once here on
     # the paid registry. Metered (Spec M3, T5): the handler now has its owner-billing seam.
@@ -278,17 +296,33 @@ def build_worker_registry(
         free_tier_registry=free_tier_registry,
         metered=True,
     )
-    graph_backend = PostgresGraphBackend(engine=rls_engine)
+    # R9-284: every graph write that names a persona holds that persona's row.
+    # R9-287: a node delete here releases what consolidation copied from it.
+    graph_backend = PostgresGraphBackend(
+        engine=rls_engine, persona_guard=True, node_releaser=ForgetReleaser()
+    )
     graph_store = build_graph_store(
         engine=rls_engine,
         embedder=embedder,
         # R5-D-2: Postgres audit when PERSONA_API_AUDIT_BACKEND=postgres, else the
         # JSONL default (config.audit_root) — the same selection the API makes.
         audit_logger=build_audit_logger(config, rls_engine),
+        persona_guard=True,
+        node_releaser=ForgetReleaser(),
     )
     entity_registry = PostgresEntityRegistry(backend=graph_backend, embedder=embedder)
     synthesizer = build_synthesizer(
-        graph_store=graph_store, registry=entity_registry, backend=backend
+        graph_store=graph_store,
+        registry=entity_registry,
+        backend=backend,
+        # R9-284 review H2: a synthesis past its read writes nothing for an erased persona.
+        # On the RLS engine, inside the job owner's scope.
+        persona_exists=functools.partial(persona_service.persona_exists, rls_engine),
+        # R9-253: a tagged (or means-dropped) candidate records the durable disclosure fact
+        # before any merge, so a forgotten tagged node never un-gates its interaction.
+        disclosures=PgDisclosureStore(rls_engine),
+        # R9-304 review: a link lost to a conversation forget between writes stops quietly.
+        conversation_exists=functools.partial(chat_service.conversation_exists, rls_engine),
     )
     registry = JobRegistry()
     schedule_index: Callable[[str, str, str, str], None] | None = None
@@ -534,6 +568,16 @@ def build_worker_registry(
             ),
             floor=config.agentic_credit_floor,
         )
+    # R9-311: a conversation deleted with forget_memory commits this job with its row delete,
+    # so its episodic memory is forgotten even when the request's own forget failed. On the
+    # owner-scoped memory transport, like the engine above. Registered whenever there is a
+    # memory backend; the route enqueues only when this worker carries the type.
+    if memory_backend is not None:
+        register_conversation_memory_forget_handler(
+            registry,
+            backend=memory_backend,
+            audit_logger=build_audit_logger(config, rls_engine),
+        )
     # Event triggers (Spec A7, T6) — env-gated at the composition root
     # (PERSONA_EVENT_TRIGGERS_ENABLED, default OFF — the A5 criterion-9 posture; OFF ⇒ the leg
     # handler is byte-identical to pre-A7). When enabled, a leg's completion emits its A2
@@ -631,7 +675,41 @@ def build_worker_registry(
 
         register_auto_topup_handler(registry, rls_engine=rls_engine, gateway=_stripe_gateway)
 
+    # Spec A9 (A9-D-5/D-7): the ``delegated_turn`` tenant, voice's confirmed spoken ask
+    # executed on the frontier chat pipeline through the ONE audited path (the same loop the
+    # task-leg tenant + interactive chat use). Built-but-inert until voice enqueues: the only
+    # switch is the voice-side ``PERSONA_VOICE_DELEGATION_ENABLED``, read by the voice process,
+    # so the worker registers on its own dependencies alone. Needs a memory backend for the
+    # origination failure notifier (as the task-leg digest does); a backend-less worker path
+    # simply does not register it (no delegation without a backend).
+    #
+    # At FUNCTION scope on purpose (R9-340), like the auto-top-up tenant above: this block
+    # first lived inside the ``initiative_settings.enabled`` branch, so with initiative off
+    # and voice delegation on, every delegated turn dead-lettered as an unknown job type.
+    #
+    # R9-344: whether a started worker carries this handler is read off its registered types
+    # at the app root (``delegation_readiness``), which alerts when a voice service is
+    # configured and nothing in the process will run these jobs.
+    if memory_backend is not None and runtime_factory is not None:
+        _register_delegated_turn_tenant(
+            registry,
+            rls_engine=rls_engine,
+            runtime_factory=runtime_factory,
+            memory_backend=memory_backend,
+            edition=edition,
+            audit_root=Path(config.audit_root),
+            config=config,
+            # Spec M5: a crossing charge enqueues the auto-top-up job only where its
+            # tenant is registered (billing active), as the voice writer's jobs are.
+            auto_topup_enabled=_stripe_gateway is not None,
+            # R9-344: a failed delegated turn reaches an open tab live and the connector
+            # channel the conversation lives on, as the task-leg tenant's failures do.
+            live_sessions=live_sessions,
+            channels=channels,
+        )
+
     initiative_settings = InitiativeSettings()
+    warn_renamed_initiative_settings()
     if initiative_settings.enabled:
         # Spec M3 (T5b): the scan backend is metered so ``collect_llm_usage`` in the
         # handler captures the scan's real cost for owner billing. R9-096: plan-scoped —
@@ -639,17 +717,18 @@ def build_worker_registry(
         # ``estimate_static`` paid-model pricing in production. One instance is shared by
         # the scanner, the grounding judge and the A7 event-candidate producer; all three
         # run inside the job's owner scope, so all three follow the owner's plan.
-        initiative_backend = plan_scoped_background_backend(
-            tier=initiative_settings.scan_tier,
+        initiative_backend = initiative_model_backend(
+            initiative_settings,
             rls_engine=rls_engine,
             paid_tier_registry=tier_registry,
             free_tier_registry=free_tier_registry,
-            metered=True,
         )
+        # R9-249 review: both readers drop items learned from, or begun in, a gated
+        # interaction; one shared gate definition (the subject rule and A7 use it too).
+        scan_gate = ConversationWellbeingGate(graph_store, rls_engine)
         scanner = InitiativeScanner(
-            graph=ApiScanGraphReader(graph_store),
-            conversations=ApiScanConversationReader(rls_engine),
-            tasks=ApiScanTaskReader(TaskStore(rls_engine), CheckpointStore(rls_engine)),
+            graph=ApiScanGraphReader(graph_store, scan_gate),
+            tasks=ApiScanTaskReader(TaskStore(rls_engine), CheckpointStore(rls_engine), scan_gate),
             backend=initiative_backend,
             settings=initiative_settings,
         )
@@ -699,11 +778,15 @@ def build_worker_registry(
         pipeline = InitiativePipeline(
             grounding=GroundingChecker(
                 source=ApiGroundingSource(
-                    rls_engine, TaskStore(rls_engine), CheckpointStore(rls_engine)
+                    rls_engine,
+                    TaskStore(rls_engine),
+                    CheckpointStore(rls_engine),
+                    gate=scan_gate,  # the judge's CONTEXT passes the scan's own gate (F2)
                 ),
                 backend=initiative_backend,
+                max_output_tokens=initiative_settings.judge_max_output_tokens,
             ),
-            wellbeing=ApiWellbeingSubjectCheck(graph_store),
+            wellbeing=ApiWellbeingSubjectCheck(graph_store, rls_engine),
             declines=DeclineStore(rls_engine),
             ledger=LedgerAdapter(initiative_ledger),
             users=ApiUserContextReader(
@@ -757,21 +840,6 @@ def build_worker_registry(
                 floor=config.agentic_credit_floor,
             ),
         )
-        # Spec A9 (A9-D-5/D-7): the ``delegated_turn`` tenant — voice's confirmed spoken ask
-        # executed on the frontier chat pipeline through the ONE audited path (the same loop the
-        # task-leg tenant + interactive chat use). Built-but-inert until voice enqueues (gated on
-        # the voice-side ``delegation_enabled``); the create rides the unchanged origination svc.
-        # Needs a memory backend for the origination failure notifier (as the task-leg digest does);
-        # a backend-less worker path simply does not register it (no delegation without a backend).
-        if memory_backend is not None and runtime_factory is not None:
-            _register_delegated_turn_tenant(
-                registry,
-                rls_engine=rls_engine,
-                runtime_factory=runtime_factory,
-                memory_backend=memory_backend,
-                edition=edition,
-                audit_root=Path(config.audit_root),
-            )
         # Door (b) of A7 — the ``event_candidate`` job feeds this SAME pipeline (A7-D-5). Double-
         # gated: it needs BOTH initiative enabled (there is a pipeline to submit into) AND
         # event-triggers enabled (a dispatcher enqueues into it). The wellbeing gate (layer a of
@@ -805,8 +873,19 @@ def build_worker_registry(
                     settings=initiative_settings,
                 ),
                 sink=pipeline,
-                wellbeing=ApiEventWellbeingCheck(graph_store),
+                wellbeing=ApiEventWellbeingCheck(graph_store, rls_engine),
                 audit=_event_candidate_audit,
+                # R9-317 item 5: the producer and the grounding judge are owner-billed on
+                # the scan's policy, engine and pricing, with no minimum (D-ORCH-12-08-b),
+                # behind the scan's own pause and dial gates (no spend when either is off).
+                credits_policy=build_credits_policy(config),
+                rls_engine=rls_engine,
+                cost_source=(
+                    runtime_factory.metadata_resolver if runtime_factory is not None else None
+                ),
+                floor=0,
+                pause_check=kill_switch.is_owner_autonomy_paused,
+                dial_reader=_dial_reader,
             )
     # Avatar generation (Spec A0 T9 → completed at R9-013, default path since the
     # cutover-flag retirement): the durable avatar tenant, create and regenerate.
@@ -852,6 +931,32 @@ def build_worker_registry(
             "persona avatars stay on the in-request path",
             image_backend_present=image_backend is not None,
             file_storage_present=file_storage is not None,
+        )
+    # Hologram designs (Spec HG0). Registered always, like titles: this worker has models by
+    # the time it gets here, and the routes enqueue only when the type is registered. Switched
+    # off, the handler ends each queued job without a model call.
+    register_hologram_handler(
+        registry,
+        backend=hologram_backend(
+            config=config,
+            rls_engine=rls_engine,
+            paid_tier_registry=tier_registry,
+            free_tier_registry=free_tier_registry,
+        ),
+        queue=JobQueue(rls_engine),
+        enabled=config.hologram_generation_enabled,
+    )
+    # R9-284: the persona erase tenant, on the engine that sees every tenant's rows (the api's
+    # persona_platform engine on hosted, the community engine there). Without one it is not
+    # registered and the route runs the erasure inline instead (persona_erase_queue_available).
+    if platform_engine is not None:
+        register_persona_erase_tenant(
+            registry,
+            platform_engine=platform_engine,
+            embedder=embedder,
+            config=config,
+            file_storage=file_storage,
+            workspace_root=workspace_root,
         )
     _log.info(
         "worker registry composed",
@@ -1346,19 +1451,41 @@ def _register_delegated_turn_tenant(
     memory_backend: Backend,
     edition: object | None,
     audit_root: Path,
+    config: APIConfig,
+    auto_topup_enabled: bool,
+    live_sessions: LiveSessionRegistry | None = None,
+    channels: ChannelDeliverers | None = None,
 ) -> None:
-    """Register the A9 ``delegated_turn`` handler over the real origination composition (A9-D-5)."""
+    """Register the A9 ``delegated_turn`` handler over the real origination composition (A9-D-5).
+
+    R9-315: the handler charges each turn through the chat turn's charge, built from the
+    same ``APIConfig`` knobs as the chat registry and the edition's credits policy, without
+    the per-turn floor (D-ORCH-12-08-a). A charge that crosses the low-balance line enqueues
+    the auto-top-up job when ``auto_topup_enabled`` (its tenant is registered); the handler
+    never calls Stripe itself.
+
+    R9-344: ``live_sessions`` and ``channels`` go to the origination composition, so the
+    failure notifier the create and steering doors share delivers a failed delegated turn
+    to an open tab live and on the connector channel, the reach the task-leg tenant's
+    notifiers already have. ``None`` for either is the persist-only / web-only floor.
+    """
     from persona_api.config import Edition
-    from persona_api.jobs.handlers.delegated_turn import register_delegated_turn_handler
+    from persona_api.jobs.handlers.delegated_turn import (
+        queue_topup_trigger,
+        register_delegated_turn_handler,
+    )
     from persona_api.services.task_origination_composition import (
         compose_task_origination_services,
     )
+    from persona_api.services.turn_charge import DELEGATED_TURN_REASON, build_turn_charger
 
     services = compose_task_origination_services(
         rls_engine=rls_engine,
         memory_backend=memory_backend,
         edition=edition if isinstance(edition, Edition) else Edition.community,
         audit_root=audit_root,
+        live_sessions=live_sessions,
+        channels=channels,
     )
     register_delegated_turn_handler(
         registry,
@@ -1366,6 +1493,14 @@ def _register_delegated_turn_tenant(
         origination_service=services.origination,
         steering_service=services.steering,
         rls_engine=rls_engine,
+        turn_charger=build_turn_charger(
+            config=config,
+            credits_policy=build_credits_policy(config),
+            rls_engine=rls_engine,
+            reason=DELEGATED_TURN_REASON,
+            floored=False,
+        ),
+        topup_trigger=queue_topup_trigger(JobQueue(rls_engine)) if auto_topup_enabled else None,
     )
 
 
@@ -1600,6 +1735,7 @@ def start_in_process_worker(
     workspace_root: Path | None = None,
     document_indexer: DocumentIndexer | None = None,
     document_parser: DocumentParser | None = None,
+    platform_engine: Engine | None = None,
 ) -> InProcessWorker:
     """Compose + start the in-process worker (registry + worker + A1 tick).
 
@@ -1661,6 +1797,7 @@ def start_in_process_worker(
         # D-FV0-31: the document index, on the app's one indexer thread.
         document_indexer=document_indexer,
         document_parser=document_parser,
+        platform_engine=platform_engine,
     )
 
     # A1's scheduler tick — additive, leader-gated, built on the SAME two engines
@@ -1871,6 +2008,17 @@ def start_in_process_worker(
             leader=SchedulerLeader(dispatch_engine, lock_key=TITLE_BACKFILL_LOCK_KEY),
         )
 
+    erase_sweep = (
+        build_persona_erase_sweep(platform_engine, audit_root=Path(config.audit_root))
+        if platform_engine is not None
+        else None
+    )
+
+    def _on_drain() -> None:
+        leg_drain.request_drain()
+        if erase_sweep is not None:
+            erase_sweep.close()  # its waiting thread (R9-284 round 8 LOW-3)
+
     worker = build_worker(
         config,
         registry,
@@ -1883,7 +2031,11 @@ def start_in_process_worker(
         dead_leg_sweep_builder=_dead_leg_sweep_builder,
         revival_sweep_builder=_revival_sweep_builder,
         title_backfill_builder=_title_backfill_builder,
-        on_drain=leg_drain.request_drain,
+        on_drain=_on_drain,
+        # R9-284 (review M2): erasures whose job died, or whose request failed between the
+        # row delete and the enqueue, are resumed on the maintenance cadence; the erasure
+        # lock makes a resume beside a live run a no-op.
+        maintenance_hooks=(erase_sweep,) if erase_sweep is not None else (),
     )
     handle = InProcessWorker(worker, job_types=frozenset(registry.types()))
     handle.start()

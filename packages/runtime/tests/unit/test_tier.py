@@ -23,6 +23,9 @@ if TYPE_CHECKING:
 class _FakeBackend:
     """Stands in for a ChatBackend; records whether it was closed."""
 
+    provider_name = "anthropic"
+    model_name = "m"
+
     def __init__(self, marker: str, *, closer: str | None = "aclose") -> None:
         self.marker = marker
         self.closed = 0

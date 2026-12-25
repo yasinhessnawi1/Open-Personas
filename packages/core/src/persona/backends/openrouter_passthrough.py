@@ -55,13 +55,23 @@ def build_openrouter_passthrough(model_id: str) -> ChatBackend | None:
         from persona.backends._factory import load_backend
         from persona.backends.config import BackendConfig
         from persona.backends.credentials import ProviderCredentialResolver
+        from persona.backends.openrouter_data_policy import (
+            paid_data_policy_enabled,
+            with_paid_data_policy,
+        )
 
         creds = ProviderCredentialResolver().resolve("openrouter")
-        config = BackendConfig(
-            provider="openrouter",
-            model=model_id,
-            api_key=creds.api_key,
-            base_url=creds.base_url or None,
+        # Only a paid plan (or community, which has no plans) is handed this builder;
+        # the free plan's loop gets none (RuntimeFactory._plan_tier_selection), so the
+        # paid data policy (D-OWNER-12-10-b item 15) always applies here.
+        config = with_paid_data_policy(
+            BackendConfig(
+                provider="openrouter",
+                model=model_id,
+                api_key=creds.api_key,
+                base_url=creds.base_url or None,
+            ),
+            enabled=paid_data_policy_enabled(),
         )
         return load_backend(config)
     except Exception:  # noqa: BLE001 — a bad choice must never break a turn
