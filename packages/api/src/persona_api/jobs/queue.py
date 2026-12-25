@@ -153,7 +153,8 @@ _ARCHIVE_TERMINAL_SQL = text(
     WITH candidates AS (
         SELECT id
         FROM   jobs
-        WHERE  state IN ('succeeded', 'failed', 'dead') AND created_at < :older_than
+        WHERE  state IN ('succeeded', 'failed', 'dead')
+               AND created_at < :older_than AND scheduled_at < :older_than
         ORDER BY created_at
         LIMIT  :limit
         FOR UPDATE SKIP LOCKED
@@ -717,7 +718,10 @@ class JobQueue:
         claim path and its indexes — small while A3/A6 still read history from
         ``jobs_archive``. ``older_than`` (caller computes ``now - archive_after``)
         leaves a window so recently-terminal jobs (incl. dead-letters) stay hot and
-        queryable for a while. Race-safe under concurrent workers. Returns the count
+        queryable for a while. A job that waited is counted from when it was last due
+        (``scheduled_at``, the closest thing to its end that the row keeps), not from when
+        it was made: one that waited for days and then died has to stay long enough for the
+        dead-leg sweep to see it. Race-safe under concurrent workers. Returns the count
         archived.
         """
         with self._engine.begin() as conn:
