@@ -36,7 +36,7 @@ from persona_api.services.image_service import (
     upload,
 )
 from persona_api.storage import LocalFileStorage
-from PIL import Image, ImageCms
+from PIL import Image, ImageCms, ImageOps
 from PIL.PngImagePlugin import PngInfo
 
 # Fixture directory (decompression bombs ship as committed files for repeatable
@@ -584,6 +584,81 @@ class TestOnlyThePictureIsStored:
             top, bottom = (img.getpixel((img.width // 2, y)) for y in (2, img.height - 3))
         assert top[2] > 200 > 50 > top[0]
         assert bottom[0] > 200 > 50 > bottom[2]
+
+    def test_a_phone_photo_with_a_second_picture_in_it_stands_upright(self) -> None:
+        """Pillow calls such a file (MPO) animated, but it is one photo."""
+        photo = Image.new("RGB", (40, 30), "red")
+        sent = _saved(
+            photo, "MPO", save_all=True, append_images=[photo.copy()], exif=_photo_exif(6)
+        )
+        with Image.open(BytesIO(sent)) as img:
+            assert (img.format, img.n_frames) == ("MPO", 2)
+
+        with Image.open(BytesIO(_clean_picture(sent, "image/jpeg"))) as img:
+            assert (img.format, img.size) == ("JPEG", (30, 40))
+
+    def test_every_way_to_hold_the_camera_ends_upright(self) -> None:
+        for turn in range(1, 9):
+            photo = Image.new("RGB", (48, 32), "red")
+            photo.paste("blue", (0, 0, 16, 16))
+            sent = _saved(photo, "PNG", exif=_photo_exif(turn))
+            with Image.open(BytesIO(sent)) as img:
+                expected = ImageOps.exif_transpose(img).tobytes()
+            with Image.open(BytesIO(_clean_picture(sent, "image/png"))) as img:
+                assert img.tobytes() == expected
+
+    @pytest.mark.parametrize("fmt", ["JPEG", "PNG", "WEBP"])
+    def test_odd_values_beside_the_turn_do_not_stop_it(self, fmt: str) -> None:
+        """An image description as a fraction, and a resolution as text."""
+        entries = [
+            (0x010E, 5, 1, 8 + 2 + 3 * 12 + 4),
+            (0x0112, 3, 1, 6),
+            (0x011A, 2, 4, 0x41414141),
+        ]
+        exif = b"Exif\0\0II*\0\x08\0\0\0" + struct.pack("<H", len(entries))
+        exif += b"".join(struct.pack("<HHII", *entry) for entry in entries)
+        exif += struct.pack("<III", 0, 1, 2)
+        sent = _saved(Image.new("RGB", (40, 30)), fmt, exif=exif)
+
+        with Image.open(BytesIO(_clean_picture(sent, f"image/{fmt.lower()}"))) as img:
+            assert img.size == (30, 40)
+
+    def test_only_exif_data_turns_a_picture(self) -> None:
+        """Browsers do not follow XMP data, so neither does what is stored."""
+        xmp = b'<x:xmpmeta xmlns:x="adobe:ns:meta/"><a tiff:Orientation="6"/></x:xmpmeta>'
+        sent = _saved(Image.new("RGB", (40, 30)), "JPEG", xmp=xmp)
+        assert xmp in sent
+
+        with Image.open(BytesIO(_clean_picture(sent, "image/jpeg"))) as img:
+            assert img.size == (40, 30)
+
+    def test_a_moving_picture_without_its_end_keeps_moving(self) -> None:
+        frames = [Image.new("RGB", (8, 8), c) for c in ("red", "blue", "green")]
+        for fmt, end in (("GIF", 1), ("PNG", 12)):
+            whole = _saved(frames[0], fmt, save_all=True, append_images=frames[1:], loop=0)
+            assert _clean_picture(whole[:-end], f"image/{fmt.lower()}") == whole
+        gif = _saved(frames[0], "GIF", save_all=True, append_images=frames[1:], loop=0)
+        repeats = gif.index(b"\x21\xff")
+        assert _clean_picture(gif[:repeats] + b"\0" + gif[repeats:], "image/gif") == gif
+
+    def test_text_behind_a_known_start_is_left_out(self) -> None:
+        red = Image.new("RGB", (40, 30), "red")
+        jpeg = _saved(red, "JPEG")
+        # The header with a preview picture in it, and an Adobe part with more behind it.
+        preview = b"JFIF\0\x01\x01\0\0\x01\0\x01\x01\x01" + b"\xaa\xbb\xcc"
+        adobe = b"Adobe\0\x64\0\0\0\0\x01"
+        longer = b"\xff\xe0" + struct.pack(">H", 2 + len(preview)) + preview
+        longer += b"\xff\xee" + struct.pack(">H", 2 + len(adobe) + 7) + adobe + b"at home"
+        stored = _clean_picture(jpeg[:2] + longer + jpeg[20:], "image/jpeg")
+        assert stored == jpeg[:20] + b"\xff\xee\0\x0e" + adobe + jpeg[20:]
+
+        gif = _saved(red, "GIF")
+        comment = b"\x21\xfe\x12NETSCAPE2.0at home\0"
+        assert _clean_picture(gif[:-1] + comment + gif[-1:], "image/gif") == gif
+        png = _saved(red, "PNG")
+        chunk = b"gAMA" + b"\0\0\xb1\x8fat home"
+        chunk = struct.pack(">I", 11) + chunk + struct.pack(">I", zlib.crc32(chunk))
+        assert _clean_picture(png[:33] + chunk + png[33:], "image/png") == png
 
     def test_a_comment_is_not_written_back(self) -> None:
         for size in ((40, 30), (2000, 30)):

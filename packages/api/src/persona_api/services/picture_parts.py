@@ -4,6 +4,9 @@ A photo carries where and when it was taken, and any picture can carry comments,
 tail of an older version behind its end. The parts of the file are walked against a short list
 of parts that draw; the rest is dropped without decoding, so nothing is lost from the picture
 and a moving one keeps moving. A part nobody thought of is dropped as well.
+
+This is about what a camera or a program writes along. Something hidden on purpose inside the
+drawing data itself is not looked for.
 """
 
 from __future__ import annotations
@@ -14,22 +17,32 @@ import struct
 __all__ = ["only_the_picture"]
 
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-_PNG_PARTS = frozenset(
-    b"IHDR PLTE IDAT IEND tRNS cHRM gAMA iCCP sBIT sRGB cICP mDCV cLLI bKGD hIST pHYs "
-    b"acTL fcTL fdAT".split()
-)
+_PNG_END = b"\0\0\0\0IEND\xaeB`\x82"
+_PNG_PARTS = frozenset(b"PLTE IDAT IEND tRNS iCCP sBIT bKGD hIST fdAT".split())
+#: The parts that always have the same length. A longer one holds something else as well.
+_PNG_FIXED_PARTS = {
+    b"IHDR": 13,
+    b"cHRM": 32,
+    b"gAMA": 4,
+    b"sRGB": 1,
+    b"cICP": 4,
+    b"mDCV": 24,
+    b"cLLI": 8,
+    b"pHYs": 9,
+    b"acTL": 8,
+    b"fcTL": 26,
+}
 _WEBP_PARTS = frozenset({b"VP8 ", b"VP8L", b"VP8X", b"ALPH", b"ANIM", b"ANMF", b"ICCP"})
 _WEBP_FRAME_PARTS = frozenset({b"VP8 ", b"VP8L", b"ALPH"})
 #: The two bits of a WebP header that announce EXIF and XMP.
 _WEBP_SAYS_METADATA = 0x08 | 0x04
-#: How often a GIF repeats, and its colour profile.
-_GIF_APPLICATIONS = (b"NETSCAPE2.0", b"ANIMEXTS1.0", b"ICCRGBG1012")
+#: How often a GIF repeats: the start of the part, before the count and the closing zero.
+_GIF_REPEATS = (b"\x21\xff\x0bNETSCAPE2.0\x03\x01", b"\x21\xff\x0bANIMEXTS1.0\x03\x01")
+_GIF_PROFILE = b"\x21\xff\x0bICCRGBG1012"
 #: The next marker inside JPEG scan data: not a stuffed byte, a restart or a fill byte.
 _JPEG_MARKER = re.compile(rb"\xff[^\x00\xd0-\xd7\xff]")
 #: Tables, frame headers, scans and the restart interval.
 _JPEG_PARTS = frozenset({*range(0xC0, 0xD0), 0xDA, 0xDB, 0xDC, 0xDD}) - {0xC8}
-#: A JFIF header without the small preview picture it may hold.
-_JFIF_LENGTH = 16
 
 
 def only_the_picture(data: bytes, media_type: str) -> bytes:
@@ -56,12 +69,14 @@ def _png(data: bytes) -> list[bytes]:
     kept = [_PNG_SIGNATURE]
     at = len(_PNG_SIGNATURE)
     while True:
+        if at == len(data):  # Only the end is missing: programs draw this, so it stays whole.
+            return [*kept, _PNG_END]
         (length,) = struct.unpack_from(">I", data, at)
         name = data[at + 4 : at + 8]
         end = at + 12 + length
         if end > len(data):
             raise IndexError
-        if name in _PNG_PARTS:
+        if name in _PNG_PARTS or _PNG_FIXED_PARTS.get(name) == length:
             kept.append(data[at:end])
         if name == b"IEND":
             return kept
@@ -89,13 +104,13 @@ def _jpeg(data: bytes) -> list[bytes]:
             if found is None:
                 raise IndexError
             end = found.start()
-        if (
-            marker in _JPEG_PARTS
-            or (marker == 0xE0 and body.startswith(b"JFIF\0") and length == _JFIF_LENGTH)
-            or (marker == 0xE2 and body.startswith(b"ICC_PROFILE\0"))
-            or (marker == 0xEE and body.startswith(b"Adobe"))
-        ):
+        if marker in _JPEG_PARTS or (marker == 0xE2 and body.startswith(b"ICC_PROFILE\0")):
             kept.append(data[at:end])
+        elif marker == 0xE0 and body.startswith(b"JFIF\0") and len(body) >= 14:
+            # Without the small preview picture. The header itself decides how colours are read.
+            kept.append(b"\xff\xe0\x00\x10" + body[:12] + b"\0\0")
+        elif marker == 0xEE and body.startswith(b"Adobe") and len(body) >= 12:
+            kept.append(b"\xff\xee\x00\x0e" + body[:12])
         at = end
 
 
@@ -131,18 +146,25 @@ def _gif(data: bytes) -> list[bytes]:
     at = 13 + _gif_colours(data[10])
     kept = [data[:at]]
     while True:
-        start, kind = at, data[at]
-        if kind == 0x3B:
+        # Programs also draw a GIF without its last byte, or with a stray zero between two parts.
+        start, kind = at, data[at] if at < len(data) else 0x3B
+        if kind == 0:
+            at += 1
+        elif kind == 0x3B:
             kept.append(b"\x3b")
             return kept
-        if kind == 0x2C:
+        elif kind == 0x2C:
             at = _gif_blocks_end(data, at + 10 + _gif_colours(data[at + 9]) + 1)
             kept.append(data[start:at])
         elif kind == 0x21:
             at = _gif_blocks_end(data, at + 2)
-            # 0xF9 says how long a frame stays and what is see-through.
-            if data[start + 1] == 0xF9 or data[start + 3 : start + 14] in _GIF_APPLICATIONS:
+            if data.startswith(_GIF_REPEATS, start):
+                kept.append(data[start : start + 18] + b"\0")
+            elif data.startswith(_GIF_PROFILE, start):
                 kept.append(data[start:at])
+            elif data.startswith(b"\x21\xf9\x04", start):
+                # How long a frame stays and what is see-through.
+                kept.append(data[start : start + 7] + b"\0")
         else:
             msg = "unknown part in a GIF"
             raise ValueError(msg)

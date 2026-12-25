@@ -59,7 +59,7 @@ from typing import TYPE_CHECKING
 
 from persona.errors import PersonaError, SandboxViolationError
 from persona.logging import get_logger
-from PIL import ExifTags, Image, ImageOps, UnidentifiedImageError
+from PIL import ExifTags, Image, UnidentifiedImageError
 
 from persona_api.services.artifact_storage import artifact_key
 from persona_api.services.picture_parts import only_the_picture
@@ -589,18 +589,34 @@ _PIL_FORMAT_BY_MEDIA_TYPE: dict[str, str] = {
 _PILLOW_ERRORS = (OSError, ValueError, SyntaxError, LookupError, TypeError, struct.error)
 
 
+#: What to do with the picture for each EXIF orientation. 1 is upright already.
+_TURNS = {
+    2: Image.Transpose.FLIP_LEFT_RIGHT,
+    3: Image.Transpose.ROTATE_180,
+    4: Image.Transpose.FLIP_TOP_BOTTOM,
+    5: Image.Transpose.TRANSPOSE,
+    6: Image.Transpose.ROTATE_270,
+    7: Image.Transpose.TRANSVERSE,
+    8: Image.Transpose.ROTATE_90,
+}
+
+
 def _upright(img: Image.Image) -> Image.Image:
     """The picture turned as its EXIF data asks, or ``img`` when it asks nothing or is unreadable.
 
-    A moving picture is left alone: turning keeps one frame, and a camera does not make these.
+    Not with ``ImageOps.exif_transpose``: that writes the other EXIF data anew, which fails on odd
+    values, and it follows XMP data, which browsers do not. A moving picture is left alone, since
+    turning keeps one frame. A phone photo with a second picture in it (MPO) does not move.
     """
+    if getattr(img, "is_animated", False) and img.format != "MPO":
+        return img
+    exif = Image.Exif()
     try:
-        turned = img.getexif().get(ExifTags.Base.Orientation) in range(2, 9)
-        if turned and not getattr(img, "is_animated", False):
-            return ImageOps.exif_transpose(img)
+        exif.load(img.info.get("exif") or b"")
+        turn = _TURNS.get(exif.get(ExifTags.Base.Orientation, 1))
     except _PILLOW_ERRORS:
-        pass  # The rest of the EXIF data is left out anyway.
-    return img
+        return img
+    return img if turn is None else img.transpose(turn)
 
 
 def _clean_picture(
