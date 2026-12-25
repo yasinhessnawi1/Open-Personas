@@ -5,7 +5,7 @@
 with no lock between them. A ``set_voice`` or another save that committed in between was
 then overwritten from the older read: the voice memory it recorded was lost, and of two
 saves at once the one that committed first could win. The read now goes through
-``persona_service.lock_persona_yaml`` (``BEGIN IMMEDIATE`` on SQLite, ``FOR UPDATE`` on
+``persona_service.lock_persona_yaml`` (``BEGIN IMMEDIATE`` on SQLite, ``FOR NO KEY UPDATE`` on
 Postgres) in the same transaction as the write.
 
 The voice memory is not the editor's to write: the editor has no control for it and sends
@@ -40,6 +40,7 @@ if TYPE_CHECKING:
 
     from persona.schema.persona import Persona
     from sqlalchemy.engine import Engine
+    from sqlalchemy.sql import ClauseElement
 
 _OWNER = "owner-update-race"
 _PERSONA = "persona-update-race"
@@ -423,3 +424,24 @@ def test_a_save_releases_the_lock_when_it_is_refused(db_path: Path) -> None:
         engine.dispose()
 
     assert _identity(db_path)["voice"] == "openai:o-after"
+
+
+def test_on_postgres_the_yaml_lock_lets_a_child_row_be_inserted() -> None:
+    """R9-364: FOR NO KEY UPDATE, the lock the YAML write takes anyway, so a new conversation,
+    task or run of the persona does not wait for a save. Proven on Postgres in CI."""
+    from sqlalchemy.dialects import postgresql
+
+    class _Conn:
+        dialect = postgresql.dialect()
+        sql = ""
+
+        def execute(self, stmt: ClauseElement) -> _Conn:
+            self.sql = str(stmt.compile(dialect=self.dialect))
+            return self
+
+        def first(self) -> None:
+            return None
+
+    conn = _Conn()
+    persona_service.lock_persona_yaml(conn, _PERSONA)  # type: ignore[arg-type]
+    assert conn.sql.endswith("FOR NO KEY UPDATE")

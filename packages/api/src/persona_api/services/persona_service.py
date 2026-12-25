@@ -634,9 +634,11 @@ def lock_persona_row(
     waits for the first to commit and then reads what it wrote. Without it a grant racing
     another grant lost one, and a grant racing a revoke wrote the revoked tool back.
 
-    The lock is the budget gate's (``BudgetEnforcer._row_lock``): ``SELECT ... FOR UPDATE``
-    on Postgres, where row level security still scopes the read to the caller's rows, and on
-    SQLite, which renders no ``FOR UPDATE`` and whose driver begins a transaction only at the
+    The lock is ``SELECT ... FOR NO KEY UPDATE`` on Postgres, where row level security still
+    scopes the read to the caller's rows. It is the lock the write itself takes: it excludes
+    another YAML writer and a delete, and not ``FOR KEY SHARE``, so a save and an insert of a
+    conversation, a task or a run of this persona never wait for each other (R9-364). On
+    SQLite, which renders no row lock and whose driver begins a transaction only at the
     first write, ``BEGIN IMMEDIATE`` first, so this must be the transaction's first
     statement there. The wait is bounded by the engine's ``statement_timeout`` on Postgres
     and the driver's busy timeout on SQLite. Callers hold it across nothing but local YAML
@@ -650,7 +652,7 @@ def lock_persona_row(
     query = select(personas_t.c.yaml, personas_t.c.updated_at).where(personas_t.c.id == persona_id)
     if only_complete:
         query = query.where(persona_complete)
-    row = conn.execute(query.with_for_update()).first()
+    row = conn.execute(query.with_for_update(key_share=True)).first()
     return None if row is None else (str(row[0]), row[1])
 
 

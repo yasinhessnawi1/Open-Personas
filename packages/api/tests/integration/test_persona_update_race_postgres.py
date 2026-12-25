@@ -1,7 +1,7 @@
 """An editor save serialises on the persona row with every other writer, on Postgres (R9-359).
 
 ``update_persona`` reads the stored YAML (for the voice memory merge) and writes the editor's
-document in one transaction holding ``SELECT ... FOR UPDATE`` on the row
+document in one transaction holding ``SELECT ... FOR NO KEY UPDATE`` on the row
 (``persona_service.lock_persona_yaml``). These hold that row lock in a second connection,
 commit a voice write meanwhile, and run the save in a thread on the non-superuser RLS engine.
 The assertions are on the durable YAML: a slow thread makes a test pass trivially, never fail.
@@ -22,6 +22,7 @@ from persona_api.middleware.rls_context import current_user_id, make_rls_engine
 from persona_api.services import persona_service
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import OperationalError
 
 pytestmark = pytest.mark.integration
 
@@ -163,3 +164,42 @@ def test_another_owner_cannot_save_the_persona(migrated_engine: Engine, app_engi
     with pytest.raises(PersonaNotFoundError):
         _save(app_engine, _with_voice("openai:o-stranger", {}), as_user=_STRANGER)
     assert _identity(migrated_engine)["voice"] == "cartesia:c-loaded"
+
+
+def _with_the_yaml_locked(app_engine: Engine, statement: str, su: Engine) -> str | None:
+    """Run ``statement`` from a second connection while a YAML writer holds its lock.
+
+    Returns the error's class name when the statement hit its lock timeout, else ``None``.
+    """
+    token = current_user_id.set(_OWNER)
+    try:
+        with app_engine.begin() as writer:
+            assert persona_service.lock_persona_yaml(writer, _PERSONA) is not None
+            try:
+                with su.begin() as other:
+                    other.execute(text("SET LOCAL lock_timeout = '500ms'"))
+                    other.execute(text(statement), {"p": _PERSONA, "u": _OWNER, "y": "name: x"})
+            except OperationalError as exc:
+                return type(exc.orig).__name__
+    finally:
+        current_user_id.reset(token)
+    return None
+
+
+def test_a_child_row_is_inserted_while_a_save_holds_the_persona(
+    migrated_engine: Engine, app_engine: Engine
+) -> None:
+    """R9-364: the foreign key's FOR KEY SHARE does not wait for the YAML writer."""
+    insert = "INSERT INTO conversations (id, owner_id, persona_id) VALUES ('c_r9364', :u, :p)"
+    assert _with_the_yaml_locked(app_engine, insert, migrated_engine) is None
+
+
+@pytest.mark.parametrize(
+    "statement",
+    ["UPDATE personas SET yaml = :y WHERE id = :p", "DELETE FROM personas WHERE id = :p"],
+)
+def test_another_yaml_write_and_a_delete_still_wait_for_the_save(
+    migrated_engine: Engine, app_engine: Engine, statement: str
+) -> None:
+    held = _with_the_yaml_locked(app_engine, statement, migrated_engine)
+    assert held == "LockNotAvailable"
