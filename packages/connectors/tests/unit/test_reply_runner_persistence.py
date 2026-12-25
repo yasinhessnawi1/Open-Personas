@@ -25,6 +25,7 @@ from persona_api.db.community import create_community_schema, ensure_owner, make
 from persona_api.db.models import conversations as conversations_t
 from persona_api.db.models import messages as messages_t
 from persona_api.db.models import personas as personas_t
+from persona_api.editions.credits_policy import UnlimitedCreditsPolicy
 from persona_api.editions.factory import build_credits_policy
 from persona_connectors.composition import build_reply_runner
 from persona_connectors.domain.flow import TurnRequest
@@ -32,7 +33,7 @@ from persona_connectors.errors import TurnFailedError
 from sqlalchemy import insert, select
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator
+    from collections.abc import AsyncIterator, Callable, Iterator
     from pathlib import Path
 
     from persona.schema.conversation import Conversation
@@ -246,6 +247,103 @@ async def test_a_failed_turn_raises_a_domain_error_and_persists_the_partial(
     rows = _rows(engine)
     assert [role for role, _content, _status in rows] == ["user", "assistant"]
     assert rows[1][2] == "error"
+
+
+class _LoopWithoutAnEnd(_RecordingLoop):
+    """Answers once. The second turn starts and then goes on until it is stopped."""
+
+    def __init__(self) -> None:
+        super().__init__(["First reply."])
+        self.second_turn = asyncio.Event()
+        self.stopped = False
+
+    async def turn(self, *args: object, **kwargs: object) -> AsyncIterator[StreamChunk]:
+        async for chunk in super().turn(*args, **kwargs):  # type: ignore[arg-type]
+            if self._call == 2:
+                yield StreamChunk(delta="half an ans", is_final=False)
+                self.second_turn.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    self.stopped = True
+            yield chunk
+
+
+class _LoopThatFinishesFirst(_LoopWithoutAnEnd):
+    """Is changing a task when the stop comes: it finishes that, and drops the cancel."""
+
+    async def turn(self, *args: object, **kwargs: object) -> AsyncIterator[StreamChunk]:
+        turn = super().turn(*args, **kwargs)
+        try:
+            async for chunk in turn:
+                yield chunk
+        except asyncio.CancelledError:
+            task = asyncio.current_task()
+            assert task is not None
+            task.uncancel()
+            yield StreamChunk(delta="wer", is_final=True)
+
+
+class _RecordingPolicy(UnlimitedCreditsPolicy):
+    def __init__(self) -> None:
+        self.charged: list[str] = []
+        self.on_charge: Callable[[], object] = lambda: None
+
+    def deduct(self, *, user_id: str, **kwargs: object) -> int:  # type: ignore[override]
+        self.charged.append(user_id)
+        self.on_charge()
+        return super().deduct(user_id=user_id, **kwargs)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("loop_type", [_LoopWithoutAnEnd, _LoopThatFinishesFirst])
+@pytest.mark.asyncio
+async def test_a_turn_whose_reader_is_stopped_ends_too_and_is_not_charged(
+    engine: Engine, loop_type: type[_LoopWithoutAnEnd]
+) -> None:
+    """R9-412: a stop of the service cancels whoever waits for the answer. Nobody would send
+    it any more, so the turn does not run on for its own sake and costs nothing."""
+    loop = loop_type()
+    policy = _RecordingPolicy()
+    run_turn = build_reply_runner(
+        runtime_factory=_FakeRuntimeFactory(loop),  # type: ignore[arg-type]
+        rls_engine=engine,
+        owner_scope=_owner_scope,
+        **{**_UNBILLED, "credits_policy": policy},  # type: ignore[arg-type]
+    )
+    assert await run_turn(_request("one")) == "First reply."
+    assert policy.charged == [_OWNER]
+
+    waiting = asyncio.create_task(run_turn(_request("two")))
+    await loop.second_turn.wait()
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+    for _ in range(50):
+        await asyncio.sleep(0)
+
+    assert loop.stopped
+    assert policy.charged == [_OWNER]
+    assert [status for _role, _content, status in _rows(engine)][-1] != "complete"
+
+
+@pytest.mark.asyncio
+async def test_a_reader_that_is_stopped_after_the_charge_gets_the_answer(engine: Engine) -> None:
+    """R9-412: the turn is paid for before its end is announced. A stop in between must not
+    make the message count as unanswered, or it would be answered and paid for twice."""
+    policy = _RecordingPolicy()
+    run_turn = build_reply_runner(
+        runtime_factory=_FakeRuntimeFactory(_RecordingLoop(["All of it."])),  # type: ignore[arg-type]
+        rls_engine=engine,
+        owner_scope=_owner_scope,
+        **{**_UNBILLED, "credits_policy": policy},  # type: ignore[arg-type]
+    )
+    waiting = asyncio.create_task(run_turn(_request("one")))
+    policy.on_charge = waiting.cancel
+
+    assert await waiting == "All of it."
+    assert waiting.cancelling() == 1  # the caller can see the stop
+    assert policy.charged == [_OWNER]
+    assert _rows(engine)[-1] == ("assistant", "All of it.", "complete")
 
 
 @pytest.mark.asyncio

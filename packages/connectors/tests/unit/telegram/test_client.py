@@ -170,6 +170,19 @@ async def test_429_maps_to_rate_limit_error_with_retry_after() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_reply_that_is_not_json_is_a_domain_error() -> None:
+    """An error page from something in front of the API is a refusal like any other."""
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(502, text="<html>Bad Gateway</html>")
+
+    client = _client(handler)
+    with pytest.raises(TelegramApiError) as excinfo:
+        await client.send_message(chat_id="1", text="x")
+    assert excinfo.value.context == {"method": "sendMessage", "status": "502"}
+
+
+@pytest.mark.asyncio
 async def test_network_fault_maps_to_domain_error_without_leaking_token() -> None:
     """A transport fault becomes a TelegramApiError — and the bot token NEVER leaks.
 

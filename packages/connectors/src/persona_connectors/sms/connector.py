@@ -20,19 +20,22 @@ from-address is the configured ``twilio_sms_from``.
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING
 
 from persona.delivery import DeliveryOutcome, DeliveryResult
 
 from persona_connectors._twilio.client import TWILIO_MAX_MESSAGE_CHARS
 from persona_connectors._twilio.status import map_delivery
+from persona_connectors.domain.isolation import error_label
 from persona_connectors.domain.normalise import Capabilities, NormalisedOutbound
+from persona_connectors.domain.patience import Patience
 from persona_connectors.errors import TwilioApiError, TwilioRateLimitError
 from persona_connectors.sms.inbound import PLATFORM
 from persona_connectors.sms.render import render_outbound
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
     from contextlib import AbstractContextManager
 
     from persona.schema.origination import OriginatedMessage
@@ -80,6 +83,7 @@ class SmsConnector:
         status_callback_url: str = "",
         max_segments: int = _DEFAULT_MAX_SEGMENTS,
         capabilities: Capabilities = SMS_CAPABILITIES,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self.platform = PLATFORM
         self.capabilities = capabilities
@@ -89,19 +93,22 @@ class SmsConnector:
         self._owner_scope = owner_scope
         self._status_callback = status_callback_url or None
         self._max_segments = max_segments
+        self._sleep = sleep
 
     async def send(self, outbound: NormalisedOutbound) -> DeliveryResult:
         """Deliver a reply / originated SMS, reporting the outcome (no window — criterion 5).
 
         Renders the plain-prefix ``Name: body`` + the GSM-7/UCS-2 segment cap, then sends
-        ONE Twilio message to the bare-E.164 conversation key. Maps a rate-limit to
-        ``pending`` and any rejection (exception OR a create-time ``error_code``) to
-        ``failed`` — never silent. There is **no window gate**: an SMS sends regardless of
+        ONE Twilio message to the bare-E.164 conversation key. When Twilio asks to slow down,
+        the message waits and is sent again (:class:`Patience`). A slow-down that lasts maps
+        to ``pending`` and any rejection (exception OR a create-time ``error_code``) to
+        ``failed``: never silent. There is **no window gate**: an SMS sends regardless of
         when the user last messaged.
         """
         body = render_outbound(outbound.persona, outbound.text, max_segments=self._max_segments)
         try:
-            result = await self._client.send_message(
+            result = await Patience(sleep=self._sleep).call(
+                self._client.send_message,
                 to=outbound.conversation_key,
                 from_=self._from,
                 body=body,
@@ -113,9 +120,11 @@ class SmsConnector:
                 channel=PLATFORM,
                 detail="twilio rate-limited; retry later",
             )
-        except TwilioApiError:
+        except TwilioApiError as exc:
             return DeliveryResult(
-                outcome=DeliveryOutcome.FAILED, channel=PLATFORM, detail="sms send rejected"
+                outcome=DeliveryOutcome.FAILED,
+                channel=PLATFORM,
+                detail=f"sms send rejected ({error_label(exc)})",
             )
         if result.error_code is not None:
             return map_delivery(

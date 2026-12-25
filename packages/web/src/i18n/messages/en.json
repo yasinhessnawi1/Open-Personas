@@ -313,7 +313,7 @@
     "noMatches": "No conversations match the current filters.",
     "delete": "Delete",
     "rowMenuLabel": "Actions for {title}",
-    "deleteConfirm": "Permanently delete {title}? The conversation and its messages will be removed.",
+    "deleteConfirm": "Permanently delete {title}? This removes the conversation, its messages, the documents attached to it and the files you made from its messages. Its images, and other files your persona made here, stay in your persona's Files until you delete them there.",
     "filterByPersona": "Filter by persona",
     "allPersonas": "All personas",
     "searchPlaceholder": "Search titles",

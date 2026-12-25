@@ -358,6 +358,14 @@ class AgenticLoop:
         # S4: the skill texts counted in ``_composition``, to release what a compaction drops.
         self._loaded_skill_texts: list[LoadedSkillText] = []
 
+    async def aclose(self) -> None:
+        """Close what this loop's tools keep open (their connections to MCP servers).
+
+        Whoever built the loop awaits it when the run is over, however it ended. Safe to
+        call more than once.
+        """
+        await self._toolbox.aclose()
+
     async def run(
         self,
         task: str,

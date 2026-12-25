@@ -11,8 +11,9 @@ an injected :class:`ImageChargeHook` and drives it in a fixed order:
    the person. It may also return ``None`` to say there is nothing to bill (no request
    owner, a surface that cannot deliver the image). An authorization may hold money: the
    api takes the estimate up front, so two calls cannot both spend the same balance.
-2. :meth:`ImageCharge.settle` runs only AFTER the provider returned images, with that
-   result, so the charge follows what was actually made.
+2. :meth:`ImageCharge.settle` runs once after the provider returned images and they were
+   saved, with that result and how many of its images were, so the person pays only for
+   the ones they can open (R9-310).
 3. :meth:`ImageCharge.release` runs instead of settle when the provider call raised, so a
    failed generation charges nothing and anything held is given back.
 
@@ -61,8 +62,8 @@ class ImageChargeLedgerError(ImageGenError):
 class ImageCharge(Protocol):
     """One authorized generation's pending charge."""
 
-    async def settle(self, result: GenerationResult) -> None:
-        """Charge for ``result``, the images the provider actually returned."""
+    async def settle(self, result: GenerationResult, *, saved: int) -> None:
+        """Charge for the ``saved`` images of ``result``; for none, give back what was held."""
         ...
 
     async def release(self) -> None:

@@ -154,6 +154,9 @@ LEDGER_GROUPS: Final[Mapping[str, LedgerGroup]] = MappingProxyType(
             LedgerGroup.ASKED_FOR: (
                 "agentic_run",
                 "avatar_gen",
+                "avatar_gen_pre",
+                "avatar_gen_refund",
+                "avatar_gen_trueup",
                 "chat_turn",
                 "chat_turn_delegated",
                 "file_extract",

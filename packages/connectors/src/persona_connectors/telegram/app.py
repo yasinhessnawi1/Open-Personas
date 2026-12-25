@@ -26,7 +26,9 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from persona.errors import AuthenticationError
 
+from persona_connectors.domain.isolation import handle_one
 from persona_connectors.errors import AccountErasedTokenError
+from persona_connectors.telegram.inbound import PLATFORM
 from persona_connectors.telegram.webhook import TELEGRAM_SECRET_HEADER, verify_webhook_secret
 
 if TYPE_CHECKING:
@@ -62,7 +64,8 @@ def build_telegram_app(
     Args:
         webhook_secret: The configured webhook secret (``None`` ⇒ the webhook
             rejects every request — fail-closed, D-C2-2).
-        on_update: The inbound-update handler (the flow, wired by composition).
+        on_update: Takes an update and returns without waiting for a turn
+            (:meth:`~persona_connectors.domain.chat_queue.ChatQueue.receive`).
         issue_deep_link: ``owner_id`` → the ``t.me/<bot>?start=<token>`` deep link
             (T6's ``TelegramLinkingService.issue_deep_link``, owner-bound).
         verify_jwt: The Clerk JWT verifier (the core ``make_jwt_verifier``) — maps a
@@ -92,10 +95,10 @@ def build_telegram_app(
             return JSONResponse({"detail": "invalid JSON"}, status_code=400)
         if not isinstance(update, dict):
             return JSONResponse({"detail": "update must be an object"}, status_code=400)
-        await on_update(update)
-        # Always 200 to Telegram on an accepted update — a non-2xx makes Telegram
-        # retry/back off; processing faults are handled inside the flow, not by
-        # failing the webhook.
+        # Always 200 to Telegram on an accepted update: a non-2xx makes Telegram send it
+        # again and hold back the ones after it. A fault while it is handled is logged and
+        # stays with it (R9-409).
+        await handle_one(on_update, update, platform=PLATFORM, ref=update.get("update_id"))
         return JSONResponse({"ok": True})
 
     @app.post(_ISSUE_PATH)

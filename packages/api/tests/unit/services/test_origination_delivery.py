@@ -22,7 +22,12 @@ import pytest
 from persona.delivery import DeliveryOutcome, DeliveryResult
 from persona.schema.origination import OriginatedMessage, PersonaIdentityTag
 from persona_api.db.community import create_community_schema, ensure_owner, make_community_engine
-from persona_api.db.models import connector_conversations, conversations, personas
+from persona_api.db.models import (
+    connector_conversations,
+    connector_identities,
+    conversations,
+    personas,
+)
 from persona_api.services.origination_delivery import (
     ChannelDeliverers,
     DeliveryChannelsAlreadyBoundError,
@@ -30,7 +35,7 @@ from persona_api.services.origination_delivery import (
     build_origination_router,
     make_origination_channel_resolver,
 )
-from sqlalchemy import insert
+from sqlalchemy import insert, update
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -106,6 +111,11 @@ def engine(tmp_path: Path) -> Engine:
                 persona_id="p1",
                 conversation_id=_TELEGRAM_CONVERSATION,
                 status="active",
+            )
+        )
+        conn.execute(
+            insert(connector_identities).values(
+                id="ci1", platform="telegram", platform_identity="55512345", owner_id=_OWNER
             )
         )
     return eng
@@ -191,6 +201,36 @@ def test_a_connector_conversation_resolves_to_its_own_platform(engine: Engine) -
     """The conversation row is the truth about where its reader is."""
     resolve = make_origination_channel_resolver(rls_engine=engine, registered=["web", "telegram"])
 
+    assert resolve(_message(_TELEGRAM_CONVERSATION)) == "telegram"
+
+
+def test_after_a_disconnect_the_message_goes_to_the_web_app_until_the_owner_reconnects(
+    engine: Engine,
+) -> None:
+    """R9-416. The conversation's row stays when a platform is disconnected; its link does not
+    count any more. Another person's link, or one to another platform, does not stand in."""
+    resolve = make_origination_channel_resolver(rls_engine=engine, registered=["web", "telegram"])
+    ensure_owner(engine, owner_id="user_bob", email="bob@example.com")
+    with engine.begin() as conn:
+        conn.execute(update(connector_identities).values(status="revoked"))
+        conn.execute(
+            insert(connector_identities).values(
+                id="ci2", platform="telegram", platform_identity="2", owner_id="user_bob"
+            )
+        )
+        conn.execute(
+            insert(connector_identities).values(
+                id="ci3", platform="slack", platform_identity="3", owner_id=_OWNER
+            )
+        )
+    assert resolve(_message(_TELEGRAM_CONVERSATION)) is None
+
+    with engine.begin() as conn:
+        conn.execute(
+            insert(connector_identities).values(
+                id="ci4", platform="telegram", platform_identity="55512345", owner_id=_OWNER
+            )
+        )
     assert resolve(_message(_TELEGRAM_CONVERSATION)) == "telegram"
 
 

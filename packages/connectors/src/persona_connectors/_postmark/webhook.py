@@ -14,7 +14,7 @@ POST straight to our endpoint (the Twilio-signature analogue, :mod:`_twilio.webh
   indistinguishable.
 - **validate-before-parse** — :func:`guard_inbound` authenticates FIRST and invokes the
   handler (which reads + parses the attacker-controlled body) only on success. This is the
-  first half of the B1→B2 chain: B2 trusts Postmark's ``Authentication-Results`` verdict
+  first half of the B1→B2 chain: B2 trusts the line that Postmark writes about its own scan
   *because* B1 proved the payload is genuinely Postmark's.
 
 Owned surface — api-free (stdlib + pydantic only); the ASGI route (Group E) calls in here.

@@ -54,6 +54,7 @@ from persona_api.sandbox import (
     reset_sandbox_request_context,
     set_sandbox_request_context,
 )
+from persona_api.services.closing import close_quietly
 from persona_api.services.turn_charge import CHAT_TURN_REASON, TurnCharger
 from persona_api.services.user_facing_errors import (
     TURN_UNSAVED_CODE,
@@ -194,7 +195,8 @@ class ChatTurnHandle:
         #: used is charged. A turn cancelled for a delete is not.
         self.stopped = False
         #: The answer is saved as ``complete`` and charged; only its follow-up steps are
-        #: left (the task it agreed to create, a reschedule). A user's stop comes too late.
+        #: left (the task it agreed to create, a reschedule). A user's stop comes too late, and a
+        #: reader that is stopped has a whole answer in :attr:`content` (R9-412).
         self.completed = False
         #: Whether this turn's clean completion newly queued a ``title_refresh`` job.
         #: Read by the edit re-title hook, which runs after it (PR #73 review L1).
@@ -611,6 +613,9 @@ class ChatTurnRegistry:
             current_user_id.reset(token)
             self._handles.pop(handle.conversation_id, None)
             await handle.events.put(None)  # end-of-stream sentinel for the SSE tail
+            # R9-408: the turn's connections close with it. Last, so a slow server holds up
+            # neither the end of the stream nor the next message.
+            await close_quietly(loop)
 
     @staticmethod
     def _runtime_final_text(conversation: Conversation) -> str:

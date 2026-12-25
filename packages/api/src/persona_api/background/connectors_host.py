@@ -115,9 +115,9 @@ class EmbeddedConnectors:
     def start(self) -> None:
         """Launch one supervised task per runner, plus the idle sweep. Idempotent.
 
-        Every transport runs under the connectors' own ``_supervised``, so a crashed
-        platform is contained and restarted with backoff while the others keep serving,
-        and ``CancelledError`` still propagates for a clean shutdown.
+        Every transport runs under the connectors' own ``_supervised``, so a platform that
+        ends in any way outside a shutdown is logged and restarted with backoff while the
+        others keep serving, and ``CancelledError`` still propagates for a clean shutdown.
         """
         if self._tasks:
             return
@@ -149,9 +149,9 @@ class EmbeddedConnectors:
 
         The runners are infinite loops (long-poll, gateway socket, socket mode, the idle
         sweep), so cancellation IS the drain: there is no graceful-exit signal to request,
-        and ``_supervised`` re-raises ``CancelledError`` rather than treating it as a crash
-        to restart. Called from the lifespan BEFORE ``runtime_factory.aclose()`` and before
-        the engines are disposed (D-I1-8), so nothing in flight can touch a dead pool.
+        and ``_supervised``, cancelled here, ends its runner instead of starting it again.
+        Called from the lifespan BEFORE ``runtime_factory.aclose()`` and before the engines
+        are disposed (D-I1-8), so nothing in flight can touch a dead pool.
         """
         for task in self._tasks:
             task.cancel()

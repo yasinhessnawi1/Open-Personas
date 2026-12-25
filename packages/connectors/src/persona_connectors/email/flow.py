@@ -10,17 +10,14 @@ attachment-only acknowledge → (unlinked) OTP redeem → C1's
 :class:`~persona_connectors.domain.flow.SharedInboundFlow` (resolve → route → turn → send),
 with the plus-address ``envelope_persona_tag`` supplied (A2 / D-C5-3).
 
-**B2, updated for reality (R9-072):** Postmark's inbound-parse payload never carries an
-``Authentication-Results`` header, so the original ``dmarc == "pass"`` gate could never pass
-on real traffic — inbound email was dead by construction. B2 now also accepts
-SpamAssassin's ``DKIM_VALID_AU`` token (``X-Spam-Tests``): a valid DKIM signature aligned
-with the ``From:`` domain, which is exactly DMARC's DKIM leg computed outside an
-``Authentication-Results`` header. ``Authentication-Results`` is still honoured first and is
-authoritative when present (future-proof + the legacy path). **SPF alone remains
-categorically insufficient** in both paths — it authenticates the envelope sender, not
-``From:``, and accepting it would let ``From: victim@`` through on the attacker's own
-envelope domain. See the authentication module's docstring for the full reasoning and the
-explicit ``dmarc=fail`` vs ``DKIM_VALID_AU`` ruling.
+**B2 reads one line (R9-072, R9-411):** the ``X-Spam-Tests`` line that Postmark itself wrote,
+and in it SpamAssassin's ``DKIM_VALID_AU`` token: a valid DKIM signature aligned with the
+``From:`` domain, which is exactly DMARC's DKIM leg. No other header line has a say. **SPF
+alone remains categorically insufficient**: it authenticates the envelope sender, not
+``From:``. See the authentication module's docstring for the full reasoning.
+
+**The service never writes to itself (R9-411).** A mail from the service's own address is
+dropped before anything else looks at it: no check, no link, no turn, no reply.
 
 **Anti-spoofing is fail-closed:** a sender whose ``From`` is not authenticated by the above
 gets **zero access** — no bind, no turn, and no reply (a reply would go to the spoofed
@@ -40,9 +37,9 @@ from persona.logging import get_logger
 from persona_connectors._phone.linking import RedeemStatus
 from persona_connectors._postmark.authentication import (
     parse_received_spf_verdict,
-    parse_spam_test_tokens,
-    sender_is_authentic_from_headers,
+    sender_is_authentic,
 )
+from persona_connectors.domain.isolation import send_notice
 from persona_connectors.email.transport import EmailFlowTransport
 from persona_connectors.errors import IdentityNotLinkedError
 
@@ -90,43 +87,58 @@ class EmailInboundFlow:
         self._shared = shared
         self._now = now
 
-    async def handle(self, parsed: ParsedEmail) -> None:
-        """Handle one B1-authenticated, parsed inbound email (the app's ``on_inbound``)."""
-        # B2 — sender authenticity (the payload is already B1-authenticated by the app). A
+    def admits(self, parsed: ParsedEmail) -> bool:
+        """Whether this mail may get anything at all; a refusal is logged."""
+        if self._connector.is_own_address(parsed.inbound.sender_id):
+            _log.warning(
+                "email inbound dropped: it comes from the service's own address (fp={fp})",
+                fp=_fingerprint(parsed.inbound.sender_id),
+            )
+            return False
+
+        # B2: sender authenticity (the payload is already B1-authenticated by the app). A
         # sender we can't prove is genuinely `From:` this address gets ZERO access: no bind,
-        # no turn, no reply. See _postmark.authentication.sender_is_authentic_from_headers
-        # for the decision (Authentication-Results dmarc=pass if ever present, else Postmark's
-        # real aligned signal: X-Spam-Tests' DKIM_VALID_AU).
-        headers = {
-            "authentication-results": parsed.authentication_results,
-            "x-spam-tests": parsed.spam_tests,
-        }
-        if not sender_is_authentic_from_headers(headers):
-            # Log the OBSERVED signals, not just the refusal — tokens only, never message
-            # content. Distinguishes "sender genuinely failed" from "the signal we need was
-            # never present" (the historical failure mode: relying on Authentication-Results
-            # alone made this gate permanently closed on real Postmark traffic).
-            _spam_tokens = parse_spam_test_tokens(parsed.spam_tests)
+        # no turn, no reply. See _postmark.authentication for the decision.
+        if not sender_is_authentic(parsed.spam_tests):
+            # Log the OBSERVED signals, not just the refusal: tokens only, never message
+            # content. `line` tells "the sender failed" (read) from "there was no line of
+            # Postmark's to go by" (absent, repeated, misplaced), which on ordinary mail
+            # means that Postmark's format is not what this gate expects.
             _log.warning(
                 "email inbound rejected: From not authenticated "
-                "(fp={fp} auth_results_present={ar_present} "
-                "dkim_valid_au={au} spam_tests={tests} received_spf={spf})",
+                "(fp={fp} line={line} spam_tests={tests} received_spf={spf})",
                 fp=_fingerprint(parsed.inbound.sender_id),
-                ar_present=parsed.authentication_results is not None,
-                au="DKIM_VALID_AU" in _spam_tokens,
-                tests=", ".join(sorted(_spam_tokens)) or "<absent>",
+                line=parsed.spam_tests.problem or "read",
+                tests=", ".join(sorted(parsed.spam_tests.tokens)) or "<none>",
                 spf=parse_received_spf_verdict(parsed.received_spf) or "<absent>",
             )
+            return False
+        return True
+
+    def owner_of(self, parsed: ParsedEmail) -> str | None:
+        """The owner the sender is linked to, or ``None``. Only for a mail that is admitted."""
+        try:
+            return self._linking.resolve_owner(platform_identity=parsed.inbound.sender_id)
+        except IdentityNotLinkedError:
+            return None
+
+    def transport_for(self, parsed: ParsedEmail) -> EmailFlowTransport:
+        """What replies to this mail, in its thread."""
+        return EmailFlowTransport(
+            connector=self._connector,
+            to=parsed.inbound.sender_id,
+            subject=parsed.subject,
+            in_reply_to=parsed.inbound.message_id,
+            references=self._reply_references(parsed),
+        )
+
+    async def handle(self, parsed: ParsedEmail) -> None:
+        """Handle one B1-authenticated, parsed inbound email from beginning to end."""
+        if not self.admits(parsed):
             return
 
         inbound = parsed.inbound
-        transport = EmailFlowTransport(
-            connector=self._connector,
-            to=inbound.sender_id,
-            subject=parsed.subject,
-            in_reply_to=inbound.message_id,
-            references=self._reply_references(parsed),
-        )
+        transport = self.transport_for(parsed)
 
         # AUTH CARRIER (unlinked-only, the binding WRITE): an emailed-back OTP code redeems +
         # binds the B1+B2-validated From (never the editable body — C1-D-5). A linked sender's
@@ -138,7 +150,7 @@ class EmailInboundFlow:
         # branch now names itself, with the sender fingerprinted (never the address, never
         # the message content, never the code).
         fp = _fingerprint(inbound.sender_id)
-        if not self._is_linked(inbound.sender_id):
+        if self.owner_of(parsed) is None:
             redeem = self._linking.redeem_emailed_code(
                 text=inbound.text, platform_identity=inbound.sender_id, now=self._now()
             )
@@ -149,8 +161,11 @@ class EmailInboundFlow:
                     fp=fp,
                     status=redeem.status.value,
                 )
-                await transport.send_system(
-                    conversation_key=inbound.conversation_key, text=redeem.message or ""
+                await send_notice(
+                    transport,
+                    platform=inbound.platform,
+                    conversation_key=inbound.conversation_key,
+                    text=redeem.message or "",
                 )
                 return
             _log.info(
@@ -170,8 +185,11 @@ class EmailInboundFlow:
                 attachments=parsed.has_attachments,
             )
             if parsed.has_attachments:
-                await transport.send_system(
-                    conversation_key=inbound.conversation_key, text=_ATTACHMENT_ACK
+                await send_notice(
+                    transport,
+                    platform=inbound.platform,
+                    conversation_key=inbound.conversation_key,
+                    text=_ATTACHMENT_ACK,
                 )
             return
 
@@ -185,14 +203,6 @@ class EmailInboundFlow:
         await self._shared.handle_text(
             inbound, transport=transport, envelope_persona_tag=parsed.envelope_persona_tag
         )
-
-    def _is_linked(self, sender_id: str) -> bool:
-        """Whether the validated sender already has a live binding (skip the redeem if so)."""
-        try:
-            self._linking.resolve_owner(platform_identity=sender_id)
-        except IdentityNotLinkedError:
-            return False
-        return True
 
     @staticmethod
     def _reply_references(parsed: ParsedEmail) -> str | None:

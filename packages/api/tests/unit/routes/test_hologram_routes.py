@@ -144,6 +144,7 @@ def state(engine: Engine) -> SimpleNamespace:
         job_queue=None,
         in_process_worker=None,
         inline_holograms=InlineDesigns(),
+        inline_avatars=InlineDesigns(),
         rate_limiter=RateLimiter(InMemoryRateLimitStore(), per_endpoint={"author": 3}),
     )
 

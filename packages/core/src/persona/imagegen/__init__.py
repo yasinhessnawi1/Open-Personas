@@ -40,9 +40,11 @@ from persona.imagegen.multi_model_image import (
     MultiModelImageBackend,
 )
 from persona.imagegen.nvidia_image import NvidiaImageBackend
+from persona.imagegen.prompt import final_prompt
 from persona.imagegen.protocol import ImageBackend
 from persona.imagegen.result import (
     MAX_IMAGES_PER_CALL,
+    MAX_PROMPT_CHARS,
     GeneratedImage,
     GenerationResult,
     ImageGenOptions,
@@ -58,6 +60,7 @@ from persona.imagegen.tool import make_generate_image_tool
 
 __all__ = [
     "MAX_IMAGES_PER_CALL",
+    "MAX_PROMPT_CHARS",
     "AllModelsFailedError",
     "AttemptRecord",
     "ContentRejectedError",
@@ -81,6 +84,7 @@ __all__ = [
     "NvidiaImageBackend",
     "SyntheticPersonaHasNoPortraitError",
     "craft_avatar_prompt",
+    "final_prompt",
     "hash_prompt_for_audit",
     "is_hard_line_violation",
     "load_image_backend",

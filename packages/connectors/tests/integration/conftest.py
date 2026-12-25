@@ -33,6 +33,7 @@ _CONNECTOR_RLS_TABLES = (
     "connector_identities",
     "connector_channels",
     "connector_conversations",
+    "connector_received_emails",
 )
 
 
@@ -145,6 +146,6 @@ def _clean(migrated_engine: Engine) -> None:
         conn.execute(
             text(
                 "TRUNCATE TABLE conversations, connector_channels, "
-                "connector_link_tokens, connector_identities CASCADE"
+                "connector_link_tokens, connector_identities, connector_received_emails CASCADE"
             )
         )

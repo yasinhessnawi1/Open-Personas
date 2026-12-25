@@ -61,6 +61,7 @@ import httpx
 import openai
 
 from persona.imagegen.errors import (
+    TIMEOUT_STATUSES,
     ContentRejectedError,
     ImageGenUnavailableError,
     ImageProviderError,
@@ -585,7 +586,8 @@ class NvidiaImageBackend:
           stage="input")`.
         * 429 → :class:`ImageProviderError(reason="rate_limit")` with
           ``retry_after_s`` when the header is present.
-        * 5xx → :class:`ImageProviderError(reason="transient")`.
+        * 408, 504, 524 → :class:`ImageProviderError(reason="timeout")`.
+        * Other 5xx → :class:`ImageProviderError(reason="transient")`.
         """
         status = response.status_code
         if status < 400:
@@ -644,6 +646,16 @@ class NvidiaImageBackend:
             if retry_after is not None:
                 ctx["retry_after_s"] = str(retry_after)
             raise ImageProviderError("nvidia rate limited", context=ctx)
+        if status in TIMEOUT_STATUSES:
+            raise ImageProviderError(
+                "nvidia upstream timeout",
+                context={
+                    "provider": "nvidia",
+                    "model": self._model,
+                    "reason": "timeout",
+                    "status": str(status),
+                },
+            )
         if 500 <= status < 600:
             raise ImageProviderError(
                 "nvidia upstream 5xx",
@@ -730,7 +742,12 @@ class NvidiaImageBackend:
                 },
             ) from exc
 
-        if isinstance(exc, openai.APITimeoutError | openai.APIConnectionError):
+        # Not any connection error: a refused one comes back at once and is worth a second
+        # try, which a timeout does not get (R9-388). It lands as transient below.
+        if (
+            isinstance(exc, openai.APITimeoutError)
+            or getattr(exc, "status_code", None) in TIMEOUT_STATUSES
+        ):
             raise ImageProviderError(
                 str(exc),
                 context={"provider": provider, "model": model, "reason": "timeout"},

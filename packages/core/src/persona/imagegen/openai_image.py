@@ -34,6 +34,7 @@ import openai
 
 from persona.imagegen.config import DEFAULT_BASE_URLS
 from persona.imagegen.errors import (
+    TIMEOUT_STATUSES,
     ContentRejectedError,
     ImageGenUnavailableError,
     ImageProviderError,
@@ -462,7 +463,12 @@ class OpenAIImageBackend:
                 },
             ) from exc
 
-        if isinstance(exc, openai.APITimeoutError | openai.APIConnectionError):
+        # Not any connection error: a refused one comes back at once and is worth a second
+        # try, which a timeout does not get (R9-388). It lands as transient below.
+        if (
+            isinstance(exc, openai.APITimeoutError)
+            or getattr(exc, "status_code", None) in TIMEOUT_STATUSES
+        ):
             raise ImageProviderError(
                 str(exc),
                 context={"provider": provider, "reason": "timeout"},

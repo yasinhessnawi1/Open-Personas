@@ -185,3 +185,21 @@ def test_issue_route_carries_destination_and_server_authoritative_expiry() -> No
         "destination": "+15557654321",
         "expires_at": "2026-07-03T12:10:00+00:00",
     }
+
+
+def test_an_inbound_that_could_not_be_handled_is_answered_200() -> None:
+    """R9-409: a fault while one message is handled stays with that message; Twilio is told
+    that it was received."""
+
+    async def inbound(_params: Mapping[str, str]) -> None:
+        raise RuntimeError("could not handle this one")
+
+    _, status = _recorder()
+    client = TestClient(_app(inbound=inbound, status=status), raise_server_exceptions=False)
+    params = {"From": "whatsapp:+15551230000", "Body": "hello", "MessageSid": "SM1"}
+    url = "http://testserver/whatsapp/webhook"
+    resp = client.post(
+        "/whatsapp/webhook", data=params, headers={"X-Twilio-Signature": _sign(url, params)}
+    )
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("application/xml")

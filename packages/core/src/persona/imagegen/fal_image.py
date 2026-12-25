@@ -49,6 +49,7 @@ import httpx
 from persona.imagegen._fal_queue import FalQueueClient
 from persona.imagegen.config import DEFAULT_BASE_URLS, ImageBackendConfig
 from persona.imagegen.errors import (
+    TIMEOUT_STATUSES,
     ContentRejectedError,
     ImageGenUnavailableError,
     ImageProviderError,
@@ -521,6 +522,16 @@ class FalImageBackend:
                         "model": self._model,
                         "reason": "provider_moderation",
                         "stage": "input",
+                    },
+                ) from exc
+            if status in TIMEOUT_STATUSES:
+                raise ImageProviderError(
+                    "fal upstream timeout",
+                    context={
+                        "provider": self._provider,
+                        "model": self._model,
+                        "reason": "timeout",
+                        "status": str(status),
                     },
                 ) from exc
             if 500 <= status < 600:

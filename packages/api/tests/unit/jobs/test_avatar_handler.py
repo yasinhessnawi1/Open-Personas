@@ -16,8 +16,12 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from persona.errors import MemoryOwnerMissingError
-from persona.imagegen import ImageProviderError
+from persona.errors import (
+    CreditsExhaustedError,
+    DailySpendCapExceededError,
+    MemoryOwnerMissingError,
+)
+from persona.imagegen import AllModelsFailedError, ImageProviderError
 from persona.jobs import JobRegistry, JobState
 from persona_api.imagegen.service import ImagegenAvatarGenerator
 from persona_api.jobs import context as context_module
@@ -31,6 +35,7 @@ from persona_api.jobs.handlers.avatar import (
     avatar_billing_key,
     avatar_idempotency_key,
     avatar_status_from_job,
+    enqueue_avatar_generation,
     register_avatar_handler,
 )
 from persona_api.jobs.queue import JobRecord
@@ -406,8 +411,113 @@ async def test_a_write_for_a_missing_owner_fails_for_good_and_stores_no_memory(
     assert "no longer exists" in (queue.record.last_error or "")
 
 
+@pytest.mark.parametrize(
+    "final",
+    [
+        CreditsExhaustedError(),
+        DailySpendCapExceededError(),
+        TimeoutError(),
+        ImageProviderError("slow", context={"reason": "timeout"}),
+        AllModelsFailedError("none left", context={"reason": "timeout"}),
+    ],
+    ids=["credits", "day limit", "our time limit", "model timed out", "a model timed out"],
+)
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("sqlite_owner_scope")
+async def test_a_picture_that_another_try_cannot_make_ends_the_job(
+    engine: Engine, final: Exception
+) -> None:
+    queue = _LifecycleQueue(_record(attempt=1))
+
+    await _executor(queue, _Generator(None, raises=final), engine).execute(queue.record)
+
+    assert queue.record.state is JobState.FAILED
+    assert queue.record.last_error == (str(final) or type(final).__name__)
+    assert avatar_status_from_job(queue.record) == "failed"  # so the page stops waiting
+
+
 def test_no_job_reads_as_no_status() -> None:
     assert avatar_status_from_job(None) is None
+
+
+# ---------------------------------------------------------------------------
+# R9-400: one job of a persona at a time, and each picture is charged once.
+# ---------------------------------------------------------------------------
+
+
+class _Queue:
+    """One row per key, as the unique index keeps it; ``last`` is the newest job it reads."""
+
+    def __init__(self, last: JobRecord | None) -> None:
+        self.rows: dict[str, dict[str, Any]] = {}
+        self.last = last
+
+    def enqueue(self, **kwargs: Any) -> None:
+        self.rows.setdefault(kwargs["idempotency_key"], kwargs)
+
+    def latest(self, *, owner_id: str, job_type: str, idempotency_key_prefix: str) -> Any:
+        assert (owner_id, job_type) == (_OWNER, AVATAR_JOB_TYPE)
+        assert idempotency_key_prefix == f"avatar:{_PERSONA}:"  # the create-time job counts too
+        return self.last
+
+
+def _job(state: JobState, *, job_id: str = "job-7") -> JobRecord:
+    return _record(attempt=1).model_copy(update={"id": job_id, "state": state})
+
+
+def _ask(queue: _Queue, token: str) -> None:
+    enqueue_avatar_generation(
+        queue,  # type: ignore[arg-type]
+        persona_id=_PERSONA,
+        owner_id=_OWNER,
+        regen_token=token,
+    )
+
+
+@pytest.mark.parametrize("state", [JobState.QUEUED, JobState.CLAIMED, JobState.RUNNING])
+def test_no_picture_is_queued_while_one_is_being_made(state: JobState) -> None:
+    queue = _Queue(_job(state))
+    _ask(queue, "t1")
+    assert queue.rows == {}
+
+
+@pytest.mark.parametrize("state", [None, JobState.SUCCEEDED, JobState.DEAD])
+def test_two_requests_at_the_same_moment_leave_one_job(state: JobState | None) -> None:
+    """Both read the same last job before either was queued, so both build the same key."""
+    queue = _Queue(None if state is None else _job(state))
+    _ask(queue, "t1")
+    _ask(queue, "t2")
+    ((key, row),) = queue.rows.items()
+
+    # The registered recipe gives the same key for what was queued.
+    registry = JobRegistry()
+    register_avatar_handler(registry, _Generator(None))
+    payload = registry.parse_payload(AVATAR_JOB_TYPE, row["payload"])
+    assert registry.idempotency_key_for(AVATAR_JOB_TYPE, payload) == key
+
+    # When that one is done, the next request is a job of its own.
+    queue.last = _job(JobState.SUCCEEDED, job_id="job-8")
+    _ask(queue, "t3")
+    assert len(queue.rows) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_picture_is_charged_when_the_key_of_its_job_comes_back(engine: Engine) -> None:
+    """Finished jobs are archived, the ledger is not: under a key it has seen it takes nothing."""
+    generator = _Generator(_RESULT)
+    job_keys = []
+    for token in ("t1", "t2"):
+        queue = _Queue(None)  # no earlier job is left in the table
+        _ask(queue, token)
+        ((key, row),) = queue.rows.items()
+        job_keys.append(key)
+        await AvatarGenerationHandler(generator=generator).handle(
+            AvatarGenerationPayload.model_validate(row["payload"]), _Context(engine)
+        )
+    assert job_keys[0] == job_keys[1]
+    assert [call["billing_key"] for call in generator.calls] == [
+        avatar_billing_key(_PERSONA, regen_token=token) for token in ("t1", "t2")
+    ]
 
 
 # ---------------------------------------------------------------------------

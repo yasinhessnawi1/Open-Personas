@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from persona_api.middleware.rls_context import current_user_id
+from persona_api.services import chat_service
 from persona_connectors.infra import PostgresConversationStateStore
 from sqlalchemy import text
 
@@ -239,3 +240,36 @@ def test_foreground_after_idle_end_starts_fresh(
     assert a2.resumed is False  # a fresh conversation, not a resume of the ended one
     assert a2.conversation_id != a1.conversation_id
     assert _slot(app_engine, channel="c1", persona="pa") == (a2.conversation_id, "active")
+
+
+@pytest.mark.parametrize("with_new", [False, True])
+def test_a_deleted_conversation_is_replaced_by_a_new_one(
+    app_engine: Engine, migrated_engine: Engine, *, with_new: bool
+) -> None:
+    """R9-414: the web app deletes the conversation and its slot, and the channel still names
+    the persona. The next message, with or without ``/new`` before it, starts one new
+    conversation, and the slot points at it."""
+    store = _store(app_engine, migrated_engine)
+    channel = {"owner_id": "user_a", "platform": "telegram", "channel_key": "c1"}
+    deleted = store.foreground(**channel, persona_id="pa").conversation_id
+    tok = current_user_id.set("user_a")
+    try:
+        chat_service.delete_conversation(rls_engine=app_engine, conversation_id=deleted)
+    finally:
+        current_user_id.reset(tok)
+    assert _slot(app_engine, channel="c1", persona="pa") is None
+
+    active = store.current_foreground(**channel)
+    assert active is not None
+    assert (active.persona_id, active.conversation_id) == ("pa", None)
+    started = store.apply_new(**channel) if with_new else None
+    new = store.foreground(**channel, persona_id="pa")
+
+    assert new.conversation_id != deleted
+    assert new.resumed is with_new
+    if with_new:
+        assert new.conversation_id == started
+    assert _slot(app_engine, channel="c1", persona="pa") == (new.conversation_id, "active")
+    with migrated_engine.begin() as conn:
+        kept = conn.execute(text("SELECT id FROM conversations WHERE owner_id='user_a'")).scalars()
+        assert list(kept) == [new.conversation_id]

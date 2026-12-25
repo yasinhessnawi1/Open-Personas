@@ -625,6 +625,8 @@ class HologramDailyCap:
 class InlineDesigns:
     """The designs this process is making in the request path, one per persona.
 
+    The persona pictures made there are kept in one of their own (R9-400).
+
     Only used where no worker consumes the durable queue, so it also remembers which design
     failed: there is no job row to read that from. Both memories are bounded, oldest out
     first. An entry older than the longest a design can take is ignored, so one whose task

@@ -61,6 +61,10 @@ def _scope_recorder(entered: list[str]) -> Callable[[str], object]:
     return scope
 
 
+async def _no_wait(_seconds: float) -> None:
+    """Stands in for ``asyncio.sleep`` when the platform asks to slow down."""
+
+
 def _connector(
     handler: Callable[[httpx.Request], httpx.Response],
     *,
@@ -71,6 +75,7 @@ def _connector(
         client=_client(handler),
         conversation_store=_FakeStore(ref),  # type: ignore[arg-type]
         owner_scope=_scope_recorder(entered if entered is not None else []),  # type: ignore[arg-type]
+        sleep=_no_wait,
     )
 
 

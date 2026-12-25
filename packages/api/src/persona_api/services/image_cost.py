@@ -1,4 +1,4 @@
-"""What one image generation call cost us, for every charge site that bills one (R9-198).
+"""What one image generation call cost us, and what the person pays for it (R9-198, R9-310).
 
 There are two ways to know, and they are priced on different bases:
 
@@ -16,12 +16,17 @@ states a unit price, and how many units a call produced is a fact about the call
 this, the per-image price went straight into the charge, so a two-image request paid for
 one. The request path's true-up and the avatar charge both price through this one function
 so the rule cannot drift between them again.
+
+What the person pays follows from it in :func:`saved_images_charge`: only the images that
+were saved, because an image nobody can open is worth nothing to them. The cost itself is
+recorded whole either way, since the provider billed us for every image it made.
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from persona.billing import credits_charged
 from persona.billing.image_pricing import image_cents
 from persona_runtime.cost import CENTS_ROUND_DECIMALS, compute_turn_cost
 
@@ -30,7 +35,7 @@ if TYPE_CHECKING:
     from persona.imagegen import GenerationResult
     from persona_runtime.cost import CostSource
 
-__all__ = ["generation_cost_cents"]
+__all__ = ["estimated_images_charge", "generation_cost_cents", "saved_images_charge"]
 
 
 def generation_cost_cents(
@@ -63,3 +68,40 @@ def generation_cost_cents(
     # Rounded the way every other cents figure is, so a count above two cannot leave a
     # float noise bit that the credit ceil would turn into an extra credit.
     return round(per_image_cents * len(result.images), CENTS_ROUND_DECIMALS), basis
+
+
+def estimated_images_charge(
+    count: int, *, provider: str, model: str, markup: float, floor: int
+) -> int:
+    """What ``count`` images should cost a person, in credits, before any exist.
+
+    The registry's per-image price times the count asked for, floored. A backend with
+    no row (OpenRouter reports its actual only afterwards) comes out at the floor, which
+    is all that can be said before the call without guessing a price.
+    """
+    per_image_cents, _ = image_cents(provider, model=model)
+    return credits_charged(
+        provider_cents=per_image_cents * count,
+        infra_flat_cents=0.0,
+        markup=markup,
+        floor=floor,
+    )
+
+
+def saved_images_charge(
+    result: GenerationResult, *, cost_cents: float, saved: int, markup: float, floor: int
+) -> int:
+    """The credits a person pays for the ``saved`` images of one call; nothing for none.
+
+    ``cost_cents`` is what the whole call cost us. The images of one call have the same size
+    and quality, so each stands for an equal part of it, and the person pays the saved parts
+    through the credit formula. ``floor`` is the minimum for a call that left them an image.
+    """
+    if saved == 0:
+        return 0
+    return credits_charged(
+        provider_cents=round(cost_cents * saved / len(result.images), CENTS_ROUND_DECIMALS),
+        infra_flat_cents=0.0,  # infra via the credit floor (D-M3-4 amendment)
+        markup=markup,
+        floor=floor,
+    )

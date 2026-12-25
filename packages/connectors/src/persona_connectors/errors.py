@@ -20,8 +20,10 @@ __all__ = [
     "DiscordApiError",
     "DiscordCannotDeliverError",
     "DiscordRateLimitError",
+    "EmailNotTakenError",
     "IdentityNotLinkedError",
     "LinkTokenInvalidError",
+    "PlatformRateLimitError",
     "PostmarkApiError",
     "PostmarkRateLimitError",
     "SlackApiError",
@@ -41,6 +43,20 @@ class ConnectorError(PersonaError):
     persona addressing, account linking, delivery). Carries the inherited
     ``context: dict[str, str]`` for structured logging.
     """
+
+
+class PlatformRateLimitError(ConnectorError):
+    """A platform asked us to slow down, and did not carry out the call.
+
+    The common base of every platform's own rate-limit error, so that one piece of code can
+    wait for all of them (:class:`~persona_connectors.domain.patience.Patience`).
+
+    Attributes:
+        retry_after: Seconds to wait before the same call is made again. ``None`` when the
+            platform does not say how long.
+    """
+
+    retry_after: float | None = None
 
 
 class IdentityNotLinkedError(ConnectorError):
@@ -88,7 +104,7 @@ class TelegramApiError(ConnectorError):
     """
 
 
-class TelegramRateLimitError(TelegramApiError):
+class TelegramRateLimitError(TelegramApiError, PlatformRateLimitError):
     """Telegram throttled the bot (HTTP 429) — back off for :attr:`retry_after` seconds.
 
     Telegram returns ``429`` with ``parameters.retry_after`` when a send exceeds
@@ -132,7 +148,7 @@ class TwilioApiError(ConnectorError):
     """
 
 
-class TwilioRateLimitError(TwilioApiError):
+class TwilioRateLimitError(TwilioApiError, PlatformRateLimitError):
     """Twilio throttled the account (HTTP 429) — back off and retry (Spec C4).
 
     Twilio returns ``429`` (with code ``20429``) when sends exceed the account's
@@ -141,6 +157,10 @@ class TwilioRateLimitError(TwilioApiError):
     D-C1-X-platform-rejection), never a silent drop. A subclass of
     :class:`TwilioApiError` so a generic catch still maps a rejection to a result.
     """
+
+
+class EmailNotTakenError(ConnectorError):
+    """An inbound email could not be written down, so Postmark should send it again."""
 
 
 class PostmarkApiError(ConnectorError):
@@ -157,7 +177,7 @@ class PostmarkApiError(ConnectorError):
     """
 
 
-class PostmarkRateLimitError(PostmarkApiError):
+class PostmarkRateLimitError(PostmarkApiError, PlatformRateLimitError):
     """Postmark throttled the account (HTTP 429) — back off and retry (Spec C5).
 
     The send path maps this to a :class:`~persona.delivery.DeliveryResult` ``pending``
@@ -194,7 +214,7 @@ class DiscordCannotDeliverError(DiscordApiError):
     """
 
 
-class DiscordRateLimitError(DiscordApiError):
+class DiscordRateLimitError(DiscordApiError, PlatformRateLimitError):
     """Discord throttled the bot (HTTP ``429`` or code ``40003``) — back off ``retry_after``.
 
     Discord returns ``429`` with a ``retry_after`` (float **seconds**) on a per-route
@@ -234,7 +254,7 @@ class SlackApiError(ConnectorError):
     """
 
 
-class SlackRateLimitError(SlackApiError):
+class SlackRateLimitError(SlackApiError, PlatformRateLimitError):
     """Slack throttled the app (HTTP 429) — back off :attr:`retry_after` seconds.
 
     Slack returns ``429`` with a ``Retry-After`` header (integer seconds), notably on

@@ -137,6 +137,33 @@ async def test_429_maps_rate_limit(patch_client: Any) -> None:
 
 
 @pytest.mark.asyncio
+async def test_our_own_time_limit_is_a_timeout(patch_client: Any) -> None:
+    """The chain gives a timeout no second try (R9-388), and knows it by this reason."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("slow", request=request)
+
+    patch_client(handler)
+    with pytest.raises(ImageProviderError) as ei:
+        await CloudflareImageBackend(_cfg(_FLUX)).generate("x")
+    assert ei.value.context["reason"] == "timeout"
+
+
+@pytest.mark.parametrize(
+    ("status", "reason"),
+    [(408, "timeout"), (504, "timeout"), (524, "timeout"), (502, "transient")],
+)
+@pytest.mark.asyncio
+async def test_a_gateway_that_stopped_waiting_is_a_timeout(
+    patch_client: Any, status: int, reason: str
+) -> None:
+    patch_client(lambda _request: httpx.Response(status))
+    with pytest.raises(ImageProviderError) as ei:
+        await CloudflareImageBackend(_cfg(_FLUX)).generate("x")
+    assert ei.value.context["reason"] == reason
+
+
+@pytest.mark.asyncio
 async def test_403_maps_auth(patch_client: Any) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(

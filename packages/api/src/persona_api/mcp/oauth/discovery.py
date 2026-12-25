@@ -14,7 +14,9 @@ use because GitHub exposes neither PRM nor DCR:
 
 Security: every discovered URL is run through the N1/N4 **SSRF gate**
 (:func:`assert_url_allowed`) before we fetch it — a malicious MCP server must not be
-able to point discovery at an internal/metadata address. All endpoints must be HTTPS.
+able to point discovery at an internal/metadata address. The fetch itself checks again
+and connects to the address it checked (:mod:`persona_api.mcp.oauth.wire`). All endpoints
+must be HTTPS.
 DCR registers ONLY our fixed callback (research §3.4: unrestricted DCR redirect_uri =
 code exfiltration). Any failure is fail-closed → :class:`MCPOAuthProviderError`; a server
 that could not be reached or cannot serve now (5xx, 429, a redirect) is its subclass
@@ -24,16 +26,22 @@ that could not be reached or cannot serve now (5xx, 429, a redirect) is its subc
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import httpx
 from persona.errors import MCPUrlNotAllowedError
 from persona.tools.mcp.ssrf import assert_url_allowed
 
 from persona_api.errors import MCPOAuthProviderError, MCPOAuthUnavailableError
 from persona_api.mcp.oauth.flow import is_unavailable
+from persona_api.mcp.oauth.wire import ask
+
+if TYPE_CHECKING:
+    import httpx
+
+    from persona_api.mcp.oauth.wire import Answer
 
 __all__ = ["DiscoveredAS", "discover_authorization_server", "register_client"]
 
@@ -79,19 +87,9 @@ async def _safe_https(url: str) -> str:
     return url
 
 
-async def _get(http_client: httpx.AsyncClient, url: str) -> httpx.Response:
+async def _get(http_client: httpx.AsyncClient, url: str, *, read_body: bool = True) -> Answer:
     """GET a gated URL; a server that is down is :class:`MCPOAuthUnavailableError`."""
-    try:
-        resp = await http_client.get(await _safe_https(url))
-    except httpx.HTTPError as exc:
-        # Type only: the exception text can carry the URL.
-        raise MCPOAuthUnavailableError(
-            "oauth server unreachable", context={"reason": "discovery_transport"}
-        ) from exc
-    except httpx.InvalidURL as exc:
-        raise MCPOAuthProviderError(
-            "discovered oauth endpoint is malformed", context={"reason": "malformed_endpoint"}
-        ) from exc
+    resp = await ask(http_client, "GET", await _safe_https(url), read_body=read_body)
     if is_unavailable(resp.status_code):
         raise MCPOAuthUnavailableError(
             "oauth server unavailable", context={"reason": "discovery_server_error"}
@@ -106,7 +104,7 @@ async def _get_json(http_client: httpx.AsyncClient, url: str) -> dict[str, Any]:
             "oauth discovery request failed", context={"reason": "discovery_http_error"}
         )
     try:
-        payload = resp.json()
+        payload = json.loads(resp.body)
     except ValueError as exc:
         raise MCPOAuthProviderError(
             "oauth discovery response malformed", context={"reason": "discovery_bad_body"}
@@ -130,7 +128,8 @@ async def discover_authorization_server(
             cannot serve now).
     """
     # 1. Probe unauthenticated → expect 401 + WWW-Authenticate(resource_metadata=…).
-    probe = await _get(http_client, mcp_url)
+    # Only its headers count; a server without sign-in may answer with an endless stream.
+    probe = await _get(http_client, mcp_url, read_body=False)
     if probe.status_code != 401:
         raise MCPOAuthProviderError(
             "mcp server is not oauth-protected", context={"reason": "not_protected"}
@@ -184,7 +183,7 @@ async def register_client(
         "client_name": "Open Personas",
     }
     try:
-        resp = await http_client.post(await _safe_https(registration_endpoint), json=body)
+        resp = await ask(http_client, "POST", await _safe_https(registration_endpoint), json=body)
     except Exception as exc:  # noqa: BLE001 — any transport error is fail-closed
         raise MCPOAuthProviderError(
             "dynamic client registration failed", context={"reason": "dcr_transport"}
@@ -194,7 +193,7 @@ async def register_client(
             "dynamic client registration rejected", context={"reason": "dcr_http_error"}
         )
     try:
-        payload = resp.json()
+        payload = json.loads(resp.body)
     except ValueError as exc:
         raise MCPOAuthProviderError(
             "dynamic client registration malformed", context={"reason": "dcr_bad_body"}

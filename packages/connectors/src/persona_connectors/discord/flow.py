@@ -28,9 +28,16 @@ import asyncio
 import contextlib
 from typing import TYPE_CHECKING
 
-from persona_connectors.discord.inbound import InboundIgnore, InboundNonText, classify_message
+from persona_connectors.discord.inbound import (
+    PLATFORM,
+    InboundIgnore,
+    InboundNonText,
+    InboundText,
+    classify_message,
+)
 from persona_connectors.discord.non_text import decline_message
 from persona_connectors.domain.flow import SharedInboundFlow
+from persona_connectors.domain.isolation import send_notice
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
@@ -121,7 +128,6 @@ class InboundFlow:
         now: Callable[[], datetime],
         bot_user_id: str,
     ) -> None:
-        self._client = client
         self._now = now
         self._bot_user_id = bot_user_id
         self._transport = _DiscordFlowTransport(client=client, connector=connector)
@@ -132,15 +138,32 @@ class InboundFlow:
             run_turn=run_turn,
         )
 
+    def chat_of(self, event: dict[str, object]) -> str | None:
+        """The DM channel a message is answered in, ``None`` when nobody answers it (R9-412)."""
+        outcome = classify_message(event, bot_user_id=self._bot_user_id, now=self._now())
+        if isinstance(outcome, InboundIgnore):
+            return None
+        message = outcome.inbound if isinstance(outcome, InboundText) else outcome
+        return message.conversation_key
+
+    async def tell(self, event: dict[str, object], text: str) -> None:
+        """Send one short line to the channel of this message in the bot's own voice."""
+        chat = self.chat_of(event)
+        if chat is not None:
+            await send_notice(self._transport, platform=PLATFORM, conversation_key=chat, text=text)
+
     async def handle(self, event: dict[str, object]) -> None:
-        """Handle one Discord ``MESSAGE_CREATE`` payload (the gateway's ``on_event``)."""
+        """Handle one Discord ``MESSAGE_CREATE`` payload."""
         outcome = classify_message(event, bot_user_id=self._bot_user_id, now=self._now())
         if isinstance(outcome, InboundIgnore):
             return
         if isinstance(outcome, InboundNonText):
             # Non-text → a friendly text-only decline (D-C2-6); no runtime turn.
-            await self._client.send_message(
-                channel_id=outcome.conversation_key, content=decline_message(outcome.kind)
+            await send_notice(
+                self._transport,
+                platform=PLATFORM,
+                conversation_key=outcome.conversation_key,
+                text=decline_message(outcome.kind),
             )
             return
         # The platform-agnostic sequence (resolve → /new → route → drive → send) is C1's.

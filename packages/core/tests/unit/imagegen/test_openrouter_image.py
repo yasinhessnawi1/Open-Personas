@@ -426,6 +426,23 @@ class TestErrorMapping:
             await backend.generate("a cat")
         assert info.value.context["reason"] == "timeout"
 
+    @pytest.mark.parametrize(
+        ("status", "reason"),
+        [(408, "timeout"), (504, "timeout"), (524, "timeout"), (502, "transient")],
+    )
+    @pytest.mark.asyncio
+    async def test_a_gateway_that_stopped_waiting_is_a_timeout(
+        self, status: int, reason: str
+    ) -> None:
+        backend = OpenRouterImageBackend(_config())
+        exc = openai.APIStatusError("gone", response=_fake_http_response(status=status), body=None)
+        with (
+            _patch_create(backend, AsyncMock(side_effect=exc)),
+            pytest.raises(ImageProviderError) as info,
+        ):
+            await backend.generate("a cat")
+        assert info.value.context["reason"] == reason
+
     @pytest.mark.asyncio
     async def test_moderation_bad_request_input_to_content_rejected(self) -> None:
         backend = OpenRouterImageBackend(_config())

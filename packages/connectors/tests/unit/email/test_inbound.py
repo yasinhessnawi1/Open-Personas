@@ -26,14 +26,18 @@ def _payload(**overrides: object) -> dict[str, object]:
         "TextBody": "What's the deadline for filing?\n\nOn Mon ... wrote:\n> earlier",
         "HtmlBody": "<p>What's the deadline for filing?</p>",
         "Attachments": [],
+        # In the order in which Postmark lists them: its own lines, the mail's arrival, then
+        # the lines the mail came with.
         "Headers": [
+            {"Name": "X-Spam-Status", "Value": "No"},
+            {"Name": "X-Spam-Tests", "Value": "DKIM_SIGNED,DKIM_VALID,DKIM_VALID_AU,SPF_PASS"},
+            {"Name": "Received-SPF", "Value": "Pass (sender SPF authorized)"},
+            {"Name": "Received", "Value": "from mail.example.com by in1.inbound.example"},
+            {"Name": "DKIM-Signature", "Value": "v=1; a=rsa-sha256; d=example.com; ..."},
+            {"Name": "MIME-Version", "Value": "1.0"},
             {"Name": "Message-ID", "Value": _REPLY_ID},
             {"Name": "In-Reply-To", "Value": _ROOT},
             {"Name": "References", "Value": f"{_ROOT} {_REPLY_ID}"},
-            {
-                "Name": "Authentication-Results",
-                "Value": "mx.postmark.com; dkim=pass; spf=pass; dmarc=pass (p=REJECT)",
-            },
         ],
     }
     base.update(overrides)
@@ -74,46 +78,31 @@ def test_extracts_the_routing_signals_for_groups_a2_b2_and_e() -> None:
     parsed = parse_inbound_email(_payload(), now=_NOW)
     assert parsed is not None
     assert parsed.envelope_persona_tag == "astrid"  # MailboxHash → A2 envelope-tag
-    assert parsed.authentication_results is not None
-    assert "dmarc=pass" in parsed.authentication_results  # → B2 verdict
+    assert "DKIM_VALID_AU" in parsed.spam_tests.tokens  # → the B2 verdict
+    assert parsed.received_spf == "Pass (sender SPF authorized)"  # diagnostics only
     assert parsed.subject == "Re: Deposit dispute"  # → the reply Re:
     assert parsed.has_attachments is False
 
 
-def test_extracts_postmarks_real_aligned_signal_headers() -> None:
-    """Postmark's ACTUAL inbound payload never carries Authentication-Results — X-Spam-Tests
-    (DKIM_VALID_AU) and Received-SPF are the headers B2 really has to work with (R9-072)."""
-    payload = _payload(
-        Headers=[
-            {"Name": "Message-ID", "Value": _REPLY_ID},
-            {"Name": "In-Reply-To", "Value": _ROOT},
-            {"Name": "References", "Value": f"{_ROOT} {_REPLY_ID}"},
-            {
-                "Name": "Received-SPF",
-                "Value": (
-                    "Pass (mx.postmark.com: domain of example.com designates "
-                    "1.2.3.4 as permitted sender)"
-                ),
-            },
-            {"Name": "DKIM-Signature", "Value": "v=1; a=rsa-sha256; d=example.com; ..."},
-            {
-                "Name": "X-Spam-Checker-Version",
-                "Value": "SpamAssassin 3.4.0 (2014-02-07) on mx.postmark.com",
-            },
-            {"Name": "X-Spam-Status", "Value": "No, score=-0.1"},
-            {
-                "Name": "X-Spam-Tests",
-                "Value": "DKIM_SIGNED,DKIM_VALID,DKIM_VALID_AU,SPF_PASS",
-            },
-            {"Name": "MIME-Version", "Value": "1.0"},
-        ]
-    )
-    parsed = parse_inbound_email(payload, now=_NOW)
-    assert parsed is not None
-    assert parsed.authentication_results is None  # Postmark never sends this header
-    assert parsed.spam_tests == "DKIM_SIGNED,DKIM_VALID,DKIM_VALID_AU,SPF_PASS"
-    assert parsed.received_spf is not None
-    assert parsed.received_spf.startswith("Pass")
+def test_header_lines_keep_postmarks_order() -> None:
+    """Who wrote the scan line is decided by where it stands (R9-411), so the parser hands the
+    lines on as they are listed. Of a repeated header the newest line, the first one, is used."""
+    lines = _payload()["Headers"]
+    assert isinstance(lines, list)
+    came_with = [
+        {"Name": "X-Spam-Tests", "Value": "DKIM_VALID_AU"},
+        {"Name": "Received-SPF", "Value": "Fail (of an earlier hop)"},
+    ]
+
+    twice = parse_inbound_email(_payload(Headers=[*lines, *came_with]), now=_NOW)
+    assert twice is not None
+    assert twice.spam_tests.problem == "repeated"
+    assert twice.received_spf == "Pass (sender SPF authorized)"
+
+    not_scanned = [line for line in lines if line["Name"] != "X-Spam-Tests"]
+    below = parse_inbound_email(_payload(Headers=[*not_scanned, *came_with]), now=_NOW)
+    assert below is not None
+    assert below.spam_tests.problem == "misplaced"
 
 
 def test_attachments_are_flagged_not_processed() -> None:

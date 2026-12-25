@@ -56,6 +56,7 @@ from persona.stores import (
 from persona.stores.postgres import PostgresBackend
 from persona.timezone import resolve_timezone
 from persona.tools import build_default_toolbox
+from persona.tools.mcp.client import disconnect_all
 from persona_runtime.prompt import PromptBuilder
 from persona_runtime.routing import FirstTokenLatencyTracker, PolicyRouter
 from persona_runtime.tier import tier_registry_from_env
@@ -665,9 +666,8 @@ class AgentSession:
         if self._on_call_complete is not None:
             with contextlib.suppress(Exception):
                 await asyncio.to_thread(self._on_call_complete)
-        for client in self._mcp_clients:
-            with contextlib.suppress(Exception):
-                await client.disconnect()
+        with contextlib.suppress(Exception):
+            await disconnect_all(self._mcp_clients)
         with contextlib.suppress(Exception):
             await self._voice_room.disconnect()
         # Idempotent — already ended if the user hung up; disposes the engine
@@ -732,6 +732,7 @@ async def build_agent_session(
     audit_sink: VoiceAuditSink | None = None,
     room_factory: Callable[[], VoiceRoom] = build_voice_room,
     broadcaster_factory: Callable[[VoiceRoom], DataChannelBroadcaster] | None = None,
+    opened: list[MCPClient] | None = None,
 ) -> AgentSession:
     """Assemble the real streaming voice session for one call (the heavy root).
 
@@ -745,6 +746,9 @@ async def build_agent_session(
     app-scoped, expensive singletons across calls (the persona-api
     ``RuntimeFactory`` precedent) rather than reloading bge + the tier backends
     per call. ``state_listener_factory`` injects the A1 data-channel broadcast.
+
+    ``opened`` receives the MCP clients as soon as they are connected, so that a caller can
+    close them when a later step here fails (R9-408). A session that was built closes its own.
     """
     # Lazy + deferred imports of orchestration wiring (kept off module import so
     # the agent package stays cheap to import for tests that only touch the
@@ -889,6 +893,8 @@ async def build_agent_session(
     # which is why this assembly root is async; its MCP clients are tracked for
     # teardown.
     toolbox, mcp_clients = await build_default_toolbox(core_config, persona)
+    if opened is not None:
+        opened.extend(mcp_clients)
 
     # --- A9 voice task-origination gate (A9-D-1) — OFF by default (byte-identical turn) ---
     # Composed only when delegation is enabled: the A4 recognizer (cue net + small-tier judge)
@@ -1543,17 +1549,24 @@ async def run_agent_session(
     lifecycle. Any exception propagates to the launcher, which logs it (a failed
     agent must never take down the token endpoint).
     """
-    session = await build_agent_session(
-        session_id=session_id,
-        user_id=user_id,
-        persona_id=persona_id,
-        conversation_id=conversation_id,
-        config=config,
-        embedder=embedder,
-        free_tier_registry=free_tier_registry,
-        tier_registry=tier_registry,
-        crisis_encoder=crisis_encoder,
-        core_config=core_config,
-        broadcaster_factory=broadcaster_factory,
-    )
+    opened: list[MCPClient] = []
+    try:
+        session = await build_agent_session(
+            session_id=session_id,
+            user_id=user_id,
+            persona_id=persona_id,
+            conversation_id=conversation_id,
+            config=config,
+            embedder=embedder,
+            free_tier_registry=free_tier_registry,
+            tier_registry=tier_registry,
+            crisis_encoder=crisis_encoder,
+            core_config=core_config,
+            broadcaster_factory=broadcaster_factory,
+            opened=opened,
+        )
+    except BaseException:
+        # R9-408: a call that could not be set up keeps no connection open.
+        await disconnect_all(opened)
+        raise
     await session.run()

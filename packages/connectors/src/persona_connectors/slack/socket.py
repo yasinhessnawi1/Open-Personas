@@ -10,7 +10,8 @@ the WS URL is the authenticated event channel; events on it are trusted (Slack d
 re-sign socket envelopes). The app-token is a ``SecretStr``, used only in the
 ``apps.connections.open`` ``Authorization`` header, never logged.
 
-Each envelope must be **acked** (``{"envelope_id": …}``) or Slack re-delivers it. The pure
+Each envelope must be **acked** (``{"envelope_id": …}``) or Slack re-delivers it. Its event
+then goes into the queue of its chat (R9-412), so a long answer holds up no other chat. The pure
 envelope interpretation (:func:`interpret_envelope`, :func:`build_ack`) is unit-tested; the
 live recv loop (:meth:`SlackSocketClient.run`) is the deploy seam, exercised by the operator
 pass (the ``RuntimeFactory``-is-a-live-seam posture). api-free (httpx + ``websockets``).
@@ -34,6 +35,8 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from pydantic import SecretStr
+
+    from persona_connectors.domain.chat_queue import ChatQueue
 
 __all__ = [
     "SocketDisconnect",
@@ -134,8 +137,9 @@ class SlackSocketClient:
     """Maintains the Slack socket-mode connection (the default inbound transport).
 
     Dependencies injected (DI): the app-level token (``SecretStr``), an ``httpx`` client (for
-    ``apps.connections.open``), the ``on_event`` handler (the flow), a ``connect`` factory
-    (wraps ``websockets.connect``), and ``sleep`` (for reconnect backoff, injected for tests).
+    ``apps.connections.open``), the ``queue`` of the chats (in front of the flow, R9-412), a
+    ``connect`` factory (wraps ``websockets.connect``), and ``sleep`` (for reconnect backoff,
+    injected for tests).
     """
 
     def __init__(
@@ -143,14 +147,14 @@ class SlackSocketClient:
         *,
         app_token: SecretStr,
         http: httpx.AsyncClient,
-        on_event: Callable[[dict[str, object]], Awaitable[None]],
+        queue: ChatQueue[dict[str, object]],
         connect: Callable[[str], Awaitable[SlackSocketConnection]],
         api_base_url: str = "https://slack.com/api",
         sleep: Callable[[float], Awaitable[None]] | None = None,
     ) -> None:
         self._app_token = app_token
         self._http = http
-        self._on_event = on_event
+        self._queue = queue
         self._connect = connect
         self._base = api_base_url.rstrip("/")
         self._sleep = sleep
@@ -208,7 +212,11 @@ class SlackSocketClient:
         return True
 
     async def run(self, *, should_continue: Callable[[], bool] = lambda: True) -> None:
-        """Maintain the socket: open → recv envelopes → ack + dispatch → reconnect on close.
+        """Maintain the socket; at a stop, finish first the messages it took (R9-412)."""
+        await self._queue.serve(lambda: self._maintain(should_continue))
+
+    async def _maintain(self, should_continue: Callable[[], bool]) -> None:
+        """Open → recv envelopes → ack + dispatch → reconnect on close.
 
         The live I/O loop (the deploy seam). Each ``events_api`` envelope is **acked** then its
         inner event dispatched; a ``disconnect`` (or a drop) reconnects with a fresh URL.
@@ -301,7 +309,10 @@ class SlackSocketClient:
                 if not sent:
                     return  # reconnect with a fresh URL
                 if directive.event:
-                    await self._on_event(directive.event)
+                    # Not awaited: the answer may take minutes (R9-412). A fault while it is
+                    # handled stays with it (R9-409). Slack sends an event again in a new
+                    # envelope when the ack did not reach it; the copy is left alone.
+                    await self._queue.receive(directive.event)
                 else:
                     _log.warning(
                         "slack socket: envelope {envelope_id} carried no inner event — acked, "

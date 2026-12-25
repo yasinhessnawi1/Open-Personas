@@ -5,7 +5,7 @@ a chat turn cost the house the provider price and the person nothing. The api no
 :class:`ChatImageChargeHook` into the tool. Before the provider is called it HOLDS the
 estimate with a keyed ``deduct_idempotent``, which checks the balance and books the daily
 spend cap in one step and stops two calls spending the same balance. After a success it
-trues the hold up to what the images cost, priced through the same
+trues the hold up to what the SAVED images cost (R9-310), priced through the same
 ``generation_cost_cents`` as the request path. A failed generation gives the hold back.
 
 Everything here runs against a recording ledger that honours billing keys and an in-memory
@@ -48,12 +48,16 @@ from persona_api.sandbox import (
     set_sandbox_request_context,
 )
 from persona_api.services import audit_service
+from persona_api.services.image_cost import estimated_images_charge
 from persona_api.services.runtime_factory import RuntimeFactory
+from persona_api.services.workspace_persister import WorkspaceDirPersister
+from persona_api.storage import LocalFileStorage
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 
     from persona.tools.protocol import AsyncTool
+    from persona.tools.workspace_persister import WorkspacePersister
     from persona_runtime.agentic.events import RunEvent
 
 _OWNER = "u_chatimg"
@@ -107,13 +111,30 @@ class _Backend:
         return await ImageBackend.edit(self, input_image, instructions, options=options)
 
 
+class _OneBillBackend(_Backend):
+    """OpenRouter-shaped: it reports one cost for the whole call, however many images it made."""
+
+    provider_name = "openrouter"
+    model_name = "openai/gpt-image-2"
+
+    def __init__(self, *, cost_usd: float) -> None:
+        super().__init__()
+        self._cost_usd = cost_usd
+
+    async def generate(
+        self, prompt: str, *, options: ImageGenOptions | None = None
+    ) -> GenerationResult:
+        result = await super().generate(prompt, options=options)
+        return result.model_copy(update={"cost_usd": self._cost_usd})
+
+
 class _Ledger:
     """A credits policy double with a balance and a day cap, honouring billing keys.
 
     The keyed methods mirror the real ``ON CONFLICT (billing_key) DO NOTHING`` gate: a key
     seen before moves nothing. ``drop_after_commit`` names methods whose NEXT call lands
     and then raises, the shape of a connection dropped after the commit; ``broken`` names
-    methods that always fail before writing anything.
+    methods that always fail before writing anything, ``fails_once`` those whose next call does.
     """
 
     def __init__(self, *, balance: int = 1_000, day_cap: int = 0, day_spent: int = 0) -> None:
@@ -127,6 +148,7 @@ class _Ledger:
         #: Methods whose next call lands, raises, and leaves the method broken after it.
         self.drop_then_break: set[str] = set()
         self.broken: set[str] = set()
+        self.fails_once: set[str] = set()
         #: Methods that wait on ``gate`` before writing; ``entered`` is set on arrival.
         self.gated: set[str] = set()
         self.gate = threading.Event()
@@ -141,6 +163,10 @@ class _Ledger:
         if method in self.gated:
             self.entered.set()
             assert self.gate.wait(timeout=10), "the test never opened the gate"
+        if method in self.fails_once:
+            self.fails_once.discard(method)
+            msg = f"{method}: connection lost before the write"
+            raise ConnectionError(msg)
 
     def _leave(self, method: str) -> None:
         if method in self.drop_then_break:
@@ -233,9 +259,38 @@ def _hook(ledger: Any, *, floor: int = 1) -> ChatImageChargeHook:
     )
 
 
-def _tool(ledger: Any, backend: _Backend | None = None) -> AsyncTool:
+def _tool(
+    ledger: Any, backend: _Backend | None = None, persister: WorkspacePersister | None = None
+) -> AsyncTool:
     return make_generate_image_tool(
-        backend=backend or _Backend(), persona_id=_PERSONA, charge_hook=_hook(ledger)
+        backend=backend or _Backend(),
+        persona_id=_PERSONA,
+        charge_hook=_hook(ledger),
+        persister=persister,
+    )
+
+
+class _FullDisk(LocalFileStorage):
+    """Fails on the images whose turn is in ``lost``; every other write lands on disk."""
+
+    def __init__(self, root: Path, *, lost: set[int]) -> None:
+        super().__init__(root)
+        self._lost = lost
+        self._images = 0
+
+    def put(self, key: str, data: bytes, *, content_type: str | None = None) -> str:
+        if content_type == "image/png":  # not the sidecar written next to it
+            turn, self._images = self._images, self._images + 1
+            if turn in self._lost:
+                msg = "no space left on device"
+                raise OSError(msg)
+        return super().put(key, data, content_type=content_type)
+
+
+def _persister(tmp_path: Path, *, lost: set[int]) -> WorkspaceDirPersister:
+    """The real chat persister, over a disk that loses the images in ``lost``."""
+    return WorkspaceDirPersister(
+        file_storage=_FullDisk(tmp_path / "ws", lost=lost), persona_id=_PERSONA
     )
 
 
@@ -493,6 +548,94 @@ async def test_fewer_images_returned_than_asked_are_charged_as_returned() -> Non
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("owner_context")
+@pytest.mark.parametrize("count", [1, 2])
+async def test_images_that_cannot_be_saved_cost_nothing(tmp_path: Path, count: int) -> None:
+    """R9-310: the person has nothing to open, so the whole hold goes back, once."""
+    ledger = _Ledger()
+    persister = _persister(tmp_path, lost=set(range(count)))
+
+    result = await _tool(ledger, persister=persister).execute(prompt="a lighthouse", count=count)
+
+    assert result.is_error is True
+    assert result.metadata["reason"] == "persist_failed"
+    (hold, trueup) = ledger.image_rows()
+    assert trueup["delta"] == -hold["delta"]
+    assert trueup["cost_cents"] == pytest.approx(count * _ONE_IMAGE_CENTS), "our cost is on record"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("owner_context")
+@pytest.mark.parametrize("lost", [0, 1])
+async def test_one_of_two_images_saved_is_paid_as_one(tmp_path: Path, lost: int) -> None:
+    ledger = _Ledger()
+    persister = _persister(tmp_path, lost={lost})
+
+    result = await _tool(ledger, persister=persister).execute(prompt="a lighthouse", count=2)
+
+    assert result.is_error is False
+    assert len(result.artifacts) == 1
+    assert ledger.image_charged == _ONE_IMAGE
+    (hold, trueup) = ledger.image_rows()
+    assert hold["amount"] == _TWO_IMAGES
+    assert trueup["cost_cents"] == pytest.approx(2 * _ONE_IMAGE_CENTS), "the provider billed us two"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("owner_context")
+@pytest.mark.parametrize(("lost", "charged"), [(set(), 12), ({0}, 6), ({1}, 6)])
+async def test_a_price_for_the_whole_call_is_shared_by_its_images(
+    tmp_path: Path, lost: set[int], charged: int
+) -> None:
+    """One bill of 12 cents for two images: each is half of it, and only the saved are paid."""
+    ledger = _Ledger()
+    tool = _tool(ledger, _OneBillBackend(cost_usd=0.12), _persister(tmp_path, lost=lost))
+
+    await tool.execute(prompt="a lighthouse", count=2)
+
+    assert ledger.image_charged == charged
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("owner_context")
+async def test_a_stop_pressed_during_the_true_up_still_finishes_it() -> None:
+    """The write runs in a thread that a stop cannot reach, but its retry was given up."""
+    ledger = _Ledger()
+    ledger.gated.add("capture_up_to_idempotent")
+    ledger.fails_once.add("capture_up_to_idempotent")
+    task = asyncio.create_task(_tool(ledger).execute(prompt="a lighthouse at dusk"))
+
+    assert await asyncio.to_thread(ledger.entered.wait, 10), "the true-up never started"
+    task.cancel()
+    await asyncio.sleep(0)
+    ledger.gate.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert [r["billing_key"].rpartition(":")[2] for r in ledger.image_rows()] == ["pre", "settle"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("owner_context")
+async def test_a_stop_pressed_during_the_release_still_finishes_it() -> None:
+    ledger = _Ledger()
+    ledger.gated.add("grant_idempotent")
+    ledger.fails_once.add("grant_idempotent")
+    backend = _Backend(side_effect=ImageProviderError("upstream 503", context={"reason": "x"}))
+    task = asyncio.create_task(_tool(ledger, backend).execute(prompt="a lighthouse at dusk"))
+
+    assert await asyncio.to_thread(ledger.entered.wait, 10), "the release never started"
+    task.cancel()
+    await asyncio.sleep(0)
+    ledger.gate.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert ledger.net_charged == 0, "the hold was stranded by the stop"
+    assert [r["billing_key"].rpartition(":")[2] for r in ledger.image_rows()] == ["pre", "release"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("owner_context")
 async def test_a_redelivered_settle_is_not_billed_twice() -> None:
     ledger = _Ledger()
     charge = await _hook(ledger).authorize(
@@ -501,8 +644,8 @@ async def test_a_redelivered_settle_is_not_billed_twice() -> None:
     assert charge is not None
     result = await _Backend().generate("a lighthouse", options=ImageGenOptions(count=1))
 
-    await charge.settle(result)
-    await charge.settle(result)
+    await charge.settle(result, saved=1)
+    await charge.settle(result, saved=1)
 
     assert ledger.image_charged == _ONE_IMAGE
     assert ledger.attempts["capture_up_to_idempotent"] == 2, "the repeat reached the key gate"
@@ -580,7 +723,7 @@ async def test_a_settle_write_failure_reaches_the_tool_as_a_ledger_error() -> No
     result = await _Backend().generate("a lighthouse")
 
     with pytest.raises(ImageChargeLedgerError):
-        await charge.settle(result)
+        await charge.settle(result, saved=1)
 
 
 @pytest.mark.asyncio
@@ -874,7 +1017,7 @@ async def test_the_factory_charges_at_the_configured_image_floor(tmp_path: Path)
     hook: Any = _factory(ledger, _Backend(), tmp_path, api_config=config)._chat_image_charge_hook()
 
     charge = await hook.authorize(ImageGenOptions(), provider="openai", model="gpt-image-1")
-    await charge.settle(await _Backend().generate("a lighthouse"))
+    await charge.settle(await _Backend().generate("a lighthouse"), saved=1)
 
     assert ledger.image_charged == floor
 
@@ -882,12 +1025,9 @@ async def test_the_factory_charges_at_the_configured_image_floor(tmp_path: Path)
 def test_a_gpt_image_2_picture_is_held_at_the_eleven_credits_it_will_cost() -> None:
     """The hosted service charges twice the cost. The hold and the refusal message quote this
     number, so it has to match what the measured cost ($0.052785) ends up charging."""
-    hook = ChatImageChargeHook(
-        credits_policy=None,
-        rls_engine=object(),  # type: ignore[arg-type]
-        cost_source=None,
-        billing_config=BillingConfig(credit_markup=2.0),
+    held = estimated_images_charge(
+        1, provider="openrouter", model="openai/gpt-image-2", markup=2.0, floor=1
     )
 
-    assert hook._estimate(1, provider="openrouter", model="openai/gpt-image-2") == 11
+    assert held == 11
     assert credits_charged(provider_cents=5.2785, infra_flat_cents=0.0, markup=2.0, floor=1) == 11

@@ -114,6 +114,24 @@ def test_write_persona_ready_on_connection_is_the_queue_core(
     assert rows[0]["params"] == {"persona": "Ada"}
 
 
+def test_only_the_first_write_of_an_entry_is_called_new(seeded: Engine, app_engine: Engine) -> None:
+    """A caller pings the open tabs only for a new entry."""
+
+    def _write() -> bool:
+        with rls_connection(app_engine, _OWNER) as conn:
+            return notifications_service.create_notification(
+                conn=conn,
+                owner_id=_OWNER,
+                kind="persona_ready",
+                ref_id=_PERSONA,
+                level="success",
+                message_key="notifications.persona.ready",
+            )
+
+    assert [_write(), _write()] == [True, False]
+    assert len(_notifications(seeded)) == 1
+
+
 def test_avatar_write_commits_when_notification_fails(
     seeded: Engine, app_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:

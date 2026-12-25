@@ -36,17 +36,19 @@ from persona_api.auth import AuthenticatedUser, get_current_user
 from persona_api.config import Edition
 from persona_api.db.engine import rls_connection
 from persona_api.errors import (
+    CreditsExhaustedError,
+    DailySpendCapExceededError,
     ModelBackendUnavailableError,
     RateLimitExceededError,
     RefinementLimitError,
 )
 from persona_api.imagegen import service as imagegen_service
 from persona_api.jobs.handlers.avatar import (
-    AVATAR_JOB_TYPE,
     avatar_billing_key,
     avatar_queue_available,
     avatar_status_from_job,
     enqueue_avatar_generation,
+    latest_avatar_job,
 )
 from persona_api.jobs.handlers.hologram import (
     enqueue_hologram_create,
@@ -102,7 +104,6 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
 
     from persona.backends import ChatBackend
-    from persona.imagegen import GenerationResult
     from persona.schema.skills import SkillSpec
     from persona_runtime.tier import TierRegistry
 
@@ -301,6 +302,8 @@ def _emit_avatar_build_audit(
     even though declining is the right outcome for that persona: the callers
     gate before they get here, so reaching this line means a gate was missed,
     and an operator counting errors should see that.
+
+    A write that fails is logged, because the hook must never raise.
     """
     metadata: dict[str, str] = {
         "outcome": "error",
@@ -310,17 +313,20 @@ def _emit_avatar_build_audit(
     }
     if detail is not None:
         metadata["detail"] = detail
-    audit.emit(
-        ToolAuditEvent(
-            timestamp=datetime.now(UTC),
-            persona_id=persona_id,
-            tool_name="generate_avatar",
-            action="execute",
-            resource="build_hook",
-            is_error=True,
-            metadata=metadata,
+    try:
+        audit.emit(
+            ToolAuditEvent(
+                timestamp=datetime.now(UTC),
+                persona_id=persona_id,
+                tool_name="generate_avatar",
+                action="execute",
+                resource="build_hook",
+                is_error=True,
+                metadata=metadata,
+            )
         )
-    )
+    except Exception as exc:  # noqa: BLE001 - see the docstring
+        _LOG.warning("avatar audit write failed", persona_id=persona_id, error=type(exc).__name__)
 
 
 async def _maybe_generate_avatar(
@@ -338,9 +344,9 @@ async def _maybe_generate_avatar(
     row is committed, only when the builder supplied no avatar (the caller
     guards on ``body.avatar_url is None``). Crafts a demographic-safe prompt
     (D-29-1), generates through the build-time entry bounded by
-    ``avatar_gen_timeout_s`` (D-29-3), and on success points ``avatar_url`` at
-    the served uploads path and bills the owner under ``billing_key`` (the
-    create-time key when ``None``; a regeneration passes its own). **Every
+    ``avatar_gen_timeout_s`` (D-29-3) and paid by the owner under ``billing_key``
+    (the create-time key when ``None``; a regeneration passes its own), and on
+    success points ``avatar_url`` at the served uploads path. **Every
     failure mode fail-softs to ``avatar_url=null`` and audits — this coroutine
     never raises into the create path** (D-29-X-fail-soft): a persona must never
     fail to exist because its avatar could not be drawn. F1's default renders
@@ -357,98 +363,71 @@ async def _maybe_generate_avatar(
         _emit_avatar_build_audit(audit, persona_id, reason="backend_not_configured")
         return
 
-    # Re-parse the just-validated YAML to reach identity (cheap; create_persona
-    # already proved it validates, so this does not raise in practice).
-    persona = persona_service.load_persona_from_yaml(
-        yaml_str, persona_id=persona_id, owner_id=owner_id
-    )
-    try:
-        prompt = craft_avatar_prompt(persona.identity)
-    except SyntheticPersonaHasNoPortraitError:
-        # R9-155 backstop. The callers gate on _wants_portrait, so reaching
-        # here means a gate was missed: decline and leave a countable audit
-        # trail rather than drawing this persona a face it should not have.
-        _emit_avatar_build_audit(audit, persona_id, reason="synthetic_persona")
-        return
     timeout_s = getattr(state, "avatar_gen_timeout_s", _DEFAULT_AVATAR_GEN_TIMEOUT_S)
+    # The owner pays (Spec M3, D-M3-11), through the same seam the queue's generator uses.
+    payment = avatar_billing.AvatarPayment(
+        credits_policy=getattr(state, "credits_policy", None),
+        rls_engine=state.rls_engine,
+        cost_source=getattr(state, "metadata_resolver", None),
+        image_credit_floor=getattr(getattr(state, "config", None), "image_credit_floor", 1),
+        owner_id=owner_id,
+        billing_key=billing_key or avatar_billing_key(persona_id),
+    )
 
+    shown = False
     try:
+        # Re-parse the just-validated YAML to reach identity.
+        persona = persona_service.load_persona_from_yaml(
+            yaml_str, persona_id=persona_id, owner_id=owner_id
+        )
         result = await asyncio.wait_for(
             imagegen_service.generate_avatar(
                 file_storage=state.file_storage,
                 backend=backend,
                 user_id=owner_id,
                 persona_id=persona_id,
-                prompt=prompt,
+                prompt=craft_avatar_prompt(persona.identity),
                 audit_logger=audit,
+                payment=payment,
             ),
             timeout=timeout_s,
         )
-    except (ContentRejectedError, ImageGenError):
+        workspace_path = result.images[0].workspace_path if result.images else None
+        # Store the bare workspace ref (``uploads/<blake2b>.<ext>``), NOT the full
+        # route path. The uploads GET route requires Bearer auth + RLS, so the web
+        # renders it through the authed-image hook (useAuthedImageBlobUrl), which
+        # builds ``{API}/v1/personas/{id}/uploads/{workspace_path}`` itself. Storing
+        # the full ``/v1/...`` path made the browser <img> hit the web origin
+        # (relative) and get a 404, and it would 401 even at the API origin (no Bearer).
+        if workspace_path:
+            shown = persona_service.set_avatar_url(
+                rls_engine=state.rls_engine, persona_id=persona_id, avatar_url=workspace_path
+            )
+            # Paid for only now: not when the write failed, and not when the persona was
+            # deleted meanwhile, because then nobody ever sees the picture.
+            if shown:
+                payment.settle(result)
+    except SyntheticPersonaHasNoPortraitError:
+        # R9-155 backstop. The callers gate on _wants_portrait, so reaching
+        # here means a gate was missed: decline and leave a countable audit
+        # trail rather than drawing this persona a face it should not have.
+        _emit_avatar_build_audit(audit, persona_id, reason="synthetic_persona")
+    except (
+        ContentRejectedError,
+        ImageGenError,
+        CreditsExhaustedError,
+        DailySpendCapExceededError,
+    ):
         # generate_avatar already audited the specific outcome (hard-line /
-        # provider rejection / provider error). Fail-soft to null.
-        return
+        # provider rejection / provider error / not paid). Fail-soft to null.
+        pass
     except TimeoutError:
         _emit_avatar_build_audit(audit, persona_id, reason="timeout")
-        return
-    except Exception as exc:  # noqa: BLE001 — avatar-gen must NEVER break create
+    except Exception as exc:  # noqa: BLE001 - avatar-gen must NEVER break create
         _emit_avatar_build_audit(audit, persona_id, reason="unexpected", detail=str(exc)[:200])
         _LOG.warning("avatar build hook unexpected error", persona_id=persona_id, error=str(exc))
-        return
-
-    workspace_path = result.images[0].workspace_path if result.images else None
-    if not workspace_path:
-        return  # defensive — nothing to point at
-    # Store the bare workspace ref (``uploads/<blake2b>.<ext>``), NOT the full
-    # route path. The uploads GET route requires Bearer auth + RLS, so the web
-    # renders it through the authed-image hook (useAuthedImageBlobUrl), which
-    # builds ``{API}/v1/personas/{id}/uploads/{workspace_path}`` itself. Storing
-    # the full ``/v1/...`` path made the browser <img> hit the web origin
-    # (relative) → 404, and it would 401 even at the API origin (no Bearer).
-    # The bare ref is exactly the ``workspacePath`` the authed hook expects.
-    avatar_url = workspace_path
-    persona_service.set_avatar_url(
-        rls_engine=state.rls_engine, persona_id=persona_id, avatar_url=avatar_url
-    )
-    # Spec M3 (T3b, D-M3-11): the avatar flips free → OWNER-billed at its real
-    # image cost, post-success. Fail-soft + idempotent (a persona must never fail
-    # to exist over a billing hiccup; a re-run keys to the same billing row).
-    _bill_avatar_owner(
-        request,
-        owner_id=owner_id,
-        persona_id=persona_id,
-        result=result,
-        billing_key=billing_key or avatar_billing_key(persona_id),
-    )
-
-
-def _bill_avatar_owner(
-    request: Request,
-    *,
-    owner_id: str,
-    persona_id: str,
-    result: GenerationResult,
-    billing_key: str,
-) -> None:
-    """Owner-bill a successfully generated avatar (Spec M3, T3b — D-M3-11).
-
-    The request path's entry into the ONE avatar billing seam
-    (:func:`persona_api.services.avatar_billing.bill_avatar_owner`), which the
-    durable queue's generator calls too, so the two paths cannot drift on price
-    or key. **Fail-soft** (the seam logs, never raises) and **idempotent** on
-    ``billing_key`` (a retried enrichment does not double-charge, D-M3-R5).
-    """
-    state = request.app.state
-    avatar_billing.bill_avatar_owner(
-        credits_policy=getattr(state, "credits_policy", None),
-        rls_engine=state.rls_engine,
-        cost_source=getattr(state, "metadata_resolver", None),
-        image_credit_floor=getattr(getattr(state, "config", None), "image_credit_floor", 1),
-        owner_id=owner_id,
-        persona_id=persona_id,
-        result=result,
-        billing_key=billing_key,
-    )
+    if not shown:
+        payment.release()  # moves nothing where generate_avatar gave the credits back already
 
 
 async def _enrich_persona_after_create(
@@ -492,6 +471,8 @@ async def _enrich_persona_after_create(
     default) and never raise, so a background-task failure can never surface to
     the (already-sent) create response.
     """
+    # Before the voice pick: a picture asked for meanwhile would be a second one.
+    draws = generate_avatar and _inline_avatars(request).claim(persona_id)
     edition = getattr(getattr(request.app.state, "config", None), "edition", None)
     reset_token = None
     if edition is Edition.cloud:
@@ -503,11 +484,13 @@ async def _enrich_persona_after_create(
         await voice_assignment_service.maybe_assign_voice(
             request, owner_id=owner_id, persona_id=persona_id, yaml_str=yaml_str
         )
-        if generate_avatar:
+        if draws:
             await _maybe_generate_avatar(
                 request, owner_id=owner_id, persona_id=persona_id, yaml_str=yaml_str
             )
     finally:
+        if draws:
+            _inline_avatars(request).release(persona_id)
         if reset_token is not None:
             current_user_id.reset(reset_token)
 
@@ -593,6 +576,7 @@ async def create_persona(
         body.avatar_url is None
         and _avatar_generation_enabled(request)
         and _wants_portrait(body.yaml, persona_id=persona_id, owner_id=user.id)
+        and _can_pay_for_avatar(request, owner_id=user.id)
     )
     queue_avatar = wants_portrait and _avatar_queue_available(request)
     background_tasks.add_task(
@@ -651,22 +635,53 @@ def _avatar_queue_available(request: Request) -> bool:
     )
 
 
-def _avatar_status(request: Request, *, owner_id: str, persona_id: str) -> AvatarStatus | None:
-    """The persona's ``avatar_status``, read from the latest durable avatar job.
+def _inline_avatars(request: Request) -> hologram_design_service.InlineDesigns:
+    """The pictures this process is making in the request path."""
+    made: hologram_design_service.InlineDesigns = request.app.state.inline_avatars
+    return made
 
-    ``None`` when this process has no consuming worker: nothing was enqueued from
-    here, so there is no durable record to read (the inline path leaves none).
+
+def _avatar_status(request: Request, *, owner_id: str, persona_id: str) -> AvatarStatus | None:
+    """The persona's ``avatar_status``: from the latest durable job, or from this process.
+
+    Without a consuming worker nothing was enqueued from here, so there is no durable record
+    to read, and a picture that failed in the request path is not remembered.
     """
     if not _avatar_queue_available(request):
-        return None
-    job_queue = request.app.state.job_queue
+        return "pending" if _inline_avatars(request).active(persona_id) else None
     return avatar_status_from_job(
-        job_queue.latest(
-            owner_id=owner_id,
-            job_type=AVATAR_JOB_TYPE,
-            idempotency_key_prefix=f"avatar:{persona_id}:",
-        )
+        latest_avatar_job(request.app.state.job_queue, owner_id=owner_id, persona_id=persona_id)
     )
+
+
+def _require_avatar_credits(request: Request, *, owner_id: str) -> None:
+    """Raise the 402 unless the owner can pay for a picture. Without a model none is made."""
+    state = request.app.state
+    backend = getattr(state, "image_backend", None)
+    if backend is None:
+        return
+    avatar_billing.require_avatar_credits(
+        credits_policy=getattr(state, "credits_policy", None),
+        rls_engine=state.rls_engine,
+        backend=backend,
+        image_credit_floor=getattr(getattr(state, "config", None), "image_credit_floor", 1),
+        owner_id=owner_id,
+    )
+
+
+def _can_pay_for_avatar(request: Request, *, owner_id: str) -> bool:
+    """Whether a new persona may get a picture. Never raises: the persona exists by now."""
+    try:
+        _require_avatar_credits(request, owner_id=owner_id)
+    except CreditsExhaustedError:
+        return False
+    except Exception as exc:  # noqa: BLE001 - logged; the persona stands without a portrait
+        _LOG.warning(
+            "no portrait for a new persona: credits could not be checked error={err}",
+            err=type(exc).__name__,
+        )
+        return False
+    return True
 
 
 def _hologram_generation_enabled(request: Request) -> bool:
@@ -1401,10 +1416,12 @@ async def regenerate_avatar(
     background_tasks: BackgroundTasks,
     user: AuthenticatedUser = Depends(get_current_user),
 ) -> AvatarRegenerateResult:
-    """R11-B6 — user-requested avatar regeneration: the SAME two doors the
+    """R11-B6: user-requested avatar regeneration through the SAME two doors the
     create path uses (the queue when the worker carries the handler, else the
-    inline fail-soft generator). Always async — the client polls the persona
-    for the new ``avatar_url``. 404 for a missing/foreign persona."""
+    inline fail-soft generator). Always async: the client polls the persona
+    for the new ``avatar_url``. 404 for a missing/foreign persona, 402 when the
+    owner's credits do not cover a picture. While one is being made, another
+    request gets the same answer and starts nothing."""
     row = persona_service.get_persona(
         rls_engine=request.app.state.rls_engine, persona_id=persona_id
     )
@@ -1426,11 +1443,15 @@ async def regenerate_avatar(
             "Portrait drawing is switched off on this deployment. Upload an image instead.",
             context={"persona_id": persona_id},
         )
-    # A regeneration is its own generation: a per-request token keys both the
-    # durable job (never deduped against the create job, which the create key
-    # would have done) and the owner charge (a new portrait costs real money).
+    queue = _avatar_queue_available(request)
+    # Before the credit check: a second press costs nothing, so it needs no credits.
+    if _avatar_status(request, owner_id=user.id, persona_id=persona_id) == "pending":
+        return AvatarRegenerateResult(queued=queue)
+    _require_avatar_credits(request, owner_id=user.id)
+    # A regeneration is its own generation: a per-request token keys the owner
+    # charge (a new portrait costs real money).
     regen_token = secrets.token_hex(8)
-    if _avatar_queue_available(request):
+    if queue:
         enqueue_avatar_generation(
             request.app.state.job_queue,
             persona_id=persona_id,
@@ -1438,6 +1459,8 @@ async def regenerate_avatar(
             regen_token=regen_token,
         )
         return AvatarRegenerateResult(queued=True)
+    # Taken here and not in the task, which starts only after the response is sent.
+    _inline_avatars(request).claim(persona_id)
     background_tasks.add_task(
         _regenerate_avatar_inline,
         request,
@@ -1470,6 +1493,7 @@ async def _regenerate_avatar_inline(
             billing_key=billing_key,
         )
     finally:
+        _inline_avatars(request).release(persona_id)
         if reset_token is not None:
             current_user_id.reset(reset_token)
 

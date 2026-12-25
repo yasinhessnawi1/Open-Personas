@@ -217,26 +217,12 @@ def test_the_twilio_signature_still_verifies_once_mounted(
         )
 
 
-def test_an_escaping_error_maps_to_the_apis_handler_which_can_change_the_status(
+def test_a_fault_while_a_message_is_handled_stays_behind_the_webhook(
     standalone_client: TestClient, mounted_client: TestClient
 ) -> None:
-    """The one measured divergence, recorded rather than discovered later in production.
+    """R9-409: a message that cannot be handled still counts as received, in both hostings.
 
-    D-I1-2 settled that a connector route which HANDLES its own error keeps its own
-    response (every real route does, and the 15 probes above prove it path by path), while
-    an error that ESCAPES reaches the api's handler stack. That decision recorded the
-    escape case as "500 either way, only the body differs". That is true only for an
-    exception type the api has no specific handler for.
-
-    Measured here: the api registers a handler for Pydantic's ``ValidationError``
-    (``errors.py``) mapping to 422, so an escaping ``ValidationError`` is **500 standalone
-    and 422 mounted**. Not provider-visible in practice, since every provider treats any
-    non-2xx as a retry, and 422 is arguably the more honest code. But it is a real
-    difference and the parity claim is narrower than D-I1-2 stated, so it is pinned here
-    instead of being rediscovered from a log.
-
-    The escaping error is produced by this harness's fake collaborators, which is the only
-    way to reach the escape path without a broken production dependency.
+    This harness's fake collaborators break the handling of every message.
     """
     params = {"From": "whatsapp:+15550009999", "Body": "hello", "MessageSid": "SM1"}
     url = "http://testserver/whatsapp/webhook"
@@ -245,12 +231,39 @@ def test_an_escaping_error_maps_to_the_apis_handler_which_can_change_the_status(
     solo = standalone_client.post("/whatsapp/webhook", data=params, headers=headers)
     mounted = mounted_client.post("/whatsapp/webhook", data=params, headers=headers)
 
-    # Both refuse the request; neither pretends it succeeded.
-    assert solo.status_code >= 400
-    assert mounted.status_code >= 400
-    # And the difference is exactly the api's own ValidationError handler.
-    assert solo.status_code == 500
-    assert mounted.status_code == 422
+    assert (solo.status_code, solo.content) == (mounted.status_code, mounted.content)
+    assert solo.status_code == 200
+
+
+def test_an_escaping_error_maps_to_the_apis_handler_which_can_change_the_status() -> None:
+    """The one measured divergence, recorded rather than discovered later in production.
+
+    D-I1-2 settled that a connector route which HANDLES its own error keeps its own
+    response (every real route does, and the probes above prove it path by path), while
+    an error that ESCAPES reaches the api's handler stack. That decision recorded the
+    escape case as "500 either way, only the body differs". That is true only for an
+    exception type the api has no specific handler for.
+
+    Measured here: the api registers a handler for Pydantic's ``ValidationError``
+    (``errors.py``) mapping to 422, so an escaping ``ValidationError`` is **500 standalone
+    and 422 mounted**. The parity claim is narrower than D-I1-2 stated, so it is pinned here
+    instead of being rediscovered from a log.
+
+    A route of its own lets the error escape: no webhook does (R9-409).
+    """
+    connectors = FastAPI()
+
+    @connectors.post("/probe/webhook")
+    async def broken() -> None:
+        ConnectorConfig(phone_link_token_ttl_minutes=0)  # less than the setting allows
+
+    api = FastAPI()
+    register_exception_handlers(api)
+    with TestClient(connectors, raise_server_exceptions=False) as standalone:
+        assert standalone.post("/probe/webhook").status_code == 500
+    mount_connector_routes(api, connectors)
+    with TestClient(api, raise_server_exceptions=False) as mounted:
+        assert mounted.post("/probe/webhook").status_code == 422
 
 
 def test_mounting_leaves_the_api_openapi_schema_unchanged(connectors_app: FastAPI) -> None:

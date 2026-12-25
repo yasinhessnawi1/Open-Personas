@@ -59,6 +59,7 @@ from persona_api.billing.messages import CREDITS_EXHAUSTED_DETAIL
 from persona_api.db.models import conversations as conversations_t
 from persona_api.db.models import messages as messages_t
 from persona_api.services import audit_service
+from persona_api.services.closing import close_quietly
 from persona_api.services.message_metadata import metadata_from_channel
 from persona_api.services.model_tiers import owner_entitled_plan_code
 from persona_api.services.origination_service import OriginationService, OriginationStatus
@@ -204,8 +205,8 @@ class DelegatedTurnHandler:
         turn_completed = False
         served: object | None = None
         try:
-            loop = await self._factory.build_conversation_loop(persona_id)
             conversation = self._load_conversation(conversation_id, persona_id)
+            loop = await self._factory.build_conversation_loop(persona_id)
 
             events: list[dict[str, object]] = []
             reply: list[str] = []
@@ -224,6 +225,7 @@ class DelegatedTurnHandler:
                     served = getattr(chunk, "served", None) or served
             finally:
                 reset_interaction(interaction_token)
+                await close_quietly(loop)  # R9-408: the turn's connections close with it
             turn_completed = True
 
             reply_text = "".join(reply).strip()

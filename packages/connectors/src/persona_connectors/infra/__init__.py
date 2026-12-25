@@ -13,5 +13,6 @@ from __future__ import annotations
 
 from persona_connectors.infra.conversation_store import PostgresConversationStateStore
 from persona_connectors.infra.link_store import PostgresLinkStore
+from persona_connectors.infra.received_email_store import PostgresReceivedEmailStore
 
-__all__ = ["PostgresConversationStateStore", "PostgresLinkStore"]
+__all__ = ["PostgresConversationStateStore", "PostgresLinkStore", "PostgresReceivedEmailStore"]

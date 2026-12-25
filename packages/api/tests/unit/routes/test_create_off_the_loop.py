@@ -20,6 +20,7 @@ from persona_api.auth import AuthenticatedUser
 from persona_api.config import APIConfig, Edition
 from persona_api.middleware.rate_limit import InMemoryRateLimitStore, RateLimiter
 from persona_api.routes import personas as personas_routes
+from persona_api.services.hologram_design_service import InlineDesigns
 
 _OWNER = "u_loop"
 _YAML = "schema_version: '1.0'\nidentity:\n  name: Astrid\n"
@@ -82,6 +83,7 @@ def test_a_slow_create_does_not_hold_up_another_request(monkeypatch: pytest.Monk
     app.state.embedder = object()
     app.state.audit_root = "/tmp/audit"
     app.state.job_queue = None
+    app.state.inline_avatars = InlineDesigns()
     app.state.rate_limiter = RateLimiter(
         InMemoryRateLimitStore(), default_limit=1000, per_endpoint={}
     )

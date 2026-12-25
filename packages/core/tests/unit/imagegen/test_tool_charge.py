@@ -3,9 +3,9 @@
 Until R9-308 the chat tool called the backend directly, so an image a persona made in a
 chat turn was never charged. Core does not bill (it may not import the api's credits
 policy), so the tool takes an injected :class:`ImageChargeHook`: it is asked BEFORE the
-provider call whether the image may be made, and the charge it hands back is settled with
-the provider's result AFTER a success. These tests pin that ordering with a recording
-hook; the pricing and the ledger are the api's and are tested there.
+provider call whether the image may be made, and the charge it hands back is settled AFTER
+the images were saved, for as many as were (R9-310). These tests pin that ordering with a
+recording hook; the pricing and the ledger are the api's and are tested there.
 
 The count cap is here too: the tool used to accept up to four images per call while the
 HTTP route allows two, so a chat turn could make twice what any other surface may.
@@ -13,9 +13,12 @@ HTTP route allows two, so a chat turn could make twice what any other surface ma
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 from persona.imagegen import (
     MAX_IMAGES_PER_CALL,
+    MAX_PROMPT_CHARS,
     GeneratedImage,
     GenerationResult,
     ImageBackend,
@@ -26,6 +29,7 @@ from persona.imagegen import (
     make_generate_image_tool,
 )
 from persona.imagegen import tool as tool_module
+from persona.schema.tools import PersistedArtifact
 from persona.tools import MemoryToolAuditLogger
 
 
@@ -72,11 +76,13 @@ class _Charge:
         self._log = log
         self._fail = fail
         self.settled: list[GenerationResult] = []
+        self.saved: list[int] = []
         self.released = 0
 
-    async def settle(self, result: GenerationResult) -> None:
+    async def settle(self, result: GenerationResult, *, saved: int) -> None:
         self._log.append("settle")
         self.settled.append(result)
+        self.saved.append(saved)
         if self._fail is not None:
             raise self._fail
 
@@ -125,6 +131,29 @@ class _LoggingBackend(_Backend):
         return await super().generate(prompt, options=options)
 
 
+class _Persister:
+    """Saves in memory; the images whose turn is in ``lost`` fail as a full disk would."""
+
+    def __init__(self, log: list[str], *, lost: frozenset[int] = frozenset()) -> None:
+        self._log = log
+        self._lost = lost
+        self._images = 0
+
+    async def persist(
+        self, data: bytes, *, mime_type: str, suggested_filename: str
+    ) -> PersistedArtifact:
+        turn, self._images = self._images, self._images + 1
+        self._log.append("save")
+        if turn in self._lost:
+            msg = "no space left on device"
+            raise OSError(msg)
+        return PersistedArtifact(
+            workspace_path=f"uploads/{suggested_filename}",
+            mime_type=mime_type,
+            size_bytes=len(data),
+        )
+
+
 @pytest.mark.asyncio
 async def test_authorized_before_the_provider_and_settled_after_it() -> None:
     log: list[str] = []
@@ -141,6 +170,120 @@ async def test_authorized_before_the_provider_and_settled_after_it() -> None:
     assert (provider, model) == ("openai", "gpt-image-1")
     assert len(hook.charge.settled) == 1
     assert len(hook.charge.settled[0].images) == 2, "settled with what the provider returned"
+    assert hook.charge.saved == [2], "with nowhere to save, the images handed over are paid for"
+
+
+# --- R9-310: only an image that was saved is paid for -------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_images_are_saved_before_they_are_charged() -> None:
+    log: list[str] = []
+    hook = _Hook(log)
+    tool = make_generate_image_tool(
+        backend=_LoggingBackend(log), charge_hook=hook, persister=_Persister(log)
+    )
+
+    result = await tool.execute(prompt="a lighthouse at dusk", count=2)
+
+    assert result.is_error is False
+    assert log == ["authorize", "generate", "save", "save", "settle"]
+    assert hook.charge.saved == [2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [1, 2])
+async def test_images_that_cannot_be_saved_are_not_charged(count: int) -> None:
+    """Settled for none, not released: the hook records what the lost images cost us."""
+    log: list[str] = []
+    hook = _Hook(log)
+    audit = MemoryToolAuditLogger()
+    tool = make_generate_image_tool(
+        backend=_LoggingBackend(log),
+        charge_hook=hook,
+        persister=_Persister(log, lost=frozenset(range(count))),
+        audit_logger=audit,
+    )
+
+    result = await tool.execute(prompt="a lighthouse at dusk", count=count)
+
+    assert result.is_error is True
+    assert result.metadata["reason"] == "persist_failed"
+    assert "no space left on device" in result.content
+    assert log == ["authorize", "generate", *["save"] * count, "settle"]
+    assert hook.charge.saved == [0]
+    (event,) = audit.events
+    assert event.metadata["outcome"] == "error"
+    assert event.metadata["reason"] == "persist_failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lost", [0, 1])
+async def test_one_of_two_images_saved_is_handed_over_and_charged(lost: int) -> None:
+    log: list[str] = []
+    hook = _Hook(log)
+    audit = MemoryToolAuditLogger()
+    tool = make_generate_image_tool(
+        backend=_LoggingBackend(log),
+        charge_hook=hook,
+        persister=_Persister(log, lost=frozenset({lost})),
+        audit_logger=audit,
+    )
+
+    result = await tool.execute(prompt="a lighthouse at dusk", count=2)
+
+    assert result.is_error is False
+    assert log == ["authorize", "generate", "save", "save", "settle"]
+    assert hook.charge.saved == [1]
+    (artifact,) = result.artifacts
+    assert artifact.workspace_path == f"uploads/generated_image_{1 - lost}.png"
+    assert [i["workspace_path"] for i in result.data["images"]] == [artifact.workspace_path]
+    assert result.content.startswith("generated 1 image ")
+    assert "1 more could not be saved" in result.content, "the persona could not say what is gone"
+    (event,) = audit.events
+    assert event.metadata["image_count"] == "1"
+
+
+class _StalledPersister(_Persister):
+    """Saves the first ``quick`` images and never finishes the one after them."""
+
+    def __init__(self, log: list[str], *, quick: int) -> None:
+        super().__init__(log)
+        self._quick = quick
+        self.stalled = asyncio.Event()
+
+    async def persist(
+        self, data: bytes, *, mime_type: str, suggested_filename: str
+    ) -> PersistedArtifact:
+        if self._images == self._quick:
+            self.stalled.set()
+            await asyncio.Event().wait()
+        return await super().persist(
+            data, mime_type=mime_type, suggested_filename=suggested_filename
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("quick", [0, 1])
+async def test_a_stop_while_saving_charges_for_what_was_saved_by_then(quick: int) -> None:
+    log: list[str] = []
+    hook = _Hook(log)
+    persister = _StalledPersister(log, quick=quick)
+    tool = make_generate_image_tool(
+        backend=_LoggingBackend(log), charge_hook=hook, persister=persister
+    )
+    task = asyncio.create_task(tool.execute(prompt="a lighthouse at dusk", count=2))
+    await persister.stalled.wait()
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert log == ["authorize", "generate", *["save"] * quick, "settle"]
+    assert hook.charge.saved == [quick]
+
+
+# --- failures, refusals and the hook's own errors -----------------------------------------
 
 
 @pytest.mark.asyncio
@@ -241,6 +384,27 @@ async def test_a_ledger_failure_on_settle_does_not_take_the_image_away() -> None
     assert log == ["authorize", "generate", "settle"]
 
 
+@pytest.mark.asyncio
+async def test_an_audit_that_cannot_be_written_does_not_take_the_image_away() -> None:
+    class _BrokenAudit:
+        def emit(self, event: object) -> None:
+            raise OSError(event)
+
+    log: list[str] = []
+    hook = _Hook(log)
+    tool = make_generate_image_tool(
+        backend=_LoggingBackend(log),
+        charge_hook=hook,
+        persister=_Persister(log),
+        audit_logger=_BrokenAudit(),
+    )
+
+    result = await tool.execute(prompt="a lighthouse at dusk")
+
+    assert result.is_error is False
+    assert hook.charge.saved == [1]
+
+
 class _RecordingLog:
     """Stands in for the tool's logger so a test can read the level of what it said."""
 
@@ -293,15 +457,18 @@ async def test_a_ledger_failure_on_settle_is_a_warning_not_an_error(
 
 
 @pytest.mark.asyncio
-async def test_a_hard_line_refusal_never_asks_to_charge() -> None:
-    log: list[str] = []
-    hook = _Hook(log)
-    tool = make_generate_image_tool(backend=_LoggingBackend(log), charge_hook=hook)
-
+@pytest.mark.parametrize("part", ["request", "style"])
+async def test_a_hard_line_refusal_never_asks_to_charge(part: str) -> None:
     # Built in the body, as test_tool.py does, so no standalone literal is committed.
     trigger = " ".join(["a", "nude", "child"])
+    log: list[str] = []
+    tool = make_generate_image_tool(
+        backend=_LoggingBackend(log),
+        charge_hook=_Hook(log),
+        persona_visual_style=trigger if part == "style" else None,
+    )
 
-    result = await tool.execute(prompt=trigger)
+    result = await tool.execute(prompt=trigger if part == "request" else "a lighthouse at dusk")
 
     assert result.metadata["outcome"] == "content_rejected_hard_line"
     assert log == []
@@ -345,3 +512,33 @@ async def test_the_cap_itself_is_allowed() -> None:
 
     assert result.is_error is False
     assert backend.calls[0].count == MAX_IMAGES_PER_CALL
+
+
+@pytest.mark.asyncio
+async def test_a_prompt_above_the_cap_is_refused_before_anything() -> None:
+    """R9-388: the route's cap. The refusal says the length and quotes nothing of the prompt."""
+    log: list[str] = []
+    audit = MemoryToolAuditLogger()
+    tool = make_generate_image_tool(
+        backend=_LoggingBackend(log), charge_hook=_Hook(log), audit_logger=audit
+    )
+
+    result = await tool.execute(prompt="lighthouse".ljust(MAX_PROMPT_CHARS + 1, "."))
+
+    assert result.is_error is True
+    assert result.metadata["reason"] == "invalid_options"
+    assert str(MAX_PROMPT_CHARS) in result.content, "the persona cannot tell how long it may be"
+    assert log == [], "neither the charge nor the provider may see a prompt above the cap"
+    (event,) = audit.events
+    assert "lighthouse" not in str(event.metadata)
+
+
+@pytest.mark.asyncio
+async def test_the_longest_prompt_is_allowed_and_a_style_does_not_count() -> None:
+    backend = _Backend()
+    tool = make_generate_image_tool(backend=backend, persona_visual_style="watercolour")
+
+    result = await tool.execute(prompt="lighthouse".ljust(MAX_PROMPT_CHARS, "."))
+
+    assert result.is_error is False
+    assert len(backend.calls) == 1

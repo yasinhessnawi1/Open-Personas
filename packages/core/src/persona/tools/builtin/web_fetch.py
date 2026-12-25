@@ -2,7 +2,8 @@
 
 Uses :mod:`httpx` (already a core dep) for the HTTP request and
 :mod:`trafilatura` for HTML content extraction (D-03-12). Non-HTML
-responses pass through with light cleanup via ``httpx.Response.text``.
+responses pass through as they are. Either is decoded only as one of the encodings browsers
+know (:mod:`persona.tools.page_charset`).
 
 Truncation: if extracted text exceeds ``max_chars``, truncate to
 ``max_chars`` and set ``ToolResult.truncated=True`` (D-03-3).
@@ -11,32 +12,48 @@ Scheme allow-list (``http``/``https`` only) is enforced, plus an **SSRF guard**
 (D-03-11 / D-11-6, spec 11): the target hostname is resolved and the request is
 rejected if any resolved IP is non-public (RFC-1918 private, loopback,
 link-local — including the cloud-metadata ``169.254.169.254`` — reserved,
-multicast, or unspecified). Resolving and checking the *resolved* IP defends
-against DNS-rebinding (a public hostname pointing at an internal address).
+multicast, or unspecified). The tool's own client then connects to an address it
+checked itself (:func:`~persona.tools.mcp.ssrf.pinned_httpx_client_factory`), so the
+name is not resolved again between the check and the connection.
 
-`trafilatura.extract()` is called with explicit kwargs locked in by D-03-24
-to keep the tool's behaviour stable across upstream version changes.
+At most ``_MAX_BODY_BYTES`` of a body are read (``_MAX_HTML_BYTES`` of HTML), counted after
+unpacking; a longer page is cut there and the result says ``truncated``. Pages are asked
+for as gzip or as they are, and one that comes packed in another way is refused.
+
+The text is taken out of HTML in a process of its own with a time limit
+(:mod:`persona.tools.readable_text`), because a page can be made so that it takes very long.
 """
 
 from __future__ import annotations
 
 import asyncio
-import ipaddress
 import socket
 from urllib.parse import urlparse
 
 import httpx
-import trafilatura
 
+from persona.errors import MCPUrlNotAllowedError
 from persona.logging import get_logger
 from persona.schema.tools import ToolResult
+from persona.tools.capped_body import ACCEPT_ENCODING, read_capped
+from persona.tools.mcp.ssrf import is_ip_blocked, pinned_httpx_client_factory
+from persona.tools.page_charset import codec_of, decode_page
 from persona.tools.protocol import AsyncTool, tool
+from persona.tools.readable_text import PageReader, PageReaderBusyError
 
 __all__ = ["make_web_fetch_tool"]
 
 _logger = get_logger("tools.web_fetch")
 
 _DEFAULT_TIMEOUT_S = 30.0
+# How long one call may take altogether, redirects and taking the text out included. The limit
+# above holds for each single wait, so a site that sends a few bytes at a time never reaches it.
+# Twice that limit, so one slow answer still leaves time for the rest: the largest page that is
+# read (5 MB) arrives in a minute at 0.7 Mbit/s.
+_TOTAL_LIMIT_S = 60.0
+# What must be left of it when the reading of a page begins: with less, a page that waited for
+# its turn would not be ready in time.
+_TIME_TO_READ_S = 5.0
 _ALLOWED_SCHEMES = ("http", "https")
 # Spec 25 T14 (§2.11 / D-25-X-web-fetch-fix-shape). Phase-1 reproduction:
 # httpx's default ``python-httpx/<ver>`` UA — and even a spoofed browser UA —
@@ -50,6 +67,13 @@ _DEFAULT_HTTPX_UA_PREFIX = "python-httpx"
 # Bound the redirect chain — the SSRF guard re-checks every hop's resolved IP.
 _MAX_REDIRECTS = 5
 _REDIRECT_STATUSES = (301, 302, 303, 307, 308)
+# The most of one page that is read, after decompression. Far above an ordinary article
+# (the model is shown ``max_chars`` of it), and small enough that no page fills the memory.
+_MAX_BODY_BYTES = 5 * 1024 * 1024
+# HTML is cut much earlier, because taking the text out of it costs far more than reading it,
+# and the cost grows faster than the page: measured on a busy PC, 1 MB of article took 3.5 s,
+# 2 MB took 13 s and 4.5 MB took 137 s.
+_MAX_HTML_BYTES = 1024 * 1024
 
 
 async def _ssrf_block_reason(hostname: str) -> str | None:
@@ -58,9 +82,9 @@ async def _ssrf_block_reason(hostname: str) -> str | None:
     SSRF guard (D-11-6): resolve the host and reject if ANY resolved IP is
     private / loopback / link-local (incl. the cloud-metadata 169.254.169.254) /
     reserved / multicast / unspecified. Checking the *resolved* IP (not the
-    literal hostname) blocks DNS-rebinding. Returns ``None`` when every resolved
-    address is public, or when resolution fails (the HTTP layer then surfaces a
-    normal network error rather than this guard masking it).
+    literal hostname) refuses a public name for an internal address.
+    Returns ``None`` when every resolved address is public, or when resolution fails
+    (the HTTP layer then surfaces a normal network error rather than this guard masking it).
     """
     loop = asyncio.get_running_loop()
     try:
@@ -69,35 +93,30 @@ async def _ssrf_block_reason(hostname: str) -> str | None:
         return None
     for info in infos:
         ip_str = info[4][0]
-        try:
-            ip = ipaddress.ip_address(ip_str.split("%", 1)[0])  # strip any zone id
-        except ValueError:
-            continue
-        if (
-            ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_reserved
-            or ip.is_multicast
-            or ip.is_unspecified
-        ):
+        if is_ip_blocked(ip_str.split("%", 1)[0]):  # strip any zone id
             return f"URL resolves to a non-public address ({ip_str}); blocked to prevent SSRF"
     return None
 
 
-def _extract_readable(html: str) -> str:
-    """Run trafilatura with the kwargs locked in by D-03-24.
+def _content_type(response: httpx.Response) -> str:
+    content_type: str = response.headers.get("content-type", "")
+    return content_type.lower()
 
-    Returns the extracted text, or empty string if nothing extractable.
+
+async def _get_capped(
+    client: httpx.AsyncClient, url: str, headers: dict[str, str]
+) -> tuple[httpx.Response, bytes, bool]:
+    """GET ``url`` without following redirects: the response, its body, and whether it was cut.
+
+    The body is streamed and reading stops at the limit for its kind, before more than that is
+    unpacked. The body of a redirect or an error is not read at all, because nothing uses it.
     """
-    extracted = trafilatura.extract(
-        html,
-        output_format="txt",
-        include_comments=False,
-        include_tables=False,
-        favor_precision=True,
-    )
-    return extracted or ""
+    async with client.stream("GET", url, headers=headers, follow_redirects=False) as response:
+        if response.status_code in _REDIRECT_STATUSES or response.is_error:
+            return response, b"", False
+        limit = _MAX_HTML_BYTES if "html" in _content_type(response) else _MAX_BODY_BYTES
+        body, cut = await read_capped(response, limit)
+    return response, body, cut
 
 
 def make_web_fetch_tool(
@@ -108,7 +127,8 @@ def make_web_fetch_tool(
 
     Args:
         http: Optional pre-built :class:`httpx.AsyncClient`. If ``None``, a
-            client is constructed per call with a 30s timeout. Tests inject
+            client is constructed per call with a 30s timeout and pinned addresses. The limit
+            for the whole call holds with either. Tests inject
             a mock client; callers (e.g., the runtime) may inject a shared
             client to amortise connection setup.
 
@@ -117,16 +137,9 @@ def make_web_fetch_tool(
         ``ToolResult(is_error=True, content=...)`` — never raised.
     """
 
-    @tool(
-        name="web_fetch",
-        description=(
-            "YOU CAN fetch web pages. Use this tool whenever the user gives you "
-            "a URL or you need the full text behind a search result — do not say "
-            "you cannot open links: call this tool. Fetches a URL and returns its "
-            "readable text content."
-        ),
-    )
-    async def web_fetch(url: str, max_chars: int = 4000) -> ToolResult:
+    reader = PageReader()
+
+    async def fetch(url: str, max_chars: int, ends: float) -> ToolResult:
         # Scheme guard (D-03-11). Full SSRF defense lives in spec 11.
         try:
             parsed = urlparse(url)
@@ -165,7 +178,10 @@ def make_web_fetch_tool(
         client = (
             http
             if http is not None
-            else httpx.AsyncClient(timeout=httpx.Timeout(_DEFAULT_TIMEOUT_S))
+            else pinned_httpx_client_factory(
+                timeout=httpx.Timeout(_DEFAULT_TIMEOUT_S),
+                allow_http=True,
+            )
         )
         # Descriptive UA (D-25-X-web-fetch-fix-shape): always for our own
         # client; for an injected client only when it carries no UA or just
@@ -176,6 +192,7 @@ def make_web_fetch_tool(
             if existing_ua and not existing_ua.startswith(_DEFAULT_HTTPX_UA_PREFIX)
             else {"User-Agent": _DESCRIPTIVE_UA}
         )
+        request_headers.update(ACCEPT_ENCODING)
 
         try:
             # Manual redirect following with a per-hop SSRF re-check (spec 11 T07b
@@ -187,9 +204,16 @@ def make_web_fetch_tool(
             response: httpx.Response | None = None
             for _hop in range(_MAX_REDIRECTS + 1):
                 try:
-                    response = await client.get(
-                        current_url, headers=request_headers, follow_redirects=False
-                    )
+                    response, body, cut = await _get_capped(client, current_url, request_headers)
+                except MCPUrlNotAllowedError as e:
+                    # The address the client was about to connect to, not only the one the
+                    # guard saw. Nothing was sent.
+                    if e.context.get("reason") == "unresolvable":
+                        reason = f"Network error fetching {current_url}: the host was not found"
+                    else:
+                        reason = "URL resolves to a non-public address; blocked to prevent SSRF"
+                    _logger.warning("web_fetch address refused", url=current_url)
+                    return ToolResult(tool_name="web_fetch", content=reason, is_error=True)
                 except httpx.TimeoutException as e:
                     _logger.warning("web_fetch timeout", url=current_url, error=type(e).__name__)
                     return ToolResult(
@@ -274,9 +298,36 @@ def make_web_fetch_tool(
             assert response is not None  # for type checker — loop always assigns
 
             # Decide whether to run trafilatura or pass through.
-            content_type = response.headers.get("content-type", "").lower()
+            content_type = _content_type(response)
+            codec = codec_of(body, content_type)
             if "html" in content_type:
-                text = _extract_readable(response.text)
+                left = ends - asyncio.get_running_loop().time()
+                try:
+                    readable = await reader.read(
+                        body, codec, wait_seconds=max(left - _TIME_TO_READ_S, 0.0)
+                    )
+                except PageReaderBusyError:
+                    _logger.warning("web_fetch page reader busy", url=url)
+                    return ToolResult(
+                        tool_name="web_fetch",
+                        content=(
+                            f"{url} was fetched, but not read: the page reader is busy with "
+                            "other pages. Nothing is wrong with the site; try it again in a "
+                            "minute."
+                        ),
+                        is_error=True,
+                    )
+                if readable is None:
+                    return ToolResult(
+                        tool_name="web_fetch",
+                        content=(
+                            f"{url} was fetched, but taking the text out of the page was given "
+                            "up, because it is too complicated to read. Trying it again will "
+                            "not help; use another source."
+                        ),
+                        is_error=True,
+                    )
+                text = readable
                 if not text:
                     # Empty extraction — usually a JavaScript-rendered page or
                     # one with no article body. Spec 25 T14: return an
@@ -284,18 +335,23 @@ def make_web_fetch_tool(
                     # the fetch succeeded but yielded no readable text, rather
                     # than mistaking emptiness for a tool failure.
                     _logger.debug("web_fetch empty extraction", url=url)
+                    why = (
+                        f"only its first {_MAX_HTML_BYTES / 1024**2:.0f} MB was read, and there "
+                        "was no text in that part"
+                        if cut
+                        else "the page is likely JavaScript-rendered or has no article content"
+                    )
                     return ToolResult(
                         tool_name="web_fetch",
                         content=(
                             f"[web_fetch: {url} returned no extractable readable text "
-                            "(the page is likely JavaScript-rendered or has no article "
-                            "content). The fetch itself succeeded.]"
+                            f"({why}). The fetch itself succeeded.]"
                         ),
-                        truncated=False,
+                        truncated=cut,
                         data={"url": url, "content_type": content_type, "extracted": False},
                     )
             else:
-                text = response.text
+                text = await asyncio.to_thread(decode_page, body, codec)
 
         finally:
             if owns_client:
@@ -318,12 +374,38 @@ def make_web_fetch_tool(
         return ToolResult(
             tool_name="web_fetch",
             content=text,
-            truncated=False,
+            truncated=cut,
             data={
                 "url": url,
                 "content_type": content_type,
                 "extracted": "html" in content_type,
             },
         )
+
+    @tool(
+        name="web_fetch",
+        description=(
+            "YOU CAN fetch web pages. Use this tool whenever the user gives you "
+            "a URL or you need the full text behind a search result. Do not say "
+            "you cannot open links: call this tool. Fetches a URL and returns its "
+            "readable text content."
+        ),
+    )
+    async def web_fetch(url: str, max_chars: int = 4000) -> ToolResult:
+        try:
+            async with asyncio.timeout(_TOTAL_LIMIT_S):
+                ends = asyncio.get_running_loop().time() + _TOTAL_LIMIT_S
+                return await fetch(url, max_chars, ends)
+        except TimeoutError:
+            _logger.warning("web_fetch took too long", url=url)
+            return ToolResult(
+                tool_name="web_fetch",
+                content=(
+                    f"Timeout fetching {url}: it could not be fetched and read within "
+                    f"{_TOTAL_LIMIT_S:.0f} seconds. The site may be slow right now; use another "
+                    "source or try again later."
+                ),
+                is_error=True,
+            )
 
     return web_fetch

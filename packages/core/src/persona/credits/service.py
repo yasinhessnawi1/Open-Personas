@@ -63,6 +63,7 @@ __all__ = [
     "get_balance",
     "grant_idempotent",
     "grant_payg_lot_idempotent",
+    "keyed_entries",
     "list_turn_usage",
     "list_usage",
     "refresh_free_allowance_lazy",
@@ -1130,6 +1131,22 @@ def refund(
         )
         new_total = _current_total(conn, user_id=user_id)
     return int(new_total)
+
+
+def keyed_entries(*, rls_engine: Engine, user_id: str, key_prefix: str) -> dict[str, int]:
+    """The user's ledger rows whose ``billing_key`` starts with ``key_prefix``, key to delta.
+
+    The keyed writes do not say whether they moved anything, so a caller that holds credits
+    reads here what an earlier try left behind.
+    """
+    with rls_engine.begin() as conn:
+        rows = conn.execute(
+            select(_credit_tx_t.c.billing_key, _credit_tx_t.c.delta).where(
+                _credit_tx_t.c.user_id == user_id,
+                _credit_tx_t.c.billing_key.startswith(key_prefix, autoescape=True),
+            )
+        ).all()
+    return {str(key): int(delta) for key, delta in rows}
 
 
 def list_usage(

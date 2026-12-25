@@ -189,6 +189,20 @@ def test_every_python_base_is_pinned_by_digest() -> None:
     assert {"api", "connectors", "voice"} <= checked
 
 
+def test_the_images_that_read_web_pages_hold_bytecode() -> None:
+    """web_fetch starts a Python process for every page, in the api and in a voice call."""
+    for package in ("api", "voice"):
+        text = (ROOT / "packages" / package / "Dockerfile").read_text(encoding="utf-8")
+        builder, runtime = text.split("AS runtime", 1)
+        assert builder.index("UV_COMPILE_BYTECODE=1") < builder.index("uv sync --frozen")
+        compiled = runtime.index(
+            "RUN python -m compileall -q /usr/local/lib/python3.12 /app/packages/*/src"
+        )
+        # After the code is there, and while the user may still write.
+        assert runtime.index("COPY --from=builder /app /app") < compiled
+        assert compiled < runtime.index("USER persona")
+
+
 def test_the_cache_mount_copies_out_of_the_cache() -> None:
     """With the cache on a mount, uv must COPY into the venv: a hardlink or reflink into a
     cache that is not part of the image would leave the venv's files behind."""

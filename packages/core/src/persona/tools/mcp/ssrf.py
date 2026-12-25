@@ -18,12 +18,15 @@ Defense: ``https`` only; block any host resolving to a private / loopback /
 link-local (incl. cloud-metadata ``169.254.169.254``) / CGNAT / reserved /
 multicast / unspecified address, including IPv4-mapped (``::ffff:``) and NAT64
 (``64:ff9b::/96``) embedded-IPv4 forms. If **any** resolved address is blocked,
-the whole host is rejected. Stdlib only (``ipaddress`` + ``socket``) — no
-SSRF dependency.
+the whole host is rejected. ``web_fetch`` uses the same pinned client with
+``allow_http``, because ordinary web pages can still be plain http. Stdlib only
+(``ipaddress`` + ``socket``): no SSRF dependency.
 """
 
 from __future__ import annotations
 
+import asyncio
+import functools
 import ipaddress
 import socket
 from typing import TYPE_CHECKING
@@ -34,6 +37,7 @@ import httpx
 from persona.errors import MCPUrlNotAllowedError
 
 if TYPE_CHECKING:
+    import ssl
     from collections.abc import Mapping
 
 __all__ = [
@@ -44,7 +48,12 @@ __all__ = [
 ]
 
 _NAT64_PREFIX = ipaddress.ip_network("64:ff9b::/96")
+# Not public either, though Python 3.12 calls them global: the old 6to4 relays, which nobody
+# runs any more (RFC 7526), and the second range for documentation (RFC 9637).
+_ALSO_NOT_PUBLIC = (ipaddress.ip_network("192.88.99.0/24"), ipaddress.ip_network("3fff::/20"))
 _ALLOWED_SCHEME = "https"
+# How long an address may take to connect while the host has another one to try.
+_TRY_NEXT_AFTER_S = 5.0
 
 
 def _unwrap(
@@ -67,8 +76,8 @@ def is_ip_blocked(ip_str: str) -> bool:
     """Return whether ``ip_str`` is a non-public address the guard must refuse.
 
     Unparseable input is blocked (fail-closed). Blocks loopback, RFC1918 private,
-    link-local (incl. ``169.254.169.254``), ULA, CGNAT, reserved, multicast, and
-    unspecified — anything not a globally-routable public address — after
+    link-local (incl. ``169.254.169.254``), ULA, the old site-local ``fec0::/10``, CGNAT,
+    reserved, multicast, and unspecified: anything not a globally-routable public address, after
     unwrapping IPv4-mapped / NAT64 forms.
     """
     try:
@@ -84,6 +93,9 @@ def is_ip_blocked(ip_str: str) -> bool:
         or ip.is_multicast
         or ip.is_reserved
         or ip.is_unspecified
+        # Private to one site and long out of use, but ``is_global`` says True for it.
+        or (isinstance(ip, ipaddress.IPv6Address) and ip.is_site_local)
+        or any(ip in network for network in _ALSO_NOT_PUBLIC)
     ):
         return True
     return not ip.is_global
@@ -93,7 +105,7 @@ def _resolve(host: str, port: int | None) -> list[str]:
     """Resolve ``host`` to its IP strings (A + AAAA). Empty on failure."""
     try:
         infos = socket.getaddrinfo(host, port or 443, proto=socket.IPPROTO_TCP)
-    except socket.gaierror:
+    except (socket.gaierror, UnicodeError):  # UnicodeError: a name DNS cannot hold
         return []
     return [str(info[4][0]) for info in infos]
 
@@ -138,18 +150,20 @@ def assert_url_allowed(url: str) -> None:
         )
 
 
-def resolve_and_pin(host: str, port: int | None, scheme: str) -> str:
-    """Resolve + validate every IP for ``host`` and return one validated IP to pin to.
+def resolve_and_pin(
+    host: str, port: int | None, scheme: str, *, allow_http: bool = False
+) -> list[str]:
+    """Resolve + validate every IP for ``host`` and return them all, in the resolver's order.
 
-    Rejects if the scheme is not https, the host is unresolvable, or **any**
-    resolved address is non-public (a partially-internal round-robin is refused
-    whole). The returned IP is connected to directly so the HTTP client never
-    re-resolves (defeats DNS rebinding).
+    Rejects if the scheme is not https (or http with ``allow_http``), the host is
+    unresolvable, or **any** resolved address is non-public (a partially-internal
+    round-robin is refused whole). The returned IPs are connected to directly so the HTTP
+    client never re-resolves (defeats DNS rebinding).
 
     Raises:
         MCPUrlNotAllowedError: scheme/resolution/target failure.
     """
-    if scheme != _ALLOWED_SCHEME:
+    if scheme != _ALLOWED_SCHEME and not (allow_http and scheme == "http"):
         raise MCPUrlNotAllowedError(
             "MCP server URL must use https", context={"reason": "scheme_not_https"}
         )
@@ -163,52 +177,124 @@ def resolve_and_pin(host: str, port: int | None, scheme: str) -> str:
             "MCP server resolves to a non-public address",
             context={"reason": "blocked_target"},
         )
-    return ips[0]
+    return ips
 
 
 class _PinnedSSRFTransport(httpx.AsyncBaseTransport):
     """An httpx transport that resolve-then-pins every request (redirect-safe).
 
     On each request it re-resolves + re-validates the host (so a redirect hop or
-    a DNS rebind between requests is caught), then rewrites the connect target to
+    a DNS rebind between requests is caught), then sends a copy of the request to
     the validated IP while preserving the original ``Host`` header and TLS SNI
     (``sni_hostname`` extension) so certificate verification still matches the
     hostname. httpcore therefore connects to exactly the pinned IP — never its
-    own re-resolution.
+    own re-resolution. When a host has several addresses and one cannot be connected
+    to, the next one is tried. The caller's request keeps its name: httpx files the
+    cookies of the answer and resolves a relative redirect by it.
+
+    A connection is kept open for the first name only, which is the server the client was
+    made for. The transports below know a connection by its address, so one that was kept
+    could be reused for another name there, whose certificate nobody checked. Every other
+    name (a redirect, a sign-in server) therefore goes through ``others``, and its
+    connection is closed after the answer.
     """
 
-    def __init__(self, inner: httpx.AsyncBaseTransport) -> None:
+    def __init__(
+        self,
+        inner: httpx.AsyncBaseTransport,
+        others: httpx.AsyncBaseTransport,
+        *,
+        allow_http: bool = False,
+    ) -> None:
         self._inner = inner
+        self._others = others
+        self._first_name: str | None = None
+        self._allow_http = allow_http
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        host = request.url.host
-        port = request.url.port
-        pinned = resolve_and_pin(host, port, request.url.scheme)
+        # The wire form of the name (punycode for an international domain).
+        host = request.url.raw_host.decode("ascii")
+        # In a thread: the lookup blocks, and a slow DNS server must not stop the event loop.
+        *others, last = await asyncio.to_thread(
+            resolve_and_pin,
+            host,
+            request.url.port,
+            request.url.scheme,
+            allow_http=self._allow_http,
+        )
+        # The caller's limit for connecting holds for all the addresses together.
+        limit: float | None = request.extensions.get("timeout", {}).get("connect")
+        clock = asyncio.get_running_loop().time
+        for tried, address in enumerate(others):
+            began = clock()
+            share = None if limit is None else limit / (len(others) + 1 - tried)
+            wait = _TRY_NEXT_AFTER_S if share is None else min(share, _TRY_NEXT_AFTER_S)
+            try:
+                return await self._send(request, host, address, wait)
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                # Without a connection nothing was sent, so the next address gets it all.
+                if limit is not None:
+                    limit = max(limit - (clock() - began), 0.0)
+        return await self._send(request, host, last, limit)
+
+    async def _send(
+        self, request: httpx.Request, host: str, address: str, connect_limit: float | None
+    ) -> httpx.Response:
+        """Send a copy of ``request`` to ``address``, one of the checked addresses of ``host``."""
         # Preserve the SNI/cert hostname + Host header; connect to the pinned IP.
-        request.extensions = {**request.extensions, "sni_hostname": host}
-        host_header = host if port is None or port == 443 else f"{host}:{port}"
-        request.headers["Host"] = host_header
-        request.url = request.url.copy_with(host=pinned)
-        return await self._inner.handle_async_request(request)
+        headers = request.headers.copy()
+        headers["Host"] = request.url.netloc.decode("ascii")
+        if self._first_name is None:
+            self._first_name = host
+        transport = self._inner
+        if host != self._first_name:
+            transport = self._others
+            headers["Connection"] = "close"
+        timeout = {**request.extensions.get("timeout", {}), "connect": connect_limit}
+        return await transport.handle_async_request(
+            httpx.Request(
+                request.method,
+                request.url.copy_with(host=address),
+                headers=headers,
+                stream=request.stream,
+                extensions={**request.extensions, "sni_hostname": host, "timeout": timeout},
+            )
+        )
 
     async def aclose(self) -> None:
         await self._inner.aclose()
+        await self._others.aclose()
+
+
+@functools.cache
+def _tls_settings() -> ssl.SSLContext:
+    """The TLS settings of every pinned client, with the list of trusted authorities.
+
+    Made once: reading the list takes up to a second on a busy PC, and everybody waits.
+    """
+    return httpx.create_ssl_context()
 
 
 def pinned_httpx_client_factory(
     headers: Mapping[str, str] | None = None,
     timeout: httpx.Timeout | None = None,
     auth: httpx.Auth | None = None,
+    *,
+    allow_http: bool = False,
 ) -> httpx.AsyncClient:
     """Build the SSRF-pinned httpx client the MCP SDK uses (the ``httpx_client_factory``).
 
     Matches ``mcp.shared._httpx_utils.McpHttpClientFactory``'s call shape
     ``(headers, timeout, auth)``. Redirects are followed but every hop re-enters
     the pinning transport, so a redirect to an internal host is refused too.
+    ``allow_http`` admits plain http as well (``web_fetch``); the address rules are the same.
     """
-    inner = httpx.AsyncHTTPTransport()
     return httpx.AsyncClient(
-        transport=_PinnedSSRFTransport(inner),
+        transport=_PinnedSSRFTransport(
+            httpx.AsyncHTTPTransport(verify=_tls_settings()),
+            httpx.AsyncHTTPTransport(verify=_tls_settings()),
+            allow_http=allow_http,
+        ),
         headers=dict(headers) if headers else None,
         timeout=timeout if timeout is not None else httpx.Timeout(30.0),
         auth=auth,

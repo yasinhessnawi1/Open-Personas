@@ -28,7 +28,12 @@ from typing import TYPE_CHECKING
 import pytest
 from persona.delivery import DeliveryOutcome
 from persona.schema.origination import OriginatedMessage, PersonaIdentityTag
-from persona_api.db.models import connector_conversations, conversations, personas
+from persona_api.db.models import (
+    connector_conversations,
+    connector_identities,
+    conversations,
+    personas,
+)
 from persona_api.db.models import credit_transactions as credit_transactions_t
 from persona_api.editions.credits_policy import MeteredCreditsPolicy
 from persona_api.middleware.rls_context import current_user_id, make_rls_engine
@@ -97,6 +102,11 @@ def seeded(migrated_engine: Engine, database_url: str) -> Iterator[tuple[Engine,
                 channel_key="5551230000",
                 persona_id=_PERSONA,
                 conversation_id=_TELEGRAM_CONVERSATION,
+            )
+        )
+        conn.execute(
+            insert(connector_identities).values(
+                platform="telegram", platform_identity="5551230000", owner_id=_OWNER
             )
         )
     rls_engine = make_rls_engine(database_url)

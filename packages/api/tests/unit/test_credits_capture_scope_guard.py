@@ -40,6 +40,8 @@ _DEDUCT_ONLY_CALL_SITES = (
 _CAPTURE_UP_TO_CALLERS = (
     "persona_api.services.turn_charge",
     "persona_api.imagegen.service",
+    # A persona picture: the hold is all or nothing, the part above it is floored.
+    "persona_api.services.avatar_billing",
     "persona_api.background.run_worker",
     # T4b: the task-leg handler uses ``capture_up_to_idempotent`` (post-success,
     # CAS-ridden owner billing) — floored, so a completed leg is never hard-failed.

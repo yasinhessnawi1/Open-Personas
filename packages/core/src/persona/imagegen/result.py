@@ -30,6 +30,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 __all__ = [
     "MAX_IMAGES_PER_CALL",
+    "MAX_PROMPT_CHARS",
     "GeneratedImage",
     "GenerationResult",
     "ImageGenOptions",
@@ -64,6 +65,10 @@ ImageMediaType = Literal["image/png", "image/jpeg", "image/webp"]
 #: and not a product limit. Before R9-308 the chat tool passed the model's count straight
 #: to the options, so one chat call could make four images while the route allowed two.
 MAX_IMAGES_PER_CALL: Final[int] = 2
+
+#: The longest prompt one call may carry, on the same two surfaces (R9-388): far more than a
+#: picture needs. It counts what the caller wrote; the persona's own style comes on top.
+MAX_PROMPT_CHARS: Final[int] = 4000
 
 
 class ImageGenOptions(BaseModel):

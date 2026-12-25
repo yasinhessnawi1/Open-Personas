@@ -13,7 +13,7 @@ code format + inline-redeem shape are identical, only the platform key + the cop
   unchanged ``redeem_and_bind``.
 
 **The bound identity is the authenticity-validated ``From``** — the ``platform_identity`` the
-inbound flow takes from the **B1-authenticated + B2-DMARC-verified** webhook payload, NEVER an
+inbound flow takes from the **B1-authenticated + B2-verified** webhook payload, NEVER an
 address parsed from the editable body (the C1-D-5 spoofing guard, identical to C4 binding the
 signature-verified Twilio ``From``). A failed redeem is logged PII-safe (a salt-free
 fingerprint, never the raw address). api-free.

@@ -460,6 +460,18 @@ class TestExhaustion:
         # ImageProviderError class name appears in the attempts dump.
         assert "ImageProviderError" in ctx["attempts"]
         assert ctx["final_error_class"] == "ImageProviderError"
+        assert "reason" not in ctx
+
+    @pytest.mark.asyncio
+    async def test_a_timeout_among_the_failures_is_named(self) -> None:
+        slow = ImageProviderError("slow", context={"provider": "nvidia", "reason": "timeout"})
+        primary = _ScriptedBackend(provider="nvidia", model="flux", script=[slow])
+        secondary = _ScriptedBackend(provider="fal", model="flux-pro", script=[_credits_expired()])
+
+        with pytest.raises(AllModelsFailedError) as excinfo:
+            await MultiModelImageBackend([primary, secondary]).generate("a cat")
+
+        assert excinfo.value.context["reason"] == "timeout"
 
     @pytest.mark.asyncio
     async def test_mixed_error_classes_recorded_in_attempts(self) -> None:

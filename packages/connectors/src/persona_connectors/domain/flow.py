@@ -32,12 +32,13 @@ convention. Owned surface — api-free.
 
 from __future__ import annotations
 
-import contextlib
+import asyncio
 from collections.abc import Callable  # noqa: TC003 - in a class body
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
-from persona.delivery import DeliveryOutcome
+from persona.delivery import DeliveryOutcome, DeliveryResult
+from persona.errors import PersonaError
 from persona.logging import get_logger, redact_secrets
 from persona.schema.origination import PersonaIdentityTag
 from pydantic import BaseModel, ConfigDict, Field
@@ -49,10 +50,12 @@ from persona_connectors.domain.addressing import (
     parse_addressed_persona,
     resolve_persona_tag,
 )
+from persona_connectors.domain.isolation import apologise_on_fault, error_label, send_notice
 from persona_connectors.domain.normalise import NormalisedOutbound
 from persona_connectors.domain.resolution import UnlinkedIdentity
 from persona_connectors.domain.routing import ListAndInstructions, decide_route
 from persona_connectors.domain.system_replies import (
+    ANSWER_NOT_DELIVERED_MESSAGE,
     NEW_CONVERSATION_MESSAGE,
     NO_ACTIVE_TO_RESET_MESSAGE,
     NO_PERSONAS_MESSAGE,
@@ -63,8 +66,6 @@ from persona_connectors.domain.system_replies import (
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Mapping, Sequence
     from contextlib import AbstractAsyncContextManager
-
-    from persona.delivery import DeliveryResult
 
     from persona_connectors.domain.conversation_model import ConversationStateStore
     from persona_connectors.domain.normalise import NormalisedInbound
@@ -79,6 +80,9 @@ __all__ = [
 ]
 
 _log = get_logger("connectors.flow")
+
+#: How long a stop waits for the platform to take the line that says where the answer is.
+LAST_LINE_SECONDS = 1.0
 
 
 class TurnRequest(BaseModel):
@@ -146,10 +150,11 @@ class FlowTransport(Protocol):
         """Send a plain-text system reply (the bot speaking — no persona tag)."""
         ...
 
-    async def send_persona(self, outbound: NormalisedOutbound) -> DeliveryResult | None:
+    async def send_persona(self, outbound: NormalisedOutbound) -> DeliveryResult:
         """Send a rendered persona reply (the connector lowers the name tag + splits).
 
-        Reports what the platform said, or ``None`` where that is not known.
+        Returns:
+            Whether the platform took all of it, and if not, why.
         """
         ...
 
@@ -226,7 +231,22 @@ class SharedInboundFlow:
         supply that selection: a UNIQUE, owner-scoped tag resolution wins over the text
         parse; anything else (no tag / unknown / ambiguous) falls back to parsing the
         body. ``None`` (every non-email adapter) is byte-for-byte today's routing.
+
+        Nothing but a cancel comes out of here (R9-409): a fault is logged and answered
+        with the fixed apology, and the caller goes on to the next message.
         """
+        async with apologise_on_fault(transport, inbound):
+            await self._handle_text(
+                inbound, transport=transport, envelope_persona_tag=envelope_persona_tag
+            )
+
+    async def _handle_text(
+        self,
+        inbound: NormalisedInbound,
+        *,
+        transport: FlowTransport,
+        envelope_persona_tag: str | None,
+    ) -> None:
         # The earlier of the two clocks. Ours is when the message reached this runner; the
         # platform's can be off, so alone it could make a reply look later than it was. But a
         # message also waits at the platform while a turn runs here, and only its own time tells
@@ -238,14 +258,18 @@ class SharedInboundFlow:
         # 1. Ownership gate (C1): resolve the identity to its owner, or zero access.
         resolution = self._resolver.resolve(inbound)
         if isinstance(resolution, UnlinkedIdentity):
-            await transport.send_system(conversation_key=chat, text=resolution.instruction)
+            await send_notice(
+                transport, platform=platform, conversation_key=chat, text=resolution.instruction
+            )
             return
         owner_id = resolution.owner_id
 
         # 2. The owner's personas (RLS-scoped read via the injected lister).
         names = self._list_persona_names(owner_id)
         if not names:
-            await transport.send_system(conversation_key=chat, text=NO_PERSONAS_MESSAGE)
+            await send_notice(
+                transport, platform=platform, conversation_key=chat, text=NO_PERSONAS_MESSAGE
+            )
             return
 
         # 3. Boundary / greeting commands (injected vocabulary).
@@ -259,11 +283,14 @@ class SharedInboundFlow:
                 if new_conversation is not None
                 else NO_ACTIVE_TO_RESET_MESSAGE
             )
-            await transport.send_system(conversation_key=chat, text=message)
+            await send_notice(transport, platform=platform, conversation_key=chat, text=message)
             return
         if command is not None:  # a greeting command → list-and-instructions
-            await transport.send_system(
-                conversation_key=chat, text=render_list_and_instructions(names)
+            await send_notice(
+                transport,
+                platform=platform,
+                conversation_key=chat,
+                text=render_list_and_instructions(names),
             )
             return
 
@@ -287,13 +314,16 @@ class SharedInboundFlow:
             owner_persona_ids=list(names),
         )
         if isinstance(decision, ListAndInstructions):
-            await transport.send_system(
-                conversation_key=chat, text=render_list_and_instructions(names)
+            await send_notice(
+                transport,
+                platform=platform,
+                conversation_key=chat,
+                text=render_list_and_instructions(names),
             )
             return
 
         # 5. Drive the turn: foreground (flip-or-continue) → collect the reply with a
-        #    typing indicator (no-streaming) → render + send whole.
+        #    typing indicator (no-streaming). Step 6 renders + sends it whole.
         #
         # R9-073b: ANY failure from here on (a store fault, a provider error, a model the
         # account can't serve, a credits rejection, a timeout — anything) must never escape
@@ -309,7 +339,8 @@ class SharedInboundFlow:
         # transport every adapter already has (never a persona reply — no persona said
         # this), and return so the caller's loop moves on to the next message.
         # `asyncio.CancelledError` is a `BaseException`, not `Exception`, so a clean
-        # shutdown always propagates through this untouched.
+        # shutdown propagates through this untouched, unless the answer is already there.
+        reply: str | None = None
         try:
             foreground = self._store.foreground(
                 owner_id=owner_id,
@@ -332,14 +363,6 @@ class SharedInboundFlow:
                         received_at=received_at,
                     )
                 )
-            delivery: DeliveryResult | None = None
-            try:
-                delivery = await transport.send_persona(
-                    NormalisedOutbound(persona=tag, text=reply, conversation_key=chat)
-                )
-            finally:
-                if isinstance(reply, NotedReply):
-                    _note_sent(reply, delivery)
         except Exception as exc:  # noqa: BLE001 — a turn fault must never kill the platform loop
             _log.error(
                 "turn failed (platform={platform} persona={persona_id} "
@@ -348,12 +371,38 @@ class SharedInboundFlow:
                 platform=platform,
                 persona_id=decision.persona_id,
                 error_class=type(exc).__name__,
-                error=redact_secrets(str(exc)),
+                # Our own errors say in our own words what happened. Any other error is only
+                # named: a database error quotes the message it could not store.
+                error=(
+                    redact_secrets(str(exc)) if isinstance(exc, PersonaError) else error_label(exc)
+                ),
             )
-            # Best-effort: even the apology send is guarded — a transport that is ALSO
-            # down must not turn one bad turn into a second, unhandled crash.
-            with contextlib.suppress(Exception):
-                await transport.send_system(conversation_key=chat, text=_failure_text(exc))
+            await send_notice(
+                transport, platform=platform, conversation_key=chat, text=_failure_text(exc)
+            )
+            return
+        except asyncio.CancelledError:
+            if reply is None:
+                raise  # nothing was answered: the message is handled again, or asked for again
+            _note_sent(reply, taken=False)
+            await _stopped_with_an_answer(transport, inbound)
+            return
+
+        # 6. Send the answer. It is outside the block above on purpose: from here on it is
+        #    finished, saved and paid for, so no fault may ask the person to try again, and
+        #    a stop may not hand the message back: it would be answered and paid for twice.
+        answer = NormalisedOutbound(persona=tag, text=reply, conversation_key=chat)
+        delivered = False
+        try:
+            if _is_stopped():
+                raise asyncio.CancelledError
+            delivered = await _send_answer(answer, transport=transport, inbound=inbound)
+        except asyncio.CancelledError:
+            await _stopped_with_an_answer(transport, inbound)
+            return
+        finally:
+            _note_sent(reply, taken=delivered)
+        if not delivered:
             return
 
         # Spec A7 (T6): a delivered turn is a connector.message_received event — emit it (best-
@@ -377,16 +426,83 @@ class SharedInboundFlow:
                 _log.warning("connector.message_received emit failed", platform=platform)
 
 
-def _note_sent(reply: NotedReply, delivery: DeliveryResult | None) -> None:
-    """Tell the sender of the reply what became of it.
+def _note_sent(reply: str, *, taken: bool) -> None:
+    """Tell the sender of the reply what became of it, if it wants to know.
 
-    The reply is out by now, so a failure here is logged and nothing more.
+    The send is over by now, so a failure here is logged and nothing more.
     """
-    taken = delivery is not None and delivery.outcome is DeliveryOutcome.DELIVERED
+    if not isinstance(reply, NotedReply):
+        return
     try:
         reply.sent(taken)
     except Exception as exc:  # noqa: BLE001 - the reply went out; never an apology after it
         _log.warning("noting a sent reply failed: {error}", error=type(exc).__name__)
+
+
+def _is_stopped() -> bool:
+    """Whether this message was cancelled, also when something below has absorbed it."""
+    task = asyncio.current_task()
+    return task is not None and task.cancelling() > 0
+
+
+async def _stopped_with_an_answer(transport: FlowTransport, inbound: NormalisedInbound) -> None:
+    """End normally after a stop: the message is answered, and the answer is in the web app.
+
+    The person is told so once, without waiting for a platform that asks for a slower pace.
+    """
+    _log.warning(
+        "stopped before a finished answer was sent; the message counts as answered "
+        "(platform={platform} message={ref})",
+        platform=inbound.platform,
+        ref=inbound.message_id,
+    )
+    try:
+        async with asyncio.timeout(LAST_LINE_SECONDS):
+            await transport.send_system(
+                conversation_key=inbound.conversation_key, text=ANSWER_NOT_DELIVERED_MESSAGE
+            )
+    except asyncio.CancelledError:
+        pass  # stopped once more: the message is answered all the same
+    except Exception as exc:  # noqa: BLE001 - the process stops, and the answer is saved
+        _log.warning(
+            "a short reply was not sent (platform={platform} error={error})",
+            platform=inbound.platform,
+            error=error_label(exc),
+        )
+
+
+async def _send_answer(
+    answer: NormalisedOutbound, *, transport: FlowTransport, inbound: NormalisedInbound
+) -> bool:
+    """Send a finished answer; when not all of it arrives, say where all of it is (R9-413).
+
+    Returns:
+        Whether the platform took the whole answer.
+    """
+    try:
+        result = await transport.send_persona(answer)
+    except Exception as exc:  # noqa: BLE001 - the answer exists, so this is a failed delivery
+        result = DeliveryResult(
+            outcome=DeliveryOutcome.FAILED, channel=inbound.platform, detail=error_label(exc)
+        )
+    if result.outcome is DeliveryOutcome.DELIVERED:
+        return True
+    _log.warning(
+        "an answer was not delivered in full (platform={platform} persona={persona_id} "
+        "message={ref} outcome={outcome} detail={detail})",
+        platform=inbound.platform,
+        persona_id=answer.persona.persona_id,
+        ref=inbound.message_id,
+        outcome=result.outcome.value,
+        detail=result.detail,
+    )
+    await send_notice(
+        transport,
+        platform=inbound.platform,
+        conversation_key=inbound.conversation_key,
+        text=ANSWER_NOT_DELIVERED_MESSAGE,
+    )
+    return False
 
 
 def _failure_text(exc: Exception) -> str:

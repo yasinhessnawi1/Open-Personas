@@ -285,15 +285,16 @@ class TestOneSubmitPerAttempt:
     @pytest.mark.parametrize(
         ("reply", "reason"),
         [
-            (_json(408, {"detail": "request timeout"}), "transient"),
+            (_json(408, {"detail": "request timeout"}), "timeout"),
             (_json(409, {"detail": "conflict"}), "transient"),
             (_json(429, {"detail": "slow down"}, {"retry-after": "1"}), "rate_limit"),
             (_text(502, "<html>nginx</html>"), "transient"),
             (_INGRESS_503, "transient"),
-            (_text(504, "<html>nginx</html>"), "transient"),
+            (_text(504, "<html>nginx</html>"), "timeout"),
+            (_text(524, "<html>gateway</html>"), "timeout"),
             (_transport_error, "transient"),
         ],
-        ids=["408", "409", "429", "502", "503", "504", "transport"],
+        ids=["408", "409", "429", "502", "503", "504", "524", "transport"],
     )
     async def test_a_failed_submit_is_sent_once_and_fails_the_attempt(
         self, reply: Reply, reason: str

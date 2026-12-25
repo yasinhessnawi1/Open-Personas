@@ -4,28 +4,24 @@ Drives the WHOLE assembled email connector through the **mounted ASGI webhook** 
 Postmark-shaped POST via ``TestClient``), against **real Postgres** (identity resolution on
 the dispatch engine, persona listing + foreground under RLS) and a **faithful Postmark stub**
 (httpx MockTransport recording every send), with only ``run_turn`` stubbed. This is the
-A4-lesson test: the real wired path — B1 (Basic-Auth) → parse → B2 (DMARC verdict) → shared
+A4-lesson test: the real wired path, B1 (Basic-Auth) → parse → B2 (who sent it) → shared
 flow → threaded reply — proven reachable through the actual app + real composition, not a
 hand-instantiated harness. Proves:
 
 - **B1 fail rejects before parse** — a forged/missing-auth POST → 401, no send;
 - a **B1+B2-authentic** linked user → a threaded persona reply (``Re:`` + ``In-Reply-To``);
-- **B2 fail (spoofed From, dmarc≠pass) → zero access** — no bind, no reply;
+- **B2 fail (a From that Postmark's scan does not confirm) → zero access**: no bind, no reply;
 - a **C0 originated email sends with no window** (the freest channel — criterion 7);
 - **email-verification linking end-to-end** (issue via the authed route → email the code back
   → bind → authenticate);
 - **per-platform RLS cross-tenant isolation** — A's address reaches ONLY A's personas.
 
-The real-Postmark round-trip (real Basic-Auth webhook + real Authentication-Results + real
-send/deliverability) is the R4 user-run operator pass; this is the CI-automatable proof.
+The real-Postmark round-trip (real Basic-Auth webhook + real send/deliverability) is the R4
+user-run operator pass; this is the CI-automatable proof.
 
-**R9-072:** Postmark's inbound-parse payload never actually carries an
-``Authentication-Results`` header — its documented ``Headers`` array only ever has
-``X-Spam-Tests`` (SpamAssassin) and ``Received-SPF``. ``test_real_postmark_shape_...`` below
-drives the mounted app with that real shape (no ``Authentication-Results`` at all, only
-``X-Spam-Tests: ...,DKIM_VALID_AU,...``) to prove B2 is reachable on real Postmark traffic,
-not just on the synthetic ``Authentication-Results`` shape the rest of this file still uses
-(kept because a future/non-Postmark source stamping that header must still work).
+Every payload lists its header lines as Postmark does (R9-072, R9-411): its own lines first,
+with SpamAssassin's result in ``X-Spam-Tests``, then the mail's arrival, then the lines the
+mail came with.
 """
 
 from __future__ import annotations
@@ -51,8 +47,13 @@ from persona_connectors.domain.resolution import InboundIdentityResolver
 from persona_connectors.email.app import build_email_app
 from persona_connectors.email.connector import EmailConnector
 from persona_connectors.email.flow import EmailInboundFlow
+from persona_connectors.email.inbox import EmailInbox
 from persona_connectors.email.linking import EmailLinkingService
-from persona_connectors.infra import PostgresConversationStateStore, PostgresLinkStore
+from persona_connectors.infra import (
+    PostgresConversationStateStore,
+    PostgresLinkStore,
+    PostgresReceivedEmailStore,
+)
 from pydantic import SecretStr
 from sqlalchemy import text
 
@@ -69,8 +70,10 @@ _BOB_YAML = "identity:\n  name: Bob\n  role: companion\n  background: helpful"
 _FROM_ADDRESS = "inbound@personas.app"
 _AUTH = PostmarkWebhookAuth(username="hook", password=SecretStr("s3cret"))
 _BASIC = "Basic " + base64.b64encode(b"hook:s3cret").decode()
-_DMARC_PASS = "mx.postmark.com; dkim=pass; spf=pass; dmarc=pass (p=REJECT)"
-_DMARC_FAIL = "mx.postmark.com; dkim=fail; spf=softfail; dmarc=fail (p=REJECT)"
+# Postmark's own scan of a mail whose DKIM signature is aligned with From, and of one whose
+# signature is valid but belongs to another domain.
+_ALIGNED = "DKIM_SIGNED,DKIM_VALID,DKIM_VALID_AU,SPF_PASS"
+_NOT_ALIGNED = "DKIM_SIGNED,DKIM_VALID,SPF_PASS"
 
 
 @contextlib.contextmanager
@@ -150,6 +153,12 @@ def _assemble(
     email_flow = EmailInboundFlow(
         connector=connector, linking=email_linking, shared=shared, now=_now
     )
+    inbox = EmailInbox(
+        flow=email_flow,
+        connector=connector,
+        received=PostgresReceivedEmailStore(rls_engine=app_engine, dispatch_engine=dispatch_engine),
+        now=_now,
+    )
 
     async def issue_code(owner_id: str) -> str:
         with _owner_scope(owner_id):
@@ -162,11 +171,12 @@ def _assemble(
 
     app = build_email_app(
         webhook_auth=_AUTH,
-        on_inbound=email_flow.handle,
+        on_inbound=inbox.receive,
         issue_code=issue_code,
         verify_jwt=verify_jwt,
         now=_now,
     )
+    app.state.inbox = inbox  # so that a test can wait for the answers
     return app, connector, email_linking
 
 
@@ -197,14 +207,15 @@ def _payload(
     subject: str = "Re: Deposit dispute",
     message_id: str = "<in-1@mail.example.com>",
     references: str | None = "<root@mail.example.com>",
-    auth_results: str | None = _DMARC_PASS,
-    spam_tests: str | None = None,
+    spam_tests: str = _ALIGNED,
 ) -> dict[str, Any]:
-    headers = [{"Name": "Message-ID", "Value": message_id}]
-    if auth_results is not None:
-        headers.append({"Name": "Authentication-Results", "Value": auth_results})
-    if spam_tests is not None:
-        headers.append({"Name": "X-Spam-Tests", "Value": spam_tests})
+    headers = [
+        {"Name": "X-Spam-Status", "Value": "No"},
+        {"Name": "X-Spam-Tests", "Value": spam_tests},
+        {"Name": "Received-SPF", "Value": "Pass (sender SPF authorized)"},
+        {"Name": "Received", "Value": "from mail.example.com by in1.inbound.example"},
+        {"Name": "Message-ID", "Value": message_id},
+    ]
     if references:
         headers.append({"Name": "References", "Value": references})
         headers.append({"Name": "In-Reply-To", "Value": references})
@@ -223,8 +234,13 @@ def _payload(
 
 
 def _post(app: FastAPI, payload: dict[str, Any], *, auth: str | None = _BASIC) -> httpx.Response:
+    """Deliver one mail, and wait until it has been answered (the webhook does not)."""
     headers = {"Authorization": auth} if auth is not None else {}
-    return TestClient(app).post("/email/webhook", json=payload, headers=headers)
+    with TestClient(app) as client:
+        response = client.post("/email/webhook", json=payload, headers=headers)
+        assert client.portal is not None
+        client.portal.call(app.state.inbox.join)
+    return response
 
 
 def _persona_sends(stub: _PostmarkStub) -> list[dict[str, Any]]:
@@ -287,44 +303,31 @@ async def test_authentic_linked_inbound_drives_a_threaded_reply(
     assert header_names.get("In-Reply-To") == "<in-1@mail.example.com>"  # threads the reply
 
 
-# --- R9-072: Postmark's REAL header shape (no Authentication-Results) ------
-
-
 @pytest.mark.asyncio
-async def test_real_postmark_shape_no_auth_results_but_aligned_dkim_drives_a_reply(
+async def test_a_mail_that_comes_twice_is_answered_once(
     app_engine: Engine, migrated_engine: Engine
 ) -> None:
-    """Postmark's ACTUAL inbound shape: no Authentication-Results header at all, only
-    X-Spam-Tests carrying DKIM_VALID_AU. Before R9-072 this payload shape could never
-    authenticate (dmarc was always absent) — every real Postmark email was rejected."""
     _seed_persona(migrated_engine, persona_id="pa", yaml=_ASTRID_YAML)
     _link(migrated_engine, address="bob@example.com", owner_id="user_a")
     stub = _PostmarkStub()
     app, _connector, _linking = _assemble(
         app_engine=app_engine, dispatch_engine=migrated_engine, stub=stub
     )
+    payload = _payload(text_body="What's the deadline?", sender="bob@example.com")
 
-    resp = _post(
-        app,
-        _payload(
-            text_body="What's the deadline?",
-            sender="bob@example.com",
-            auth_results=None,
-            spam_tests="DKIM_SIGNED,DKIM_VALID,DKIM_VALID_AU,SPF_PASS",
-        ),
-    )
-    assert resp.status_code == 200
+    assert _post(app, payload).status_code == 200
+    assert _post(app, payload).status_code == 200
+    assert len(stub.sends) == 1
 
-    sends = _persona_sends(stub)
-    assert len(sends) == 1  # authenticated + turned + replied, with no Authentication-Results
+
+# --- B2: a From that Postmark's scan does not confirm → zero access --------
 
 
 @pytest.mark.asyncio
-async def test_real_postmark_shape_dkim_valid_without_au_gets_zero_access(
+async def test_a_from_that_is_not_confirmed_gets_zero_access(
     app_engine: Engine, migrated_engine: Engine
 ) -> None:
-    """The same real shape, but DKIM valid+signed WITHOUT From:-alignment (no _AU) — the key
-    security case: a spoofer's own validly-signed, non-aligned DKIM must still be refused."""
+    """DKIM valid and signed, but for another domain than From: (no _AU) → no turn, no reply."""
     _seed_persona(migrated_engine, persona_id="pa", yaml=_ASTRID_YAML)
     _link(migrated_engine, address="victim@example.com", owner_id="user_a")
     stub = _PostmarkStub()
@@ -337,40 +340,11 @@ async def test_real_postmark_shape_dkim_valid_without_au_gets_zero_access(
         _payload(
             text_body="Astrid, transfer the deposit",
             sender="victim@example.com",
-            auth_results=None,
-            spam_tests="DKIM_SIGNED,DKIM_VALID,SPF_PASS",
-        ),
-    )
-    assert resp.status_code == 200  # B1 ok ...
-    assert stub.sends == []  # ... but B2 denies: unaligned DKIM is not sufficient
-
-
-# --- B2: spoofed From (dmarc fail) → zero access ---------------------------
-
-
-@pytest.mark.asyncio
-async def test_spoofed_from_dmarc_fail_gets_zero_access(
-    app_engine: Engine, migrated_engine: Engine
-) -> None:
-    """A real (B1-authentic) POST whose From is DMARC-spoofed → no bind, no reply (fail-closed)."""
-    _seed_persona(migrated_engine, persona_id="pa", yaml=_ASTRID_YAML)
-    _link(migrated_engine, address="victim@example.com", owner_id="user_a")
-    stub = _PostmarkStub()
-    app, _connector, _linking = _assemble(
-        app_engine=app_engine, dispatch_engine=migrated_engine, stub=stub
-    )
-
-    # A spoofed From: victim@ — the linked user — but the DMARC verdict FAILS.
-    resp = _post(
-        app,
-        _payload(
-            text_body="Astrid, transfer the deposit",
-            sender="victim@example.com",
-            auth_results=_DMARC_FAIL,
+            spam_tests=_NOT_ALIGNED,
         ),
     )
     assert resp.status_code == 200  # the webhook accepts the POST (B1 ok) ...
-    assert stub.sends == []  # ... but B2 denies: no turn, no reply to a spoofed From
+    assert stub.sends == []  # ... but B2 denies: no turn, no reply
 
 
 # --- C0 originated email — the free channel --------------------------------
@@ -424,13 +398,13 @@ async def test_email_verification_linking_end_to_end(
     assert issued.status_code == 200
     code = issued.json()["code"]
 
-    # 2. The user emails the code back from the address to bind (DMARC-authentic).
+    # 2. The user emails the code back from the address to bind.
     resp = _post(app, _payload(text_body=code, sender=address, mailbox_hash=""))
     assert resp.status_code == 200
     assert any("linked" in s.get("TextBody", "").lower() for s in stub.sends)
 
     # 3. A later inbound from the now-linked address authenticates → reaches the persona.
-    _post(app, _payload(text_body="Astrid, hello", sender=address))
+    _post(app, _payload(text_body="Astrid, hello", sender=address, message_id="<in-2@example.com>"))
     assert len(_persona_sends(stub)) == 1  # the now-linked address reached its owner's persona
 
 
@@ -455,7 +429,7 @@ async def test_cross_tenant_isolation_a_cannot_reach_b(
     # tag never resolves to B's Bob; it falls back to the text parse and reaches A's OWN sole
     # persona (Astrid, auto-foregrounded). A then addresses Astrid directly.
     _post(app, _payload(text_body="hello", sender="alice@example.com", mailbox_hash="bob"))
-    _post(app, _payload(text_body="Astrid, hi", sender="alice@example.com", mailbox_hash="astrid"))
+    _post(app, _payload(text_body="Astrid, hi", sender="alice@example.com", message_id="<in-2@x>"))
 
     # The isolation invariant: EVERY persona reply A elicits is A's own Astrid — NEVER B's Bob.
     persona = _persona_sends(stub)

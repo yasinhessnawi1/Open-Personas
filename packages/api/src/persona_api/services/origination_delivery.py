@@ -43,7 +43,7 @@ from persona.logging import get_logger
 from sqlalchemy import select
 
 from persona_api.db.engine import rls_connection
-from persona_api.db.models import connector_conversations
+from persona_api.db.models import connector_conversations, connector_identities
 from persona_api.services.delivery_router import HOME_CHANNEL, DeliveryRouter
 from persona_api.services.web_deliverer import WebAppDeliverer
 
@@ -170,13 +170,17 @@ class ChannelDeliverers:
 
 
 def _connector_platform_of(rls_engine: Engine, conversation_id: str) -> str | None:
-    """The connector platform a conversation lives on, or ``None`` for a web conversation.
+    """The connector platform that may get a message for this conversation, else ``None``.
 
-    Mirrors ``ConversationStateStore.resolve_channel`` EXACTLY, including the absence of
-    a status filter: the router's decision and the deliverer's own lookup must never
-    disagree about which conversation is on which platform, and the cheapest way to
-    guarantee that is the same predicate over the same row. ``UNIQUE(conversation_id)``
-    makes it a single-row read.
+    ``None`` is the web app: for a web conversation, and for one on a platform its owner has
+    disconnected (R9-416). The conversation's own row names the platform, whatever that row's
+    status, exactly as ``ConversationStateStore.resolve_channel`` reads it, so the router and
+    the deliverer never disagree about which conversation is on which platform. On top of that
+    the owner must have an active link there; the row outlives a disconnect, and connecting
+    again makes it count again. Both facts are read in one statement.
+
+    An owner with two accounts on one platform keeps the chats of both until the last link is
+    gone: a conversation does not record which account it belongs to.
 
     Owner-scoped by RLS through the caller's already-bound owner scope, so another
     owner's conversation id matches nothing (fail-closed, no cross-tenant leak).
@@ -187,7 +191,14 @@ def _connector_platform_of(rls_engine: Engine, conversation_id: str) -> str | No
         with rls_engine.begin() as conn:
             platform = conn.execute(
                 select(connector_conversations.c.platform).where(
-                    connector_conversations.c.conversation_id == conversation_id
+                    connector_conversations.c.conversation_id == conversation_id,
+                    select(connector_identities.c.id)
+                    .where(
+                        connector_identities.c.owner_id == connector_conversations.c.owner_id,
+                        connector_identities.c.platform == connector_conversations.c.platform,
+                        connector_identities.c.status == "active",
+                    )
+                    .exists(),
                 )
             ).scalar()
     except Exception as exc:  # noqa: BLE001 - routing must not break an originated message

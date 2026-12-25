@@ -7,8 +7,8 @@ unit tests (no Postgres). They verify:
 * the happy path persists one square avatar (bytes zeroed, workspace_path
   set) and emits one ``outcome=ok`` audit tagged ``credits_charged=0`` /
   ``system_initiated=true`` (D-29-2 zero-cost system event);
-* the **hard-line categorical filter** runs explicitly (D-29-1 defense-in-
-  depth backstop — the service path does not otherwise run it): an
+* the **hard-line categorical filter** runs on the crafted prompt (D-29-1
+  defense-in-depth backstop): an
   adversarial prompt raises ``ContentRejectedError(reason=hard_line)``,
   emits a hash-only audit, and persists NO bytes (the prompt is never
   written, only its sha256);

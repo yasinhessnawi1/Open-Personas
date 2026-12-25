@@ -8,22 +8,24 @@ generic-discovery seam (T7) — this engine is the same either way.
 Security floors baked in (R8-D-6): PKCE S256 on the exchange, the fixed
 pre-registered redirect URI (never from the form), the ``resource`` param (RFC 8707)
 when the AS is MCP-native, and generic fail-closed errors that NEVER carry a token,
-code, verifier, or client secret. The token HTTP calls are the OAuth back channel —
-a trusted-constant provider endpoint (HTTPS-asserted), not a user-supplied URL, so
-they use a plain client (the SSRF-pinned client is for BYO MCP URLs, not this).
+code, verifier, or client secret. The token HTTP calls are the OAuth back channel and
+go out like every request of a sign-in (:mod:`persona_api.mcp.oauth.wire`), because the
+token address of an MCP-native server comes from that server's own description.
 """
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode
 
-import httpx
-
 from persona_api.errors import MCPOAuthError, MCPOAuthUnavailableError
+from persona_api.mcp.oauth.wire import ask
 
 if TYPE_CHECKING:
+    import httpx
+
     from persona_api.mcp.oauth.providers import OAuthProvider
 
 __all__ = [
@@ -161,21 +163,9 @@ async def _post_token(
         MCPOAuthError: the request was refused, or the answer cannot be read.
     """
     _assert_https(token_url)
-    try:
-        resp = await http_client.post(
-            token_url,
-            data=data,
-            headers={"Accept": "application/json"},
-        )
-    except httpx.HTTPError as exc:
-        # Type only — the exception text could echo the URL/params; keep it off the wire.
-        raise MCPOAuthUnavailableError(
-            "token endpoint unreachable", context={"reason": "transport_error"}
-        ) from exc
-    except Exception as exc:  # noqa: BLE001 - anything else is a fail-closed oauth error
-        raise MCPOAuthError(
-            "token request failed", context={"reason": "token_request_failed"}
-        ) from exc
+    resp = await ask(
+        http_client, "POST", token_url, headers={"Accept": "application/json"}, data=data
+    )
     if is_unavailable(resp.status_code):
         raise MCPOAuthUnavailableError(
             "token endpoint unavailable", context={"reason": "token_server_unavailable"}
@@ -183,7 +173,7 @@ async def _post_token(
     if resp.status_code >= 400:
         raise MCPOAuthError("token exchange rejected", context={"reason": "token_http_error"})
     try:
-        payload = resp.json()
+        payload = json.loads(resp.body)
     except ValueError as exc:
         raise MCPOAuthError(
             "token response malformed", context={"reason": "bad_token_body"}

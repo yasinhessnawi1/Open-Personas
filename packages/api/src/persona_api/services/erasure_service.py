@@ -99,8 +99,9 @@ PERSONA_ERASE_JOB_TYPE = "persona_erase"
 # A row delete that keeps finding new conversations under its lock gives up after this many.
 _ROW_ATTEMPTS = 3
 
-# ``audit_log`` metadata keys that hold what a person said rather than ids and outcomes.
-AUDIT_CONTENT_KEYS = frozenset({"verbatim_ask", "workspace_path"})
+# ``audit_log`` metadata keys that hold what a person said rather than ids and outcomes. The
+# last two are what a refused image request leaves: about the person's words, so they go too.
+AUDIT_CONTENT_KEYS = frozenset({"verbatim_ask", "workspace_path", "category", "prompt_sha256"})
 
 
 @dataclass(frozen=True)

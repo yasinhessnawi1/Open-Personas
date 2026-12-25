@@ -4,11 +4,11 @@ Connects to an MCP server using the current spec-mandated transport
 (``mcp.client.streamable_http``); the legacy HTTP+SSE transport
 (``mcp.client.sse``) is NOT used (research §3.3–§3.4).
 
-Lifecycle is managed via :class:`contextlib.AsyncExitStack` so callers
-can write ordinary procedural code: ``await client.connect()`` then
-``get_tools()`` then eventually ``await client.disconnect()``. This avoids
-forcing every caller into nested ``async with`` blocks (the SDK requires
-context-manager wrapping for its transports).
+Callers write ordinary procedural code: ``await client.connect()`` then
+``get_tools()`` then eventually ``await client.disconnect()``, each from whatever
+task they are in. The connection itself lives in a task of its own
+(:mod:`persona.tools.mcp.connection`), so what a server does never reaches the
+tasks that use it (R9-408).
 
 Graceful degradation per D-03-20:
 - ``connect(strict=True)`` (default) raises :class:`MCPServerUnavailableError`
@@ -25,19 +25,19 @@ disconnect / server_unavailable lifecycle events emit audit lines.
 from __future__ import annotations
 
 import asyncio
-from contextlib import AsyncExitStack
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from persona.errors import MCPServerUnavailableError
+from persona.errors import MCPConnectionError, MCPServerUnavailableError
 from persona.logging import get_logger
 from persona.tools.audit import ToolAuditEvent
 from persona.tools.mcp.adapter import MCPToolAdapter
+from persona.tools.mcp.connection import DISCONNECTED, MCPConnection
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable
 
-    from mcp import ClientSession
+    from mcp.types import CallToolResult
 
     from persona.tools.audit import ToolAuditLogger
     from persona.tools.protocol import AsyncTool
@@ -47,43 +47,15 @@ if TYPE_CHECKING:
     # ``None`` to fail closed). Persona-core stays api-agnostic — it only holds the hook.
     ReauthCallback = Callable[[], Awaitable[dict[str, str] | None]]
 
-__all__ = ["MCPClient", "load_mcp_clients"]
+__all__ = ["MCPClient", "disconnect_all", "load_mcp_clients"]
 
 _logger = get_logger("tools.mcp.client")
 
 
-def _first_non_cancelled_leaf(exc: BaseException) -> BaseException | None:
-    """Find the real cause behind an anyio task-group teardown, if any.
-
-    ``mcp.client.streamable_http`` opens its transport inside an
-    ``anyio.create_task_group()``. When the HTTP connect fails (refused/dropped
-    TCP, DNS failure, ...), anyio cancels the task group's host task too — the
-    exception observed at our ``await`` point is a **bare**
-    :class:`asyncio.CancelledError` (R9-042), not the real error. Draining the
-    exit stack (closing the still-open transport context) re-raises the task
-    group's pending child-task exception, wrapped in a
-    ``BaseExceptionGroup``/``ExceptionGroup``.
-
-    Recurses into (possibly nested) exception groups and returns the first
-    leaf that is NOT itself a ``CancelledError`` — i.e. the genuine failure.
-    Returns ``None`` when every leaf is a ``CancelledError``, meaning there is
-    no distinguishable failure underneath: the cancellation is real (e.g. our
-    task was cancelled from outside — shutdown, a caller's timeout on
-    ``connect()`` itself) and must propagate, never be swallowed.
-    """
-    if isinstance(exc, BaseExceptionGroup):
-        for sub in exc.exceptions:
-            leaf = _first_non_cancelled_leaf(sub)
-            if leaf is not None:
-                return leaf
-        return None
-    if isinstance(exc, asyncio.CancelledError):
-        return None
-    return exc
-
-
 class MCPClient:
-    """Long-lived MCP client over Streamable HTTP.
+    """MCP client over Streamable HTTP, for one turn, run, step or voice call.
+
+    Whoever connects it disconnects it when that work ends; nothing is kept for the next one.
 
     Args:
         server_name: Identifier (the key in ``PERSONA_MCP_SERVERS`` config);
@@ -128,12 +100,13 @@ class MCPClient:
         # a single reauth per connection lifetime (``_reauthed_once``) — never a loop.
         self._reauth = reauth
         self._reauthed_once = False
-        self._reauth_lock = asyncio.Lock()
+        self._reopen_lock = asyncio.Lock()
 
-        self._exit_stack: AsyncExitStack | None = None
-        self._session: ClientSession | None = None  # mcp.ClientSession when connected
+        self._session: MCPConnection | None = None  # the current connection, open or lost
         self._tools: list[AsyncTool] = []
         self._connected = False
+        #: No new connection may be opened: the client was closed, or its sign-in ran out.
+        self._closed = False
 
     @property
     def server_name(self) -> str:
@@ -141,7 +114,7 @@ class MCPClient:
 
     @property
     def is_connected(self) -> bool:
-        return self._connected
+        return self._connected and self._session is not None and self._session.is_open
 
     async def connect(self, *, strict: bool = True) -> None:
         """Open the transport, initialize the session, discover tools.
@@ -155,11 +128,9 @@ class MCPClient:
             MCPServerUnavailableError: when ``strict=True`` and the
                 server cannot be reached.
         """
-        # Import locally so unit tests can patch `mcp.client.streamable_http`
-        # without forcing every import of this module to materialise the SDK.
+        self._closed = False
         try:
-            from mcp import ClientSession
-            from mcp.client.streamable_http import streamablehttp_client
+            connection = await self._open()
         except ImportError as e:
             self._emit_audit(action="server_unavailable", error=type(e).__name__)
             if strict:
@@ -177,41 +148,22 @@ class MCPClient:
                 server=self._server_name,
             )
             return
-
-        stack = AsyncExitStack()
-        try:
-            session, tools_result = await self._open_session(
-                stack, streamablehttp_client, ClientSession
-            )
-        except asyncio.CancelledError:
-            # R9-042: a refused/dropped connection through streamablehttp_client
-            # surfaces here as a BARE CancelledError (anyio task-group teardown),
-            # NOT the real error — see _first_non_cancelled_leaf. Draining the
-            # exit stack retrieves the real cause, if any; only THAT degrades.
-            # A clean drain (or one that itself only cancels) means our task was
-            # genuinely cancelled from outside — re-raise, never swallow it.
-            real_error = await self._drain_after_cancelled_connect(stack)
-            if real_error is None:
-                raise
-            await self._fail_connect(real_error, strict=strict)
-            return
-        except Exception as e:  # noqa: BLE001 — wrap into domain exception
-            await stack.aclose()
-            await self._fail_connect(e, strict=strict)
+        except Exception as e:  # noqa: BLE001 - wrap into domain exception
+            self._fail_connect(e, strict=strict)
             return
 
-        self._exit_stack = stack
-        self._session = session
         self._tools = [
             MCPToolAdapter(
                 server_name=self._server_name,
-                session=session,
+                # The client, not the connection: a call made after a lost connection or a
+                # renewed sign-in goes to the new one.
+                session=self,
                 tool_def=t,
                 # Spec R8 (R8-D-5): a mid-session 401 triggers a single transparent
                 # reauth+reconnect; None when no reauth callback was supplied.
                 on_auth_error=self._reauth_and_reconnect if self._reauth is not None else None,
             )
-            for t in tools_result.tools
+            for t in connection.tools
         ]
         self._connected = True
         _logger.info(
@@ -222,34 +174,11 @@ class MCPClient:
         )
         self._emit_audit(action="connect")
 
-    async def _drain_after_cancelled_connect(self, stack: AsyncExitStack) -> BaseException | None:
-        """Close the partially-opened exit stack to classify a caught CancelledError.
-
-        Called from :meth:`connect` right after catching a bare
-        :class:`asyncio.CancelledError` from :meth:`_open_session` (R9-042).
-        Closing the still-open transport context drains the anyio task group;
-        if the connect failed for a real reason (refused/dropped TCP, DNS
-        failure, ...), that reason surfaces here — return it so the caller can
-        degrade/fail on it. If closing is clean, or itself only raises another
-        CancelledError, there is nothing but cancellation underneath: the
-        caller's task was genuinely cancelled from outside — return ``None``
-        so :meth:`connect` re-raises instead of swallowing it.
-        """
-        try:
-            await stack.aclose()
-        except asyncio.CancelledError:
-            return None
-        except BaseException as close_exc:  # noqa: BLE001 — classified by the caller
-            return _first_non_cancelled_leaf(close_exc)
-        return None
-
-    async def _fail_connect(self, error: BaseException, *, strict: bool) -> None:
+    def _fail_connect(self, error: BaseException, *, strict: bool) -> None:
         """Shared strict/non-strict handling for a failed connect, any real cause.
 
-        ``strict=True`` raises :class:`MCPServerUnavailableError` (unchanged
-        contract). ``strict=False`` logs a WARNING + audits + leaves the client
-        not-connected (``get_tools()`` stays ``[]``) — the graceful-degrade path
-        R9-042 restores for the CancelledError failure shape.
+        ``strict=True`` raises :class:`MCPServerUnavailableError`. ``strict=False`` logs a
+        WARNING + audits + leaves the client not-connected (``get_tools()`` stays ``[]``).
         """
         self._emit_audit(action="server_unavailable", error=type(error).__name__)
         if strict:
@@ -275,37 +204,70 @@ class MCPClient:
             error=type(error).__name__,
         )
 
-    async def _open_session(
-        self,
-        stack: AsyncExitStack,
-        streamablehttp_client: Any,  # noqa: ANN401 — the SDK transport fn (patched in tests)
-        client_session: Any,  # noqa: ANN401 — the SDK ClientSession class (patched in tests)
-    ) -> tuple[ClientSession, Any]:
-        """Open the transport + session with the CURRENT headers; return (session, tools).
+    async def _open(self) -> MCPConnection:
+        """Open a connection with the CURRENT headers and make it the client's own.
 
-        Shared by :meth:`connect` and :meth:`_reopen` so the SSRF-pinned / header
-        wiring (D-30-4) is identical on the first connect and on a reconnect-on-401.
+        The one place that opens one, so the SSRF-pinned / header wiring (D-30-4) is
+        identical on the first connect and on every later one. A connection that is
+        still there is closed first, which also ends the calls that still run in it. Today a
+        client's calls come one after another; run them side by side only with that in mind.
+
+        Raises:
+            ImportError: The SDK is not installed.
+            Exception: What kept the connection from opening (see
+                :meth:`MCPConnection.open`).
         """
+        # Import locally so unit tests can patch `mcp.client.streamable_http`
+        # without forcing every import of this module to materialise the SDK.
+        from mcp import ClientSession
+        from mcp.client.streamable_http import streamablehttp_client
+        from mcp.shared._httpx_utils import create_mcp_http_client
+
+        old, self._session = self._session, None
+        if old is not None:
+            await old.close()
+        connection = MCPConnection(self._server_name)
         # Spec 30 (D-30-4): bring-your-own servers connect through the SSRF-pinned httpx
         # client so the untrusted user URL is resolve-then-pinned + re-validated on every
         # request. Built-in / operator servers (loopback, trusted) use the SDK default.
-        # Build kwargs conditionally so the trusted path keeps the exact
-        # ``streamablehttp_client(url)`` call shape (no headers, no factory) it had pre-30.
-        connect_kwargs: dict[str, object] = {}
-        if self._headers is not None:
-            connect_kwargs["headers"] = self._headers
+        make_client = create_mcp_http_client
         if self._enforce_ssrf:
             from persona.tools.mcp.ssrf import pinned_httpx_client_factory
 
-            connect_kwargs["httpx_client_factory"] = pinned_httpx_client_factory
-        transport_ctx = streamablehttp_client(self._server_url, **connect_kwargs)
-        read, write, _get_session_id = await stack.enter_async_context(transport_ctx)
-        session = await stack.enter_async_context(client_session(read, write))
-        await session.initialize()
-        tools_result = await session.list_tools()
-        return session, tools_result
+            make_client = pinned_httpx_client_factory
+        connect_kwargs: dict[str, Any] = {"httpx_client_factory": connection.watch(make_client)}
+        if self._headers is not None:
+            connect_kwargs["headers"] = self._headers
+        await connection.open(
+            streamablehttp_client(self._server_url, **connect_kwargs), ClientSession
+        )
+        if self._closed:
+            # Closed while this connection was being opened (another task's call reopened it).
+            await connection.close()
+            raise MCPConnectionError(DISCONNECTED)
+        self._session = connection
+        return connection
 
-    async def _reauth_and_reconnect(self) -> ClientSession | None:
+    async def call_tool(self, name: str, *, arguments: dict[str, Any]) -> CallToolResult:
+        """Call one of the server's tools (what the tools of :meth:`get_tools` do).
+
+        When an earlier call ended the connection, a new one is opened first: a server that
+        was busy or restarting for a moment is not gone for the rest of a long run or a voice
+        call. The call that failed is never sent again, because it may have done its work.
+
+        Raises:
+            Exception: What went wrong with this call or with the connection.
+        """
+        async with self._reopen_lock:
+            session = self._session
+            if session is None or not session.is_open:
+                if self._closed:
+                    raise MCPConnectionError(DISCONNECTED)
+                session = await self._open()
+                _logger.info("mcp reconnected", server=self._server_name)
+        return await session.call_tool(name, arguments=arguments)
+
+    async def _reauth_and_reconnect(self) -> MCPConnection | None:
         """Reconnect-on-401 (R8-D-5): refresh the token + rebuild the transport ONCE.
 
         Called by an adapter when a request 401s mid-session. Fail-closed backstop:
@@ -316,7 +278,7 @@ class MCPClient:
         """
         if self._reauth is None:
             return None
-        async with self._reauth_lock:
+        async with self._reopen_lock:
             # Another adapter may have already reauthed under the lock — reuse its result.
             if self._reauthed_once:
                 return self._session if self._connected else None
@@ -326,68 +288,29 @@ class MCPClient:
                 _logger.warning(
                     "mcp reauth declined; server not reconnected", server=self._server_name
                 )
+                self._closed = True
                 return None
             self._headers = new_headers
             return await self._reopen()
 
-    async def _reopen(self) -> ClientSession | None:
-        """Tear down the current transport and reopen it with the refreshed headers.
+    async def _reopen(self) -> MCPConnection | None:
+        """Open a new connection with the current headers, in place of the old one.
 
-        Shares R9-042's unguarded-connect shape with :meth:`connect` — a
-        refused/dropped reconnect target (e.g. an OAuth MCP server whose
-        endpoint drops mid-session) surfaces here the same way: a BARE
-        :class:`asyncio.CancelledError` from anyio task-group teardown, not
-        the real error (R9-049). Mirrors :meth:`connect`'s classify-then-
-        degrade handling via :meth:`_drain_after_cancelled_connect` /
-        :func:`_first_non_cancelled_leaf` instead of inventing a new shape.
+        Returns ``None`` when that fails, and the client stays not-connected; a real cancel
+        of the caller goes on.
         """
-        try:
-            from mcp import ClientSession
-            from mcp.client.streamable_http import streamablehttp_client
-        except ImportError:  # pragma: no cover — SDK absent (unit path patches these)
+        if self._closed:
             return None
-        old_stack = self._exit_stack
-        if old_stack is not None:
-            try:
-                await old_stack.aclose()
-            except Exception as e:  # noqa: BLE001 — teardown must not raise
-                _logger.warning(
-                    "mcp reopen close raised", server=self._server_name, error=type(e).__name__
-                )
-        stack = AsyncExitStack()
         try:
-            session, _tools = await self._open_session(stack, streamablehttp_client, ClientSession)
-        except asyncio.CancelledError:
-            # R9-049 (mirrors R9-042): drain the exit stack to classify. A real
-            # failure underneath degrades fail-closed, same as the Exception
-            # branch below; a clean drain means genuine external
-            # cancellation — re-raise, never swallow it.
-            real_error = await self._drain_after_cancelled_connect(stack)
-            if real_error is None:
-                raise
-            self._exit_stack = None
-            self._session = None
-            self._connected = False
-            _logger.warning(
-                "mcp reconnect failed",
-                server=self._server_name,
-                error=type(real_error).__name__,
-            )
-            return None
-        except Exception as e:  # noqa: BLE001 — a failed reconnect is fail-closed
-            await stack.aclose()
-            self._exit_stack = None
-            self._session = None
-            self._connected = False
+            connection = await self._open()
+        except Exception as e:  # noqa: BLE001 - a failed reconnect is fail-closed
             _logger.warning(
                 "mcp reconnect failed", server=self._server_name, error=type(e).__name__
             )
             return None
-        self._exit_stack = stack
-        self._session = session
         self._connected = True
-        _logger.info("mcp reconnected after 401", server=self._server_name)
-        return session
+        _logger.info("mcp reconnected", server=self._server_name)
+        return connection
 
     def get_tools(self) -> list[AsyncTool]:
         """Return adapter-wrapped tools discovered at connect time.
@@ -400,25 +323,19 @@ class MCPClient:
     async def disconnect(self, *, reason: str = "user_close") -> None:
         """Close the MCP session and underlying transport.
 
-        Safe to call multiple times; second call is a no-op.
+        Takes a few seconds at most, whatever the server does. Safe to call multiple
+        times; second call is a no-op.
         """
-        if self._exit_stack is not None:
-            try:
-                await self._exit_stack.aclose()
-            except Exception as e:  # noqa: BLE001 — disconnect must not raise
-                _logger.warning(
-                    "mcp disconnect raised",
-                    server=self._server_name,
-                    error=type(e).__name__,
-                )
-            self._exit_stack = None
-        self._session = None
+        self._closed = True
         self._tools = []
-        was_connected = self._connected
-        self._connected = False
-        if was_connected:
-            _logger.info("mcp disconnected", server=self._server_name, reason=reason)
-            self._emit_audit(action="disconnect", reason=reason)
+        was_connected, self._connected = self._connected, False
+        try:
+            if self._session is not None:
+                await self._session.close()
+        finally:
+            if was_connected:
+                _logger.info("mcp disconnected", server=self._server_name, reason=reason)
+                self._emit_audit(action="disconnect", reason=reason)
 
     def _emit_audit(
         self,
@@ -480,19 +397,41 @@ async def load_mcp_clients(
 
     Returns:
         One :class:`MCPClient` per entry. Disconnected clients are still
-        returned so the caller can ``await client.disconnect()`` on each.
+        returned so the caller can ``await client.disconnect()`` on each. When this
+        raises instead, the connections opened so far are closed.
     """
     clients: list[MCPClient] = []
-    for server_name, url in servers.items():
-        client = MCPClient(
-            server_name=server_name,
-            server_url=url,
-            audit_logger=audit_logger,
-            persona_id=persona_id,
-        )
-        await client.connect(strict=strict)
-        clients.append(client)
+    try:
+        for server_name, url in servers.items():
+            client = MCPClient(
+                server_name=server_name,
+                server_url=url,
+                audit_logger=audit_logger,
+                persona_id=persona_id,
+            )
+            clients.append(client)
+            await client.connect(strict=strict)
+    except BaseException:
+        await disconnect_all(clients)
+        raise
     return clients
+
+
+async def disconnect_all(clients: Iterable[MCPClient]) -> None:
+    """Disconnect ``clients`` side by side, so one slow server does not hold up the others.
+
+    A failure is logged, not raised. When the caller is cancelled meanwhile, the cancel goes
+    on at once and every connection still closes.
+    """
+    closing = list(clients)
+    results = await asyncio.shield(
+        asyncio.gather(*(client.disconnect() for client in closing), return_exceptions=True)
+    )
+    for client, result in zip(closing, results, strict=True):
+        if isinstance(result, BaseException):
+            _logger.warning(
+                "mcp disconnect failed", server=client.server_name, error=type(result).__name__
+            )
 
 
 def _collect_tools(clients: Iterable[MCPClient]) -> list[AsyncTool]:

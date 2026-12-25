@@ -36,7 +36,7 @@ from persona_connectors.telegram.linking import (
     build_deep_link,
     parse_start_command,
 )
-from persona_connectors.telegram.longpoll import run_long_poll
+from persona_connectors.telegram.longpoll import ReceivedUpdates, run_long_poll
 from persona_connectors.telegram.non_text import decline_message
 from persona_connectors.telegram.render import (
     PARSE_MODE_HTML,
@@ -58,6 +58,7 @@ __all__ = [
     "InboundText",
     "NonTextKind",
     "NormalisedUpdate",
+    "ReceivedUpdates",
     "RedeemResult",
     "RedeemStatus",
     "TelegramClient",

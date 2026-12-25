@@ -93,7 +93,10 @@ class TelegramClient:
     @staticmethod
     def _parse(method: str, response: httpx.Response) -> object:
         """Parse a Bot API reply, mapping rejections to domain errors."""
-        raw = response.json()
+        try:
+            raw: object = response.json()
+        except ValueError:
+            raw = None  # an error page from something in front of the API
         if not isinstance(raw, dict):
             raise TelegramApiError(
                 "telegram returned a non-object response",

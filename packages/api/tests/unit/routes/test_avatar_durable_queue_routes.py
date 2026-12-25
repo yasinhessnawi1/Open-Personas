@@ -24,13 +24,16 @@ from typing import Any
 
 import pytest
 from fastapi import BackgroundTasks, FastAPI
+from persona.errors import CreditsExhaustedError
 from persona.imagegen import ImageGenUnavailableError, SyntheticPersonaHasNoPortraitError
 from persona.jobs import JobState
 from persona_api.config import APIConfig, Edition
+from persona_api.editions import UnlimitedCreditsPolicy
 from persona_api.errors import register_exception_handlers
 from persona_api.jobs.handlers.avatar import AVATAR_JOB_TYPE
 from persona_api.jobs.queue import JobRecord
 from persona_api.routes import personas as personas_routes
+from persona_api.services.hologram_design_service import InlineDesigns
 
 _OWNER = "u_queue"
 _PERSONA = "persona_queue"
@@ -128,6 +131,8 @@ def _request(
     inline_only: bool = False,
     generation_enabled: bool = True,
     image_backend: object | None = object(),
+    credits_policy: object | None = None,
+    image_credit_floor: int = 1,
 ) -> SimpleNamespace:
     state = SimpleNamespace(
         rls_engine=object(),
@@ -137,11 +142,14 @@ def _request(
             edition=Edition.cloud,
             avatar_inline_only=inline_only,
             avatar_generation_enabled=generation_enabled,
+            image_credit_floor=image_credit_floor,
         ),
         job_queue=job_queue,
         in_process_worker=in_process_worker,
+        inline_avatars=InlineDesigns(),
         image_backend=image_backend,
         file_storage=object(),
+        credits_policy=credits_policy,
     )
     return SimpleNamespace(app=SimpleNamespace(state=state))
 
@@ -283,6 +291,185 @@ def test_regenerate_falls_back_inline_without_a_worker(recorded_calls: list[str]
     assert queue.enqueued == []
     asyncio.run(background())
     assert recorded_calls == ["avatar"]
+
+
+# ---------------------------------------------------------------------------
+# R9-400: one picture of a persona at a time, and only one its owner can pay for.
+# ---------------------------------------------------------------------------
+
+_DOORS = pytest.mark.parametrize(
+    "worker", [None, _worker(AVATAR_JOB_TYPE)], ids=["inline", "queue"]
+)
+
+
+class _Wallet:
+    """A credits policy with ``balance`` credits; an empty one is refused, as the real one is."""
+
+    def __init__(self, balance: int) -> None:
+        self.balance = balance
+
+    def require_credits(self, *, rls_engine: object, user_id: str) -> int:
+        if self.balance <= 0:
+            raise CreditsExhaustedError(context={"balance": str(self.balance)})
+        return self.balance
+
+
+class _LedgerDown:
+    def require_credits(self, *, rls_engine: object, user_id: str) -> int:
+        raise ConnectionError("the ledger is unreachable")
+
+
+async def _press(request: SimpleNamespace, background: BackgroundTasks) -> Any:
+    return await personas_routes.regenerate_avatar(
+        _PERSONA,
+        request,  # type: ignore[arg-type]
+        background,
+        SimpleNamespace(id=_OWNER, email=None),  # type: ignore[arg-type]
+    )
+
+
+@pytest.mark.parametrize("state", [JobState.QUEUED, JobState.CLAIMED, JobState.RUNNING])
+def test_a_press_while_a_job_makes_a_picture_queues_no_second(state: JobState) -> None:
+    """It gets the answer the first press got, and needs no credits for it."""
+    queue = _FakeQueue(latest=_job(state))
+    request = _request(
+        job_queue=queue, in_process_worker=_worker(AVATAR_JOB_TYPE), credits_policy=_Wallet(0)
+    )
+    assert asyncio.run(_press(request, BackgroundTasks())).queued is True
+    assert queue.enqueued == []
+
+
+def test_a_press_while_this_process_makes_a_picture_makes_no_second(
+    recorded_calls: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = _request(job_queue=None, in_process_worker=None)
+    background = BackgroundTasks()
+    assert asyncio.run(_press(request, background)).queued is False
+    assert _get(request, monkeypatch).avatar_status == "pending"
+    assert asyncio.run(_press(request, background)).queued is False
+    asyncio.run(background())
+    assert recorded_calls == ["avatar"]
+
+    # That one is done, so a press asks for a new picture again.
+    assert _get(request, monkeypatch).avatar_status is None
+    after = BackgroundTasks()
+    asyncio.run(_press(request, after))
+    asyncio.run(after())
+    assert recorded_calls == ["avatar", "avatar"]
+
+
+def test_a_picture_that_breaks_in_this_process_leaves_room_for_the_next(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _breaks(*_a: object, **_k: object) -> None:
+        raise ConnectionError("the database went away")
+
+    monkeypatch.setattr(personas_routes, "_maybe_generate_avatar", _breaks)
+    request = _request(job_queue=None, in_process_worker=None)
+    background = BackgroundTasks()
+    asyncio.run(_press(request, background))
+    with pytest.raises(ConnectionError):
+        asyncio.run(background())
+    after = BackgroundTasks()
+    asyncio.run(_press(request, after))
+    assert len(after.tasks) == 1
+
+
+def test_a_press_while_a_new_personas_picture_is_on_its_way_makes_no_second(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The picture of a create in this process counts from before the voice pick to its end."""
+    request = _request(job_queue=None, in_process_worker=None)
+    started_meanwhile: list[int] = []
+
+    async def _pressed_meanwhile(*_a: object, **_k: object) -> None:
+        background = BackgroundTasks()
+        await _press(request, background)
+        started_meanwhile.append(len(background.tasks))
+
+    monkeypatch.setattr(
+        personas_routes.voice_assignment_service, "maybe_assign_voice", _pressed_meanwhile
+    )
+    monkeypatch.setattr(personas_routes, "_maybe_generate_avatar", _pressed_meanwhile)
+    _, background = _create(request)
+    asyncio.run(background())
+    assert started_meanwhile == [0, 0]
+
+    after = BackgroundTasks()
+    asyncio.run(_press(request, after))
+    assert len(after.tasks) == 1
+
+
+@_DOORS
+@pytest.mark.parametrize(
+    ("provider", "model", "floor", "price"),
+    [
+        # No price before the call: the minimum an image costs.
+        ("fake", "fake-1", 7, 7),
+        # The hosted service's model at its markup: what chat holds for the same image.
+        ("openrouter", "openai/gpt-image-2", 1, 11),
+    ],
+)
+def test_a_press_the_owner_cannot_pay_for_is_refused_before_anything_starts(
+    monkeypatch: pytest.MonkeyPatch,
+    worker: SimpleNamespace | None,
+    provider: str,
+    model: str,
+    floor: int,
+    price: int,
+) -> None:
+    monkeypatch.setenv("PERSONA_CREDIT_MARKUP", "2.0")
+    queue, wallet = _FakeQueue(), _Wallet(price - 1)
+    request = _request(
+        job_queue=queue,
+        in_process_worker=worker,
+        image_backend=SimpleNamespace(provider_name=provider, model_name=model),
+        credits_policy=wallet,
+        image_credit_floor=floor,
+    )
+    background = BackgroundTasks()
+    with pytest.raises(CreditsExhaustedError):  # the 402 a chat turn gets
+        asyncio.run(_press(request, background))
+    assert (queue.enqueued, background.tasks) == ([], [])
+
+    # The refusal left nothing behind: with the credits there, the next press starts one.
+    wallet.balance = price
+    asyncio.run(_press(request, background))
+    assert len(queue.enqueued) + len(background.tasks) == 1
+
+
+@_DOORS
+def test_community_is_never_refused_a_picture(worker: SimpleNamespace | None) -> None:
+    queue, background = _FakeQueue(), BackgroundTasks()
+    request = _request(
+        job_queue=queue,
+        in_process_worker=worker,
+        image_backend=SimpleNamespace(provider_name="fake", model_name="fake-1"),
+        credits_policy=UnlimitedCreditsPolicy(),
+    )
+    asyncio.run(_press(request, background))
+    assert len(queue.enqueued) + len(background.tasks) == 1
+
+
+@_DOORS
+@pytest.mark.parametrize("policy", [_Wallet(0), _LedgerDown()], ids=["no credits", "ledger down"])
+def test_a_persona_is_made_without_the_picture_its_owner_cannot_pay_for(
+    recorded_calls: list[str], worker: SimpleNamespace | None, policy: object
+) -> None:
+    """The persona exists by then, so its create never fails over the picture."""
+    queue = _FakeQueue()
+    detail, background = _create(
+        _request(
+            job_queue=queue,
+            in_process_worker=worker,
+            image_backend=SimpleNamespace(provider_name="fake", model_name="fake-1"),
+            credits_policy=policy,
+        )
+    )
+    assert (detail.id, detail.avatar_status) == (_PERSONA, None)
+    assert queue.enqueued == []
+    asyncio.run(background())
+    assert recorded_calls == ["voice"]
 
 
 # ---------------------------------------------------------------------------

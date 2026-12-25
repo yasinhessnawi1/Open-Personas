@@ -49,6 +49,7 @@ from persona_api.jobs.queue import upkeep_queue
 from persona_api.services import conversation_memory_forget as memory_forget
 from persona_api.services import document_service, image_service
 from persona_api.services import forget_conversation_graph as forget_graph
+from persona_api.services.closing import close_quietly
 from persona_api.services.message_metadata import metadata_from_channel
 from persona_api.services.synthesis_marker_cleanup import delete_conversation_markers
 
@@ -813,6 +814,7 @@ async def start_chat_turn(
             "try again.",
             context={"user_id": owner_id, "retry_after_s": "5"},
         )
+    loop: ConversationLoop | None = None
     try:
         with rls_engine.begin() as conn:
             conversation = _load_conversation(conn, conversation_id, without=replaces)
@@ -963,8 +965,12 @@ async def start_chat_turn(
         # Any failure BEFORE the worker took ownership (load / resolve / build /
         # open_turn / a one-active re-check in ``registry.start``) → release the slot
         # here so a failed setup never leaks it (the worker's ``finally`` only runs
-        # once the turn is handed off). On success the worker owns the release.
-        release_long_op(rls_engine=rls_engine, user_id=owner_id, op_id=op_token)
+        # once the turn is handed off). On success the worker owns the release, and the
+        # closing of the loop's connections (R9-408).
+        try:
+            release_long_op(rls_engine=rls_engine, user_id=owner_id, op_id=op_token)
+        finally:
+            await close_quietly(loop)
         raise
     return handle
 

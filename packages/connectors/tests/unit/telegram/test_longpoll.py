@@ -1,7 +1,7 @@
 """run_long_poll — the dev inbound transport (Spec C2 T7, D-C2-1).
 
 Offline: a fake client serves canned batches; the loop must advance the offset
-(ack), dispatch every update to on_update, and stop on should_continue.
+(ack), put every update into the queue of its chat, and stop on should_continue.
 
 R9-065 additions: a failing ``get_updates`` must be caught + logged (WARNING) and
 the loop must continue (never propagate, never kill the service); a normal
@@ -15,10 +15,37 @@ from typing import TYPE_CHECKING
 
 import pytest
 from loguru import logger as _loguru_logger
+from persona_connectors.domain.chat_queue import ChatQueue
+from persona_connectors.domain.system_replies import RESTARTED_MESSAGE
+from persona_connectors.errors import TelegramApiError
+from persona_connectors.telegram import longpoll
 from persona_connectors.telegram.longpoll import run_long_poll
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Awaitable, Callable, Iterator
+
+
+class _Flow:
+    """The inbound flow as a queue sees it: every update is answered in the chat it names."""
+
+    def __init__(self, handle: Callable[[dict[str, object]], Awaitable[None]]) -> None:
+        self._handle = handle
+        self.told: list[tuple[str, str]] = []
+
+    def chat_of(self, update: dict[str, object]) -> str:
+        return str(update.get("chat", "one chat"))
+
+    async def handle(self, update: dict[str, object]) -> None:
+        await self._handle(update)
+
+    async def tell(self, update: dict[str, object], text: str) -> None:
+        self.told.append((self.chat_of(update), text))
+
+
+def _queue(
+    handle: Callable[[dict[str, object]], Awaitable[None]],
+) -> ChatQueue[dict[str, object]]:
+    return ChatQueue(_Flow(handle), platform="telegram", grace_seconds=0)
 
 
 @pytest.fixture
@@ -59,7 +86,7 @@ class _FakeClient:
 
 @pytest.mark.asyncio
 async def test_dispatches_updates_and_advances_offset() -> None:
-    """Each update reaches on_update; offset advances to last_update_id + 1 (ack)."""
+    """Each update reaches the flow; offset advances to last_update_id + 1 (ack)."""
     client = _FakeClient(
         [
             [
@@ -79,7 +106,7 @@ async def test_dispatches_updates_and_advances_offset() -> None:
         calls["n"] += 1
         return calls["n"] <= 2  # two polling iterations, then stop
 
-    await run_long_poll(client=client, on_update=on_update, should_continue=should_continue)  # type: ignore[arg-type]
+    await run_long_poll(client=client, queue=_queue(on_update), should_continue=should_continue)  # type: ignore[arg-type]
 
     assert [u["update_id"] for u in seen] == [10, 11, 12]
     # First poll starts with no offset; second poll acks past update 11.
@@ -94,7 +121,7 @@ async def test_stops_immediately_when_should_continue_is_false() -> None:
     async def on_update(update: dict[str, object]) -> None:
         seen.append(update)
 
-    await run_long_poll(client=client, on_update=on_update, should_continue=lambda: False)  # type: ignore[arg-type]
+    await run_long_poll(client=client, queue=_queue(on_update), should_continue=lambda: False)  # type: ignore[arg-type]
     assert seen == []
     assert client.offsets_seen == []
 
@@ -158,7 +185,7 @@ async def test_get_updates_failure_is_caught_logged_and_the_loop_continues(
 
     await run_long_poll(
         client=client,  # type: ignore[arg-type]
-        on_update=on_update,
+        queue=_queue(on_update),
         should_continue=should_continue,
         error_backoff_seconds=0,  # no real delay in tests
     )
@@ -181,7 +208,7 @@ async def test_cancelled_error_from_get_updates_propagates() -> None:
     with pytest.raises(asyncio.CancelledError):
         await run_long_poll(
             client=_CancellingClient(),  # type: ignore[arg-type]
-            on_update=on_update,
+            queue=_queue(on_update),
             error_backoff_seconds=0,
         )
 
@@ -223,7 +250,7 @@ async def _poll(client: object, *, iterations: int) -> None:
 
     await run_long_poll(
         client=client,  # type: ignore[arg-type]
-        on_update=lambda _u: asyncio.sleep(0),
+        queue=_queue(lambda _u: asyncio.sleep(0)),
         should_continue=should_continue,
         error_backoff_seconds=0.0,
     )
@@ -276,3 +303,272 @@ async def test_the_conflict_run_resets_once_polling_recovers(
 
     assert loguru_error_capture == []
     assert client.calls > 4, "the loop must keep polling after the conflicts clear"
+
+
+# --- R9-409: a fault while one update is handled stays with that update ---
+
+
+def _stop_after(polls: int) -> object:
+    """A ``should_continue`` that allows ``polls`` polling iterations."""
+    left = {"n": polls}
+
+    def should_continue() -> bool:
+        left["n"] -= 1
+        return left["n"] >= 0
+
+    return should_continue
+
+
+@pytest.mark.asyncio
+async def test_an_error_in_one_update_does_not_stop_the_next_one(
+    loguru_warning_capture: list[str],
+) -> None:
+    """The second update of the batch is handled, the loop keeps polling, and the next poll
+    confirms both: the update that failed counts as received and is not asked for again."""
+    client = _FakeClient(
+        [
+            [
+                {"update_id": 20, "message": {"text": "my private words"}},
+                {"update_id": 21, "message": {"text": "b"}},
+            ],
+            [{"update_id": 22, "message": {"text": "c"}}],
+        ]
+    )
+    handled: list[object] = []
+
+    async def on_update(update: dict[str, object]) -> None:
+        if update["update_id"] == 20:
+            raise TelegramApiError(
+                "telegram API error: my private words",
+                context={"method": "sendMessage", "error_code": "403"},
+            )
+        handled.append(update["update_id"])
+
+    await run_long_poll(
+        client=client,  # type: ignore[arg-type]
+        queue=_queue(on_update),
+        should_continue=_stop_after(3),  # type: ignore[arg-type]
+    )
+
+    assert handled == [21, 22]
+    assert client.offsets_seen == [None, 22, 23]
+    # Said once, with the update's id and the error's class and code, and none of its text.
+    said = [line for line in loguru_warning_capture if "TelegramApiError" in line]
+    assert len(said) == 1, loguru_warning_capture
+    assert "20" in said[0]
+    assert "error_code=403" in said[0]
+    assert "my private words" not in "".join(loguru_warning_capture)
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_while_an_update_is_handled_still_ends_the_loop() -> None:
+    """The guard is for faults. A shutdown that arrives in the middle of a message must pass."""
+    started = asyncio.Event()
+
+    async def on_update(update: dict[str, object]) -> None:  # noqa: ARG001 - the loop's signature
+        started.set()
+        await asyncio.Event().wait()
+
+    task = asyncio.create_task(
+        run_long_poll(client=_FakeClient([[{"update_id": 1}]]), queue=_queue(on_update))  # type: ignore[arg-type]
+    )
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+# --- R9-412: a long answer holds up no other chat, and Telegram keeps what is not answered ---
+
+
+class _Telegram:
+    """Keeps every update until a poll asks for a later one, and hands over at most a hundred
+    at a time, the oldest first, as Telegram does."""
+
+    def __init__(self, *updates: dict[str, object]) -> None:
+        self.held = list(updates)
+        self._more = asyncio.Event()
+
+    def deliver(self, update: dict[str, object]) -> None:
+        self.held.append(update)
+        self._more.set()
+
+    async def get_updates(
+        self,
+        *,
+        offset: int | None,
+        timeout: int,
+        allowed_updates: list[str],  # noqa: ARG002 - the client's signature
+    ) -> list[dict[str, object]]:
+        if offset is not None:
+            self.held = [update for update in self.held if int(str(update["update_id"])) >= offset]
+        while timeout and not self.held:
+            self._more.clear()
+            await self._more.wait()
+        return self.held[:100]
+
+
+class _Bot:
+    """One process that answers what a :class:`_Telegram` hands over."""
+
+    def __init__(self, telegram: _Telegram, *, grace_seconds: float = 0) -> None:
+        self.answered: list[object] = []
+        self.started: list[object] = []
+        self.release = asyncio.Event()  # lets the answers in the chat "slow" finish
+        self.flow = _Flow(self._answer)
+        queue = ChatQueue(self.flow, platform="telegram", grace_seconds=grace_seconds)
+        self._loop = asyncio.create_task(run_long_poll(client=telegram, queue=queue))  # type: ignore[arg-type]
+
+    async def _answer(self, update: dict[str, object]) -> None:
+        self.started.append(update["update_id"])
+        if update["chat"] == "slow":
+            await self.release.wait()
+        self.answered.append(update["update_id"])
+
+    async def wait_for(self, seen: list[object], count: int) -> None:
+        for _ in range(1000):
+            if len(seen) >= count:
+                return
+            await asyncio.sleep(0.001)
+        pytest.fail(f"only {seen} so far")
+
+    async def stop(self) -> None:
+        self._loop.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await self._loop
+
+
+@pytest.fixture
+def quick_polls(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No real pause between the polls while an update is being answered."""
+    monkeypatch.setattr(longpoll, "_BUSY_POLL_SECONDS", 0.001)
+
+
+@pytest.mark.usefixtures("quick_polls")
+@pytest.mark.asyncio
+async def test_an_update_that_arrives_during_a_long_answer_is_answered() -> None:
+    """And the long one is started once, however often Telegram repeats it meanwhile."""
+    telegram = _Telegram({"update_id": 1, "chat": "slow"})
+    bot = _Bot(telegram)
+    await bot.wait_for(bot.started, 1)
+    for _ in range(20):
+        await asyncio.sleep(0.001)
+
+    telegram.deliver({"update_id": 2, "chat": "quick"})
+    await bot.wait_for(bot.answered, 1)
+    assert bot.answered == [2]
+
+    bot.release.set()
+    await bot.wait_for(bot.answered, 2)
+    await bot.stop()
+    assert bot.started == [1, 2]
+    assert bot.flow.told == []
+
+
+@pytest.mark.usefixtures("quick_polls")
+@pytest.mark.asyncio
+async def test_the_many_messages_of_one_person_do_not_hide_somebody_elses() -> None:
+    """Far more messages than Telegram hands over at once, all behind one long answer."""
+    many = [{"update_id": number, "chat": "slow"} for number in range(1, 251)]
+    bot = _Bot(_Telegram(*many, {"update_id": 251, "chat": "quick"}))
+
+    await bot.wait_for(bot.answered, 1)
+
+    assert bot.answered == [251]
+    assert bot.started == [1, 251]
+    await bot.stop()
+
+
+@pytest.mark.usefixtures("quick_polls")
+@pytest.mark.asyncio
+async def test_an_update_whose_handling_was_cancelled_from_within_counts_as_received() -> None:
+    """Only a stop of the service gives an update back. Anything else would bring the same
+    update again and again."""
+    telegram = _Telegram({"update_id": 1, "chat": "one"})
+    handled: list[object] = []
+
+    async def handle(update: dict[str, object]) -> None:
+        handled.append(update["update_id"])
+        raise asyncio.CancelledError
+
+    loop = asyncio.create_task(run_long_poll(client=telegram, queue=_queue(handle)))  # type: ignore[arg-type]
+    for _ in range(50):
+        await asyncio.sleep(0.001)
+
+    assert handled == [1]
+    assert telegram.held == []
+    loop.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await loop
+
+
+@pytest.mark.usefixtures("quick_polls")
+@pytest.mark.asyncio
+async def test_an_update_whose_answer_a_stop_cut_short_is_answered_after_the_restart() -> None:
+    """Telegram still has it, so nobody is asked to send anything again."""
+    telegram = _Telegram({"update_id": 1, "chat": "slow"}, {"update_id": 2, "chat": "slow"})
+    bot = _Bot(telegram)
+    await bot.wait_for(bot.started, 1)
+    await bot.stop()
+    assert bot.answered == []
+    assert bot.flow.told == []
+
+    after = _Bot(telegram)
+    after.release.set()
+    await after.wait_for(after.answered, 2)
+    await after.stop()
+    assert after.answered == [1, 2]
+
+
+@pytest.mark.usefixtures("quick_polls")
+@pytest.mark.asyncio
+async def test_an_answer_that_a_stop_let_finish_is_not_made_again_after_the_restart() -> None:
+    telegram = _Telegram({"update_id": 1, "chat": "slow"})
+    bot = _Bot(telegram, grace_seconds=30)
+    await bot.wait_for(bot.started, 1)
+    stopping = asyncio.create_task(bot.stop())
+    await asyncio.sleep(0)
+    bot.release.set()
+    await stopping
+
+    assert bot.answered == [1]
+    assert telegram.held == []
+
+
+@pytest.mark.usefixtures("quick_polls")
+@pytest.mark.asyncio
+async def test_no_answer_comes_twice_and_the_message_out_of_reach_is_asked_for() -> None:
+    """Telegram can only go on from one place. Bob's later message has its answer, so Ada's
+    older one cannot be given back: she is asked to send it again."""
+    telegram = _Telegram({"update_id": 1, "chat": "slow"}, {"update_id": 2, "chat": "quick"})
+    bot = _Bot(telegram)
+    await bot.wait_for(bot.answered, 1)
+    await bot.stop()
+
+    assert bot.answered == [2]
+    assert telegram.held == []
+    assert bot.flow.told == [("slow", RESTARTED_MESSAGE)]
+
+
+@pytest.mark.usefixtures("quick_polls")
+@pytest.mark.asyncio
+async def test_a_stop_goes_on_when_telegram_does_not_answer_the_last_call(
+    loguru_warning_capture: list[str],
+) -> None:
+    class Unreachable(_Telegram):
+        async def get_updates(
+            self, *, offset: int | None, timeout: int, allowed_updates: list[str]
+        ) -> list[dict[str, object]]:
+            if timeout == 0:
+                raise TelegramApiError("telegram request failed", context={"method": "getUpdates"})
+            return await super().get_updates(
+                offset=offset, timeout=timeout, allowed_updates=allowed_updates
+            )
+
+    bot = _Bot(Unreachable({"update_id": 1, "chat": "quick"}))
+    await bot.wait_for(bot.answered, 1)
+    await bot.stop()
+
+    said = [line for line in loguru_warning_capture if "may send some again" in line]
+    assert len(said) == 1, loguru_warning_capture
+    assert "TelegramApiError method=getUpdates" in said[0]

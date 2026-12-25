@@ -78,6 +78,10 @@ def _scope(entered: list[str]) -> object:
     return scope
 
 
+async def _no_wait(_seconds: float) -> None:
+    """Stands in for ``asyncio.sleep`` when the platform asks to slow down."""
+
+
 def _connector(
     client: _FakeClient, *, ref: ChannelRef | None = None, entered: list[str] | None = None
 ) -> SmsConnector:
@@ -86,6 +90,7 @@ def _connector(
         from_address="+15550000000",
         conversation_store=_FakeStore(ref),  # type: ignore[arg-type]
         owner_scope=_scope(entered if entered is not None else []),  # type: ignore[arg-type]
+        sleep=_no_wait,
     )
 
 
