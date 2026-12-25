@@ -25,6 +25,8 @@ from persona_api.schemas import (
     AutoTopupResponse,
     CreditsResponse,
     LedgerEntry,
+    MonthSpend,
+    MonthUsageResponse,
     NavCountsResponse,
     NotificationMarkReadResult,
     NotificationOut,
@@ -283,6 +285,38 @@ async def get_usage_ledger(
         )
         for r in rows
     ]
+
+
+@router.get("/usage/month", response_model=MonthUsageResponse)
+async def get_month_usage(
+    request: Request,
+    user: AuthenticatedUser = Depends(get_current_user),
+) -> MonthUsageResponse:
+    """What the caller spent in their current month, by source (R9-094).
+
+    Every charge since the month began counts, where ``/v1/me/usage/ledger`` returns the
+    newest rows only. Self-hosted meters nothing: the month comes back empty, without a
+    query.
+    """
+    usage = request.app.state.credits_policy.month_usage(
+        rls_engine=request.app.state.rls_engine, user_id=user.id, now=datetime.now(UTC)
+    )
+    return MonthUsageResponse(
+        month_start=usage.month.start,
+        month_end=usage.month.end,
+        month_credits=usage.month_credits,
+        spent=[
+            MonthSpend(
+                source=s.source,
+                credits=s.credits,
+                events=s.events,
+                cost_cents=s.cost_cents,
+                cost_basis=s.cost_basis,
+            )
+            for s in usage.spent
+        ],
+        background_used=usage.background_used,
+    )
 
 
 @router.get("/nav-counts", response_model=NavCountsResponse)
