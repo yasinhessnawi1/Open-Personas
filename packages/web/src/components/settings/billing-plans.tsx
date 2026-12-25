@@ -7,6 +7,7 @@ import { Card } from "@/components/ui/card";
 import { ApiError, unwrap } from "@/lib/api/client";
 import type { components } from "@/lib/api/schema";
 import { useApi } from "@/lib/api/use-api";
+import { keepBalanceBeforePayment } from "./balance-before-payment";
 import { packTerms, planTerms } from "./billing-terms";
 import { ImmediateStartConsent } from "./immediate-start-consent";
 
@@ -45,7 +46,12 @@ type Busy = {
   readonly code: string;
 };
 
-export function BillingPlans() {
+export function BillingPlans({
+  accountId = null,
+}: {
+  /** Whose purchases these are: the balance from before a payment is kept per account. */
+  readonly accountId?: string | null;
+}) {
   const t = useTranslations("billing");
   const api = useApi();
   const [config, setConfig] = useState<BillingConfig | null>(null);
@@ -87,7 +93,19 @@ export function BillingPlans() {
       setBusy(next);
       setError(null);
       try {
+        // Read now and not when the page opened: credits may have been spent since.
+        // Nobody waits for it, so a slow or failed read never holds up a purchase.
+        let before: number | undefined;
+        void api.GET("/v1/me/wallet").then(
+          (answer) => {
+            before = answer.data?.total_balance;
+          },
+          () => undefined,
+        );
         const { url } = await request();
+        if (accountId && before !== undefined) {
+          keepBalanceBeforePayment(accountId, before);
+        }
         window.location.assign(url);
       } catch (err) {
         // The backend 400s an unconfigured Price. Say so plainly and clear the spinner:
@@ -105,7 +123,7 @@ export function BillingPlans() {
         setBusy(null);
       }
     },
-    [t],
+    [api, t, accountId],
   );
 
   const subscribe = useCallback(

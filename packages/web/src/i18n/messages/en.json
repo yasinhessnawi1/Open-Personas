@@ -236,7 +236,7 @@
     "enabledIntro": "You are on the Free plan. Plans, credit packs, and auto top-up land here shortly.",
     "unmeteredBody": "This install runs unmetered, so there is nothing to pay for. Every persona, every conversation, no credits and no limits.",
     "successTitle": "Payment confirmed",
-    "successBody": "Thank you. Your credits are being added right now and will show on your balance within a few seconds.",
+    "successBody": "Thank you. Your new credits show in your balance below, usually within a few seconds.",
     "cancelTitle": "Checkout cancelled",
     "cancelBody": "No payment was taken and nothing changed. Come back whenever you are ready.",
     "backToSettings": "Back to settings",

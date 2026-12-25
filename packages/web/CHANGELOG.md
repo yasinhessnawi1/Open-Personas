@@ -70,6 +70,10 @@ mirrors only the `persona-web`-touching surface.
   conversation menu, the lines of the persona form and the file tiles share one class,
   `reveal-on-hover` (`globals.css`). It hides a control only where there is a mouse, and lets
   no tap through while it is hidden. On a coarse pointer each target is 44 px.
+- **Billing knows the balance from before a payment (R9-436)**: the purchase buttons keep it in
+  `sessionStorage` when the buyer leaves for Stripe, the wallet takes it once on the way back
+  and then removes `?checkout=success` from the address. The auto top-up switch reads the
+  stored value again after a failed change.
 
 ---
 

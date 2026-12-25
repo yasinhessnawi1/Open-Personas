@@ -532,6 +532,10 @@ Per-spec entries are added by the close-out phase of each spec.
   screen, and a tap still pressed them, so a stray tap under the last answer could replace it.
   They are now always shown there and big enough for a finger. With a mouse they still appear
   when you point at them.
+- **After a payment the billing page no longer says that credits are on the way when they are
+  already there (R9-436).** It compares your balance with the one from before the payment, and
+  a reload starts clean instead of waiting again. The switch for automatic top-ups always
+  shows what is stored: after a failed change it could show off while top-ups were still on.
 - **Smaller gaps in the web app are closed.** A tool or skill you add on a persona's page is
   kept together with one added somewhere else, instead of asking you to choose (R9-366). A
   screen reader hears whether the page is saving, saved or not saved, and when a hologram could
