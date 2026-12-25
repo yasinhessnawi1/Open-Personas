@@ -460,3 +460,84 @@ async def test_the_next_turn_on_the_loop_starts_from_nothing() -> None:
     model._hold = (2, 0)  # noqa: SLF001
     model.held.clear()
     assert await _stop(loop, model.held) is None
+
+
+class _Routed(_Model):
+    """An OpenRouter model: its first chunk names the call, and it can be asked what a
+    stopped call cost. ``answers`` are USD, ``None`` while OpenRouter does not know."""
+
+    def __init__(self, calls: Any, answers: Sequence[float | None], **kwargs: Any) -> None:
+        super().__init__(calls, provider="openrouter", **{"model": "vendor/routed", **kwargs})
+        self._answers = list(answers)
+        self.asked: list[str] = []
+
+    async def chat_stream(
+        self, messages: list[ConversationMessage], **kwargs: Any
+    ) -> AsyncIterator[StreamChunk]:
+        name: str | None = f"gen-{self.streams}"
+        async for chunk in super().chat_stream(messages, **kwargs):
+            yield chunk.model_copy(update={"generation_id": name})
+            name = None
+
+    async def stopped_call_cost_usd(self, generation_id: str) -> float | None:
+        self.asked.append(generation_id)
+        return self._answers.pop(0)
+
+
+async def test_openrouters_own_figure_replaces_the_estimate() -> None:
+    model = _Routed([["The answer is"]], [None, 0.042], hold=(0, 1))
+    loop = _loop(model)
+    estimate = await _stop(loop, model.held)
+    assert loop.stopped_call_cost_unknown
+
+    await loop.ask_stopped_call_cost()  # its record is not there yet
+    loop.price_turn_so_far()
+    assert loop.last_turn_cost_cents == estimate
+    assert loop.stopped_call_cost_unknown
+
+    await loop.ask_stopped_call_cost()
+    loop.price_turn_so_far()
+    assert loop.last_turn_cost_cents == pytest.approx(4.2)
+    assert loop.last_turn_cost_basis == "actual_openrouter"
+    assert not loop.stopped_call_cost_unknown
+
+    await loop.ask_stopped_call_cost()  # known: it is not asked again
+    assert model.asked == ["gen-0", "gen-0"]
+
+
+@pytest.mark.parametrize(("cost", "cents"), [(0.01, 1.0), (0.0, None)])
+async def test_a_call_that_wrote_nothing_pays_only_what_openrouter_reports(
+    cost: float, cents: float | None
+) -> None:
+    thoughts = [_Thought("Let me think about it. ") for _ in range(9)]
+    model = _Routed([thoughts], [cost], hold=(0, 9))
+    loop = _loop(model)
+    assert await _stop(loop, model.held) is None
+
+    await loop.ask_stopped_call_cost()
+    loop.price_turn_so_far()
+    assert loop.last_turn_cost_cents == cents
+    assert not loop.stopped_call_cost_unknown
+
+
+async def test_the_model_that_served_the_call_is_asked() -> None:
+    first = _Routed([[]], [9.0], model="vendor/other")
+    second = _Routed([["The answer is"]], [0.02], hold=(0, 1))
+    loop = _loop(MultiModelChatBackend([first, second], max_retries_per_backend=0))
+    await _stop(loop, second.held)
+
+    await loop.ask_stopped_call_cost()
+    assert (first.asked, second.asked) == ([], ["gen-0"])
+
+
+async def test_no_question_without_an_open_openrouter_call() -> None:
+    whole = _Routed([["The whole answer."]], [])
+    loop = _loop(whole)
+    async for _ in loop.turn(_conversation(), "please echo x"):
+        pass
+    assert not loop.stopped_call_cost_unknown
+
+    direct = _Model([["The answer is"]], hold=(0, 1))
+    loop = _loop(direct)
+    await _stop(loop, direct.held)
+    assert not loop.stopped_call_cost_unknown

@@ -37,7 +37,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict
+from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict, TypeVar, cast
 
 from persona.audit import AuditAction
 from persona.autonomy import policy_for, resolve_autonomy
@@ -128,7 +128,7 @@ from persona_runtime.task_origination import (
 from persona_runtime.task_origination.reschedule_flow import assemble_reschedule_echo
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Sequence
 
     from persona.audit import AuditLogger
     from persona.backends import ChatBackend, StreamChunk, TokenUsage
@@ -173,6 +173,8 @@ if TYPE_CHECKING:
 __all__ = ["ConversationLoop"]
 
 _logger = get_logger("runtime.loop")
+
+_T = TypeVar("_T")
 
 _MAX_TOOL_ROUNDS_NUDGE = (
     "You have used the maximum number of tool calls for this turn. "
@@ -533,6 +535,8 @@ class _RoundOutcome:
     served: ServedCall | None = None
     #: The tool calls as they stream in, names and arguments (TC0: output of a stopped call).
     call_text: str = ""
+    #: OpenRouter's id of the call, to ask what it cost if it is stopped (TC0).
+    generation_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -2073,6 +2077,9 @@ class ConversationLoop:
         synchronous database work, so it runs off the event loop; the copied context carries
         the request's owner scope with it. Without a port the verb is emitted for the host to
         apply after the turn and the reply is the plain acknowledgement, as before.
+
+        TC0: a stop that lands during that work comes too late. The task changes anyway, so
+        the turn goes on to the reply that says so, instead of ending with no trace of it.
         """
         ack = _STEER_PAUSED_TEXT if intent.verb is SteeringVerb.PAUSE else _STEER_RESUMED_TEXT
         port = (
@@ -2087,7 +2094,9 @@ class ConversationLoop:
                 )
             return ack
         try:
-            outcome = await asyncio.to_thread(port.steer, intent.verb, intent.task_id)
+            outcome = await _finish_despite_cancel(
+                asyncio.to_thread(port.steer, intent.verb, intent.task_id)
+            )
         except Exception as exc:  # noqa: BLE001 - a steering miss must not fail the turn
             _logger.warning("task steering failed in the turn: {err}", err=str(exc))
             return _STEER_FAILED_TEXT
@@ -2365,37 +2374,53 @@ class ConversationLoop:
                 rounds, source=self._cost_source, surface="chat"
             )
 
+    @property
+    def stopped_call_cost_unknown(self) -> bool:
+        """Whether OpenRouter can still say what the call a stop cut off cost (TC0)."""
+        call = self._open_call
+        return (
+            call is not None
+            and call.outcome.usage is None
+            and call.outcome.generation_id is not None
+        )
+
+    async def ask_stopped_call_cost(self) -> None:
+        """Ask OpenRouter once for the real cost of the call a stop cut off (TC0).
+
+        An answer replaces the estimate in :meth:`price_turn_so_far`; without one the
+        estimate stays and the question can be asked again. A call that wrote nothing and
+        cost nothing used nothing.
+        """
+        call = self._open_call
+        if call is None or not self.stopped_call_cost_unknown:
+            return
+        outcome = call.outcome
+        cost = await _stopped_call_cost_usd(call.backend, outcome)
+        if cost is None:
+            return
+        if cost > 0 or outcome.text:
+            outcome.usage = _estimated_usage(call).model_copy(update={"cost_usd": cost})
+        outcome.generation_id = None
+
     def _stopped_call_round(self) -> PricedRound | None:
         """The answer call a stop cut off, as a round to price; ``None`` if it does not count.
 
-        A provider reports usage at the end of its stream, which never comes here, so the
-        tokens are estimated from the prompt and from what the call had written, and kept low:
-        a stopped answer must never cost more than the finished one. Images and tool
-        descriptions are left out. The call counts once it has written text, or a tool call
-        after an earlier call finished: with nothing written and no call finished, only what
-        a provider really reported is charged.
+        A provider reports usage at the end of its stream, which never comes here. OpenRouter
+        can be asked for the cost afterwards (:meth:`ask_stopped_call_cost`). Until it
+        answers, and for every other provider, the tokens are estimated (:func:`_estimated_usage`).
+        An estimated call counts once it has written text, or a tool call after an earlier
+        call finished: with nothing written and no call finished, only what a provider really
+        reported is charged.
         """
         call = self._open_call
         if call is None:
             return None
         outcome = call.outcome
-        if outcome.usage is not None:  # its report came; only the end of the stream did not
+        if outcome.usage is not None:  # reported at the end of the stream, or when asked
             return _priced_round(call.backend, outcome.usage, outcome.served)
         if not outcome.text and not (outcome.call_text and self._turn_answer_rounds):
             return None
-        from persona.backends import TokenUsage
-
-        prompt_tokens = _estimated_tokens(
-            "\n".join(m.content for m in call.prompt if isinstance(m.content, str))
-        )
-        completion_tokens = _estimated_tokens(
-            outcome.reasoning_text + outcome.text + outcome.call_text
-        )
-        usage = TokenUsage(
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            total_tokens=prompt_tokens + completion_tokens,
-        )
+        usage = _estimated_usage(call)
         return replace(_priced_round(call.backend, usage, outcome.served), estimated=True)
 
     async def _manage_history(
@@ -2797,6 +2822,8 @@ class ConversationLoop:
         async for chunk in backend.chat_stream(prompt_messages, tools=self._toolbox.get_specs()):
             if outcome.served is None and chunk.served is not None:
                 outcome.served = chunk.served
+            if chunk.generation_id is not None:
+                outcome.generation_id = chunk.generation_id
             if chunk.delta:
                 if not first_token_recorded and self._latency_tracker is not None:
                     first_token_ms = (time.perf_counter() - t_start) * 1000.0
@@ -3213,6 +3240,55 @@ def _round_tokens(rounds: Sequence[PricedRound]) -> tuple[int, int]:
     prompt = sum(r.prompt_tokens for r in rounds) + failed_prompt
     completion = sum(r.completion_tokens for r in rounds) + failed_completion
     return prompt, completion
+
+
+async def _finish_despite_cancel(work: Coroutine[Any, Any, _T]) -> _T:
+    """Wait for ``work`` to its end; a cancel that arrives meanwhile is dropped (TC0)."""
+    task = asyncio.ensure_future(work)
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is not None:
+                current.uncancel()
+        except Exception:  # noqa: BLE001 - raised to the caller by ``result`` below
+            break
+    return task.result()
+
+
+async def _stopped_call_cost_usd(backend: ChatBackend, outcome: _RoundOutcome) -> float | None:
+    """Ask the backend that served the stopped call what it cost (TC0)."""
+    members = backend.backends if isinstance(backend, MultiModelChatBackend) else (backend,)
+    served = outcome.served
+    for member in members:
+        if served is not None and (member.provider_name, member.model_name) != (
+            served.provider,
+            served.model,
+        ):
+            continue
+        ask = getattr(member, "stopped_call_cost_usd", None)
+        if ask is not None and outcome.generation_id is not None:
+            return cast("float | None", await ask(outcome.generation_id))
+    return None
+
+
+def _estimated_usage(call: _OpenCall) -> TokenUsage:
+    """The tokens of a stopped call, from its prompt and what it had written (TC0).
+
+    Kept low, because a stopped answer must never cost more than the finished one: images
+    and tool descriptions are left out (see also :func:`_estimated_tokens`).
+    """
+    from persona.backends import TokenUsage
+
+    outcome = call.outcome
+    prompt = _estimated_tokens(
+        "\n".join(m.content for m in call.prompt if isinstance(m.content, str))
+    )
+    written = _estimated_tokens(outcome.reasoning_text + outcome.text + outcome.call_text)
+    return TokenUsage(
+        prompt_tokens=prompt, completion_tokens=written, total_tokens=prompt + written
+    )
 
 
 def _estimated_tokens(text: str) -> int:

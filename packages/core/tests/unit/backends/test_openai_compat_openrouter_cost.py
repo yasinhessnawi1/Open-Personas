@@ -23,6 +23,8 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
+import openai
 import pytest
 from persona.backends.config import BackendConfig
 from persona.backends.openai_compat import (
@@ -34,7 +36,7 @@ from persona.schema.conversation import ConversationMessage
 from pydantic import SecretStr
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable
 
     from persona.backends.types import StreamChunk
 
@@ -383,3 +385,80 @@ class TestExtraBodyOptIn:
         with ctx:  # type: ignore[attr-defined]
             await backend.chat([_user("hi")])
         assert "extra_body" not in mock.call_args.kwargs
+
+
+class TestStoppedCallCost:
+    """TC0: a stopped stream brings no usage, so its cost is asked for by the call's id."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("provider", "expected"), [("openrouter", ["gen-1", None, None]), ("deepseek", [None] * 3)]
+    )
+    async def test_the_first_chunk_of_an_openrouter_stream_carries_the_calls_id(
+        self, provider: str, expected: list[str | None]
+    ) -> None:
+        backend = OpenAICompatibleBackend(_config(provider))
+        chunks = [_text_chunk("a"), _text_chunk("b"), _usage_chunk()]
+        for chunk in chunks:
+            chunk.id = "gen-1"
+        with patch.object(
+            backend._openai.chat.completions,  # type: ignore[union-attr]  # noqa: SLF001
+            "create",
+            new=AsyncMock(return_value=_aiter(chunks)),  # type: ignore[arg-type]
+        ):
+            collected = await _collect_stream(backend)
+        assert [c.generation_id for c in collected] == expected
+
+    @staticmethod
+    async def _ask(
+        answer: Callable[[httpx.Request], httpx.Response], provider: str = "openrouter"
+    ) -> float | None:
+        backend = OpenAICompatibleBackend(_config(provider))
+        backend._openai = openai.AsyncOpenAI(  # noqa: SLF001
+            api_key="test-key",
+            base_url="https://openrouter.ai/api/v1",
+            max_retries=0,
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(answer)),
+        )
+        return await backend.stopped_call_cost_usd("gen-1")
+
+    @pytest.mark.asyncio
+    async def test_reads_the_cost_of_the_cancelled_call(self) -> None:
+        asked: list[httpx.Request] = []
+
+        def answer(request: httpx.Request) -> httpx.Response:
+            asked.append(request)
+            return httpx.Response(200, json={"data": {"cancelled": True, "total_cost": 0.0123}})
+
+        assert await self._ask(answer) == pytest.approx(0.0123)
+        [request] = asked
+        assert (request.method, str(request.url)) == (
+            "GET",
+            "https://openrouter.ai/api/v1/generation?id=gen-1",
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("status", "body"),
+        [
+            (404, {"error": {"message": "not found"}}),  # the record is not there yet
+            (500, {}),
+            (200, {}),
+            (200, {"data": {"total_cost": 0.5}}),
+            # It ran on to its end, so this also pays for what came after the stop.
+            (200, {"data": {"cancelled": False, "total_cost": 0.5}}),
+            (200, {"data": {"cancelled": True, "total_cost": None}}),
+            (200, {"data": {"cancelled": True, "total_cost": -1}}),
+        ],
+    )
+    async def test_anything_else_is_unknown_and_never_raises(
+        self, status: int, body: dict[str, object]
+    ) -> None:
+        assert await self._ask(lambda _request: httpx.Response(status, json=body)) is None
+
+    @pytest.mark.asyncio
+    async def test_no_other_provider_is_asked(self) -> None:
+        def answer(_request: httpx.Request) -> httpx.Response:
+            raise AssertionError
+
+        assert await self._ask(answer, provider="deepseek") is None

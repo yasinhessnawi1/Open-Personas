@@ -34,10 +34,10 @@ import os
 import time
 from datetime import datetime  # noqa: TC003 — Pydantic needs runtime access
 from decimal import Decimal
-from typing import Any, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from persona.backends.config import DEFAULT_BASE_URLS
 from persona.backends.errors import (
@@ -46,6 +46,9 @@ from persona.backends.errors import (
     OpenRouterCatalogError,
 )
 from persona.logging import get_logger
+
+if TYPE_CHECKING:
+    from pydantic import ValidatorFunctionWrapHandler
 
 __all__ = [
     "DEFAULT_CATALOG_TTL_S",
@@ -126,6 +129,17 @@ class OpenRouterPricing(BaseModel):
     prompt: Decimal = Decimal("0")
     completion: Decimal = Decimal("0")
     input_cache_read: Decimal | None = None
+
+    @field_validator("input_cache_read", mode="wrap")
+    @classmethod
+    def _unreadable_is_unknown(
+        cls, value: object, handler: ValidatorFunctionWrapHandler
+    ) -> Decimal | None:
+        """A price nobody needs must not cost the catalog the whole model."""
+        try:
+            return cast("Decimal | None", handler(value))
+        except ValidationError:
+            return None
 
 
 class OpenRouterArchitecture(BaseModel):
