@@ -153,6 +153,7 @@ function standIn(
   const written: PersonaDoc[] = [];
   const holds = new Map<number, Promise<void>>();
   const fails = new Set<number>();
+  const refusals = new Map<number, number>();
   // How many reads of the stored persona are followed at once by another
   // change elsewhere, so the save retried after them is refused again.
   const race = { left: 0 };
@@ -163,6 +164,8 @@ function standIn(
     const hold = holds.get(n);
     if (hold) await hold;
     if (fails.has(n)) throw new Error("network");
+    const refusal = refusals.get(n);
+    if (refusal) return respond(refusal, undefined, { detail: "not now" });
     const { yaml, expected_updated_at, avatar_url } = init.body;
     if (opts.validate && !readIdentity(yamlToDoc(yaml)).name) {
       return respond(422, undefined, {
@@ -170,8 +173,10 @@ function standIn(
         detail: [
           {
             type: "string_too_short",
-            loc: ["body", "yaml"],
-            msg: "the name must not be empty",
+            loc: ["identity", "name"],
+            msg: "String should have at least 1 character",
+            input: "",
+            ctx: { min_length: 1 },
           },
         ],
       });
@@ -227,6 +232,10 @@ function standIn(
     /** PATCH number `n` (1 based) fails as a lost connection does. */
     fail(n: number) {
       fails.add(n);
+    },
+    /** PATCH number `n` (1 based) is answered with this status. */
+    answer(n: number, status: number) {
+      refusals.set(n, status);
     },
     bodies,
     written,
@@ -777,6 +786,75 @@ describe("a save that ends while the user typed (R9-359)", () => {
     );
     expect(server.bodies).toHaveLength(2);
     expect(server.stored()).toMatchObject({ identity: { name: "Astrid One" } });
+  });
+
+  it.each([500, 503, 429])(
+    "a %i can work later, so the page may try the same save again",
+    async (status) => {
+      const server = standIn();
+      server.answer(1, status);
+      const view = renderEditor();
+
+      view.type("name", "Astrid One");
+      await waitFor(
+        () =>
+          expect(view.onSaveStatus).toHaveBeenLastCalledWith(
+            "error",
+            "not now",
+            expect.any(Function),
+          ),
+        LONG,
+      );
+      act(() => (view.onSaveStatus.mock.lastCall?.[2] as () => void)());
+
+      await waitFor(() =>
+        expect(view.onSaveStatus).toHaveBeenLastCalledWith("saved"),
+      );
+      expect(server.bodies).toHaveLength(2);
+    },
+  );
+
+  it.each([400, 403, 404, 409, 422])(
+    "a %i is a refusal: the same save is not offered again",
+    async (status) => {
+      const server = standIn();
+      server.answer(1, status);
+      const view = renderEditor();
+
+      view.type("name", "Astrid One");
+      await waitFor(
+        () =>
+          expect(view.onSaveStatus).toHaveBeenLastCalledWith(
+            "error",
+            "not now",
+          ),
+        LONG,
+      );
+    },
+  );
+
+  it("an empty line says to fill it in, and filling it in saves by itself", async () => {
+    const server = standIn({ validate: true });
+    const view = renderEditor();
+
+    view.type("name", "");
+    await waitFor(
+      () =>
+        expect(view.onSaveStatus).toHaveBeenLastCalledWith(
+          "error",
+          "Not saved. Fill in the empty line.",
+        ),
+      LONG,
+    );
+    view.type("name", "Astrid Filled");
+
+    await waitFor(
+      () => expect(view.onSaveStatus).toHaveBeenLastCalledWith("saved"),
+      LONG,
+    );
+    expect(server.stored()).toMatchObject({
+      identity: { name: "Astrid Filled" },
+    });
   });
 
   it("B. a valid name typed during a save refused for an empty name is sent, and the old error goes", async () => {

@@ -881,6 +881,7 @@
     "conflictReload": "Reload and lose my edits",
     "conflictKeepEditing": "Keep editing",
     "conflictStatus": "Not saved: this persona was changed somewhere else",
+    "emptyLineStatus": "Not saved. Fill in the empty line.",
     "capabilitiesTitle": "Capabilities",
     "capabilityCount": "{count} of ~10 capabilities selected",
     "capabilityCapHint": "Around 10 keeps the persona focused and accurate.",

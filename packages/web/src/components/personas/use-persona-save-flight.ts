@@ -39,7 +39,7 @@ export type SaveOutcome =
   | { kind: "saved"; stored: boolean }
   | { kind: "conflict" }
   | { kind: "raced" }
-  | { kind: "error"; error: string }
+  | { kind: "error"; error: string; again?: boolean }
   | { kind: "failed" };
 
 export type SaveStatus = "saving" | "saved" | "error";
@@ -188,7 +188,8 @@ export function usePersonaSaveFlight(opts: {
   /** An avatar the page knows is stored (a regeneration): never sent. */
   storedAvatar?: string | null;
   onDocChange?: (doc: PersonaDoc) => void;
-  /** `retry` comes with a failed save, never with a conflict. */
+  /** `retry` comes with a failed save that can work later as it is: never with
+   * a refusal, which only an edit can answer, or a conflict. */
   onSaveStatus?: (
     status: SaveStatus,
     error?: string,
@@ -273,7 +274,11 @@ export function usePersonaSaveFlight(opts: {
       if (result && "error" in result) {
         if (result.conflict) return conflictOutcome();
         if (result.raced) return { kind: "raced" };
-        return { kind: "error", error: result.error };
+        return {
+          kind: "error",
+          error: result.emptyLine ? t("emptyLineStatus") : result.error,
+          again: result.again,
+        };
       }
       // A save that reports no stored version (creating a persona) ends here.
       if (!result) {
@@ -282,7 +287,7 @@ export function usePersonaSaveFlight(opts: {
       }
       return followStored({ sentScreen: screen, ...result });
     },
-    [banner.hideConflict, conflictOutcome, followStored],
+    [t, banner.hideConflict, conflictOutcome, followStored],
   );
 
   const saveOnce = useCallback(async (): Promise<SaveOutcome> => {
@@ -334,6 +339,8 @@ export function usePersonaSaveFlight(opts: {
       if (outcome.kind === "saved") report?.("saved");
       else if (outcome.kind === "conflict")
         report?.("error", t("conflictStatus"));
+      else if (outcome.kind === "error" && !outcome.again)
+        report?.("error", outcome.error);
       else report?.("error", error ?? undefined, () => retryRef.current());
     },
     [t],
