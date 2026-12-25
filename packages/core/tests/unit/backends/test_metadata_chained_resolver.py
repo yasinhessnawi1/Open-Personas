@@ -164,7 +164,9 @@ def test_resolve_catalog_reads_the_catalog_alone_and_never_fetches() -> None:
     assert (
         ChainedModelMetadataResolver(static=static, openrouter=cold).resolve_catalog("a/b") is None
     )
-    assert ChainedModelMetadataResolver(static=static).resolve_catalog("a/b") is None
+    assert (
+        ChainedModelMetadataResolver(static=static, openrouter=None).resolve_catalog("a/b") is None
+    )
     assert (warm.fetch_calls, cold.fetch_calls) == (0, 0)
 
 
