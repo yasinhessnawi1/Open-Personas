@@ -58,6 +58,7 @@ from persona.schema.chunks import (
 )
 from persona.stores.guarded import check_requires_kinds
 from persona.stores.orphans import OrphanSweep, role_sees_every_tenant
+from persona.stores.versioning import can_be_superseded
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping, Sequence
@@ -812,9 +813,10 @@ def _move_links(
 ) -> None:
     """Compare-and-set each superseded version's link, under its row lock (R9-271).
 
-    Each version must still be there, current, and at the number the writer read. A forget that
-    deleted it, or renumbered it while closing up a chain, makes the write stale, and a stale
-    write raises rather than landing a copy of a row the person asked to be rid of.
+    Each version must still be there, current (or retired and now revived), and at the number the
+    writer read. A forget that deleted it, or renumbered it while closing up a chain, makes the
+    write stale, and a stale write raises rather than landing a copy of a row the person asked to
+    be rid of.
     """
     priors = sorted(supersedes)
     found = {
@@ -834,8 +836,15 @@ def _move_links(
             .with_for_update()
         ).all()
     }
-    if found != {prior: (supersedes[prior][0], None) for prior in priors}:
-        raise _chain_conflict(persona_id, store_kind)
+    for prior in priors:
+        version, new_id = supersedes[prior]
+        stored = found.get(prior)
+        if (
+            stored is None
+            or stored[0] != version
+            or not can_be_superseded(prior, stored[1], new_id)
+        ):
+            raise _chain_conflict(persona_id, store_kind)
     # The lock above is what makes the comparison exact. The UPDATE says the same thing again and
     # counts what it moved, so the move stays right if that lock were ever lost (PR #39 review).
     for prior in priors:
@@ -846,7 +855,9 @@ def _move_links(
                 _memory_chunks.c.kind == store_kind,
                 _memory_chunks.c.id == prior,
                 _memory_chunks.c.version == supersedes[prior][0],
-                _memory_chunks.c.superseded_by.is_(None),
+                _memory_chunks.c.superseded_by.is_(None)
+                if found[prior][1] is None
+                else _memory_chunks.c.superseded_by == found[prior][1],
             )
             .values(superseded_by=supersedes[prior][1])
         )

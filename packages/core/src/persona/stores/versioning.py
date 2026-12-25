@@ -10,6 +10,9 @@ Vocabulary recap:
 - ``version``: monotonic per ``logical_id`` starting at 1.
 - ``superseded_by``: pointer from version N to version N+1's ``id``. The
   current (head) version of a chain has ``superseded_by=None``.
+- A chain is *retired* when its newest version points at ITSELF: nothing
+  replaced it, and nothing is current. Every read of the current view skips it,
+  its history stays, and the next version written to the chain revives it.
 - A chain is the list of all versions for one ``logical_id``, oldest first.
 """
 
@@ -31,14 +34,17 @@ __all__ = [
     "ChainDefect",
     "ChainDiagnosis",
     "ChainRewrite",
+    "can_be_superseded",
     "compute_next_version",
     "current_version",
     "current_view",
     "diagnose_chain",
+    "is_retired",
     "link_supersedes",
     "plan_excision",
     "plan_raced_resolution",
     "plan_relink",
+    "retired_version",
     "settled_chains",
     "validate_chain",
 ]
@@ -113,6 +119,32 @@ def link_supersedes(prev: PersonaChunk, new_id: str) -> PersonaChunk:
     assert prev.provenance is not None  # narrowing for type checker
     new_provenance = prev.provenance.model_copy(update={"superseded_by": new_id})
     return prev.model_copy(update={"provenance": new_provenance})
+
+
+def is_retired(chunk: PersonaChunk) -> bool:
+    """Whether this version was retired: it points at itself (R9-390)."""
+    return chunk.provenance is not None and chunk.provenance.superseded_by == chunk.id
+
+
+def retired_version(existing: Iterable[PersonaChunk], logical_id: str) -> PersonaChunk | None:
+    """The version that ended a retired chain, or None when the chain is not retired."""
+    return next(
+        (
+            c
+            for c in existing
+            if c.provenance is not None and c.provenance.logical_id == logical_id and is_retired(c)
+        ),
+        None,
+    )
+
+
+def can_be_superseded(chunk_id: str, superseded_by: str | None, new_id: str) -> bool:
+    """Whether a stored version may take ``new_id`` as its successor.
+
+    A current version may, and so may a retired one, which is how a chain is revived. Retiring
+    (``new_id`` is the version's own id) needs a current one, so a chain is retired once.
+    """
+    return superseded_by is None or superseded_by == chunk_id != new_id
 
 
 def validate_chain(chain: list[PersonaChunk]) -> None:
@@ -486,9 +518,10 @@ def plan_relink(chain: list[PersonaChunk]) -> dict[str, str | None]:
     """The links a repairable chain SHOULD have, for the rows that do not have them.
 
     The links are fully determined by the version order: version N points at version N+1, and
-    the newest version points at nothing. That is only a safe thing to assert because
-    :func:`diagnose_chain` refuses every shape where the version order is not the truth, so
-    this function must never be called on a diagnosis that is not ``repairable``.
+    the newest version points at nothing, or at itself when the chain is retired. That is only
+    a safe thing to assert because :func:`diagnose_chain` refuses every shape where the version
+    order is not the truth, so this function must never be called on a diagnosis that is not
+    ``repairable``.
 
     Returns a map of chunk id to its correct ``superseded_by`` (``None`` meaning current),
     containing only the rows that are currently wrong. An empty map means nothing to do.
@@ -496,8 +529,10 @@ def plan_relink(chain: list[PersonaChunk]) -> dict[str, str | None]:
     ordered = _sorted_by_version(chain)
     wanted: dict[str, str | None] = {}
     for i, chunk in enumerate(ordered):
-        correct = ordered[i + 1].id if i + 1 < len(ordered) else None
         actual = chunk.provenance.superseded_by if chunk.provenance is not None else None
+        correct: str | None = chunk.id if is_retired(chunk) else None
+        if i + 1 < len(ordered):
+            correct = ordered[i + 1].id
         if actual != correct:
             wanted[chunk.id] = correct
     return wanted
@@ -557,7 +592,12 @@ def current_view(chunks: Iterable[PersonaChunk]) -> list[PersonaChunk]:
     current = [
         c for c in materialised if c.provenance is None or c.provenance.superseded_by is None
     ]
-    covered = {c.provenance.logical_id for c in current if c.provenance is not None}
+    covered = {
+        c.provenance.logical_id
+        for c in materialised
+        # A retired chain has no current version on purpose, so it is not rescued.
+        if c.provenance is not None and (c.provenance.superseded_by is None or is_retired(c))
+    }
 
     orphaned: dict[str, PersonaChunk] = {}
     for chunk in materialised:

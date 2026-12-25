@@ -51,7 +51,7 @@ Per-spec entries are added by the close-out phase of each spec.
   `PERSONA_API_AVATAR_GENERATION_ENABLED=false`, new personas keep their default mark, asking
   for a new portrait says it is off, and nobody is charged for one. Uploaded avatars and the
   "Create an image" tool keep working. On by default; off on the hosted service.
-- **A page on claude.ai can talk as your persona.** Open Persona can be added to Claude as a
+- **A page on claude.ai can talk as your persona.** Open Personas can be added to Claude as a
   custom connector. You sign in with your own account, the page gets the persona's instructions
   with what it remembers, Claude answers on your own plan, and the turn is saved to the
   persona's memory. Preparing and saving a turn uses no credits and calls no model on our side.
@@ -543,6 +543,14 @@ Per-spec entries are added by the close-out phase of each spec.
   Only a query that answered in time counts as taken in time in that share.
   `PERSONA_VOICE_GRAPH_QUERY_WORKERS` takes its default from the runtime pool's own, so the
   documented and the actual default cannot drift apart.
+- **A fact or view you remove from a persona is no longer recalled (R9-390).** Saving a persona
+  added and changed facts but never took the removed ones out of its memory, so they kept coming
+  back in its answers. Now, after a save, only the facts and views in the persona's text are
+  recalled. Nothing is deleted: a removed fact keeps its history, and works again if you put it
+  back. What the persona learned itself is never touched. Existing personas are put right the
+  next time they are saved. **For a custom memory transport:** `supersedes` may now name a
+  version as its own replacement, which retires it, and may name a retired version, which brings
+  it back; `persona.stores.versioning.can_be_superseded` is the rule.
 - **A model call is one request to the provider, not up to three (R9-336).** The chat
   backends and the OpenAI, OpenRouter and NVIDIA image backends built their `openai` and
   `anthropic` SDK clients with the SDK's default of two automatic retries, so a failing
