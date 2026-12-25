@@ -355,6 +355,11 @@ Per-spec entries are added by the close-out phase of each spec.
   is off by default, so nothing was lost.
 - **A long persona name stays inside its Message button** on the persona page; it ends in dots
   instead of running over the edge.
+- **An uploaded photo no longer keeps where it was taken (R9-455).** Location, camera data, notes
+  and comments were only removed from pictures that had to be made smaller; now they are left out
+  of every picture you upload, moving ones too, and so is anything hidden behind the picture's
+  end. A photo taken with the phone upright also no longer lies on its side. Pictures uploaded
+  before this are not changed.
 - **Self-hosted: a search no longer leaves out a stored memory now and then.** The local vector
   index is approximate and skipped a row in about one of 300 searches, even with only five
   stored. What a short answer left out is now read directly. A search also works when the
