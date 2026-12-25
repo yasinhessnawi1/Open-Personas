@@ -96,7 +96,8 @@ def _share(engine: Engine) -> None:
             conn.execute(
                 text(
                     "INSERT INTO memory_chunks "
-                    "(id, persona_id, kind, text, embedding, content_hash) VALUES (:k, 'copy', :k, 'x', array_fill(0, ARRAY[384])::vector, :k)"
+                    "(id, persona_id, kind, text, embedding, content_hash) VALUES "
+                    "(:k, 'copy', :k, 'x', array_fill(0, ARRAY[384])::vector, :k)"
                 ),
                 {"k": kind},
             )
