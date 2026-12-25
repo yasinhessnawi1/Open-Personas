@@ -60,6 +60,7 @@ from persona_api.services.background_billing import (
     bill_background_llm,
     meter_background_free_model,
 )
+from persona_api.services.conversation_memory_forget import hold_owners
 from persona_api.services.llm_usage_collector import UsageTotals, collect_llm_usage
 
 if TYPE_CHECKING:
@@ -125,7 +126,7 @@ class SynthesisRepository(Protocol):
         ...
 
     def exists(self, conn: Connection, *, owner_id: str, payload: SynthesisJobPayload) -> bool:
-        """Whether the interaction is still there: one row, not the transcript (R9-284)."""
+        """Whether the interaction is still there, held until the caller's commit (R9-352)."""
         ...
 
     def advance(
@@ -374,13 +375,24 @@ class PgSynthesisRepository:
         self,
         conn: Connection,
         *,
-        owner_id: str,  # noqa: ARG002 - the job's connection is already owner scoped
+        owner_id: str,
         payload: SynthesisJobPayload,
     ) -> bool:
+        """Whether the conversation is still there, holding it ``FOR KEY SHARE`` if so.
+
+        R9-352: a delete that starts after this look waits for the job's commit and then
+        deletes the marker the job wrote; without the lock the marker could land after the
+        delete, where nothing reaches it. The owner and the persona are held first, the order
+        every erasure takes these rows in (:func:`hold_owners`). Nothing waits on a model
+        here: the caller writes the marker and commits.
+        """
         if payload.interaction_kind != InteractionKind.CONVERSATION.value:
             return False
+        hold_owners(conn, owner_id=owner_id, conversation_id=payload.interaction_id)
         found = conn.execute(
-            select(conversations.c.id).where(conversations.c.id == payload.interaction_id)
+            select(conversations.c.id)
+            .where(conversations.c.id == payload.interaction_id)
+            .with_for_update(read=True, key_share=True)
         ).first()
         return found is not None
 
