@@ -30,6 +30,8 @@ from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
+from pydantic import ValidationError
+
 from persona.errors import MCPConnectionError, MCPServerUnavailableError
 from persona.logging import get_logger
 from persona.tools.audit import ToolAuditEvent
@@ -53,20 +55,74 @@ __all__ = ["MCPClient", "disconnect_all", "load_mcp_clients"]
 
 _logger = get_logger("tools.mcp.client")
 
+_USED_OF_A_TOOL = ("name", "description", "inputSchema", "outputSchema")
+#: How much of a tool's name goes into the log when the tool cannot be read.
+_NAME_IN_LOG = 100
 
-async def _accept_loose_schemas(message: Any, call_next: Callable[[Any], Awaitable[Any]]) -> Any:  # noqa: ANN401
-    """Middleware of the library: let a tool in whose schema does not say it is an object.
 
-    The protocol asks for ``"type": "object"`` and the library refuses the whole list of tools
-    when one of them lacks it. Its version 1 did not, so servers like that are in use.
+def _object_schema(schema: Any) -> Any:  # noqa: ANN401 - whatever the server sent
+    """``schema`` with what a server left out or wrote oddly, where only one thing can be meant.
+
+    No ``type``, or one that also allows null, is an object: arguments always are. An empty list
+    as ``properties`` is how PHP writes an empty object. Anything else stays as it is.
+    """
+    if not isinstance(schema, dict):
+        return schema
+    kind = schema.get("type")
+    if kind is None or (isinstance(kind, list) and "object" in kind):
+        schema = {**schema, "type": "object"}
+    if schema.get("properties") == []:
+        schema = {**schema, "properties": {}}
+    return schema
+
+
+def _is_readable(tool: dict[str, Any]) -> bool:
+    """Whether the library takes a list with this tool in it."""
+    from mcp.types import ListToolsResult
+    from mcp_types.methods import validate_server_result
+    from mcp_types.version import LATEST_HANDSHAKE_VERSION
+
+    listed = {"tools": [tool]}
+    try:
+        validate_server_result("tools/list", LATEST_HANDSHAKE_VERSION, listed)
+        ListToolsResult.model_validate(listed)
+    except ValidationError:
+        return False
+    return True
+
+
+async def _keep_good_tools(
+    server_name: str,
+    message: Any,  # noqa: ANN401 - the library's own
+    call_next: Callable[[Any], Awaitable[Any]],
+) -> Any:  # noqa: ANN401
+    """Middleware of the library: leave out a tool that cannot be read, not the whole server.
+
+    The library refuses the whole list when one tool in it is odd. Its version 1 took nearly
+    everything, so servers like that are in use. A tool whose arguments we would have to guess
+    is left out: the model would call it wrongly.
     """
     result = await call_next(message)
-    if message.method == "tools/list" and isinstance(result.get("tools"), list):
-        for tool in result["tools"]:
-            for key in ("inputSchema", "outputSchema"):
-                if isinstance(tool, dict) and isinstance(tool.get(key), dict):
-                    tool[key] = {**tool[key], "type": "object"}
-    return result
+    if message.method != "tools/list" or not isinstance(result.get("tools"), list):
+        return result
+    kept: list[dict[str, Any]] = []
+    for sent in result["tools"]:
+        # What we use of a tool. An odd icon or title is no reason to lose it.
+        tool = {k: sent[k] for k in _USED_OF_A_TOOL if k in sent} if isinstance(sent, dict) else {}
+        for key in ("inputSchema", "outputSchema"):
+            if key in tool:
+                tool[key] = _object_schema(tool[key])
+        name = str(tool.get("name"))[:_NAME_IN_LOG]
+        if not _is_readable(tool) and "outputSchema" in tool:
+            # Only for checking results, and the model never sees it.
+            del tool["outputSchema"]
+            if _is_readable(tool):
+                _logger.warning("mcp tool results go unchecked", server=server_name, tool=name)
+        if _is_readable(tool):
+            kept.append(tool)
+        else:
+            _logger.warning("mcp tool left out: unreadable", server=server_name, tool=name)
+    return {**result, "tools": kept}
 
 
 class MCPClient:
@@ -275,7 +331,8 @@ class MCPClient:
                 yield streams
 
         await connection.open(
-            transport(), partial(ClientSession, middleware=[_accept_loose_schemas])
+            transport(),
+            partial(ClientSession, middleware=[partial(_keep_good_tools, self._server_name)]),
         )
         if self._closed:
             # Closed while this connection was being opened (another task's call reopened it).

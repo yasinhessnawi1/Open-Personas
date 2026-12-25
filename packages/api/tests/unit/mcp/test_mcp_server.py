@@ -11,6 +11,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator  # noqa: TC003 - fixture signatures
 from contextlib import contextmanager
+from importlib.metadata import version
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -449,7 +450,9 @@ def test_the_first_handshake_works(client: TestClient) -> None:
             "clientInfo": {"name": "t", "version": "1"},
         },
     )
-    assert response.json()["result"]["serverInfo"]["name"] == "Open Personas"
+    about_us = response.json()["result"]["serverInfo"]
+    assert about_us["name"] == "Open Personas"
+    assert about_us["version"] == version("persona-api")
 
 
 def test_only_save_turn_is_marked_as_writing(client: TestClient) -> None:

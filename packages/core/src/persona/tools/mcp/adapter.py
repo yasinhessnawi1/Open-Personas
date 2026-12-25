@@ -51,9 +51,8 @@ _logger = get_logger("tools.mcp.adapter")
 def _is_auth_error(exc: BaseException) -> bool:
     """True iff ``exc`` (or its cause/context chain) is an HTTP 401 (Spec R8, R8-D-5).
 
-    The MCP SDK surfaces a transport 401 wrapped in its own error types, so walk the
-    ``__cause__``/``__context__`` chain and check for a ``response.status_code == 401``,
-    a ``status_code == 401`` attribute, or a ``401``/``Unauthorized`` marker in the text.
+    Only the status counts, never the text of an error. The call is sent again after this, and
+    a tool that did its work can also fail with a text that says 401.
     """
     seen: set[int] = set()
     cur: BaseException | None = exc
@@ -63,9 +62,6 @@ def _is_auth_error(exc: BaseException) -> bool:
         if response is not None and getattr(response, "status_code", None) == 401:
             return True
         if getattr(cur, "status_code", None) == 401:
-            return True
-        text = str(cur)
-        if "401" in text or "Unauthorized" in text:
             return True
         cur = cur.__cause__ or cur.__context__
     return False

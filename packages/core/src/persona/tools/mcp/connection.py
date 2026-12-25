@@ -405,7 +405,13 @@ class MCPConnection:
         task.add_done_callback(lambda task: self._request_ended(call, task))
 
     async def _note_response(self, response: httpx2.Response) -> None:
-        """Hear of an HTTP error, in the task that sent the request."""
+        """Hear of an HTTP error, in the task that sent the request.
+
+        Only an answer to the call itself says that it was refused. The same task also asks for
+        the rest of a dropped answer (a GET): the call was taken in then, and may be done.
+        """
+        if response.request.method != "POST":
+            return
         task = asyncio.current_task()
         call = next((c for c in self._waiting if c.request is task), None)
         if call is None or not response.is_error:

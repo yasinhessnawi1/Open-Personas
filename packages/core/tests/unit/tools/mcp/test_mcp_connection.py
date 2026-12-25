@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import socket
 import weakref
 from typing import TYPE_CHECKING, Any
 
 import httpx2
 import pytest
+from loguru import logger as _loguru_logger
 from persona.config import PersonaCoreConfig
 from persona.errors import MCPServerUnavailableError
 from persona.schema.persona import Persona, PersonaIdentity
@@ -210,31 +212,94 @@ async def test_a_server_that_does_not_open_is_left_out_and_leaves_nothing(
     assert await _left_open(server) == (0, 0)
 
 
-@pytest.mark.asyncio
-async def test_a_tool_with_a_loose_schema_does_not_cost_the_whole_server(
-    server: InProcessMCPServer,
-) -> None:
-    """The protocol wants ``"type": "object"`` in a schema, and not every server says it."""
+_Q = {"type": "object", "properties": {"q": {"type": "string"}}}
 
-    async def loose(_request: httpx2.Request, message: dict[str, Any]) -> httpx2.Response:
-        properties = {"properties": {"q": {"type": "string"}}}
-        tools = [
-            {"name": "ping", "inputSchema": {}},
-            {"name": "search", "inputSchema": {"type": "object", **properties}},
-            {"name": "find", "inputSchema": properties},
-        ]
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("odd", "schema"),
+    [
+        pytest.param({"inputSchema": {}}, {"type": "object"}, id="an empty schema"),
+        pytest.param({"inputSchema": {"properties": _Q["properties"]}}, _Q, id="no type"),
+        pytest.param({"inputSchema": {**_Q, "type": ["object", "null"]}}, _Q, id="or null"),
+        pytest.param(
+            {"inputSchema": {"type": "object", "properties": []}},
+            {"type": "object", "properties": {}},
+            id="an empty list of properties",
+        ),
+        pytest.param(
+            {"inputSchema": _Q, "icons": [{"src": "a", "theme": "sepia"}]}, _Q, id="an odd icon"
+        ),
+        pytest.param({"inputSchema": _Q, "title": 7, "annotations": "x"}, _Q, id="an odd title"),
+        pytest.param({"inputSchema": _Q, "outputSchema": {"type": "array"}}, _Q, id="odd results"),
+        # What the arguments are would be a guess, so the tool is left out.
+        pytest.param({"inputSchema": {**_Q, "properties": ["q"]}}, None, id="a list of names"),
+        pytest.param({"inputSchema": {**_Q, "required": True}}, None, id="required: true"),
+        pytest.param(
+            {"inputSchema": {"type": "object", "properties": {"q": "string"}}},
+            None,
+            id="a text for a property",
+        ),
+        pytest.param({"inputSchema": {"type": "array"}}, None, id="not an object"),
+        pytest.param({}, None, id="no schema"),
+        pytest.param({"inputSchema": _Q, "name": None}, None, id="no name"),
+    ],
+)
+async def test_one_odd_tool_does_not_cost_the_whole_server(
+    server: InProcessMCPServer, odd: dict[str, Any], schema: dict[str, Any] | None
+) -> None:
+    async def lists(_request: httpx2.Request, message: dict[str, Any]) -> httpx2.Response:
+        tools = [{"name": "odd", **odd}, {"name": "search", "inputSchema": _Q}]
         return httpx2.Response(200, json=reply(message, {"tools": tools}))
 
-    server.on["tools/list"] = loose
+    server.on["tools/list"] = lists
+    lines: list[str] = []
+    sink = _loguru_logger.add(lambda line: lines.append(str(line)), level="WARNING")
     client = _client()
-    await client.connect()
-    ping, search, find = client.get_tools()
-    out = await ping.execute()
+    try:
+        await client.connect()
+        found = {tool.name: tool for tool in client.get_tools()}
+        answers = [await tool.execute() for tool in found.values()]
+    finally:
+        _loguru_logger.remove(sink)
+        await client.disconnect()
+
+    assert found["mcp:demo:search"].parameters_schema == _Q
+    if schema is None:
+        assert "mcp:demo:odd" not in found
+        assert "tool left out" in "".join(lines)
+    else:
+        assert found["mcp:demo:odd"].parameters_schema == schema
+        assert "tool left out" not in "".join(lines)
+    assert not any(out.is_error for out in answers)
+    assert await _left_open(server) == (0, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("checked", [True, False], ids=["a person's own", "an operator's"])
+async def test_the_address_of_a_persons_own_server_is_checked(
+    server: InProcessMCPServer, monkeypatch: pytest.MonkeyPatch, checked: bool
+) -> None:
+    """With the real clients: only the socket and the name lookup are replaced."""
+    monkeypatch.undo()  # the clients of the `server` fixture
+
+    async def answer(_self: object, request: httpx2.Request) -> httpx2.Response:
+        await request.aread()
+        return await server._answer(request)
+
+    def inside(*_a: object, **_k: object) -> list[Any]:
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", 443))]
+
+    monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", answer)
+    monkeypatch.setattr(socket, "getaddrinfo", inside)
+    client = _client(enforce_ssrf=checked)
+    async with asyncio.timeout(_FOR_EVER):
+        await client.connect(strict=False)
+    connected = client.is_connected
     await client.disconnect()
 
-    assert (out.is_error, out.content) == (False, "ping!")
-    assert find.parameters_schema == search.parameters_schema
-    assert await _left_open(server) == (0, 0)
+    assert connected is not checked
+    assert len(server.sign_ins) == (0 if checked else 1)
 
 
 # The limits.
@@ -428,6 +493,44 @@ async def test_a_lost_answer_is_noticed_whatever_became_of_another_call(
     assert await _left_open(server) == (0, 0)
 
 
+@pytest.mark.asyncio
+async def test_the_library_is_given_the_limits_for_a_silent_server(
+    server: InProcessMCPServer,
+) -> None:
+    limits: list[Any] = []
+
+    async def note(request: httpx2.Request, message: dict[str, Any]) -> httpx2.Response:
+        limits.append(request.extensions["timeout"])
+        return server.ordinary(message)
+
+    server.on["tools/call"] = note
+    client = _client()
+    await client.connect()
+    await client.get_tools()[0].execute()
+    await client.disconnect()
+    assert limits == [{"connect": 30.0, "read": 300.0, "write": 30.0, "pool": 30.0}]
+
+
+@pytest.mark.asyncio
+async def test_a_large_answer_in_one_event_arrives(server: InProcessMCPServer) -> None:
+    """The library stops at 1 MiB for one event unless told otherwise."""
+    size = 1024 * 1024 + 1
+
+    async def large(_request: httpx2.Request, message: dict[str, Any]) -> httpx2.Response:
+        async def events() -> AsyncIterator[bytes]:
+            yield event(reply(message, text("x" * size)))
+
+        return stream(events())
+
+    server.on["tools/call"] = large
+    client = _client()
+    await client.connect()
+    async with asyncio.timeout(_FOR_EVER):
+        out = await client.get_tools()[0].execute()
+    await client.disconnect()
+    assert (out.is_error, len(out.content)) == (False, size)
+
+
 # A real cancel.
 
 
@@ -570,6 +673,72 @@ async def test_a_sign_in_that_cannot_be_renewed_is_an_ordinary_error(
     assert second.content == "MCP server disconnected"
     assert server.sign_ins == ["Bearer old"], "no further sign-in with a token that ran out"
     assert await _left_open(server) == (0, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 403, 404, 405, 500])
+async def test_a_call_whose_answer_cannot_be_picked_up_is_not_sent_again(
+    server: InProcessMCPServer, status: int
+) -> None:
+    """The server took the call in and the line dropped. What it answers to the request for the
+    rest says nothing about the call, which may be done, nor about the connection."""
+
+    async def drops(_request: httpx2.Request, _message: dict[str, Any]) -> httpx2.Response:
+        async def events() -> AsyncIterator[bytes]:
+            yield event(event_id="1", retry=1)
+
+        return stream(events())
+
+    renewals: list[str] = []
+
+    async def renew() -> dict[str, str]:
+        renewals.append("renewed")
+        return {"Authorization": "Bearer new"}
+
+    server.on = {"tools/call": drops, "GET": refuse(status)}
+    client = _client(headers={"Authorization": "Bearer old"}, reauth=renew)
+    await client.connect()
+    ping, search = client.get_tools()
+    async with asyncio.timeout(_FOR_EVER):
+        out = await ping.execute(q="rent")
+        del server.on["tools/call"]
+        later = await search.execute()
+    await client.disconnect()
+
+    assert (out.is_error, out.content) == (True, _NO_RESULT)
+    assert server.calls == [{"q": "rent"}, {}]
+    assert renewals == []
+    assert later.content == "search!"
+    assert len(server.sign_ins) == 1, "the connection was good"
+    assert await _left_open(server) == (0, 0)
+
+
+@pytest.mark.asyncio
+async def test_a_tool_that_failed_with_the_text_401_is_not_called_again(
+    server: InProcessMCPServer,
+) -> None:
+    """The tool ran, and something it asked in turn refused it."""
+
+    async def fails(_request: httpx2.Request, message: dict[str, Any]) -> httpx2.Response:
+        error = {"code": -32000, "message": "sent the mail, then the archive said 401 Unauthorized"}
+        return httpx2.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "error": error})
+
+    renewals: list[str] = []
+
+    async def renew() -> dict[str, str]:
+        renewals.append("renewed")
+        return {"Authorization": "Bearer new"}
+
+    server.on["tools/call"] = fails
+    client = _client(headers={"Authorization": "Bearer old"}, reauth=renew)
+    await client.connect()
+    async with asyncio.timeout(_FOR_EVER):
+        out = await client.get_tools()[0].execute(q="rent")
+    await client.disconnect()
+
+    assert out.is_error
+    assert server.calls == [{"q": "rent"}]
+    assert renewals == []
 
 
 # After a connection was lost, and after it was closed.

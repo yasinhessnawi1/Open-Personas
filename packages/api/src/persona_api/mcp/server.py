@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager, nullcontext
+from importlib.metadata import version
 from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeVar
 from urllib.parse import urlsplit
 
@@ -250,6 +251,7 @@ def _build_server(
 
     server = MCPServer(
         "Open Personas",
+        version=version("persona-api"),
         instructions=(
             "Talk as one of the user's personas. Call prepare_turn before each answer and "
             "save_turn after it."
