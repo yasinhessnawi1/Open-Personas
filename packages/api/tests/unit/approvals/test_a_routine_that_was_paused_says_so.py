@@ -153,6 +153,27 @@ async def test_a_routine_at_its_limit_writes_to_the_person_and_stops_coming_due(
     assert queued == ["revived"]
 
 
+def test_a_limit_raised_while_the_pause_is_being_written_leaves_the_schedule_on(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Raise cap lands after the task is paused and before its schedule is."""
+    task = _routine(engine)
+    enforcer = BudgetEnforcer(engine=engine, tasks=TaskStore(engine), queue=JobQueue(engine))
+    pause = ScheduleStore.pause
+
+    def _raised_first(self: ScheduleStore, *args: Any, **kwargs: Any) -> object:  # noqa: ANN401
+        raised = enforcer.extend(_OWNER, "t1", 20_000, now=_NOW)
+        assert raised.outcome is ExtensionOutcome.APPLIED
+        return pause(self, *args, **kwargs)
+
+    monkeypatch.setattr(ScheduleStore, "pause", _raised_first)
+
+    enforcer.enforce(_OWNER, task, now=_NOW)
+
+    assert _paused(engine) == (False, False)
+    assert ScheduleStore(engine).get(_OWNER, "s1").next_fire_at is not None
+
+
 def test_a_routine_below_its_limit_is_left_alone(engine: Engine) -> None:
     task = _routine(engine, spent=_CAP // 2)
     enforcer = BudgetEnforcer(engine=engine, tasks=TaskStore(engine), queue=JobQueue(engine))
