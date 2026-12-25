@@ -22,6 +22,7 @@ __all__ = [
     "InvalidQuestionAnswerError",
     "InvalidSubscriptionModeError",
     "ScheduleParseError",
+    "ScheduleTimePassedError",
     "TierNotConfiguredError",
 ]
 
@@ -56,6 +57,14 @@ class ScheduleParseError(PersonaError):
     declines plainly and offers an alternative rather than silently approximating a fuzzy
     intent. ``context`` carries the offending phrase and, where known, a suggested
     ``alternative`` the decline message can offer.
+    """
+
+
+class ScheduleTimePassedError(ScheduleParseError):
+    """A change to a schedule could be read, but it has no run left to come.
+
+    Its own type because the answer differs: the cadence was understood, only the moment is gone,
+    so the persona asks for a later one and not for another kind of schedule.
     """
 
 

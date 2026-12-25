@@ -10,7 +10,7 @@ Only the interpreter's reading of the sentence is scripted.
 from __future__ import annotations
 
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
@@ -263,6 +263,42 @@ async def test_make_it_every_2_hours_is_asked_back_and_stored(
     assert changed.recurrence.byhour == tuple(range(0, 24, 2))
     hour, minute = _next_run(changed, _NEW_YORK)
     assert (hour % 2, minute) == (0, 0)
+
+
+def _move_to_moment(engine: Engine, at: datetime) -> Schedule:
+    """The event of a confirmed move to one moment, as the turn hands it over; what is stored."""
+    schedules = ScheduleStore(engine)
+    TaskRescheduleService(
+        task_reader=TaskStore(engine), schedule_store=schedules, engine=engine
+    ).reschedule(
+        {
+            "owner_id": _OWNER,
+            "task_id": _TASK,
+            "timezone": _NEW_YORK,
+            "recurrence_rrule": None,
+            "one_time_at": at.isoformat(),
+            "skip_next": False,
+        }
+    )
+    return schedules.get(_OWNER, _SCHEDULE)
+
+
+def test_a_routine_is_not_replaced_by_a_moment_long_past(engine: Engine) -> None:
+    before = ScheduleStore(engine).get(_OWNER, _SCHEDULE)
+
+    after = _move_to_moment(engine, datetime.now(UTC) - timedelta(hours=1))
+
+    assert after.recurrence == before.recurrence
+    assert after.one_time_at is None
+    assert after.next_fire_at == before.next_fire_at
+
+
+def test_a_moment_that_passed_while_the_yes_was_saved_still_runs(engine: Engine) -> None:
+    after = _move_to_moment(engine, datetime.now(UTC) - timedelta(seconds=2))
+
+    assert after.recurrence is None
+    assert after.next_fire_at is not None
+    assert after.next_fire_at == after.one_time_at
 
 
 @pytest.mark.asyncio

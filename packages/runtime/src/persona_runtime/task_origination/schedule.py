@@ -33,7 +33,7 @@ __all__ = [
 ]
 
 
-def _validate_timezone(timezone: str, *, phrase: str) -> ZoneInfo:
+def validate_timezone(timezone: str, *, phrase: str) -> ZoneInfo:
     """Resolve an IANA timezone, or decline honestly (fail-fast, parse-honesty)."""
     try:
         return ZoneInfo(timezone)
@@ -156,7 +156,7 @@ def parse_recurrence(rrule: str, timezone: str, *, phrase: str = "") -> ParsedSc
         ScheduleParseError: The candidate is not a representable rule, or the timezone is
             unknown — the persona declines and offers a fixed alternative (parse-honesty).
     """
-    _validate_timezone(timezone, phrase=phrase)
+    validate_timezone(timezone, phrase=phrase)
     # R4 (BUG A): a sub-daily candidate ("every 15 minutes" → FREQ=MINUTELY;INTERVAL=15)
     # is normalized to its A1-expressible pinned-DAILY wall-clock grid when the interval
     # divides the clock; a non-divisor declines honestly with the nearest cadences.
@@ -206,7 +206,7 @@ def parse_one_time(
             "one-time schedule instant must be tz-aware",
             context={"phrase": phrase},
         )
-    zone = _validate_timezone(timezone, phrase=phrase)
+    zone = validate_timezone(timezone, phrase=phrase)
     return ParsedSchedule(
         one_time_at=at,
         timezone=timezone,

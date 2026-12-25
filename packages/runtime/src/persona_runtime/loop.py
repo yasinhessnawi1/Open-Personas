@@ -67,7 +67,7 @@ from persona_runtime.agentic.events import RunEvent
 from persona_runtime.ambiguity import DetectionContext, detect_ambiguity, should_ask
 from persona_runtime.cost import PricedRound, compute_turn_cost, price_rounds
 from persona_runtime.emotional import ConvertMode, FeelingTagConverter, convert_text
-from persona_runtime.errors import ScheduleParseError
+from persona_runtime.errors import ScheduleParseError, ScheduleTimePassedError
 from persona_runtime.graph_window import set_recent_window_from_messages
 from persona_runtime.initiative.verbs import (
     InitiativeVerb,
@@ -125,7 +125,10 @@ from persona_runtime.task_origination import (
     render_echo,
     steering_reply,
 )
-from persona_runtime.task_origination.reschedule_flow import assemble_reschedule_echo
+from persona_runtime.task_origination.reschedule_flow import (
+    assemble_reschedule_echo,
+    change_has_passed,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
@@ -355,6 +358,9 @@ _STEER_FAILED_TEXT = "I couldn't change that task just now. Try again from its t
 #: Reschedule acknowledgements (Spec A8, T6). The actual retime/rerule happens api-side off the
 #: emitted event, through the CAS-guarded door; this is the immediate honest ack.
 _RESCHEDULE_APPLIED_TEXT = "Done. I've moved it. The next run is at the new time."
+_RESCHEDULE_PASSED_TEXT = (
+    "That time has already passed, so nothing has changed. Ask me again with a later time."
+)
 _RESCHEDULE_DECLINE_TEXT = (
     "I couldn't set that cadence reliably. Want to try a fixed daily or weekly time instead?"
 )
@@ -1070,17 +1076,17 @@ class ConversationLoop:
             pending_r = _pending_reschedule_event(conversation)
             if pending_r is not None:
                 if is_affirmative_confirmation(user_message):
-                    if on_event is not None:
-                        await on_event(RunEvent.task_rescheduled(**pending_r))  # type: ignore[arg-type]
-                    yield _text_chunk(_RESCHEDULE_APPLIED_TEXT)
                     now_r = datetime.now(UTC)
+                    passed = change_has_passed(pending_r, now=now_r)
+                    ack_r = _RESCHEDULE_PASSED_TEXT if passed else _RESCHEDULE_APPLIED_TEXT
+                    if on_event is not None and not passed:
+                        await on_event(RunEvent.task_rescheduled(**pending_r))  # type: ignore[arg-type]
+                    yield _text_chunk(ack_r)
                     conversation.messages.append(
                         ConversationMessage(role="user", content=user_message, created_at=now_r)
                     )
                     conversation.messages.append(
-                        ConversationMessage(
-                            role="assistant", content=_RESCHEDULE_APPLIED_TEXT, created_at=now_r
-                        )
+                        ConversationMessage(role="assistant", content=ack_r, created_at=now_r)
                     )
                     yield _final_chunk(None)
                     return
@@ -1133,8 +1139,13 @@ class ConversationLoop:
                                 quiet_hours=quiet,
                                 now=now_re,
                             )
-                        except ScheduleParseError:
-                            yield _text_chunk(_RESCHEDULE_DECLINE_TEXT)
+                        except ScheduleParseError as exc:
+                            decline = (
+                                _RESCHEDULE_PASSED_TEXT
+                                if isinstance(exc, ScheduleTimePassedError)
+                                else _RESCHEDULE_DECLINE_TEXT
+                            )
+                            yield _text_chunk(decline)
                             conversation.messages.append(
                                 ConversationMessage(
                                     role="user", content=user_message, created_at=now_re
@@ -1143,7 +1154,7 @@ class ConversationLoop:
                             conversation.messages.append(
                                 ConversationMessage(
                                     role="assistant",
-                                    content=_RESCHEDULE_DECLINE_TEXT,
+                                    content=decline,
                                     created_at=now_re,
                                 )
                             )

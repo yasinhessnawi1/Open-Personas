@@ -1719,7 +1719,9 @@ class RuntimeFactory:
             recognizer,
             ModelAmendmentInterpreter(backend=backend),
             ModelSteeringInterpreter(backend=backend),
-            ModelRescheduleInterpreter(backend=backend),
+            ModelRescheduleInterpreter(
+                backend=backend, timezone_provider=self._build_schedule_timezone_provider()
+            ),
         )
 
     def _build_initiative_verb_interpreter(self) -> InitiativeVerbInterpreter | None:

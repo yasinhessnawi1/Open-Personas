@@ -17,7 +17,7 @@ worker runs after the turn already streamed its reply), so it is a loud, specifi
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Protocol
 
 from persona.errors import ScheduleNotFoundError, ScheduleStateError, TaskNotFoundError
@@ -38,6 +38,10 @@ if TYPE_CHECKING:
 __all__ = ["TaskScheduleReader", "TaskRescheduleService"]
 
 _logger = get_logger("api.task_reschedule")
+
+#: How long after the user's yes a change can reach this service: it is applied when the turn that
+#: took the yes has ended.
+_YES_TO_SAVED = timedelta(minutes=1)
 
 
 class TaskScheduleReader(Protocol):
@@ -109,6 +113,17 @@ class TaskRescheduleService:
             if isinstance(one_time_raw, str)
             else None
         )
+        if one_time is not None and one_time <= now:
+            # Stored as it is, it would have no next run, and a routine would be gone for good. The
+            # turn refuses a moment that has passed at the yes, so a fresh one passed in the
+            # seconds since and runs now, as agreed. An older one leaves the schedule alone.
+            if now - one_time > _YES_TO_SAVED:
+                _logger.warning(
+                    "reschedule to a moment that has passed; the schedule is left as it was",
+                    schedule_id=schedule_id,
+                )
+                return
+            one_time = now + timedelta(seconds=1)
         new_schedule: Schedule = current.model_copy(
             update={
                 "recurrence": recurrence,

@@ -6,7 +6,7 @@ re-echo and the pending proposal between the two turns are the real ones.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, tzinfo
 from typing import TYPE_CHECKING
 
 import pytest
@@ -54,8 +54,12 @@ class _Reader:
 class _Interpreter:
     """Reads every message as this one change to the live task."""
 
-    def __init__(self, rrule: str) -> None:
-        self._intent = RescheduleIntent(task_id=_TASK_ID, recurrence_rrule=rrule)
+    def __init__(self, change: str | datetime) -> None:
+        self._intent = (
+            RescheduleIntent(task_id=_TASK_ID, recurrence_rrule=change)
+            if isinstance(change, str)
+            else RescheduleIntent(task_id=_TASK_ID, one_time_at=change)
+        )
 
     async def interpret(
         self,
@@ -77,11 +81,11 @@ class _Zones:
         return self._zone
 
 
-def _change_loop(rrule: str, zones: _Zones) -> ConversationLoop:
+def _change_loop(change: str | datetime, zones: _Zones) -> ConversationLoop:
     return _loop(  # type: ignore[no-any-return]
         ScriptedBackend([ScriptedRound(text="an ordinary answer, never wanted here")]),
         task_reader_provider=_Reader,
-        reschedule_interpreter=_Interpreter(rrule),
+        reschedule_interpreter=_Interpreter(change),
         schedule_timezone_provider=zones,
     )
 
@@ -100,6 +104,66 @@ async def _turn(
 
     text = "".join([c.delta or "" async for c in loop.turn(conversation, message, on_event)])
     return text, events
+
+
+def _loop_time(monkeypatch: pytest.MonkeyPatch, now: datetime) -> None:
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> datetime:  # type: ignore[override]
+            return now.astimezone(tz)
+
+    monkeypatch.setattr("persona_runtime.loop.datetime", _Clock)
+
+
+_PASSED = "That time has already passed, so nothing has changed. Ask me again with a later time."
+
+
+async def test_moving_it_to_one_moment_asks_with_the_persons_own_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _loop_time(monkeypatch, datetime(2026, 7, 6, 12, 0, tzinfo=UTC))
+    at_nine = datetime(2026, 7, 7, 9, 0)  # noqa: DTZ001 - said without a zone, on purpose
+    loop = _change_loop(at_nine, _Zones("Europe/Oslo"))
+    conversation = _conversation()
+
+    question, _ = await _turn(loop, conversation, "move it to tomorrow at 9")
+    assert "once, on Tuesday 07 July at 09:00 your time · Europe/Oslo" in question
+
+    answer, confirmed = await _turn(loop, conversation, "yes")
+    [change] = [e for e in confirmed if e.type == "task_rescheduled"]
+    assert datetime.fromisoformat(change.data["one_time_at"]) == datetime(2026, 7, 7, 7, tzinfo=UTC)
+    assert "I've moved it" in answer
+
+
+async def test_a_moment_that_has_passed_is_refused_and_nothing_waits_for_a_yes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _loop_time(monkeypatch, datetime(2026, 7, 6, 12, 0, tzinfo=UTC))
+    loop = _change_loop(datetime(2026, 7, 5, 9, 0, tzinfo=UTC), _Zones("Europe/Oslo"))
+    conversation = _conversation()
+
+    answer, events = await _turn(loop, conversation, "move it to yesterday at 9")
+
+    assert answer == _PASSED
+    assert conversation.messages[-1].content == _PASSED
+    assert "reschedule_proposal" not in conversation.messages[-1].metadata
+    assert [e for e in events if e.type == "task_rescheduled"] == []
+
+
+async def test_a_yes_that_comes_after_the_moment_changes_nothing_and_says_so(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _loop_time(monkeypatch, datetime(2026, 7, 6, 12, 0, tzinfo=UTC))
+    loop = _change_loop(datetime(2026, 7, 6, 13, 0, tzinfo=UTC), _Zones("Europe/Oslo"))
+    conversation = _conversation()
+    question, _ = await _turn(loop, conversation, "move it to 3 pm")
+    assert question.endswith("Apply that?")
+
+    _loop_time(monkeypatch, datetime(2026, 7, 6, 13, 0, 1, tzinfo=UTC))
+    answer, confirmed = await _turn(loop, conversation, "yes")
+
+    assert answer == _PASSED
+    assert [e for e in confirmed if e.type == "task_rescheduled"] == []
 
 
 async def test_a_change_is_read_in_the_zone_of_that_task_and_the_question_names_it() -> None:

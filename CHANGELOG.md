@@ -520,6 +520,12 @@ Per-spec entries are added by the close-out phase of each spec.
   read in your saved zone, or in the zone that schedule already has when you have none. The
   plan spoken on a call uses your zone too, instead of UTC, and every confirmation names the
   zone it used. Schedules you already have keep their zone until you change them.
+- **Moving a task to one moment works in chat (R9-422).** "Move it to tomorrow at 9" was
+  turned down, or read as 9 in UTC, because the persona was given neither your time zone nor
+  the date. It now counts from your own local time. A moment that has already passed is
+  refused, both when you name it and when your yes comes too late, and nothing changes.
+  Before, the persona said it had moved the task, and a routine became a single run that
+  never came.
 - **"Make it every 2 hours" works in chat (R9-424).** Changing a task or a reminder to a rhythm
   shorter than a day ended in an error, because the rule was read a second time in a form
   that cannot be stored. The persona now asks you back with the new rhythm, and your yes
