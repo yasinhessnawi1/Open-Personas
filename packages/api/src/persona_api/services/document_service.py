@@ -226,6 +226,8 @@ def upload(
             (for the ``[documents]`` extra interim state).
         DocumentTooLongError: The document holds more than is read of one
             document, or takes too long to read. Nothing of it is stored.
+
+    When it cannot be stored, the part that was stored is removed and the error is raised.
     """
     # The name is a name, never a path: only its last part is kept (``upload_name``).
     name = upload_name(filename)
@@ -253,52 +255,67 @@ def upload(
     # failure leaves NO orphan (the folder is removed; nothing was persisted).
     parse_result = read_document(file_bytes, extension=extension, filename=_safe_filename(filename))
     title = filename
-    ingest_result = ingest_document(
-        parse_result=parse_result,
-        conversation_id=conversation_id,
-        doc_ref=doc_ref,
-        title=title,
-        document_format=document_format,
-        document_store=document_store,
-    )
-
-    ref = DocumentRef(
-        doc_ref=doc_ref,
-        filename=_safe_filename(filename),
-        title=title,
-        format=document_format,
-        workspace_path=key,
-        strategy=ingest_result.strategy,
-        token_count=ingest_result.token_count,
-        page_count=parse_result.page_count,
-        pages_without_text=parse_result.pages_without_text,
-        sheet_names=parse_result.sheet_names,
-        size_bytes=parse_result.size_bytes,
-    )
-
-    # R5-D-4: durable writes through the backend (local byte-identical / S3 object),
-    # AFTER a successful parse so a bad upload never persists.
-    file_storage.put(key, file_bytes)
-    if ref.strategy == IngestStrategy.WHOLE_INJECT:
-        text = json.dumps({"text": parse_result.full_text}).encode("utf-8")
-        file_storage.put(f"{key}{_TEXT_SUFFIX}", text)
-    # The ``.meta.json`` DocumentRef sidecar — a SIBLING object (list works on S3).
-    file_storage.put(f"{key}.meta.json", ref.to_sidecar())
-    # Spec 35: ALSO register the upload as a conversation ARTIFACT via the distinct
-    # ``.f5.json`` sidecar so it surfaces in the unified Files viewer; routed as a
-    # sibling object through the SAME backend.
-    write_sidecar(
-        file_storage,
-        key,
-        WorkspaceArtifactMetadata(
-            source="upload",
-            type="doc",
-            producing_spec="14",
+    try:
+        ingest_result = ingest_document(
+            parse_result=parse_result,
             conversation_id=conversation_id,
-            created_at=utcnow(),
-            original_name=_safe_filename(filename),
-        ),
-    )
+            doc_ref=doc_ref,
+            title=title,
+            document_format=document_format,
+            document_store=document_store,
+        )
+
+        ref = DocumentRef(
+            doc_ref=doc_ref,
+            filename=_safe_filename(filename),
+            title=title,
+            format=document_format,
+            workspace_path=key,
+            strategy=ingest_result.strategy,
+            token_count=ingest_result.token_count,
+            page_count=parse_result.page_count,
+            pages_without_text=parse_result.pages_without_text,
+            sheet_names=parse_result.sheet_names,
+            size_bytes=parse_result.size_bytes,
+        )
+
+        # R5-D-4: durable writes through the backend (local byte-identical / S3 object),
+        # AFTER a successful parse so a bad upload never persists.
+        file_storage.put(key, file_bytes)
+        if ref.strategy == IngestStrategy.WHOLE_INJECT:
+            text = json.dumps({"text": parse_result.full_text}).encode("utf-8")
+            file_storage.put(f"{key}{_TEXT_SUFFIX}", text)
+        # The ``.meta.json`` DocumentRef sidecar: a SIBLING object (list works on S3).
+        file_storage.put(f"{key}.meta.json", ref.to_sidecar())
+        # Spec 35: ALSO register the upload as a conversation ARTIFACT via the distinct
+        # ``.f5.json`` sidecar so it surfaces in the unified Files viewer; routed as a
+        # sibling object through the SAME backend.
+        write_sidecar(
+            file_storage,
+            key,
+            WorkspaceArtifactMetadata(
+                source="upload",
+                type="doc",
+                producing_spec="14",
+                conversation_id=conversation_id,
+                created_at=utcnow(),
+                original_name=_safe_filename(filename),
+            ),
+        )
+    except Exception:
+        # Part of it can be stored by now, and no list shows it.
+        try:
+            remove_document(
+                file_storage=file_storage,
+                owner_id=owner_id,
+                persona_id=persona_id,
+                conversation_id=conversation_id,
+                doc_ref=doc_ref,
+                document_store=document_store,
+            )
+        except Exception:  # noqa: BLE001 - the first error is the one to raise
+            _log.exception("a document that was not stored left something behind", ref=doc_ref)
+        raise
 
     _log.info(
         "document uploaded persona={} conv={} ref={} strategy={} tokens={}",

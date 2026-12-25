@@ -29,7 +29,7 @@ from persona_api.services.document_service import (
     remove_document,
     upload,
 )
-from persona_api.storage import LocalFileStorage
+from persona_api.storage import LocalFileStorage, StorageObject
 
 if TYPE_CHECKING:
     from persona.schema.chunks import PersonaChunk
@@ -242,6 +242,68 @@ class TestUploadLargeDoc:
         # Chunks landed in the store under the conversation scope.
         chunks = document_store.get_all("conv1")
         assert len(chunks) >= 1
+
+
+class TestAWriteThatFails:
+    @pytest.mark.parametrize(
+        ("inject_threshold", "ending"),
+        [
+            ("100", ".txt"),
+            ("100", ".meta.json"),
+            ("100", ".txt.f5.json"),
+            ("100000", ".meta.json"),  # after the text of a small document
+        ],
+    )
+    def test_nothing_of_the_document_stays(
+        self,
+        inject_threshold: str,
+        ending: str,
+        sandbox_root: Path,
+        document_store: DocumentStore,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("PERSONA_DOC_INJECT_THRESHOLD", inject_threshold)
+
+        class _Full(LocalFileStorage):
+            def put(self, key: str, data: bytes) -> None:
+                if key.endswith(ending):
+                    raise OSError("no space left")
+                super().put(key, data)
+
+        with pytest.raises(OSError, match="no space left"):
+            upload(
+                file_storage=_Full(sandbox_root),
+                owner_id="owner",
+                persona_id="astrid",
+                conversation_id="conv1",
+                file_bytes=("Paragraph content. " * 200).encode("utf-8"),
+                filename="report.txt",
+                document_store=document_store,
+            )
+
+        assert document_store.get_all("conv1") == []
+        assert [p for p in sandbox_root.rglob("*") if p.is_file()] == []
+
+    def test_the_first_error_is_raised_when_the_clean_up_fails_too(
+        self, sandbox_root: Path, document_store: DocumentStore
+    ) -> None:
+        class _Gone(LocalFileStorage):
+            def put(self, key: str, data: bytes) -> None:  # noqa: ARG002
+                raise OSError("no space left")
+
+            def list(self, prefix: str) -> list[StorageObject]:  # noqa: ARG002
+                raise OSError("gone")
+
+        with pytest.raises(OSError, match="no space left"):
+            upload(
+                file_storage=_Gone(sandbox_root),
+                owner_id="owner",
+                persona_id="astrid",
+                conversation_id="conv1",
+                file_bytes=b"The lease runs for twelve months.",
+                filename="memo.txt",
+                document_store=document_store,
+            )
 
 
 class TestUploadUnsupportedFormat:
