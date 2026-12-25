@@ -250,7 +250,10 @@ export function HandOffAttachmentChips({
       {attachments.map((a) =>
         a.state === "error" ? (
           <li key={`${a.id}-reason`} className="w-full">
-            <span role="alert" className="text-xs text-destructive">
+            <span
+              role="alert"
+              className="wrap-anywhere text-xs text-destructive"
+            >
               {a.detail}
             </span>
           </li>

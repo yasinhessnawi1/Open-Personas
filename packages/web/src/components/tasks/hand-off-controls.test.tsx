@@ -218,9 +218,11 @@ describe("the task hand-off dialog", () => {
     await pickPersona();
     fireEvent.change(attachButton(), { target: { files: [aFile()] } });
 
-    expect(await screen.findByRole("alert")).toHaveTextContent(
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(
       "brief.md is over the 20.0 MB upload limit. Attach a smaller copy",
     );
+    expect(alert).toHaveClass("wrap-anywhere"); // the name can be one long word
   });
 
   it("holds the hand-off while a file is still going up", async () => {
