@@ -10,10 +10,11 @@ import type { components } from "@/lib/api/schema";
  *
  * The four states:
  *   - `enabled`      — declared in `skills:` and either not consent-gated
- *                      (builtin/vetted) OR consented at the current body hash.
+ *                      (builtin/vetted) OR consented at the current hash (the
+ *                      SKILL.md body and every section).
  *   - `needs-consent`— a gated tier (community/third_party) that is declared but has
  *                      no VALID current-hash consent (never consented, or `stale`
- *                      because the body changed — S1-D-5 re-gate). Declared but not
+ *                      because the skill changed, S1-D-5 re-gate). Declared but not
  *                      actually active → surfaced OVER `enabled`, never as healthy.
  *   - `unavailable`  — declared then dropped from the catalog (an S2 sync removed it);
  *                      a graceful tombstone, never a broken card.
@@ -44,7 +45,7 @@ export function isSpecialityEnabled(
 
 /**
  * Whether this speciality is consent-gated AND not currently consented at the
- * server's current body hash (`none` or `stale`). A gated tier whose consent is
+ * server's current hash (`none` or `stale`). A gated tier whose consent is
  * missing or stale is not injectable (default-deny / re-gate) — the UI must reflect
  * that rather than show it as consented.
  */

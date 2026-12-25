@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Any
 from persona.errors import SkillArgumentValidationError
 from persona.schema.tools import ToolResult
 from persona.skills.parameters import coerce_parameters, validate_parameters
+from persona.skills.sections import mapped_section_names
 from persona.tools.protocol import AsyncTool, tool
 
 if TYPE_CHECKING:
@@ -39,6 +40,19 @@ if TYPE_CHECKING:
     from persona.schema.skills import SkillSpec
 
 __all__ = ["collect_skill_supplements", "make_use_skill_tool"]
+
+_DESCRIPTION = (
+    "Activate one of the persona's declared skills by name. "
+    "Pass the skill_name; optionally pass parameters (an object) when "
+    "the skill declares a parameter schema (e.g. document_generation "
+    "takes format, and content_spec which may be a plain string of the "
+    "text OR an object with sections). The runtime injects the skill's "
+    "instructions into the next turn."
+)
+_SECTION_DESCRIPTION = (
+    " Some skills list sections with more detail: call again with skill_name and "
+    "section to read one in full, when the skill says to."
+)
 
 
 def collect_skill_supplements(spec: SkillSpec) -> list[SandboxFile]:
@@ -100,6 +114,10 @@ def make_use_skill_tool(skills: list[SkillSpec]) -> AsyncTool:
     ``ToolResult(is_error=False, data={"skill_name": "X"})``. The runtime
     inspects ``data["skill_name"]`` and dispatches to the injector.
 
+    When a skill has sections (Spec S4) the tool also takes ``section``, and a valid one
+    rides in ``data["section"]``. It is a name looked up among the skill's recorded
+    sections, never a path. Without such a skill the tool is exactly what it was before.
+
     Args:
         skills: The persona's scanned skills. An empty list still produces
             a valid tool, but every call will return ``is_error=True`` —
@@ -114,20 +132,8 @@ def make_use_skill_tool(skills: list[SkillSpec]) -> AsyncTool:
     by_name = {s.name: s for s in skills}
     available = set(by_name)
 
-    @tool(
-        name="use_skill",
-        description=(
-            "Activate one of the persona's declared skills by name. "
-            "Pass the skill_name; optionally pass parameters (an object) when "
-            "the skill declares a parameter schema (e.g. document_generation "
-            "takes format, and content_spec which may be a plain string of the "
-            "text OR an object with sections). The runtime injects the skill's "
-            "instructions into the next turn."
-        ),
-    )
-    async def use_skill(
-        skill_name: str,
-        parameters: dict[str, Any] | None = None,  # noqa: ANN401 — JSON object, validated per-skill (D-24-8)
+    def activate(
+        skill_name: str, parameters: dict[str, Any] | None, section: str | None
     ) -> ToolResult:
         if skill_name not in available:
             return ToolResult(
@@ -160,13 +166,53 @@ def make_use_skill_tool(skills: list[SkillSpec]) -> AsyncTool:
                     content=f"Invalid parameters for {skill_name}: {exc}",
                     is_error=True,
                 )
+        if section is not None:
+            names = [s.name for s in by_name[skill_name].sections]
+            if section not in names:
+                return ToolResult(
+                    tool_name="use_skill",
+                    content=(
+                        f"Skill {skill_name} has no section {section!r} to read; "
+                        f"available: {', '.join(names) or '(none)'}. "
+                        "Continue with the skill's own instructions."
+                    ),
+                    is_error=True,
+                )
         data: dict[str, Any] = {"skill_name": skill_name}
         if parameters is not None:
             data["parameters"] = parameters
+        if section is not None:
+            data["section"] = section
         return ToolResult(
             tool_name="use_skill",
-            content=f"Activating skill: {skill_name}",
+            content=(
+                f"Activating skill: {skill_name}"
+                if section is None
+                else f"Reading section {section} of skill: {skill_name}"
+            ),
             data=data,
         )
+
+    # A map whose files did not all make it still needs the argument, so the model gets the
+    # answer above rather than "extra argument".
+    if any(s.sections or mapped_section_names(s.content) for s in skills):
+
+        @tool(name="use_skill", description=_DESCRIPTION + _SECTION_DESCRIPTION)
+        async def use_skill_with_sections(
+            skill_name: str,
+            parameters: dict[str, Any] | None = None,  # noqa: ANN401: JSON object, validated per-skill (D-24-8)
+            section: str | None = None,
+        ) -> ToolResult:
+            # A model that fills in every argument sends "" for the front page.
+            return activate(skill_name, parameters, section or None)
+
+        return use_skill_with_sections
+
+    @tool(name="use_skill", description=_DESCRIPTION)
+    async def use_skill(
+        skill_name: str,
+        parameters: dict[str, Any] | None = None,  # noqa: ANN401: JSON object, validated per-skill (D-24-8)
+    ) -> ToolResult:
+        return activate(skill_name, parameters, None)
 
     return use_skill

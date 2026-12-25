@@ -14,6 +14,8 @@ For each name in ``declared_skills``, the scanner:
 5. Compares the body's token count with the budget the injector will apply
    (R9-152, :mod:`persona.skills.budget_check`); an over-budget skill logs one
    WARNING per process but is still returned unchanged.
+6. Records the skill's sections (Spec S4, :mod:`persona.skills.sections`) without
+   their bodies, and warns when they do not match the front page's map.
 
 Per D-04-4, the scan is **warn-and-skip** for any per-skill failure:
 
@@ -37,7 +39,6 @@ both paths (per spec §S04-3 + D-04-5).
 
 from __future__ import annotations
 
-import hashlib
 from typing import TYPE_CHECKING
 
 from pydantic import ValidationError
@@ -48,8 +49,9 @@ from persona.schema.skills import SkillProvenance, SkillSpec, SkillTrust
 from persona.skills._frontmatter import parse_skill_markdown
 from persona.skills._tokens import count_tokens
 from persona.skills.aliases import resolve_skill_aliases
-from persona.skills.budget_check import warn_if_over_budget
+from persona.skills.budget_check import warn_if_over_budget, warn_if_sections_do_not_fit
 from persona.skills.catalog import expand_collections
+from persona.skills.sections import list_sections, skill_content_hash
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -141,6 +143,7 @@ class SkillScanner:
             md = meta.get("metadata")
             if not isinstance(md, dict):
                 md = {}
+            sections = list_sections(skill_md.parent)
             spec = SkillSpec(
                 name=meta.get("name", name),
                 description=meta["description"],
@@ -159,13 +162,15 @@ class SkillScanner:
                 # tier explicitly and DELIBERATELY do not read ``trust``/
                 # ``source``/``provenance`` from ``meta``/``md`` (author-controlled
                 # front matter), so a skill cannot self-declare a higher trust.
-                # ``content_hash`` is the real sha256 of the parsed body (S1-D-5),
-                # the re-consent handle — never a front-matter-supplied value.
+                # ``content_hash`` is the real hash of the parsed body and the skill's
+                # sections (S1-D-5, S4 T2), the re-consent handle: never a value
+                # supplied by front matter.
                 trust=SkillTrust.BUILTIN,
                 provenance=SkillProvenance(
                     source="builtin",
-                    content_hash=hashlib.sha256(body.encode("utf-8")).hexdigest(),
+                    content_hash=skill_content_hash(body, sections),
                 ),
+                sections=sections,
             )
         except SkillManifestError as e:
             _logger.warning(
@@ -217,6 +222,7 @@ class SkillScanner:
         # R9-152 (spec S4 T6): an over-budget skill is reported here, at scan, rather than
         # found later by being truncated. Reads the count made above; the skill is kept as is.
         warn_if_over_budget(spec)
+        warn_if_sections_do_not_fit(spec)
         return spec
 
     def _locate(self, name: str) -> list[Path]:

@@ -1,23 +1,32 @@
 "use client";
 
 import { Sparkles, Wand2 } from "lucide-react";
+import { unstable_rethrow } from "next/navigation";
 import { useLocale, useTranslations } from "next-intl";
 import { useEffect, useRef, useState } from "react";
 import { MicDictation } from "@/components/chat/mic-dictation";
 import { Stack } from "@/components/layout";
 import { SkeletonLine } from "@/components/patterns/loading";
+import {
+  focusNotice,
+  type Notice,
+  RefusalText,
+} from "@/components/patterns/refusal-text";
 import { buttonVariants } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Textarea } from "@/components/ui/textarea";
 import { DICTATION_LOCALES } from "@/i18n/config";
+import { accountKey } from "@/lib/account-storage";
 import type { AuthoringDraft } from "@/lib/api";
-import { ApiError } from "@/lib/api/client";
+import { isAnswerLost } from "@/lib/api/lost-answer";
+import { readRefusal } from "@/lib/api/refusal";
 import {
   chosenHologram,
   type Hologram,
   writeHologram,
 } from "@/lib/hologram/figure";
 import { useAuthor } from "@/lib/hooks/use-author";
+import { useSessionText } from "@/lib/hooks/use-session-text";
 import { createPersona } from "@/lib/persona-actions";
 import {
   docToYaml,
@@ -40,7 +49,7 @@ import {
 } from "./persona-form";
 import { QuickEditCard } from "./quick-edit-card";
 
-type Phase = "describe" | "loading" | "creating" | "review";
+type Phase = "describe" | "loading" | "review";
 
 /**
  * Server-side cap (D-10-5). UI hides the questions after this; server backstops.
@@ -72,6 +81,13 @@ function hologramIn(yaml: string): Hologram | null {
   }
 }
 
+/** The server action redirects to the page of the persona it created. Its other
+ * redirects (signed out, account erased) created nothing. */
+function isCreated(e: unknown): boolean {
+  const digest = (e as { digest?: unknown } | null)?.digest;
+  return typeof digest === "string" && digest.includes(";/personas/");
+}
+
 /**
  * AuthorWizard — the new-persona flow (Spec 36 + Spec F2 T29 presentation).
  *
@@ -92,7 +108,7 @@ function hologramIn(yaml: string): Hologram | null {
  * DO NOT TOUCH (per audit.md §authoring.plumbing):
  *   - `useAuthor()` hook, `MAX_REFINE_ROUNDS`, `createPersona`, the
  *     `applyDraft` / `generate` / `answerQuestion` drafter state machine,
- *     `ApiError.isRateLimited` handling, and `<PersonaEditor>` composition.
+ *     the `readRefusal` handling, and `<PersonaEditor>` composition.
  */
 export function AuthorWizard({
   tools,
@@ -100,6 +116,7 @@ export function AuthorWizard({
   mcpServers = [],
   mcpCapabilities = MCP_CAPABILITIES_OFF,
   defaultModel = null,
+  accountId = null,
 }: {
   tools: string[];
   skills: string[];
@@ -114,10 +131,14 @@ export function AuthorWizard({
    * fresh account, or the caller hasn't picked one yet).
    */
   defaultModel?: string | null;
+  /** Whose description is kept through a reload. Without an account it is not kept. */
+  accountId?: string | null;
 }) {
   const t = useTranslations("author");
   const { author, refine } = useAuthor();
-  const [description, setDescription] = useState("");
+  const [description, setDescription] = useSessionText(
+    accountId ? accountKey(accountId, "persona-description") : null,
+  );
   // R9-025a — mic dictation for the free-text description: describing the
   // persona by speaking gives the author full control over how detailed the
   // description is, without typing it all out.
@@ -135,6 +156,7 @@ export function AuthorWizard({
     ? locale
     : undefined;
   const [phase, setPhase] = useState<Phase>("describe");
+  const [creating, setCreating] = useState(false);
   // `draft` is the DRAFTER output (carries clarifying questions); it is null for
   // the prebuilt-starter and start-from-scratch paths, which need no refinement.
   const [draft, setDraft] = useState<AuthoringDraft | null>(null);
@@ -147,7 +169,7 @@ export function AuthorWizard({
   const [streamText, setStreamText] = useState("");
   const [streamRetrying, setStreamRetrying] = useState(false);
   const [editorKey, setEditorKey] = useState(0);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<Notice | null>(null);
   // The avatar identity-colour seed for the quick-edit card (the starter id, or
   // "scratch") — kept stable while the name is edited; also the gallery's
   // selected-card signal.
@@ -186,20 +208,20 @@ export function AuthorWizard({
   async function createFromQuick() {
     if (!doc) return;
     const result = await handleCreate(docToYaml(doc));
-    if (result?.error) setError(result.error);
+    if (result?.error) setError({ message: result.error });
   }
 
   // Bring the quick-edit card into view when a starter/scratch is first picked
   // (it renders below the gallery). Guarded for jsdom (no scrollIntoView).
   // biome-ignore lint/correctness/useExhaustiveDependencies: scroll on reveal only
   useEffect(() => {
-    if (doc && phase === "describe") {
+    if (doc && phase === "describe" && !creating) {
       quickEditRef.current?.scrollIntoView?.({
         behavior: "smooth",
         block: "start",
       });
     }
-  }, [seedId, phase]);
+  }, [seedId, phase, creating]);
 
   function applyDraft(next: AuthoringDraft, editedYaml?: string): boolean {
     try {
@@ -212,9 +234,18 @@ export function AuthorWizard({
       setDraft(next);
       return true;
     } catch {
-      setError(t("authorError"));
+      setError({ message: t("authorError") });
       return false;
     }
+  }
+
+  // R9-430: a refusal says why (no credits left, too many requests), and a broken
+  // connection is named. Only a draft that did not come through asks for other words.
+  function showFailedDraft(e: unknown) {
+    const failed = {
+      message: t(isAnswerLost(e) ? "authorLost" : "authorError"),
+    };
+    setError(readRefusal(e, t("rateLimited")) ?? failed);
   }
 
   async function generate() {
@@ -251,11 +282,7 @@ export function AuthorWizard({
     } catch (e) {
       // An aborted stream (unmount / supersede) is not a user-facing error.
       if (e instanceof Error && e.name === "AbortError") return;
-      setError(
-        e instanceof ApiError && e.isRateLimited
-          ? t("rateLimited")
-          : t("authorError"),
-      );
+      showFailedDraft(e);
       setPhase("describe");
     } finally {
       generatingRef.current = false;
@@ -277,11 +304,7 @@ export function AuthorWizard({
         setEditorKey((k) => k + 1);
       }
     } catch (e) {
-      setError(
-        e instanceof ApiError && e.isRateLimited
-          ? t("rateLimited")
-          : t("authorError"),
-      );
+      showFailedDraft(e);
     } finally {
       setRefining(false);
     }
@@ -289,22 +312,18 @@ export function AuthorWizard({
 
   // The single direct-create assembly, shared by all three paths (Spec 36 T2):
   //   re-assert safety → validate against the v1 schema → POST.
-  // Validation runs BEFORE the phase flips to "creating" so a failure leaves the
-  // editor mounted (edits preserved) and surfaces inline via the editor's save
-  // error. On success `createPersona` redirects; it returns only on a server
-  // error, which drops back to the editor.
+  // A validation error is returned, and stands where Create was pressed. When nothing
+  // was created, or no answer came, the page comes back as it was, with the reason above
+  // the editor or in the quick-edit card (R9-432).
   async function handleCreate(
     yaml: string,
     _avatarUrl?: string | null,
   ): Promise<{ error: string } | undefined> {
-    // Where to return on a SERVER error: the full editor lives in "review"; the
-    // quick-edit card lives in "describe" (doc set). Capture before the flip.
-    const origin: Phase = phase === "review" ? "review" : "describe";
     let parsed: PersonaDoc;
     try {
       parsed = yamlToDoc(yaml);
     } catch {
-      return { error: t("authorError") };
+      return { error: t("saveFailed") };
     }
     const guarded = ensureSafetyConstraint(parsed);
     const validation = validatePersonaDoc(guarded);
@@ -312,62 +331,87 @@ export function AuthorWizard({
       const fields = validation.issues.map((i) => i.path).join(", ");
       return { error: t("createValidationFailed", { fields }) };
     }
-    setPhase("creating");
+    setCreating(true);
     setError(null);
-    const result = await createPersona(docToYaml(guarded));
-    if (result?.error) {
-      setError(result.error);
-      setPhase(origin);
+    try {
+      const refused = await createPersona(docToYaml(guarded));
+      if (refused) setError(refused);
+    } catch (e) {
+      if (isCreated(e)) setDescription(""); // the next persona starts empty
+      unstable_rethrow(e); // the way to its page, or to sign in
+      setError({ message: t("createUnknown"), see: "personas" });
     }
-    return result;
+    setCreating(false);
   }
+
+  // The structure already exists; now it's persisting + the avatar/voice
+  // enrich asynchronously in the background (no taking-shape skeleton).
+  const creatingScreen = creating ? (
+    <WizardLoading
+      title={t("creatingTitle")}
+      steps={[t("creatingStep1"), t("creatingStep2"), t("creatingStep3")]}
+      skeleton={false}
+    />
+  ) : null;
 
   if (phase === "review" && doc) {
     // Direct-create (starter / scratch) has no drafter draft → no refinement
     // seam and a "make it yours" framing instead of "review the draft".
     const direct = draft === null;
     return (
-      <Stack gap={6} data-slot="author-wizard-review">
-        <header>
-          <p className="type-caption font-mono text-muted-foreground uppercase">
-            {direct ? t("directByline") : t("reviewByline")}
-          </p>
-          <h1 className="type-heading mt-1" data-slot="author-wizard-title">
-            {direct ? t("directTitle") : t("reviewTitle")}
-          </h1>
-          {direct ? (
-            <p className="type-body mt-2 max-w-prose text-muted-foreground">
-              {t("directSubtitle")}
-            </p>
-          ) : null}
-        </header>
-        {error ? (
-          <p className="type-ui text-destructive" role="alert">
-            {error}
-          </p>
-        ) : null}
-        <PersonaEditor
-          key={editorKey}
-          initialDoc={doc}
-          tools={tools}
-          skills={skills}
-          mcpServers={mcpServers}
-          mcpCapabilities={mcpCapabilities}
-          onSave={handleCreate}
-          saveLabel={t("save")}
-          refinement={
-            draft
-              ? {
-                  questions: draft.questions ?? [],
-                  round,
-                  maxRounds: MAX_REFINE_ROUNDS,
-                  refining,
-                  onAnswer: (q, a, yaml) => void answerQuestion(q, a, yaml),
-                }
-              : undefined
-          }
-        />
-      </Stack>
+      <>
+        {creatingScreen}
+        {/* R9-432: hidden, not removed. A refused create brings the editor back with
+            every edit, its raw YAML and the sections that were open. */}
+        <div hidden={creating}>
+          <Stack gap={6} data-slot="author-wizard-review">
+            <header>
+              <p className="type-caption font-mono text-muted-foreground uppercase">
+                {direct ? t("directByline") : t("reviewByline")}
+              </p>
+              <h1 className="type-heading mt-1" data-slot="author-wizard-title">
+                {direct ? t("directTitle") : t("reviewTitle")}
+              </h1>
+              {direct ? (
+                <p className="type-body mt-2 max-w-prose text-muted-foreground">
+                  {t("directSubtitle")}
+                </p>
+              ) : null}
+            </header>
+            {error ? (
+              <p
+                ref={focusNotice}
+                tabIndex={-1}
+                className="type-ui text-destructive outline-none"
+                role="alert"
+              >
+                <RefusalText refusal={error} />
+              </p>
+            ) : null}
+            <PersonaEditor
+              key={editorKey}
+              initialDoc={doc}
+              tools={tools}
+              skills={skills}
+              mcpServers={mcpServers}
+              mcpCapabilities={mcpCapabilities}
+              onSave={handleCreate}
+              saveLabel={t("save")}
+              refinement={
+                draft
+                  ? {
+                      questions: draft.questions ?? [],
+                      round,
+                      maxRounds: MAX_REFINE_ROUNDS,
+                      refining,
+                      onAnswer: (q, a, yaml) => void answerQuestion(q, a, yaml),
+                    }
+                  : undefined
+              }
+            />
+          </Stack>
+        </div>
+      </>
     );
   }
 
@@ -383,17 +427,7 @@ export function AuthorWizard({
     );
   }
 
-  if (phase === "creating") {
-    // The structure already exists; now it's persisting + the avatar/voice
-    // enrich asynchronously in the background (no taking-shape skeleton).
-    return (
-      <WizardLoading
-        title={t("creatingTitle")}
-        steps={[t("creatingStep1"), t("creatingStep2"), t("creatingStep3")]}
-        skeleton={false}
-      />
-    );
-  }
+  if (creatingScreen) return creatingScreen;
 
   return (
     <Stack gap={8} data-slot="author-wizard-describe">
@@ -438,11 +472,13 @@ export function AuthorWizard({
         {/* Drafter-path errors only; quick-edit errors render in the card. */}
         {error && !doc ? (
           <p
-            className="type-ui text-destructive"
+            ref={focusNotice}
+            tabIndex={-1}
+            className="type-ui text-destructive outline-none"
             role="alert"
             data-slot="author-wizard-error"
           >
-            {error}
+            <RefusalText refusal={error} />
           </p>
         ) : null}
 

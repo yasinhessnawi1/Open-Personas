@@ -135,6 +135,7 @@ def soak_client(tmp_path: Path) -> Iterator[tuple[TestClient, str, str, str]]:
     user_id = f"soak_{int(time.time())}"
     with TestClient(app) as client:
         app.state.verify_token = _fake_verify
+        app.state.task_leg_gate = None  # R9-363: no worker publishes its job types here
         if getattr(app.state, "build_conversation_loop", None) is None:
             pytest.skip("no real loop wired (TierRegistry unconfigured) — check the env")
         su = _superuser_engine()

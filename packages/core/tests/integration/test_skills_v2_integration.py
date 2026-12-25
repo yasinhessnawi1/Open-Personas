@@ -67,7 +67,7 @@ async def test_use_skill_validates_document_generation_parameters() -> None:
 
 @pytest.mark.asyncio
 async def test_composition_chain_shares_budget_over_real_skills() -> None:
-    # web_research (over budget) then document_generation: the injector budgets
+    # web_research then document_generation: the injector budgets
     # the first; the shared accumulator carries into the second admission.
     [wr] = _scan(["web_research"])
     [doc] = _scan(["document_generation"])
@@ -75,11 +75,11 @@ async def test_composition_chain_shares_budget_over_real_skills() -> None:
     injector = SkillInjector()
 
     first = state.admit(wr.name, content_tokens=wr.content_token_count)
-    content = await injector.inject(wr)  # over budget → truncated to <= 2000
+    content = await injector.inject(wr)
     state.record_injected(count_tokens(content))
     assert first is AdmissionResult.ADMITTED
-    # document_generation (~1268 tokens) will not fit the budget already
-    # consumed by the truncated web_research body → skipped whole, flag set.
+    # document_generation does not fit what the web_research front page leaves:
+    # skipped whole, flag set.
     second = state.admit(doc.name, content_tokens=doc.content_token_count)
     assert second is AdmissionResult.SKIPPED_BUDGET
     assert state.budget_exceeded is True

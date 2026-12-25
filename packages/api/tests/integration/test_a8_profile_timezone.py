@@ -148,8 +148,8 @@ def test_profile_timezone_change_does_not_re_anchor_existing_schedule(
 def test_resolver_reads_stored_tz_from_db(client: TestClient) -> None:
     """The origination provider's DB-read composition: a set profile tz resolves to it.
 
-    Exercises the exact two steps the ``_build_user_timezone_provider`` closure runs
-    (``get_user_profile`` → ``resolve_timezone``) against the real DB.
+    Exercises the two steps behind the ``_build_user_timezone_provider`` closure (the profile
+    read, then the fallback for a zone that is unset or unknown) against the real DB.
     """
     from persona.timezone import resolve_timezone
     from persona_api.services import user_service

@@ -45,6 +45,7 @@ class ScriptedRound:
         tool_args: dict[str, Any] | None = None,
         raw_arguments: str | None = None,
         call_id: str = "call-1",
+        calls: list[tuple[str, dict[str, Any]]] | None = None,
         usage: TokenUsage | None = None,
     ) -> None:
         self.text = text
@@ -59,6 +60,9 @@ class ScriptedRound:
         # final parse fails and the call is marked truncated.
         self.raw_arguments = raw_arguments
         self.call_id = call_id
+        # Several calls in one round, as (tool name, arguments), with ids call-1, call-2, ...
+        # They stream after ``tool_name``'s own call, which a round with ``calls`` leaves out.
+        self.calls = calls or []
         # M2 review (I2): per-round usage override (incl. ``cost_usd``) for
         # multi-round token/actual-summing tests. ``None`` (the default)
         # keeps the pre-existing fixed shape (``TokenUsage(prompt_tokens=10,
@@ -212,6 +216,15 @@ class ScriptedBackend:
                     call_id=rnd.call_id,
                     name_delta=rnd.tool_name,
                     arguments_delta=arguments_delta,
+                ),
+            )
+        for number, (name, args) in enumerate(rnd.calls, start=1):
+            yield StreamChunk(
+                delta="",
+                tool_call_delta=ToolCallDelta(
+                    call_id=f"call-{number}",
+                    name_delta=name,
+                    arguments_delta=json.dumps(args),
                 ),
             )
         yield StreamChunk(

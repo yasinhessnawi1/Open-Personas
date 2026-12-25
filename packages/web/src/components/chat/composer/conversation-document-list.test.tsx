@@ -25,7 +25,6 @@ function doc(overrides: Partial<DocumentRef> = {}): DocumentRef {
     page_count: 1,
     sheet_names: null,
     size_bytes: 1000,
-    images: [],
     ...overrides,
   };
 }
@@ -54,6 +53,18 @@ describe("<ConversationDocumentList>", () => {
     expect(panel?.getAttribute("data-count")).toBe("2");
     const chips = container.querySelectorAll("[data-slot='document-chip']");
     expect(chips.length).toBe(2);
+  });
+
+  it("names the pages of a document that were not read", () => {
+    renderWithIntl(
+      <ConversationDocumentList
+        documents={[doc({ pages_without_text: "2, 5-7" })]}
+        onRemove={vi.fn()}
+      />,
+    );
+    expect(
+      screen.getByText("Pages with little or no text: 2, 5-7"),
+    ).toBeDefined();
   });
 
   it("propagates onRemove with the chip's docRef", () => {

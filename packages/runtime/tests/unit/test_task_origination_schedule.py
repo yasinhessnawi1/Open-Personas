@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 import pytest
-from persona.schedules import RecurrenceFreq, RecurrenceRule
+from persona.schedules import RecurrenceFreq, RecurrenceRule, Schedule, next_fire_after
 from persona_runtime.errors import ScheduleParseError
 from persona_runtime.task_origination import (
     parse_one_time,
@@ -140,6 +140,148 @@ def test_minutely_carries_a_count_bound_through_the_rewrite() -> None:
     assert parsed.recurrence is not None
     assert parsed.recurrence.count == 8
     assert "(8 times)" in parsed.human_terms
+
+
+_WORKDAYS = ("MO", "TU", "WE", "TH", "FR")
+
+
+@pytest.mark.parametrize(
+    ("said", "days", "hours", "minutes", "words"),
+    [
+        (
+            "FREQ=HOURLY;INTERVAL=2;BYDAY=MO,TU,WE,TH,FR",
+            _WORKDAYS,
+            tuple(range(0, 24, 2)),
+            (0,),
+            "every 2 hours on weekdays, around the clock, 12 times a day, your time",
+        ),
+        (
+            "FREQ=HOURLY;INTERVAL=2;BYHOUR=9,10,11,12,13,14,15,16,17",
+            (),
+            (9, 11, 13, 15, 17),
+            (0,),
+            "every day at 09:00, 11:00, 13:00, 15:00 and 17:00 your time",
+        ),
+        (
+            "FREQ=HOURLY;INTERVAL=3;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9,12,15",
+            _WORKDAYS,
+            (9, 12, 15),
+            (0,),
+            "every weekday at 09:00, 12:00 and 15:00 your time",
+        ),
+        (
+            "FREQ=HOURLY;INTERVAL=2;BYHOUR=22,23,0,1,2",
+            (),
+            (0, 2, 22),
+            (0,),
+            "every day at 00:00, 02:00 and 22:00 your time",
+        ),
+        (
+            "FREQ=MINUTELY;INTERVAL=30;BYDAY=SA,SU",
+            ("SA", "SU"),
+            tuple(range(24)),
+            (0, 30),
+            "every 30 minutes on weekends, around the clock, 48 times a day, your time",
+        ),
+        (
+            "FREQ=MINUTELY;INTERVAL=120;BYDAY=MO,WE",
+            ("MO", "WE"),
+            tuple(range(0, 24, 2)),
+            (0,),
+            "every 2 hours on Monday and Wednesday, around the clock, 12 times a day, your time",
+        ),
+        (
+            "FREQ=HOURLY;INTERVAL=24;BYDAY=MO,TU,WE,TH,FR;BYHOUR=8;BYMINUTE=30",
+            _WORKDAYS,
+            (8,),
+            (30,),
+            "every weekday at 08:30 your time",
+        ),
+        (
+            "FREQ=MINUTELY;INTERVAL=30;BYMINUTE=0;BYHOUR=9",
+            (),
+            (9,),
+            (0, 30),
+            "every day at 09:00 and 09:30 your time",
+        ),
+    ],
+)
+def test_a_rhythm_below_a_day_keeps_the_days_and_hours_it_is_limited_to(
+    said: str, days: tuple[str, ...], hours: tuple[int, ...], minutes: tuple[int, ...], words: str
+) -> None:
+    # "Every 2 hours on weekdays" ran round the clock on every day, and each run is paid.
+    parsed = parse_recurrence(said, "Europe/Oslo")
+    rule = parsed.recurrence
+    assert rule is not None
+    assert (rule.byday, rule.byhour, rule.byminute) == (days, hours, minutes)
+    assert parsed.human_terms == words
+
+
+def test_minutes_off_the_hour_are_all_in_the_words() -> None:
+    parsed = parse_recurrence("FREQ=MINUTELY;INTERVAL=30;BYMINUTE=15,45", "Europe/Oslo")
+    assert parsed.human_terms == (
+        "every hour at 15 and 45 minutes past, around the clock, 48 times a day, your time"
+    )
+
+
+@pytest.mark.parametrize(
+    ("said", "end"),
+    [
+        ("20260710T170000", datetime(2026, 7, 10, 21, 0, tzinfo=UTC)),
+        ("20260710", datetime(2026, 7, 11, 3, 59, 59, tzinfo=UTC)),
+        ("20260710T170000Z", datetime(2026, 7, 10, 17, 0, tzinfo=UTC)),
+    ],
+    ids=["a local time", "a day, to its end", "an instant"],
+)
+def test_an_end_without_a_zone_is_the_persons_own_time(said: str, end: datetime) -> None:
+    # It raised a ValueError nobody caught, and the chat turn failed.
+    parsed = parse_recurrence(f"FREQ=DAILY;BYHOUR=9;UNTIL={said}", "America/New_York")
+    assert parsed.recurrence is not None
+    assert parsed.recurrence.until == end
+    assert parsed.human_terms.endswith("(until 10 July 2026)")
+
+
+@pytest.mark.parametrize("said", ["20261340", "20260710T256000", "friday", "20260710T17"])
+def test_an_end_that_is_no_date_is_declined(said: str) -> None:
+    with pytest.raises(ScheduleParseError):
+        parse_recurrence(f"FREQ=HOURLY;INTERVAL=2;UNTIL={said}", "Europe/Oslo")
+
+
+def test_every_2_hours_on_weekdays_does_not_run_at_the_weekend() -> None:
+    rule = parse_recurrence("FREQ=HOURLY;INTERVAL=2;BYDAY=MO,TU,WE,TH,FR", "UTC").recurrence
+    friday_evening = datetime(2026, 7, 10, 21, 0, tzinfo=UTC)
+    schedule = Schedule(
+        id="s1",
+        owner_id="u1",
+        timezone="UTC",
+        recurrence=rule,
+        target_job_type="task_leg",
+        created_at=friday_evening,
+        updated_at=friday_evening,
+    )
+    last = next_fire_after(schedule, after=friday_evening)
+    assert last is not None
+    assert last == datetime(2026, 7, 10, 22, 0, tzinfo=UTC)
+    assert next_fire_after(schedule, after=last) == datetime(2026, 7, 13, 0, 0, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        "FREQ=HOURLY;INTERVAL=2;BYMONTH=6,7,8",
+        "FREQ=HOURLY;INTERVAL=2;BYDAY=1MO",
+        "FREQ=HOURLY;INTERVAL=2;BYDAY=MO;BYMONTHDAY=1",
+        "FREQ=HOURLY;INTERVAL=2;BYSETPOS=1",
+        "FREQ=HOURLY;INTERVAL=2;BYHOUR=9",
+        "FREQ=HOURLY;INTERVAL=2;BYHOUR=9,14",
+        "FREQ=HOURLY;INTERVAL=2;BYHOUR=nine,ten",
+        "FREQ=HOURLY;INTERVAL=48;BYDAY=MO,TU,WE,TH,FR",
+        "FREQ=MINUTELY;INTERVAL=15;BYMINUTE=0,20",
+    ],
+)
+def test_a_limit_that_cannot_be_kept_is_declined_and_never_dropped(said: str) -> None:
+    with pytest.raises(ScheduleParseError):
+        parse_recurrence(said, "Europe/Oslo")
 
 
 def test_non_divisor_minutes_decline_with_the_nearest_cadences() -> None:

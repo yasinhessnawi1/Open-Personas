@@ -680,7 +680,7 @@ check each of these in the rendered files.
 
 | where | the new value |
 |---|---|
-| Stripe (test mode): webhook endpoint | `https://api.openpersonas.si/v1/billing/webhook` (then the new signing secret into `PERSONA_STRIPE_WEBHOOK_SECRET`), subscribed to `checkout.session.completed`, `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted`, `invoice.paid`, `invoice.payment_failed` and `payment_intent.succeeded`. `customer.subscription.created` is new with account deletion (R9-284 T9): it is how a subscription made for an erased account's Customer is cancelled at once |
+| Stripe (test mode): webhook endpoint | `https://api.openpersonas.si/v1/billing/webhook` (then the new signing secret into `PERSONA_STRIPE_WEBHOOK_SECRET`), subscribed to `checkout.session.completed`, `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted`, `invoice.paid`, `invoice.payment_failed` and `payment_intent.succeeded`. `customer.subscription.created` is new with account deletion (R9-284 T9): it is how a subscription made for an erased account's Customer is cancelled at once, and how one made by hand in the Stripe dashboard gives its plan |
 | Clerk (production instance): webhook endpoint | `https://api.openpersonas.si/v1/webhooks/clerk`, subscribed to `user.deleted` (then its signing secret into `PERSONA_CLERK_WEBHOOK_SECRET`; the Backend API secret key goes into `PERSONA_CLERK_SECRET_KEY`) |
 | Stripe checkout and portal return URLs (`PERSONA_STRIPE_CHECKOUT_*_URL`, `PERSONA_STRIPE_PORTAL_RETURN_URL`) | on `https://app.openpersonas.si` |
 | Discord and Slack OAuth redirect URIs (their developer portals, and `PERSONA_CONNECTORS_*_OAUTH_REDIRECT_URI`) | `https://connectors.openpersonas.si/discord/oauth/callback`, `.../slack/oauth/callback` |
@@ -864,7 +864,9 @@ Turning the setting off stops new ones; it does not remove those already stored.
   `sudo du -xsh /srv/*` (old pre-deploy dumps under `/srv/open-persona/backups` add up too),
   free it, and deploy again. Lower the threshold for one run
   (`OP_DEPLOY_MIN_FREE_GB=10 bin/deploy.sh`) only when you know the build fits: a full disk
-  stops Postgres.
+  stops Postgres. **On the voice host** `bin/deploy_voice.sh` does the same (R9-382), for
+  `open-persona/voice` and `open-persona/livekit` only, once both answer; everything there is
+  on the one OS disk.
 - **A new release:** `git -C /opt/open-persona/repo pull`, then `bin/deploy.sh`.
 - **Debugging the api process:** the api marks itself non-dumpable at start (R9-258,
   D-ORCH-11-18-g), so the built-in MCP servers, which run as the same uid, cannot read
@@ -1183,7 +1185,8 @@ above all once `PERSONA_HOLOGRAM_MODEL` names a paid model.
 
 ### Rolling back voice
 
-`bin/deploy_voice.sh` tags the images it replaces as `:previous`:
+`bin/deploy_voice.sh` tags the images it replaces as `:previous`, each only when its service
+answers, so after a failed deploy `:previous` is still the last good image:
 
 ```bash
 # on the host (the voice VM), as deploy, in /opt/open-persona/repo/deploy/server
