@@ -35,7 +35,8 @@ For any question about your data, or to use any of your rights, write to [[OWNER
 - your personas' memory: facts, events and summaries they keep from your conversations, the links between them, and earlier versions of a memory you corrected. The facts and links are shared between your own personas, never with other users;
 - files you upload and files your personas create. We remove the location and camera data (EXIF) from images you upload;
 - tasks, schedules and reminders, the results of runs, and the approvals you give or refuse;
-- the services you connect, and the messages a persona reads or sends through them.
+- the services you connect, and the messages a persona reads or sends through them;
+- if you use a persona in Claude, the turns and facts that Claude sends back to be saved (see "Using a persona in Claude").
 
 **Voice.** Voice is not available yet. When it launches and you use it, your speech is turned into text and the persona's reply is turned into speech. We keep the text of what was said, not the recording. See "Voice" below.
 
@@ -49,17 +50,17 @@ For any question about your data, or to use any of your rights, write to [[OWNER
 
 **Technical data.** Our servers log requests (time, IP address, the path requested, errors) to keep the service secure and working. Our own performance measurements record the route, the status and the time taken, without your account.
 
-**A wellbeing marker.** If you tell a persona about something in a sensitive area (see "Wellbeing and safety"), we record that a disclosure happened in that conversation: your account, the persona, the conversation and the time. The marker holds no category and no text. A message caught by the crisis check (see "Wellbeing and safety") does not create a marker on its own. Separately, a memory in a sensitive area is labelled with its area so the wellbeing rules can apply to it.`,
+**A wellbeing marker.** If you tell a persona about something in a sensitive area (see "Wellbeing and safety"), we record that a disclosure happened in that conversation: your account, the persona, the conversation and the time. The marker holds no category and no text. A message caught by the crisis check (see "Wellbeing and safety") does not create a marker on its own. Separately, a memory in a sensitive area is labelled with its area so the wellbeing rules can apply to it. Turns saved from Claude get no marker and no label.`,
     },
     {
       id: "how-we-use",
       heading: "Why we use it, and on what legal basis",
       body: `We only use your data to run Open Personas for you, to charge for it, and to keep it safe. The GDPR legal bases are:
 
-- **To provide the service you signed up for** (performance of a contract, GDPR Article 6(1)(b)): your account, your personas, conversations, memory, files, tasks, connected services, voice and usage data.
+- **To provide the service you signed up for** (performance of a contract, GDPR Article 6(1)(b)): your account, your personas, conversations, memory, files, tasks, connected services (Claude included), voice and usage data.
 - **To meet legal duties** (legal obligation, Article 6(1)(c)): keeping invoices and payment records under Norwegian bookkeeping law.
 - **To keep the service secure and working** (legitimate interests, Article 6(1)(f)): request logs, abuse prevention, and the audit records that show what changed in your account and when. Our interest is a service that works and is safe; you can object (see "Your rights").
-- **Sensitive information you choose to share** (Article 9): you may tell a persona about your health or other special categories of data, such as your sex life or sexual orientation, your religious or philosophical beliefs, your political opinions, trade union membership, racial or ethnic origin, or genetic or biometric data. We ask for your explicit consent (Article 9(2)(a)) before we process it, and use it only to give you the service you asked for. The web app explains what sensitive data is, why we process it and how you can delete it, and asks whether you agree before you chat there. It asks again if we change that wording. Messages you send through a connected app are not held back while you have not answered. We record each answer, when you gave it and which version of the wording you saw, and erase all of them when you delete your account. If you do not agree, you can still chat, but please do not share such information: a persona reads and remembers every message the same way, so if you share it anyway, forget the memory or delete the conversation (see "Deleting your data"). You can change your answer at any time in Settings. Withdrawing consent does not affect what was done before; to remove sensitive information you already shared, forget the memory, delete the conversation or delete the persona (see "Deleting your data"). The wellbeing rules below limit what a persona does with it.
+- **Sensitive information you choose to share** (Article 9): you may tell a persona about your health or other special categories of data, such as your sex life or sexual orientation, your religious or philosophical beliefs, your political opinions, trade union membership, racial or ethnic origin, or genetic or biometric data. We ask for your explicit consent (Article 9(2)(a)) before we process it, and use it only to give you the service you asked for. The web app explains what sensitive data is, why we process it and how you can delete it, and asks whether you agree before you chat there. It asks again if we change that wording. Messages you send through a connected app or through Claude are not held back while you have not answered. We record each answer, when you gave it and which version of the wording you saw, and erase all of them when you delete your account. If you do not agree, you can still chat, but please do not share such information: a persona reads and remembers every message the same way, so if you share it anyway, forget the memory or delete the conversation (see "Deleting your data"). You can change your answer at any time in Settings. Withdrawing consent does not affect what was done before; to remove sensitive information you already shared, forget the memory, delete the conversation or delete the persona (see "Deleting your data"). The wellbeing rules below limit what a persona does with it.
 
 We do not sell your data. We do not use it for advertising. We do not use your content to train AI models.
 
@@ -86,6 +87,18 @@ Models are also called for other work the service does for you, and each call ge
 Memory search runs on our own servers. The models that find relevant memories, and the one that spots signs of a crisis, run on our own servers too, and your text does not leave them for those steps.`,
     },
     {
+      id: "claude",
+      heading: "Using a persona in Claude",
+      body: `You can connect Open Personas to Claude, the AI app made by Anthropic, and talk with your own personas there. This happens only if you add Open Personas in Claude and sign in.
+
+- **Signing in.** You sign in through Clerk and allow Claude to use your account. That can also give Claude your name and email address.
+- **What goes to Claude.** The names and roles of your personas. And for each message you write there: the persona's instructions, your name, and what the persona remembers that fits the message. That can include sensitive things you told the persona before.
+- **Who handles it there.** Claude writes the replies, under your own Claude account. What Claude gets goes to Anthropic, a company in the United States, under your terms with them. If you use a persona on a page in Claude that someone else made, that page gets the same text and decides what it does with it.
+- **What comes to us.** Your message and up to 40 earlier messages of that chat, so we can find what the persona remembers about them. We do not store them. When the reply is ready, Claude can send us the turn to save: your message, the reply and up to ten short facts. We store that in the persona's memory, not as a conversation, and the persona can recall it when you chat in the app.
+- **A crisis.** If a message shows clear signs of a crisis, we send Claude the fixed crisis message (see "Wellbeing and safety") in place of the persona's instructions. We cannot control how it is shown there.
+- **Stopping.** Remove Open Personas in Claude's settings. An access that was already given can keep working for up to a day. Saved turns stay in the persona's memory until you forget them (see "Deleting your data").`,
+    },
+    {
       id: "voice",
       heading: "Voice",
       body: `Voice (calls, reading a reply aloud, and dictating a message) is not available on the hosted service yet. When voice launches, it will work like this, and we will update this section if anything changes:
@@ -104,7 +117,7 @@ Memory search runs on our own servers. The models that find relevant memories, a
 | --- | --- | --- | --- |
 | Oracle Cloud | Hosts our servers, database, files and nightly backups | Everything stored in Open Personas | EU (Frankfurt, Germany) |
 | Vercel | Hosts the web app | Your requests to the web app, including your IP address | The app runs in Frankfurt, Germany; pages are delivered through Vercel's worldwide network, and Vercel, a US company, may also process data in the United States |
-| Clerk | Sign-in and account security | Your email and password at sign-up, sign-in sessions and devices, and a name only if you enter one in Clerk's profile screen | United States |
+| Clerk | Sign-in and account security | Your email and password at sign-up, sign-in sessions and devices, a name only if you enter one in Clerk's profile screen, and the access you give Claude if you connect it | United States |
 | Stripe | Payments, invoices and tax | Name, email, billing address, card details, payments | EU (Stripe Payments Europe, Ireland), with transfers to the United States and other countries where Stripe operates |
 | OpenRouter | Routes requests to AI models | The content of each model request (see above) | United States |
 | AI model companies, through OpenRouter | Write the replies | The content of each model request | Mostly United States, some elsewhere |
@@ -125,6 +138,7 @@ Memory search runs on our own servers. The models that find relevant memories, a
 - **Running code**: when a persona runs code, the code and the files it needs go to E2B.
 - **Images**: when you create a persona, its avatar picture is made from a prompt built from its description; when a persona makes an image for you, your image prompt goes to the image model. Both go to Cloudflare Workers AI.
 - **Tools you add**: if you connect a tool or server, it gets what the persona sends it. For example, if you connect GitHub (you sign in to GitHub to allow it), GitHub gets the requests the persona makes there.
+- **Claude**: if you use a persona in Claude, Anthropic gets the persona and what it remembers, under your own Claude account (see "Using a persona in Claude").
 
 **Loaded by your browser.** When you open a PDF in the app, your browser loads the PDF viewer from unpkg.com, which sees your IP address.
 
@@ -161,6 +175,8 @@ You can ask us for a copy of the safeguards that apply.`,
       id: "deletion",
       heading: "Deleting your data",
       body: `**Correct or forget a memory.** You can open your personas' memory, see what they keep, correct a memory, or forget it. Forgetting removes the memory, anything merged into it, and the conversation memory it came from; you see what will go before you confirm. A forgotten memory is removed, not hidden.
+
+**Forget what was saved from Claude.** These turns are in Memory, under Episodic, marked "Saved from Claude". You can forget a whole turn, which removes its facts too, or a single fact. Memory lists the newest 1,000 turns for each persona. To remove older ones, delete the persona or write to us.
 
 **Delete a conversation.** Deleting a conversation removes its messages. You can also tick the option to forget the conversation's memory. That also removes the facts a persona learned only from that conversation, and removes the conversation as a source of facts that something else in Memory also supports; the dialog shows how many facts go before you confirm. A fact that stays because something else also supports it can still contain wording from the deleted conversation. Correct or forget it in Memory to remove that too.
 
