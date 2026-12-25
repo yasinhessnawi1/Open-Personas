@@ -77,6 +77,11 @@ interface ReattachOptions {
    * the failure.
    */
   about?: string;
+  /**
+   * R9-442: the answer on screen whose stream broke off. The page gave it its id,
+   * and the live turn has the server's.
+   */
+  reply?: string;
 }
 
 /** How a reload maps the saved conversation onto the view. */
@@ -378,7 +383,7 @@ export function useChat(
         // with no answer to its request arrived all the same (R9-429).
         if (!wasRefused(e))
           await reattachRef
-            .current({ about: opened ? undefined : userId })
+            .current(opened ? { reply: asstId } : { about: userId })
             .catch(() => {});
       } finally {
         if (abortRef.current === ctrl) abortRef.current = null;
@@ -484,7 +489,7 @@ export function useChat(
         setFailure({ cause: e });
         if (!wasRefused(e))
           await reattachRef
-            .current({ about: opened ? undefined : targetId })
+            .current(opened ? { reply: targetId } : { about: targetId })
             .catch(() => {});
       } finally {
         if (abortRef.current === ctrl) abortRef.current = null;
@@ -610,7 +615,7 @@ export function useChat(
         setFailure({ cause: e });
         if (!wasRefused(e))
           await reattachRef
-            .current({ about: opened ? undefined : targetId })
+            .current(opened ? { reply: asstId } : { about: targetId })
             .catch(() => {});
       } finally {
         if (abortRef.current === ctrl) abortRef.current = null;
@@ -678,6 +683,13 @@ export function useChat(
       }
       if (!active) return;
       const asstId = active.message_id;
+      // R9-442: the answer that broke off goes on in its own bubble, from the text
+      // it already shows.
+      const reply = opts?.reply;
+      if (reply && !messagesRef.current.some((m) => m.id === asstId))
+        setMessages((m) =>
+          m.map((msg) => (msg.id === reply ? { ...msg, id: asstId } : msg)),
+        );
       // R9-429: a live answer that is not on screen has a question that is not
       // either: another tab's, or the one whose request broke off. The saved
       // conversation has both.

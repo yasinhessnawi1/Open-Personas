@@ -540,6 +540,9 @@ Per-spec entries are added by the close-out phase of each spec.
   under it were back, and "Enable it and retry" then switched the tool on without asking your
   question again. The buttons are now gone once you have written on. A question that still
   waits keeps them, and that button sends the message it belongs to.
+- **An answer stands in the chat once when the connection drops (R9-442).** While the answer
+  went on, a second copy of it appeared below the first until it was done. It now goes on in
+  its own place, from where it stopped.
 - **A voice graph query that fails after its turn dropped it still says why (R9-324).** On a
   voice call the graph query runs beside the turn's store read and is dropped if it is not
   ready in time. A query already running when it was dropped, and that then failed, was

@@ -68,6 +68,8 @@ mirrors only the `persona-web`-touching surface.
 - **An answered question shows no buttons after a refresh (R9-441)**: a later message of the
   person decides (`isAnswered`), and "Enable it and retry" sends the message before the
   question, from the list.
+- **An answer stands in the chat once when the connection drops (R9-442)**: `reattach` gives
+  the bubble that broke off the id of the live turn instead of adding a second one.
 
 ---
 

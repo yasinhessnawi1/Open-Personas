@@ -26,7 +26,13 @@ interface Row {
  * What becomes of a request: answered, never there, there but its answer lost,
  * its answer broken off halfway for good, or refused with a status.
  */
-type Fate = "answered" | "unreachable" | "answer lost" | "broken off" | number;
+type Fate =
+  | "answered"
+  | "unreachable"
+  | "answer lost"
+  | "broken off"
+  | "broken off, still running"
+  | number;
 
 /** The saved conversation, and how many turns were ever saved. */
 let saved: Row[];
@@ -89,10 +95,18 @@ function ask(what: string, run: () => string): Response {
   if (fate === "unreachable") throw new TypeError("Failed to fetch");
   const answer = run();
   if (fate === "answer lost") throw new TypeError("Failed to fetch");
-  if (fate === "broken off") {
-    saved = saved.map((m, i) =>
-      i === saved.length - 1 ? { ...m, streaming_status: "interrupted" } : m,
-    );
+  if (fate !== "answered") {
+    if (fate === "broken off")
+      saved = saved.map((m, i) =>
+        i === saved.length - 1 ? { ...m, streaming_status: "interrupted" } : m,
+      );
+    // The last text the server saved is older than what is on screen.
+    else
+      running = {
+        id: saved[saved.length - 1].id,
+        role: "assistant",
+        content: "",
+      };
     let sent = false;
     return new Response(
       new ReadableStream({
@@ -168,7 +182,13 @@ beforeEach(() => {
         return ask(`send ${body.content}`, () => save(body.content)[1].content);
       }
       conversationReads += 1;
-      const answer = json({ id: "conv_1", persona_id: "p", messages: saved });
+      // The server keeps the log of every answer, and the page shows that.
+      const messages = saved.map((m) =>
+        m.role === "user"
+          ? m
+          : { ...m, events: [{ kind: "text", delta: m.content }] },
+      );
+      const answer = json({ id: "conv_1", persona_id: "p", messages });
       await heldRead;
       return answer;
     },
@@ -602,4 +622,37 @@ describe("useChat: opened from an old copy of the page (R9-437)", () => {
     await act(async () => release());
     expect(words()).toEqual([...FIRST, "typed", "answer to typed"]);
   });
+});
+
+describe("useChat: an answer whose stream broke off while it runs on (R9-442)", () => {
+  it.each(["send", "retry", "edit"] as const)(
+    "(%s) goes on in its own bubble, from where it stopped",
+    async (how) => {
+      const page = await openChat();
+      let finish = () => {};
+      heldTail = new Promise((resolve) => {
+        finish = resolve;
+      });
+      fates = ["broken off, still running"];
+      let going: Promise<void> | undefined;
+      await act(async () => {
+        const { send, regenerate, editAndRerun } = page.chat.current;
+        if (how === "send") going = send("typed");
+        else if (how === "retry") going = regenerate("a1");
+        else going = editAndRerun("u1", "typed");
+      });
+      const rows = page.words().length;
+      expect(rows).toBe(how === "send" ? 4 : 2);
+      expect(page.words().at(-1)).toBe("half");
+      expect(page.chat.current.streaming).toBe(true);
+
+      await act(async () => {
+        finish();
+        await going;
+      });
+      expect(page.words()).toHaveLength(rows);
+      expect(page.words().at(-1)).toBe(saved.at(-1)?.content);
+      expect(page.chat.current.error).toBe(false);
+    },
+  );
 });
