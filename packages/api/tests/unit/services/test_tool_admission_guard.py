@@ -238,6 +238,9 @@ def _fully_composed_factory(tmp_path: Path) -> RuntimeFactory:
         sandbox_pool=_StubPool(),  # type: ignore[arg-type]
         workspace_root=tmp_path / "workspaces",
         image_backend=_StubBackend(),  # type: ignore[arg-type]
+        # Spec FV0 T15: any builder composes the three file tools (they resolve their
+        # gateway per dispatch, so this one is never called here).
+        file_gateway_builder=lambda *_: None,
     )
     # ``enable_graph_writes`` needs a live Postgres engine to build the real store, and the
     # guard is a unit test; the composition branch it feeds is what matters here.
@@ -417,3 +420,93 @@ def test_record_user_fact_is_auto_allowed_not_a_catalog_entry() -> None:
     """
     assert _INSTANCE in SELF_KNOWLEDGE_TOOLS
     assert _INSTANCE not in known_tool_names()
+
+
+@pytest.mark.asyncio
+async def test_a_granted_capability_is_never_composed_or_advertised(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Spec FV0 T12 (D-FV0-24): ``file_edit_uploads`` is a catalog permission the edit
+    service reads. Granting it composes nothing and advertises nothing, so this guard has
+    nothing new to admit; the catalog entry only lets the grant path accept the name."""
+    from persona.tools.catalog import catalog_entry
+
+    composed, toolbox = await _compose(
+        monkeypatch, tmp_path, tools=["file_read", "file_edit_uploads"]
+    )
+
+    entry = catalog_entry("file_edit_uploads")
+    assert entry is not None
+    assert entry.capability
+    assert "file_edit_uploads" not in {t.name for t in composed}
+    assert "file_edit_uploads" not in toolbox.names()
+    assert "file_read" in toolbox.names()
+
+
+# --------------------------------------------------------------------------------------
+# Spec FV0 T15 (D-FV0-26): the file tools' admission, against the real toolbox.
+# --------------------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_the_file_reads_are_admitted_though_no_yaml_names_them(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _, toolbox = await _compose(monkeypatch, tmp_path, tools=["file_read"])
+    assert {"file_inspect", "file_render"} <= set(toolbox.names())
+    assert {"file_inspect", "file_render"} <= {s.name for s in toolbox.get_specs()}
+    assert "file_edit" not in toolbox.names()
+
+
+@pytest.mark.asyncio
+async def test_file_edit_is_not_admitted_without_file_write_even_when_named(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _, toolbox = await _compose(monkeypatch, tmp_path, tools=["file_read", "file_edit"])
+    assert "file_edit" not in toolbox.names()
+    assert not toolbox.is_allowed("file_edit")
+
+
+@pytest.mark.asyncio
+async def test_file_edit_is_admitted_exactly_with_file_write(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _, toolbox = await _compose(monkeypatch, tmp_path, tools=["file_write"])
+    assert {"file_write", "file_edit", "file_inspect", "file_render"} <= set(toolbox.names())
+    assert "file_edit" in {s.name for s in toolbox.get_specs()}
+
+
+def test_the_file_gateway_is_built_only_inside_a_request_and_for_its_scope(
+    tmp_path: Path,
+) -> None:
+    """Off-request (no sandbox context, or one with no owner) the provider builds nothing,
+    so the file tools fail closed; inside a request it builds the gateway for that
+    request's owner and conversation and the tool's persona."""
+    from persona_api.sandbox import (
+        SandboxRequestContext,
+        reset_sandbox_request_context,
+        set_sandbox_request_context,
+    )
+
+    built: list[tuple[str, str, str | None]] = []
+    factory = _fully_composed_factory(tmp_path)
+    factory._file_gateway_builder = lambda *scope: built.append(scope)  # type: ignore[assignment,func-returns-value]  # noqa: SLF001
+    provider = factory._build_file_gateway_provider("astrid")  # noqa: SLF001
+    assert provider is not None
+
+    assert provider() is None
+    token = set_sandbox_request_context(SandboxRequestContext(owner_id="", conversation_id="c"))
+    try:
+        assert provider() is None
+    finally:
+        reset_sandbox_request_context(token)
+    assert built == []
+
+    token = set_sandbox_request_context(
+        SandboxRequestContext(owner_id="alice", conversation_id="c")
+    )
+    try:
+        provider()
+    finally:
+        reset_sandbox_request_context(token)
+    assert built == [("alice", "astrid", "c")]

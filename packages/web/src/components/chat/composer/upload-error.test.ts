@@ -23,7 +23,7 @@ function refusal(
 
 describe("uploadErrorMessage", () => {
   it.each<[number, ApiErrorBody | undefined, string]>([
-    [413, refusal("document_too_large"), "over the 20.0 MB upload limit"],
+    [413, refusal("upload_too_large"), "over the 20.0 MB upload limit"],
     [413, undefined, "over the 20.0 MB upload limit"], // the proxy: no body
     [415, refusal("unsupported_format"), "isn't a format we can read"],
     [
@@ -79,9 +79,20 @@ describe("uploadErrorMessage", () => {
     [503, refusal("missing_dependency"), "isn't installed"],
     [
       503,
-      refusal("documents_busy"),
+      refusal("parser_busy", { reason: "wait_expired" }),
       "lease.pdf was not read, because other documents are being read right now. Attach it again in a minute.",
     ],
+    [
+      429,
+      refusal("upload_in_progress"),
+      "other documents are being read right now",
+    ],
+    [
+      429,
+      refusal("index_backlog_full"),
+      "several of your documents are still being indexed",
+    ],
+    [429, refusal("parse_cooldown"), "Try again in a minute"],
     [500, { error: "internal_error" }, "couldn't be uploaded"],
   ])("says what a %i means: %j", (status, body, sentence) => {
     const message = uploadErrorMessage(

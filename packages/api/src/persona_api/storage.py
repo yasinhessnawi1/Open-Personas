@@ -86,6 +86,10 @@ class StorageObject:
     size: int
 
 
+#: Windows opens files in text mode without it; 0 on POSIX.
+_O_BINARY: int = getattr(os, "O_BINARY", 0)
+
+
 def _persona_folder(prefix: str) -> str:
     """``prefix`` without its one trailing slash, if it names a persona's folder or deeper.
 
@@ -183,6 +187,26 @@ class LocalFileStorage:
         write_nofollow_bytes(resolved, data, root=self._root)
         return key
 
+    def put_if_absent(self, key: str, data: bytes, *, content_type: str | None = None) -> bool:
+        """Create ``key`` with ``data`` only when nothing is there (``O_EXCL``, never
+        through a link); ``False`` when it exists. Atomic on the filesystem."""
+        _ = content_type
+        resolved = self._resolve(key)
+        make_dirs_nofollow(resolved.parent, root=self._root)
+        try:
+            fd = open_nofollow(
+                resolved, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_BINARY, root=self._root
+            )
+        except FileExistsError:
+            return False
+        try:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view) :]
+        finally:
+            os.close(fd)
+        return True
+
     def get(self, key: str) -> bytes:
         return read_nofollow_bytes(self._resolve(key), root=self._root)
 
@@ -279,6 +303,23 @@ class S3FileStorage:
         ctype = content_type or media_type_for(key)
         self._client.put_object(Bucket=self._bucket, Key=key, Body=data, ContentType=ctype)
         return key
+
+    def put_if_absent(self, key: str, data: bytes, *, content_type: str | None = None) -> bool:
+        """Create ``key`` only when no object is there: a conditional put
+        (``If-None-Match: *``), atomic on S3; ``False`` when it exists."""
+        from botocore.exceptions import ClientError  # noqa: PLC0415 - optional dep, guarded
+
+        ctype = content_type or media_type_for(key)
+        try:
+            self._client.put_object(
+                Bucket=self._bucket, Key=key, Body=data, ContentType=ctype, IfNoneMatch="*"
+            )
+        except ClientError as exc:
+            code = exc.response.get("Error", {}).get("Code")
+            if code in ("PreconditionFailed", "412", "ConditionalRequestConflict"):
+                return False
+            raise
+        return True
 
     def get(self, key: str) -> bytes:
         resp = self._client.get_object(Bucket=self._bucket, Key=key)

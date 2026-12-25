@@ -29,6 +29,7 @@ from persona.tools._sandbox import (
     SandboxRootProvider,
     make_dirs_nofollow,
     open_nofollow,
+    protected_write_refusal,
     resolve_request_sandbox_root,
     resolve_sandbox_path,
 )
@@ -104,6 +105,15 @@ def make_file_write_tool(
                 content=f"SandboxViolationError: {e}",
                 is_error=True,
             )
+
+        # Spec FV0 (D-FV0-17, Review B B-H1): a file's versions, a conversation
+        # document, content-addressed bytes and sidecars change only through file_edit.
+        # Judged on the path the resolver will really write (whatever the spelling),
+        # in its one canonical form.
+        refused = protected_write_refusal(root, resolved)
+        if refused is not None:
+            _logger.warning("file_write refused a file-model path", requested=path)
+            return ToolResult(tool_name="file_write", content=refused, is_error=True)
 
         # Create parent directories inside the sandbox (still within root after
         # resolver verified). mkdir is idempotent; we do not error on existing dirs.

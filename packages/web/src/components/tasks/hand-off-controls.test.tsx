@@ -161,6 +161,28 @@ describe("the task hand-off dialog", () => {
     );
   });
 
+  it("a file too large says so on its chip", async () => {
+    const { ApiError } = await import("@/lib/api/client");
+    uploadTaskAttachment.mockRejectedValue(
+      new ApiError(
+        413,
+        {
+          error: "upload_too_large",
+          detail: "for the log",
+          context: { reason: "oversize" },
+        },
+        { limit: null, remaining: null, reset: null, retryAfter: null },
+      ),
+    );
+    open();
+    await pickPersona();
+    fireEvent.change(attachButton(), { target: { files: [aFile("big.pdf")] } });
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "big.pdf is over the 20.0 MB upload limit",
+    );
+  });
+
   it("carries the ref into the schedule-for-later payload too", async () => {
     open();
     fireEvent.change(screen.getByLabelText("What should get done?"), {

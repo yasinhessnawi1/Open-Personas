@@ -64,7 +64,11 @@ from persona_api.services.erasure_audit import (
 from persona_api.services.erasure_graph import erase_persona_graph
 from persona_api.services.erasure_ledger import ErasureLedger, ErasureState, SubjectKind
 from persona_api.services.erasure_lock import erasure_lock
-from persona_api.services.persona_service import delete_persona_row, remove_persona_folder
+from persona_api.services.persona_service import (
+    delete_index_backlog,
+    delete_persona_row,
+    remove_persona_folder,
+)
 from persona_api.services.shared_persona_service import end_sharing_of
 from persona_api.services.synthesis_marker_cleanup import delete_conversation_markers
 
@@ -517,6 +521,8 @@ def _step_late_writes(deps: PersonaEraseDeps, erasure: Erasure) -> dict[str, int
     pid = erasure.subject_id
     with deps.engine.begin() as conn:
         tool_audit_events = _delete_tool_audit_rows(conn, pid)
+        # An upload that was running when the row went can still queue its document (FV0).
+        waiting = delete_index_backlog(conn, owner_id=erasure.owner_id, persona_id=pid)
     return {
         **_step_memory(deps, erasure),
         **_step_graph(deps, erasure),
@@ -524,6 +530,7 @@ def _step_late_writes(deps: PersonaEraseDeps, erasure: Erasure) -> dict[str, int
         **_sweep_synthesis_markers(deps.engine, erasure),
         "tool_log": _remove_tool_log(deps.audit_root, pid),
         "tool_audit_events": tool_audit_events,
+        "document_index_backlog": waiting,
     }
 
 

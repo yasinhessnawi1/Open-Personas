@@ -11,7 +11,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import _document_upload
 import pytest
+from _document_upload import upload
+from _rate_limit import frozen_rate_limiter
 from fastapi.testclient import TestClient
 from persona.stores.document_store import DocumentStore
 from persona_api.app import create_app
@@ -108,6 +111,9 @@ def client(
     app.state.file_storage = LocalFileStorage(sandbox_root)  # R5-D-4: routes read this
     app.state.build_document_store = lambda: document_store
 
+    # The listing is rate limited (fourth review finding 1); generous here.
+    app.state.rate_limiter = frozen_rate_limiter(default_limit=1000)
+
     # Mock chat_service.get_conversation to return a synthetic row for the
     # "u1's conv" only; raise ConversationNotFoundError otherwise (mimics
     # the RLS 404 behaviour).
@@ -152,7 +158,7 @@ class TestListDocuments:
         sandbox_root: Path,
         document_store: DocumentStore,
     ) -> None:
-        document_service.upload(
+        _document_upload.upload(
             file_storage=LocalFileStorage(sandbox_root),
             owner_id="u1",
             persona_id="astrid",
@@ -184,7 +190,7 @@ class TestDeleteDocument:
         sandbox_root: Path,
         document_store: DocumentStore,
     ) -> None:
-        ref = document_service.upload(
+        ref = _document_upload.upload(
             file_storage=LocalFileStorage(sandbox_root),
             owner_id="u1",
             persona_id="astrid",
@@ -193,11 +199,14 @@ class TestDeleteDocument:
             filename="memo.txt",
             document_store=document_store,
         )
+        # D-FV0-31: the stored extracted text goes with its document.
+        assert len(list(sandbox_root.rglob(f"{ref.doc_ref}.txt.text.json"))) == 1
         resp = client.delete(
             f"/v1/conversations/conv_u1/documents/{ref.doc_ref}",
             headers=_auth(),
         )
         assert resp.status_code == 204
+        assert list(sandbox_root.rglob(f"{ref.doc_ref}.*")) == []
         # List confirms the document was removed.
         refs = document_service.list_for_conversation(
             file_storage=LocalFileStorage(sandbox_root),
@@ -211,7 +220,7 @@ class TestDeleteDocument:
         self, client: TestClient, sandbox_root: Path, document_store: DocumentStore
     ) -> None:
         client.app.state.workspace_root = sandbox_root  # type: ignore[attr-defined]
-        ref = document_service.upload(
+        ref = upload(
             file_storage=LocalFileStorage(sandbox_root),
             owner_id="u1",
             persona_id="astrid",
@@ -261,7 +270,7 @@ class TestCrossTenantIsolation:
     ) -> None:
         # Upload a doc to conv_other (persona_id="other_persona"). conv_other
         # is unknown to the fake get_conversation → 404.
-        document_service.upload(
+        _document_upload.upload(
             file_storage=LocalFileStorage(sandbox_root),
             owner_id="u1",
             persona_id="other_persona",

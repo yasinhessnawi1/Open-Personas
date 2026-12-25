@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _document_upload import upload
 from persona.documents.ingest import IngestStrategy
 from persona.stores.document_store import DocumentStore
 from persona_api.services import document_service
@@ -67,7 +68,7 @@ def test_a_name_that_is_no_name_is_refused(given: str) -> None:
 
 
 def test_an_upload_records_its_name_without_the_path(tmp_path: Path) -> None:
-    ref = document_service.upload(
+    ref = upload(
         file_storage=LocalFileStorage(tmp_path),
         owner_id=_OWNER,
         persona_id=_PERSONA,
@@ -130,7 +131,7 @@ def test_a_long_name_keeps_its_extension() -> None:
 
 
 def test_a_long_document_name_still_uploads(tmp_path: Path) -> None:
-    ref = document_service.upload(
+    ref = upload(
         file_storage=LocalFileStorage(tmp_path),
         owner_id=_OWNER,
         persona_id=_PERSONA,

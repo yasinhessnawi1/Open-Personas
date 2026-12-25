@@ -135,6 +135,7 @@ def app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _App:
         imagegen_route.persona_service, "get_persona", lambda **_: {"yaml": made.persona_yaml}
     )
     monkeypatch.setattr(personas_routes.persona_service, "set_avatar_url", lambda **_: True)
+    monkeypatch.setattr(imagegen_route, "registrar_for", lambda *_a, **_kw: None)  # no database
     return made
 
 

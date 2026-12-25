@@ -17,11 +17,16 @@ alongside the UI delete flow.
 
 from __future__ import annotations
 
+import asyncio
+import posixpath
+import re
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from persona.errors import PersonaError, PersonaNotFoundError, SandboxViolationError
+from persona.files.paths import canonical_ref, fold, protected_path_reason
+from persona.logging import get_logger
 from pydantic import ValidationError
 
 from persona_api.auth import AuthenticatedUser, get_current_user
@@ -32,7 +37,7 @@ from persona_api.schemas import (
     ArtifactListResponse,
     ArtifactMetadataView,
 )
-from persona_api.services import document_service, persona_service
+from persona_api.services import document_service, file_lifecycle, persona_service
 from persona_api.services.artifact_metadata import (
     SIDECAR_SUFFIX,
     SPEC_14_SIDECAR_SUFFIX,
@@ -40,6 +45,7 @@ from persona_api.services.artifact_metadata import (
     is_any_sidecar,
 )
 from persona_api.services.artifact_storage import artifact_key, read_sidecar
+from persona_api.services.file_version_store import PostgresFileVersionStore
 from persona_api.services.provenance import ai_generated_from_source
 from persona_api.workspace_paths import persona_prefix
 
@@ -47,6 +53,7 @@ if TYPE_CHECKING:
     from persona_api.storage import FileStorage
 
 router = APIRouter(prefix="/v1/personas", tags=["artifacts"])
+_log = get_logger("api.artifacts")
 
 # Mirror image_service._EXT_MEDIA_TYPES for content-type derivation. Kept local
 # so this route doesn't import a private symbol.
@@ -192,6 +199,22 @@ async def list_artifacts(
     # Built through the one door for persona keys, ending at the persona's folder.
     strip = persona_prefix(user.id, persona_id)
 
+    # Spec FV0 T9b (D-FV0-04): each file once, at its head. One query names the paths to
+    # skip: non-head versions, and a conversation document's versions (its working copy
+    # is listed). Objects no file names (from before FV0) are listed as before.
+    rls_engine = getattr(request.app.state, "rls_engine", None)
+    hidden = (
+        file_lifecycle.hidden_listing_paths(
+            rls_engine=rls_engine, owner_id=user.id, persona_id=persona_id
+        )
+        if rls_engine is not None
+        else set()
+    )
+    facts = (
+        file_lifecycle.listing_facts(rls_engine=rls_engine, owner_id=user.id, persona_id=persona_id)
+        if rls_engine is not None
+        else {}
+    )
     # The copy of an attached document that is staged for the file tools is left out: the
     # document itself is in the list. Read once per conversation.
     copies: dict[str, dict[str, str]] = {}
@@ -200,6 +223,8 @@ async def list_artifacts(
         if is_any_sidecar(Path(obj.key)):
             continue
         ref = obj.key[len(strip) :] if obj.key.startswith(strip) else obj.key
+        if ref in hidden:
+            continue
         staged_in = _staging_conversation(ref)
         if staged_in is not None:
             if staged_in not in copies:
@@ -213,16 +238,29 @@ async def list_artifacts(
                 continue
         try:
             meta = read_sidecar(file_storage, obj.key)
-        except PersonaError as exc:  # pragma: no cover — defence-in-depth
-            raise PersonaNotFoundError(
-                "artifact metadata malformed",
-                context={"reason": "invalid", "ref": obj.key[:120]},
-            ) from exc
-        except ValidationError as exc:
-            raise PersonaNotFoundError(
-                "artifact metadata malformed",
-                context={"reason": "invalid", "ref": obj.key[:120]},
-            ) from exc
+        except (PersonaError, ValidationError):
+            # Review B second pass, C-2: one sidecar that does not read never fails the
+            # whole list; its object is listed without metadata, as one with none is.
+            _log.warning("artifact metadata malformed; listed without it", ref=obj.key[:120])
+            meta = None
+        origins, homes = facts.get(ref, (set(), set()))
+        if meta is not None and "uploaded" in origins and meta.source != "upload":
+            # Review B third pass: a write-once sidecar is its path's first writer's. When
+            # a user's upload shares the path, the path resolves to the upload, and it is
+            # shown as one.
+            meta = meta.model_copy(update={"source": "upload"})
+        if ref in facts and meta is not None:
+            # Each conversation whose file is at the path lists it, and only those (D-4):
+            # the sidecar is the first writer's, the rows say where the files are now.
+            # A file with no home conversation (a background run's) keeps the sidecar's.
+            listed_in: str | None
+            if conversation_id in homes:
+                listed_in = conversation_id
+            elif not homes or meta.conversation_id in homes:
+                listed_in = meta.conversation_id
+            else:
+                listed_in = min(homes)
+            meta = meta.model_copy(update={"conversation_id": listed_in})
         candidates.append((ref, meta, obj.size))
 
     filtered = [
@@ -258,6 +296,27 @@ async def list_artifacts(
         offset=offset,
         items=items,
     )
+
+
+#: A picture of a scan's page, which an earlier version stored. Files lists each one, and it
+#: can be deleted alone: nothing reads it any more. Written exactly as it is stored.
+_SCAN_PAGE_REF = re.compile(r"conversations/[A-Za-z0-9_-]+/documents/[^/\\]+\.page-[0-9]{4}\.png")
+
+
+def is_document_workspace_ref(ref: str) -> bool:
+    """Whether ``ref`` points inside a conversation's attached-documents directory.
+
+    ``conversations/<id>/documents/...``, after normalising ``.`` and ``..`` segments
+    and doubled or backward slashes, so no spelling of the path slips past. The two
+    directory names are compared case-folded (third security review, finding 16): on a
+    case-insensitive filesystem, as community installs on macOS and Windows have,
+    ``Conversations/c/Documents`` opens the same directory. Case folding is broader
+    than any filesystem's case matching (``ſ`` folds to ``s``), so it refuses more,
+    never less.
+    """
+    normalised = posixpath.normpath("/" + ref.replace("\\", "/")).lstrip("/")
+    parts = normalised.split("/")
+    return len(parts) >= 3 and fold(parts[0]) == "conversations" and fold(parts[2]) == "documents"
 
 
 def _staging_conversation(ref: str) -> str | None:
@@ -306,6 +365,7 @@ async def delete_artifact(
     ref: str,
     request: Request,
     user: AuthenticatedUser = Depends(get_current_user),
+    conversation_id: str | None = Query(None, max_length=200),
 ) -> None:
     """Delete a workspace artifact (bytes + sidecar) per D-F5-X-artifact-delete-shape.
 
@@ -316,8 +376,68 @@ async def delete_artifact(
     Cross-tenant persona ids return 404 via the pre-flight RLS check.
     """
     _ensure_persona_visible(request, persona_id)
-
+    # Review B, B-H3: one spelling per path. A ref another spelling could alias is
+    # refused (404), so the lookup below and the delete after it use the same string.
+    ref = canonical_ref(ref)
     file_storage: FileStorage = request.app.state.file_storage
+    rls_engine = getattr(request.app.state, "rls_engine", None)
+
+    # An attached document is more than its bytes (text chunks, versions, the file tools'
+    # copy), so it goes through the document removal, also when the copy is what was named:
+    # on its own the copy would be staged again at the next message.
+    document = _attached_document(file_storage, owner_id=user.id, persona_id=persona_id, ref=ref)
+    if document is not None:
+        document_conversation, doc_ref = document
+        await asyncio.to_thread(
+            document_service.remove_document,
+            file_storage=file_storage,
+            owner_id=user.id,
+            persona_id=persona_id,
+            conversation_id=document_conversation,
+            doc_ref=doc_ref,
+            document_store=request.app.state.build_document_store(),
+            workspace_root=getattr(request.app.state, "workspace_root", None),
+            rls_engine=rls_engine,
+        )
+        return
+    if is_document_workspace_ref(ref) and _SCAN_PAGE_REF.fullmatch(ref) is None:
+        # F3 (second review): anything else in a documents folder is a part of a document,
+        # or a spelling of one that this disk may open. Deleting it alone would leave the
+        # rest behind.
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "document_managed",
+                "detail": "attached documents are removed with the document delete",
+                "ref": ref[:120],
+            },
+        )
+
+    # Spec FV0 T9b (D-FV0-04): a ref that names a file deletes the whole file (its rows,
+    # and the bytes of every version no other file references). A ref no file names
+    # keeps the behaviour below.
+    if rls_engine is not None:
+        outcome = file_lifecycle.delete_file_for_ref(
+            rls_engine=rls_engine,
+            file_storage=file_storage,
+            owner_id=user.id,
+            persona_id=persona_id,
+            ref=ref,
+            # The panel's conversation, when it sends one: on a path several files share,
+            # the file deleted is that conversation's (D-FV0-23).
+            conversation_id=conversation_id,
+        )
+        if outcome == "document":
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error": "document_managed",
+                    "detail": "attached documents are removed with the document delete",
+                    "ref": ref[:120],
+                },
+            )
+        if outcome == "deleted":
+            return
 
     # The key is built through the one door that keeps it inside this persona
     # (``../../<other owner>/...`` stays inside the workspace root, so the backend's own
@@ -338,51 +458,58 @@ async def delete_artifact(
             context={"reason": "not_found", "ref": ref[:120]},
         )
 
-    # An attached document is more than its bytes (text chunks, page images, the file tools'
-    # copy), so it goes through the document removal, also when the copy is what was named:
-    # on its own the copy would be staged again at the next message.
-    document = _attached_document(file_storage, owner_id=user.id, persona_id=persona_id, ref=ref)
-    if document is not None:
-        conversation_id, doc_ref = document
-        document_service.remove_document(
-            file_storage=file_storage,
-            owner_id=user.id,
-            persona_id=persona_id,
-            conversation_id=conversation_id,
-            doc_ref=doc_ref,
-            document_store=request.app.state.build_document_store(),
-            workspace_root=getattr(request.app.state, "workspace_root", None),
-        )
+    def _remove() -> None:
+        # Bytes-first per the atomicity invariant (D-F5-X-artifact-delete-shape).
+        try:
+            file_storage.delete(key)
+        except OSError as exc:
+            raise HTTPException(
+                status_code=500,
+                detail={
+                    "error": "workspace_consistency_error",
+                    "phase": "delete_bytes",
+                    "ref": ref[:120],
+                },
+            ) from exc
+        # The F5 ``.f5.json`` sidecar is a sibling object: remove it after the bytes.
+        try:
+            file_storage.delete(key + SIDECAR_SUFFIX)
+        except OSError as exc:
+            raise HTTPException(
+                status_code=500,
+                detail={
+                    "error": "workspace_consistency_error",
+                    "phase": "delete_sidecar",
+                    "ref": ref[:120],
+                    "bytes_already_deleted": True,
+                },
+            ) from exc
+
+    if rls_engine is None:
+        _remove()
         return
-
-    # Bytes-first per the atomicity invariant (D-F5-X-artifact-delete-shape).
-    try:
-        file_storage.delete(key)
-    except OSError as exc:
-        raise HTTPException(
-            status_code=500,
-            detail={
-                "error": "workspace_consistency_error",
-                "phase": "delete_bytes",
-                "ref": ref[:120],
-            },
-        ) from exc
-
-    # The F5 ``.f5.json`` sidecar is a sibling object — remove it after the bytes.
-    try:
-        file_storage.delete(key + SIDECAR_SUFFIX)
-    except OSError as exc:
-        raise HTTPException(
-            status_code=500,
-            detail={
-                "error": "workspace_consistency_error",
-                "phase": "delete_sidecar",
-                "ref": ref[:120],
-                "bytes_already_deleted": True,
-            },
-        ) from exc
-
-    return
+    # Review B, B-H3: a path a version names is never deleted by its ref here (whole
+    # files go above, by the same canonical ref). Version bytes under ``files/`` in any
+    # letter case are refused outright, and anything else is removed only under the
+    # path's lock, after checking that no file references it (``remove_if_unreferenced``).
+    if protected_path_reason(ref) == "version":
+        raise _file_managed(ref)
+    removed = PostgresFileVersionStore(rls_engine, user.id).remove_if_unreferenced(
+        persona_id, ref, _remove
+    )
+    if not removed:
+        raise _file_managed(ref)
 
 
-__all__ = ["router"]
+def _file_managed(ref: str) -> HTTPException:
+    return HTTPException(
+        status_code=409,
+        detail={
+            "error": "file_managed",
+            "detail": "these bytes belong to a file's versions; delete the file instead",
+            "ref": ref[:120],
+        },
+    )
+
+
+__all__ = ["is_document_workspace_ref", "router"]

@@ -22,8 +22,8 @@ import { useConfirm } from "@/components/providers/confirm-provider";
 import { useNotify } from "@/components/providers/notification-provider";
 import { AuthedImage } from "@/components/ui/authed-image";
 import { Button } from "@/components/ui/button";
-import { unwrap } from "@/lib/api";
 import { useApi } from "@/lib/api/use-api";
+import { deleteArtifact } from "@/lib/artifact-delete";
 import { cn } from "@/lib/utils";
 
 interface ArtifactMetadataView {
@@ -225,13 +225,7 @@ export function ArtifactGallery({ personaId, initial }: ArtifactGalleryProps) {
     if (!ok) return;
     setDeleting(item.ref);
     try {
-      const answer = await api.DELETE(
-        "/v1/personas/{persona_id}/artifacts/{ref}",
-        { params: { path: { persona_id: personaId, ref: item.ref } } },
-      );
-      // A 404: deleted in another tab, so it only has to leave this view.
-      if (answer.response.status !== 404) {
-        await unwrap(answer);
+      if (await deleteArtifact(api, personaId, item)) {
         notify({ level: "success", title: tn("deleted", { name }) });
       }
       // Reflect immediately (the sheet has no server re-render cycle).

@@ -41,6 +41,8 @@ from sqlalchemy import delete, func, insert, select, update
 
 from persona_api.db.models import connector_channels as connector_channels_t
 from persona_api.db.models import conversations as conversations_t
+from persona_api.db.models import document_index_backlog as document_index_backlog_t
+from persona_api.db.models import files as files_t
 from persona_api.db.models import persona_complete
 from persona_api.db.models import personas as personas_t
 from persona_api.errors import PersonaChangedElsewhereError
@@ -1002,6 +1004,16 @@ def persona_exists(engine: Engine, persona_id: str) -> bool:
         return found.first() is not None
 
 
+def delete_index_backlog(conn: Connection, *, owner_id: str, persona_id: str) -> int:
+    """Drop the persona's documents waiting for the index; a waiting name can hold a file's."""
+    return conn.execute(
+        delete(document_index_backlog_t).where(
+            document_index_backlog_t.c.persona_id == persona_id,
+            document_index_backlog_t.c.owner_id == owner_id,
+        )
+    ).rowcount
+
+
 def delete_persona_row(
     conn: Connection, *, owner_id: str, persona_id: str, only_incomplete: bool = False
 ) -> int:
@@ -1010,9 +1022,13 @@ def delete_persona_row(
     Channels that have this persona foregrounded forget it first. The channel's foreign key is
     composite, ``(active_persona_id, owner_id)``, and its plain ``ON DELETE SET NULL`` nulls
     the NOT NULL ``owner_id`` too (migration 060 narrows that on Postgres 15 and later; SQLite
-    cannot). The foreign key cascade then takes conversations, messages, tasks, runs and the
-    rest. Runs inside the caller's transaction; 0 when the row is already gone, which is what
-    a resumed erasure finds.
+    cannot). The persona's files go before the row too (Spec FV0): the cascade can reach a
+    conversation before its document's file, whose ``ON DELETE SET NULL`` then breaks
+    ``files_document_ref_check`` and refuses the whole delete. Their bytes are the caller's.
+    So do its documents waiting for the index, which no foreign key ties to the persona.
+    The foreign key cascade then takes conversations, messages, tasks, runs and the rest.
+    Runs inside the caller's transaction; 0 when the row is already gone, which is what a
+    resumed erasure finds.
 
     ``only_incomplete`` deletes the row only while its create has not finished (R9-293 round 3,
     Finding 4): on SQLite, which has no row lock, a create can finish between the abandoned
@@ -1027,6 +1043,10 @@ def delete_persona_row(
         )
         .values(active_persona_id=None)
     )
+    conn.execute(
+        delete(files_t).where(files_t.c.persona_id == persona_id, files_t.c.owner_id == owner_id)
+    )
+    delete_index_backlog(conn, owner_id=owner_id, persona_id=persona_id)
     which = [personas_t.c.id == persona_id, personas_t.c.owner_id == owner_id]
     if only_incomplete:
         which.append(personas_t.c.create_complete.is_(False))

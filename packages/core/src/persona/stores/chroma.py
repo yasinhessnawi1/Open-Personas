@@ -494,6 +494,7 @@ class ChromaBackend:
             "include": ["documents", "metadatas", "distances"],
         }
         if where:
+            where = _chroma_where(where)
             kwargs["where"] = where
         found = _materialise_query(collection.query(**kwargs))
         if len(found) < n_results:
@@ -555,6 +556,15 @@ def _cosine_distance(a: Iterable[float], b: Iterable[float]) -> float:
     norm = math.hypot(*left) * math.hypot(*right)
     dot = sum(x * y for x, y in zip(left, right, strict=True))
     return 1.0 - dot / norm if norm else 1.0
+
+
+def _chroma_where(where: dict[str, Any]) -> dict[str, Any]:
+    """Several plain equality keys (the exact-match shape the Postgres backend takes, as
+    ``{"doc_ref": ..., "file_version": ...}``) as Chroma's ``$and``: Chroma refuses a
+    ``where`` with more than one key. Anything already an operator passes through."""
+    if len(where) < 2 or any(key.startswith("$") for key in where):  # noqa: PLR2004
+        return where
+    return {"$and": [{key: value} for key, value in where.items()]}
 
 
 # -- materialisation helpers -------------------------------------------------

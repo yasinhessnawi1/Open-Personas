@@ -23,7 +23,9 @@ indistinguishable from the operator path downstream.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
 from persona.media_types import extension_for_media_type
@@ -32,8 +34,12 @@ from persona.schema.tools import PersistedArtifact
 from persona_api.sandbox import get_sandbox_request_context
 from persona_api.services.artifact_metadata import WorkspaceArtifactMetadata, utcnow
 from persona_api.services.artifact_storage import artifact_key, write_sidecar
+from persona_api.services.file_registry import FileRegistrar
+from persona_api.services.file_version_store import PathInUseError
 
 if TYPE_CHECKING:
+    from sqlalchemy import Engine
+
     from persona_api.storage import FileStorage
 
 __all__ = ["WorkspaceDirPersister"]
@@ -109,9 +115,12 @@ class WorkspaceDirPersister:
     the persona owner via the sandbox request context (D-28-X-persister-user-scope).
     """
 
-    def __init__(self, *, file_storage: FileStorage, persona_id: str) -> None:
+    def __init__(
+        self, *, file_storage: FileStorage, persona_id: str, rls_engine: Engine | None = None
+    ) -> None:
         self._file_storage = file_storage
         self._persona_id = persona_id
+        self._rls_engine = rls_engine
 
     async def persist(
         self,
@@ -141,19 +150,49 @@ class WorkspaceDirPersister:
         relative = f"{_UPLOAD_DIR_NAME}/{digest}{ext}"
         key = artifact_key(ctx.owner_id, self._persona_id, relative)
 
-        self._file_storage.put(key, data, content_type=mime_type)
-        write_sidecar(
-            self._file_storage,
-            key,
-            WorkspaceArtifactMetadata(
-                source="generated",
-                type=_sidecar_type_for(mime_type),  # type: ignore[arg-type]
-                producing_spec="28",
-                conversation_id=ctx.conversation_id,
-                created_at=utcnow(),
-                original_name=_display_name_for(suggested_filename),
-            ),
+        metadata = WorkspaceArtifactMetadata(
+            source="generated",
+            type=_sidecar_type_for(mime_type),  # type: ignore[arg-type]
+            producing_spec="28",
+            conversation_id=ctx.conversation_id,
+            created_at=utcnow(),
+            original_name=_display_name_for(suggested_filename),
         )
+
+        def _sidecar() -> None:
+            # Write-once (Review B third pass, D-1): an existing sidecar, perhaps an
+            # upload's at the same content-addressed path, is never rewritten.
+            write_sidecar(self._file_storage, key, metadata)
+
+        if self._rls_engine is None:
+            self._file_storage.put(key, data, content_type=mime_type)
+            _sidecar()
+        else:
+            # Spec FV0 T9a (D-FV0-02): the persisted bytes are a new file, version 1 at
+            # their content-addressed path (nothing is copied). Its home conversation is
+            # the request's, when that is a conversation (a background run's is not).
+            # Review B second pass, C-3: a path another file's version already uses (a
+            # user's upload of the same bytes) is left as it is: nothing is put, no sidecar
+            # is written and no file is recorded; the result names that path, which
+            # resolves to the upload (D-FV0-23 as amended).
+            registrar = FileRegistrar(
+                rls_engine=self._rls_engine,
+                file_storage=self._file_storage,
+                owner_id=ctx.owner_id,
+                persona_id=self._persona_id,
+            )
+            with contextlib.suppress(PathInUseError):
+                registrar.register_at(
+                    relative,
+                    data,
+                    name=_display_name_for(suggested_filename) or PurePosixPath(relative).name,
+                    origin="produced",
+                    source="persona_self",
+                    actor=self._persona_id,
+                    media_type=mime_type,
+                    conversation_id=registrar.home(ctx.conversation_id),
+                    then=_sidecar,
+                )
 
         return PersistedArtifact(
             workspace_path=relative,

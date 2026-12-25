@@ -12,13 +12,13 @@ from datetime import UTC, datetime
 from typing import Any
 
 import pytest
+from _rate_limit import frozen_rate_limiter
 from fastapi.testclient import TestClient
 from persona_api.app import create_app
 from persona_api.auth import AuthenticatedUser
 from persona_api.config import APIConfig
 from persona_api.mcp import store as mcp_store
 from persona_api.mcp.oauth import service as oauth_service
-from persona_api.middleware.rate_limit import InMemoryRateLimitStore, RateLimiter
 from persona_api.services import audit_service
 
 _AUTHORIZE = "/v1/mcp-servers/srv1/oauth/authorize"
@@ -39,9 +39,7 @@ def client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
 
     app.state.verify_token = _verify
     app.state.rls_engine = None
-    app.state.rate_limiter = RateLimiter(
-        InMemoryRateLimitStore(), default_limit=1000, per_endpoint={}
-    )
+    app.state.rate_limiter = frozen_rate_limiter(default_limit=1000)
 
     async def _fake_initiate(**_kw: object) -> str:
         return "https://github.com/login/oauth/authorize?state=abc&code_challenge=x"

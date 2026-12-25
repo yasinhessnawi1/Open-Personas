@@ -1167,6 +1167,7 @@
         "picture_too_large": "{filename} has too many pixels. Save a smaller copy, and attach that.",
         "not_installed": "This server can't read {filename}, because the software for that format isn't installed on it. Save the text as txt, md or csv, and attach that.",
         "busy": "{filename} was not read, because other documents are being read right now. Attach it again in a minute.",
+        "waiting_for_index": "{filename} was not added, because several of your documents are still being indexed. Attach it again when they are ready.",
         "connection_lost": "The connection was lost before {filename} was uploaded. Check your connection, then try again.",
         "failed": "{filename} couldn't be uploaded. Try again in a minute."
       },
@@ -1180,7 +1181,13 @@
         "panelTitle": "Documents in this conversation",
         "panelEmpty": "No documents attached yet",
         "pagesWithoutText": "Pages with little or no text: {pages}",
-        "removeConfirmation": "Remove {filename}?"
+        "removeConfirmation": "Remove {filename}?",
+        "state": {
+          "indexing": "Indexing…",
+          "partial": "Partly indexed",
+          "failed": "Couldn't index",
+          "partlyRead": "Partly read"
+        }
       }
     },
     "output": {

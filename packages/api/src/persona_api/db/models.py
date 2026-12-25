@@ -77,6 +77,9 @@ __all__ = [
     "credit_transactions",
     "credits",
     "day_spend",
+    "document_index_backlog",
+    "file_versions",
+    "files",
     "forgotten_conversations",
     "free_model_daily_usage",
     "graph_consolidation_markers",
@@ -621,6 +624,13 @@ jobs = Table(
         "owner_id",
         postgresql_where=text("state IN ('claimed', 'running')"),
     ),
+    # D-FV0-31: the serial-type claim asks "is a job of this type in flight?" on every claim
+    # (one document-index slice at a time). Partial: only in-flight jobs. Migration 074.
+    Index(
+        "idx_jobs_inflight_by_type",
+        "type",
+        postgresql_where=text("state IN ('claimed', 'running')"),
+    ),
     # R9-158: "does this task have a leg still to run?" The task detail reports it (a
     # Resume shows "Starting" until the worker claims the leg) and the revival sweep's
     # stranded check asks the same thing. Both filter a task's live legs by the task id in
@@ -898,6 +908,105 @@ rate_limit_buckets = Table(
     Column("window_start", DateTime(timezone=True), nullable=False),
     Column("request_count", Integer, nullable=False, server_default=text("0")),
     PrimaryKeyConstraint("user_id", "endpoint", "window_start"),
+)
+
+# D-FV0-31 (fourth security review finding 1): each owner's retrieval documents waiting
+# for the background index. The index runs one ``document_ingest`` job per OWNER, which
+# walks this list; a document is a row here, never a job of its own, so one owner's many
+# documents cannot fill the serial index lane. RLS-scoped by ``owner_id`` (migration 079).
+document_index_backlog = Table(
+    "document_index_backlog",
+    metadata,
+    Column("owner_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
+    Column("persona_id", Text, nullable=False),
+    Column("conversation_id", Text, nullable=False),
+    Column("doc_ref", Text, nullable=False),
+    Column("added_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    PrimaryKeyConstraint("owner_id", "conversation_id", "doc_ref"),
+)
+
+# Spec FV0 (D-FV0-30, the re-plan's section 3; migration 080): a persona's files and every
+# version of each. ``files`` is one row per file, its head version moved only by a
+# compare-and-set on ``head_version`` (D-FV0-19); ``file_versions`` is append-only, one row
+# per version, keyed (file_id, version) so a double head is impossible. A version's bytes
+# live in the workspace under ``workspace_path`` (``files/<hash>/<name>``). Both tables are
+# owner-scoped under RLS created entirely in 076; the composite foreign keys keep the
+# direct ``owner_id`` honest: a file cannot name another owner's persona, and a version
+# cannot claim another owner's file. An uploaded T0 document links to its file by
+# ``document_ref`` (its doc ref), one file per (conversation, document); so does a
+# document made for a conversation (Turn-into-file, ruling U3 of 2026-10-22).
+files = Table(
+    "files",
+    metadata,
+    Column("id", Text, primary_key=True, default=_new_id, server_default=_uuid_pk),
+    Column("owner_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
+    Column("persona_id", Text, nullable=False),
+    # The file's home conversation, if any.
+    Column(
+        "conversation_id",
+        Text,
+        ForeignKey("conversations.id", ondelete="SET NULL"),
+        nullable=True,
+    ),
+    Column("origin", Text, nullable=False),  # 'produced' | 'uploaded'
+    Column("kind", Text, nullable=False),
+    Column("display_name", Text, nullable=False),
+    Column("media_type", Text, nullable=False),
+    Column("head_version", Integer, nullable=False, server_default=text("1")),
+    Column("legacy_ref", Text, nullable=True),  # set only by lazy registration (D-FV0-02)
+    Column("document_ref", Text, nullable=True),  # a conversation document's doc ref
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    ForeignKeyConstraint(
+        ["persona_id", "owner_id"],
+        ["personas.id", "personas.owner_id"],
+        ondelete="CASCADE",
+        name="fk_files_persona_owner",
+    ),
+    UniqueConstraint("id", "owner_id", name="uq_files_id_owner"),
+    UniqueConstraint("persona_id", "legacy_ref", name="uq_files_persona_legacy_ref"),
+    UniqueConstraint("conversation_id", "document_ref", name="uq_files_conversation_document"),
+    CheckConstraint("origin IN ('produced', 'uploaded')", name="files_origin_check"),
+    CheckConstraint(
+        "kind IN ('txt','md','csv','json','xlsx','docx','pptx','pdf','other')",
+        name="files_kind_check",
+    ),
+    CheckConstraint("head_version >= 1", name="files_head_version_check"),
+    CheckConstraint(
+        "document_ref IS NULL OR conversation_id IS NOT NULL",
+        name="files_document_ref_check",
+    ),
+    Index("idx_files_owner", "owner_id"),
+    Index("idx_files_persona_created", "persona_id", "created_at"),
+)
+
+file_versions = Table(
+    "file_versions",
+    metadata,
+    Column("file_id", Text, primary_key=True),
+    Column("version", Integer, primary_key=True),
+    Column("owner_id", Text, nullable=False),
+    Column("workspace_path", Text, nullable=False),
+    Column("content_hash", Text, nullable=False),  # blake2b-16 hex of the bytes
+    Column("size_bytes", BigInteger, nullable=False),
+    Column("source", Text, nullable=False),  # 'persona_self' | 'user' | 'system'
+    Column("actor", Text, nullable=False),
+    # Where the edit happened; no foreign key, so history survives a deleted conversation.
+    Column("conversation_id", Text, nullable=True),
+    Column("operations", _json(), nullable=False, server_default=text("'[]'")),
+    Column("restored_from", Integer, nullable=True),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    ForeignKeyConstraint(
+        ["file_id", "owner_id"],
+        ["files.id", "files.owner_id"],
+        ondelete="CASCADE",
+        name="fk_file_versions_file_owner",
+    ),
+    CheckConstraint("version >= 1", name="file_versions_version_check"),
+    CheckConstraint(
+        "source IN ('persona_self', 'user', 'system')", name="file_versions_source_check"
+    ),
+    Index("idx_file_versions_owner_path", "owner_id", "workspace_path"),
 )
 
 credits = Table(  # noqa: A001 — schema table name (spec §5), not the stdlib `credits`

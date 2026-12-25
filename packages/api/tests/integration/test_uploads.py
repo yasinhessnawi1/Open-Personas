@@ -6,7 +6,8 @@ the spec-13 image_service for validation/storage; this suite covers the
 end-to-end seam:
 
 * Happy path round-trip (POST → GET → bytes match, Content-Type correct).
-* Unsupported media type / oversize body / decompression-bomb reject as 422.
+* Unsupported media type / decompression-bomb reject as 422; an oversize body is 413
+  ``upload_too_large``, the one answer every upload branch gives (PR 17).
 * Cross-tenant access returns 404 (existence-disclosure-safe per D-13).
 * Path-traversal refs ("..") reject as 404 via the sandbox resolver.
 * Rate-limit (D-13-X-rate-limit-bucket: reuse the ``default`` bucket) →
@@ -21,11 +22,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
+from _rate_limit import frozen_rate_limiter
 from fastapi.testclient import TestClient
 from persona_api.app import create_app
 from persona_api.auth import AuthenticatedUser
 from persona_api.config import APIConfig
-from persona_api.middleware.rate_limit import InMemoryRateLimitStore, RateLimiter
 from persona_api.middleware.rls_context import make_rls_engine
 from sqlalchemy import text
 
@@ -180,7 +181,7 @@ def test_unsupported_format_returns_422(client: tuple[TestClient, str, str, Path
     assert detail["context"]["reason"] == "unsupported_media_type"
 
 
-def test_oversize_returns_422(client: tuple[TestClient, str, str, Path]) -> None:
+def test_oversize_returns_413(client: tuple[TestClient, str, str, Path]) -> None:
     c, uid_a, _uid_b, _ws = client
     pid = _create_persona(c, uid_a)
     # 21 MB > 20 MB cap. Body starts with PNG signature so the media-type gate
@@ -191,8 +192,12 @@ def test_oversize_returns_422(client: tuple[TestClient, str, str, Path]) -> None
         files={"file": ("big.png", huge, "image/png")},
         headers=_auth(uid_a),
     )
-    assert resp.status_code == 422, resp.text
-    assert resp.json()["detail"]["context"]["reason"] == "oversize"
+    # PR 17: one answer for "too large" on every upload branch (here the request body
+    # bound refuses the 21 MB body before the image branch's own 20 MB cap would).
+    assert resp.status_code == 413, resp.text
+    detail = resp.json()["detail"]
+    assert detail["error"] == "upload_too_large"
+    assert detail["context"]["reason"] == "oversize"
 
 
 def test_decompression_bomb_returns_422(client: tuple[TestClient, str, str, Path]) -> None:
@@ -250,11 +255,8 @@ def test_traversal_attempts_blocked(client: tuple[TestClient, str, str, Path]) -
 def test_rate_limit_returns_429(client: tuple[TestClient, str, str, Path]) -> None:
     c, uid_a, _uid_b, _ws = client
     pid = _create_persona(c, uid_a)
-    # Override the limiter to a tiny limit so the 4th call trips it. The clock
-    # is held so the minute cannot turn between the 3rd and 4th call (R9-356).
-    c.app.state.rate_limiter = RateLimiter(
-        InMemoryRateLimitStore(), default_limit=3, per_endpoint={}, clock=lambda: _HELD
-    )
+    # Override the limiter to a tiny limit so the 4th call trips it.
+    c.app.state.rate_limiter = frozen_rate_limiter(default_limit=3)
     for _ in range(3):
         resp = c.post(
             f"/v1/personas/{pid}/uploads",

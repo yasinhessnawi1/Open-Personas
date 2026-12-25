@@ -75,8 +75,12 @@ pip install persona-core[local]          # + torch / transformers for local HF i
 pip install persona-core[postgres]       # + psycopg + pgvector for the Postgres backend
 pip install persona-core[sandbox]        # + docker SDK for the LocalDockerSandbox
 pip install persona-core[turbovec]       # + turbovec for the optional quantized graph index
-pip install persona-core[documents]      # + the parsers for uploaded PDF, Word and Excel files
+pip install persona-core[documents]      # + pypdf, python-docx, python-pptx, openpyxl and lxml for pdf, docx, pptx and xlsx
 ```
+
+Without `[documents]`, parsing or editing a pdf, docx, pptx or xlsx raises
+`MissingDependencyError` naming this extra; text, markdown, csv, json and code need
+only the standard library.
 
 Python 3.11 or newer, on Linux, macOS or Windows (the `[sandbox]` extra's local
 Docker sandbox is not supported on Windows). For workspace development from the
@@ -231,6 +235,12 @@ turn logging), compose `persona-core` with
   `currency_convert`, `regex_match` (RE2, immune to ReDoS), `json_query` (JMESPath),
   `text_diff`, `text_summarize`, and `render_diagram`. A `TOOL_CATALOG` enumerates
   the full set for persona driven tool selection.
+- **Files you can open and change** (`persona.files`). One contract per kind (txt,
+  md, csv, json, xlsx, docx, pptx, pdf): a bounded read, a text render, and typed edit
+  operations, applied by pure engines from bytes to bytes. The persona's
+  `file_inspect`, `file_render` and `file_edit` tools work through a `FileEditGateway`
+  port the host implements; `file_edit` is offered only alongside `file_write`, and an
+  edit names the version it read, so a stale one is refused with the current head.
 - **MCP.** A Streamable HTTP MCP client and adapter, plus built in MCP servers
   (`time` / `calculator` / `filesystem` / `weather`) as thin FastMCP subprocesses,
   indexed by a declarative `mcp_catalog.toml`.

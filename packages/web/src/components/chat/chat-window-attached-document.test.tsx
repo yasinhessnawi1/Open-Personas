@@ -117,6 +117,9 @@ it("names the pages that were not read, before and after the message is sent", (
       strategy: "whole_inject",
       token_count: 100,
       page_count: 5,
+      text_stored: true,
+      text_partial: false,
+      index_state: "not_needed" as const,
       pages_without_text: "2, 4-5",
     }),
   );

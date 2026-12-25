@@ -106,6 +106,44 @@ def _persona_rows(conn: Connection, owner: str, pid: str) -> None:
     row(conn, "personas", id=pid, owner_id=owner, yaml="x: 1")
     row(conn, "conversations", id=conv, owner_id=owner, persona_id=pid, title="t", origin="chat")
     row(conn, "messages", id=f"msg_{pid[-6:]}", conversation_id=conv, role="user", content=SECRET)
+    # An attached document's file, tied to its conversation as Spec FV0 stores it, and the
+    # same document waiting for the index.
+    row(
+        conn,
+        "files",
+        id=f"file_{pid[-6:]}",
+        owner_id=owner,
+        persona_id=pid,
+        conversation_id=conv,
+        origin="uploaded",
+        kind="pdf",
+        display_name=f"{SECRET}.pdf",
+        media_type="application/pdf",
+        head_version=1,
+        document_ref="d1",
+    )
+    row(
+        conn,
+        "file_versions",
+        file_id=f"file_{pid[-6:]}",
+        version=1,
+        owner_id=owner,
+        workspace_path="files/h/a.pdf",
+        content_hash="h",
+        size_bytes=1,
+        source="user",
+        actor=owner,
+        conversation_id=conv,
+        operations=[{"text": SECRET}],
+    )
+    row(
+        conn,
+        "document_index_backlog",
+        owner_id=owner,
+        persona_id=pid,
+        conversation_id=conv,
+        doc_ref="d1",
+    )
     row(
         conn,
         "schedules",
@@ -719,6 +757,9 @@ PERSONA_TABLES: dict[str, str] = {
     "wellbeing_disclosures": "cascade",
     # R9-311: the forgotten-conversation mark, read by the memory owner guard.
     "forgotten_conversations": "cascade",
+    # Spec FV0. The backlog has no foreign key to the persona.
+    "files": "delete_persona_row, before the cascade reaches their conversation",
+    "document_index_backlog": "delete_persona_row, and late_writes",
     # Shared personas: the shares step closes a share and its copies before the row can go.
     "persona_shares": "the shares step",
     # R9-303: no persona column, so the schema scan cannot find it; named here by hand. Its
@@ -759,6 +800,7 @@ JSON_COLUMNS: dict[str, str] = {
     "approval_decisions.edited_arguments_json": "cascade",
     "event_triggers.filter": "cascade",
     "event_triggers.action": "cascade",
+    "file_versions.operations": "cascade, with the file",
     # Kept: ids, labels and counts, or not about a persona.
     "store_audit_events.chunk_ids": "kept by the ruling",
     "store_audit_events.logical_ids": "kept by the ruling",

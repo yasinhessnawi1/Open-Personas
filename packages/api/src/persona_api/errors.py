@@ -28,6 +28,7 @@ from persona.errors import (
     SchemaVersionMismatchError,
     ToolNotAllowedError,
 )
+from persona.files.paths import NonCanonicalRefError
 from persona.imagegen.errors import ImageGenUnavailableError, SyntheticPersonaHasNoPortraitError
 from persona.logging import get_logger
 from persona.sandbox.errors import (
@@ -179,8 +180,9 @@ class DocumentReadError(PersonaError):
 
     Raised by ``document_service.get_document_text`` instead of returning an empty
     string: a document that silently vanished from the prompt would look, to the model
-    and the user, as if it had been read. ``context["reason"]`` is one of
-    ``not_found``, ``storage_error`` or ``unreadable``.
+    and the user, as if it had been read. The turn says so instead. ``context["reason"]``
+    is ``stored_text_missing``, ``original_missing``, or why the re-parse failed or was
+    refused (the parser's own reason, or the error's type).
     """
 
 
@@ -640,6 +642,9 @@ def register_exception_handlers(app: FastAPI) -> None:
     """Attach the exception → HTTP-response handlers to ``app``."""
     # Spec M4 (T5b): the free-tier fail-closed surface (an empty free registry raises this).
     from persona_runtime.errors import TierNotConfiguredError
+
+    from persona_api.services.file_edit_service import StagedCopyError
+    from persona_api.services.file_version_store import PathInUseError
 
     @app.exception_handler(AuthenticationError)
     async def _auth(_: Request, exc: AuthenticationError) -> JSONResponse:
@@ -1241,6 +1246,33 @@ def register_exception_handlers(app: FastAPI) -> None:
         return JSONResponse(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             content=jsonable_encoder({"error": "validation_error", "detail": exc.errors()}),
+        )
+
+    @app.exception_handler(NonCanonicalRefError)
+    async def _non_canonical_ref_404(_: Request, exc: NonCanonicalRefError) -> JSONResponse:
+        # Review B, B-H3: a workspace ref another spelling could alias is refused, never
+        # normalised, so no second spelling reaches bytes a file's version names. 404, as
+        # a traversal attempt always answered (it names no file), with the reason.
+        return JSONResponse(
+            status_code=status.HTTP_404_NOT_FOUND,
+            content=_body("non_canonical_ref", exc.message, exc.context),
+        )
+
+    @app.exception_handler(PathInUseError)
+    async def _path_in_use_409(_: Request, exc: PathInUseError) -> JSONResponse:
+        # Review B third pass, D-1: a persona's edit or write would land on a path an
+        # upload's or another producer's version uses. Nothing was written.
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content=_body("path_in_use", exc.message, exc.context),
+        )
+
+    @app.exception_handler(StagedCopyError)
+    async def _staged_copy_422(_: Request, exc: StagedCopyError) -> JSONResponse:
+        # Review B, B-M1 (D-FV0-02): a document's staged copy is never a file.
+        return JSONResponse(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            content=_body("staged_copy", exc.message, exc.context),
         )
 
     @app.exception_handler(PersonaError)

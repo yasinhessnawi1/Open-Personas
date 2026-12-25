@@ -36,12 +36,13 @@ from persona.tools._sandbox import (
     delete_regular_file_nofollow,
     is_regular_file_nofollow,
     read_nofollow_bytes,
-    write_nofollow_bytes,
 )
 from pydantic import AwareDatetime, BaseModel, ConfigDict
 
 __all__ = [
     "SIDECAR_SUFFIX",
+    "DOCUMENT_INDEX_SIDECAR_SUFFIX",
+    "DOCUMENT_TEXT_SIDECAR_SUFFIX",
     "SPEC_14_SIDECAR_SUFFIX",
     "WorkspaceArtifactMetadata",
     "delete_artifact_sidecar",
@@ -59,11 +60,32 @@ SIDECAR_SUFFIX = ".f5.json"
 #: sidecar files themselves never surface as artifacts.
 SPEC_14_SIDECAR_SUFFIX = ".meta.json"
 
+#: Suffix of a whole-inject document's extracted-text sidecar (D-FV0-31): the text the
+#: parse worker returned at upload, so a chat turn reads it instead of re-parsing.
+DOCUMENT_TEXT_SIDECAR_SUFFIX = ".text.json"
+
+#: Suffix of a retrieval document's index progress (D-FV0-31): its index state, how many
+#: chunks are stored and where the index job resumes. Written by the job, never by upload.
+DOCUMENT_INDEX_SIDECAR_SUFFIX = ".index.json"
+
 
 def is_any_sidecar(path: Path) -> bool:
-    """Whether ``path`` is a sidecar file (F5 or Spec 14) — skip during walks."""
+    """Whether ``path`` is a sidecar file (F5, Spec 14, extracted text or index progress).
+
+    The extracted-text and index-progress sidecars exist only beside a conversation's
+    documents (``.../conversations/<id>/documents/``), so only there do their suffixes mark
+    a sidecar: a user's own ``outputs/search.index.json`` is a file like any other
+    (fourth security review finding 8).
+    """
     name = path.name
-    return name.endswith(SIDECAR_SUFFIX) or name.endswith(SPEC_14_SIDECAR_SUFFIX)
+    if name.endswith((SIDECAR_SUFFIX, SPEC_14_SIDECAR_SUFFIX)):
+        return True
+    if not name.endswith((DOCUMENT_TEXT_SIDECAR_SUFFIX, DOCUMENT_INDEX_SIDECAR_SUFFIX)):
+        return False
+    parts = path.parts
+    # The documents directory's name (document_service.DOCUMENT_DIR_NAME, not imported
+    # here: that module imports this one).
+    return len(parts) >= 4 and parts[-2] == "documents" and parts[-4] == "conversations"
 
 
 class WorkspaceArtifactMetadata(BaseModel):
@@ -114,22 +136,22 @@ def sidecar_path_for(bytes_path: Path) -> Path:
 
 def write_artifact_sidecar(
     bytes_path: Path, meta: WorkspaceArtifactMetadata, *, root: Path
-) -> None:
-    """Write a sidecar JSON next to ``bytes_path``.
+) -> bool:
+    """Create the sidecar next to ``bytes_path`` (under ``root``) only when it has none.
 
-    Idempotent overwrite: re-uploading or re-generating the same path writes
-    a fresh sidecar. Concurrent writes from two requests for the same path
-    are last-writer-wins at v0.1 (acceptable; documented in D-F5-X-artifact-
-    metadata-convention).
-
-    The parent directory must already exist (the producer always creates
-    parents before calling — this helper does not autocreate).
+    The path-based form of :func:`persona_api.services.artifact_storage.write_sidecar`,
+    which it goes through, so every F5 sidecar write is create-if-absent (Review B third
+    pass, D-1): a sidecar is never rewritten, by any writer. Returns whether it created
+    one. Never through a link, always under ``root`` (Spec WIN T1.5 and T1.6).
     """
-    sidecar = sidecar_path_for(bytes_path)
-    payload = meta.model_dump_json()
-    # Spec WIN T1.5/T1.6: never through a link planted at the sidecar's name, and always
-    # under the workspace root (required: no weaker fallback for a forgotten argument).
-    write_nofollow_bytes(sidecar, payload.encode("utf-8"), root=root)
+    from persona_api.services.artifact_storage import (  # noqa: PLC0415 - no import cycle
+        write_sidecar,
+    )
+    from persona_api.storage import LocalFileStorage  # noqa: PLC0415 - no import cycle
+
+    resolved_root = root.resolve(strict=False)
+    relative = bytes_path.resolve(strict=False).relative_to(resolved_root).as_posix()
+    return write_sidecar(LocalFileStorage(resolved_root), relative, meta)
 
 
 def read_artifact_sidecar(bytes_path: Path, *, root: Path) -> WorkspaceArtifactMetadata | None:

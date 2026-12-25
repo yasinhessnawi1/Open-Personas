@@ -66,6 +66,10 @@ _TABLES = (
     "notifications",
     "initiative_notices",
     "tool_audit_events",
+    # Spec FV0.
+    "files",
+    "file_versions",
+    "document_index_backlog",
 )
 
 
@@ -244,6 +248,7 @@ def test_the_erasure_completes_with_counts_and_is_audited_without_content(seeded
         "synthesis_markers": 0,
         "tool_log": 0,
         "tool_audit_events": 0,
+        "document_index_backlog": 0,
     }
     assert done.counts["files"]["objects"] >= 1
     assert done.counts["files"]["tool_log"] == 1

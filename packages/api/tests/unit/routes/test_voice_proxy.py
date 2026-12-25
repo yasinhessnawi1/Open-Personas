@@ -19,12 +19,12 @@ from typing import Any
 
 import httpx
 import pytest
+from _rate_limit import frozen_rate_limiter
 from fastapi.testclient import TestClient
 from persona.errors import PersonaNotFoundError
 from persona_api.app import create_app
 from persona_api.auth import AuthenticatedUser
 from persona_api.config import APIConfig
-from persona_api.middleware.rate_limit import InMemoryRateLimitStore, RateLimiter
 from persona_api.routes import voice as voice_routes
 
 _DB_URLS: dict[str, str] = {
@@ -83,9 +83,7 @@ def _build_app(*, voice_service_url: str = _VOICE_URL) -> TestClient:
 
     app.state.verify_token = _verify
     app.state.rls_engine = None
-    app.state.rate_limiter = RateLimiter(
-        InMemoryRateLimitStore(), default_limit=1000, per_endpoint={}
-    )
+    app.state.rate_limiter = frozen_rate_limiter(default_limit=1000)
     return TestClient(app)
 
 

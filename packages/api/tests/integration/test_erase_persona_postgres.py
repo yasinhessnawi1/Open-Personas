@@ -61,6 +61,10 @@ _TABLES = (
     "notifications",
     "initiative_notices",
     "tool_audit_events",
+    # Spec FV0.
+    "files",
+    "file_versions",
+    "document_index_backlog",
     # R9-253: seeded on a live conversation and on one already gone; both go with the persona.
     "wellbeing_disclosures",
     # R9-303: keyed by conversation id, with no persona column. The row step deletes it, a

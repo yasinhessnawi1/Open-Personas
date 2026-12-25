@@ -41,7 +41,11 @@ const SENTENCE: Record<string, string> = {
   image_validation_error: "picture_unreadable",
   // The server.
   missing_dependency: "not_installed",
-  documents_busy: "busy",
+  parser_busy: "busy",
+  parser_unavailable: "busy",
+  upload_in_progress: "busy",
+  uploads_arriving: "busy",
+  index_backlog_full: "waiting_for_index",
 };
 
 /**

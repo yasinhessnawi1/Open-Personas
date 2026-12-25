@@ -63,6 +63,7 @@ import asyncio
 import hashlib
 from datetime import UTC, datetime
 from functools import partial
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from persona.billing import BillingConfig
@@ -97,6 +98,7 @@ if TYPE_CHECKING:
     from persona_api.editions import CreditsPolicy
     from persona_api.jobs.handlers.avatar import AvatarResult
     from persona_api.services.avatar_billing import AvatarPayment
+    from persona_api.services.file_registry import FileRegistrar
     from persona_api.storage import FileStorage
 
 __all__ = [
@@ -173,6 +175,7 @@ async def generate(
     ceiling_per_image: int = _DEFAULT_IMAGE_CEILING_CREDITS,
     floor: int = _DEFAULT_IMAGE_FLOOR_CREDITS,
     concurrency_slots: int = 1,
+    registrar: FileRegistrar | None = None,
 ) -> GenerationResult:
     """Run one full image-generation flow: cap → ceiling-deduct → backend → persist → true-up.
 
@@ -358,7 +361,11 @@ async def generate(
     # Phase 2: persist bytes to the workspace (D-13-4 layout), before the charge:
     # the person pays for the images they can open.
     stored_images, failure = _store_images(
-        result.images, file_storage=file_storage, owner_id=user_id, persona_id=persona_id
+        result.images,
+        file_storage=file_storage,
+        owner_id=user_id,
+        persona_id=persona_id,
+        registrar=registrar,
     )
 
     # Spec M3 (T3a): true-up the ceiling pre-deduct to the REAL provider cost now
@@ -480,7 +487,12 @@ def _true_up_image_charge(
 
 
 def _store_images(
-    images: list[GeneratedImage], *, file_storage: FileStorage, owner_id: str, persona_id: str
+    images: list[GeneratedImage],
+    *,
+    file_storage: FileStorage,
+    owner_id: str,
+    persona_id: str,
+    registrar: FileRegistrar | None = None,
 ) -> tuple[list[GeneratedImage], Exception | None]:
     """Save each image on its own: one that cannot be saved does not take the others away.
 
@@ -499,6 +511,20 @@ def _store_images(
                 media_type=img.media_type,
                 conversation_id=None,  # Spec 15 generate doesn't thread conv_id at v0.1
             )
+            if registrar is not None:
+                # Spec FV0 T9a, ruling U1 (P16): a user-asked generation is a produced file
+                # of kind ``other``, the user its actor, no conversation; version 1 is its
+                # content-addressed path (nothing is copied). An avatar never registers (U2).
+                registrar.register_at(
+                    relative,
+                    img.image_bytes,
+                    name=PurePosixPath(relative).name,
+                    origin="produced",
+                    source="user",
+                    actor=owner_id,
+                    media_type=img.media_type,
+                    kind_other=True,
+                )
         except Exception as exc:  # noqa: BLE001 (any storage fault leaves this image out)
             failure = exc
             _LOG.warning(

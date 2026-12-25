@@ -100,6 +100,9 @@ def _open_no_follow(host_out: Path, parts: list[str]) -> int:
     if sys.platform == "win32":
         from persona.tools._sandbox import open_nofollow  # noqa: PLC0415
 
+        # The opener resolves the root, so the path has to start from the resolved folder
+        # too: a temp folder's short name (``RUNNER~1``) is not below its long one.
+        host_out = host_out.resolve(strict=False)
         return open_nofollow(host_out.joinpath(*parts), os.O_RDONLY, root=host_out)
     folder = os.open(host_out, os.O_RDONLY | os.O_DIRECTORY)
     try:

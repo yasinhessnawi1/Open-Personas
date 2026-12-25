@@ -16,15 +16,33 @@ export type MeEventType =
   | "message.delivered"
   | "task.updated"
   | "sidebar.changed"
+  | "file.version"
   | "resync";
 
-const DATA_EVENTS: ReadonlySet<string> = new Set([
+/**
+ * Spec FV0 T14 (D-FV0-21): the `file.version` payload, the server's frozen
+ * `FileVersionEvent`. A file has a new version, committed. FV0's consumer uses only
+ * the type (it refetches the Files panel); the ids are carried for FV1's open
+ * editor. Never trusted as state, and no version bytes are cached from it.
+ */
+export interface FileVersionEventData {
+  v: 1;
+  type: "file.version";
+  file_id: string;
+  version: number;
+  persona_id: string;
+  conversation_id: string | null;
+}
+
+export const DATA_EVENTS: ReadonlySet<string> = new Set([
   "notification.created",
   "message.delivered",
   "task.updated",
   // R9-012: the generic cross-device sidebar ping (persona/conversation
   // create+delete, schedule create) — consumers soft-refresh, never trust payload.
   "sidebar.changed",
+  // Spec FV0 T14: a committed file version; the Files panel refetches.
+  "file.version",
 ]);
 
 export type MeDispatch = (

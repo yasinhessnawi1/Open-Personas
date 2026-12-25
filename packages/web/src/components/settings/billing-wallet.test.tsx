@@ -276,6 +276,7 @@ describe("billing wallet", () => {
         document.querySelector('[data-slot="billing-wallet"]'),
       ).not.toBeNull(),
     );
+    // Exactly the one load: no poll, and no second fetch from a re-run mount effect.
     await new Promise((r) => setTimeout(r, 60));
     expect(walletGet).toHaveBeenCalledTimes(1);
   });

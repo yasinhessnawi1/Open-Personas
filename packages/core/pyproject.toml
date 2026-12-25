@@ -148,14 +148,24 @@ turbovec = [
 sandbox = [
     "docker>=7,<8",
 ]
-# Spec 14: the libraries that read uploaded PDF, Word and Excel files. Not in the base
-# install: a parser imports its library when it reads a file, and raises
-# MissingDependencyError with this extra's name when it is absent. persona-api installs
-# it. BSD-3 (pypdf) and MIT.
+# The document libraries (D-FV0-06 and D-FV0-07, owner rulings 2026-10-04; supersedes the
+# D-14-X-documents-extra deferral). The parsers in ``persona.documents.parsers`` lazy-import
+# these and raise ``MissingDependencyError`` naming this extra when one is absent, so a
+# minimal ``pip install persona-core`` stays minimal. persona-api installs the extra, which
+# is how the production image gets them (its build installs no dev dependencies).
+#
+# - python-docx ``>=1.2`` is deliberate (D-FV0-16): the sandbox image still pins 1.1.2 for
+#   generation, and the difference is a stated decision, not drift.
+# - python-pptx (MIT; it brings XlsxWriter, BSD-2-Clause) is the pptx engine's element
+#   classes (FV0 T6); the engine parses and writes the package itself.
+# - lxml (BSD-3-Clause) is what the docx and pptx engines parse with; python-docx and
+#   python-pptx bring it too, and the engines import it directly, so it is named here.
 documents = [
-    "pypdf>=7.4,<8",
-    "python-docx>=1.1,<2",
+    "lxml>=6.0,<7",
     "openpyxl>=3.1,<4",
+    "python-docx>=1.2,<2",
+    "python-pptx>=1.0,<2",
+    "pypdf>=7.4,<8",
 ]
 # Spec 16 T01 — pypdf as a host-side test-only dependency for the §3.7 PDF
 # inspection asserts in T11/T14 (PdfReader.pages count, page text extraction,

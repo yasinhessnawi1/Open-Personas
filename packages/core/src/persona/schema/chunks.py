@@ -76,6 +76,9 @@ BOOKKEEPING_METADATA_KEYS: frozenset[str] = frozenset(
         # ``persona.autonomy`` gates the next autonomy change on the head's session
         # (``_enforce_cooldown``), so it is how a write is GATED.
         "session_id",
+        # Retrieval reads an edited document's chunks by its file version (Spec FV0 T11,
+        # ``document_service.build_document_context``), so it is how a chunk is FOUND.
+        "file_version",
     }
 )
 

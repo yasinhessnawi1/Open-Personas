@@ -282,33 +282,24 @@ class TestText:
                 document_store=None,  # type: ignore[arg-type]  # nothing may be written
             )
 
-    def test_a_text_the_tokenizer_gives_up_on_is_not_ingested(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        def _gives_up(_text: str) -> int:
-            raise ValueError("Max stack size exceeded")
-
-        monkeypatch.setattr(ingest, "count_tokens", _gives_up)
-        with pytest.raises(CorruptDocumentError):
-            ingest_document(
-                parse_result=ParseResult(sections=(DocumentSection(text="a" + " " * 9 + "b"),)),
-                conversation_id="c",
-                doc_ref="d",
-                title="t",
-                document_format="txt",
-                document_store=None,  # type: ignore[arg-type]  # nothing may be written
-            )
+    def test_a_run_of_spaces_the_tokenizer_gives_up_on_is_counted(self) -> None:
+        text = "a" + " " * 1_200_000 + "b"
+        decided = ingest.decide_strategy(
+            ParseResult(sections=(DocumentSection(text=text),)), doc_ref="d"
+        )
+        assert decided.token_count > 2
 
     def test_splitting_a_text_without_spaces_takes_time_in_proportion(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        counted: list[int] = []
+        encoded: list[int] = []
+        encode = chunker._encode
 
-        def _count(text: str) -> int:
-            counted.append(len(text))
-            return len(text) // 4 + 1
+        def _count(text: str) -> list[int]:
+            encoded.append(len(text))
+            return encode(text)
 
-        monkeypatch.setattr(chunker, "count_tokens", _count)
+        monkeypatch.setattr(chunker, "_encode", _count)
         text = "x" * 400_000
         chunks = chunker.chunk_document(
             [DocumentSection(text=text)],
@@ -318,7 +309,7 @@ class TestText:
             title="t",
         )
         assert len(chunks) > 100
-        assert sum(counted) < 100 * len(text)
+        assert sum(encoded) < 10 * len(text)
 
     def test_the_name_of_a_special_token_is_only_text(self) -> None:
         assert count_tokens("a text about <|endoftext|>") > 5

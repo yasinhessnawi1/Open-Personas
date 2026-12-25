@@ -20,7 +20,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
 
+import _document_upload
 import pytest
+from _document_upload import upload
+from _rate_limit import frozen_rate_limiter
 from fastapi.testclient import TestClient
 from persona.sandbox.result import ExecutionResult, SandboxFile
 from persona.stores.document_store import DocumentStore
@@ -29,7 +32,6 @@ from persona_api.auth import AuthenticatedUser
 from persona_api.config import APIConfig
 from persona_api.errors import ConversationNotFoundError
 from persona_api.jobs.handlers.file_extract import ExtractedContent, SandboxFileRenderer
-from persona_api.middleware.rate_limit import InMemoryRateLimitStore, RateLimiter
 from persona_api.sandbox import (
     SandboxRequestContext,
     reset_sandbox_request_context,
@@ -133,9 +135,7 @@ def client(
     app.state.workspace_root = workspace_root
     app.state.file_storage = LocalFileStorage(workspace_root)  # R5-D-4: routes read this
     app.state.build_document_store = lambda: document_store
-    app.state.rate_limiter = RateLimiter(
-        InMemoryRateLimitStore(), default_limit=1000, per_endpoint={}
-    )
+    app.state.rate_limiter = frozen_rate_limiter(default_limit=1000)
 
     def _fake_get_conversation(
         *,
@@ -190,7 +190,7 @@ class TestDocumentCascadeOnConversationDelete:
         document_store: DocumentStore,
     ) -> None:
         # Upload two documents to the conversation.
-        document_service.upload(
+        _document_upload.upload(
             file_storage=LocalFileStorage(workspace_root),
             owner_id="u1",
             persona_id="astrid",
@@ -199,7 +199,7 @@ class TestDocumentCascadeOnConversationDelete:
             filename="memo.txt",
             document_store=document_store,
         )
-        document_service.upload(
+        _document_upload.upload(
             file_storage=LocalFileStorage(workspace_root),
             owner_id="u1",
             persona_id="astrid",
@@ -220,10 +220,15 @@ class TestDocumentCascadeOnConversationDelete:
             == 2
         )
 
+        # D-FV0-31: each document's extracted text is stored beside it.
+        assert len(list(workspace_root.rglob("*.text.json"))) == 2
+
         # Delete the conversation.
         resp = client.delete("/v1/conversations/conv_u1", headers=_auth())
         assert resp.status_code == 204
 
+        # ... and goes with the conversation.
+        assert list(workspace_root.rglob("*.text.json")) == []
         # Workspace files for the conversation's documents are gone.
         remaining = document_service.list_for_conversation(
             file_storage=LocalFileStorage(workspace_root),
@@ -236,7 +241,7 @@ class TestDocumentCascadeOnConversationDelete:
     def test_the_copy_staged_for_the_file_tools_is_removed(
         self, client: TestClient, workspace_root: Path, document_store: DocumentStore
     ) -> None:
-        document_service.upload(
+        upload(
             file_storage=LocalFileStorage(workspace_root),
             owner_id="u1",
             persona_id="astrid",
@@ -261,7 +266,7 @@ class TestDocumentCascadeOnConversationDelete:
     ) -> None:
         # Force large-doc path so chunks land in the store.
         monkeypatch.setenv("PERSONA_DOC_INJECT_THRESHOLD", "100")
-        document_service.upload(
+        _document_upload.upload(
             file_storage=LocalFileStorage(workspace_root),
             owner_id="u1",
             persona_id="astrid",
@@ -287,7 +292,7 @@ class TestDocumentCascadeOnConversationDelete:
         # Upload to conv_u1 AND to a different conversation (conv_other —
         # workspace-scoped, not RLS-scoped here since fake delete only
         # accepts conv_u1).
-        document_service.upload(
+        _document_upload.upload(
             file_storage=LocalFileStorage(workspace_root),
             owner_id="u1",
             persona_id="astrid",
@@ -296,7 +301,7 @@ class TestDocumentCascadeOnConversationDelete:
             filename="a.txt",
             document_store=document_store,
         )
-        document_service.upload(
+        _document_upload.upload(
             file_storage=LocalFileStorage(workspace_root),
             owner_id="u1",
             persona_id="astrid",
@@ -395,7 +400,7 @@ class TestWhatStaysInFiles:
         made = asyncio.run(self._make(storage, persona_id, self._PNG + b"1", "image/png"))
         note = asyncio.run(self._make(storage, persona_id, b"# Plan", "text/markdown"))
         asyncio.run(self._turn_into_file(workspace_root, persona_id))
-        document_service.upload(
+        upload(
             file_storage=storage,
             owner_id="u1",
             persona_id=persona_id,
@@ -443,7 +448,7 @@ class TestCriterion6HoldsAtCascadeBoundary:
         for _persona_id, store_kind in backend.store:
             seen_kinds_before.add(store_kind)
 
-        document_service.upload(
+        _document_upload.upload(
             file_storage=LocalFileStorage(workspace_root),
             owner_id="u1",
             persona_id="astrid",
@@ -485,6 +490,55 @@ class TestCrossTenantStillReturns404:
         assert resp.status_code == 404
 
 
+class TestTheCascadeRunsWhileTheRowStillExists:
+    """Fourth security review finding 7: chunk RLS matches through the conversation row."""
+
+    def test_documents_and_chunks_go_before_the_row_and_the_backlog_is_dropped(
+        self,
+        client: TestClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from persona_api.services import document_service  # noqa: PLC0415
+
+        order: list[str] = []
+        real_remove_all = document_service.remove_all_for_conversation
+
+        def _remove_all(**kwargs: Any) -> None:  # noqa: ANN401
+            order.append("documents")
+            real_remove_all(**kwargs)
+
+        def _delete_row(**_kw: Any) -> None:  # noqa: ANN401
+            order.append("row")
+
+        class _Scheduler:
+            async def forget_conversation(self, *, owner_id: str, conversation_id: str) -> None:
+                order.append(f"backlog:{owner_id}:{conversation_id}")
+
+        monkeypatch.setattr(document_service, "remove_all_for_conversation", _remove_all)
+        monkeypatch.setattr(chat_service, "delete_conversation", _delete_row)
+        client.app.state.document_index_scheduler = _Scheduler()  # type: ignore[attr-defined]
+        resp = client.delete("/v1/conversations/conv_u1", headers=_auth())
+        assert resp.status_code == 204
+        # Once more after the row: an upload can end while the conversation is deleted.
+        assert order == ["documents", "backlog:u1:conv_u1", "row", "documents"]
+
+    def test_a_backlog_that_cannot_be_dropped_does_not_stop_the_delete(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        deleted: list[str] = []
+
+        class _Broken:
+            async def forget_conversation(self, **_: str) -> None:
+                raise RuntimeError("the database is down")
+
+        monkeypatch.setattr(
+            chat_service, "delete_conversation", lambda **kw: deleted.append(kw["conversation_id"])
+        )
+        client.app.state.document_index_scheduler = _Broken()  # type: ignore[attr-defined]
+        assert client.delete("/v1/conversations/conv_u1", headers=_auth()).status_code == 204
+        assert deleted == ["conv_u1"]
+
+
 class TestDocumentsGoWhileTheConversationExists:
     """R9-284: on hosted, document chunks are visible to ``persona_app`` only through their
     conversation, so removing them after the row has gone removed nothing and said nothing. And a
@@ -516,7 +570,7 @@ class TestDocumentsGoWhileTheConversationExists:
         resp = client.delete("/v1/conversations/conv_u1", headers=_auth())
 
         assert resp.status_code == 204
-        assert events[:2] == ["documents", "row"]
+        assert "documents" in events[: events.index("row")]
 
     def test_a_document_store_failure_leaves_the_conversation_in_place(
         self,
@@ -552,7 +606,7 @@ class TestAnUploadThatEndsDuringTheDelete:
         monkeypatch.setenv("PERSONA_DOC_INJECT_THRESHOLD", "100")  # so the text is chunked
 
         def _delete_row(**_kw: Any) -> None:  # noqa: ANN401
-            document_service.upload(
+            upload(
                 file_storage=LocalFileStorage(workspace_root),
                 owner_id="u1",
                 persona_id="astrid",

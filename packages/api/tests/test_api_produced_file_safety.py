@@ -8,6 +8,10 @@ stream; and a link planted where the file is saved would be followed on any plat
 Two layers are proven here, on every platform: discovery refuses the dangerous names
 before any host path exists, and the persister, on its own, refuses them too (and a
 planted link) with a human message to the model, while ordinary files still land.
+
+Since Spec FV0 T9a an ordinary produced file lands at ``files/<hash>/<name>`` through
+``FileStorage`` and is registered as a file (closing R9-258): the same refusals hold, and
+a link planted at that destination is refused the same way.
 """
 
 from __future__ import annotations
@@ -20,6 +24,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 import pytest_asyncio
+from _file_rows import file_rows, seeded_engine
 from persona.sandbox.result import (
     ExecutionResult,
     NetworkPolicy,
@@ -28,6 +33,7 @@ from persona.sandbox.result import (
     SandboxFile,
 )
 from persona.tools._sandbox import write_file_under_root
+from persona_api.db.community import make_community_engine
 from persona_api.sandbox import (
     SandboxRequestContext,
     make_pool_code_execution_tool,
@@ -36,9 +42,12 @@ from persona_api.sandbox import (
 )
 from persona_api.sandbox.hosted import _HOSTED_WORKSPACE_OUT, HostedSandbox
 from persona_api.sandbox.pool import SandboxPool
+from persona_api.services.file_registry import version_path
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+
+    from sqlalchemy.engine import Engine
 
 BS = chr(92)
 PAYLOAD = b"@echo pwned"
@@ -119,21 +128,38 @@ def _layout(tmp_path: Path) -> tuple[Path, Path]:
     """A workspace four folders deep, so every ``..`` escape stays inside ``tmp_path``."""
     workspace_root = tmp_path / "a" / "b" / "c" / "workspaces"
     workspace_root.mkdir(parents=True)
+    (tmp_path / "db").mkdir()
     return workspace_root, workspace_root / "alice" / "persona-A"
 
 
 def _files_under(base: Path) -> set[str]:
+    """Every file under ``base`` but the test's own database (``db/``)."""
     return {
         Path(folder, name).relative_to(base).as_posix()
         for folder, _dirs, names in os.walk(base)
         for name in names
+        if not Path(folder, name).relative_to(base).as_posix().startswith("db/")
     }
 
 
+def _saved(name: str) -> str:
+    """Where an ordinary produced file lands: ``files/<hash>/<name>`` (Spec FV0 T9a)."""
+    return version_path(PAYLOAD, name)
+
+
+def seeded_engine_for(tmp_path: Path) -> Engine:
+    """The test's community engine (``db/community.db``), seeded once."""
+    db = tmp_path / "db" / "community.db"
+    if db.exists():
+        return make_community_engine(db)
+    return seeded_engine(db, conversations={"c-1": "persona-A"})
+
+
 async def _run(sandbox_pool: SandboxPool, workspace_root: Path) -> tuple[bool, str]:
+    engine = seeded_engine_for(workspace_root.parents[3])
     tool = make_pool_code_execution_tool(
         pool=sandbox_pool,
-        rls_engine=object(),  # type: ignore[arg-type]
+        rls_engine=engine,
         persona_id="persona-A",
         workspace_root=workspace_root,
     )
@@ -175,11 +201,16 @@ async def test_the_persister_refuses_dangerous_names_and_writes_nothing_outside(
     assert is_error
     assert "these produced files were not saved" in content
     assert "Save files under plain relative names" in content
-    assert (persona_workspace / "uploads" / "chart.png").read_bytes() == PAYLOAD
+    assert (persona_workspace / _saved("chart.png")).read_bytes() == PAYLOAD
     written = _files_under(tmp_path)
-    assert written == {"a/b/c/workspaces/alice/persona-A/uploads/chart.png"} | {
+    assert written == {f"a/b/c/workspaces/alice/persona-A/{_saved('chart.png')}"} | {
         name for name in written if name.endswith(".f5.json")
     }, written
+    # Only the ordinary file was registered, never a refused one.
+    rows = file_rows(seeded_engine_for(tmp_path))
+    assert [(r["display_name"], r["versions"][0]["workspace_path"]) for r in rows] == [
+        ("chart.png", _saved("chart.png"))
+    ]
 
 
 @pytest.mark.asyncio
@@ -190,9 +221,10 @@ async def test_a_link_planted_where_a_produced_file_is_saved_is_refused(
     workspace_root, persona_workspace = _layout(tmp_path)
     outside = tmp_path / "outside.txt"
     outside.write_bytes(b"ORIGINAL")
-    (persona_workspace / "uploads").mkdir(parents=True)
+    destination = persona_workspace / _saved("chart.png")
+    destination.parent.mkdir(parents=True)
     try:
-        (persona_workspace / "uploads" / "chart.png").symlink_to(outside)
+        destination.symlink_to(outside)
     except OSError as exc:
         if os.environ.get("CI"):
             pytest.fail(f"CI must be able to create symbolic links: {exc}")
@@ -216,7 +248,7 @@ async def test_discovery_refusals_reach_the_model_as_a_human_note(
     is_error, content = await _run(sandbox_pool, workspace_root)
     assert is_error
     assert "x.png:hidden (the name contains a colon)" in content
-    assert (persona_workspace / "uploads" / "ok.txt").read_bytes() == PAYLOAD
+    assert (persona_workspace / _saved("ok.txt")).read_bytes() == PAYLOAD
 
 
 # --- discovery on the hosted backend -----------------------------------------------------

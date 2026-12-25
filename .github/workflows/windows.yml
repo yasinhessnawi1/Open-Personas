@@ -22,8 +22,21 @@ permissions:
 jobs:
   test-windows:
     runs-on: windows-latest
-    # The suite takes 40 to 57 minutes on a hosted runner; 60 cancelled it under load
-    # (PRs #43, #44, #45 and main on 2026-11-18). 90 leaves headroom without hiding a hang.
+    # In two halves: the whole suite had grown to 76 minutes on main and past 90 with FV0
+    # (2026-12-25). The api's services alone are 34 of those, the rest about 53. The second
+    # half names a folder it leaves out, so a new test always runs in one of them.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: api services
+            tests: packages/api/tests/unit/services
+          - part: the rest
+            tests: >-
+              packages/core/tests packages/runtime/tests packages/api/tests
+              --ignore=packages/api/tests/unit/services
+    name: test-windows (${{ matrix.part }})
+    # 90 leaves headroom under load without hiding a hang.
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -32,7 +45,8 @@ jobs:
           version: "latest"
       - run: uv sync --all-packages
       # The default suite (integration, external and soak are excluded by addopts).
-      - run: uv run pytest packages/core/tests packages/runtime/tests packages/api/tests
+      - run: uv run pytest ${{ matrix.tests }}
       # The bundled Postgres started the Windows way, for real: socket only, a
       # password, owner-only files, and the upgrade of a datadir made with trust.
-      - run: uv run pytest packages/api/tests/integration/test_win_managed_postgres.py -m integration
+      - if: matrix.part == 'api services'
+        run: uv run pytest packages/api/tests/integration/test_win_managed_postgres.py -m integration
