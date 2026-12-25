@@ -337,7 +337,8 @@ Per-spec entries are added by the close-out phase of each spec.
   instead of running over the edge.
 - **Self-hosted: a search no longer leaves out a stored memory now and then.** The local vector
   index is approximate and skipped a row in about one of 300 searches, even with only five
-  stored. What a short answer left out is now read directly.
+  stored. What a short answer left out is now read directly. A search also works when the
+  connectors, running as their own process, have added or deleted memories in the meantime.
 - **A message with a very long run of spaces is read in one pass.** Three patterns (a clear yes, a
   clear no, and "stop suggesting things") tried every way to split the spaces.
 - **One slow free model no longer holds up a chat reply.** On the free plan, a model that has

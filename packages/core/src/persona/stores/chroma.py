@@ -522,7 +522,12 @@ class ChromaBackend:
         try:
             raw = collection.get(ids=missing, include=["documents", "metadatas", "embeddings"])
             vectors = raw["embeddings"]
-        except InternalError:
+        except InternalError as exc:
+            _log.warning(
+                "vectors not readable, {n} texts are embedded again: {err}",
+                n=len(missing),
+                err=str(exc),
+            )
             raw = collection.get(ids=missing, include=["documents", "metadatas"])
             vectors = self.embedder.encode([str(text or "") for text in raw["documents"]])
         return [
@@ -621,6 +626,8 @@ def _materialise_query(raw: dict[str, Any]) -> list[PersonaChunk]:
     dists = dist_batch[0] if dist_batch else [None] * len(ids)
     chunks: list[PersonaChunk] = []
     for chunk_id, text, meta, dist in zip(ids, docs, metas, dists, strict=False):
+        if not meta:
+            continue  # deleted by another process; this one's index still names it
         chunks.append(
             _meta_to_chunk(
                 chunk_id=str(chunk_id),

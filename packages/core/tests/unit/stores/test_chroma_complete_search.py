@@ -124,20 +124,36 @@ import sys
 import chromadb
 [made] = chromadb.PersistentClient(path=sys.argv[1]).list_collections()
 now = "2026-01-01T00:00:00+00:00"
-made.upsert(ids=["theirs"], documents=["middle"], embeddings=[[1.0, 1.0]],
-            metadatas=[{"content_hash": "", "created_at": now, "side": "a"}])
+if sys.argv[2] == "write":
+    made.upsert(ids=["theirs"], documents=["middle"], embeddings=[[1.0, 1.0]],
+                metadatas=[{"content_hash": "", "created_at": now, "side": "a"}])
+else:
+    made.delete(ids=["near"])
 """
+
+
+def _other_process(path: Path, what: str) -> None:
+    """The connectors can run as their own process on the same folder."""
+    command = [sys.executable, "-c", _OTHER_PROCESS, str(path), what]
+    subprocess.run(command, check=True, timeout=120)  # noqa: S603
 
 
 def test_rows_another_process_wrote_are_found_and_break_nothing(
     backend: ChromaBackend, tmp_path: Path
 ) -> None:
-    # The connectors can run as their own process on the same folder.
     before = _search(backend, 10)
-    subprocess.run([sys.executable, "-c", _OTHER_PROCESS, str(tmp_path)], check=True, timeout=120)  # noqa: S603
+    _other_process(tmp_path, "write")
     after = _search(backend, 10)
     assert set(after) == {*before, ("theirs", dict(before)["middle"])}
     assert [d for _, d in after] == sorted(d for _, d in after)
+
+
+def test_a_row_another_process_deleted_is_gone_and_breaks_nothing(
+    backend: ChromaBackend, tmp_path: Path
+) -> None:
+    before = _search(backend, 10)
+    _other_process(tmp_path, "delete")
+    assert _search(backend, 10) == [row for row in before if row[0] != "near"]
 
 
 def test_a_full_answer_reads_nothing_more(
