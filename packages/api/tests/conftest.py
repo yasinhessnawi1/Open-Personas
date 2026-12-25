@@ -22,14 +22,13 @@ import sqlite3
 from typing import TYPE_CHECKING
 
 import pytest
-from sqlalchemy import MetaData, event
+from sqlalchemy import Connection, MetaData, event
 from sqlalchemy.engine import Engine
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
     from _erase_seed import SeedTemplates
-    from sqlalchemy import Connection
 
 # --- R9-027: the api suite NEVER touches huggingface.co ---------------------
 # huggingface_hub reads HF_HUB_OFFLINE / TRANSFORMERS_OFFLINE ONCE, at IMPORT
@@ -70,10 +69,10 @@ def _make_a_new_sqlite_file_quickly(connection: object, _record: object) -> None
 
 
 @event.listens_for(MetaData, "after_create")
-def _then_keep_the_usual_pace(_metadata: MetaData, connection: Connection, **_: object) -> None:
+def _then_keep_the_usual_pace(_metadata: MetaData, connection: object, **_: object) -> None:
     """Some tests need two writes to have two times, and the clock of Windows moves in steps of
     several milliseconds."""
-    if connection.dialect.name == "sqlite":
+    if isinstance(connection, Connection) and connection.dialect.name == "sqlite":
         connection.exec_driver_sql("PRAGMA journal_mode=DELETE")
         connection.exec_driver_sql("PRAGMA synchronous=FULL")
 
