@@ -137,16 +137,32 @@ def materialize_skill_mirror(specs: Sequence[SkillSpec], mirror_root: Path) -> N
     directories no longer in ``specs`` are removed — a removed skill's tree degrades gracefully
     (it does not linger as a stale, orphaned dir).
 
+    Only folders that hold a ``SKILL.md`` are the mirror's own. Any other folder beside the
+    snapshot is somebody else's data: it is never removed, and a skill of the same name stops the
+    sync before anything is written.
+
     The source directory for each spec is ``spec.path`` (the fetched checkout dir, still intact
     during the sync — before the snapshot rebases the path to the mirror).
+
+    Raises:
+        ValueError: a skill's name belongs to a folder the mirror did not make.
     """
     keep = {spec.name for spec in specs}
+    for name in sorted(keep):
+        taken = mirror_root / name
+        if taken.is_dir() and any(taken.iterdir()) and not _is_skill_folder(taken):
+            msg = f"the skill mirror folder already holds {name!r}, which is not a skill"
+            raise ValueError(msg)
     for spec in specs:
         normalize_skill_into_mirror(spec.path, mirror_root / spec.name)
     if mirror_root.is_dir():
         for child in mirror_root.iterdir():
-            if child.is_dir() and child.name not in keep:
+            if child.name not in keep and _is_skill_folder(child):
                 shutil.rmtree(child, ignore_errors=True)
+
+
+def _is_skill_folder(path: Path) -> bool:
+    return (path / "SKILL.md").is_file()
 
 
 def sync_skill_mirror(
