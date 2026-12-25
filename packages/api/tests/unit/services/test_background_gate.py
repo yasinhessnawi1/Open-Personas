@@ -70,7 +70,14 @@ class _Account:
                 )
             )
 
-    def subscribe(self, plan_code: str, *, status: str = "active", **lifted: datetime) -> None:
+    def subscribe(
+        self,
+        plan_code: str,
+        *,
+        status: str = "active",
+        period_start: datetime | None = None,
+        **lifted: datetime,
+    ) -> None:
         with self.engine.begin() as conn:
             conn.execute(delete(subscription_t).where(subscription_t.c.user_id == _OWNER))
             conn.execute(
@@ -78,7 +85,7 @@ class _Account:
                     user_id=_OWNER,
                     plan_code=plan_code,
                     status=status,
-                    current_period_start=datetime.now(UTC) - timedelta(hours=3),
+                    current_period_start=period_start or datetime.now(UTC) - timedelta(hours=3),
                     **lifted,
                 )
             )
@@ -213,6 +220,22 @@ def test_the_note_comes_once_and_says_how_much_and_until_when(account: _Account)
     assert note.kind == "background_limit"
     assert month.start.isoformat() in note.ref_id
     assert note.params == {"used": "155", "limit": "150", "until": month.end.isoformat()}
+
+
+def test_each_limit_is_told_once_so_a_pause_after_an_upgrade_is_told_too(
+    account: _Account,
+) -> None:
+    began = datetime.now(UTC) - timedelta(hours=3)
+    account.subscribe("plus", period_start=began)
+    account.spend(1000)
+    for _ in range(2):
+        assert account.may_start() is False
+    account.subscribe("pro", period_start=began)
+    account.spend(2000)
+    for _ in range(2):
+        assert account.may_start() is False
+
+    assert account.bell() == [_PAUSED, _PAUSED]
 
 
 def test_a_step_that_crosses_both_gets_only_the_note(account: _Account) -> None:

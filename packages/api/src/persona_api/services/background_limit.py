@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
@@ -83,6 +83,9 @@ BACKGROUND_STEP_REASON: Final = "task_leg_background"
 #: How the id of a task begins that came from a persona's own suggestion. Such a task is booked
 #: for one time too, so only its id tells it from a booking the person made.
 PERSONA_STARTED_PREFIX: Final = "itask_"
+
+#: The longest a paid period of one month can be. A longer period holds several months.
+_ONE_MONTH_AT_MOST: Final = timedelta(days=31)
 
 #: What :attr:`SourceSpend.cost_basis` says when the rows of one source were priced differently.
 _MIXED_BASIS: Final = "mixed"
@@ -181,19 +184,30 @@ class MonthUsage:
     background_used: int
 
 
-def month_window(period_start: datetime | None, *, now: datetime) -> Month:
+def month_window(
+    period_start: datetime | None, *, now: datetime, period_end: datetime | None = None
+) -> Month:
     """The month ``now`` falls in.
 
     Without ``period_start`` (Free) it is the calendar month in UTC, like the free credits.
-    With one it runs from the last monthly return of that day. The returns are counted from
-    ``period_start`` itself, so a plan bought on the 31st comes back to the 31st after a short
-    month, and a renewal event that never arrived does not stretch the month.
+    With one it is the paid period as it is stored, for as long as that period lasts. The end
+    cannot be worked out from the start: a plan bought on the 31st has a period from 28
+    February to 31 March, and one month after the 28th is three days too early.
+
+    When the period is over and the renewal event has not arrived, or its end is not known,
+    the month runs from the last monthly return of the day the period ended (or began). So a
+    missing event does not stretch the month.
     """
     now = now.astimezone(UTC)
     if period_start is None:
         start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
         return Month(start=start, end=start + relativedelta(months=1))
     anchor = period_start.astimezone(UTC)
+    if period_end is not None and period_end - period_start <= _ONE_MONTH_AT_MOST:
+        end = period_end.astimezone(UTC)
+        if now < end:
+            return Month(start=anchor, end=end)
+        anchor = end
     months = (now.year - anchor.year) * 12 + now.month - anchor.month
     if anchor + relativedelta(months=months) > now:
         months -= 1
@@ -242,7 +256,7 @@ class BackgroundGate:
     def may_start(self, owner_id: str) -> bool:
         """Whether background work may start for this owner now. Never raises.
 
-        The person is told once a month before the limit (at 80 percent) and once when the work
+        The person is told once a month before a limit (at 80 percent) and once when the work
         pauses. When the month cannot be read the work runs: a broken check must not silence
         every routine.
         """
@@ -263,15 +277,35 @@ class BackgroundGate:
         limit = account.plan.included_allowance_credits // 2
         if used >= limit:
             _log.info("background work is paused for this month", owner_id=owner_id)
-            self._tell(owner_id, "paused", account.month, used=used, limit=limit)
+            self._tell(
+                owner_id,
+                "paused",
+                "notifications.backgroundLimit.paused",
+                account.month,
+                used=used,
+                limit=limit,
+            )
             return False
         if used * 5 >= limit * 4:
-            self._tell(owner_id, "warning", account.month, used=used, limit=limit)
+            self._tell(
+                owner_id,
+                "warning",
+                "notifications.backgroundLimit.warning",
+                account.month,
+                used=used,
+                limit=limit,
+            )
         return True
 
-    def _tell(self, owner_id: str, what: str, month: Month, *, used: int, limit: int) -> None:
-        """Say it in the bell, once a month: the month is in the key. Never raises."""
-        ref_id = f"{what}:{month.start.isoformat()}"
+    def _tell(
+        self, owner_id: str, what: str, message_key: str, month: Month, *, used: int, limit: int
+    ) -> None:
+        """Say it in the bell, once a month for each limit. Never raises.
+
+        Both are in the key: after an upgrade the same month has a new limit, and reaching
+        that one is news again.
+        """
+        ref_id = f"{what}:{month.start.isoformat()}:{limit}"
         try:
             with rls_connection(self._engine, owner_id) as conn:
                 is_new = create_notification(
@@ -280,7 +314,7 @@ class BackgroundGate:
                     kind=BACKGROUND_LIMIT,
                     ref_id=ref_id,
                     level="warning",
-                    message_key=f"notifications.backgroundLimit.{what}",
+                    message_key=message_key,
                     # Credits and an instant: the page writes them as dollars and a local date.
                     params={
                         "used": str(used),
@@ -354,13 +388,18 @@ def _account(conn: Connection, *, user_id: str, now: datetime) -> _Account:
             subscription_t.c.plan_code,
             subscription_t.c.status,
             subscription_t.c.current_period_start,
+            subscription_t.c.current_period_end,
             subscription_t.c.background_limit_off_at,
             subscription_t.c.background_continue_month,
         ).where(subscription_t.c.user_id == user_id)
     ).first()
-    plan_code, status, period_start, off_at, continue_month = row or (None,) * 5
+    plan_code, status, period_start, period_end, off_at, continue_month = row or (None,) * 6
     plan = _entitled_plan(plan_code, status)
-    month = month_window(None if plan.is_default else aware_utc(period_start), now=now)
+    month = (
+        month_window(None, now=now)
+        if plan.is_default
+        else month_window(aware_utc(period_start), now=now, period_end=aware_utc(period_end))
+    )
     return _Account(
         plan=plan,
         month=month,
