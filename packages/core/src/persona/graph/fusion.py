@@ -25,7 +25,7 @@ from persona.graph.models import ConceptNode, LinkType  # noqa: TC001 — Pydant
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-__all__ = ["HybridResult", "reciprocal_rank_fusion"]
+__all__ = ["HybridResult", "fuse_ranked_ids", "reciprocal_rank_fusion"]
 
 
 class HybridResult(BaseModel):
@@ -60,6 +60,29 @@ class HybridResult(BaseModel):
     sparse_rank: int | None = None
     via_traversal: bool = False
     traversal_link_type: LinkType | None = None
+
+
+def fuse_ranked_ids(
+    legs: Sequence[tuple[Sequence[str], float]], *, rrf_k: int
+) -> list[tuple[float, str]]:
+    """The weighted RRF score of every id in ``legs``, best first.
+
+    Args:
+        legs: Each leg's ids, best first, with the weight of that leg.
+        rrf_k: The RRF constant.
+
+    Returns:
+        ``(score, id)`` pairs. Ties are broken by id ascending.
+    """
+    scores: dict[str, float] = {}
+    for ids, weight in legs:
+        ranks = {item_id: rank for rank, item_id in enumerate(ids, start=1)}
+        for item_id, rank in ranks.items():
+            scores[item_id] = scores.get(item_id, 0.0) + weight * (1.0 / (rrf_k + rank))
+    return sorted(
+        ((score, item_id) for item_id, score in scores.items()),
+        key=lambda item: (-item[0], item[1]),
+    )
 
 
 def reciprocal_rank_fusion(
@@ -103,18 +126,13 @@ def reciprocal_rank_fusion(
     for node in dense:
         nodes[node.id] = node
 
-    scored: list[tuple[float, str]] = []
-    for node_id in nodes:
-        score = 0.0
-        dense_rank = dense_ranks.get(node_id)
-        if dense_rank is not None:
-            score += dense_weight * (1.0 / (rrf_k + dense_rank))
-        sparse_rank = sparse_ranks.get(node_id)
-        if sparse_rank is not None:
-            score += sparse_weight * (1.0 / (rrf_k + sparse_rank))
-        scored.append((score, node_id))
-
-    scored.sort(key=lambda item: (-item[0], item[1]))
+    scored = fuse_ranked_ids(
+        [
+            ([node.id for node in dense], dense_weight),
+            ([node.id for node in sparse], sparse_weight),
+        ],
+        rrf_k=rrf_k,
+    )
 
     return [
         HybridResult(

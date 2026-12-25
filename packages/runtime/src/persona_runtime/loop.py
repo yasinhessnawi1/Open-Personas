@@ -93,7 +93,11 @@ from persona_runtime.proactive_tool_gap import build_tool_gap_question, detect_t
 from persona_runtime.prompt import DEFAULT_PROMPT_TOKENS
 from persona_runtime.question_author import TemplateQuestionAuthor
 from persona_runtime.questions import QuestionRegistry
-from persona_runtime.retrieval import reinforce_recalled, retrieve_context
+from persona_runtime.retrieval import (
+    reinforce_recalled,
+    retrieve_context,
+    search_episodic_again,
+)
 from persona_runtime.routing import (
     FirstTokenLatencyTracker,
     HeuristicRouter,
@@ -112,6 +116,7 @@ from persona_runtime.schedule_claim import (
     detect_schedule_claim,
     render_schedule_correction,
 )
+from persona_runtime.second_search import build_second_query
 from persona_runtime.side_calls import priced_round as _side_priced_round
 from persona_runtime.side_calls import side_call_scope
 from persona_runtime.skill_sections import find_section, read_skill_section
@@ -168,7 +173,9 @@ if TYPE_CHECKING:
     )
     from persona_runtime.question_author import QuestionAuthor
     from persona_runtime.questions import ProactiveQuestion
+    from persona_runtime.retrieval import EpisodicSearch
     from persona_runtime.routing import IntelligentRouter, Router
+    from persona_runtime.second_search import SecondSearchInterpreter
     from persona_runtime.task_origination import (
         AmendmentInterpreter,
         RescheduleInterpreter,
@@ -670,6 +677,7 @@ class ConversationLoop:
         core_block_provider: Callable[[], str | None] | None = None,
         cost_source: CostSource | None = None,
         background_work_gate: Callable[[], str | None] | None = None,
+        second_search_interpreter: SecondSearchInterpreter | None = None,
     ) -> None:
         self._persona = persona
         self._stores = stores
@@ -739,6 +747,9 @@ class ConversationLoop:
         # the RuntimeFactory wires them (env-gated) once composed.
         self._unified_recall = unified_recall
         self._core_block_provider = core_block_provider
+        # The second memory search (:meth:`_search_again`). ``None`` (the default): a turn
+        # searches once, makes no extra model call and no extra query.
+        self._second_search_interpreter = second_search_interpreter
         # K4 (K4-D-3 / K4-D-X-surfacing-recency-seam): the per-category care text that
         # rides K3's surfacing slot for any injected wellbeing-tagged node. ``None`` (the
         # default) is the reserved no-op — the prompt renders no care text, byte-identical.
@@ -1038,16 +1049,35 @@ class ConversationLoop:
         # re-name the topic — the uncanny-concealment failure). The current message rides
         # as the gate's query; the window is the recent prior turns (text content only).
         set_recent_window_from_messages(conversation.messages)
+        searches: list[EpisodicSearch] = []
         context = self._retrieve(
             persona_id,
             user_message,
             history_turns=conversation.turn_count,
             on_recall=(_note_recall if on_event is not None else None),
+            on_episodic_search=(
+                searches.append if self._second_search_interpreter is not None else None
+            ),
+        )
+        # The search to do again once no gate can end the turn any more. ``None`` when there
+        # is nothing to gain (no words, everything stored was already found), and for a person
+        # in distress, who gets the answer without the extra wait.
+        search_to_repeat = next(
+            (
+                search
+                for search in searches
+                if safety_verdict.action is InterceptAction.NONE
+                and user_message.strip()
+                and not search.saw_everything
+            ),
+            None,
         )
         # Spec K8 (K8-D-5): reinforce the recalled episodic chunks — explicit
         # command, one batched UPDATE, sync on the request's owner-scoped
         # engine; fail-soft inside (a failed reinforcement never breaks a turn).
-        reinforce_recalled(self._stores, persona_id, context)
+        # A turn that searches again reinforces what it ends up showing, after that search.
+        if search_to_repeat is None:
+            reinforce_recalled(self._stores, persona_id, context)
         # R9-299: the compaction summary is a paid model call, so its usage is kept and
         # priced with the turn's own rounds at write-back (one charge, one TurnLog row).
         history, compacted, compaction_rounds = await self._manage_history(conversation)
@@ -1514,6 +1544,20 @@ class ConversationLoop:
             if proactive is not None and proactive.assumption_nudge is not None
             else []
         )
+
+        # The second memory search comes after every gate, so a turn that a gate answers
+        # does not pay for it.
+        if search_to_repeat is not None:
+            context = await self._search_again(
+                persona_id, user_message, conversation, context, search_to_repeat
+            )
+            reinforce_recalled(self._stores, persona_id, context)
+            recall_trace = [
+                (store, len(context.episodic) if store == "episodic" else count)
+                for store, count in recall_trace
+            ]
+        elif self._second_search_interpreter is not None:
+            _logger.info("memory second search ran={ran} ms={ms} new={new}", ran=0, ms=0, new=0)
 
         # Spec 35 (D-35-4): now that we are committing to compose (past the
         # proactive-question gate), surface the typed-memory recall trace as
@@ -2450,6 +2494,7 @@ class ConversationLoop:
         *,
         history_turns: int,
         on_recall: Callable[[str, int], None] | None = None,
+        on_episodic_search: Callable[[EpisodicSearch], None] | None = None,
     ) -> RetrievedContext:
         """Retrieve per-turn context using the real store signatures (§4.1).
 
@@ -2460,6 +2505,7 @@ class ConversationLoop:
         and recency-augmented episodic recall. ``on_recall`` (Spec 35 D-35-4) is
         forwarded so the chat turn can surface the per-store "thinking /
         remembering" state; ``None`` (the voice turn) keeps retrieval silent.
+        ``on_episodic_search`` is handed what a second search needs (:meth:`_search_again`).
         """
         return retrieve_context(
             self._stores,
@@ -2470,7 +2516,61 @@ class ConversationLoop:
             graph_retrieval=self._graph_retrieval,
             core_block_provider=self._core_block_provider,
             unified_recall=self._unified_recall,
+            on_episodic_search=on_episodic_search,
         )
+
+    async def _search_again(
+        self,
+        persona_id: str,
+        user_message: str,
+        conversation: Conversation,
+        context: RetrievedContext,
+        first: EpisodicSearch,
+    ) -> RetrievedContext:
+        """Search the episodic memory once more, with words a small model suggests.
+
+        The model reads the message, the last chat messages and what the first search found.
+        Its words go to the episodic store of this persona only, never to the graph retrieval
+        or its gating, which open sensitive topics on the user's own words. With the unified
+        recall composed there is no separate episodic search, so in this version there is no
+        second one either (this method is then not called).
+
+        Fail-soft: an error, an unusable reply or the time limit leaves ``context`` as the
+        first search made it. A cancelled turn still ends here. The model call is priced with
+        the turn (:meth:`_side_calls`); one cut off at the time limit reports no usage and is
+        not.
+        """
+        assert self._second_search_interpreter is not None  # noqa: S101 - the caller checked
+        started = time.perf_counter()
+        ran = new = 0
+        try:
+            with self._side_calls():
+                suggestion = await self._second_search_interpreter.suggest(
+                    user_message, conversation.messages, [c.text for c in context.episodic]
+                )
+            if suggestion is None:
+                _logger.warning("memory second search skipped: unusable model reply")
+            else:
+                context, new = search_episodic_again(
+                    self._stores["episodic"],
+                    persona_id,
+                    context,
+                    first,
+                    build_second_query(user_message, suggestion),
+                )
+                ran = 1
+        except Exception as exc:  # noqa: BLE001 - never break a turn; the type only, no text
+            _logger.warning(
+                "memory second search skipped: {error}",
+                error=type(exc).__name__,
+            )
+        _logger.info(
+            "memory second search ran={ran} ms={ms} new={new}",
+            ran=ran,
+            ms=round((time.perf_counter() - started) * 1000),
+            new=new,
+        )
+        return context
 
     @contextlib.contextmanager
     def _side_calls(self) -> Iterator[None]:

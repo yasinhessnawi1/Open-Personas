@@ -17,7 +17,7 @@ from __future__ import annotations
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-__all__ = ["RecallSettings"]
+__all__ = ["RecallSettings", "SecondSearchSettings"]
 
 
 class RecallSettings(BaseSettings):
@@ -146,3 +146,20 @@ class RecallSettings(BaseSettings):
     core_enabled: bool = Field(default=True)
     core_token_budget: int = Field(default=200, ge=8)
     core_max_sources: int = Field(default=40, ge=1)
+
+
+class SecondSearchSettings(BaseSettings):
+    """The second memory search of a chat turn (``PERSONA_MEMORY_SECOND_SEARCH_*``).
+
+    Attributes:
+        enabled: Search a second time, with words a small model suggests after reading the
+            first hits. Default ``False``. On, it costs one small model call per message,
+            priced with the turn.
+        timeout_s: How long that call may take, in seconds. Past it the turn goes on with
+            what the first search found.
+    """
+
+    model_config = SettingsConfigDict(env_prefix="PERSONA_MEMORY_SECOND_SEARCH_", extra="ignore")
+
+    enabled: bool = Field(default=False)
+    timeout_s: float = Field(default=2.0, gt=0)
