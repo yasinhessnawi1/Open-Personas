@@ -19,6 +19,8 @@ import { Button, buttonVariants } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { backgroundWorkRefusal } from "@/lib/api/background-work";
 import { createSchedule } from "@/lib/api/schedule-client";
+import { useSavedTimezone } from "@/lib/hooks/use-saved-timezone";
+import { fromWallClock } from "@/lib/timezone";
 import { cn } from "@/lib/utils";
 
 /**
@@ -91,7 +93,10 @@ function DialogBody({
 
   const ready = goal.trim().length > 0 && personaId.length > 0 && !files.busy;
   const personaName = personas.find((p) => p.id === personaId)?.name;
-  const whenDate = when ? new Date(when) : null;
+  // The field carries no zone: it means the saved one, named under it, and not the browser's.
+  const timezone = useSavedTimezone();
+  const whenDate =
+    when && timezone ? new Date(fromWallClock(when, timezone)) : null;
   const whenValid =
     whenDate !== null &&
     !Number.isNaN(whenDate.getTime()) &&
@@ -99,14 +104,14 @@ function DialogBody({
   const scheduling = when.length > 0;
 
   async function schedule() {
-    if (!ready || !whenValid || whenDate === null) return;
+    if (!ready || !whenValid || whenDate === null || timezone === null) return;
     setBusy(true);
     setError(null);
     try {
       const result = await createSchedule(await getToken(), {
         pattern: null,
         one_time_at: whenDate.toISOString(),
-        timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        timezone,
         persona_id: personaId,
         subject: goal.trim(),
         idempotency_key: idempotencyKey,
@@ -197,11 +202,11 @@ function DialogBody({
           className="h-10 rounded-md border border-border bg-background px-3 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
         />
         <p className="text-xs text-muted-foreground">
-          {scheduling && !whenValid ? (
+          {whenDate !== null && !whenValid ? (
             <span className="text-destructive">{t("schedulePast")}</span>
-          ) : (
-            t("whenHint")
-          )}
+          ) : timezone !== null ? (
+            t("whenHint", { timezone })
+          ) : null}
         </p>
       </div>
       {ready && personaName ? (
@@ -215,6 +220,7 @@ function DialogBody({
               ? t.rich("schedulePreview", {
                   name: personaName,
                   when: whenDate.toLocaleString(locale, {
+                    timeZone: timezone ?? undefined,
                     weekday: "short",
                     day: "numeric",
                     month: "short",

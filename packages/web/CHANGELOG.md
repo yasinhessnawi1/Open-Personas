@@ -28,6 +28,19 @@ mirrors only the `persona-web`-touching surface.
 - Nav is **availability-gated**; a distinct "Memory isn't available here" state where no graph
   store exists (vs the "no memories yet" invite). New deps: `graphology`, `-layout-forceatlas2`,
   `-communities-louvain`. Dev harness at `scratch/memory` (NODE_ENV-guarded).
+
+### Fixed
+
+- **Your time zone is saved** (R9-422): a headless `TimezoneSaver` in the app shell reads
+  `GET /v1/me/profile` once and saves the browser's time zone with `PATCH /v1/me/profile`
+  when none is saved. It never replaces a saved one, and writes nothing when the read fails.
+- **Your time zone can be changed in Settings** (R9-422): a `TimezoneSetting` row in the
+  Preferences card shows the saved zone, saves another one, and offers the browser's zone with
+  one press when the two differ. The calendar (also in the chat panel) shows and books in the
+  saved zone, and a one-time moment is read in the zone the form names, no longer in the
+  browser's (`lib/timezone.ts`, `useSavedTimezone`). The new-task dialog does the same and
+  names the zone. A time the clock change skips or repeats is booked as the server books it.
+
 ### Notification Coverage Completion (Spec P6)
 
 - **Deep-link foundation**: `useNotify()`'s `NotifyOptions`/`NotificationEntry` gain

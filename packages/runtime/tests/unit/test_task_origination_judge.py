@@ -7,6 +7,7 @@ battery run in test_task_origination_no_accidental.py).
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -210,6 +211,40 @@ async def test_unrepresentable_cadence_fallback_carries_the_honest_note() -> Non
     note = result.draft.schedule.cadence_note
     assert "couldn't set that exact cadence" in note
     assert "every 5, 10, 15, 20, 30 or 60 minutes" in note
+
+
+# --- the moment is counted from the user's own clock (R9-425) ------------------------------
+
+
+class _RecordingBackend(_StubBackend):
+    """Keeps the text the model was given."""
+
+    async def chat(self, messages: Any, **kwargs: Any) -> ChatResponse:  # noqa: ANN401
+        self.asked = str(messages[-1].content)
+        return await super().chat(messages, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_the_judge_is_told_the_users_local_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """It has to write "tomorrow at 9" as a date, and nothing told it which day it is."""
+    evening = datetime(2026, 12, 26, 2, 30, tzinfo=UTC)  # still Friday the 25th in New York
+    monkeypatch.setattr(ModelStandingIntentJudge, "_now", staticmethod(lambda: evening))
+    backend = _RecordingBackend('{"verdict": "now_work"}')
+    judge = ModelStandingIntentJudge(backend=backend, timezone_provider=lambda: "America/New_York")
+
+    await judge.judge("remind me tomorrow at 9 to call the bank", language="en")
+
+    assert "Current local time: Friday 2026-12-25T21:30-05:00 (America/New_York)" in backend.asked
+
+
+@pytest.mark.asyncio
+async def test_a_stated_moment_that_has_passed_says_so() -> None:
+    result = await _judge(
+        '{"verdict": "standing", "goal": "call the bank", "one_time_at": "2020-01-02T09:00:00"}'
+    )
+    assert result.draft is not None
+    assert result.draft.schedule is not None
+    assert "has already passed" in result.draft.schedule.cadence_note
 
 
 class TestDanglingReferenceGuard:
