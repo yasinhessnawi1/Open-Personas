@@ -212,7 +212,7 @@ def _build_server(
     config: APIConfig, *, engine: Engine, factory: service.TurnSource, limiter: RateLimiter
 ) -> FastMCP:
     server = FastMCP(
-        "Open Persona",
+        "Open Personas",
         instructions=(
             "Talk as one of the user's personas. Call prepare_turn before each answer and "
             "save_turn after it."
@@ -408,7 +408,7 @@ def mount_mcp_server(app: FastAPI, config: APIConfig) -> None:
         "authorization_servers": [config.mcp_server_issuer],
         "scopes_supported": ["profile", "email"],
         "bearer_methods_supported": ["header"],
-        "resource_name": "Open Persona",
+        "resource_name": "Open Personas",
     }
 
     async def protected_resource(_: Request) -> JSONResponse:
