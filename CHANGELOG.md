@@ -63,8 +63,9 @@ Per-spec entries are added by the close-out phase of each spec.
 - **You can share a persona with people you invite.** On its page you create a link for one
   person; it works once, for 7 days. Whoever opens it sees what they would join and says yes or
   no. Each person gets their own copy that follows yours and recalls only what that person told
-  it. A change you make arrives with their next message. They talk to it in Claude, through the
-  connector. You see their name and the day they joined, never their chats or memories. Remove
+  it. A change you make arrives with their next message, and what you take out leaves the copy
+  of someone who does not write within a day. They talk to it in Claude, through the connector.
+  You see their name and the day they joined, never their chats or memories. Remove
   someone, stop sharing or delete the persona and it ends with their next message; what they
   told it stays theirs to read and delete under Personas, Shared with you. In the connector,
   `list_personas` gives a shared persona a `share_id` too, the same for everyone who shares it.

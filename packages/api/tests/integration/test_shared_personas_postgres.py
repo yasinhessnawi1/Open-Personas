@@ -37,6 +37,7 @@ from persona_api.services import account_erasure, erasure_start, shared_turns
 from persona_api.services import shared_persona_service as service
 from persona_api.services.erasure_service import PersonaEraseDeps, erase_persona
 from persona_api.services.runtime_factory import RuntimeFactory
+from persona_api.services.shared_copy_sweep import SharedCopySweep
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
@@ -708,6 +709,42 @@ def test_a_removed_fact_is_gone_with_the_next_turn(world: World) -> None:
     authored = " ".join(t for k, t in world.chunks(copy) if k in _AUTHORED)
     assert "bees" not in authored
     assert "harbour" not in authored
+
+
+def _holding(world: World, words: str) -> set[str]:
+    """Every table of the database with a row that has these words in any column."""
+    tables = world.sql("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
+    asked = 'SELECT 1 FROM "{}" t WHERE CAST(t AS text) LIKE :w LIMIT 1'
+    return {name for (name,) in tables if world.sql(asked.format(name), w=f"%{words}%")}
+
+
+def test_what_the_owner_took_out_leaves_a_silent_copy(
+    world: World, marked: dict[str, tuple[str, str]]
+) -> None:
+    """Nobody writes again. The words are gone from the whole database, and Ben's turn is not."""
+    copy, marker = marked[ANN]
+    world.edit(_document("Knows TAKENOUT.", facts=("TAKENOUT fact.",)))
+    for user in (ANN, BEN):
+        assert "TAKENOUT" in world.prepare(user, world.copies[user])
+    assert _holding(world, "TAKENOUT") >= {"personas", "memory_chunks"}
+    unchanged = world.chunks(copy)
+    assert SharedCopySweep(world.platform)() == 0
+    assert world.chunks(copy) == unchanged
+
+    world.edit(_document("Knows the forest."))
+    held = "SELECT 1 FROM persona_share_members WHERE copy_id = :p FOR SHARE"
+    with world.platform.begin() as turn:  # Ben's copy is in use, as a turn holds it
+        turn.execute(text(held), {"p": world.copies[BEN]})
+        assert SharedCopySweep(world.platform)() == 1
+        assert [t for _, t in world.chunks(world.copies[BEN]) if "TAKENOUT" in t]
+    assert not [t for _, t in world.chunks(copy) if "TAKENOUT" in t]
+    assert SharedCopySweep(world.platform)() == 1
+    assert _holding(world, "TAKENOUT") == set()
+
+    assert {k for k, _ in world.chunks(copy)} == {"episodic", *_OTHER_KINDS}
+    said = world.prepare(ANN, copy)
+    assert "forest" in said
+    assert f"{marker} fact" in said
 
 
 def test_a_revision_waits_for_a_turn_and_then_arrives(world: World) -> None:
