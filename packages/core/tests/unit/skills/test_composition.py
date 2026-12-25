@@ -6,6 +6,7 @@ import pytest
 from persona.errors import SkillCompositionDepthError, SkillCycleError
 from persona.skills.composition import (
     MAX_SKILL_COMPOSITION_DEPTH,
+    SKILL_TOTAL_TOKEN_BUDGET,
     AdmissionResult,
     SkillCompositionState,
 )
@@ -82,6 +83,26 @@ def test_composed_skill_admitted_when_fits_remaining() -> None:
     s.record_injected(60)  # remaining = 40
     assert s.admit("b", content_tokens=40) is AdmissionResult.ADMITTED
     assert s.chain == ("a", "b")
+
+
+def test_a_composed_skill_must_also_fit_what_sections_left_of_the_total() -> None:
+    s = _state()
+    s.admit("a", content_tokens=1000)
+    s.record_injected(1000)
+    assert s.admit_section(content_tokens=SKILL_TOTAL_TOKEN_BUDGET - 1100) is (
+        AdmissionResult.ADMITTED
+    )
+    assert s.remaining() == 100, "not the 1000 its own budget would still allow"
+    assert s.admit("b", content_tokens=500) is AdmissionResult.SKIPPED_BUDGET
+
+
+def test_a_refused_section_costs_nothing() -> None:
+    s = _state()
+    assert s.admit_section(content_tokens=SKILL_TOTAL_TOKEN_BUDGET + 1) is (
+        AdmissionResult.SKIPPED_BUDGET
+    )
+    assert s.budget_exceeded is True
+    assert s.total_remaining() == SKILL_TOTAL_TOKEN_BUDGET
 
 
 def test_remaining_never_negative() -> None:

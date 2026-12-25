@@ -213,14 +213,19 @@ def test_a_directory_swapped_for_a_link_after_the_scan_is_not_read(tmp_path: Pat
         read_section(spec, "rubric")
 
 
-def test_a_symlinked_section_file_is_not_read(tmp_path: Path) -> None:
+@pytest.mark.parametrize("target", ["../../secret.md", "rubric.md"], ids=["outside", "itself"])
+def test_a_symlinked_section_file_is_not_read(tmp_path: Path, target: str) -> None:
     (tmp_path / "secret.md").write_text("SECRET", "utf-8")
-    d = _skill_dir(tmp_path, sections={})
+    d = _skill_dir(tmp_path, sections={"rubric": _RUBRIC, "rules": "Rules.\n"})
+    before = _ingest(d)
+    (d / "sections" / "rubric.md").unlink()
     try:
-        (d / "sections" / "rubric.md").symlink_to(tmp_path / "secret.md")
+        (d / "sections" / "rubric.md").symlink_to(target)
     except OSError:
         pytest.skip("this Windows account may not create file symlinks")
-    assert list_sections(d) == ()
+    with pytest.raises(SkillSectionError):
+        read_section(before, "rubric")
+    assert [s.name for s in _ingest(d).sections] == ["rules"], "the rest of the skill stays"
 
 
 def test_a_skill_reached_through_a_linked_parent_still_reads(tmp_path: Path) -> None:

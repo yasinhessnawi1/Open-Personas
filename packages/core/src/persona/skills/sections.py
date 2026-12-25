@@ -167,7 +167,11 @@ def _read_text(skill_dir: Path, name: str) -> str:
     ``SKILL.md``, so a checkout with CRLF has the same hash.
     """
     path = skill_dir / SECTIONS_DIR / f"{name}.md"
-    if path.resolve(strict=True) != skill_dir.resolve() / SECTIONS_DIR / f"{name}.md":
+    try:
+        real = path.resolve(strict=True)
+    except RuntimeError as exc:  # a link that leads back to itself, before Python 3.13
+        raise SkillSectionError("section is a link", context={"section": name}) from exc
+    if real != skill_dir.resolve() / SECTIONS_DIR / f"{name}.md":
         raise SkillSectionError("section is a link", context={"section": name})
     with path.open("rb") as handle:
         data = handle.read(_MAX_SECTION_BYTES + 1)
