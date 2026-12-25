@@ -4,9 +4,10 @@
 grounding, already in the loop: every legitimate schedule voice is emission-coupled — the
 confirm branch speaks ``_CONTRACT_CONFIRMED_TEXT`` in the same act that emits
 ``task_originated`` (and A4-D-X guarantees the async create either succeeds or surfaces an
-un-suppressible failure account). The ordinary-generation path, by construction, cannot
-create a schedule (no chat tool can; every creating branch early-returns before
-generation) — so when this seam runs, ``created == False`` is already structurally known.
+un-suppressible failure account). In ordinary generation only the ``schedule_book_once``
+tool can put something on the calendar (every other creating branch early-returns before
+generation), and the loop skips this seam when it did, so when this seam runs,
+``created == False`` is already structurally known.
 This module never decides whether a schedule was created; it only detects that the model's
 free text **voiced a new-schedule success claim in the ¬created state** (the
 ``claimed ∧ ¬created`` mismatch) so the loop can append a deterministic, honest,
@@ -51,7 +52,9 @@ __all__ = [
 #: 1.1 (R4 operator find): modifier-tolerant determiner→noun patterns ("I've created a
 #: one-time calendar reminder" slipped 1.0's determiner-noun adjacency requirement) +
 #: calendar-file (.ics) creation claims — the live confabulation's exact shape.
-SCHEDULE_CLAIM_LEXICON_VERSION = "1.1"
+#: 1.2 (R9-407): "jeg har lagt/satt/opprettet/planlagt ..." is a claim only with a calendar or
+#: reminder word after it. They are everyday words about files and lists too.
+SCHEDULE_CLAIM_LEXICON_VERSION = "1.2"
 #: Bump when the correction wording changes (Spec 10 prompt-artifact discipline).
 SCHEDULE_CORRECTION_VERSION = "1.0"
 
@@ -63,6 +66,8 @@ class ScheduleClaimSignal(BaseModel):
 
     matched: str
 
+
+_NB_CALENDAR = r"\b(?:kalender|påminn|rutine)"
 
 # New-ACTION claims and promises only — never state descriptions. Latin patterns use
 # word-ish boundaries; Arabic is substring-matched (the cue-net convention). Precision
@@ -95,8 +100,9 @@ _CLAIM_PATTERNS: tuple[str, ...] = (
     r"(?:daily|weekly|monthly|hourly)\s+\w+",
     r"\bi(?:'ll| will)\s+(?:check\s+in|update\s+you)\s+every\b",
     # --- Norwegian ---
-    r"\bjeg\s+har\s+(?:lagt|satt)\s+(?:det|den|dette|opp|inn)\b",
-    r"\bjeg\s+har\s+(?:planlagt|opprettet)\b",
+    r"\bjeg\s+har\s+(?:(?:lagt|satt)\s+(?:det|den|dette|opp|inn)|opprettet)\b"
+    rf"(?=.*{_NB_CALENDAR})",
+    rf"\bjeg\s+har\s+planlagt\b(?=.*(?:{_NB_CALENDAR}|\boppdatering|\bkl\b))",
     r"\bjeg\s+(?:skal|kommer\s+til\s+å)\s+minne\s+deg\b",
     # --- Arabic (substring; the cue-net convention) ---
     r"لقد\s*(?:جدولت|أضفت|أنشأت)",

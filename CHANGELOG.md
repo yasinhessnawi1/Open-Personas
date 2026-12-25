@@ -462,6 +462,10 @@ Per-spec entries are added by the close-out phase of each spec.
   after a reminder. A yes or no works in Telegram and the other connected chat apps too, and
   every question names the Approvals page as the other place to answer. Migration
   `074_approval_asked_in` adds one empty column. A self-hosted SQLite database adds it by itself.
+- **A persona no longer denies a booking it just made (R9-407).** After putting something on
+  your calendar it could add "I haven't actually created a schedule just now" to the same
+  message. That correction now appears only when nothing was booked. In Norwegian it also no
+  longer follows ordinary replies about documents and lists.
 - **An approval you give while background work is not running now says the task will carry
   on later (R9-358).** A yes to a pending approval, in the web chat or on the approvals
   page, carries out the action and queues the task's next step. With no background worker
