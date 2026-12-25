@@ -25,6 +25,7 @@ Discipline held here (mirrors ``TaskStore``):
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from persona.approvals import ActionProposal, ApprovalDecision, ProposalStatus
@@ -34,6 +35,7 @@ from sqlalchemy import func, insert, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from persona_api.approvals.serde import (
+    as_utc,
     decision_values,
     proposal_values,
     row_to_decision,
@@ -53,7 +55,7 @@ if TYPE_CHECKING:
 
     from sqlalchemy import ColumnElement, Connection, Engine
 
-__all__ = ["ApprovalStore", "on_the_same_screen", "remember_asked_in"]
+__all__ = ["ApprovalStore", "AskedQuestion", "on_the_same_screen", "remember_asked_in"]
 
 _log = get_logger("api.approvals.store")
 
@@ -61,17 +63,34 @@ _log = get_logger("api.approvals.store")
 _ONE_PENDING_CONSTRAINT = "uq_one_pending_proposal_per_task"
 
 
+@dataclass(frozen=True)
+class AskedQuestion:
+    """The last question about a proposal, read together with the version it asks about."""
+
+    message_id: str | None
+    delivered_at: datetime | None
+    version: int
+
+
 def remember_asked_in(
-    proposal_id: str, conn: Connection, conversation_id: str, message_id: str
+    proposal: ActionProposal, conn: Connection, conversation_id: str, message_id: str
 ) -> None:
     """Note where the question was asked last: that is the message an answer stands under.
 
-    On the connection that saves the message, which is the owner's (RLS).
+    On the connection that saves the message, which is the owner's (RLS). ``proposal`` is what the
+    message describes: when the action was edited since, the message asks about nothing any more.
     """
     conn.execute(
         update(proposals_t)
-        .where(proposals_t.c.id == proposal_id)
-        .values(asked_in_conversation_id=conversation_id, asked_in_message_id=message_id)
+        .where(
+            proposals_t.c.id == proposal.proposal_id,
+            proposals_t.c.payload_version == proposal.version,
+        )
+        .values(
+            asked_in_conversation_id=conversation_id,
+            asked_in_message_id=message_id,
+            asked_in_delivered_at=None,
+        )
     )
 
 
@@ -262,12 +281,32 @@ class ApprovalStore:
                 select(proposals_t.c.id).where(proposals_t.c.asked_in_message_id == message_id)
             ).scalar()
 
-    def asked_in_message(self, owner_id: str, proposal_id: str) -> str | None:
-        """The message that asked this question last, or ``None`` if that was not kept."""
+    def question(self, owner_id: str, proposal_id: str) -> AskedQuestion:
+        """The last question about this proposal. One read: an edit takes the question away in the
+        same write that raises the version, so what is returned here belongs together."""
         with rls_connection(self._engine, owner_id) as conn:
-            return conn.execute(
-                select(proposals_t.c.asked_in_message_id).where(proposals_t.c.id == proposal_id)
-            ).scalar()
+            row = conn.execute(
+                select(
+                    proposals_t.c.asked_in_message_id,
+                    proposals_t.c.asked_in_delivered_at,
+                    proposals_t.c.payload_version,
+                ).where(proposals_t.c.id == proposal_id)
+            ).one()
+        delivered_at = row.asked_in_delivered_at
+        return AskedQuestion(
+            message_id=row.asked_in_message_id,
+            delivered_at=as_utc(delivered_at) if delivered_at is not None else None,
+            version=row.payload_version,
+        )
+
+    def mark_delivered(self, owner_id: str, message_id: str, *, now: datetime) -> None:
+        """Note that a chat app has taken this question. A no-op for any other message."""
+        with rls_connection(self._engine, owner_id) as conn:
+            conn.execute(
+                update(proposals_t)
+                .where(proposals_t.c.asked_in_message_id == message_id)
+                .values(asked_in_delivered_at=now)
+            )
 
     def list_decisions(self, owner_id: str, proposal_id: str) -> list[ApprovalDecision]:
         """The append-only decisions for a proposal, oldest first (the audit trail)."""
@@ -322,6 +361,7 @@ class ApprovalStore:
         expected: ProposalStatus | frozenset[ProposalStatus],
         new: ProposalStatus,
         now: datetime,
+        version: int | None = None,
     ) -> ActionProposal | None:
         """Atomic status CAS (A3-D-X-approved-execution): the at-most-once enforcement point.
 
@@ -341,11 +381,14 @@ class ApprovalStore:
             expected: The status, or set of statuses, the row must currently hold.
             new: The status to move it to.
             now: The transition time (tz-aware UTC).
+            version: The payload version the row must still have. Given before an execution, so
+                neither the arguments from before an edit nor new ones nobody saw can run.
 
         Returns:
             The post-transition :class:`ActionProposal`, or ``None`` if no row was in an
-            ``expected`` state (already transitioned / lost the race).
+            ``expected`` state (already transitioned / lost the race) or at ``version``.
         """
+        same_version = [] if version is None else [proposals_t.c.payload_version == version]
         allowed = frozenset({expected}) if isinstance(expected, ProposalStatus) else expected
         with rls_connection(self._engine, owner_id) as conn:
             row = (
@@ -354,6 +397,7 @@ class ApprovalStore:
                     .where(
                         proposals_t.c.id == proposal_id,
                         proposals_t.c.status.in_(sorted(s.value for s in allowed)),
+                        *same_version,
                     )
                     .values(status=new.value, updated_at=now)
                     .returning(*proposals_t.c)
@@ -386,6 +430,7 @@ class ApprovalStore:
         A material edit revises the recorded payload + description and keeps the proposal
         ``pending`` (the single open state) for re-confirmation — it never opens a second
         proposal. Returns the revised proposal, or ``None`` if it was no longer pending.
+        The question asked before was about the old payload, so it goes in the same write.
         """
         with rls_connection(self._engine, owner_id) as conn:
             row = (
@@ -395,7 +440,14 @@ class ApprovalStore:
                         proposals_t.c.id == proposal_id,
                         proposals_t.c.status == ProposalStatus.PENDING.value,
                     )
-                    .values(arguments_json=arguments, description=description, updated_at=now)
+                    .values(
+                        arguments_json=arguments,
+                        description=description,
+                        updated_at=now,
+                        payload_version=proposals_t.c.payload_version + 1,
+                        asked_in_message_id=None,
+                        asked_in_delivered_at=None,
+                    )
                     .returning(*proposals_t.c)
                 )
                 .mappings()

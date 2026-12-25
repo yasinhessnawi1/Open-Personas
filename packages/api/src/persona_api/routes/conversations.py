@@ -52,6 +52,7 @@ from persona_api.services import (
     notifications_service,
 )
 from persona_api.services.approval_reply import answer_approval
+from persona_api.services.origination_adapters import approvals_page_url
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -400,6 +401,7 @@ async def _maybe_resolve_pending_approval(
         conversation_id=conversation_id,
         reply=reply,
         last_shown_id=last_shown_id,
+        approvals_url=approvals_page_url(request.app.state.config),
     )
     return _approval_resolution_response(answered) if answered is not None else None
 

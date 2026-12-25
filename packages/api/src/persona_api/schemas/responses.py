@@ -1531,6 +1531,8 @@ class ApprovalOut(_Output):
     status: str
     #: True when the user changed the action before saying yes (a ``modify`` decision exists).
     edited: bool = False
+    #: Counts the edits of the action. The decision sends it back, so it is about what was shown.
+    version: int = 1
 
 
 class ApprovalDecisionResult(_Output):

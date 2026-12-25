@@ -66,8 +66,12 @@ export function ApprovalsInbox({
       setBusy((b) => ({ ...b, [proposalId]: true }));
       try {
         const result = await decideApproval(await getToken(), proposalId, req);
-        // A material modify stays pending + revises the payload — refetch to show the new args.
-        if (result.outcome === "modify" && result.note === "reconfirm") {
+        // A material modify stays pending + revises the payload, and so did an edit made in
+        // another tab (R9-405): refetch to show the new args before anyone says yes to them.
+        if (
+          (result.outcome === "modify" && result.note === "reconfirm") ||
+          result.note === "changed"
+        ) {
           const revised = await getApproval(await getToken(), proposalId);
           setApprovals((list) =>
             (list ?? []).map((a) =>
@@ -77,7 +81,7 @@ export function ApprovalsInbox({
           setResolutions((r) => ({
             ...r,
             [proposalId]: {
-              outcome: "modify",
+              outcome: result.outcome,
               status: result.status,
               note: result.note,
             },
@@ -126,7 +130,9 @@ export function ApprovalsInbox({
       personaName={personaNames[approval.persona_id] ?? approval.persona_id}
       resolution={resolutions[approval.proposal_id] ?? null}
       busy={busy[approval.proposal_id] ?? false}
-      onDecide={(req) => onDecide(approval.proposal_id, req)}
+      onDecide={(req) =>
+        onDecide(approval.proposal_id, { ...req, version: approval.version })
+      }
     />
   );
 

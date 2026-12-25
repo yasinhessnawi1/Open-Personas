@@ -819,6 +819,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 from persona_api.services.approval_resolution_service import (
                     ApprovalResolutionService,
                 )
+                from persona_api.services.origination_adapters import approvals_page_url
 
                 _approval_resolution_service = ApprovalResolutionService(
                     engine=rls_engine,
@@ -834,6 +835,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                     # R9-081: an approval ask belongs in the conversation that raised it,
                     # which may be a Telegram chat.
                     channels=channel_deliverers,
+                    approvals_url=approvals_page_url(config),
                     # R9-358: an approval carried out while no worker runs legs says the
                     # task carries on once background work is running again (fails open).
                     check_worker_presence=True,

@@ -32,10 +32,12 @@ from persona.approvals import ProposalStatus
 from persona_api.approvals import ApprovalStore, ExecutedAction
 from persona_api.config import Edition
 from persona_api.db.models import approval_proposals as proposals_t
+from persona_api.db.models import connector_conversations as connector_conversations_t
+from persona_api.db.models import personas as personas_t
 from persona_api.jobs.queue import JobQueue
 from persona_api.services import origination_adapters
 from persona_api.services.approval_resolution_service import ApprovalResolutionService
-from sqlalchemy import update
+from sqlalchemy import insert, select, update
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
@@ -497,3 +499,145 @@ def test_a_deleted_chat_is_not_where_the_answer_goes(chat: Chat, persona_id: str
     assert deleted.is_success, deleted.text
     store = ApprovalStore(chat.state.rls_engine)
     assert store.asked_in(_owner(chat, proposal_id), proposal_id) is None
+
+
+# -- an action that was edited -----------------------------------------------------------
+
+
+def _decide(chat: Chat, proposal_id: str, **body: object) -> dict[str, object]:
+    """A click on the Approvals page."""
+    answer = chat.client.post(f"/v1/approvals/{proposal_id}/decision", json=body)
+    assert answer.is_success, answer.text
+    return dict(answer.json())
+
+
+def _card(chat: Chat, proposal_id: str) -> dict[str, object]:
+    return dict(chat.client.get(f"/v1/approvals/{proposal_id}").json())
+
+
+_TO_EVE = {"to": "eve@example.com"}
+
+
+def test_two_open_inbox_tabs_the_older_one_cannot_approve_the_edit(
+    chat: Chat, persona_id: str, action: _Action
+) -> None:
+    proposal_id = ask_approval(chat, persona_id)
+    shown_in_both = _card(chat, proposal_id)["version"]
+    edited = _decide(
+        chat, proposal_id, decision="modify", edited_arguments=_TO_EVE, version=shown_in_both
+    )
+    assert (edited["outcome"], edited["note"]) == ("modify", "reconfirm")
+
+    for refused in (
+        {"decision": "approve", "version": shown_in_both},
+        {"decision": "approve"},  # a client that sends no version
+        {"decision": "modify", "edited_arguments": {"to": "ola@example.com"}, "version": 1},
+    ):
+        answer = _decide(chat, proposal_id, **refused)
+        assert (answer["outcome"], answer["executed"]) == (None, False)
+        assert (answer["note"], answer["status"]) == ("changed", "pending")
+    assert action.done == []
+
+    now_shown = _card(chat, proposal_id)
+    assert now_shown["arguments"] == _TO_EVE
+    done = _decide(chat, proposal_id, decision="approve", version=now_shown["version"])
+
+    assert done["executed"] is True
+    assert action.done == [("send_email", _TO_EVE)]
+
+
+def test_a_no_from_an_older_tab_still_refuses(chat: Chat, persona_id: str, action: _Action) -> None:
+    proposal_id = ask_approval(chat, persona_id)
+    _decide(chat, proposal_id, decision="modify", edited_arguments=_TO_EVE, version=1)
+
+    assert _decide(chat, proposal_id, decision="deny", version=1)["outcome"] == "deny"
+    assert action.done == []
+
+
+@pytest.mark.parametrize("moment", ["get_proposal", "record_decision"])
+def test_an_edit_while_a_yes_is_being_read_runs_neither_version(
+    chat: Chat,
+    persona_id: str,
+    action: _Action,
+    monkeypatch: pytest.MonkeyPatch,
+    moment: str,
+) -> None:
+    """The edit lands after the question was matched: before the resolver reads the action, or
+    between that read and the write that takes it for execution."""
+    proposal_id = ask_approval(chat, persona_id)
+    real = getattr(ApprovalStore, moment)
+    edits = 0
+
+    def _edited_meanwhile(self: ApprovalStore, owner_id: str, *args: object) -> object:
+        nonlocal edits
+        edits += 1
+        if edits == 1:
+            self.revise_pending_payload(
+                owner_id,
+                proposal_id,
+                arguments=dict(_TO_EVE),
+                description="Send the email to Eve",
+                now=datetime.now(UTC),
+            )
+        return real(self, owner_id, *args)
+
+    monkeypatch.setattr(ApprovalStore, moment, _edited_meanwhile)
+
+    answer = chat.answer("yes")
+
+    assert action.done == []
+    assert "send the email to Eve" in said(answer)
+    assert frames(answer)[-1][1]["message_id"] == chat.messages()[-1]["id"]
+    assert _card(chat, proposal_id)["status"] == "pending"
+
+    chat.answer("yes")
+    assert action.done == [("send_email", _TO_EVE)]
+
+
+# -- by email ----------------------------------------------------------------------------
+
+
+def _held_by_mail(chat: Chat, persona_id: str) -> None:
+    with chat.state.rls_engine.begin() as conn:
+        owner_id = conn.execute(
+            select(personas_t.c.owner_id).where(personas_t.c.id == persona_id)
+        ).scalar_one()
+        conn.execute(
+            insert(connector_conversations_t).values(
+                id=f"cc-{chat.conversation_id}",
+                owner_id=owner_id,
+                platform="email",
+                channel_key=f"thread-{chat.conversation_id}",
+                persona_id=persona_id,
+                conversation_id=chat.conversation_id,
+            )
+        )
+
+
+@pytest.mark.parametrize("reply", ["yes", "no", "yes, tomorrow", "Yes\n\nBest regards,\nKari"])
+@pytest.mark.parametrize("asked_here", [True, False])
+def test_by_email_nothing_is_approved_or_refused(
+    chat: Chat, persona_id: str, action: _Action, reply: str, asked_here: bool
+) -> None:
+    """A yes to an older mail of the thread looks the same as one to the question, and a yes to
+    the question itself opens a new conversation, where nothing was asked."""
+    _held_by_mail(chat, persona_id)
+    proposal_id = ask_approval(chat, persona_id, linked=asked_here)
+    if asked_here:
+        assert "I can't take a yes or no by email" in str(chat.shown()[-1][1])
+
+    answer = said(chat.answer(reply))
+
+    assert "I can't take a yes or no by email" in answer
+    assert "send the email to Kari" in answer
+    assert "Approvals page" in answer
+    assert action.done == []
+    assert _record(chat, proposal_id) == (ProposalStatus.PENDING, [])
+
+
+@pytest.mark.usefixtures("action")
+def test_an_ordinary_email_is_an_ordinary_turn(chat: Chat, persona_id: str) -> None:
+    _held_by_mail(chat, persona_id)
+    ask_approval(chat, persona_id)
+
+    assert said(chat.answer("What does the email say?")) == SOUP

@@ -5594,13 +5594,19 @@
             "maxLength": 2000,
             "title": "Note",
             "default": ""
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Version",
+            "default": 1
           }
         },
         "additionalProperties": false,
         "type": "object",
         "required": ["decision"],
         "title": "ApprovalDecisionRequest",
-        "description": "An inbox approval decision (Spec A6, criterion 5) \u2014 the structured twin of a chat reply.\n\n``edited_arguments`` is required for (and only meaningful on) a ``modify`` \u2014 the inbox's\nmodify-inline edit; the resolver's floor decides materiality (a material edit re-confirms). A\nmaterial change presented as instantly-applied would be a lie, so the client reflects the\nresolver's outcome, never assumes. ``note`` is optional free text, recorded as the decision's\ndurable verbatim reply."
+        "description": "An inbox approval decision (Spec A6, criterion 5) \u2014 the structured twin of a chat reply.\n\n``edited_arguments`` is required for (and only meaningful on) a ``modify`` \u2014 the inbox's\nmodify-inline edit; the resolver's floor decides materiality (a material edit re-confirms). A\nmaterial change presented as instantly-applied would be a lie, so the client reflects the\nresolver's outcome, never assumes. ``note`` is optional free text, recorded as the decision's\ndurable verbatim reply.\n\n``version`` is the ``version`` of the approval the person was looking at. An approve or a modify\nof an older one does nothing and answers ``note=\"changed\"``."
       },
       "ApprovalDecisionResult": {
         "properties": {
@@ -5688,6 +5694,11 @@
             "type": "boolean",
             "title": "Edited",
             "default": false
+          },
+          "version": {
+            "type": "integer",
+            "title": "Version",
+            "default": 1
           }
         },
         "additionalProperties": false,

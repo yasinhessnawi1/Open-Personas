@@ -34,6 +34,8 @@ mirrors only the `persona-web`-touching surface.
 - **A yes in the chat counts only for a question the page has shown (R9-405).** Every message
   now names the last message of the persona on the page. If a question arrived unseen, the
   persona asks it again and the page shows it.
+- **Approve counts for the version on the card (R9-405).** When the action was edited in another
+  tab, nothing runs and the card shows the new version.
 
 ### Notification Coverage Completion (Spec P6)
 

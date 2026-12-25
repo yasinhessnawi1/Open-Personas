@@ -31,6 +31,8 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
     from datetime import datetime
 
+    from persona.delivery import DeliveryResult
+
     from persona_connectors.domain.conversation_model import ConversationStateStore
     from persona_connectors.domain.flow import TurnRequest
     from persona_connectors.domain.normalise import NormalisedOutbound
@@ -57,8 +59,8 @@ class _SlackFlowTransport:
     async def send_system(self, *, conversation_key: str, text: str) -> None:
         await self._client.chat_post_message(channel=conversation_key, text=text)
 
-    async def send_persona(self, outbound: NormalisedOutbound) -> None:
-        await self._connector.send(outbound)
+    async def send_persona(self, outbound: NormalisedOutbound) -> DeliveryResult:
+        return await self._connector.send(outbound)
 
     def typing(self, conversation_key: str) -> contextlib.AbstractAsyncContextManager[None]:
         return _no_typing(conversation_key)

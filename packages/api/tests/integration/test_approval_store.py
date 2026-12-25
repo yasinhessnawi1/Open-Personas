@@ -25,7 +25,7 @@ from persona.approvals import ActionProposal, ApprovalDecision, DecisionType, Pr
 from persona.errors import ApprovalNotFoundError
 from persona.tools import ActionCategory
 from persona_api.approvals import ApprovalStore
-from persona_api.approvals.store import remember_asked_in
+from persona_api.approvals.store import AskedQuestion, remember_asked_in
 from persona_api.db.engine import rls_connection
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
@@ -298,18 +298,24 @@ def test_a_proposal_belongs_to_the_conversation_it_was_asked_in(
         )
         conn.execute(text("UPDATE tasks SET state='waiting', wait_kind='on_user' WHERE id='t1'"))
     store = ApprovalStore(app_engine)
-    store.create_proposal(_proposal(pid="p1", owner="user_a", task="t1", persona="persona_a"))
+    asked = store.create_proposal(
+        _proposal(pid="p1", owner="user_a", task="t1", persona="persona_a")
+    )
     assert store.list_pending_for_conversation("user_a", "c_new") == []
 
     with rls_connection(app_engine, "user_a") as conn:
-        remember_asked_in("p1", conn, "c_new", "msg_1")
+        remember_asked_in(asked, conn, "c_new", "msg_1")
 
     assert store.asked_in("user_a", "p1") == "c_new"
     found = store.list_pending_for_conversation("user_a", "c_new")
     assert [p.proposal_id for p in found] == ["p1"]
     assert store.asked_in("user_b", "p1") is None  # another tenant
     assert store.asked_by("user_a", "msg_1") == "p1"
-    assert store.asked_in_message("user_a", "p1") == "msg_1"
+    now = datetime.now(UTC)
+    store.mark_delivered("user_b", "msg_1", now=now)  # another tenant
+    assert store.question("user_a", "p1") == AskedQuestion("msg_1", None, 1)
+    store.mark_delivered("user_a", "msg_1", now=now)
+    assert store.question("user_a", "p1") == AskedQuestion("msg_1", now, 1)
     assert store.asked_by("user_a", "msg_0") is None
     assert store.asked_by("user_b", "msg_1") is None
 
@@ -319,3 +325,48 @@ def test_a_proposal_belongs_to_the_conversation_it_was_asked_in(
             text("SELECT asked_in_conversation_id FROM approval_proposals WHERE id='p1'")
         ).scalar_one()
     assert left is None
+
+
+def test_an_edit_takes_the_question_away_and_only_the_new_version_can_run(
+    migrated_engine: Engine, app_engine: Engine
+) -> None:
+    _seed(migrated_engine, "user_a", "persona_a", "t1")
+    with migrated_engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO conversations (id, owner_id, persona_id) "
+                "VALUES ('c1', 'user_a', 'persona_a')"
+            )
+        )
+    store = ApprovalStore(app_engine)
+    now = datetime.now(UTC)
+    old = store.create_proposal(_proposal(pid="p1", owner="user_a", task="t1", persona="persona_a"))
+    with rls_connection(app_engine, "user_a") as conn:
+        remember_asked_in(old, conn, "c1", "msg_1")
+    store.mark_delivered("user_a", "msg_1", now=now)
+
+    new = store.revise_pending_payload(
+        "user_a", "p1", arguments={"to": "eve"}, description="Write to Eve", now=now
+    )
+
+    assert new is not None
+    assert (old.version, new.version) == (1, 2)
+    assert store.question("user_a", "p1") == AskedQuestion(None, None, 2)
+    # A message about the old version that is saved only now asks about nothing.
+    with rls_connection(app_engine, "user_a") as conn:
+        remember_asked_in(old, conn, "c1", "msg_late")
+    assert store.question("user_a", "p1").message_id is None
+
+    def _approve(version: int) -> ActionProposal | None:
+        return store.transition_proposal(
+            "user_a",
+            "p1",
+            expected=ProposalStatus.PENDING,
+            new=ProposalStatus.APPROVED,
+            now=now,
+            version=version,
+        )
+
+    assert _approve(1) is None
+    assert store.get_proposal("user_a", "p1").status is ProposalStatus.PENDING
+    assert _approve(2) is not None

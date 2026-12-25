@@ -9,13 +9,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
 from persona.approvals import ActionProposal, ProposalStatus
 from persona.backends.types import StreamChunk
+from persona.delivery import DeliveryOutcome, DeliveryResult
 from persona.tasks import (
     CheckpointKind,
     Contract,
@@ -39,9 +40,10 @@ from persona_api.jobs.queue import JobQueue
 from persona_api.middleware.rls_context import current_user_id
 from persona_api.services import approval_resolution_service
 from persona_api.services.origination_adapters import OriginatorApprovalNotifier
+from persona_api.services.origination_delivery import ChannelDeliverers
 from persona_api.tasks.store import CheckpointStore, TaskStore
 from persona_connectors.composition import build_reply_runner
-from persona_connectors.domain.flow import TurnRequest
+from persona_connectors.domain.flow import QuestionReply, TurnRequest
 from persona_runtime.safety_intercept import safe_completion
 from sqlalchemy import insert, select
 
@@ -108,6 +110,44 @@ def _owner_scope(owner_id: str) -> Iterator[None]:
         current_user_id.reset(token)
 
 
+def _on_telegram(engine: Engine, persona_id: str, conversation_id: str) -> None:
+    """The conversation of one persona in the person's one Telegram chat."""
+    with engine.begin() as conn:
+        conn.execute(
+            insert(connector_conversations_t).values(
+                id=f"cc_{conversation_id}",
+                owner_id=_OWNER,
+                platform="telegram",
+                channel_key="42",
+                persona_id=persona_id,
+                conversation_id=conversation_id,
+            )
+        )
+
+
+class _Telegram:
+    def __init__(self, outcome: DeliveryOutcome) -> None:
+        self._outcome = outcome
+
+    async def deliver(self, _message: object) -> DeliveryResult:
+        return DeliveryResult(outcome=self._outcome, channel="telegram")
+
+
+def _notifier(
+    engine: Engine, outcome: DeliveryOutcome | None = DeliveryOutcome.DELIVERED
+) -> OriginatorApprovalNotifier:
+    """The worker's notifier. ``None``: built without the chat apps, so nothing is sent."""
+    channels = ChannelDeliverers()
+    channels.bind({} if outcome is None else {"telegram": _Telegram(outcome)})
+    return OriginatorApprovalNotifier(
+        rls_engine=engine,
+        episodic=_NoMemory(),  # type: ignore[arg-type]
+        edition=Edition.community,
+        tasks=TaskStore(engine),
+        channels=channels,
+    )
+
+
 @pytest.fixture
 def engine(tmp_path: Path) -> Engine:
     """A chat on Telegram whose task has just asked for a yes there."""
@@ -122,6 +162,7 @@ def engine(tmp_path: Path) -> Engine:
             )
         )
         conn.execute(insert(conversations_t).values(id=_CHAT, owner_id=_OWNER, persona_id=_PERSONA))
+    _on_telegram(eng, _PERSONA, _CHAT)
     task = Task(
         id="t1",
         owner_id=_OWNER,
@@ -157,13 +198,7 @@ def engine(tmp_path: Path) -> Engine:
             created_at=now,
         )
     )
-    notifier = OriginatorApprovalNotifier(
-        rls_engine=eng,
-        episodic=_NoMemory(),  # type: ignore[arg-type]
-        edition=Edition.community,
-        tasks=tasks,
-    )
-    asyncio.run(notifier.ask(proposal))
+    asyncio.run(_notifier(eng).ask(proposal))
     return eng
 
 
@@ -191,13 +226,28 @@ def run_turn(
     )
 
 
-def _message(text: str) -> TurnRequest:
-    return TurnRequest(owner_id=_OWNER, conversation_id=_CHAT, persona_id=_PERSONA, text=text)
+def _message(text: str, *, received_at: datetime | None = None) -> TurnRequest:
+    """A message that came well after everything said so far, unless a time is given."""
+    return TurnRequest(
+        owner_id=_OWNER,
+        conversation_id=_CHAT,
+        persona_id=_PERSONA,
+        text=text,
+        received_at=received_at or datetime.now(UTC) + timedelta(minutes=1),
+    )
 
 
 @pytest.fixture
 def say(run_turn: Any) -> Any:  # noqa: ANN401
-    return lambda text: asyncio.run(run_turn(_message(text)))
+    """Send a message and have the answer delivered, as the shared flow does."""
+
+    def _say(text: str) -> str:
+        answer = asyncio.run(run_turn(_message(text)))
+        if isinstance(answer, QuestionReply):
+            answer.sent()
+        return str(answer)
+
+    return _say
 
 
 def _status(engine: Engine) -> ProposalStatus:
@@ -235,21 +285,13 @@ def test_an_action_that_failed_is_not_called_done(runtime: _Runtime, say: Any) -
 def _add_kai(engine: Engine) -> None:
     """A second persona. It has its own conversation, and the person sees one chat."""
     with engine.begin() as conn:
-        conn.execute(insert(personas_t).values(id="p_kai", owner_id=_OWNER, yaml="name: Kai"))
+        conn.execute(
+            insert(personas_t).values(id="p_kai", owner_id=_OWNER, yaml="identity:\n  name: Kai")
+        )
         conn.execute(
             insert(conversations_t).values(id="c_kai", owner_id=_OWNER, persona_id="p_kai")
         )
-        for persona_id, conversation_id in ((_PERSONA, _CHAT), ("p_kai", "c_kai")):
-            conn.execute(
-                insert(connector_conversations_t).values(
-                    id=f"cc_{conversation_id}",
-                    owner_id=_OWNER,
-                    platform="telegram",
-                    channel_key="42",
-                    persona_id=persona_id,
-                    conversation_id=conversation_id,
-                )
-            )
+    _on_telegram(engine, "p_kai", "c_kai")
 
 
 def test_another_persona_waiting_in_the_same_chat_makes_a_yes_unsure(
@@ -289,7 +331,7 @@ def test_another_persona_waiting_in_the_same_chat_makes_a_yes_unsure(
     answer = say("yes")
 
     assert "send the email to Kari" in answer
-    assert "send the invoice to Ola" in answer
+    assert "send the invoice to Ola (Kai asked)" in answer
     assert runtime.sent == []
     assert _status(engine) is ProposalStatus.PENDING
 
@@ -315,6 +357,85 @@ def test_a_yes_after_another_persona_spoke_in_the_same_chat_is_about_that(
     assert say("yes") == "Tomato soup."
     assert runtime.sent == []
     assert _status(engine) is ProposalStatus.PENDING
+
+
+def test_with_another_persona_in_the_foreground_the_answer_says_whose_question_waits(
+    engine: Engine,
+    runtime: _Runtime,
+    run_turn: Any,  # noqa: ANN401
+) -> None:
+    _add_kai(engine)
+    to_kai = _message("yes").model_copy(update={"conversation_id": "c_kai", "persona_id": "p_kai"})
+
+    answer = asyncio.run(run_turn(to_kai))
+
+    assert "send the email to Kari (Astrid asked)" in answer
+    assert runtime.sent == []
+    assert _status(engine) is ProposalStatus.PENDING
+
+
+# -- was the question delivered, and before the reply ----------------------------------
+
+
+def test_a_yes_that_came_before_the_question_is_no_answer(
+    engine: Engine,
+    runtime: _Runtime,
+    say: Any,  # noqa: ANN401
+    run_turn: Any,  # noqa: ANN401
+) -> None:
+    """It waited while a turn was running, and meanwhile the question arrived."""
+    delivered_at = ApprovalStore(engine).question(_OWNER, "p1").delivered_at
+    assert delivered_at is not None
+
+    early = _message("yes", received_at=delivered_at - timedelta(seconds=1))
+    assert asyncio.run(run_turn(early)) == _ASKED_AGAIN
+    assert runtime.sent == []
+    assert _status(engine) is ProposalStatus.PENDING
+
+    # Not delivered yet, so a second waiting yes is no answer to this one either.
+    assert say("yes") == _ASKED_AGAIN
+    assert runtime.sent == []
+
+    assert say("yes") == "OK, I went ahead."
+    assert len(runtime.sent) == 1
+
+
+@pytest.mark.parametrize("outcome", [None, DeliveryOutcome.PENDING, DeliveryOutcome.FAILED])
+def test_a_yes_after_a_reminder_that_never_arrived_is_asked_once_more(
+    engine: Engine,
+    runtime: _Runtime,
+    say: Any,  # noqa: ANN401
+    outcome: DeliveryOutcome | None,
+) -> None:
+    store = ApprovalStore(engine)
+    asyncio.run(_notifier(engine, outcome).remind(store.get_proposal(_OWNER, "p1")))
+    assert store.question(_OWNER, "p1").delivered_at is None
+
+    assert say("yes") == _ASKED_AGAIN
+    assert runtime.sent == []
+
+    assert say("yes") == "OK, I went ahead."
+
+
+def test_a_yes_to_a_delivered_reminder_runs_the_action(
+    engine: Engine,
+    runtime: _Runtime,
+    say: Any,  # noqa: ANN401
+) -> None:
+    asyncio.run(_notifier(engine).remind(ApprovalStore(engine).get_proposal(_OWNER, "p1")))
+
+    assert say("yes") == "OK, I went ahead."
+    assert len(runtime.sent) == 1
+
+
+def test_a_message_without_a_time_is_asked_once_more(
+    runtime: _Runtime,
+    run_turn: Any,  # noqa: ANN401
+) -> None:
+    timeless = _message("yes").model_copy(update={"received_at": None})
+
+    assert asyncio.run(run_turn(timeless)) == _ASKED_AGAIN
+    assert runtime.sent == []
 
 
 def test_a_no_refuses_it(engine: Engine, runtime: _Runtime, say: Any) -> None:  # noqa: ANN401

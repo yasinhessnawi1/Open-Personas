@@ -3048,6 +3048,9 @@ export interface components {
      *     material change presented as instantly-applied would be a lie, so the client reflects the
      *     resolver's outcome, never assumes. ``note`` is optional free text, recorded as the decision's
      *     durable verbatim reply.
+     *
+     *     ``version`` is the ``version`` of the approval the person was looking at. An approve or a modify
+     *     of an older one does nothing and answers ``note="changed"``.
      */
     ApprovalDecisionRequest: {
       /**
@@ -3064,6 +3067,11 @@ export interface components {
        * @default
        */
       note: string;
+      /**
+       * Version
+       * @default 1
+       */
+      version: number;
     };
     /**
      * ApprovalDecisionResult
@@ -3130,6 +3138,11 @@ export interface components {
        * @default false
        */
       edited: boolean;
+      /**
+       * Version
+       * @default 1
+       */
+      version: number;
     };
     /**
      * ArtifactItem

@@ -26,11 +26,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import yaml
 from persona.logging import get_logger
+from persona_api.approvals import ApprovalStore
 from persona_api.config import Edition
 from persona_api.db.community import make_community_engine
 from persona_api.db.engine import create_db_engine
@@ -44,8 +46,10 @@ from persona_api.services.chat_service import start_chat_turn
 from persona_api.services.chat_turn_composition import build_chat_turn_registry
 from persona_api.services.chat_turn_sink import MessagesTurnSink
 from persona_api.services.crisis_help import CrisisHelp
+from persona_api.services.origination_adapters import approvals_page_url
 from sqlalchemy import text as _sql
 
+from persona_connectors.domain.flow import QuestionReply
 from persona_connectors.errors import ConnectorError, TurnFailedError
 from persona_connectors.rls_guard import guard_rls_engine_role
 from persona_connectors.sms.cost import record_sms_cost
@@ -60,6 +64,7 @@ if TYPE_CHECKING:
     from persona_api.editions.credits_policy import CreditsPolicy
     from persona_api.initiative.verb_service import InitiativeVerbService
     from persona_api.jobs.queue import JobQueue
+    from persona_api.services.approval_reply import AnsweredApproval
     from persona_api.services.origination_service import OriginationService
     from persona_api.services.runtime_factory import RuntimeFactory
     from persona_api.services.task_reschedule_service import TaskRescheduleService
@@ -559,6 +564,16 @@ def build_reply_runner(
             audit_root=Path(api_config.audit_root),
             checkpoint_token_budget=api_config.task_checkpoint_token_budget,
             check_worker_presence=True,
+            approvals_url=approvals_page_url(api_config),
+        )
+
+    def _worded(answered: AnsweredApproval, owner_id: str) -> str:
+        words, question_id = answer_in_words(answered), answered.question_id
+        if question_id is None:
+            return words
+        store = ApprovalStore(rls_engine)
+        return QuestionReply(
+            words, lambda: store.mark_delivered(owner_id, question_id, now=datetime.now(UTC))
         )
 
     async def run_turn(request: TurnRequest) -> str:
@@ -581,10 +596,11 @@ def build_reply_runner(
                     owner_id=request.owner_id,
                     conversation_id=request.conversation_id,
                     reply=request.text,
-                    shows_newest=True,
+                    received_at=request.received_at,
+                    approvals_url=approvals_page_url(api_config),
                 )
                 if answered is not None:
-                    return answer_in_words(answered)
+                    return _worded(answered, request.owner_id)
                 handle = await start_chat_turn(
                     rls_engine=rls_engine,
                     sink=sink,

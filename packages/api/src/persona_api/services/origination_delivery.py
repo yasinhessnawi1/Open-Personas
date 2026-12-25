@@ -56,10 +56,12 @@ if TYPE_CHECKING:
     from persona_api.services.web_deliverer import LiveSessionRegistry, LiveSessionSink
 
 __all__ = [
+    "MAIL_CHANNEL",
     "ChannelDeliverers",
     "DeliveryChannelsAlreadyBoundError",
     "NoLiveSessions",
     "build_origination_router",
+    "is_mail_conversation",
     "make_origination_channel_resolver",
 ]
 
@@ -197,9 +199,13 @@ def _connector_platform_of(rls_engine: Engine, conversation_id: str) -> str | No
     return platform if isinstance(platform, str) else None
 
 
+#: The channel key of email, as the connector registers it.
+MAIL_CHANNEL = "email"
+
+
 def is_mail_conversation(rls_engine: Engine, conversation_id: str) -> bool:
-    """Whether this conversation is held by email, where a reply often has a signature under it."""
-    return _connector_platform_of(rls_engine, conversation_id) == "email"
+    """Whether this conversation is held by email, where nothing is approved (R9-405)."""
+    return _connector_platform_of(rls_engine, conversation_id) == MAIL_CHANNEL
 
 
 def make_origination_channel_resolver(

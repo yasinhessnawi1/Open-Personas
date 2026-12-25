@@ -31,11 +31,11 @@ from __future__ import annotations
 
 import contextlib
 from datetime import UTC, datetime
-from functools import partial
 from typing import TYPE_CHECKING
 
 import yaml as _yaml
 from persona.audit import AuditLogger, JSONLAuditLogger
+from persona.delivery import DeliveryOutcome
 from persona.errors import ScheduleNotFoundError, TaskNotFoundError
 from persona.logging import get_logger
 from persona.originator import Originator
@@ -46,8 +46,10 @@ from sqlalchemy.exc import IntegrityError
 
 from persona_api.approvals.store import ApprovalStore, remember_asked_in
 from persona_api.db.models import personas as personas_t
+from persona_api.services.delivery_router import HOME_CHANNEL
 from persona_api.services.origination import OriginationRecorder
 from persona_api.services.origination_delivery import (
+    MAIL_CHANNEL,
     build_origination_router,
     is_mail_conversation,
 )
@@ -57,6 +59,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from persona.approvals import ActionProposal
+    from persona.delivery import DeliveryResult
     from persona.schedules import Schedule
     from persona.stores.backend import Backend
     from persona.tasks import Task
@@ -64,7 +67,7 @@ if TYPE_CHECKING:
 
     from persona_api.approvals.cadence import MessagePriority
     from persona_api.approvals.failure import FailureAccount
-    from persona_api.config import Edition
+    from persona_api.config import APIConfig, Edition
     from persona_api.schedules.store import ScheduleStore
     from persona_api.services.origination_delivery import ChannelDeliverers
     from persona_api.services.web_deliverer import LiveSessionRegistry
@@ -76,6 +79,7 @@ __all__ = [
     "OriginatorUpdateSender",
     "ScheduleCreatorAdapter",
     "TaskCreatorAdapter",
+    "approvals_page_url",
     "make_persona_tag_resolver",
     "reads_like_question",
     "render_approval_message",
@@ -100,7 +104,7 @@ async def _originate_on_conversation(
     sessions: LiveSessionRegistry | None = None,
     channels: ChannelDeliverers | None = None,
     on_saved: Callable[[Connection, str, str], None] | None = None,
-) -> None:
+) -> DeliveryResult:
     """Originate one persona message on ``conversation_id`` via the real C0 composition.
 
     The shared plumbing behind the A4 failure account + digest update: an :class:`Originator`
@@ -124,7 +128,7 @@ async def _originate_on_conversation(
     )
     router = build_origination_router(rls_engine=engine, sessions=sessions, channels=channels)
     originator = Originator(recorder=recorder, deliverer=router)
-    await originator.originate(
+    return await originator.originate(
         persona=persona,
         owner_user_id=owner_id,
         content=content,
@@ -311,10 +315,17 @@ _APPROVAL_QUESTIONS = {
 
 #: Once the chat has moved on, a yes there is about something else: this is the place that stays.
 _ELSEWHERE = "You can also answer on the Approvals page."
-#: Only a yes or no that stands alone counts, and a mail program adds more by itself.
-_BY_MAIL = (
-    "By email, write only yes or no, with no signature under it. Or answer on the Approvals page."
-)
+
+
+def approvals_page_url(config: APIConfig) -> str:
+    """The address of the Approvals page, or "" where the web address is not configured."""
+    web = config.mcp_oauth_redirect_base_url.strip().rstrip("/")
+    return f"{web}/activity/approvals" if web else ""
+
+
+def _on_the_page(approvals_url: str) -> str:
+    """The end of a sentence that sends the person to the Approvals page."""
+    return f"on the Approvals page: {approvals_url}" if approvals_url else "on the Approvals page."
 
 
 def _what_to_do(proposal: ActionProposal) -> str:
@@ -333,16 +344,31 @@ def reads_like_question(text: str, proposal: ActionProposal) -> bool:
     return text.startswith(tuple(q.format(do=do) for q in _APPROVAL_QUESTIONS.values()))
 
 
-def render_which_one(proposals: Sequence[ActionProposal]) -> str:
-    """What the persona says to a yes or no that it cannot place, naming all that wait for one."""
-    waiting = "; ".join(_what_to_do(proposal) for proposal in proposals)
+def render_which_one(
+    waiting: Sequence[tuple[ActionProposal, str]], *, by_mail: bool = False, approvals_url: str = ""
+) -> str:
+    """What the persona says to a yes or no that it does not act on, naming all that wait for one.
+
+    Each proposal comes with the name of the persona that asked, or "" when that is this one.
+    """
+    todo = "; ".join(
+        f"{_what_to_do(proposal)} ({name} asked)" if name else _what_to_do(proposal)
+        for proposal, name in waiting
+    )
+    why = (
+        "I can't take a yes or no by email, so I haven't done anything yet."
+        if by_mail
+        else "I can't tell what your answer is about, so I haven't done anything yet."
+    )
     return (
-        "I can't tell what your answer is about, so I haven't done anything yet. "
-        f"This is waiting for a yes or no: {waiting}. Please answer on the Approvals page."
+        f"{why} This is waiting for a yes or no: {todo}. "
+        f"Please answer {_on_the_page(approvals_url)}"
     )
 
 
-def render_approval_message(kind: str, proposal: ActionProposal, *, by_mail: bool = False) -> str:
+def render_approval_message(
+    kind: str, proposal: ActionProposal, *, by_mail: bool = False, approvals_url: str = ""
+) -> str:
     """Render an approval-loop C0 line deterministically (no model) from the proposal (A6 T-seam).
 
     ``kind`` ∈ {ask, reconfirm, clarify, remind, expired}. Honest + glanceable: it names what the
@@ -355,18 +381,24 @@ def render_approval_message(kind: str, proposal: ActionProposal, *, by_mail: boo
     tell me what to change" is interface language arriving in a conversation. And ``expired``
     stopped being a dead end: it reported the closed door and offered nothing, which is the
     one shape the failure-account rule already forbids everywhere else.
+
+    By email nothing is approved (R9-405): an answer to an older mail of the thread looks the same
+    as one to the question. So there the question sends the person to the Approvals page.
     """
     do = _what_to_do(proposal)
     if kind == "expired":
         return f"The request to {do} expired, so I didn't do it. Ask me again whenever you like."
-    elsewhere = _BY_MAIL if by_mail else _ELSEWHERE
     how_to_answer = {
-        "ask": f". Yes to go ahead, no to skip it, or tell me what to change. {elsewhere}",
-        "reconfirm": f". Yes to go ahead, or no to leave it. {elsewhere}",
-        "clarify": f"? Yes or no is enough. {elsewhere}",
-        "remind": f". Yes or no whenever you can. {elsewhere}",
+        "ask": f". Yes to go ahead, no to skip it, or tell me what to change. {_ELSEWHERE}",
+        "reconfirm": f". Yes to go ahead, or no to leave it. {_ELSEWHERE}",
+        "clarify": f"? Yes or no is enough. {_ELSEWHERE}",
+        "remind": f". Yes or no whenever you can. {_ELSEWHERE}",
     }
     kind = kind if kind in how_to_answer else "ask"
+    if by_mail:
+        end = "?" if kind == "clarify" else "."
+        answer = f"{end} I can't take a yes or no by email. Please answer "
+        return _APPROVAL_QUESTIONS[kind].format(do=do) + answer + _on_the_page(approvals_url)
     return _APPROVAL_QUESTIONS[kind].format(do=do) + how_to_answer[kind]
 
 
@@ -391,12 +423,14 @@ class OriginatorApprovalNotifier:
         edition: Edition,
         tasks: TaskStore,
         channels: ChannelDeliverers | None = None,
+        approvals_url: str = "",
     ) -> None:
         self._engine = rls_engine
         self._episodic = episodic
         self._edition = edition
         self._tasks = tasks
         self._channels = channels
+        self._approvals_url = approvals_url
 
     async def ask(self, proposal: ActionProposal) -> None:
         await self._post("ask", proposal)
@@ -427,18 +461,34 @@ class OriginatorApprovalNotifier:
         by_mail = conversation_id is not None and is_mail_conversation(
             self._engine, conversation_id
         )
-        await _originate_on_conversation(
+        question_id = ""
+
+        def _remember(conn: Connection, conversation_id: str, message_id: str) -> None:
+            nonlocal question_id
+            remember_asked_in(proposal, conn, conversation_id, message_id)
+            question_id = message_id
+
+        sent = await _originate_on_conversation(
             engine=self._engine,
             episodic=self._episodic,
             edition=self._edition,
             persona=tag,
             owner_id=proposal.owner_id,
-            content=render_approval_message(kind, proposal, by_mail=by_mail),
+            content=render_approval_message(
+                kind, proposal, by_mail=by_mail, approvals_url=self._approvals_url
+            ),
             conversation_id=conversation_id or "",
             now=datetime.now(UTC),
             channels=self._channels,
-            on_saved=partial(remember_asked_in, proposal.proposal_id),
+            on_saved=_remember,
         )
+        # Only a chat app that has taken the message. The web tells by itself what it shows, and
+        # by mail nothing is approved.
+        if sent.outcome is DeliveryOutcome.DELIVERED and sent.channel not in (
+            HOME_CHANNEL,
+            MAIL_CHANNEL,
+        ):
+            approvals.mark_delivered(proposal.owner_id, question_id, now=datetime.now(UTC))
 
 
 class OriginatorUpdateSender:

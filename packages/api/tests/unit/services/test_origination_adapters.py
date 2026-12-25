@@ -10,6 +10,7 @@ persistence is proven end-to-end on the real stack in the live composition test.
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import pytest
 from persona.approvals import ActionProposal
@@ -24,8 +25,11 @@ from persona_api.approvals.failure import (
 from persona_api.services.origination_adapters import (
     ScheduleCreatorAdapter,
     TaskCreatorAdapter,
+    approvals_page_url,
+    reads_like_question,
     render_approval_message,
     render_failure_account,
+    render_which_one,
 )
 from sqlalchemy.exc import IntegrityError
 
@@ -204,14 +208,37 @@ def test_every_approval_line_says_how_to_answer_it() -> None:
         )
 
 
-def test_a_question_by_mail_says_that_the_yes_must_stand_alone() -> None:
-    """A mail program puts a signature under it, and then the yes is asked again (R9-405)."""
+_PAGE = "https://app.example.com/activity/approvals"
+
+
+def test_a_question_by_mail_sends_the_person_to_the_approvals_page() -> None:
+    """By mail nothing is approved (R9-405), so the question does not invite a yes there."""
     proposal = _proposal()
     for kind in ("ask", "reconfirm", "clarify", "remind"):
-        line = render_approval_message(kind, proposal, by_mail=True)
-        assert "write only yes or no, with no signature under it" in line
-        assert "Approvals page" in line
-        assert "signature" not in render_approval_message(kind, proposal)
+        line = render_approval_message(kind, proposal, by_mail=True, approvals_url=_PAGE)
+        assert "I can't take a yes or no by email" in line
+        assert line.endswith(f"on the Approvals page: {_PAGE}")
+        assert "Yes to go ahead" not in line
+        assert reads_like_question(line, proposal)
+        assert "email. Please" not in render_approval_message(kind, proposal)
+    without = render_approval_message("ask", proposal, by_mail=True)
+    assert without.endswith("on the Approvals page.")
+
+
+def test_an_answer_nobody_can_place_names_whose_question_waits() -> None:
+    proposal = _proposal()
+    assert "(Kai asked)" in render_which_one([(proposal, "Kai")])
+    assert "asked)" not in render_which_one([(proposal, "")])
+    assert _PAGE in render_which_one([(proposal, "")], by_mail=True, approvals_url=_PAGE)
+
+
+@pytest.mark.parametrize(
+    ("web", "page"),
+    [("https://app.example.com/", _PAGE), ("", ""), (" https://app.example.com", _PAGE)],
+)
+def test_the_address_of_the_approvals_page(web: str, page: str) -> None:
+    config = SimpleNamespace(mcp_oauth_redirect_base_url=web)
+    assert approvals_page_url(config) == page  # type: ignore[arg-type]
 
 
 @pytest.mark.asyncio

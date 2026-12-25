@@ -458,15 +458,24 @@ Per-spec entries are added by the close-out phase of each spec.
   questions could refuse it; ordinary messages now leave the approval open. The question must be
   the last thing you were shown in that chat. When more than one approval is open, in any chat,
   a yes or no in a chat does nothing: the persona names them, and you answer on the Approvals
-  page. The persona's "Just to be sure" now shows at once instead of after a reload, and on
-  SQLite the answer to it no longer fails. A client of the API sends `last_message_id` with a
-  message, the last message of the persona it shows; without it a yes is asked again.
+  page. In a chat app the question must also have been delivered before your yes. By email
+  nothing is approved: the mail links to the Approvals page. The persona's "Just to be sure" now
+  shows at once instead of after a reload, and on SQLite the answer to it no longer fails. A
+  client of the API sends `last_message_id` with a message, the last message of the persona it
+  shows; without it a yes is asked again.
+- **A yes runs the action you saw, not one that was edited meanwhile (R9-405).** With the
+  Approvals page open in two tabs, a yes in one could run what the other had just changed. Now
+  nothing runs, and you see the new version and decide again. In the API an approval has a
+  `version`; send it back with the decision once the action has been edited.
+- **The reminder for a waiting approval reaches your chat app (R9-406).** After a day it was
+  saved in the chat on the web, but never sent to Telegram or another connected app.
 - **You can answer an approval in the chat it was asked in (R9-406).** A task from the calendar
   or the New task dialog asks in a new chat, and a yes there did nothing. It now counts, also
   after a reminder. A yes or no works in Telegram and the other connected chat apps too, and
   every question names the Approvals page as the other place to answer. When the action fails,
-  the reply in a chat app says so. Migration `074_approval_asked_in` adds two empty
-  columns. A self-hosted SQLite database adds them by itself.
+  the reply in a chat app says so. Migration `074_approval_asked_in` adds four columns. A
+  self-hosted SQLite database adds them by itself. The link in a mail uses the web address in
+  `PERSONA_MCP_OAUTH_REDIRECT_BASE_URL`; without it the mail names the page.
 - **A persona no longer denies a booking it just made (R9-407).** After putting something on
   your calendar it could add "I haven't actually created a schedule just now" to the same
   message. That correction now appears only when nothing was booked. In Norwegian it also no

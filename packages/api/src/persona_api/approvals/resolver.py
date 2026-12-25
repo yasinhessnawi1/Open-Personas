@@ -73,6 +73,7 @@ if TYPE_CHECKING:
     from persona_api.tasks.store import CheckpointStore, TaskStore
 
 __all__ = [
+    "ACTION_CHANGED",
     "ActionExecutor",
     "ApprovalNotifier",
     "ApprovalResolver",
@@ -97,6 +98,9 @@ class InboxDecision(StrEnum):
 
 
 _log = get_logger("api.approvals.resolver")
+
+#: The note when the action was edited after the person saw it: nothing ran, they must look again.
+ACTION_CHANGED = "changed"
 
 
 @dataclass(frozen=True)
@@ -219,9 +223,19 @@ class ApprovalResolver:
         )
 
     async def resolve(
-        self, owner_id: str, proposal_id: str, reply: str, channel: str, *, now: datetime
+        self,
+        owner_id: str,
+        proposal_id: str,
+        reply: str,
+        channel: str,
+        *,
+        now: datetime,
+        version: int | None = None,
     ) -> ResolutionOutcome:
         """Resolve a natural-language reply against the pending proposal (the chat twin).
+
+        ``version`` is the payload version the answered question asked about. When the action has
+        been edited since, nothing runs and the person is asked about the new one.
 
         Idempotent; the floor is never bypassed. The model interpretation is the ONLY difference
         from the inbox path — both converge on :meth:`_apply_resolved` (same floor, CAS, record).
@@ -233,10 +247,16 @@ class ApprovalResolver:
                 "resolve no-op (not pending)", proposal_id=proposal_id, status=proposal.status
             )
             return ResolutionOutcome(outcome=None, note="not_pending")
-        raw = await self._interpreter.interpret(reply, proposal)
-        return await self._apply_resolved(
-            owner_id, proposal, raw, verbatim_reply=reply, channel=channel, now=now
-        )
+        if version in (None, proposal.version):
+            raw = await self._interpreter.interpret(reply, proposal)
+            outcome = await self._apply_resolved(
+                owner_id, proposal, raw, verbatim_reply=reply, channel=channel, now=now
+            )
+        else:
+            outcome = ResolutionOutcome(outcome=None, note=ACTION_CHANGED)
+        if outcome.note == ACTION_CHANGED:
+            await self._notifier.reconfirm(self._approvals.get_proposal(owner_id, proposal_id))
+        return outcome
 
     async def resolve_structured(
         self,
@@ -248,6 +268,7 @@ class ApprovalResolver:
         verbatim_reply: str,
         channel: str,
         now: datetime,
+        version: int | None = None,
     ) -> ResolutionOutcome:
         """Resolve an explicit, structured decision from the A6 inbox (the twin of :meth:`resolve`).
 
@@ -258,6 +279,9 @@ class ApprovalResolver:
         pre-check + the ``transition_proposal`` CAS): a concurrent chat+inbox double-resolve has one
         winner; the loser is a clean ``not_pending`` no-op (the surface reflects 'already handled'
         from the durable record).
+
+        ``version`` is the payload version the card showed. An approve or an edit of an older one is
+        refused (``changed``); a denial runs nothing, so it counts for any version.
         """
         proposal = self._approvals.get_proposal(owner_id, proposal_id)
         if proposal.status is not ProposalStatus.PENDING:
@@ -267,6 +291,8 @@ class ApprovalResolver:
                 status=proposal.status,
             )
             return ResolutionOutcome(outcome=None, note="not_pending")
+        if decision is not InboxDecision.DENY and version not in (None, proposal.version):
+            return ResolutionOutcome(outcome=None, note=ACTION_CHANGED)
         raw = _raw_from_decision(decision, edited_arguments)
         return await self._apply_resolved(
             owner_id, proposal, raw, verbatim_reply=verbatim_reply, channel=channel, now=now
@@ -380,8 +406,12 @@ class ApprovalResolver:
             expected=ProposalStatus.PENDING,
             new=decided,
             now=now,
+            version=proposal.version,
         )
         if approved is None:
+            current = self._approvals.get_proposal(owner_id, proposal.proposal_id)
+            if current.status is ProposalStatus.PENDING:  # edited between the read and here
+                return ResolutionOutcome(outcome=None, note=ACTION_CHANGED)
             # Lost the CAS race (a concurrent/duplicated approve already won) — do NOT execute.
             _log.info("execute skipped (lost approve CAS)", proposal_id=proposal.proposal_id)
             return ResolutionOutcome(outcome=DecisionType.APPROVE, executed=False, note="race_lost")

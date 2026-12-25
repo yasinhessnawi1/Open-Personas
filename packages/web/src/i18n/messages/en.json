@@ -568,6 +568,7 @@
       "approvedWithEdits": "Approved with your edits.",
       "denied": "Denied.",
       "reconfirm": "Updated. Please confirm the change again.",
+      "changed": "This was changed after you opened it, so nothing was done. Check the new version and decide again.",
       "alreadyHandled": "Already handled.",
       "resolvedGeneric": "Done.",
       "expiredReflection": "This expired before it was answered."

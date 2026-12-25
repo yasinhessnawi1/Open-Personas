@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import pytest
@@ -21,6 +21,7 @@ from persona_connectors.domain.conversation_model import ForegroundRef, Foregrou
 from persona_connectors.domain.flow import (
     FlowCommands,
     FlowTransport,
+    QuestionReply,
     SharedInboundFlow,
     TurnRequest,
 )
@@ -448,3 +449,70 @@ async def test_turn_cancelled_error_propagates_not_swallowed() -> None:
         await flow.handle_text(_inbound("Kai, hello"), transport=transport)
     assert transport.system == []
     assert transport.persona == []
+
+
+# --- a question that asks for a yes: when was it delivered, and when did the reply come ---
+
+
+class _Taking(_FakeTransport):
+    """A platform that says what became of the message."""
+
+    def __init__(self, outcome: DeliveryOutcome | None) -> None:
+        super().__init__()
+        self._outcome = outcome
+
+    async def send_persona(self, outbound: NormalisedOutbound) -> DeliveryResult | None:
+        await super().send_persona(outbound)
+        return DeliveryResult(outcome=self._outcome) if self._outcome is not None else None
+
+
+@pytest.mark.parametrize(
+    ("outcome", "noted"),
+    [
+        (DeliveryOutcome.DELIVERED, 1),
+        (DeliveryOutcome.PENDING, 0),
+        (DeliveryOutcome.FAILED, 0),
+        (None, 0),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_question_is_noted_only_when_the_platform_has_taken_it(
+    outcome: DeliveryOutcome | None, noted: int
+) -> None:
+    sent: list[int] = []
+    question = QuestionReply("Should I?", lambda: sent.append(len(transport.persona)))
+    flow, _transport, _store, _turn = _flow(turn=_TurnRunner(reply=question))
+    transport = _Taking(outcome)
+
+    await flow.handle_text(_inbound("Kai, hello"), transport=transport)
+
+    assert [o.text for o in transport.persona] == ["Should I?"]
+    assert sent == [1] * noted  # after the send, never before
+
+
+@pytest.mark.asyncio
+async def test_no_apology_when_only_the_note_fails() -> None:
+    def _fails() -> None:
+        raise RuntimeError("the database is away")
+
+    flow, _transport, _store, _turn = _flow(turn=_TurnRunner(reply=QuestionReply("?", _fails)))
+    transport = _Taking(DeliveryOutcome.DELIVERED)
+
+    await flow.handle_text(_inbound("Kai, hello"), transport=transport)
+
+    assert transport.system == []
+
+
+@pytest.mark.asyncio
+async def test_a_reply_is_as_old_as_the_earlier_of_the_two_clocks_says() -> None:
+    flow, transport, _store, turn = _flow()
+    waited = _inbound("Kai, yes")
+    ahead = waited.model_copy(update={"received_at": datetime.now(UTC) + timedelta(hours=1)})
+
+    await flow.handle_text(waited, transport=transport)
+    await flow.handle_text(ahead, transport=transport)
+
+    first, second = (request.received_at for request in turn.requests)
+    assert first == _NOW  # it waited at the platform; it was written then
+    assert second is not None
+    assert second <= datetime.now(UTC)  # the platform's clock is an hour ahead

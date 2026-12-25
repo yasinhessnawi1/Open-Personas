@@ -34,6 +34,7 @@ const APPROVAL: ApprovalOut = {
   expires_at: new Date(Date.now() + 2 * 86_400_000).toISOString(),
   status: "pending",
   edited: false,
+  version: 1,
 };
 
 function renderCard(

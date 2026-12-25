@@ -45,20 +45,23 @@ def test_the_columns_are_added(clean_url: str) -> None:
 
     command.downgrade(config, "-1")
     assert _delete_rule(clean_url) is None
-    assert not _has_message_id(clean_url)
+    assert not _new_columns(clean_url)
     command.upgrade(config, _REVISION)
 
     assert _delete_rule(clean_url) == "n"  # ON DELETE SET NULL
-    assert _has_message_id(clean_url)
+    assert _new_columns(clean_url) == _NEW
 
 
-def _has_message_id(url: str) -> bool:
+_NEW = {"asked_in_message_id", "asked_in_delivered_at", "payload_version"}
+
+
+def _new_columns(url: str) -> set[str]:
     engine = create_engine(url, connect_args={"connect_timeout": 5})
     try:
         columns = inspect(engine).get_columns("approval_proposals")
     finally:
         engine.dispose()
-    return "asked_in_message_id" in {column["name"] for column in columns}
+    return _NEW & {column["name"] for column in columns}
 
 
 def _delete_rule(url: str) -> str | None:

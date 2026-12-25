@@ -78,7 +78,7 @@ def _seed_pending(su: Engine, app_engine: Engine) -> str:
     )
     question_id = _persona_says(su, render_approval_message("ask", proposal))
     with rls_connection(app_engine, "u") as conn:
-        remember_asked_in("pid", conn, "c", question_id)
+        remember_asked_in(proposal, conn, "c", question_id)
     return question_id
 
 
@@ -107,6 +107,7 @@ class _StubService:
         channel: str,
         *,
         now: datetime,  # noqa: ARG002
+        version: int,  # noqa: ARG002
     ) -> ResolutionOutcome:
         self.calls.append((owner_id, proposal_id, reply, channel))
         return ResolutionOutcome(outcome=DecisionType.APPROVE, executed=True, resumed=True)
@@ -119,6 +120,7 @@ def _request(rls_engine: Engine, service: _StubService) -> SimpleNamespace:
         rls_engine=rls_engine,
         build_approval_resolver=lambda: service,
         chat_turn_sink=MessagesTurnSink(rls_engine),
+        config=SimpleNamespace(mcp_oauth_redirect_base_url=""),
     )
     return SimpleNamespace(app=SimpleNamespace(state=state))
 

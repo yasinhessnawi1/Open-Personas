@@ -2015,6 +2015,10 @@ approval_proposals = Table(
     # questions can read the same, so that is told by this id and never by the text. No foreign
     # key: the id of a deleted message is nobody's newest message.
     Column("asked_in_message_id", Text, nullable=True),
+    # When a chat app had taken that message, by our clock. NULL: not sent there, or not known.
+    Column("asked_in_delivered_at", DateTime(timezone=True), nullable=True),
+    # Counts the edits of the payload. A yes to one version never runs another.
+    Column("payload_version", Integer, nullable=False, server_default=text("1")),
     CheckConstraint(
         "status IN ('pending','approved','denied','modified','expired','consumed')",
         name="approval_proposals_status_valid",

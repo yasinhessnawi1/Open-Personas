@@ -6,7 +6,7 @@
  * the tab that showed it. These tests load the component cold, with only what the server would
  * hand it, and ask what it says.
  */
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { NextIntlClientProvider } from "next-intl";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -44,6 +44,7 @@ function approval(over: Partial<ApprovalOut> = {}): ApprovalOut {
     expires_at: new Date(Date.now() + 2 * 86_400_000).toISOString(),
     status: "pending",
     edited: false,
+    version: 1,
     ...over,
   };
 }
@@ -60,6 +61,8 @@ describe("ApprovalsInbox", () => {
   beforeEach(() => {
     api.fetchApprovals.mockReset();
     api.fetchHandledApprovals.mockReset();
+    api.decideApproval.mockReset();
+    api.getApproval.mockReset();
   });
 
   it("shows what the record says about an edited approval on a fresh load", async () => {
@@ -90,6 +93,42 @@ describe("ApprovalsInbox", () => {
       ).toHaveLength(1),
     );
     expect(screen.queryByText("Recently handled")).toBeNull();
+  });
+
+  it("shows the new version when the action was edited in another tab (R9-405)", async () => {
+    api.fetchApprovals.mockResolvedValue([approval()]);
+    api.fetchHandledApprovals.mockResolvedValue([]);
+    api.decideApproval.mockResolvedValue({
+      outcome: null,
+      executed: false,
+      note: "changed",
+      status: "pending",
+    });
+    api.getApproval.mockResolvedValue(
+      approval({ arguments: { to: "eve@example.com" }, version: 2 }),
+    );
+
+    renderInbox();
+    fireEvent.click(await screen.findByText("Review the request"));
+    fireEvent.click(screen.getByText("Approve"));
+
+    await waitFor(() =>
+      expect(screen.getByText("eve@example.com")).toBeTruthy(),
+    );
+    expect(screen.getByText(/nothing was done/)).toBeTruthy();
+    expect(api.decideApproval.mock.calls[0][2]).toEqual({
+      decision: "approve",
+      version: 1,
+    });
+
+    // The card is still open, and a second yes is about the version it shows now.
+    fireEvent.click(screen.getByText("Approve"));
+    await waitFor(() =>
+      expect(api.decideApproval.mock.calls[1]?.[2]).toEqual({
+        decision: "approve",
+        version: 2,
+      }),
+    );
   });
 
   it("says nothing about a history that is empty", async () => {

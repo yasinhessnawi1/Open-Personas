@@ -318,6 +318,7 @@ class _Approvals:
         expected: ProposalStatus | frozenset[ProposalStatus],
         new: ProposalStatus,
         now: datetime,  # noqa: ARG002
+        version: int | None = None,  # noqa: ARG002
     ) -> ActionProposal | None:
         allowed = expected if isinstance(expected, frozenset) else frozenset({expected})
         if self.proposal.status not in allowed:
