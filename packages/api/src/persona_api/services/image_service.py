@@ -608,15 +608,16 @@ def _upright(img: Image.Image) -> Image.Image:
     values, and it follows XMP data, which browsers do not. A moving picture is left alone, since
     turning keeps one frame. A phone photo with a second picture in it (MPO) does not move.
     """
-    if getattr(img, "is_animated", False) and img.format != "MPO":
-        return img
     exif = Image.Exif()
     try:
         exif.load(img.info.get("exif") or b"")
         turn = _TURNS.get(exif.get(ExifTags.Base.Orientation, 1))
     except _PILLOW_ERRORS:
         return img
-    return img if turn is None else img.transpose(turn)
+    # `is_animated` reads on to the next picture, which may be damaged: ask only when it matters.
+    if turn is None or (img.format != "MPO" and getattr(img, "is_animated", False)):
+        return img
+    return img.transpose(turn)
 
 
 def _clean_picture(

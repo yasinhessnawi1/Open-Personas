@@ -641,6 +641,22 @@ class TestOnlyThePictureIsStored:
         repeats = gif.index(b"\x21\xff")
         assert _clean_picture(gif[:repeats] + b"\0" + gif[repeats:], "image/gif") == gif
 
+    def test_a_moving_picture_damaged_after_its_first_frame_is_stored(self) -> None:
+        frames = [Image.effect_noise((40, 40), 90), Image.effect_noise((40, 40), 60)]
+        whole = _saved(frames[0], "GIF", save_all=True, append_images=frames[1:], duration=100)
+        second = whole.index(b"\x21\xf9", whole.index(b"\x21\xf9") + 2)
+        with Image.open(BytesIO(_clean_picture(whole[: second + 12], "image/gif"))) as img:
+            assert img.size == (40, 40)
+
+    def test_a_png_with_text_in_its_first_part_can_still_be_opened(self) -> None:
+        png = _saved(Image.new("RGB", (40, 30), "red"), "PNG")
+        head = png[12:29] + b"at home"
+        longer = struct.pack(">I", 20) + head + struct.pack(">I", zlib.crc32(head))
+        stored = _clean_picture(png[:8] + longer + png[33:], "image/png")
+        assert b"at home" not in stored
+        with Image.open(BytesIO(stored)) as img:
+            assert img.size == (40, 30)
+
     def test_text_behind_a_known_start_is_left_out(self) -> None:
         red = Image.new("RGB", (40, 30), "red")
         jpeg = _saved(red, "JPEG")

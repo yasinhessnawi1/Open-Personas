@@ -76,6 +76,9 @@ def _png(data: bytes) -> list[bytes]:
         end = at + 12 + length
         if end > len(data):
             raise IndexError
+        if name == b"IHDR" and length != _PNG_FIXED_PARTS[name]:
+            msg = "the first part of the PNG has the wrong length"
+            raise ValueError(msg)
         if name in _PNG_PARTS or _PNG_FIXED_PARTS.get(name) == length:
             kept.append(data[at:end])
         if name == b"IEND":
