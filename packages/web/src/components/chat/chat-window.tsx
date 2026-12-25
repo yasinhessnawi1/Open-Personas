@@ -178,7 +178,7 @@ export function ChatWindow({
   useMeEvent("message.delivered", onMessageDelivered);
   useMeEvent("resync", onResync);
   // R9-432: what is typed survives a page that loads anew.
-  const [input, setInput] = useDraft(conversationId, messages);
+  const [input, setInput] = useDraft(conversationId);
   const [sendError, setSendError] = useState<ApiError | null>(null);
   // Spec 35: documents attached for the NEXT message (so they ride that turn's
   // bubble as chips). Distinct from `documents` (the conversation's full doc

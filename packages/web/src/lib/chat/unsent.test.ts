@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { ChatMessageView } from "@/components/chat/message-element";
 import { ApiError } from "@/lib/api/client";
-import { stillUnsent, type Unsent, wasRefused } from "./unsent";
+import {
+  restoreWaiting,
+  stillUnsent,
+  type Unsent,
+  waitingMessages,
+  wasRefused,
+} from "./unsent";
 
 /**
  * R9-429: what a fresh copy of the saved conversation says about the messages
@@ -90,6 +96,65 @@ describe("stillUnsent", () => {
     ];
     const still = stillUnsent(shown, [question("s1", "Oslo"), reply("s2")]);
     expect(still.map((m) => m.unsent?.edits)).toEqual(["s1", "s1"]);
+  });
+});
+
+describe("restoreWaiting: a page that loads anew (R9-432)", () => {
+  const view = (rows: { id: string; role: string; content: string }[]) =>
+    rows as ChatMessageView[];
+  const old = view([question("s1", "ok"), reply("s2")]);
+  /** What the next page gets from this one, through the browser's storage. */
+  const keep = (shown: ChatMessageView[]) =>
+    JSON.parse(JSON.stringify(waitingMessages(shown)));
+
+  function onItsWay(id: string, content: string): ChatMessageView[] {
+    const [sent, empty] = pair(id, content);
+    return [{ ...sent, sending: true }, empty];
+  }
+
+  it("brings back a message on its way as an unsent one", () => {
+    const back = restoreWaiting(old, keep([...old, ...onItsWay("a", "hello")]));
+    expect(words(back)).toEqual(["ok", "hello"]);
+    expect(back.slice(-2).map((m) => m.unsent?.maybeSaved)).toEqual([
+      "hello",
+      "hello",
+    ]);
+  });
+
+  it("drops it when the page came with it, or once a read shows it", () => {
+    const kept = keep([...old, ...onItsWay("a", "ok")]);
+    const now = [question("s1", "ok"), reply("s2"), question("s3", "ok")];
+    expect(restoreWaiting(view(now), kept)).toEqual(now);
+    // The Back button: the page is a copy from before the message.
+    expect(stillUnsent(restoreWaiting(old, kept), now)).toEqual([]);
+  });
+
+  it("does not take an earlier message with the same words for it", () => {
+    // "ok" was answered on this page, and a second "ok" is on its way.
+    const kept = keep([...old, ...pair("a", "ok"), ...onItsWay("b", "ok")]);
+    const one = [...old, ...view([question("s3", "ok"), reply("s4")])];
+    expect(words(restoreWaiting(one, kept))).toEqual(["ok", "ok", "ok"]);
+    const both = [...one, ...view([question("s5", "ok")])];
+    expect(restoreWaiting(both, kept)).toEqual(both);
+  });
+
+  it("knows the first message of a new conversation", () => {
+    const kept = keep(onItsWay("a", "hello"));
+    expect(words(restoreWaiting([], kept))).toEqual(["hello"]);
+    const now = view([question("s1", "hello"), reply("s2")]);
+    expect(restoreWaiting(now, kept)).toEqual(now);
+  });
+
+  it("keeps a refused message with its pictures, and nothing that was answered", () => {
+    const images = [
+      { workspace_path: "uploads/a.png", media_type: "image/png" },
+    ];
+    const [refused, empty] = pair("a", "look", {});
+    const kept = keep([...pair("sent", "hi"), { ...refused, images }, empty]);
+    expect(kept).toEqual([
+      { id: "own-a", content: "look", images, unsent: {} },
+    ]);
+    expect(restoreWaiting(old, kept).at(-2)).toMatchObject({ images });
   });
 });
 

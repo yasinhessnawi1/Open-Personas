@@ -63,8 +63,9 @@ mirrors only the `persona-web`-touching surface.
 - **The Back button shows the whole conversation (R9-437)**: `useChat` reads the saved messages
   once when it opens and no turn is running. A message sent in the meantime wins.
 - **What is typed in a chat survives (R9-432)**: `useDraft` keeps the message box per
-  conversation in sessionStorage, with sent messages the server has not accepted
-  (`lib/chat/drafts.ts`). `useDebouncedSidebarRefresh` does nothing while the browser is
+  conversation in sessionStorage. `useWaitingMessages` keeps sent messages until the first
+  frame of their answer, and puts them back as unsent rows, which a reload drops when they
+  arrived (`lib/chat/drafts.ts`). `useDebouncedSidebarRefresh` does nothing while the browser is
   offline, and `MeLiveRefresh` refreshes on `online`.
 - **An answered question shows no buttons after a refresh (R9-441)**: a later message of the
   person decides (`isAnswered`), and "Enable it and retry" sends the message before the

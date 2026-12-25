@@ -163,14 +163,14 @@ describe("ConversationList — delete-conversation forget checkbox (K11-T5)", ()
   ])(
     "(%s) what was typed in it stays only when it does (R9-432)",
     async (_, answer, text) => {
-      keepDraft("conv1", { text: "half a message", waiting: [] });
+      keepDraft("conv1", "half a message");
       h.del.mockResolvedValue(answer);
       renderList();
       await openDeleteDialog();
       fireEvent.click(screen.getByRole("button", { name: "Delete" }));
       await waitFor(() => expect(h.del).toHaveBeenCalled());
       await act(async () => {});
-      expect(keptDraft("conv1")?.text ?? null).toBe(text);
+      expect(keptDraft("conv1")).toBe(text);
     },
   );
 

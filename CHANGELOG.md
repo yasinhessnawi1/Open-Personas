@@ -561,7 +561,9 @@ Per-spec entries are added by the close-out phase of each spec.
   window before the network was up made the browser load the page again, and a half-written
   message was gone. The app now waits until you are online. The text in the message box is
   kept for each conversation in this browser tab until the message is sent, you sign out or
-  you delete the conversation. Pictures and documents still have to be attached again.
+  you delete the conversation. Pictures and documents still have to be attached again. A
+  message that was on its way comes back in the chat, not in the message box, and only if it
+  did not arrive.
 - **A question you answered in a chat stays answered (R9-441).** After a refresh the buttons
   under it were back, and "Enable it and retry" then switched the tool on without asking your
   question again. The buttons are now gone once you have written on. A question that still

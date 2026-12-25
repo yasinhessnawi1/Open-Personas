@@ -161,6 +161,8 @@ export interface MessageElementView {
   streamingStatus?: string;
   /** R9-429: set on both rows of a message that could not be sent, until it is. */
   unsent?: Unsent;
+  /** R9-432: set on a question until the first frame of its answer. */
+  sending?: boolean;
   tools?: ToolEntry[];
   /** D-F2-15: ordered event log. When present, MessageElement renders interleaved. */
   events?: MessageEvent[];

@@ -14,6 +14,12 @@ export interface Unsent {
   maybeSaved?: string;
   /** The saved message these words were to replace (an edit). */
   edits?: string;
+  /**
+   * Set once the page has loaded anew (R9-432), when what is on screen no longer
+   * tells what was there before the request. The last saved message it followed,
+   * and how many messages with the same words this page had sent after that one.
+   */
+  since?: { id: string | null; same: number };
 }
 
 /** What is read of a saved message here (the API's `MessageView`). */
@@ -64,21 +70,36 @@ export function unsentQuestion(
  *
  * A request that broke off may have arrived: its words are then among the saved
  * questions that are not on screen yet, once this page's own sent questions (on
- * screen under their own ids) have taken theirs. Such a pair is dropped, so it
- * is not sent twice. If its words were changed since, it becomes an edit of the
- * message that arrived.
+ * screen under their own ids) have taken theirs. One from before the page loaded
+ * anew is looked for after the message it followed instead (`since`). A pair that
+ * arrived is dropped, so it is not sent twice. If its words were changed since, it
+ * becomes an edit of the message that arrived.
  */
 export function stillUnsent(
   shown: readonly ChatMessageView[],
   saved: readonly SavedMessage[],
 ): ChatMessageView[] {
   const onScreen = new Set(shown.map((m) => m.id));
-  const unseen = saved.filter((m) => m.role === "user" && !onScreen.has(m.id));
-  const takeSaved = (words: string, edits?: string) => {
-    const at = unseen.findIndex(
-      (m) => m.content === words && m.channel?.edited_from === edits,
-    );
-    return at === -1 ? undefined : unseen.splice(at, 1)[0].id;
+  const taken = new Set<string>();
+  const takeSaved = (
+    words: string,
+    edits?: string,
+    since?: Unsent["since"],
+  ) => {
+    const later = since
+      ? saved.slice(saved.findIndex((m) => m.id === since.id) + 1)
+      : saved.filter((m) => !onScreen.has(m.id));
+    const found = later
+      .filter(
+        (m) =>
+          m.role === "user" &&
+          m.content === words &&
+          m.channel?.edited_from === edits,
+      )
+      .slice(since?.same ?? 0)
+      .find((m) => !taken.has(m.id));
+    if (found) taken.add(found.id);
+    return found?.id;
   };
 
   const savedAs = new Map<string, string | undefined>();
@@ -95,7 +116,7 @@ export function stillUnsent(
     const arrived =
       unsent.maybeSaved === undefined
         ? undefined
-        : takeSaved(unsent.maybeSaved, edits);
+        : takeSaved(unsent.maybeSaved, edits, unsent.since);
     if (!arrived) still.set(unsent, { ...unsent, edits });
     else if (content !== unsent.maybeSaved)
       still.set(unsent, { edits: arrived });
@@ -106,19 +127,62 @@ export function stillUnsent(
   });
 }
 
+/** A question the server has not accepted, as it is kept for a page that loads anew. */
+export type WaitingMessage = Pick<
+  ChatMessageView,
+  "id" | "content" | "images" | "documents"
+> & { unsent: Unsent };
+
 /**
- * The words of the messages the server has not accepted, as far as this page
- * knows: unsent ones, and one whose answer has not begun.
+ * The questions the server has not accepted, as far as this page knows: unsent
+ * ones, and one that is on its way.
  */
-export function wordsNotAccepted(shown: readonly ChatMessageView[]): string[] {
-  return shown.flatMap((m, i) => {
-    if (m.role !== "user") return [];
-    const reply = shown[i + 1];
-    const opening =
-      isOwnId(m.id) &&
-      reply?.streaming &&
-      !reply.content &&
-      !reply.events?.length;
-    return m.unsent || opening ? [m.content] : [];
-  });
+export function waitingMessages(
+  shown: readonly ChatMessageView[],
+): WaitingMessage[] {
+  const waiting: WaitingMessage[] = [];
+  let id: string | null = null;
+  let accepted: string[] = [];
+  for (const m of shown) {
+    if (!isOwnId(m.id)) {
+      id = m.id;
+      accepted = [];
+    }
+    if (m.role !== "user") continue;
+    const unsent = m.unsent ?? (m.sending && { maybeSaved: m.content });
+    if (!unsent) {
+      accepted.push(m.content);
+      continue;
+    }
+    const words = unsent.maybeSaved;
+    waiting.push({
+      id: m.id,
+      content: m.content,
+      images: m.images,
+      documents: m.documents,
+      unsent:
+        words === undefined || unsent.since
+          ? unsent
+          : {
+              ...unsent,
+              since: { id, same: accepted.filter((w) => w === words).length },
+            },
+    });
+  }
+  return waiting;
+}
+
+/** Put kept messages back under the conversation, except those that arrived. */
+export function restoreWaiting(
+  shown: readonly ChatMessageView[],
+  kept: readonly WaitingMessage[],
+): ChatMessageView[] {
+  const onScreen = new Set(shown.map((m) => m.id));
+  const rows = kept
+    .filter((m) => !onScreen.has(m.id))
+    .flatMap((m): ChatMessageView[] => [
+      { ...m, role: "user" },
+      { id: ownId(), role: "assistant", content: "", unsent: m.unsent },
+    ]);
+  return [...shown, ...stillUnsent(rows, shown)];
 }

@@ -1,5 +1,6 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { keptWaiting } from "@/lib/chat/drafts";
 import { persistedToView } from "@/lib/chat/reduce-chat-event";
 import { isOwnId } from "@/lib/chat/unsent";
 import { type AttachedDoc, type ImageRef, useChat } from "./use-chat";
@@ -24,8 +25,9 @@ interface Row {
 
 /**
  * What becomes of a request: answered, never there, there but its answer lost,
- * its answer broken off halfway for good, failed before its first word, or
- * refused with a status.
+ * its answer broken off halfway for good, failed before its first word, begun
+ * without any text so far, still without a sign of an answer, or refused with a
+ * status.
  */
 type Fate =
   | "answered"
@@ -34,6 +36,8 @@ type Fate =
   | "broken off"
   | "broken off, still running"
   | "no word"
+  | "begun"
+  | "on its way"
   | number;
 
 /** The saved conversation, and how many turns were ever saved. */
@@ -90,7 +94,7 @@ function stream(text: string): Response {
 }
 
 /** Ask for an answer. `run` does what the server does when it takes the request. */
-function ask(what: string, run: () => string): Response {
+function ask(what: string, run: () => string): Response | Promise<Response> {
   asked.push(what);
   const fate = fates.shift() ?? "answered";
   if (typeof fate === "number") return json({ error: "refused" }, fate);
@@ -104,6 +108,14 @@ function ask(what: string, run: () => string): Response {
   }
   const answer = run();
   if (fate === "answer lost") throw new TypeError("Failed to fetch");
+  if (fate === "on its way") return new Promise<Response>(() => {});
+  if (fate === "begun") {
+    const frame = new TextEncoder().encode("event: thinking\ndata: {}\n\n");
+    return new Response(
+      new ReadableStream({ start: (c) => c.enqueue(frame) }),
+      { headers: { "Content-Type": "text/event-stream" } },
+    );
+  }
   if (fate !== "answered") {
     if (fate === "broken off")
       saved = saved.map((m, i) =>
@@ -209,9 +221,9 @@ afterEach(() => {
 });
 
 /** Open the conversation as the page does, and wait until it is at rest. */
-async function openChat() {
-  const initial = saved.map((m) => persistedToView(m));
-  const { result } = renderHook(() => useChat("conv_1", initial, "p"));
+async function openChat(copy = saved) {
+  const initial = copy.map((m) => persistedToView(m));
+  const { result, unmount } = renderHook(() => useChat("conv_1", initial, "p"));
   await act(async () => {});
   const last = () => {
     const [question, reply] = result.current.messages.slice(-2);
@@ -219,6 +231,7 @@ async function openChat() {
   };
   return {
     chat: result,
+    leave: unmount,
     /** The words on screen, in order. */
     words: () => result.current.messages.map((m) => m.content),
     /** The last question and its answer. */
@@ -445,6 +458,57 @@ describe("useChat: a message that arrived although its answer was lost", () => {
     await retry();
     expect(asked).toEqual(["send typed"]);
     expect(words()).toEqual([...FIRST, "typed", "answer to typed"]);
+  });
+});
+
+describe("useChat: a page that loads anew while a message is on its way (R9-432)", () => {
+  /** Send "typed", and leave before there is any sign of an answer. */
+  async function sendAndLeave() {
+    const before = saved;
+    const { chat, leave } = await openChat();
+    fates = ["on its way"];
+    await act(async () => {
+      void chat.current.send("typed");
+    });
+    leave();
+    return before;
+  }
+
+  it.each(["an old copy", "a new copy"])(
+    "shows a message that arrived once, on %s of the page",
+    async (copy) => {
+      const before = await sendAndLeave();
+      const page = await openChat(copy === "an old copy" ? before : saved);
+      await waitFor(() =>
+        expect(page.words()).toEqual([...FIRST, "typed", "answer to typed"]),
+      );
+      expect(page.chat.current.messages.some((m) => m.unsent)).toBe(false);
+      expect(asked).toEqual(["send typed"]);
+    },
+  );
+
+  it("asks the server before it sends one again that was not there yet", async () => {
+    const before = await sendAndLeave();
+    const later = saved;
+    saved = before;
+    const { words, last, retry } = await openChat();
+    expect(words()).toEqual([...FIRST, "typed", ""]);
+    expect(last().question.unsent).toBeTruthy();
+
+    saved = later;
+    await retry();
+    expect(asked).toEqual(["send typed"]);
+    expect(words()).toEqual([...FIRST, "typed", "answer to typed"]);
+  });
+
+  it("counts any first frame of the answer as accepted", async () => {
+    const { chat } = await openChat();
+    fates = ["begun"];
+    await act(async () => {
+      void chat.current.send("typed");
+    });
+    await waitFor(() => expect(keptWaiting("conv_1")).toEqual([]));
+    expect(chat.current.streaming).toBe(true);
   });
 });
 

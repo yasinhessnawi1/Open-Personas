@@ -42,7 +42,7 @@ describe("useAccount (cloud) sign out", () => {
   });
 
   it("forgets what was typed in a chat and not sent (R9-432)", () => {
-    keepDraft("c1", { text: "a diary", waiting: [] });
+    keepDraft("c1", "a diary");
     // Before the session ends: signing out may leave the page at once.
     clerkSignOut.mockImplementation(() => expect(keptDraft("c1")).toBeNull());
     const { result } = renderHook(() => useAccount());

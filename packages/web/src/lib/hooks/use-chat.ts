@@ -24,6 +24,7 @@ import { consumeSSE, type RawSSEEvent } from "@/lib/sse";
 import type { ProactiveProposal } from "@/lib/sse-types";
 import { parseChatEvent } from "@/lib/sse-types";
 import { useActiveWork } from "@/lib/work/active-work-context";
+import { useWaitingMessages } from "./use-waiting-messages";
 
 const API = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 const TEMPLATE = process.env.NEXT_PUBLIC_CLERK_JWT_TEMPLATE;
@@ -157,6 +158,8 @@ export function useChat(
     },
     [],
   );
+  // Before the mount effect below, so its reload sees what this puts back.
+  useWaitingMessages(conversationId, messages, setMessages);
   const [streaming, setStreaming] = useState(false);
   // Cleared when the next turn starts.
   const [failure, setFailure] = useState<Failure | null>(null);
@@ -308,6 +311,7 @@ export function useChat(
           content,
           images: attachedImages.length > 0 ? attachedImages : undefined,
           documents: attachedDocs.length > 0 ? attachedDocs : undefined,
+          sending: true,
         },
         {
           id: asstId,
@@ -325,6 +329,12 @@ export function useChat(
 
       // Whether the stream delivered a frame, so the turn exists server side.
       let opened = false;
+      const accepted = () =>
+        setMessages((m) =>
+          m.map((msg) =>
+            msg.id === userId ? { ...msg, sending: undefined } : msg,
+          ),
+        );
       try {
         const jwt = await token();
         // F3 (T06) — store-by-reference: omit `images` entirely (NOT `[]`) when
@@ -346,6 +356,7 @@ export function useChat(
             signal: ctrl.signal,
           },
         )) {
+          if (!opened) accepted();
           opened = true;
           const frame = applyTurnFrame(raw, patch);
           if (frame) {
@@ -353,6 +364,7 @@ export function useChat(
             break;
           }
         }
+        if (!opened) accepted();
         patch((a) => ({ ...a, streaming: false, working: false }));
         end(ctrl);
       } catch (e) {
@@ -369,7 +381,9 @@ export function useChat(
           const unsent: Unsent = wasRefused(e) ? {} : { maybeSaved: content };
           setMessages((m) =>
             m.map((msg) =>
-              msg.id === userId || msg.id === asstId ? { ...msg, unsent } : msg,
+              msg.id === userId || msg.id === asstId
+                ? { ...msg, unsent, sending: undefined }
+                : msg,
             ),
           );
         }

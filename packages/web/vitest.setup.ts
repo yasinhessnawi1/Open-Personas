@@ -9,6 +9,12 @@ import { afterEach, vi } from "vitest";
 // first test that uses screen-by-label queries, which surfaced the gap.
 afterEach(cleanup);
 
+// A chat keeps what is not sent yet in sessionStorage (R9-432), and the next test
+// must not get it back.
+afterEach(() => {
+  if (typeof window !== "undefined") window.sessionStorage.clear();
+});
+
 // F2 T23: jsdom doesn't ship window.matchMedia. next-themes (D-09-10) and
 // sonner (D-F2-10) both query it for prefers-color-scheme / prefers-reduced-
 // motion detection. Stub a no-op MediaQueryList so consumers can call
