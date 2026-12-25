@@ -147,6 +147,9 @@ class ChromaBackend:
         the check and that call run under the lock. The new chunks are embedded before it is
         taken, so a slow embedder never holds off a forget, and a superseded version is written
         back with the vector already stored for it rather than embedded again.
+
+        Chroma takes a limited number of rows in one call (5,461 is common). Only the chunks of
+        a long document are more, and they have no links: those go in several calls.
         """
         if not chunks and not supersedes:
             return
@@ -168,12 +171,15 @@ class ChromaBackend:
             collection = self._collection(persona_id, store_kind)
             linked = batch[: len(batch) - len(chunks)]
             embeddings = [*self._stored_vectors(collection, linked), *fresh]
-            collection.upsert(
-                ids=[c.id for c in batch],
-                documents=[c.text for c in batch],
-                embeddings=embeddings,
-                metadatas=[_chunk_to_metadata(c) for c in batch],
-            )
+            size = self._client.get_max_batch_size()
+            for start in range(0, len(batch), size):
+                part = slice(start, start + size)
+                collection.upsert(
+                    ids=[c.id for c in batch[part]],
+                    documents=[c.text for c in batch[part]],
+                    embeddings=embeddings[part],
+                    metadatas=[_chunk_to_metadata(c) for c in batch[part]],
+                )
 
     @staticmethod
     def _stored_vectors(collection: Any, rows: list[PersonaChunk]) -> list[list[float]]:  # noqa: ANN401 - Chroma's API
