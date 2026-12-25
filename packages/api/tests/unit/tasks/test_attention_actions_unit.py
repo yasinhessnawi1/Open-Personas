@@ -350,6 +350,18 @@ class _NoQueueResume:
         self.resumed: list[str] = []
         self.triggers: list[object] = []
 
+    def bring_forward(self, **_: object) -> bool:
+        return False
+
+    def mark_asked_for(self, **_: object) -> int:
+        return 0
+
+    def retire_queued(self, **_: object) -> int:
+        return 0
+
+    def count_live_attempts(self, **_: object) -> int:
+        return 0
+
     def count_spent_attempts(self, **_: object) -> int:
         return 0
 
