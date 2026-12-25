@@ -65,9 +65,11 @@ Per-spec entries are added by the close-out phase of each spec.
   no. Each person gets their own copy that follows yours and recalls only what that person told
   it. A change you make arrives with their next message, and what you take out leaves the copy
   of someone who does not write within a day. They talk to it in Claude, through the connector.
-  You see their name and the day they joined, never their chats or memories. Remove
-  someone, stop sharing or delete the persona and it ends with their next message; what they
-  told it stays theirs to read and delete under Personas, Shared with you. In the connector,
+  You see their name and the day they joined; Open Personas never shows you their chats or
+  memories. A page someone made in Claude is run by whoever made it, and both sides read that.
+  Remove someone, stop sharing or delete the persona and it ends with their next message; what
+  they told it stays theirs to read and delete under Personas, Shared with you, also while sharing
+  is switched off, and forgetting something everywhere on the Memory page covers it. In the connector,
   `list_personas` gives a shared persona a `share_id` too, the same for everyone who shares it.
   Off by default, hosted edition only (`PERSONA_API_SHARED_PERSONAS_ENABLED`). **With it on,**
   everyone who uses the connector must have answered the web app's question about sensitive

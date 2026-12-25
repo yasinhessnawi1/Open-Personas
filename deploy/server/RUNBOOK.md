@@ -825,6 +825,20 @@ by code from before them. Never roll the api or voice back past that version onc
 `PERSONA_API_HOLOGRAM_GENERATION_ENABLED` has been on ('Turning on made holograms', below).
 Turning the setting off stops new ones; it does not remove those already stored.
 
+**With shared personas:** once `PERSONA_API_SHARED_PERSONAS_ENABLED` has been on, do not start an
+api or voice from before migration 074 on this database. That code takes a member's copy for an
+ordinary persona of theirs: it offers chat and calls with it, with everything the person told
+their other personas. Stop the api and voice, and close every copy first, while `:current` is
+still an image that has 074:
+
+```bash
+# on the host, as deploy, in /opt/open-persona/repo/deploy/server
+bin/compose.sh run --rm -w /app/packages/api migrate alembic downgrade 073_worker_job_types
+```
+
+Then start the old api and the old voice in the same sitting: a newer one reads columns that are
+gone. Who shared with whom is lost by that; what members told their copies stays.
+
 **Losing the host:** a new instance, the block volume reattached (or a new one), steps 2 to
 6 with the newest off-site nightly backup as `--backup-dir`. A nightly backup carries
 `facts.txt`, so `restore.sh` checks the schema shape against that night's own facts.
@@ -912,7 +926,8 @@ everyone.
 
 An owner shares a persona with named people through a one-time link. Each of them uses it from
 Claude with their own account and has a copy with memories of their own. Off until
-`PERSONA_API_SHARED_PERSONAS_ENABLED=true` in `api.env`; the routes answer 404 while it is off.
+`PERSONA_API_SHARED_PERSONAS_ENABLED=true` in `api.env`; while it is off, nobody can share, join
+or talk to a shared persona, and somebody who never shared sees nothing of it.
 
 1. Turn on the Claude connector first (above): it is the only place a member can use the persona.
 2. Migrate to 074 or later, and deploy the api, the voice service and the web app of the same
@@ -930,9 +945,16 @@ someone with access to the database can read it, and a backup keeps it as long a
 A line `shared copy not checked` in the log names a membership the worker could not check. With
 sharing switched off, or no worker running, copies are not looked at.
 
+What the owner cannot see, they cannot see in Open Personas: no route returns a member's chats,
+memories, counts or last use to them. We cannot promise it for a page someone made in Claude. A
+page that calls the connector gets what its visitor types and what the persona answers, and
+whoever made the page decides what it does with that. The web app says so to both sides.
+
 To turn it off, set the flag to false and restart: members can no longer use shared personas, and
-nothing is deleted. Memberships work again when it is turned back on. To end one for good, the
-owner removes the person or stops sharing.
+nothing is deleted. Members still find theirs on the Personas page, to read and delete what they
+told it and to leave; an owner still sees who joined and can remove people and stop sharing.
+Memberships work again when it is turned back on. To end one for good, the owner removes the
+person or stops sharing.
 
 Going back below 074 closes every copy: members keep what they told it, and who shared with whom
 is lost. A copy then shows in its member's list, with its name and the role "No longer shared".
