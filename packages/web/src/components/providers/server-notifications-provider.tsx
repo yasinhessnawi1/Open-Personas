@@ -102,6 +102,8 @@ function hrefFor(kind: string, refId: string | null): string | undefined {
   if (kind === "schedule_fired") return "/schedule";
   // Both rows of this kind (a top-up that needs you, no credits left) are settled there.
   if (kind === "auto_topup") return "/settings/billing";
+  // Usage says how much it was, and has the button and the switch (R9-094).
+  if (kind === "background_limit") return "/settings#usage";
   return undefined;
 }
 

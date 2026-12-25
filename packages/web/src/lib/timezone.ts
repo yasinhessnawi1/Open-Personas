@@ -25,9 +25,17 @@ export function sameTimezone(a: string, b: string): boolean {
   return a === b || (nameHere(a) !== null && nameHere(a) === nameHere(b));
 }
 
+/** The saved zone, or `other` when none is saved or this machine cannot show it. */
+export function timezoneOr(
+  saved: string | null | undefined,
+  other: string,
+): string {
+  return saved && nameHere(saved) !== null ? saved : other;
+}
+
 /** The saved zone, or the browser's when none is saved or this browser cannot show it. */
 export function timezoneToShow(saved: string | null | undefined): string {
-  return saved && nameHere(saved) !== null ? saved : browserTimezone();
+  return timezoneOr(saved, browserTimezone());
 }
 
 /** Every zone to choose from, with `also` in the list whatever the browser calls it. */

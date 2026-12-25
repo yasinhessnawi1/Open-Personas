@@ -140,6 +140,12 @@ mirrors only the `persona-web`-touching surface.
   `GET /v1/me/usage/month` instead of the newest 50 rows of the ledger, with a line for
   what background work took. `surfaceKey` learned every reason that ended in "Other", and
   `task_leg_background` counts as background work. Self-hosted keeps the ledger view.
+- **Usage has the limit for background work (R9-094)**: `BackgroundLimitSetting` shows the
+  amount, "Continue this month" while work is paused, and the switch. It shows only what the
+  server has stored, and reads the month again when an answer got lost. Without a limit, which
+  is the default, the card is as before. The bell's rows about it link to `/settings#usage`.
+- **Usage names days in the person's own time zone (R9-094)**: it uses the zone saved in the
+  profile, and UTC when there is none.
 - **The calendar can say that a routine was skipped (R9-094)**: the new history status
   `skipped` reads "Skipped, background work was paused". The server sends it only with the
   limit for background work switched on, which is off by default.

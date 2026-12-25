@@ -80,6 +80,18 @@ vi.mock("@/components/settings/sensitive-data-consent-card", () => ({
   SensitiveDataConsentCard: () => <div data-slot="sensitive-data-card-stub" />,
 }));
 
+// R9-094: a client card with a suite of its own. The stub shows what the page hands it.
+vi.mock("@/components/settings/background-limit-setting", () => ({
+  BackgroundLimitSetting: (props: {
+    initial: { limit: number | null };
+    timezone: string;
+  }) => (
+    <div data-slot="background-limit-stub">
+      {`${props.initial.limit} in ${props.timezone}`}
+    </div>
+  ),
+}));
+
 /** A month in which nothing was spent yet. */
 const MONTH = {
   month_start: "2026-12-01T00:00:00Z",
@@ -342,6 +354,54 @@ describe("usage this month (R9-094)", () => {
     expect(surface("background")).toBe("$1.55");
     expect(usageCard()).toContain(messages.settings.colSpent);
     expect(usageCard()).not.toContain(messages.settings.colCredits);
+  });
+
+  it.each([
+    ["America/New_York", "since November 30", "on December 31"],
+    ["Asia/Tokyo", "since December 1", "on January 1"],
+    [null, "since December 1", "on January 1"],
+    ["Not/AZone", "since December 1", "on January 1"],
+  ])(
+    "names the days of the month as they are in %s",
+    async (timezone, start, end) => {
+      serve("/v1/me/profile", () => Promise.resolve({ data: { timezone } }));
+      await renderPage();
+
+      expect(usageCard()).toContain(start);
+      expect(usageCard()).toContain(end);
+    },
+  );
+
+  it("shows the month also when the time zone cannot be read", async () => {
+    serve("/v1/me/profile", () => Promise.reject(new Error("500")));
+    await renderPage();
+
+    expect(usageCard()).toContain("A new month starts on January 1.");
+  });
+
+  it("offers the limit for background work where there is one", async () => {
+    const month = { ...MONTH, limit: 1000, limit_enabled: true };
+    serve("/v1/me/usage/month", () => Promise.resolve({ data: month }));
+    await renderPage();
+
+    expect(
+      document.querySelector('[data-slot="background-limit-stub"]')
+        ?.textContent,
+    ).toBe("1000 in UTC");
+    expect(
+      document.querySelector('[data-slot="settings-usage-background"]'),
+    ).toBeNull();
+  });
+
+  it("does not speak of a limit where there is none", async () => {
+    const month = { ...MONTH, background_used: 155, limit: null };
+    serve("/v1/me/usage/month", () => Promise.resolve({ data: month }));
+    await renderPage();
+
+    expect(
+      document.querySelector('[data-slot="background-limit-stub"]'),
+    ).toBeNull();
+    expect(usageCard()).toContain("$1.55 of it went to background work");
   });
 
   it("does not speak of background work when it cost nothing", async () => {

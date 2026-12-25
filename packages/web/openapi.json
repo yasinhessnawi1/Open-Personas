@@ -1928,7 +1928,7 @@
       "get": {
         "tags": ["me"],
         "summary": "Get Month Usage",
-        "description": "What the caller spent in their current month, by source (R9-094).\n\nEvery charge since the month began counts, where ``/v1/me/usage/ledger`` returns the\nnewest rows only. Self-hosted meters nothing: the month comes back empty, without a\nquery.",
+        "description": "What the caller spent in their current month, by source (R9-094).\n\nEvery charge since the month began counts, where ``/v1/me/usage/ledger`` returns the\nnewest rows only. Self-hosted meters nothing: the month comes back empty, without a\nquery. ``limit`` and what follows it tell where the caller stands with the limit for\nbackground work, and are null where there is none.",
         "operationId": "get_month_usage_v1_me_usage_month_get",
         "responses": {
           "200": {
@@ -1937,6 +1937,46 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/MonthUsageResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/me/background-limit": {
+      "patch": {
+        "tags": ["me"],
+        "summary": "Set Background Limit",
+        "description": "Switch the caller's limit for background work, or lift it for this month (R9-094).\n\nLifting it either way also starts the work that waited for the next month. The answer is\nthe caller's month as it is stored now, the same as ``GET /v1/me/usage/month`` gives. Safe\nto repeat, from one tab or two.\n\n404 where background work has no limit: self-hosted, or not switched on by the operator.",
+        "operationId": "set_background_limit_v1_me_background_limit_patch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BackgroundLimitRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MonthUsageResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -6448,6 +6488,37 @@
         "title": "AvatarRegenerateResult",
         "description": "R11-B6 \u2014 the avatar-regeneration acknowledgement (async either way)."
       },
+      "BackgroundLimitRequest": {
+        "properties": {
+          "enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Enabled"
+          },
+          "continue_month": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Continue Month"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "BackgroundLimitRequest",
+        "description": "What the caller decides about their limit for background work (R9-094).\n\nPATCH semantics: an omitted field, or ``null``, leaves that choice as it is. ``enabled``\nswitches the limit on or off until it is changed again. ``continue_month`` lets background\nwork go on for the rest of one month, named by its start as ``GET /v1/me/usage/month``\ngave it. Naming the month keeps a page left open over the turn of the month from lifting\nthe next month's limit too."
+      },
       "BillingConfigResponse": {
         "properties": {
           "enabled": {
@@ -9159,6 +9230,40 @@
           "background_used": {
             "type": "integer",
             "title": "Background Used"
+          },
+          "limit": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Limit"
+          },
+          "limit_enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Limit Enabled"
+          },
+          "paused_until": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Paused Until"
           }
         },
         "additionalProperties": false,
@@ -9171,7 +9276,7 @@
           "background_used"
         ],
         "title": "MonthUsageResponse",
-        "description": "The caller's current month: what was spent, by source, and on background work (R9-094).\n\nThe month runs from ``month_start`` up to ``month_end``: the calendar month in UTC on\nFree, the monthly return of the day the paid period began on a plan. ``month_credits`` is\nwhat the plan includes for a month, and ``None`` where nothing is metered (self-hosted).\n``background_used`` is the part of ``spent`` that went to work nobody asked for at that\nmoment: routines, memory, and personas that speak first."
+        "description": "The caller's current month: what was spent, by source, and on background work (R9-094).\n\nThe month runs from ``month_start`` up to ``month_end``: the calendar month in UTC on\nFree, the monthly return of the day the paid period began on a plan. ``month_credits`` is\nwhat the plan includes for a month, and ``None`` where nothing is metered (self-hosted).\n``background_used`` is the part of ``spent`` that went to work nobody asked for at that\nmoment: routines, memory, and personas that speak first.\n\n``limit`` is how many credits background work may use in a month before it pauses. It is\n``None`` where there is no such limit (self-hosted, or not switched on by the operator),\nand there is nothing to show or to change then. ``limit_enabled`` is the caller's own\nswitch for it. ``paused_until`` is when the pause ends, and ``None`` while background work\nruns, also when the caller let it go on."
       },
       "MorningDigest": {
         "properties": {

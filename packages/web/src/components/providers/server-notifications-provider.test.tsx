@@ -199,6 +199,13 @@ describe("ServerNotificationsProvider", () => {
     const title = warning.getAttribute("data-title");
     expect(title).toContain("used $1.55 of their $1.50 this month");
     expect(title).toMatch(/pause until .*January/);
+    // Both lead to the place where the person can do something about it.
+    for (const id of ["entry-b1", "entry-b2"]) {
+      expect(screen.getByTestId(id)).toHaveAttribute(
+        "data-href",
+        "/settings#usage",
+      );
+    }
     expect(screen.getByTestId("entry-b2").getAttribute("data-title")).toMatch(
       /^Background work is paused until .*January.*\$1\.50 for this month\.$/,
     );

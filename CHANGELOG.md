@@ -196,8 +196,7 @@ Per-spec entries are added by the close-out phase of each spec.
   edition, routines, event watches, chat titles and personas that speak first stop once
   background work used half of a plan's monthly credits, and start again with the next month.
   A skipped routine keeps its next time, and the calendar says "Skipped, background work was
-  paused". What you ask for yourself goes on. Leave it off for now: there is no switch for it
-  in Settings yet. Migration 076 adds what it needs to the database.
+  paused". What you ask for yourself goes on. Migration 076 adds what it needs to the database.
 - **At that limit, memory and the next steps of routines wait and are not lost (R9-094). Also
   off, with the same setting.** A step that is due waits for the next month and then runs once;
   the task page says until when. New chat is read into memory then too, in parts of 20 messages,
@@ -205,6 +204,14 @@ Per-spec entries are added by the close-out phase of each spec.
   month turned, behind everything you ask for. A higher plan starts it within minutes, and
   Resume starts the step of that task. If the model provider is down when waiting memory is
   read, that is tried again every hour. A part that the model refuses is left out.
+- **People can lift that limit themselves (R9-094). Also off, with the same setting.** Usage in
+  Settings says how much background work used of its limit and when a new month starts. While
+  it is paused, "Continue this month" lets it use the rest of your credits until the month
+  ends. A switch turns the limit off until you turn it on again. Both start the work that
+  waits at once. The warning and the note in the bell lead there. `GET /v1/me/usage/month`
+  has `limit`, `limit_enabled` and `paused_until`, and `PATCH /v1/me/background-limit` is new.
+- **Usage names the days of your month in your own time zone (R9-094).** It named them in UTC,
+  so in New York the month seemed to start a day later than it did.
 - **The log of an event watch says when an event started nothing (R9-094).** When the
   task already had a step in the same place, the event was logged as if it had started one.
 - **On a paid plan, a task you hand over on a voice call is now charged for its model

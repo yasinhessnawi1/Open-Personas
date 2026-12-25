@@ -1018,7 +1018,8 @@ export interface paths {
      *
      *     Every charge since the month began counts, where ``/v1/me/usage/ledger`` returns the
      *     newest rows only. Self-hosted meters nothing: the month comes back empty, without a
-     *     query.
+     *     query. ``limit`` and what follows it tell where the caller stands with the limit for
+     *     background work, and are null where there is none.
      */
     get: operations["get_month_usage_v1_me_usage_month_get"];
     put?: never;
@@ -1027,6 +1028,32 @@ export interface paths {
     options?: never;
     head?: never;
     patch?: never;
+    trace?: never;
+  };
+  "/v1/me/background-limit": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    /**
+     * Set Background Limit
+     * @description Switch the caller's limit for background work, or lift it for this month (R9-094).
+     *
+     *     Lifting it either way also starts the work that waited for the next month. The answer is
+     *     the caller's month as it is stored now, the same as ``GET /v1/me/usage/month`` gives. Safe
+     *     to repeat, from one tab or two.
+     *
+     *     404 where background work has no limit: self-hosted, or not switched on by the operator.
+     */
+    patch: operations["set_background_limit_v1_me_background_limit_patch"];
     trace?: never;
   };
   "/v1/me/nav-counts": {
@@ -3520,6 +3547,22 @@ export interface components {
       queued: boolean;
     };
     /**
+     * BackgroundLimitRequest
+     * @description What the caller decides about their limit for background work (R9-094).
+     *
+     *     PATCH semantics: an omitted field, or ``null``, leaves that choice as it is. ``enabled``
+     *     switches the limit on or off until it is changed again. ``continue_month`` lets background
+     *     work go on for the rest of one month, named by its start as ``GET /v1/me/usage/month``
+     *     gave it. Naming the month keeps a page left open over the turn of the month from lifting
+     *     the next month's limit too.
+     */
+    BackgroundLimitRequest: {
+      /** Enabled */
+      enabled?: boolean | null;
+      /** Continue Month */
+      continue_month?: string | null;
+    };
+    /**
      * BillingConfigResponse
      * @description The client-side billing config the web needs to render billing (Spec M4 T2a; M5 B3).
      *
@@ -5210,6 +5253,12 @@ export interface components {
      *     what the plan includes for a month, and ``None`` where nothing is metered (self-hosted).
      *     ``background_used`` is the part of ``spent`` that went to work nobody asked for at that
      *     moment: routines, memory, and personas that speak first.
+     *
+     *     ``limit`` is how many credits background work may use in a month before it pauses. It is
+     *     ``None`` where there is no such limit (self-hosted, or not switched on by the operator),
+     *     and there is nothing to show or to change then. ``limit_enabled`` is the caller's own
+     *     switch for it. ``paused_until`` is when the pause ends, and ``None`` while background work
+     *     runs, also when the caller let it go on.
      */
     MonthUsageResponse: {
       /**
@@ -5228,6 +5277,12 @@ export interface components {
       spent: components["schemas"]["MonthSpend"][];
       /** Background Used */
       background_used: number;
+      /** Limit */
+      limit?: number | null;
+      /** Limit Enabled */
+      limit_enabled?: boolean | null;
+      /** Paused Until */
+      paused_until?: string | null;
     };
     /**
      * MorningDigest
@@ -8318,6 +8373,39 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["MonthUsageResponse"];
+        };
+      };
+    };
+  };
+  set_background_limit_v1_me_background_limit_patch: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["BackgroundLimitRequest"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MonthUsageResponse"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
         };
       };
     };

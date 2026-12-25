@@ -4,6 +4,7 @@ import { getFormatter, getTranslations } from "next-intl/server";
 import { currentUser, EDITION } from "@/auth/server";
 import { PageBody, PageHeader, Stack } from "@/components/layout";
 import { ErrorState } from "@/components/patterns/error-state";
+import { BackgroundLimitSetting } from "@/components/settings/background-limit-setting";
 import { DeleteAccountCard } from "@/components/settings/delete-account-card";
 import { LowBalanceWarningCard } from "@/components/settings/low-balance-warning-card";
 import { PreferencesCard } from "@/components/settings/preferences-card";
@@ -13,6 +14,7 @@ import { Card } from "@/components/ui/card";
 import { unwrap } from "@/lib/api";
 import { serverApi } from "@/lib/api/server";
 import { usdFromCredits } from "@/lib/money";
+import { timezoneOr } from "@/lib/timezone";
 import {
   aggregateBySurface,
   type LedgerEntry,
@@ -39,7 +41,8 @@ import {
  * billing off still meters, and its balance is still money.
  *
  * R9-094: on a metered install Usage shows the whole month, in dollars, from
- * `/v1/me/usage/month`. Self-hosted keeps the ledger view it had.
+ * `/v1/me/usage/month`. Self-hosted keeps the ledger view it had. Where background work has
+ * a limit, the card also says how much of it is used and lets the person lift it.
  *
  * Spec M5 (T6) — ADDITIVE ONLY. Both credit warnings on this page used to state
  * the problem and stop (§1c.2, §1c.3): a user was told they were running out, or
@@ -72,7 +75,7 @@ export default async function SettingsPage() {
   const api = await serverApi();
   // Community is unmetered and reports a sentinel balance: never show it as money.
   const metered = EDITION !== "community";
-  const [user, credits, usage, month, ledger] = await Promise.all([
+  const [user, credits, usage, month, ledger, profile] = await Promise.all([
     currentUser(),
     api.GET("/v1/me/credits").then(unwrap),
     api.GET("/v1/me/usage").then(unwrap),
@@ -92,6 +95,13 @@ export default async function SettingsPage() {
           .GET("/v1/me/usage/ledger")
           .then(unwrap)
           .catch(() => [] as LedgerEntry[]),
+    // Only for the time zone the month's days are named in.
+    metered
+      ? api
+          .GET("/v1/me/profile")
+          .then(unwrap)
+          .catch(() => null)
+      : null,
   ]);
 
   const email = user?.primaryEmailAddress?.emailAddress ?? "";
@@ -139,12 +149,13 @@ export default async function SettingsPage() {
     totalLabel: t("usageTotal"),
   };
   const monthFailed = metered && month === null;
-  // The month turns at a moment in UTC, so its days are named in UTC.
+  // The month turns at one moment, and that is another day for somebody in another zone.
+  const timezone = timezoneOr(profile?.timezone, "UTC");
   const day = (at: string) =>
     format.dateTime(new Date(at), {
       month: "long",
       day: "numeric",
-      timeZone: "UTC",
+      timeZone: timezone,
     });
 
   return (
@@ -325,7 +336,9 @@ export default async function SettingsPage() {
                     end: day(month.month_end),
                   })}
                 </p>
-                {month.background_used > 0 ? (
+                {month.limit !== null && month.limit !== undefined ? (
+                  <BackgroundLimitSetting initial={month} timezone={timezone} />
+                ) : month.background_used > 0 ? (
                   <p data-slot="settings-usage-background">
                     {t("usageMonthBackground", {
                       used: usdFromCredits(month.background_used),
