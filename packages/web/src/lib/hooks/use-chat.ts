@@ -665,6 +665,12 @@ export function useChat(
         abortRef.current = null;
         streamingRef.current = false;
         setStreaming(false);
+        // Also when the reload below fails: the answer must not look alive.
+        setMessages((m) =>
+          m.map((msg) =>
+            msg.streaming ? { ...msg, streaming: false, working: false } : msg,
+          ),
+        );
       }
       if (gaveUp || !turn.signal.aborted) await reload().catch(() => {});
       if (gaveUp) void reattachRef.current().catch(() => {});

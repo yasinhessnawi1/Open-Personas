@@ -26,6 +26,7 @@ let reloads: number;
 let streams: ReadableStreamDefaultController<Uint8Array>[];
 let live: boolean;
 let turnId: string | null;
+let reloadFails: boolean;
 const original = globalThis.fetch;
 
 function endStream(): void {
@@ -40,6 +41,7 @@ beforeEach(() => {
   streams = [];
   live = false;
   turnId = null;
+  reloadFails = false;
   globalThis.fetch = vi.fn(
     async (url: string | URL | Request, init?: RequestInit) => {
       const u = url instanceof Request ? url.url : url.toString();
@@ -61,6 +63,7 @@ beforeEach(() => {
       }
       if (/\/v1\/conversations\/[^/]+$/.test(u)) {
         reloads += 1;
+        if (reloadFails) throw new TypeError("offline");
         return json({
           id: "conv_1",
           persona_id: "p",
@@ -211,6 +214,34 @@ describe("useChat.stop", () => {
       expect(result.current.messages.at(-1)).toMatchObject({
         id: "m1",
         streamingStatus: "cancelled",
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not look alive when that saved answer cannot be loaded", async () => {
+    const { result } = await streamingTurn();
+    reloadFails = true;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      let stopped: Promise<boolean> | undefined;
+      await act(async () => {
+        stopped = result.current.stop();
+      });
+      while (vi.getTimerCount() === 0) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5100);
+        expect(await stopped).toBe(true);
+      });
+      expect(reloads).toBeGreaterThan(0);
+      expect(result.current.streaming).toBe(false);
+      expect(result.current.messages.at(-1)).toMatchObject({
+        content: "partial",
+        streaming: false,
+        working: false,
       });
     } finally {
       vi.useRealTimers();
