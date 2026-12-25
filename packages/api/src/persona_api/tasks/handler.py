@@ -53,6 +53,7 @@ from persona.errors import CheckpointTooLargeError, JobPostponedError
 from persona.jobs import LONG_LEASE, JobPayload, JobTypeSpec, RetryPolicy
 from persona.logging import get_logger
 from persona.tasks import (
+    CheckpointKind,
     EventFire,
     LegBox,
     RecentLegSummary,
@@ -65,6 +66,7 @@ from persona.tasks import (
     WaitKind,
     bind_leg_spend_reporter,
     bound_reached,
+    checkpoint_kind,
     is_terminal,
     micros_from_cents,
     reset_leg_spend_reporter,
@@ -980,17 +982,22 @@ class TaskLegHandler:
         # R9-417: a process that died while an approved action ran left the notes silent about
         # it, and a step that starts from them would ask for the action again. They are told
         # first. That takes the place this step was going to write to, so the same trigger is
-        # queued again behind it.
-        if (
+        # queued again behind it. The notes themselves show it too, for a process that died
+        # after telling them and before queueing: a step that ran on would do its work for
+        # nothing, because its result has no place any more, and charge for it.
+        told = (
             self._tell_unrecorded_approvals is not None
             and self._continuation is not None
             and self._tell_unrecorded_approvals(owner, task.id, now)
+        )
+        prior = self._checkpoints.get_latest(owner, payload.task_id)
+        if self._continuation is not None and (
+            told or _an_answer_took_its_place(prior, payload.predecessor_seq)
         ):
             self._continuation.resume(owner, task.id, payload.trigger, now=now)
-            _log.info("task told about an unrecorded approval; step queued again", task_id=task.id)
+            _log.info("an answer is in the notes since; step queued again", task_id=task.id)
             return
 
-        prior = self._checkpoints.get_latest(owner, payload.task_id)
         seq = 0 if payload.predecessor_seq is None else payload.predecessor_seq + 1
         # Spec W1 (T12): what the last few legs concluded, and what this persona already
         # knows about the goal. Both are best-effort context for the reconstruction, so both
@@ -1503,6 +1510,20 @@ class TaskLegHandler:
                 await self._on_task_stuck(owner, report)
             except Exception as exc:  # noqa: BLE001 — the voice is additive; the park stands
                 _log.warning("stuck voicing failed task_id={tid}: {err}", tid=task.id, err=str(exc))
+
+
+def _an_answer_took_its_place(head: TaskCheckpoint | None, predecessor: int | None) -> bool:
+    """Whether the notes gained a person's answer after a step was queued to follow them.
+
+    Only an answer: a head that a step wrote is this very step's own, delivered a second time,
+    and that is settled where its result is saved.
+    """
+    return (
+        head is not None
+        and head.checkpoint_seq != predecessor
+        and checkpoint_kind(head.task_id, head.leg_id)
+        in (CheckpointKind.APPROVAL, CheckpointKind.REPLY)
+    )
 
 
 def _run_stop_reason(outcome: LegOutcome) -> run_record.RunStopReason | None:

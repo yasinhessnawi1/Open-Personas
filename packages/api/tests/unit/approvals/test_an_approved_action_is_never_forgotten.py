@@ -518,6 +518,39 @@ async def test_after_a_crash_the_next_step_is_told_before_it_starts(
 
 
 @pytest.mark.asyncio
+async def test_a_second_crash_between_the_telling_and_the_queue_costs_no_work(
+    engine: Engine, queued: _Queued, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The step comes back, and its place in the notes is taken. Run there, its work would be
+    thrown away and charged."""
+    desk = _Desk(engine).ask()
+    await _dies_while_it_runs(desk)
+    fire = ScheduledFire(schedule_id="s1", fire_time=_NOW)
+    payload = TaskLegPayload(task_id="t1", predecessor_seq=0, trigger=fire).model_dump(mode="json")
+
+    def _killed(*_: object, **__: object) -> None:
+        raise asyncio.CancelledError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(JobQueue, "enqueue", _killed)
+        with pytest.raises(asyncio.CancelledError):
+            await desk.step(payload)
+    assert (desk.head.checkpoint_seq, desk.status) == (1, ProposalStatus.CONSUMED)
+
+    await desk.step(payload)
+
+    assert desk.runner.told == []
+    ((key, again),) = queued
+    assert (key, again["predecessor_seq"]) == ("task:t1:after:1", 1)
+
+    await desk.step(again)
+
+    (told,) = desk.runner.told
+    assert "it may have been done" in told
+    assert desk.head.checkpoint_seq == 2  # and what it did is kept
+
+
+@pytest.mark.asyncio
 async def test_a_record_that_landed_before_the_crash_is_not_doubted(
     engine: Engine, queued: _Queued, monkeypatch: pytest.MonkeyPatch
 ) -> None:
