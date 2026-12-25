@@ -167,6 +167,37 @@ def test_without_a_stripe_client_nothing_is_granted(errors: list[dict[str, Any]]
     assert len(errors) == 1
 
 
+@pytest.mark.parametrize(("event_type", "obj"), _PAID)
+def test_a_payment_stamped_for_another_user_is_refused_with_an_error(
+    errors: list[dict[str, Any]], event_type: str, obj: dict[str, Any]
+) -> None:
+    """The customer is u1's and the stamp says u2: refused as before, and never in silence."""
+    stamped = {**obj, "customer": "cus_new", "metadata": {**obj["metadata"], "user_id": "u2"}}
+
+    assert _deliver(event_type, stamped, retrieve=None) == []
+
+    (extra,) = errors
+    shown = {k: v for k, v in extra.items() if k != "component" and not k.startswith("_")}
+    assert shown == {"event_id": "evt_1"}
+
+
+@pytest.mark.parametrize(("event_type", "obj"), _PAID)
+def test_a_customer_replaced_during_the_grant_still_gets_the_credits(
+    monkeypatch: pytest.MonkeyPatch, event_type: str, obj: dict[str, Any]
+) -> None:
+    """The first look finds the user; a second one, after the replacement, would not."""
+    answers = iter(["u1"])
+    monkeypatch.setattr(
+        handlers.subscription_service,
+        "resolve_user_by_customer",
+        lambda _engine, *, stripe_customer_id: next(answers, None),  # noqa: ARG005
+    )
+
+    (lot,) = _deliver(event_type, obj, retrieve=None)
+
+    assert lot["user_id"] == "u1"
+
+
 def test_a_stripe_failure_raises_so_the_event_comes_again() -> None:
     with pytest.raises(RuntimeError):
         _deliver(

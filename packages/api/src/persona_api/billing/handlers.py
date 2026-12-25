@@ -147,26 +147,38 @@ def _write_as(user_id: str, write_fn: Callable[[str], None]) -> None:
 
 
 def _grant_paid(context: WebhookContext, container: Any, write_fn: Callable[[str], None]) -> None:  # noqa: ANN401
-    """:func:`_apply_scoped` for credits that were paid for: they never vanish in silence.
+    """Like :func:`_apply_scoped`, for credits that were paid for: no refusal is silent.
 
     A customer deleted at Stripe is replaced on the user's row (R9-453), and a payment made
     before that can still arrive naming the old one. It goes to its buyer when Stripe holds
     our own record of the replacement; otherwise nothing is granted and an ERROR says so.
+
+    The customer is resolved once: asked again, after a replacement in between, the same
+    question would find nobody.
     """
     customer_id = str(_field(container, "customer") or "")
-    if customer_id and subscription_service.resolve_user_by_customer(
-        context.admin_engine, stripe_customer_id=customer_id
-    ):
-        _apply_scoped(context, container, write_fn)
-        return
-    buyer = _buyer_of_a_replaced_customer(context, container, customer_id=customer_id)
-    if buyer is None:
+    user_id = (
+        subscription_service.resolve_user_by_customer(
+            context.admin_engine, stripe_customer_id=customer_id
+        )
+        if customer_id
+        else None
+    )
+    if user_id is None:
+        user_id = _buyer_of_a_replaced_customer(context, container, customer_id=customer_id)
+    if user_id is None:
         _log.error(
             "stripe webhook: paid credits were not granted, no user matches the payment",
             event_id=context.event_id,
         )
         return
-    _write_as(buyer, write_fn)
+    if _metadata_user_id(container) not in (None, user_id):
+        _log.error(
+            "stripe webhook: paid credits were not granted, the payment names another user",
+            event_id=context.event_id,
+        )
+        return
+    _write_as(user_id, write_fn)
 
 
 def _buyer_of_a_replaced_customer(
