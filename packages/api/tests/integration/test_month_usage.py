@@ -8,7 +8,7 @@ month start, the groups and the sums are covered case by case, on the community 
 from __future__ import annotations
 
 import os
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import pytest
@@ -17,6 +17,7 @@ from persona.credits import capture_up_to_idempotent
 from persona_api.app import create_app
 from persona_api.auth import AuthenticatedUser
 from persona_api.config import APIConfig
+from persona_api.jobs.queue import HELD_PRIORITY, JobQueue
 from persona_api.middleware.rls_context import make_rls_engine
 from sqlalchemy import text
 
@@ -39,7 +40,7 @@ def ctx(
     app_url = os.environ.get("APP_DATABASE_URL")
     if not app_url:
         pytest.skip("APP_DATABASE_URL not set")
-    app = create_app(APIConfig(app_database_url=app_url))
+    app = create_app(APIConfig(app_database_url=app_url, background_limit_enabled=True))
     rls = make_rls_engine(app_url)
     su = make_rls_engine(os.environ["DATABASE_URL"])
 
@@ -134,3 +135,46 @@ def test_a_plan_whose_renewal_never_arrived_still_has_a_new_month(
     assert datetime.fromisoformat(str(month["month_start"])) == start
     assert month["background_used"] == 2
     assert month["month_credits"] == 2000
+
+
+def test_lifting_the_limit_starts_my_waiting_work_and_nobody_elses(
+    ctx: tuple[TestClient, Engine, Engine],
+) -> None:
+    """The choice and the jobs are written in one transaction, as the app's own role."""
+    client, rls, su = ctx
+    _charge(rls, _UID, "synthesis:actual_openrouter", 90, "b3-a")
+    with su.begin() as conn:
+        conn.execute(text("UPDATE credits SET balance = 100 WHERE user_id = :u"), {"u": _UID})
+    _charge(rls, _UID, "synthesis:actual_openrouter", 60, "b3-b")
+    until = datetime.now(UTC) + timedelta(days=40)
+    for owner in (_UID, _OTHER):
+        JobQueue(rls).enqueue(
+            type="synthesis",
+            owner_id=owner,
+            payload={},
+            idempotency_key=f"b3-held-{owner}",
+            priority=HELD_PRIORITY,
+            scheduled_at=until,
+        )
+    month = _month(client)
+    assert month["paused_until"] is not None
+
+    response = client.patch(
+        "/v1/me/background-limit",
+        json={"continue_month": month["month_start"]},
+        headers={"Authorization": f"Bearer {_UID}"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["paused_until"] is None
+    with su.begin() as conn:
+        due = dict(
+            conn.execute(
+                text("SELECT owner_id, scheduled_at FROM jobs WHERE owner_id IN (:a, :b)"),
+                {"a": _UID, "b": _OTHER},
+            )
+            .tuples()
+            .all()
+        )
+    assert due[_UID] <= datetime.now(UTC)
+    assert due[_OTHER] == until
