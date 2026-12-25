@@ -3,10 +3,11 @@
 Owns the per-persona image upload boundary. Validates declared media-type,
 re-validates magic bytes, performs a **pre-decode dimension guard**
 (decompression-bomb defence-in-depth — the headline T10a security feature),
-**downscales** above the 1568 px long-edge ceiling and **strips EXIF** via
-Pillow (T10b), resolves the workspace path through ``persona.tools._sandbox``
-(Spec 03 ``resolve_sandbox_path``), and writes the bytes via the
-``O_NOFOLLOW`` opener pattern from :mod:`persona.tools.builtin.file_write`.
+**downscales** above the 1568 px long-edge ceiling, turns a photo upright and
+**strips EXIF** at every size via Pillow (T10b, R9-455), resolves the
+workspace path through ``persona.tools._sandbox`` (Spec 03 ``resolve_sandbox_path``),
+and writes the bytes via the ``O_NOFOLLOW`` opener pattern from
+:mod:`persona.tools.builtin.file_write`.
 
 **Pre-decode dimension guard:** all four supported formats (PNG, JPEG, WebP,
 GIF) carry width+height in their fixed-offset / well-known headers. We parse
@@ -58,7 +59,7 @@ from typing import TYPE_CHECKING
 
 from persona.errors import PersonaError, SandboxViolationError
 from persona.logging import get_logger
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 from persona_api.services.artifact_storage import artifact_key
 
@@ -227,12 +228,9 @@ def upload(
             },
         )
 
-    # T10b: Pillow-backed downscale + EXIF strip. If long-edge >
-    # ``HARD_REJECT_PX`` we reject (raises ``image_too_large``); if long-edge
-    # > ``DOWNSCALE_CEILING_PX`` we resize to fit; else we pass through
-    # unchanged. Pillow's re-encode (without ``exif=...``) drops EXIF
-    # metadata for free — that's the secondary EXIF-strip behaviour.
-    file_bytes = _maybe_downscale(file_bytes, declared_media_type)
+    # T10b: reject above ``HARD_REJECT_PX``, resize to fit ``DOWNSCALE_CEILING_PX``, and
+    # leave out everything a photo says about where and with what it was taken.
+    file_bytes = _clean_picture(file_bytes, declared_media_type)
 
     # Storage path. blake2b gives a stable content-addressed ref so two
     # uploads of the same bytes collapse to one file (idempotent).
@@ -586,23 +584,63 @@ _PIL_FORMAT_BY_MEDIA_TYPE: dict[str, str] = {
 }
 
 
-def _maybe_downscale(
+#: What a picture's header may say and still be stored as sent: how to draw it. Anything else
+#: (EXIF, XMP, comments, text, or something Pillow learns to read later) makes it be written anew.
+_DRAWING_INFO = frozenset(
+    {
+        "adobe",
+        "adobe_transform",
+        "aspect",
+        "background",
+        "chromaticity",
+        "dpi",
+        "duration",
+        "gamma",
+        "icc_profile",
+        "interlace",
+        "jfif",
+        "jfif_density",
+        "jfif_unit",
+        "jfif_version",
+        "loop",
+        "progression",
+        "progressive",
+        "srgb",
+        "timestamp",
+        "transparency",
+        "version",
+    }
+)
+#: What a written picture takes over: its colours and what is see-through.
+_KEPT_INFO = ("icc_profile", "transparency")
+
+
+def _says_more_than_the_picture(img: Image.Image, media_type: str) -> bool:
+    """Whether the file holds data besides the picture, such as the place it was taken."""
+    if media_type == "image/jpeg":
+        # Pillow lists every segment, also those it does not understand.
+        return any(
+            not (name in {"APP0", "APP14"} or (name == "APP2" and data.startswith(b"ICC_PROFILE")))
+            for name, data in getattr(img, "applist", ())
+        )
+    if getattr(img, "n_frames", 1) > 1:
+        # Written anew it would lose its movement, and a camera does not make these.
+        return False
+    return not set(map(str, img.info)) <= _DRAWING_INFO
+
+
+def _clean_picture(
     file_bytes: bytes,
     media_type: str,
     ceiling_px: int = DOWNSCALE_CEILING_PX,
     hard_reject_px: int = HARD_REJECT_PX,
 ) -> bytes:
-    """Downscale to ``ceiling_px`` long-edge if needed; strip EXIF as a side-effect.
+    """The picture to store: at most ``ceiling_px`` long, upright, and only the picture (R9-455).
 
-    Behaviour by long-edge bucket (per D-13-1):
-
-    * ``> hard_reject_px`` (4096 px) → ``PersonaError(reason="image_too_large")``.
-    * ``> ceiling_px`` (1568 px) and ``<= hard_reject_px`` → resize via LANCZOS,
-      re-encode to the original format. No ``exif=`` kwarg means EXIF is
-      stripped for free.
-    * ``<= ceiling_px`` → return ``file_bytes`` unchanged (no-op; we don't
-      re-encode when we don't need to, preserving idempotent content addressing
-      for already-small uploads).
+    A photo says in its EXIF data where and when it was taken, with which camera, and how to
+    turn it. The turn is made in the picture itself and the rest is left out, whatever the size.
+    A picture that is small enough and says nothing more is returned as it came, so the same
+    upload keeps the same address. Longer than ``hard_reject_px``: refused (D-13-1).
 
     Args:
         file_bytes: The raw bytes from the multipart upload, post-T10a gates.
@@ -611,8 +649,7 @@ def _maybe_downscale(
         hard_reject_px: Long-edge above which we reject outright.
 
     Returns:
-        Either the original bytes (no-op path) or the downscaled+EXIF-stripped
-        re-encoded bytes.
+        The original bytes, or the picture written anew.
 
     Raises:
         PersonaError: ``reason="image_too_large"`` if long-edge exceeds
@@ -640,27 +677,24 @@ def _maybe_downscale(
                     },
                 )
 
-            if long_edge <= ceiling_px:
-                # No-op: small enough to pass through unmodified. Note that
-                # this branch DOES preserve any EXIF on the way through —
-                # the dominant defence is the downscale path. Tiny images
-                # carrying EXIF are extremely rare in practice and the
-                # bandwidth/latency cost of always re-encoding outweighs the
-                # marginal privacy gain on a 100×100 thumbnail.
+            if long_edge <= ceiling_px and not _says_more_than_the_picture(img, media_type):
                 return file_bytes
 
-            scale = ceiling_px / long_edge
-            new_size = (round(width * scale), round(height * scale))
-            resized = img.resize(new_size, Image.Resampling.LANCZOS)
+            clean = ImageOps.exif_transpose(img)
+            if long_edge > ceiling_px:
+                scale = ceiling_px / long_edge
+                new_size = (round(clean.width * scale), round(clean.height * scale))
+                clean = clean.resize(new_size, Image.Resampling.LANCZOS)
+            # Pillow writes some of ``info`` back on its own (a comment, for one).
+            clean.info = {k: v for k, v in img.info.items() if k in _KEPT_INFO}
 
             pil_format = _PIL_FORMAT_BY_MEDIA_TYPE[media_type]
             save_kwargs: dict[str, object] = {}
             if pil_format in {"JPEG", "WEBP"}:
-                save_kwargs["quality"] = 90
+                save_kwargs = {"quality": 90, "icc_profile": img.info.get("icc_profile")}
 
             buf = BytesIO()
-            # NOTE: we deliberately do NOT pass ``exif=`` — that drops EXIF.
-            resized.save(buf, format=pil_format, **save_kwargs)
+            clean.save(buf, format=pil_format, **save_kwargs)
             return buf.getvalue()
     except Image.DecompressionBombError as exc:
         raise PersonaError(

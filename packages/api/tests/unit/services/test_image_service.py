@@ -31,11 +31,13 @@ from persona_api.services.image_service import (
     MAX_PIXELS,
     MAX_UPLOAD_BYTES,
     ImageRef,
-    _maybe_downscale,
+    _clean_picture,
     fetch,
     upload,
 )
 from persona_api.storage import LocalFileStorage
+from PIL import Image
+from PIL.PngImagePlugin import PngInfo
 
 # Fixture directory (decompression bombs ship as committed files for repeatable
 # review — they are tiny and never decoded).
@@ -392,10 +394,9 @@ def _synthesize_png(width: int, height: int) -> bytes:
     Solid-colour image so the on-disk byte count stays small even for
     multi-thousand-pixel canvases.
     """
-    from PIL import Image as _PILImage
 
     buf = BytesIO()
-    _PILImage.new("RGB", (width, height), color=(73, 109, 137)).save(buf, format="PNG")
+    Image.new("RGB", (width, height), color=(73, 109, 137)).save(buf, format="PNG")
     return buf.getvalue()
 
 
@@ -475,7 +476,7 @@ class TestHardReject:
         """5000×5000 PNG > 4096 px long-edge → ``image_too_large``.
 
         Pre-decode dim guard at 50 MP does NOT fire (5000² = 25 MP < 50 MP),
-        so this exercises ``_maybe_downscale``'s hard-reject branch directly.
+        so this exercises ``_clean_picture``'s hard-reject branch directly.
         """
         big = _synthesize_png(5000, 5000)
         with pytest.raises(PersonaError) as exc:
@@ -494,12 +495,11 @@ class TestHardReject:
 class TestEXIFStrip:
     def test_jpeg_exif_is_stripped_on_downscale(self, workspace: Path) -> None:
         """A 3000×3000 JPEG with EXIF metadata loses the APP1 EXIF marker after upload."""
-        from PIL import Image as _PILImage
 
         # Build a JPEG with synthetic EXIF (GPS-style payload bytes).
-        img = _PILImage.new("RGB", (3000, 3000), color=(10, 20, 30))
+        img = Image.new("RGB", (3000, 3000), color=(10, 20, 30))
         # Pillow's ``Image.Exif`` accepts an ``IFD`` we can populate.
-        exif = _PILImage.Exif()
+        exif = Image.Exif()
         # 0x0110 = Model; 0x010F = Make. Arbitrary strings — Pillow encodes
         # them into the APP1 segment.
         exif[0x010F] = "TestMake"
@@ -534,22 +534,108 @@ class TestEXIFStrip:
         assert b"TestModel" not in stored
 
 
+def _saved(img: Image.Image, fmt: str, **kwargs: object) -> bytes:
+    buf = BytesIO()
+    img.save(buf, format=fmt, **kwargs)
+    return buf.getvalue()
+
+
+def _photo_exif(turn: int = 1) -> Image.Exif:
+    """What a phone writes: its maker, how to turn the photo, and where it was taken."""
+    exif = Image.Exif()
+    exif[0x010F] = "TestMake"
+    exif[0x0112] = turn
+    exif.get_ifd(0x8825)[1] = "N"
+    return exif
+
+
+class TestOnlyThePictureIsStored:
+    """R9-455: a photo loses where it was taken at every size, and stands upright."""
+
+    @pytest.mark.parametrize(
+        ("fmt", "media_type"),
+        [("JPEG", "image/jpeg"), ("PNG", "image/png"), ("WEBP", "image/webp")],
+    )
+    def test_a_small_photo_loses_its_exif_data(self, fmt: str, media_type: str) -> None:
+        sent = _saved(Image.new("RGB", (40, 30), "red"), fmt, exif=_photo_exif())
+        assert b"TestMake" in sent
+
+        stored = _clean_picture(sent, media_type)
+
+        assert b"TestMake" not in stored
+        with Image.open(BytesIO(stored)) as img:
+            assert (img.format, img.size, dict(img.getexif())) == (fmt, (40, 30), {})
+
+    @pytest.mark.parametrize("size", [(40, 20), (2000, 1000)])
+    def test_a_photo_taken_on_its_side_stands_upright(self, size: tuple[int, int]) -> None:
+        photo = Image.new("RGB", size, "red")
+        photo.paste("blue", (0, 0, size[0] // 2, size[1]))
+
+        # 6: the camera was held upright, so the left of the stored picture is the top.
+        stored = _clean_picture(_saved(photo, "JPEG", exif=_photo_exif(6)), "image/jpeg")
+
+        with Image.open(BytesIO(stored)) as img:
+            assert img.height == 2 * img.width
+            top, bottom = (img.getpixel((img.width // 2, y)) for y in (2, img.height - 3))
+        assert top[2] > 200 > 50 > top[0]
+        assert bottom[0] > 200 > 50 > bottom[2]
+
+    def test_a_comment_is_not_written_back(self) -> None:
+        for size in ((40, 30), (2000, 30)):
+            sent = _saved(Image.new("RGB", size), "JPEG", comment=b"at home")
+            assert b"at home" in sent
+            assert b"at home" not in _clean_picture(sent, "image/jpeg")
+
+    def test_a_segment_pillow_does_not_read_is_left_out(self) -> None:
+        sent = _saved(Image.new("RGB", (40, 30)), "JPEG")
+        secret = b"\xff\xed" + struct.pack(">H", 9) + b"at home"
+        assert b"at home" not in _clean_picture(sent[:2] + secret + sent[2:], "image/jpeg")
+
+    def test_text_in_a_png_goes_and_what_is_see_through_stays(self) -> None:
+        note = PngInfo()
+        note.add_text("Location", "at home")
+        drawing = Image.new("P", (4, 4), 0)
+        drawing.putpalette([255, 0, 0, 0, 255, 0])
+        sent = _saved(drawing, "PNG", pnginfo=note, transparency=0)
+
+        stored = _clean_picture(sent, "image/png")
+
+        assert b"at home" not in stored
+        with Image.open(BytesIO(stored)) as img:
+            assert img.convert("RGBA").getpixel((0, 0))[3] == 0
+
+    def test_a_picture_that_says_nothing_more_is_stored_as_sent(self) -> None:
+        red = Image.new("RGB", (40, 30), "red")
+        for fmt, media_type in (
+            ("JPEG", "image/jpeg"),
+            ("PNG", "image/png"),
+            ("WEBP", "image/webp"),
+            ("GIF", "image/gif"),
+        ):
+            sent = _saved(red, fmt)
+            assert _clean_picture(sent, media_type) is sent
+
+    def test_a_small_moving_picture_keeps_moving(self) -> None:
+        frames = [Image.new("RGB", (8, 8), c) for c in ("red", "blue")]
+        sent = _saved(frames[0], "GIF", save_all=True, append_images=frames[1:], comment=b"hi")
+        assert _clean_picture(sent, "image/gif") is sent
+
+
 class TestPillowMaxImagePixelsGuard:
     def test_max_image_pixels_is_50mp(self) -> None:
         """Module-load guarantee: PIL's bomb-guard is clamped to 50 MP."""
-        from PIL import Image as _PILImage
 
         # The service module sets ``Image.MAX_IMAGE_PIXELS = 50_000_000`` at
         # import time as defence-in-depth. Re-import-safe (module-level
         # assignment is idempotent).
-        assert _PILImage.MAX_IMAGE_PIXELS == 50_000_000
+        assert Image.MAX_IMAGE_PIXELS == 50_000_000
         # And the service module's own reference matches.
         assert image_service.Image.MAX_IMAGE_PIXELS == 50_000_000
 
     def test_under_50mp_passes_through_decode(self, workspace: Path) -> None:
         """4000×4000 = 16 MP — DOES decode (under both the pre-decode guard and Pillow's bomb)."""
         valid_big = _synthesize_png(4000, 4000)
-        # Reaches upload + _maybe_downscale without DecompressionBombError.
+        # Reaches upload + _clean_picture without DecompressionBombError.
         ref = upload(
             file_storage=LocalFileStorage(workspace),
             owner_id="o",
@@ -564,33 +650,32 @@ class TestPillowMaxImagePixelsGuard:
 
         We can't reach this through ``upload`` because the T10a pre-decode
         header guard fires at 50 MP, and the hard-reject branch in
-        ``_maybe_downscale`` fires at 4096 px long-edge — both gates would
+        ``_clean_picture`` fires at 4096 px long-edge — both gates would
         intercept a real bomb before Pillow's own check. To exercise the
-        defence-in-depth Pillow layer directly we call ``_maybe_downscale``
+        defence-in-depth Pillow layer directly we call ``_clean_picture``
         with a relaxed ``hard_reject_px`` so the bytes reach ``Image.load()``.
         Pillow raises ``DecompressionBombError`` once the decoded canvas
         exceeds ``2 × MAX_IMAGE_PIXELS`` (a warning fires between 1× and 2×).
         We synthesise a 12000×12000 = 144 MP PNG (≥ 2× 50 MP) and confirm
         the wrapper maps the error to ``reason="decompression_bomb"``.
         """
-        from PIL import Image as _PILImage
 
         # Temporarily lift Pillow's guard so we can MAKE the file.
-        original = _PILImage.MAX_IMAGE_PIXELS
+        original = Image.MAX_IMAGE_PIXELS
         try:
-            _PILImage.MAX_IMAGE_PIXELS = None
+            Image.MAX_IMAGE_PIXELS = None
             buf = BytesIO()
-            _PILImage.new("RGB", (12000, 12000), color=(0, 0, 0)).save(buf, format="PNG")
+            Image.new("RGB", (12000, 12000), color=(0, 0, 0)).save(buf, format="PNG")
             big_png = buf.getvalue()
         finally:
-            _PILImage.MAX_IMAGE_PIXELS = original
+            Image.MAX_IMAGE_PIXELS = original
 
         # Re-impose the 50 MP guard (the module-level default the service set).
-        _PILImage.MAX_IMAGE_PIXELS = 50_000_000
+        Image.MAX_IMAGE_PIXELS = 50_000_000
 
         # Bypass the hard-reject branch so we reach Pillow's own bomb guard.
         with pytest.raises(PersonaError) as exc:
-            _maybe_downscale(big_png, "image/png", hard_reject_px=100_000)
+            _clean_picture(big_png, "image/png", hard_reject_px=100_000)
         assert exc.value.context["reason"] == "decompression_bomb"
 
 
@@ -605,7 +690,7 @@ class TestMalformedImage:
         """
         garbage = b"\x89PNG\r\n\x1a\n" + b"\xff" * 512
         with pytest.raises(PersonaError) as exc:
-            _maybe_downscale(garbage, "image/png")
+            _clean_picture(garbage, "image/png")
         assert exc.value.context["reason"] in {"malformed_image", "decode_failed"}
 
 
